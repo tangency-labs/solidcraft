@@ -716,12 +716,13 @@ fn an_auto_screenshot_follows_a_moved_app_before_checking_body_labels() {
     use crate::Backend;
     use std::cell::Cell;
     use std::rc::Rc;
+    // The app is bound first, so the free port picked for `gone` can never be its port.
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let gone = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}));
-    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
@@ -2490,7 +2491,9 @@ fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
         };
         let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
         crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
-        let checkpoints: Vec<Value> = app.calls.iter().take(first.len()).map(|(_, p)| p.clone()).collect();
+        // The design shown is asked for before the first of them (#42039).
+        assert_eq!(app.calls[0].1["command"], "document.list", "{count} steps, knows held: {knows_held}");
+        let checkpoints: Vec<Value> = app.calls.iter().skip(1).take(first.len()).map(|(_, p)| p.clone()).collect();
         assert_eq!(checkpoints, first, "{count} steps, knows held: {knows_held}");
         let own = app.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").count();
         assert_eq!(own, first.iter().filter(|p| p["command"] == "edit.checkpoint").count(), "{count} steps, knows held: {knows_held}");
@@ -3120,6 +3123,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(changed.get("volume_mm3").is_none() && changed.get("center_of_mass").is_none(), "{report}");
     let iyy = |k: &str| changed["inertia_g_mm2"][k][1][1].as_f64().unwrap();
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
+}
+
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
 }
 
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
@@ -4406,6 +4429,51 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
     let proj = std::fs::canonicalize(&proj).unwrap();
     assert_eq!(*sent.lock().unwrap(), [Value::Null, Value::Null, Value::Null, json!([proj.to_string_lossy()])]);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #35583: an agent without a folder limit is told as well when it saved a design in the system's
+/// temporary folder, headless and bridged, by any tool. It is a note: the design is saved. Opening one
+/// there, or a save elsewhere, says nothing.
+#[test]
+fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
+    solidcraft_engine_app::install();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-temp-note-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
+    // The scripted app writes nothing; `slow.sc` is a save it has not finished.
+    let (addr, _) = scripted_app(|req| {
+        let slow = req["params"].to_string().contains("slow.sc");
+        json!({"ok": true, "result": if slow { json!({"note": crate::backend::STILL_RUNNING}) } else { json!({}) }})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
+        let mut noted = |name: &str, args: Value| {
+            let r = raw_tool(&mut s, name, args);
+            assert_ne!(r["result"]["isError"], json!(true), "{name}: {r}");
+            let notes = r["result"]["content"].as_array().unwrap().iter().filter(|c| c.to_string().contains("system's temporary folder")).count();
+            assert!(notes <= 1, "said once: {r}");
+            notes == 1
+        };
+        let save = |path: String| json!({"command": "file.save", "params": {"path": path}});
+        assert!(noted("save", json!({"path": at(&dir, "a.sc")})));
+        assert!(noted("execute", save(at(&dir, "b.sc"))));
+        assert!(noted("batch", json!({"commands": [save(at(&dir, "c.sc")), save(at(&dir, "d.sc"))]})));
+        assert!(bridged || dir.join("d.sc").is_file(), "a note, not a refusal");
+        // A relative path is the app's to resolve, against a folder this side doesn't know.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+            let relative = format!("{up}{}", at(&dir, "f.sc").trim_start_matches('/'));
+            assert_eq!(noted("save", json!({"path": relative})), !bridged);
+        }
+        if bridged {
+            assert!(!noted("save", json!({"path": at(&dir, "slow.sc")})), "not known to be saved");
+            assert!(!noted("save", json!({"path": at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "e.sc")})));
+        } else {
+            assert!(!noted("open", json!({"path": at(&dir, "a.sc")})));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #528: an agent saves the angle of a product photo as a named view once, then renders the
@@ -6059,7 +6127,7 @@ fn rollback_batch_can_still_fall_back_for_a_loader_in_the_same_design() {
     let (b, body, is_error) = recorded_batch(Err(e.into()), json!({"commands": [{"command": "file.insert_step", "params": {"path": "part.step"}}]}));
     assert!(!is_error, "{body}");
     let ran: Vec<_> = b.calls.iter().filter_map(|(_, p)| p["command"].as_str()).collect();
-    assert_eq!(ran, ["edit.checkpoint", "file.insert_step", "edit.restore_checkpoint"]);
+    assert_eq!(ran, ["document.list", "edit.checkpoint", "file.insert_step", "edit.restore_checkpoint"]);
 }
 
 #[test]
@@ -9353,16 +9421,16 @@ fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_ca
         b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or_default().to_string()).collect()
     };
 
-    // `report: true` with `dry_run`: checkpoint, the reads, the one batch, the same reads, and only then the restore.
+    // `report: true` with `dry_run`: the design shown, checkpoint, the reads, the one batch, the same reads, and only then the restore.
     let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"dry_run": true, "report": true, "commands": steps}));
     assert!(!is_error, "{body}");
-    let mut expected = vec!["engine.execute"];
+    let mut expected = vec!["engine.execute", "engine.execute"];
     expected.extend(reads);
     expected.push("engine.batch");
     expected.extend(reads);
     expected.push("engine.execute");
     assert_eq!(methods(&b), expected);
-    let mut expected_commands = vec!["edit.checkpoint"];
+    let mut expected_commands = vec!["document.list", "edit.checkpoint"];
     expected_commands.extend(read_commands);
     expected_commands.extend(read_commands);
     expected_commands.push("edit.restore_checkpoint");
@@ -9386,14 +9454,14 @@ fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_ca
         assert!(body.get("report").is_none(), "{body}");
     }
     let (b, body, _) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
     assert!(body.get("report").is_none(), "{body}");
 }
 
 #[test]
 fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_restore_failure() {
     solidcraft_engine_app::install();
-    // Bridged app WITH `engine.batch`: takes checkpoint, runs one `engine.batch`, then restores checkpoint.
+    // Bridged app WITH `engine.batch`: asks which design is shown, takes checkpoint, runs one `engine.batch`, then restores checkpoint.
     let reply = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
     let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
     let (b, body, is_error) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
@@ -9403,18 +9471,18 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
         (&json!(true), &json!(true), &json!(true), &json!(2)),
         "{body}"
     );
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
-    assert_eq!(b.calls[0].1["command"], "edit.checkpoint");
-    assert_eq!(b.calls[2].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(b.calls[1].1["command"], "edit.checkpoint");
+    assert_eq!(b.calls[3].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // Bridged app WITH `engine.batch` and `expect`: measures BEFORE restoring checkpoint.
     let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) };
     let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}], "expect": {"bodies": 0}}));
     assert_ne!(r["isError"], true, "{r}");
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute", "engine.execute"]);
-    assert_eq!(b.calls[0].1["command"], "edit.checkpoint");
-    assert_eq!(b.calls[2].1["command"], "inspect.measure");
-    assert_eq!(b.calls[3].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute", "engine.execute"]);
+    assert_eq!(b.calls[1].1["command"], "edit.checkpoint");
+    assert_eq!(b.calls[3].1["command"], "inspect.measure");
+    assert_eq!(b.calls[4].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // Bridged app WITHOUT `engine.batch`: falls back step-by-step reusing the same checkpoint.
     let (b, body, is_error) = recorded_batch(
@@ -9428,7 +9496,7 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
         "{body}"
     );
     let exec_cmds: Vec<&str> = b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or("")).collect();
-    assert_eq!(exec_cmds, ["edit.checkpoint", "parameters.add", "parameters.list", "edit.restore_checkpoint"]);
+    assert_eq!(exec_cmds, ["document.list", "edit.checkpoint", "parameters.add", "parameters.list", "edit.restore_checkpoint"]);
     assert_eq!(b.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // App without `edit.checkpoint`: refuses before running anything.
@@ -9439,7 +9507,7 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     let r = crate::tools::call_tool(&mut no_cp, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(r["content"][0]["text"].as_str().unwrap().contains("edit.checkpoint"), "{r}");
-    assert_eq!(no_cp.calls.len(), 1, "nothing ran after missing checkpoint: {:?}", no_cp.calls);
+    assert_eq!(no_cp.calls.len(), 2, "nothing ran after missing checkpoint: {:?}", no_cp.calls);
 
     // Restore failure: fails loudly with `rolled_back: false` and `restore_error`.
     let mut bad_restore = Answers {
@@ -9459,11 +9527,53 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
 }
 
+/// A dry run that names no `document` is pinned to the tab it started on, so bringing another tab
+/// to the front meanwhile cannot make the way back restore the wrong design (#42039).
+struct TabbedRecorder(Recorder);
+
+impl crate::backend::Backend for TabbedRecorder {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "tabbed recorder".into()
+    }
+    fn design_state(&mut self) -> Option<crate::DesignState> {
+        Some(crate::DesignState { document_id: "doc-a".into(), revision: 1, structure: None })
+    }
+}
+
+#[test]
+fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
+    solidcraft_engine_app::install();
+    let mut b = TabbedRecorder(Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) });
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    let restore = b.0.calls.iter().find(|(_, p)| p["command"] == "edit.restore_checkpoint").expect("the dry run went back");
+    assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
+}
+
+/// A dry run that starts a new design on its way still goes back to the design it started from.
+#[test]
+fn a_dry_run_that_starts_a_new_design_goes_back() {
+    use crate::Backend;
+    let mut b = Headless::new(app_session());
+    let sides = json!({"length": 7, "width": 7, "height": 7, "body_name": "Mine"});
+    b.call("engine.execute", json!({"command": "solid.box", "params": sides})).unwrap();
+    let steps = json!([{"command": "file.new"}, {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]);
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": steps}));
+    let names: Vec<String> = b.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Mine"], "{r}");
+}
+
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
 /// app that does not know the field ran it on the design, which the checkpoint restores as before.
-/// With `expect` or `report` the batch is sent without `discard`.
+/// With `expect` or `report` the batch is sent as a `dry_run`, without `discard`.
 #[test]
 fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     solidcraft_engine_app::install();
@@ -9481,9 +9591,9 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
         "{body}"
     );
     assert!(body.get("discarded").is_none(), "{body}");
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
     assert_eq!(batch_params(&b)["discard"], true);
-    assert_eq!(b.calls[2].1, forget);
+    assert_eq!(b.calls[3].1, forget);
 
     let failed = json!({
         "completed": 1, "results": [{"feature": 1}], "undone": 1, "rolled_back": true, "discarded": true,
@@ -9492,7 +9602,7 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     let (b, body, is_error) = recorded_batch(Ok(failed), json!({"dry_run": true, "commands": steps}));
     assert!(is_error, "{body}");
     assert_eq!((&body["dry_run"], &body["rolled_back"], &body["applied"]), (&json!(true), &json!(true), &json!([])), "{body}");
-    assert_eq!(b.calls[2].1, forget);
+    assert_eq!(b.calls[3].1, forget);
 
     // An app from before `discard`: no `discarded`, the checkpoint is restored.
     let plain = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
@@ -9500,7 +9610,7 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     assert!(!is_error, "{body}");
     assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
     assert_eq!(batch_params(&b)["discard"], true);
-    assert_eq!(b.calls[2].1, restore);
+    assert_eq!(b.calls[3].1, restore);
 
     // `expect` and `report` read the simulated design after the batch: no `discard`.
     let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "expect": {"bodies": 0}}));
@@ -9511,6 +9621,37 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     // Nor a batch that is no dry run.
     let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
     assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+}
+
+/// #45157: every dry run says so to the app, which then keeps none of the library picks its steps
+/// make: a batch the client reads the changed design after, the steps of one sent one by one, and
+/// a script's. The same calls without `dry_run` are ordinary edits.
+#[test]
+fn every_dry_run_tells_the_app_that_its_steps_are_one() {
+    solidcraft_engine_app::install();
+    let assign = json!({"bodies": ["Block"], "entry": "solidcraft.builtin/material-steel"});
+    let steps = json!([{"command": "material.assign", "params": assign}]);
+    let whole = json!({"completed": 1, "results": [{}], "undone": 0});
+    let said = |b: &Recorder, method: &str| -> Vec<Value> {
+        let assigns = |p: &Value| method == "engine.batch" || p["command"] == "material.assign";
+        b.calls.iter().filter(|(m, p)| m == method && assigns(p)).map(|(_, p)| p["dry_run"].clone()).collect()
+    };
+    for dry in [true, false] {
+        let want = [if dry { json!(true) } else { Value::Null }];
+        for read in [json!({"report": true}), json!({"expect": {"bodies": 0}})] {
+            let mut args = json!({"dry_run": dry, "commands": steps});
+            args.as_object_mut().unwrap().extend(read.as_object().unwrap().clone());
+            let (b, _, _) = recorded_batch(Ok(whole.clone()), args);
+            assert_eq!(said(&b, "engine.batch"), want, "{read}: {:?}", b.calls);
+        }
+        let (b, _, _) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"dry_run": dry, "commands": steps}));
+        assert_eq!(said(&b, "engine.execute"), want, "one by one: {:?}", b.calls);
+
+        let mut b = Recorder { calls: Vec::new(), batch: Ok(whole.clone()) };
+        let source = format!("material.assign({assign})");
+        crate::tools::call_tool(&mut b, "run_script", &json!({"source": source, "dry_run": dry, "deltas": false}));
+        assert_eq!(said(&b, "engine.execute"), want, "a script: {:?}", b.calls);
+    }
 }
 
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
@@ -13644,8 +13785,16 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
                 || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
         })
         .collect();
-    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
-    {
+    for id in [
+        "drawing.export",
+        "drawing.print",
+        "drawing.template.save",
+        "drawing.save_file",
+        "frame.export_cope_dxf",
+        "render.start",
+        "file.save",
+        "weld.library.delete",
+    ] {
         assert!(writers.contains(&id), "{id} is not seen as writing a file");
     }
     let mut s = server();
@@ -14087,6 +14236,352 @@ fn check_parameters_keeps_what_someone_else_made_meanwhile() {
             assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
         }
     }
+}
+
+/// What the person at the window does once a certain command has run, in [`two_designs`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Person {
+    /// Shows design B.
+    Turns,
+    /// Closes design A, which leaves B in front.
+    Closes,
+    /// Nothing: B is in front from the start, and the client names A.
+    Watches,
+    /// Saves design A, which the client names by its title, under another name.
+    Renames,
+}
+
+/// An app with two open designs, neither saved. `tabs[0]` is A, with the parameter `w` and a box;
+/// `tabs[1]` is B, with a checkpoint of its own, a box made after it and a step to redo.
+struct TwoDesigns {
+    tabs: Vec<Headless>,
+    front: usize,
+    closed: bool,
+    /// What A is called.
+    title: &'static str,
+}
+
+/// Everything a call that goes back must leave as it was: the design, its checkpoints, and what
+/// Undo and Redo hold.
+fn all_of(h: &Headless) -> (String, Vec<u64>, usize, usize) {
+    (h.session.doc.to_json(), h.session.checkpoints().collect(), h.session.undo.len(), h.session.redo.len())
+}
+
+fn names_in(h: &Headless) -> Vec<String> {
+    h.session.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+/// [`TwoDesigns`] behind a control port, where `person` acts right after command `at`. With
+/// `same_revision` both designs say one revision, whatever changes in them.
+fn two_designs(at: &'static str, person: Person, same_revision: bool) -> (String, std::sync::Arc<std::sync::Mutex<TwoDesigns>>) {
+    use crate::Backend;
+    use std::sync::{Arc, Mutex};
+    solidcraft_engine_app::install();
+    let (mut a, mut b) = (app_session(), app_session());
+    let boxed = |name: &str| json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name});
+    a.execute("parameters.change", &json!({"name": "w", "expression": "10"})).unwrap();
+    a.execute("solid.box", &boxed("A")).unwrap();
+    b.execute("edit.checkpoint", &json!({})).unwrap();
+    b.execute("solid.box", &boxed("B")).unwrap();
+    b.execute("solid.box", &boxed("Undone")).unwrap();
+    b.execute("edit.undo", &json!({})).unwrap();
+    let front = usize::from(person == Person::Watches);
+    let app = Arc::new(Mutex::new(TwoDesigns { tabs: vec![Headless::new(a), Headless::new(b)], front, closed: false, title: "Mine" }));
+    let window = app.clone();
+    let (addr, _) = scripted_app(move |request| {
+        let (method, mut params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
+        let mut guard = window.lock().unwrap();
+        let app = &mut *guard;
+        let command = params["command"].as_str().unwrap_or("").to_owned();
+        let id = |app: &TwoDesigns, i: usize| app.tabs[i].session.document_id.clone();
+        if command == "document.list" {
+            let ids: Vec<Value> = (usize::from(app.closed)..2).map(|i| json!({"document_id": id(app, i)})).collect();
+            return json!({"ok": true, "result": {"active_document_id": id(app, app.front), "documents": ids}});
+        }
+        if command == "document.activate" {
+            app.front = 1;
+            return json!({"ok": true, "result": {"document_id": id(app, 1)}});
+        }
+        let on = match params.as_object_mut().and_then(|p| p.remove("document")) {
+            Some(named) => (usize::from(app.closed)..2).find(|i| named == json!(id(app, *i)) || *i == 0 && named == app.title),
+            None => Some(app.front),
+        };
+        let Some(on) = on else {
+            return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
+        };
+        if same_revision && let Some(p) = params["params"].as_object_mut() {
+            // Always the revision the design is at.
+            p.remove("expected_revision");
+        }
+        let h = &mut app.tabs[on];
+        let before = h.session.design_revision();
+        let res = match method {
+            "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
+            _ => h.call(method, params),
+        };
+        let after = h.session.design_revision();
+        let mut reply = match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        if method == "engine.execute" {
+            reply["revisions"] = if same_revision { json!({"before": 5, "after": 5}) } else { json!({"before": before, "after": after}) };
+        }
+        if command == at {
+            app.closed |= person == Person::Closes;
+            if person == Person::Renames {
+                app.title = "Theirs";
+            }
+            app.front = 1;
+        }
+        reply
+    });
+    (addr, app)
+}
+
+/// A server bridged to [`two_designs`].
+fn server_of(addr: &str) -> Server {
+    let remote = crate::Remote::connect_with_token(addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote)).with_options(crate::Options { core_tools: false, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    s
+}
+
+fn cylinder_line(name: &str) -> String {
+    format!(r#"solid.cylinder({{diameter: 4, height: 9, operation: "new", body_name: "{name}"}});"#)
+}
+
+fn cylinder_step(name: &str) -> Value {
+    json!({"command": "solid.cylinder", "params": {"diameter": 4, "height": 9, "operation": "new", "body_name": name}})
+}
+
+/// #42039: a script or batch that names no `document` keeps to the design it began on when the
+/// person turns to another tab meanwhile. Its later steps and its way back went to the design shown
+/// by then, which lost what was made since its own checkpoint of the same number.
+#[test]
+fn a_call_goes_back_in_its_own_design_after_a_tab_change() {
+    let two = format!("{}\n{}", cylinder_line("First"), cylinder_line("Second"));
+    let steps = [cylinder_step("First"), cylinder_step("Second")];
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let calls = [
+        ("run_script", json!({"source": cylinder_line("First"), "dry_run": true})),
+        ("run_script", json!({"source": two, "dry_run": true})),
+        ("run_script", json!({"source": format!("{two}\nthrow new Error('stop');")})),
+        ("batch", json!({"commands": steps, "dry_run": true, "expect": {"bodies": 3}})),
+        ("batch", json!({"commands": [steps[0], steps[1], bad]})),
+    ];
+    for (person, same_revision) in [(Person::Turns, false), (Person::Turns, true), (Person::Watches, false)] {
+        for (name, args) in &calls {
+            let (addr, app) = two_designs("solid.cylinder", person, same_revision);
+            let mut s = server_of(&addr);
+            let (before, id) = {
+                let app = app.lock().unwrap();
+                ((all_of(&app.tabs[0]), all_of(&app.tabs[1])), app.tabs[0].session.document_id.clone())
+            };
+            let mut args = args.clone();
+            if person == Person::Watches {
+                args["document"] = json!(id);
+            }
+            let body = tool_body(&raw_tool(&mut s, name, args.clone()));
+            let app = app.lock().unwrap();
+            assert_eq!(app.front, 1);
+            assert_eq!(body["rolled_back"], true, "{person:?} {same_revision} {name} {args}: {body}");
+            assert!((all_of(&app.tabs[0]), all_of(&app.tabs[1])) == before, "{person:?} {same_revision} {name} {args}: {body}");
+        }
+    }
+
+    // One that goes through leaves all its steps in the design it began on.
+    for (name, args) in [("run_script", json!({"source": two})), ("batch", json!({"commands": steps}))] {
+        let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
+        assert_eq!(names_in(&app.tabs[1]), ["B"], "{reply}");
+    }
+
+    // What it expects is measured there too, with a delta for each step or without.
+    for args in [
+        json!({"commands": steps, "expect": {"bodies": 3}}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "delta": true}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "rollback": false}),
+    ] {
+        let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+        let reply = raw_tool(&mut server_of(&addr), "batch", args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(names_in(&app.lock().unwrap().tabs[0]), ["A", "First", "Second"], "{reply}");
+    }
+
+    // The checkpoint round a batch is taken and dropped there as well: B has one with its number.
+    let (addr, app) = two_designs("solid.cylinder", Person::Turns, true);
+    let before = all_of(&app.lock().unwrap().tabs[1]);
+    let held = app.lock().unwrap().tabs[0].session.checkpoints().collect::<Vec<_>>();
+    let opts = crate::Options { conjure: true, core_tools: false, ..Default::default() };
+    let reply = raw_tool(&mut server_of(&addr).with_options(opts), "batch", json!({"commands": steps, "screenshot": false}));
+    {
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
+        assert_eq!(app.tabs[0].session.checkpoints().collect::<Vec<_>>(), held, "{reply}");
+        assert!(all_of(&app.tabs[1]) == before, "{reply}");
+    }
+
+    // A batch that shows another tab itself goes on there.
+    let (addr, app) = two_designs("never", Person::Turns, false);
+    let other = app.lock().unwrap().tabs[1].session.document_id.clone();
+    let turns = json!([steps[0], {"command": "document.activate", "params": {"document_id": other}}, steps[1]]);
+    let reply = raw_tool(&mut server_of(&addr), "batch", json!({"commands": turns, "rollback": false}));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let app = app.lock().unwrap();
+    assert_eq!(names_in(&app.tabs[0]), ["A", "First"], "{reply}");
+    assert_eq!(names_in(&app.tabs[1]), ["B", "Second"], "{reply}");
+}
+
+/// Two tabs with copies of one file have one id, which the app looks up as the first of them: a call
+/// made with the second in front still goes there.
+#[test]
+fn a_script_or_batch_stays_in_the_copy_shown_of_a_file_open_twice() {
+    let copies = || {
+        let (addr, app) = two_designs("never", Person::Watches, false);
+        {
+            let mut app = app.lock().unwrap();
+            app.tabs[1].session.document_id = app.tabs[0].session.document_id.clone();
+        }
+        (addr, app)
+    };
+    for (name, args) in [("run_script", json!({"source": cylinder_line("First")})), ("batch", json!({"commands": [cylinder_step("First")]}))] {
+        let (addr, app) = copies();
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A"], "{reply}");
+        assert_eq!(names_in(&app.tabs[1]), ["B", "First"], "{reply}");
+    }
+
+    // A dry run leaves both as they were either way: what it measured says which one it ran in.
+    let measured = format!("{}\ninspect.measure({{}});", cylinder_line("First"));
+    let steps = json!([cylinder_step("First"), {"command": "inspect.measure", "params": {}}]);
+    for (name, args) in [("run_script", json!({"source": measured, "dry_run": true})), ("batch", json!({"commands": steps, "dry_run": true}))] {
+        let (addr, app) = copies();
+        let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+        let before = states(&app.lock().unwrap());
+        let body = tool_body(&raw_tool(&mut server_of(&addr), name, args));
+        assert_eq!(body["rolled_back"], true, "{name}: {body}");
+        assert!(states(&app.lock().unwrap()) == before, "{name}: {body}");
+        let said = body.to_string();
+        assert!(said.contains(r#""name":"B""#) && !said.contains(r#""name":"A""#), "{name}: {body}");
+    }
+}
+
+/// #42039, for the tools that try something and put the design back on their own.
+#[test]
+fn a_check_or_export_goes_back_in_its_own_design_after_a_tab_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("part.step");
+    let calls = [
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}})),
+        ("cross_section", "inspect.section", json!({"plane": "XY", "at": 2})),
+        ("finalize_part", "solid.move", json!({"path": part.to_string_lossy(), "canonical_pose": true})),
+    ];
+    for (name, at, mut args) in calls.iter().cloned().chain(calls.iter().cloned().map(|(name, _, args)| (name, "never", args))) {
+        // The second time B is in front from the start, and the call names A.
+        let person = if at == "never" { Person::Watches } else { Person::Turns };
+        let (addr, app) = two_designs(at, person, false);
+        if person == Person::Watches {
+            args["document"] = json!(app.lock().unwrap().tabs[0].session.document_id);
+        }
+        let mut s = server_of(&addr);
+        let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+        let before = states(&app.lock().unwrap());
+        let reply = raw_tool(&mut s, name, args);
+        let app = app.lock().unwrap();
+        assert_eq!(app.front, 1, "{name}: the person turned to the other tab: {reply}");
+        assert!(states(&app) == before, "{name} {person:?}: {reply}");
+        assert!(!reply.to_string().contains("did not restore"), "{name} {person:?}: {reply}");
+        if name == "check_parameters" {
+            let body = tool_body(&reply);
+            assert_eq!(body["restored"], true, "{body}");
+            assert_eq!(body["measure"]["bodies"][0]["name"], "A", "it measures the design it tried the value in: {body}");
+        }
+    }
+}
+
+/// #42039: with its design closed meanwhile, a call touches no other one, and says so.
+#[test]
+fn a_call_whose_design_was_closed_leaves_the_others_alone() {
+    let calls = [
+        ("run_script", "solid.cylinder", json!({"source": cylinder_line("First"), "dry_run": true}), "rollback_refused"),
+        ("run_script", "solid.cylinder", json!({"source": format!("{}\n{}", cylinder_line("First"), cylinder_line("Second"))}), "rollback_refused"),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First"), cylinder_step("Second")]}), "rollback_refused"),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First")], "dry_run": true}), "restore_error"),
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}}), "restore_error"),
+    ];
+    for (name, at, args, why) in calls {
+        let (addr, app) = two_designs(at, Person::Closes, false);
+        let mut s = server_of(&addr);
+        let before = all_of(&app.lock().unwrap().tabs[1]);
+        let reply = raw_tool(&mut s, name, args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let body = tool_body(&reply);
+        assert!(body[why].as_str().is_some_and(|w| w.contains("was closed")), "{name}: {body}");
+        let done = if name == "check_parameters" { "restored" } else { "rolled_back" };
+        assert_eq!(body[done], false, "{name}: {body}");
+        let app = app.lock().unwrap();
+        assert!(app.closed && all_of(&app.tabs[1]) == before, "{name}: {body}");
+    }
+}
+
+/// A design that the client named by its title and that someone saves under another name meanwhile is
+/// still open, with what was tried in it: the reply warns of that and does not call it closed.
+#[test]
+fn a_design_saved_under_another_name_meanwhile_is_not_called_closed() {
+    let calls = [
+        ("run_script", "solid.cylinder", json!({"source": cylinder_line("First"), "dry_run": true})),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First")], "dry_run": true})),
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}})),
+    ];
+    for (name, at, mut args) in calls {
+        let (addr, app) = two_designs(at, Person::Renames, false);
+        args["document"] = json!("Mine");
+        let before = all_of(&app.lock().unwrap().tabs[1]);
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert!(!reply.to_string().contains("was closed"), "{name}: {reply}");
+        let body = tool_body(&reply);
+        let done = if name == "check_parameters" { "restored" } else { "rolled_back" };
+        assert_eq!(body[done], false, "{name}: {body}");
+        if name != "run_script" {
+            assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("no open design matches")), "{name}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("STILL HOLD")), "{name}: {body}");
+        }
+        assert!(all_of(&app.lock().unwrap().tabs[1]) == before, "{name}: {body}");
+    }
+}
+
+/// #42039: a script cancelled after the person turned to another tab goes back in its own design.
+#[test]
+fn a_cancelled_script_goes_back_in_its_own_design_after_a_tab_change() {
+    use std::io::{BufRead, Write};
+    let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+    let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+    let before = states(&app.lock().unwrap());
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || server_of(&addr).serve(std::io::BufReader::new(stdin), stdout).unwrap());
+    let source = format!("{}\nwhile (true) {{}}", cylinder_line("First"));
+    let call = json!({"name": "run_script", "arguments": {"source": source}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": call})).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.lock().unwrap().front == 0 {
+        assert!(std::time::Instant::now() < until, "the cylinder was never made");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}})).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(from_server).read_line(&mut line).unwrap();
+    drop(to_server);
+    server_thread.join().unwrap();
+    let body = tool_body(&serde_json::from_str(&line).unwrap());
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+    assert!(states(&app.lock().unwrap()) == before, "{body}");
 }
 
 /// The revisions come with the replies: nothing more is asked of the app. A script that goes

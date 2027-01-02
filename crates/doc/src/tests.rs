@@ -109,6 +109,8 @@ mod weld_tests {
                     contour: None,
                     gap_mm: None,
                     angle_deg: None,
+                    fillet: None,
+                    groove_depth_mm: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -118,6 +120,8 @@ mod weld_tests {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
+            tests: Vec::new(),
         }
     }
     #[test]
@@ -138,7 +142,7 @@ mod weld_tests {
         let mut doc = Document::new("Placed");
         doc.welds.push(record());
         assert!(!serde_json::to_string(&doc).unwrap().contains("symbol_place"));
-        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3) });
+        doc.welds[0].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.0, 25.0, -3.5]), along: Some(0.3), with: None });
         let text = serde_json::to_string(&doc).unwrap();
         assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
         assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
@@ -163,7 +167,7 @@ mod weld_tests {
         let mut doc = Document::new("Converted");
         doc.welds.push(record());
         assert!(!serde_json::to_string(&doc).unwrap().contains("weld_bodies"));
-        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43 });
+        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43, touched: ["Plate".to_string()].into() });
         let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert_eq!(back.weld_bodies, doc.weld_bodies);
     }
@@ -333,16 +337,50 @@ mod weld_tests {
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.side = "other".into())).is_none());
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.weld_type = "butt".into())).is_none());
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.picks.clear())).is_none());
+        // W34: a weld over a contact area is the one between its two parts, whichever faces were clicked
+        let touching = |faces: [usize; 2], other: &str| WeldSettings {
+            weld_type: "interface".into(),
+            size: Default::default(),
+            picks: [("area".into(), vec![pick("Bar1", faces[0], [0.0; 3]), pick(other, faces[1], [0.0; 3])])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        touching([0, 1], "Bar2").validate().unwrap();
+        let there = vec![crate::weld::WeldRecord { settings: touching([0, 1], "Bar2"), ..doc.welds[0].clone() }];
+        assert!(place_taken(&there, &touching([4, 2], "Bar2")).is_some());
+        assert!(place_taken(&there, &touching([0, 1], "Bar3")).is_none());
+        // on "the other side", left in the settings by the type before: the same weld
+        let far = WeldSettings { side: "other".into(), ..touching([0, 1], "Bar2") };
+        assert!(place_taken(&there, &far).is_some());
+        let both = WeldSettings { both_sides: true, ..touching([0, 1], "Bar2") };
+        assert!(both.validate().is_err());
         // two From/Tos: clearance c = d − (a + b) below zero overlaps; end to end (c = 0) is free
         doc.welds[0].settings.extent = Some([0.0, 20.0]);
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([10.0, 30.0]))).is_some());
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([20.0, 40.0]))).is_none());
+        // W680: 0 to 20.0 and on for 24.1 only meet, though c comes out at -4e-15, not 0; 0.01 mm back they overlap
+        doc.welds[0].settings.extent = Some([0.0, 20.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([20.0, 24.1]))).is_none());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([19.99, 24.1]))).is_some());
         // a From/To is saved as [start, length]: 0 to 50 mm and 60 to 90 mm are apart; 100 to 110
         // and 105 to 305 overlap (read as [start, end], the first came out at -20 and the second +5)
         doc.welds[0].settings.extent = Some([0.0, 50.0]);
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([60.0, 30.0]))).is_none());
         doc.welds[0].settings.extent = Some([100.0, 10.0]);
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([105.0, 200.0]))).is_some());
+        // the same faces, each time with the part welded to there: at another bearer it is another weld (W728); one that does
+        // not say which (an older design) may be there
+        doc.welds[0].settings.extent = None;
+        let at = |part: &'static str| {
+            fillet(7.0, &|s| {
+                for p in s.picks.values_mut().flatten() {
+                    p.from_edges = Some(crate::weld::FromEdges { beside: Some(part.into()), ..Default::default() });
+                }
+            })
+        };
+        assert!(place_taken(&doc.welds, &at("Near")).is_some());
+        doc.welds[0].settings = at("Near");
+        assert!(place_taken(&doc.welds, &at("Near")).is_some());
+        assert!(place_taken(&doc.welds, &at("Far")).is_none());
         // spots on one face at two points are two spots
         let spot = |x: f64| {
             let mut s = WeldSettings { weld_type: "spot".into(), ..WeldSettings::default() };
@@ -361,6 +399,15 @@ mod weld_tests {
         doc.welds[0].settings = plug(0.0);
         assert!(place_taken(&doc.welds, &plug(0.0)).is_some());
         assert!(place_taken(&doc.welds, &plug(24.0)).is_none());
+        // studs clicked at two places on one plate are two studs (w831)
+        let stud = |x: f64| {
+            let mut s = WeldSettings { weld_type: "stud".into(), ..WeldSettings::default() };
+            s.picks.insert("ring".into(), vec![pick("Top", 0, [x, 0.0, 18.0])]);
+            s
+        };
+        doc.welds[0].settings = stud(0.0);
+        assert!(place_taken(&doc.welds, &stud(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &stud(24.0)).is_none());
     }
     #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
@@ -380,6 +427,7 @@ mod weld_tests {
             ("reference_plane", "0"),
             ("face", "unknown"),
             ("symbol_standard", "jis"),
+            ("finishing", "G"),
             ("groove", "double_v"),
             ("penetration", "unknown"),
             ("root", "unknown"),
@@ -490,7 +538,9 @@ mod weld_tests {
         ] {
             assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
         }
-        assert!(WeldSettings { sections: vec![moved.clone()], ..Default::default() }.validate().is_err(), "no row");
+        for section in [&moved, &skipped] {
+            assert!(WeldSettings { sections: vec![section.clone()], ..Default::default() }.validate().is_err(), "no row");
+        }
         // pg2-4: a tack's or a spot's are the ones left out, with no row
         for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
             let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();
@@ -584,6 +634,20 @@ lines"
         set_label(&mut welds, 7, None).unwrap();
         assert_eq!(welds[0].name(), "W12");
         assert!(set_number(&mut welds, 99, 50).is_err());
+        // as typed: W<n>, w<n> or the digits are the number, other words a label, nothing the number again
+        let mut typed = welds.clone();
+        for (name, shown, number) in
+            [("W8", "W8", 8), ("Rib left", "Rib left", 8), ("", "W8", 8), (" w9 ", "W9", 9), ("Rib", "Rib", 9), ("10", "W10", 10), ("W", "W", 10)]
+        {
+            crate::weld::rename(&mut typed, 7, name).unwrap();
+            assert_eq!((typed[0].name().as_str(), typed[0].number), (shown, number), "{name:?}");
+        }
+        for (name, why) in [("W3", "another weld has the number W3 already"), ("W0", "W1 to W1000000"), ("W99999999999", "W1 to W1000000")] {
+            let told = crate::weld::rename(&mut typed, 7, name).unwrap_err();
+            assert!(told.contains(why), "{name}: {told}");
+        }
+        assert!(crate::weld::rename(&mut typed, 3, "W").unwrap_err().contains("another weld (W10) is called \"W\" already"));
+        assert!(crate::weld::rename(&mut typed, 3, "W10").unwrap_err().contains("(it is shown as \"W\")"));
         let mut doc = Document::new("Welds");
         doc.welds = welds;
         doc.welds[1].label = Some("Root".into());
@@ -618,6 +682,517 @@ lines"
         let mut value = serde_json::to_value(&doc).unwrap();
         value["welds"] = serde_json::json!([record(), record()]);
         assert!(crate::format::read(&value.to_string()).is_err());
+    }
+
+    /// Each weld type with the least it is saved with (W575).
+    const PLAIN: [(&str, &str); 9] = [
+        ("fillet", r#"{"size":{"a":3}}"#),
+        ("butt", r#"{"size":{"h":1}}"#),
+        ("edge", r#"{"size":{"w":4}}"#),
+        ("plug", r#"{"size":{"h":1}}"#),
+        ("spot", r#"{"size":{"d":5}}"#),
+        ("seam", r#"{"size":{"w":6}}"#),
+        ("stud", r#"{"size":{"d":8}}"#),
+        ("surfacing", r#"{"size":{"t":3}}"#),
+        ("tack", r#"{"size":{"l":5,"e":40}}"#),
+    ];
+    /// Settings a weld of any type is saved with, none of them the default.
+    const ON_EVERY_TYPE: &[&str] = &[
+        r#"{"symbol_standard":"iso2553_2019_b"}"#,
+        r#"{"symbol_standard":"aws_a2_4_2020"}"#,
+        r#"{"symbol_standard":"jis_z_3021_2016"}"#,
+        r#"{"symbol_standard":"gb_t_324_2008"}"#,
+        r#"{"three_sides":true}"#,
+        r#"{"finishing":"polishing"}"#,
+        r#"{"face":"standard"}"#,
+        r#"{"face":"flat"}"#,
+        r#"{"face":"concave"}"#,
+        r#"{"side":"other"}"#,
+        r#"{"ends":"tapered"}"#,
+        r#"{"ends":"rounded","last_end":"square"}"#,
+        r#"{"process":"522+131-D"}"#,
+        r#"{"position":"PK"}"#,
+        r#"{"quality":"ISO 13919-1-D"}"#,
+        r#"{"wps":"WPS-017 rev 2"}"#,
+        r#"{"tail_text":"Naht \"A\", 溶接"}"#,
+        r#"{"filler":"ISO 14341-A G 42 4 M21 3Si1"}"#,
+        r#"{"ndt":{"methods":{"RT":0.1,"VT":100},"note":"to ISO 17640"}}"#,
+        r#"{"treatment":{"preheat":"min 100 °C","pwht":"580 °C 2 h","low_hydrogen":true}}"#,
+        r#"{"plain_texture":true}"#,
+        r#"{"bead_colour":[0,128,255]}"#,
+        r#"{"density":7850.1}"#,
+        r#"{"overlap":0.3333333333333333}"#,
+        r#"{"tolerances":{"gap":0.1}}"#,
+        r#"{"symbol_look":{"colour":[200,30,30],"line_width":0.7,"font":{"named":"Arial"},"font_size":18.5,"tail_lines":true}}"#,
+        r#"{"symbol_look":{"jogged":true}}"#,
+        r#"{"symbol_by_hand":{"arrow_side":{"size":null,"length_mm":25.4},"other_side":{"sign":"spot"},"all_round":true,"field":false,"tail":null}}"#,
+        r#"{"stretch":[0.1,0.7000000000000001]}"#,
+        r#"{"contact":[1,3]}"#,
+        r#"{"extent":[5.1,20.2]}"#,
+        r#"{"spans":{"count":3,"length_mm":8.466666666666667,"pitch_mm":25.4}}"#,
+        r#"{"spans":{"count":3,"length_mm":10,"pitch_mm":30},"sections":[{"number":2,"start":31.7,"length":9.9,"ends":"rounded","last_end":"tapered"},{"number":3,"skip":true}]}"#,
+        r#"{"both_sides":true}"#,
+        r#"{"both_sides":true,"staggered":true,"spans":{"count":3,"length_mm":10,"pitch_mm":30}}"#,
+        r#"{"both_sides":true,"other_side":{"weld_type":"fillet","size":{"z":4.2},"size_by_leg":true,"face":"flat","blend_toes":true}}"#,
+        r#"{"both_sides":true,"spans":{"count":3,"length_mm":10,"pitch_mm":30},"other_side":{"weld_type":"fillet","size":{"a":4},"spans":null}}"#,
+        r#"{"both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":4},"spans":{"count":2,"length_mm":15,"pitch_mm":60}}}"#,
+        r#"{"tangent_chain":true}"#,
+        r#"{"sheet_picked":true}"#,
+        r#"{"sharp_mitre":true}"#,
+        r#"{"wrap_corners":true}"#,
+        r#"{"corners":"mitred"}"#,
+        r#"{"corners":"rounded"}"#,
+        r#"{"corners":"wrapped","corners_at":[{"at":[1.1,-2.2,3.3],"corners":"mitred"}]}"#,
+        r#"{"corner_sides":["inside","","outside","middle"]}"#,
+        r#"{"merge_crossing":false}"#,
+        r#"{"different_halves":true}"#,
+        r#"{"field_weld":true}"#,
+        r#"{"all_around":true}"#,
+        r#"{"all_around_kept_off":true}"#,
+        r#"{"passes_shown":true}"#,
+        r#"{"pass_height":2.5}"#,
+        r#"{"passes_vertical":true}"#,
+        r#"{"penetration_shown":true}"#,
+        r#"{"blend_toes":true}"#,
+        r#"{"size_by_leg":true}"#,
+        r#"{"spots_grouped":true}"#,
+        r#"{"symbol_standard":"gost_2_312_72","joint_standard":"ГОСТ 5264-80","weld_code":"Т1"}"#,
+        r#"{"spot_look":"ball"}"#,
+        r#"{"spot_look":"marks_ball"}"#,
+        r#"{"spot_look":"marks_pin"}"#,
+        r#"{"spot_look":"pin"}"#,
+        r#"{"spot_look":"dent"}"#,
+        r#"{"root_gap":0}"#,
+        r#"{"picks":{"line":[{"edge":[1.1,2.2,3.3],"body":"Web","index":7,"name":"F1:+x|F1:+z"}],"start":[{"face":[0,0,1],"body":"Base","index":2}]}}"#,
+        r#"{"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4,"name":"F2:+z","from_edges":{"edges":["F1:+x","F1:+y"],"inward":[3.5,7.25]}}]}}"#,
+        r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Web","index":7,"from_edges":{"inward":[10.5,89.5],"at":[1,2,3],"on":"F1:+x","beside":"Base"}}]}}"#,
+        r#"{"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4,"from_edges":{"edges":["F1:+x","F1:+y"],"inward":[3.5,7],"lengths":[40,60],"at":[1,2,3]}}]}}"#,
+        r#"{"picks":{"line":[{"face":[1,2,3],"body":"Top","index":4,"from_edges":{"at":[1,2,3],"beside":"Base","away":30.5}}]}}"#,
+        r#"{"picks":{"line":[{"face":[1,2,3],"body":"Top","index":4,"from_edges":{"at":[1,2,3],"beside":"Base","away":30.5,"long":60.5}}]}}"#,
+        r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Post","index":4,"from_edges":{"at":[1,2,3],"round":[{"edge":"F1:side|F1:end","axis":[[0,0,3],[0,0,4]]}]}}]}}"#,
+        r#"{"picks":{"start":[{"face":[1,2,3],"body":"Post","index":4,"from_edges":{"at":[1,2,3],"round":[{"edge":"F1:side|F1:end","axis":[[0,0,3],[0,0,4]]},{"edge":"F1:side|F1:start","axis":[[0,0,0],[0,0,1]]}]}}]}}"#,
+        r#"{"picks":{"point":[{"point":[1,2,3],"from_edges":{"at":[4,5,6],"part":"Web","on":"F1:+x|F1:+y|F1:+z"}}]}}"#,
+        r#"{"picks":{"point":[{"point":[1,2,3],"from_edges":{"edges":["F1:+x","F1:+y"],"inward":[0,70],"lengths":[100,40],"at":[4,5,6],"part":"Web","on":"F1:+z"}}]}}"#,
+        r#"{"picks":{"point":[{"point":[1,2,3],"from_edges":{"at":[4,5,6],"part":"Web","on":"F1:+z","sketch":{"sketch":7,"point":"p1","at":[1,2,3]}}}]}}"#,
+        r#"{"picks":{"point":[{"point":[1,2,3],"from_edges":{"sketch":{"sketch":7,"point":"w1:0","at":[1,2,3]}}}]}}"#,
+        r#"{"corners_at":[{"at":[1,2,3],"corners":"mitred"}],"corners_from":[{"at":[4,5,6],"part":"Web","on":"F1:+x|F1:+y|F1:+z"}]}"#,
+        r#"{"picks":{"point":[{"point":[0.1,0.2,0.3]}],"hole":[{"body":"Top","index":0}],"ring":[{"edge":[1,2,3],"body":"Tube","index":1}],"groove":[{"body":"A","index":3}]}}"#,
+    ];
+    /// Settings of one type, none of them the default.
+    const OF_ONE_TYPE: &[(&str, &str)] = &[
+        ("fillet", r#"{"size":{"z":6},"size_by_leg":true}"#),
+        ("fillet", r#"{"size":{"z1":4.4,"z2":6.6}}"#),
+        ("fillet", r#"{"size":{"a":3,"s":5.5}}"#),
+        ("fillet", r#"{"size":{"a":3,"h":0.5,"h2":0.7},"different_halves":true,"face2":"concave"}"#),
+        ("fillet", r#"{"both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":4,"h":0.5,"h2":0.7},"face2":"concave"}}"#),
+        ("fillet", r#"{"passes":[1,2]}"#),
+        ("fillet", r#"{"path":{"sketch":7,"curves":["c1","c2"]},"angle":60.5,"flip_up":true}"#),
+        ("fillet", r#"{"path":{"sketch":7,"contours":[["c1","c2"],["c3"]]}}"#),
+        ("butt", r#"{"groove":"square"}"#),
+        ("butt", r#"{"groove":"bevel"}"#),
+        ("butt", r#"{"groove":"u"}"#),
+        ("butt", r#"{"groove":"j"}"#),
+        ("butt", r#"{"groove":"y"}"#),
+        ("butt", r#"{"groove":"hy"}"#),
+        ("butt", r#"{"groove":"x"}"#),
+        ("butt", r#"{"groove":"k"}"#),
+        ("butt", r#"{"groove":"uu"}"#),
+        ("butt", r#"{"groove":"jj"}"#),
+        ("butt", r#"{"groove":"flare_bevel"}"#),
+        ("butt", r#"{"groove":"flare_v"}"#),
+        ("butt", r#"{"penetration":"partial","size":{"h":1,"s":4.4}}"#),
+        ("butt", r#"{"root":"melt_through"}"#),
+        ("butt", r#"{"root":"melt_through","root_height":2.2}"#),
+        ("butt", r#"{"root":"backing_run"}"#),
+        ("butt", r#"{"root":"backing_removable"}"#),
+        ("butt", r#"{"root":"backing_permanent","picks":{"backing":[{"face":[0,-8,60],"body":"Strip","index":3}]}}"#),
+        ("butt", r#"{"add_fillet":true,"size":{"h":1,"a":4}}"#),
+        ("butt", r#"{"size":{"h":1,"w":5.5}}"#),
+        ("butt", r#"{"passes":[1,2,3],"passes_shown":true}"#),
+        ("butt", r#"{"path":{"sketch":7,"curves":["c1"]},"groove":"u","size":{"t":20},"angle":12,"root_gap":2.2,"root_face":0,"root_radius":5.5}"#),
+        ("edge", r#"{"size":{}}"#),
+        ("edge", r#"{"size":{"w":4,"h":1.1,"c":0.5,"s":2.2}}"#),
+        ("edge", r#"{"passes":[1,1]}"#),
+        ("plug", r#"{"size":{}}"#),
+        ("plug", r#"{"penetration":"partial","size":{"h":1,"s":5.5}}"#),
+        ("plug", r#"{"size":{"e":30.3}}"#),
+        ("plug", r#"{"passes":[2]}"#),
+        ("spot", r#"{"size":{"d":5,"e":30.3}}"#),
+        ("spot", r#"{"picks":{"point":[{"point":[1,2,3],"source":{"id":"SP001","system":"BIW"}},{"point":[4,5,6]}]}}"#),
+        ("spot", r#"{"sections":[{"number":2,"skip":true}]}"#),
+        ("spot", r#"{"process":"23","projection":{"shape":"long","length":10.5,"angle":30}}"#),
+        ("spot", r#"{"process":"23","projection":{"shape":"ring","inner":2.2}}"#),
+        ("seam", r#"{"size":{"w":6,"l":40.4,"s":2.2}}"#),
+        ("seam", r#"{"nugget_depth":0.3}"#),
+        ("seam", r#"{"process":"52","fusion_depth":1,"fusion_shape":"straight"}"#),
+        ("seam", r#"{"process":"22","seam_pitch":2.8}"#),
+        ("spot", r#"{"process":"141","fusion_depth":0.3,"fusion_shape":"tapered"}"#),
+        ("seam", r#"{"path":{"sketch":7,"curves":["c1"]},"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4}]}}"#),
+        ("stud", r#"{"size":{"d":8,"e":40.4}}"#),
+        ("surfacing", r#"{"size":{"t":3,"w":8.8,"n":4}}"#),
+        ("surfacing", r#"{"size":{"t":3},"smooth_edges":"square"}"#),
+        ("surfacing", r#"{"size":{"t":3,"w":8},"picks":{"start":[{"edge":[1,2,3],"body":"Web","index":1}]}}"#),
+        ("surfacing", r#"{"path":{"sketch":7,"contours":[["c1"]]},"passes":[3]}"#),
+        ("surfacing", r#"{"path":{"sketch":7,"contours":[["c1"]]},"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4}]}}"#),
+        ("tack", r#"{"tack_mode":"count","size":{"l":5,"n":4}}"#),
+        ("tack", r#"{"tack_mode":"points","size":{"l":5},"picks":{"point":[{"point":[1,2,3]}]}}"#),
+        ("tack", r#"{"tack_mode":"points","size":{"l":5},"path":{"sketch":7},"picks":{"point":[{"point":[1,2,3]}]}}"#),
+        ("tack", r#"{"sections":[{"number":2,"skip":true}]}"#),
+    ];
+    /// The record of a weld of `weld_type` with `set` in its settings, as a design file gives it, read and checked.
+    fn read_weld(id: u64, weld_type: &str, set: &str) -> std::result::Result<crate::weld::WeldRecord, String> {
+        let mut settings = serde_json::json!({ "weld_type": weld_type });
+        let plain = PLAIN.iter().find(|(name, _)| *name == weld_type).map_or("{}", |(_, plain)| *plain);
+        for text in [plain, set] {
+            let given: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).map_err(|e| format!("{text}: {e}"))?;
+            settings.as_object_mut().unwrap().extend(given);
+        }
+        serde_json::from_value(serde_json::json!({ "id": id, "number": id, "settings": settings })).map_err(|e| e.to_string())
+    }
+    /// W575: every setting of every weld type saved, opened and saved again without a change, in a mm and in an inch design:
+    /// one design holds a weld for each. A setting that reads back as the type's plain weld was lost on the way.
+    #[test]
+    fn every_setting_of_every_weld_type_is_saved_and_read_back_w575() {
+        let mut wrong = Vec::new();
+        let mut welds: Vec<crate::weld::WeldRecord> = Vec::new();
+        let mut names = Vec::new();
+        for (weld_type, _) in PLAIN {
+            let plain = read_weld(1, weld_type, "{}").unwrap();
+            let own = OF_ONE_TYPE.iter().filter(|(of, _)| *of == weld_type).map(|(_, set)| *set);
+            for set in ON_EVERY_TYPE.iter().copied().chain(own) {
+                match read_weld(welds.len() as u64 + 1, weld_type, set) {
+                    Ok(weld) if weld.settings == plain.settings => wrong.push(format!("{weld_type} {set}: lost as it is read")),
+                    Ok(weld) => {
+                        let symbol = weld.settings.symbol().ok();
+                        welds.push(crate::weld::WeldRecord { symbol, ..weld });
+                        names.push(format!("{weld_type} {set}"));
+                    }
+                    Err(why) => wrong.push(format!("{weld_type} {set}: {why}")),
+                }
+            }
+        }
+        welds[0].label = Some("A-1".into());
+        welds[1].symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.4, 25.0, -3.5]), along: Some(0.3), with: None });
+        welds[2].suppressed = true;
+        welds[3].symbol_deleted = true;
+        for unit in ["mm", "in"] {
+            let mut doc = Document::new("Every setting");
+            (doc.units, doc.welds) = (unit.into(), welds.clone());
+            let opened = match crate::format::read(&serde_json::to_string(&doc).unwrap()) {
+                Ok(opened) => opened,
+                Err(why) => {
+                    wrong.push(format!("{unit}: {why}"));
+                    continue;
+                }
+            };
+            if opened.units != unit || opened.welds.len() != welds.len() {
+                wrong.push(format!("{unit}: opened in {} with {} of {} welds", opened.units, opened.welds.len(), welds.len()));
+            }
+            for ((name, was), now) in names.iter().zip(&welds).zip(&opened.welds) {
+                if now != was || serde_json::to_string(now).unwrap() != serde_json::to_string(was).unwrap() {
+                    wrong.push(format!("{unit} {name}: {now:?}"));
+                }
+            }
+            let second = serde_json::to_string(&opened).unwrap();
+            let third = crate::format::read(&second).map(|again| serde_json::to_string(&again).unwrap());
+            if third.ok().as_ref() != Some(&second) {
+                wrong.push(format!("{unit}: saved again, the file is another"));
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong, {} welds:\n{}", wrong.len(), welds.len(), wrong.join("\n"));
+    }
+
+    /// Welds that together hold every field of the record with something in it (W575).
+    fn full_records() -> Vec<crate::weld::WeldRecord> {
+        let rows = [
+            (
+                "fillet",
+                r#"{"size":{"a":3,"h":0.5,"h2":0.7,"s":5},"different_halves":true,"face2":"flat","both_sides":true,"last_end":"rounded",
+                    "spans":{"count":3,"length_mm":10,"pitch_mm":30},"sections":[{"number":2,"start":31.7,"length":9.9,"ends":"rounded",
+                    "last_end":"tapered"},{"number":3,"other_side":true,"skip":true}],"corners":"wrapped","corners_at":[{"at":[1,2,3],
+                    "corners":"mitred"}],"other_side":{"weld_type":"fillet","size":{"a":4},"face2":"flat","blend_toes":true,"spans":{"count":2,"length_mm":15,
+                    "pitch_mm":60}},"passes":[1,2],"pass_height":2.5,"passes_vertical":true,"extent":[5,20],"stretch":[0.1,0.7],
+                    "contact":[1,3],"process":"135","position":"PB","quality":"ISO 5817-C","wps":"12","ndt":{"methods":{"VT":100},"note":"all"},
+                    "tail_text":"grind","joint_standard":"5264-80","weld_code":"T1","filler":"G 3Si1","treatment":{"preheat":"100 C","pwht":"580 C","low_hydrogen":true},
+                    "bead_colour":[0,128,255],"density":7850,"overlap":2,"tolerances":{"gap":0.1},"symbol_look":{"colour":[200,30,30],
+                    "line_width":0.7,"font":{"named":"Arial"},"font_size":18.5,"tail_lines":true},"picks":{"line":[{"edge":[1,2,3],
+                    "body":"Web","index":7,"name":"F1:+x"}],"area":[{"face":[1,2,3],"body":"Top","index":4,"from_edges":{"edges":["F1:+x",
+                    "F1:+y"],"inward":[3.5,7.25]}}]}}"#,
+            ),
+            (
+                "fillet",
+                r#"{"size":{"z1":4,"z2":6},"symbol_by_hand":{"arrow_side":{"sign":"single_v_butt","size":{"kind":"butt_penetration","mm":5},
+                    "length_mm":20,"count":4,"pitch_mm":50,"contour":"convex","gap_mm":2,"angle_deg":50},"other_side":{"sign":"fillet",
+                    "size":{"kind":"deep_penetration_throat","mm":{"total_mm":8,"nominal_mm":5}}},"all_round":false,"field":true,"tail":"site"}}"#,
+            ),
+            (
+                "butt",
+                r#"{"path":{"sketch":7,"curves":["c1"],"contours":[["c2"]]},"groove":"u","size":{"t":20,"h":1},"angle":12,"root_gap":2,
+                    "root_face":1,"root_radius":5,"root":"melt_through","root_height":2,"flip_up":true}"#,
+            ),
+            ("spot", r#"{"spots_apart":true,"picks":{"point":[{"point":[1,2,3],"source":{"id":"SP001","system":"BIW"}}]}}"#),
+            ("seam", r#"{"nugget_depth":0.3}"#),
+            ("surfacing", r#"{"size":{"t":3},"smooth_edges":"run_out"}"#),
+            ("spot", r#"{"process":"23","projection":{"shape":"long","length":10.5,"angle":30}}"#),
+            ("spot", r#"{"process":"23","projection":{"shape":"ring","inner":2}}"#),
+        ];
+        let mut welds: Vec<crate::weld::WeldRecord> =
+            (1..).zip(rows).map(|(id, (weld_type, set))| read_weld(id, weld_type, set).unwrap_or_else(|why| panic!("{set}: {why}"))).collect();
+        for weld in &mut welds {
+            weld.symbol = weld.settings.symbol().ok();
+            weld.symbol_place = Some(crate::weld_symbol_place::Placement { offset: Some([4.4, 25.0, -3.5]), along: Some(0.3), with: None });
+            (weld.label, weld.suppressed, weld.symbol_deleted) = (Some("A-1".into()), true, true);
+        }
+        welds
+    }
+    /// What the app does with a weld read from a file: its symbol, its row in the list, its words, saving it again. Why
+    /// that went wrong, a panic among it.
+    fn used(weld: &crate::weld::WeldRecord) -> std::result::Result<(), String> {
+        let all = std::panic::AssertUnwindSafe(|| -> std::result::Result<(), String> {
+            let s = &weld.settings;
+            if let Ok(symbol) = s.symbol() {
+                symbol.validate().map_err(|e| format!("its symbol: {e}"))?;
+            }
+            let shown = s.symbol_in_view(weld.symbol.as_ref(), &[], || [None; 2], 25.4);
+            let told = shown.and_then(|symbol| s.symbol_told(&symbol, 25.4));
+            let _ = (told, s.by_hand_refused(), s.as_built(&[], 25.4), s.notices_in_words(&[]), s.spot_row());
+            let text = serde_json::to_string(weld).map_err(|e| e.to_string())?;
+            let back: crate::weld::WeldRecord = serde_json::from_str(&text).map_err(|e| format!("saved again: {e}"))?;
+            if back == *weld { Ok(()) } else { Err("saved again it is another".to_owned()) }
+        });
+        std::panic::catch_unwind(all).unwrap_or_else(|_| Err("it panicked".into()))
+    }
+    /// Every value in `value`, by its JSON pointer.
+    fn places(value: &serde_json::Value, at: &str, out: &mut Vec<String>) {
+        out.push(at.to_owned());
+        match value {
+            serde_json::Value::Array(list) => list.iter().enumerate().for_each(|(n, v)| places(v, &format!("{at}/{n}"), out)),
+            serde_json::Value::Object(fields) => fields.iter().for_each(|(key, v)| places(v, &format!("{at}/{key}"), out)),
+            _ => {}
+        }
+    }
+    /// W575: a design file is hostile input. Every value of the weld record, one at a time, is made something else: a value of
+    /// another kind is refused, any other is refused or read, shown and saved again; every key misspelt is refused. (A list
+    /// given for an object, and null, may stand for what is left out; where null is saved, any kind may be.)
+    #[test]
+    fn every_field_of_a_weld_record_takes_hostile_values_without_a_panic_w575() {
+        use serde_json::{Value, json};
+        let kind = std::mem::discriminant::<Value>;
+        let hostile = [
+            json!(null),
+            json!(true),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(1e300),
+            json!(u64::MAX),
+            json!(""),
+            json!("a\nb\u{202e}\0"),
+            json!("x".repeat(5000)),
+            json!([]),
+            json!([[[]]]),
+            json!({}),
+            json!({"no_such_key": 1}),
+        ];
+        let (mut wrong, mut tried) = (Vec::new(), 0);
+        for weld in full_records() {
+            let whole = serde_json::to_value(&weld).unwrap();
+            let mut all = Vec::new();
+            places(&whole, "", &mut all);
+            for at in all {
+                let was = whole.pointer(&at).unwrap();
+                for value in &hostile {
+                    let mut bad = whole.clone();
+                    *bad.pointer_mut(&at).unwrap() = value.clone();
+                    tried += 1;
+                    let other = kind(value) != kind(was) && !value.is_null() && !was.is_null() && !(was.is_object() && value.is_array());
+                    let shown = value.to_string();
+                    let shown = shown.get(..30).unwrap_or(&shown);
+                    match serde_json::from_value::<crate::weld::WeldRecord>(bad) {
+                        Ok(_) if other => wrong.push(format!("{at} = {shown}: taken for {was}")),
+                        Ok(read) => wrong.extend(used(&read).err().map(|why| format!("{at} = {shown}: {why}"))),
+                        Err(_) => {}
+                    }
+                }
+                for key in was.as_object().into_iter().flat_map(|fields| fields.keys()) {
+                    let mut bad = whole.clone();
+                    let fields = bad.pointer_mut(&at).and_then(Value::as_object_mut).unwrap();
+                    let value = fields.remove(key).unwrap();
+                    fields.insert("no_such_key".into(), value);
+                    tried += 1;
+                    if serde_json::from_value::<crate::weld::WeldRecord>(bad).is_ok() {
+                        wrong.push(format!("{at}/{key} misspelt: taken"));
+                    }
+                }
+            }
+        }
+        assert!(tried > 2000, "{tried} tried");
+        assert!(wrong.is_empty(), "{} of {tried}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+    /// W575: the same for each setting there is, by the names serde gives, so a new one is tried as it comes: an object with a
+    /// key nobody knows, or lists in lists, is no setting's value. The welds beside a fillet are never read from a file.
+    #[test]
+    fn no_weld_setting_takes_a_value_of_no_kind_it_knows_w575() {
+        let unknown = serde_json::from_value::<crate::weld::WeldSettings>(serde_json::json!({"no_such_setting": 1})).unwrap_err().to_string();
+        // "unknown field `no_such_setting`, expected one of `weld_type`, ..."
+        let settings: Vec<&str> = unknown.split('`').skip(3).step_by(2).collect();
+        assert!(settings.len() > 60 && settings.contains(&"weld_type") && !settings.contains(&"over"), "{unknown}");
+        let mut wrong = Vec::new();
+        for name in settings.into_iter().chain(["over"]) {
+            for value in [serde_json::json!({"no_such_key": 1}), serde_json::json!([[[]]])] {
+                let mut record = serde_json::json!({"id": 1, "number": 1, "settings": {}});
+                record["settings"][name] = value;
+                if serde_json::from_value::<crate::weld::WeldRecord>(record.clone()).is_ok() {
+                    wrong.push(record.to_string());
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} taken:\n{}", wrong.len(), wrong.join("\n"));
+    }
+    /// W575: values of the right kind outside what each field may hold, refused as the design is read.
+    #[test]
+    fn weld_settings_out_of_range_are_refused_w575() {
+        let many = |n: usize, one: &str| vec![one; n].join(",");
+        let long = [
+            format!(r#"{{"tail_text":"{}"}}"#, "x".repeat(257)),
+            format!(r#"{{"wps":"{}"}}"#, "x".repeat(65)),
+            format!(r#"{{"joint_standard":"{}"}}"#, "x".repeat(65)),
+            format!(r#"{{"weld_code":"{}"}}"#, "x".repeat(65)),
+            format!(r#"{{"path":{{"sketch":7,"curves":["{}"]}}}}"#, "x".repeat(257)),
+            format!(r#"{{"path":{{"sketch":7,"curves":[{}]}}}}"#, many(1001, r#""c""#)),
+            format!(r#"{{"corners_at":[{}]}}"#, many(257, r#"{"at":[0,0,0],"corners":"mitred"}"#)),
+            format!(r#"{{"picks":{{"line":[{}]}}}}"#, many(257, r#"{"edge":[1,2,3],"body":"Web","index":1}"#)),
+            format!(r#"{{"picks":{{"line":[{{"edge":[1,2,3],"index":1,"body":"{}"}}]}}}}"#, "x".repeat(1025)),
+        ];
+        let rows = [
+            ("fillet", r#"{"angle":60}"#),
+            ("fillet", r#"{"flip_up":true}"#),
+            ("fillet", r#"{"root_face":1}"#),
+            ("fillet", r#"{"root_radius":5}"#),
+            ("fillet", r#"{"path":{"sketch":7}}"#),
+            ("fillet", r#"{"path":{"sketch":-7,"curves":["c1"]}}"#),
+            ("fillet", r#"{"path":{"sketch":7,"curves":[""]}}"#),
+            ("fillet", r#"{"path":{"sketch":7,"curves":["a\u0001"]}}"#),
+            ("fillet", r#"{"path":{"sketch":7,"contours":[[]]}}"#),
+            ("fillet", r#"{"path":{"sketch":7,"curves":["c1"]},"angle":0}"#),
+            ("fillet", r#"{"path":{"sketch":7,"curves":["c1"]},"angle":180}"#),
+            ("fillet", r#"{"path":{"sketch":7,"curves":["c1"]},"picks":{"line":[{"edge":[1,2,3],"body":"Web","index":1}]}}"#),
+            ("butt", r#"{"path":{"sketch":7,"curves":["c1"]},"size":{"t":10},"root_face":-1}"#),
+            ("butt", r#"{"path":{"sketch":7,"curves":["c1"]},"size":{"t":10},"root_radius":0}"#),
+            ("butt", r#"{"size":{"t":10}}"#),
+            ("butt", r#"{"root_gap":100001}"#),
+            ("butt", r#"{"root":"melt_through","root_height":0}"#),
+            ("surfacing", r#"{"size":{"t":3},"smooth_edges":"pointy"}"#),
+            ("surfacing", r#"{"path":{"sketch":7,"curves":["c1"]},"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4}]}}"#),
+            ("surfacing", r#"{"size":{"t":3},"picks":{"start":[{"edge":[1,2,3],"body":"Web","index":1}]}}"#),
+            ("butt", r#"{"penetration":"partial"}"#),
+            ("fillet", r#"{"size":{}}"#),
+            ("fillet", r#"{"size":{"a":100001}}"#),
+            ("fillet", r#"{"pass_height":0}"#),
+            ("fillet", r#"{"pass_height":100001}"#),
+            ("fillet", r#"{"stretch":[0.5,0.5]}"#),
+            ("fillet", r#"{"stretch":[0.6,0.4]}"#),
+            ("fillet", r#"{"stretch":[-0.1,0.5]}"#),
+            ("fillet", r#"{"stretch":[0,1.1]}"#),
+            ("fillet", r#"{"contact":[-1,2]}"#),
+            ("fillet", r#"{"density":0}"#),
+            ("fillet", r#"{"overlap":0}"#),
+            ("fillet", r#"{"corners":"round"}"#),
+            ("fillet", r#"{"corners_at":[{"at":[0,0,0],"corners":""}]}"#),
+            ("fillet", r#"{"nugget_depth":0.5}"#),
+            ("seam", r#"{"nugget_depth":1}"#),
+            ("seam", r#"{"projection":{"shape":"ring","inner":2}}"#),
+            ("spot", r#"{"projection":{"shape":"ring","inner":0}}"#),
+            ("spot", r#"{"projection":{"shape":"long","length":8,"angle":181}}"#),
+            ("spot", r#"{"projection":{"shape":"round"}}"#),
+            ("fillet", r#"{"fusion_depth":0.5}"#),
+            ("spot", r#"{"fusion_depth":0}"#),
+            ("seam", r#"{"fusion_depth":1.1}"#),
+            ("fillet", r#"{"fusion_shape":"straight"}"#),
+            ("spot", r#"{"fusion_shape":"round"}"#),
+            ("spot", r#"{"seam_pitch":3}"#),
+            ("seam", r#"{"seam_pitch":0}"#),
+            ("fillet", r#"{"bead_colour":[256,0,0]}"#),
+            ("fillet", r#"{"bead_colour":[0,0]}"#),
+            ("fillet", r#"{"extent":[100001,5]}"#),
+            ("fillet", r#"{"spans":{"count":2,"length_mm":10,"pitch_mm":20},"sections":[{"number":10001}]}"#),
+            ("fillet", r#"{"both_sides":true,"other_side":{"weld_type":"fillet","size":{"a":-1}}}"#),
+            ("fillet", r#"{"both_sides":true,"other_side":{"weld_type":"fillet","size":{}}}"#),
+            ("fillet", r#"{"both_sides":true,"other_side":{"weld_type":"fillet","spans":{"count":0,"length_mm":1,"pitch_mm":2}}}"#),
+            ("fillet", r#"{"both_sides":true,"other_side":{"weld_type":"plug","size":{"d":4}}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"face":[1,2,3],"body":"Web","index":1}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,1e9],"body":"Web","index":1}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Web","index":1000001}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"body":" ","index":1}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Web"}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Web","index":1,"name":""}]}}"#),
+            ("fillet", r#"{"picks":{"point":[{"point":[1,2,3],"body":"Web"}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"edge":[1,2,3],"body":"Web","index":1,"from_edges":{"edges":["a","b"],"inward":[1,2]}}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"face":[1,2,3],"body":"Web","index":1,"from_edges":{"edges":["a",""],"inward":[1,2]}}]}}"#),
+            ("fillet", r#"{"picks":{"line":[{"face":[1,2,3],"body":"Web","index":1,"from_edges":{"edges":["a","b"],"inward":[1,1e9]}}]}}"#),
+            ("fillet", r#"{"picks":{"start":[{"edge":[1,2,3],"body":"Web","index":1}]}}"#),
+            ("fillet", r#"{"symbol_look":{"font_size":3.9}}"#),
+            ("fillet", r#"{"symbol_look":{"font":{"named":""}}}"#),
+        ];
+        // (saved so by older versions, it opens and fills its hole; a new one must say how deep)
+        let plug = read_weld(1, "plug", r#"{"penetration":"partial"}"#).expect("a saved plug with no depth opens");
+        assert!(plug.settings.validate_new().is_err());
+        let mut wrong = Vec::new();
+        for (weld_type, set) in rows.into_iter().chain(long.iter().map(|set| ("fillet", set.as_str()))) {
+            if read_weld(1, weld_type, set).is_ok() {
+                wrong.push(format!("{weld_type} {}", set.get(..120).unwrap_or(set)));
+            }
+        }
+        for (at, value) in [
+            ("id", serde_json::json!((1_u64 << 52) + 1)),
+            ("number", serde_json::json!(1_000_001)),
+            ("label", serde_json::json!("W12")),
+            ("label", serde_json::json!(" A")),
+            ("symbol_place", serde_json::json!({"offset": [1e7, 0, 0]})),
+            ("symbol", serde_json::json!({"arrow_side": null, "other_side": null, "all_round": false, "field": false, "tail": null})),
+        ] {
+            let mut bad = serde_json::json!({"id": 1, "number": 1, "settings": {}});
+            bad[at] = value;
+            if serde_json::from_value::<crate::weld::WeldRecord>(bad.clone()).is_ok() {
+                wrong.push(bad.to_string());
+            }
+        }
+        assert!(wrong.is_empty(), "{} taken:\n{}", wrong.len(), wrong.join("\n"));
+    }
+    /// W575: weld data cut off anywhere is an error, the record alone and the whole design; one letter changed is refused, or
+    /// read, shown and saved again.
+    #[test]
+    fn weld_data_cut_off_or_damaged_never_panics_w575() {
+        let mut wrong = Vec::new();
+        let welds = full_records();
+        for weld in &welds {
+            let text = serde_json::to_string(weld).unwrap();
+            for (at, _) in text.char_indices() {
+                if serde_json::from_str::<crate::weld::WeldRecord>(&text[..at]).is_ok() {
+                    wrong.push(format!("weld {} cut at {at}: read", weld.id));
+                }
+            }
+            for (at, was) in text.char_indices().step_by(3) {
+                for letter in ["9", "\"", "-"] {
+                    let changed = [&text[..at], letter, &text[at + was.len_utf8()..]].concat();
+                    if let Ok(read) = serde_json::from_str::<crate::weld::WeldRecord>(&changed) {
+                        wrong.extend(used(&read).err().map(|why| format!("weld {} with {letter} at {at}: {why}", weld.id)));
+                    }
+                }
+            }
+        }
+        let mut doc = Document::new("Cut off");
+        doc.welds = vec![welds[0].clone()];
+        let text = serde_json::to_string(&doc).unwrap();
+        for (at, _) in text.char_indices().step_by(11) {
+            let part = &text[..at];
+            match std::panic::catch_unwind(|| crate::format::read(part).is_ok()) {
+                Ok(false) => {}
+                Ok(true) => wrong.push(format!("the design cut at {at}: read")),
+                Err(_) => wrong.push(format!("the design cut at {at}: it panicked")),
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]
@@ -740,7 +1315,7 @@ lines"
         let iso = plain.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
         assert!(iso.silent > 1.34 && iso.silent < 1.35, "{}", iso.silent);
         let aws = WeldSettings { symbol_standard: "aws_a2_4_2020".into(), ..Default::default() };
-        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 1.6);
+        assert_eq!(aws.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap().silent, 2.0);
         let mine = WeldSettings { tolerances: [("gap".into(), 0.5)].into_iter().collect(), ..Default::default() };
         mine.validate().unwrap();
         let band = mine.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::C).unwrap();
@@ -779,6 +1354,7 @@ fn boundary_fill_classifies_cells_on_exact_surfaces() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::NewBody,
                 remove_tools: true,
             },
@@ -825,6 +1401,28 @@ fn saved_section_attachment_survives_an_older_writers_name_based_round_trip() {
     fields.compare(&file, &legacy, "newer_file_feature", &[]);
     assert!(fields.restore_into(&mut legacy).is_empty());
     assert_eq!(serde_json::from_value::<SavedSection>(legacy["saved_sections"][0].clone()).unwrap(), saved);
+}
+
+/// Which cell a point picked saves with the fill, and a fill saved without it reads and saves as it did.
+#[test]
+fn boundary_fill_cell_sides_save_and_a_fill_without_them_saves_as_before() {
+    let old = serde_json::json!({"type": "boundary_fill", "tools": ["A", "B"], "cells": [[0.0, 0.0, 5.0]]});
+    let mut kind: FeatureKind = serde_json::from_value(old).unwrap();
+    assert!(serde_json::to_value(&kind).unwrap().get("cell_sides").is_none());
+    let FeatureKind::BoundaryFill { cell_sides, .. } = &mut kind else { panic!("Boundary Fill") };
+    assert!(cell_sides.is_empty());
+    let cell = FillCell {
+        at: Position(Vec3::new(0.0, 0.0, 5.0)),
+        inside: vec![BodyName("A".into())],
+        outside: vec![BodyName("B".into())],
+        toward: vec![Dir(Vec3::Z)],
+    };
+    cell_sides.push(cell.clone());
+    let saved = serde_json::to_value(&kind).unwrap();
+    let at = serde_json::json!([{"at": [0.0, 0.0, 5.0], "inside": ["A"], "outside": ["B"], "toward": [[0.0, 0.0, 1.0]]}]);
+    assert_eq!(saved["cell_sides"], at);
+    let FeatureKind::BoundaryFill { cell_sides, .. } = serde_json::from_value(saved).unwrap() else { panic!("Boundary Fill") };
+    assert_eq!(cell_sides, [cell]);
 }
 
 /// A design saved before Boundary Fill took planes has none, and one without planes saves as it did.
@@ -2192,6 +2790,7 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
                 tool_features: Vec::new(),
                 planes: Vec::new(),
                 cells: vec![Position(Vec3::new(0.0, 0.0, 5.0))],
+                cell_sides: Vec::new(),
                 operation: Operation::Cut,
                 remove_tools: true,
             },
@@ -4660,24 +5259,38 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     // A moved copy of what a suppressed feature makes, with no evaluation to tell its bodies.
     let mut doc = Document::new("moved copy of a feature's bodies");
     let made = mirror(&mut doc, "A", "B");
-    let kind = FeatureKind::Move {
+    let shift = |features: &[u64], copy: bool| FeatureKind::Move {
         bodies: Vec::new(),
-        body_features: vec![FeatureId(made)],
+        body_features: features.iter().map(|id| FeatureId(*id)).collect(),
         translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
         rotate_axis: None,
         rotate_about: None,
         origin: None,
         angle: None,
-        copy: true,
+        copy,
         carry: Vec::new(),
         leave: Vec::new(),
         follows_bodies: None,
         copy_frames: Vec::new(),
     };
-    let moved = doc.add_feature(kind, None).unwrap();
+    let moved = doc.add_feature(shift(&[made], true), None).unwrap();
     doc.feature_mut(moved).unwrap().body_names = vec!["C".into()];
     doc.feature_mut(made).unwrap().suppressed = true;
     assert_eq!(recolour(&mut doc, "A", &blue), ["B", "C"]);
+
+    // `C` was copied from `A`, moved, while the Remove of `A` and what makes `B` were off. With `B` on and the Moves
+    // off, that Remove would leave `B` as the only body to copy: `B` is not taken for the original.
+    let mut doc = Document::new("a Remove that was off");
+    let (a, b) = (mirror(&mut doc, "S", "A"), mirror(&mut doc, "T", "B"));
+    let gone = doc.add_feature(FeatureKind::Remove { bodies: vec!["A".into()], body_features: Vec::new() }, None).unwrap();
+    let both = doc.add_feature(shift(&[a, b], false), None).unwrap();
+    let copied = doc.add_feature(shift(&[both], true), None).unwrap();
+    doc.feature_mut(copied).unwrap().body_names = vec!["C".into()];
+    for off in [gone, both, copied] {
+        doc.feature_mut(off).unwrap().suppressed = true;
+    }
+    assert!(recolour(&mut doc, "B", &blue).is_empty(), "{:?}", doc.appearances.bodies);
+    assert!(!doc.appearances.bodies.contains_key("C"));
 }
 
 #[test]
@@ -7583,6 +8196,17 @@ fn a_surface_tool_face_is_a_pick_on_its_own_body() {
             vec![tool],
             [Some("T"), None],
         ),
+        // The reference face of an Angle extension comes first, on the body that is extended (#35407).
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "face": [1, 2, 3], "up_to": {"face": at}}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "1 mm", "face": [1, 2, 3]}),
+            vec![face],
+            [Some("B"), None],
+        ),
         (
             serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
             vec![face, tool],
@@ -8313,14 +8937,37 @@ fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
     let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
     let motion = rigid(Vec3::new(2.0, 4.0, -6.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 2.0, 3.0), 0.9);
     for (index, at) in [(0, inner_at), (1, inner_at), (2, outer_at)] {
-        let (frame, carried) = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
-        assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "move {index} carries the part where the step puts it");
+        let step_frame = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let carried = step_frame.carried(&path).unwrap();
+            assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "{path:?} is carried where the step puts it");
+        }
+        let frame = step_frame.frame;
         let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
         let mut edited = moves.clone();
         edited[index] = step(moves[index].occurrence, moves[index].space, mat_mul(&in_frame, &moves[index].eval_delta(&vals).unwrap()));
         assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
     }
     assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+
+    // The outer move first: a world move of the inner part is replayed on top of it, a local one
+    // goes along with it. The frame for the inner part's path takes the motion either way.
+    for later in [
+        vec![moves[1].clone()],
+        vec![moves[0].clone()],
+        vec![moves[1].clone(), step(outer_id, MoveSpace::World, rigid(Vec3::new(3.0, 0.0, 1.0), Vec3::ZERO, Vec3::Y, 0.5))],
+    ] {
+        let mut moves = vec![moves[2].clone()];
+        moves.extend(later);
+        let step_frame = doc.captured_move_frame(&vals, &moves, 0).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let frame = step_frame.frame_at(&path).unwrap();
+            let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+            let mut edited = moves.clone();
+            edited[0] = step(outer_id, MoveSpace::Local, mat_mul(&in_frame, &moves[0].eval_delta(&vals).unwrap()));
+            assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "{path:?} takes the motion");
+        }
+    }
 }
 
 #[test]
@@ -10648,6 +11295,79 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert!(all_bad_model.saved(&all_bad).is_none());
 }
 
+/// #37085: a saved model without room for every state opens by evaluating only the features whose
+/// state it left out, also after a failing feature. The failure it kept stands, and so do the
+/// features after it: they were all rebuilt, so one failing feature cost a large design its whole
+/// saved model at every open.
+#[test]
+fn a_saved_failure_does_not_rebuild_the_features_after_it_when_another_state_was_left_out() {
+    let failing = |doc: &mut Document, component: u64, name: &str| {
+        let kind =
+            serde_json::json!({"type": "box", "corner": [50.0, 0.0, 0.0], "length": "0", "width": "10", "height": "10", "operation": "new_body"});
+        add_in(doc, component, name, kind);
+        doc.find_feature(name).unwrap().id
+    };
+    let mut doc = Document::new("Failure in a thinned cache");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    boxed(&mut doc, part, "First", 0.0, &["FirstBody"]);
+    boxed(&mut doc, 0, "Second", 100.0, &["SecondBody"]);
+    let broken = failing(&mut doc, 0, "Broken");
+    boxed(&mut doc, part, "Third", 200.0, &["ThirdBody"]);
+    let broken_later = failing(&mut doc, part, "BrokenLater");
+    boxed(&mut doc, 0, "Fourth", 300.0, &["FourthBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("saved model");
+    let without = |at: usize, keys: &[&str]| {
+        let mut thinned = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let record = thinned.records["features"][at].as_object_mut().unwrap();
+        for key in keys {
+            record.remove(*key).unwrap();
+        }
+        thinned
+    };
+    for (at, f) in doc.features.iter().enumerate() {
+        // A failure left out whole is how a refusal that lists its faces is saved.
+        let failed = f.id == broken || f.id == broken_later;
+        let thinned = without(at, if failed { &["state", "error"] } else { &["state"] });
+        let mut opened = Model::adopt(&doc, &thinned).unwrap();
+        assert_eq!(opened.last_recomputed, 1, "only `{}` was left out", f.name);
+        for id in [broken, broken_later] {
+            assert_eq!(opened.result(id).unwrap().error, model.result(id).unwrap().error, "without `{}`", f.name);
+        }
+        same_as_opened(&opened, &doc, &format!("opened without the state of `{}`", f.name));
+        opened.evaluate(&doc);
+        assert_eq!(opened.last_recomputed, 0, "the next evaluation finds every result, without `{}`", f.name);
+    }
+}
+
+/// A failure taken from a saved model that left another state out still follows the names its
+/// error quotes: renaming the component it names evaluates the feature again (#37085).
+#[test]
+fn a_saved_failure_naming_a_component_follows_its_rename_after_a_thinned_open() {
+    let mut doc = Document::new("Renamed after opening");
+    let plate = doc.add_component(Some("OldName"), 0).unwrap();
+    let cutter = doc.add_component(Some("Cutter"), 0).unwrap();
+    boxed(&mut doc, plate, "Plate", 0.0, &["PlateBody"]);
+    // Its component has no body, so the refusal names the component of the body it overlaps.
+    let kind = serde_json::json!({"type": "box", "corner": [2.0, 2.0, 0.0], "length": "4", "width": "4", "height": "10", "operation": "cut"});
+    add_in(&mut doc, cutter, "MissCut", kind);
+    let cut = doc.find_feature("MissCut").unwrap().id;
+    boxed(&mut doc, 0, "After", 100.0, &["AfterBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = |m: &Model| m.result(cut).unwrap().error.clone().unwrap_or_default();
+    assert!(error(&model).contains("OldName"), "{}", error(&model));
+    let mut thinned = model.saved(&doc).expect("saved model");
+    thinned.records["features"][0].as_object_mut().unwrap().remove("state");
+    let mut opened = Model::adopt(&doc, &thinned).unwrap();
+    assert_eq!((opened.last_recomputed, error(&opened)), (1, error(&model)));
+    doc.components.iter_mut().find(|c| c.id == plate).unwrap().name = "NewName".into();
+    opened.evaluate(&doc);
+    assert!(error(&opened).contains("NewName"), "{}", error(&opened));
+    same_as_opened(&opened, &doc, "renamed after opening");
+}
+
 /// The vertices of the only body of `doc`, sorted, as exact boundary points.
 fn box_vertices(doc: &Document) -> Vec<[f64; 3]> {
     let mut model = Model::new();
@@ -11544,6 +12264,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             fillet: None,
             draft: None,
             pull: None,
+            thickness_at: Default::default(),
             flip: false,
             web: false,
             growth: None,
@@ -11610,6 +12331,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 fillet: None,
                 draft: None,
                 pull: None,
+                thickness_at: Default::default(),
                 flip: false,
                 web: false,
                 growth: None,
@@ -11653,6 +12375,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 fillet: None,
                 draft: None,
                 pull: None,
+                thickness_at: Default::default(),
                 flip: false,
                 web: true,
                 growth: None,
@@ -11693,6 +12416,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 fillet: None,
                 draft: None,
                 pull: None,
+                thickness_at: Default::default(),
                 flip: false,
                 web: false,
                 growth: None,

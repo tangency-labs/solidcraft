@@ -1,1 +1,0 @@
-boolean: a solid joined to a surface it stands on keeps the wall between them whichever way the surface faces (#11296)

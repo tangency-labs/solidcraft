@@ -1,0 +1,1 @@
+make: a ruled surface off an edge that uses only part of its spline (an imported edge may) is as long as the edge, instead of the whole spline
