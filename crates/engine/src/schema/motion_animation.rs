@@ -28,7 +28,7 @@ use super::check::whole;
 use super::motion_analysis::StudyStop;
 use super::motion_play::UnmovedJoint;
 use super::types::not_blank_pattern;
-use solidcraft_viewport::Camera;
+use solidcraft_viewport::{Camera, ViewFrame};
 
 /// The most frames of one animation. The handler (`cmd/motion_animation.rs`) uses these limits
 /// too, so the schema, the strict check and the handler cannot disagree.
@@ -45,7 +45,7 @@ pub(crate) const MAX_GIF_PIXELS: usize = 1 << 30;
 /// about 500 frames of 1920 × 1080.
 pub(crate) const MAX_PNG_PIXELS: usize = 1 << 30;
 /// The camera fields `camera` may set: those of `ui.camera`'s reply.
-pub(crate) const CAMERA_FIELDS: [&str; 7] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up"];
+const CAMERA_FIELDS: [&str; 8] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "frame"];
 /// The handler's message for a camera that isn't finite or is out of range.
 const BAD_CAMERA: &str = "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians";
 
@@ -234,8 +234,15 @@ impl ExportAnimationParams {
             return Err("transparent background requires a PNG directory or .apng file".into());
         }
         let motion = motion(o)?;
-        let camera = o.get("camera").map(camera_fields).transpose()?;
-        let camera_keys = o.get("camera_keys").map(parse_camera_keys).transpose()?;
+        let (camera, frame) = match o.get("camera") {
+            Some(given) => {
+                let fields = given.as_object().ok_or("`camera` must be an object, such as ui.camera's reply")?;
+                let cam = apply_camera_fields(Camera::default(), fields)?;
+                (Some(fields.clone()), fields.contains_key("frame").then_some(cam.frame))
+            }
+            None => (None, None),
+        };
+        let camera_keys = o.get("camera_keys").map(|keys| parse_camera_keys(keys, frame)).transpose()?;
         let max = MAX_FRAMES.min(if format == OutputFormat::Gif { MAX_GIF_PIXELS } else { MAX_PNG_PIXELS } / (width as usize * height as usize));
         let samples = match o.get("samples") {
             None => None,
@@ -342,16 +349,10 @@ fn joint_value(v: &Value) -> Result<Value, String> {
     }
 }
 
-/// `camera`: an object of `ui.camera`'s fields, read as the handler reads it, on the default
-/// camera instead of the session's (each check is on the fields given).
-fn camera_fields(given: &Value) -> Result<Map<String, Value>, String> {
-    let fields = given.as_object().ok_or("`camera` must be an object, such as ui.camera's reply")?;
-    validate_camera_map(fields)?;
-    Ok(fields.clone())
-}
-
-fn validate_camera_map(fields: &Map<String, Value>) -> Result<(), String> {
-    let mut v = serde_json::to_value(Camera::default()).map_err(|e| e.to_string())?;
+/// Read partial cameras the same way in the contract and at export. Omitted fields inherit
+/// the base camera, while an explicit null frame restores the up axis.
+pub(crate) fn apply_camera_fields(base: Camera, fields: &Map<String, Value>) -> Result<Camera, String> {
+    let mut v = serde_json::to_value(base).map_err(|e| e.to_string())?;
     for (k, x) in fields {
         if !CAMERA_FIELDS.contains(&k.as_str()) {
             return Err(format!("unknown camera field `{k}` (it takes {})", CAMERA_FIELDS.join(", ")));
@@ -360,16 +361,23 @@ fn validate_camera_map(fields: &Map<String, Value>) -> Result<(), String> {
             o.insert(k.clone(), x.clone());
         }
     }
-    let cam: Camera = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
+    // Camera deserialization tolerates damaged saved frames. Command input must reject them.
+    solidcraft_viewport::stated_frame(&v)?;
+    let mut cam: Camera = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 || !(0.0..3.0).contains(&cam.fov) {
         return Err(BAD_CAMERA.into());
     }
-    Ok(())
+    // Straight up or down keeps a heading, as ui.camera does.
+    let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
+    cam.pitch = cam.pitch.clamp(-lim, lim);
+    Ok(cam)
 }
 
 /// `camera_keys`: 2..=1000 keyframes with strictly increasing `at` in `0..=1`, optional `easing`,
 /// and any subset of [`CAMERA_FIELDS`]. `yaw` is not wrapped so multi-turn orbits work smoothly.
-pub(crate) fn parse_camera_keys(given: &Value) -> Result<Vec<CameraKeySpec>, String> {
+/// Only the contract can lack a base frame (outer None). An explicit null is a known frame
+/// choice, just like a custom front. The handler always supplies the resolved base.
+pub(crate) fn parse_camera_keys(given: &Value, mut frame: Option<Option<ViewFrame>>) -> Result<Vec<CameraKeySpec>, String> {
     let items = given
         .as_array()
         .filter(|a| (2..=MAX_FRAMES).contains(&a.len()))
@@ -399,7 +407,11 @@ pub(crate) fn parse_camera_keys(given: &Value) -> Result<Vec<CameraKeySpec>, Str
             }
             fields.insert(k.clone(), v.clone());
         }
-        validate_camera_map(&fields)?;
+        let key = apply_camera_fields(Camera::default(), &fields)?;
+        // Angles interpolate in one frame. Without a design frame, up can still change at a key.
+        if fields.contains_key("frame") && *frame.get_or_insert(key.frame) != key.frame {
+            return Err(format!("`camera_keys[{i}].frame` must match the base camera's frame"));
+        }
         out.push(CameraKeySpec { at, easing, fields });
     }
     Ok(out)
@@ -443,7 +455,7 @@ impl JsonSchema for ExportAnimationParams {
                 "minItems": 3,
                 "maxItems": 3
             },
-            "yaw": {"description": "Turn about the up axis; 0 looks along +Y, from the front.", "type": "number"},
+            "yaw": {"description": "Turn about the up axis. Zero looks from the front of the camera frame.", "type": "number"},
             "pitch": {
                 "description": "Elevation of the eye above the ground plane.",
                 "type": "number",
@@ -463,7 +475,16 @@ impl JsonSchema for ExportAnimationParams {
                 "minimum": 0,
                 "exclusiveMaximum": 3
             },
-            "up": {"description": "The world's up axis.", "enum": ["z", "y"]}
+            "up": {"description": "The world's up axis when there is no design frame.", "enum": ["z", "y"]},
+            "frame": {
+                "description": "The frame for the angles: front and top are perpendicular principal world axes. Null uses the up axis. Omit to inherit.",
+                "type": ["object", "null"],
+                "properties": {
+                    "front": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "top": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+                },
+                "required": ["front", "top"]
+            }
         });
         let mut camera_key_props = camera_field_props.as_value().as_object().cloned().unwrap_or_default();
         camera_key_props.insert(
@@ -584,7 +605,7 @@ impl JsonSchema for ExportAnimationParams {
                     "description": format!(
                         "Keyframed camera track across the clip (2…{MAX_FRAMES} keyframes with strictly increasing `at` in 0…1). \
                          Can animate alone or alongside `study`, `joint`, or `view`. `yaw` is interpolated without wrapping mod 2π \
-                         so full turntable orbits work cleanly. Omitted camera fields fall back to the resolved base camera."
+                         so full turntable orbits work cleanly. Omitted camera fields fall back to the resolved base camera. Every key must use its frame."
                     ),
                     "type": "array",
                     "minItems": 2,

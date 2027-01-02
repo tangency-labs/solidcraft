@@ -2356,6 +2356,59 @@ fn an_animation_is_drawn_from_the_camera_given() {
 }
 
 #[test]
+fn export_animation_keeps_the_captured_front_and_rejects_mixed_frames() {
+    use solidcraft_viewport::{Camera, Captured, UpAxis, ViewFrame};
+    use std::sync::{Arc, Mutex};
+
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("camera_frame");
+    let path = dir.join("apart.gif");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record: Box<crate::capture::Renderer> = Box::new({
+        let seen = seen.clone();
+        move |_, cam, w, h| {
+            seen.lock().unwrap().push(*cam);
+            Ok(crate::capture::Picture { rgba: vec![200; (w * h * 4) as usize], renderer: "cpu" })
+        }
+    });
+    let front = ViewFrame::new(-Vec3::X, Vec3::Z).unwrap();
+    let custom = Camera { frame: Some(front), yaw: 0.0, pitch: 0.0, ..Camera::default() };
+    let mut p = json!({"view":"Apart", "path":path.to_string_lossy(), "samples":3, "width":16, "height":16, "camera":Captured(custom)});
+    let export = |s: &Session, p: &Value| {
+        super::animation::export_with(s, p, Some(&*record)).unwrap();
+        let cams = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(cams.len(), 3);
+        cams
+    };
+    assert!(export(&s, &p).iter().all(|c| c.back() == -Vec3::X));
+
+    // The session supplies the frame to a partial camera, which supplies it to omitted keys.
+    s.camera = Some(custom);
+    p["camera"] = json!({"pitch": 0});
+    p["camera_keys"] = json!([{"at": 0}, {"at": 1, "yaw": 1.0, "frame": front}]);
+    let cams = export(&s, &p);
+    assert!(cams.iter().all(|c| c.frame == Some(front)));
+    assert_eq!(cams[1].yaw, 0.5);
+
+    // A capture from a Y-up design without a custom front explicitly clears the session frame.
+    p["camera"] = json!(Captured(Camera { frame: None, up: UpAxis::Y, ..custom }));
+    p["camera_keys"] = json!([{"at": 0}, {"at": 1, "frame": null}]);
+    assert!(export(&s, &p).iter().all(|c| c.frame.is_none() && c.back() == Vec3::Z));
+
+    let saved = std::fs::read(&path).unwrap();
+    p["camera"] = json!({});
+    for other in [Value::Null, json!({"front": [1, 0, 0], "top": [0, 0, 1]})] {
+        p["camera_keys"][1]["frame"] = other;
+        let error = super::animation::export_with(&s, &p, Some(&*record)).unwrap_err();
+        assert!(error.to_string().contains("camera_keys[1].frame"), "{error}");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let mut s = rail();
     run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));

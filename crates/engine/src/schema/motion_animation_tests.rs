@@ -160,6 +160,10 @@ fn strict_keeps_todays_errors() {
         camera(json!({"target": [1, 2]})),
         camera(json!({"yaw": "a"})),
         camera(json!({"up": "x"})),
+        camera(json!({"frame": {"front": [-1, 0, 0], "top": [1, 0, 0]}})),
+        camera(json!({"frame": {"front": [-1, 0.01, 0], "top": [0, 0, 1]}})),
+        json!({"path": gif, "camera_keys": [{"at": 0}, {"at": 1, "frame": {}}]}),
+        json!({"path": gif, "camera": {"frame": null}, "camera_keys": [{"at": 0}, {"at": 1, "frame": {"front": [-1, 0, 0], "top": [0, 0, 1]}}]}),
         camera(json!({"distance": -1})),
         camera(json!({"distance": 1e300})),
         camera(json!({"pitch": 4})),
@@ -208,6 +212,7 @@ fn strict_keeps_todays_errors() {
 fn the_check_takes_what_the_schema_allows() {
     let schema = input_schema_for::<ExportAnimationParams>();
     let schema = schema.as_value();
+    let frame = json!({"front": [-1, 0, 0], "top": [0, 0, 1]});
     let full_camera = json!({"target": [0, 0, 0], "yaw": 1, "pitch": -1.5, "roll": 0.2, "distance": 100, "fov": 0.5, "up": "y"});
     for (p, takes) in [
         (json!({"path": "a.gif", "study": "Push"}), true),
@@ -215,6 +220,10 @@ fn the_check_takes_what_the_schema_allows() {
         (json!({"path": "a.gif", "joint": "Rail", "from": 0, "to": "10 mm", "index": 0}), true),
         (json!({"path": "a.gif", "view": "Apart", "back": true, "samples": 81}), true),
         (json!({"path": "a.gif", "study": "Push", "camera": full_camera}), true),
+        (json!({"path": "a.gif", "view": "Apart", "camera": {"frame": null}}), true),
+        (json!({"path": "a.gif", "camera": {"frame": frame}, "camera_keys": [{"at": 0}, {"at": 1, "frame": frame}]}), true),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0, "frame": null}, {"at": 1}]}), true),
+        (json!({"path": "a.gif", "camera_keys": [{"at": 0}, {"at": 1, "frame": "front"}]}), false),
         (json!({"path": "a.gif", "study": "Push", "camera": {}}), true),
         (json!({"path": "a.gif", "study": "Push", "background": "dark"}), true),
         (json!({"path": "a.apng", "study": "Push", "background": "transparent"}), true),
@@ -275,6 +284,27 @@ fn the_check_takes_what_the_schema_allows() {
     // JSON Schema 2020-12 "type": "integer" also accepts whole-number floats like 12.0 (while `conforms` checks serde int kinds).
     let whole_float_bg = json!({"path": "a.gif", "study": "Push", "background": [12.0, 34, 56]});
     assert!(crate::schema::issues(CMD, &whole_float_bg).is_empty());
+}
+
+#[test]
+fn camera_frames_are_checked_before_the_session_is_known() {
+    let front = json!({"front": [-1, 0, 0], "top": [0, 0, 1]});
+    let other = json!({"front": [1, 0, 0], "top": [0, 0, 1]});
+    let mut p = json!({"path": "a.gif", "camera_keys": [{"at": 0}, {"at": 1, "frame": front}]});
+    // A session with this front can supply the missing base. An explicit null cannot.
+    assert!(crate::schema::issues(CMD, &p).is_empty());
+    p["camera_keys"][0]["frame"] = other;
+    assert!(!crate::schema::issues(CMD, &p).is_empty());
+    p["camera_keys"][0]["frame"] = front;
+    p["camera"] = json!({"frame": null});
+    assert!(!crate::schema::issues(CMD, &p).is_empty());
+
+    for bad in [json!({"front": [-1, 0, 0], "top": [1, 0, 0]}), json!({"front": [-1, 0.01, 0], "top": [0, 0, 1]})] {
+        let base = json!({"path": "a.gif", "view": "Apart", "camera": {"frame": bad}});
+        let keys = json!({"path": "a.gif", "camera_keys": [{"at": 0}, {"at": 1, "frame": bad}]});
+        assert!(!crate::schema::issues(CMD, &base).is_empty());
+        assert!(!crate::schema::issues(CMD, &keys).is_empty());
+    }
 }
 
 /// The keys of a reply.
