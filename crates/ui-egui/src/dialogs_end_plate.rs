@@ -772,10 +772,15 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
     Ok(vec![("frame.end_plate".into(), args)])
 }
 
-/// The preview also inspects the type it builds, for the panel: the edited feature, or the one
-/// the new type becomes (the design's next id, which `frame.end_plate` takes).
+/// The type the dialog makes: the edited feature, or the id `frame.end_plate` gives a new one. After an
+/// Undo that is not the design's own counter, which went back (#46702).
+pub(crate) fn type_id(app: &SolveApp, k: &EndPlate) -> Option<u64> {
+    k.feature.or_else(|| app.session.next_item_id().ok())
+}
+
+/// The preview also inspects the type it builds, for the panel.
 pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
-    let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
+    let Some(feature) = type_id(app, k) else { return };
     let mut inspect = json!({ "feature": feature });
     // Only while the Edit Plate window shows the Mating Surface: the kind shown, whose scan lines
     // inspect then asks the kernel for (stepping to another kind asks again).
