@@ -1,0 +1,1 @@
+offset: extending one edge of a split straight side keeps the full distance at both ends and joins the unmoved neighbour (#37043)
