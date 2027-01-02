@@ -1,0 +1,26 @@
+{
+  "en": {
+    "hole.references_not_found": "Reference edges not found: {edges}. They were removed from this hole. Pick them again to place the hole by them, or cancel to leave the saved hole as it is."
+  },
+  "ar": {
+    "hole.references_not_found": "لم يُعثر على حواف المرجع: {edges}. أُزيلت من هذا الثقب. اخترها من جديد لوضع الثقب بحسبها، أو ألغِ لترك الثقب المحفوظ كما هو."
+  },
+  "he": {
+    "hole.references_not_found": "מקצועות הייחוס לא נמצאו: {edges}. הם הוסרו מהחור הזה. אפשר לבחור אותם שוב כדי למקם את החור לפיהם, או לבטל כדי להשאיר את החור השמור כפי שהוא."
+  },
+  "ja": {
+    "hole.references_not_found": "参照エッジが見つかりません: {edges}。この穴から削除されました。もう一度選ぶと、そのエッジを基準に穴を配置できます。キャンセルすると、保存済みの穴はそのまま残ります。"
+  },
+  "vi": {
+    "hole.references_not_found": "Không tìm thấy cạnh tham chiếu: {edges}. Chúng đã bị gỡ khỏi lỗ này. Hãy chọn lại để đặt lỗ theo các cạnh đó, hoặc hủy để giữ nguyên lỗ đã lưu."
+  },
+  "zh": {
+    "hole.references_not_found": "未找到参考边：{edges}。它们已从此孔中移除。请重新选取，以便按这些边放置孔；或取消，使已保存的孔保持不变。"
+  },
+  "de": {
+    "hole.references_not_found": "Referenzkanten nicht gefunden: {edges}. Sie wurden aus dieser Bohrung entfernt. Wählen Sie sie erneut, um die Bohrung danach zu platzieren, oder brechen Sie ab, um die gespeicherte Bohrung unverändert zu lassen."
+  },
+  "ko": {
+    "hole.references_not_found": "참조 모서리를 찾을 수 없습니다: {edges}. 이 구멍에서 제거되었습니다. 다시 선택하면 그 모서리를 기준으로 구멍을 배치할 수 있고, 취소하면 저장된 구멍이 그대로 유지됩니다."
+  }
+}

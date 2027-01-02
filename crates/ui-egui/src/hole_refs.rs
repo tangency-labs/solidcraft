@@ -61,6 +61,9 @@ pub struct Refs {
     offset_shown: [Option<String>; 2],
     circled: Option<Circled>,
     seen_circle: Option<SeenCircle>,
+    /// The saved reference edges that were not found when the window opened: OK saves the hole
+    /// without them, unless they are picked again.
+    lost: [bool; 2],
 }
 
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
@@ -542,6 +545,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
 pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody, s: &Session, decimals: u8) -> bool {
     let mut enter = false;
     let on_circle = circle(s, d).is_some();
+    let lost = lost_note(d);
     for i in 0..d.inputs.len() {
         // A circle is the only reference: no Reference 2 beside it.
         if on_circle && d.inputs.get(i).is_some_and(|inp| inp.label == REFERENCES[1]) {
@@ -587,8 +591,25 @@ pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_bo
             refs.focus = None;
         }
     }
+    if let Some(lost) = lost {
+        host.note([crate::tool_form::Field::warning("lost_references", &lost).target("dialog:lost_references")]);
+    }
     sync(s, d, decimals);
     enter
+}
+
+/// Which saved reference edges of the hole were not found and are not picked again, and what OK
+/// does then: it saves the hole where it is, without them.
+fn lost_note(d: &Dialog) -> Option<String> {
+    // Edit Holes on a folder has no reference rows, and a circle as Reference 1 is the only one.
+    if !matches!(d.kind, Kind::Hole { .. }) || !takes(d) || crate::hole_folder::active(d) || circled(d) {
+        return None;
+    }
+    let refs = refs(d)?;
+    let names = [tr!("ui.reference_1"), tr!("ui.reference_2")];
+    let picked = edges(d);
+    let lost: Vec<&str> = (0..names.len()).filter(|k| refs.lost[*k] && picked[*k].is_none()).map(|k| names[k]).collect();
+    (!lost.is_empty()).then(|| tr!("hole.references_not_found", edges = &lost.join(", ")))
 }
 
 /// The `references` OK sends: each picked edge (a point on it) with its distance.
@@ -647,6 +668,9 @@ pub(crate) fn restore(
             Some(Sel::Edge { body: f.body.clone(), index, point })
         });
         let sel = sel.or_else(|| nearest_edge(s, at, apply_point(frame, r.edge.0)));
+        if let Some(lost) = refs_mut(d).and_then(|refs| refs.lost.get_mut(k)) {
+            *lost = sel.is_none();
+        }
         if let (Some(label), Some(sel)) = (REFERENCES.get(k), sel)
             && let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == *label)
         {
@@ -768,6 +792,7 @@ fn restore_circle(
         inp.items = vec![sel];
     }
     let Some(refs) = refs_mut(d) else { return };
+    refs.lost[0] = picked.is_none();
     // A literal offset shows at the document's precision; its exact value stays for the model.
     // An expression stays as written, since rounding it would break its parameters.
     for (k, e) in [&offset.x, &offset.y].into_iter().enumerate() {

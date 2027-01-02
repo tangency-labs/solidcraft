@@ -611,6 +611,245 @@ fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_
     }
 }
 
+/// #44846: the same hole with its part and the Rod's moved together: the place is on the Rod where
+/// the model shows it, not on a part made earlier that has the same rod in its own frame and stands
+/// elsewhere, and OK leaves the hole there.
+#[test]
+fn editing_a_hole_on_a_moved_body_it_does_not_cut_keeps_it_there() {
+    let p = Vec3::new(20.0, 20.0 + 5.0 * 7.5f64.to_radians().det_sin(), 17.0 + 5.0 * 7.5f64.to_radians().det_cos());
+    let by = Vec3::new(0.0, 0.0, 50.0);
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let rod = |name: &str| json!({"radius": 5, "height": 40, "base": [0, 20, 17], "axis": "X", "operation": "new", "body_name": name});
+    for (part, body, to) in [("Decoy", "Other", [200, 0, 0]), ("Lid", "Rod", [0, 0, 50]), ("Base", "Block", [0, 0, 50])] {
+        let made = h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
+        if body == "Block" {
+            h.app
+                .run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": body}))
+                .unwrap();
+        } else {
+            h.app.run("solid.cylinder", rod(body)).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": made["occurrence"], "translate": to})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+    let at = p + by;
+    let hole = json!({"position": [at.x, at.y, at.z], "direction": [0, 0, -1], "diameter": 1, "depth": 1.5, "participants": ["Block"], "name": "H"});
+    let hole = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    let (_, saved) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
+    h.frames(3);
+    let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "Rod" && point.dist(at) < 1e-6), "{seeded:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, hole, "the same feature");
+    assert!(position.dist(saved) < 1e-6, "OK keeps the hole at {saved:?}, not at {position:?}");
+}
+
+/// #44846: a hole picked on a Lid it does not cut, with only the Lid moved: its place is in the
+/// Lid's frame, not in that of the Block it cuts. The window shows it on the Lid, not on a Shelf
+/// that has a face where the Block's frame would put the place, and OK leaves the hole there.
+#[test]
+fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let plate = |name: &str, height: f64, z: f64| json!({"length": 40, "width": 30, "height": height, "corner": [0, 0, z], "operation": "new", "body_name": name});
+    for (part, body, z, to) in [("Lid", "LidBody", 20.0, [0, 0, -10]), ("Shelf", "ShelfBody", 0.0, [0, 0, 20])] {
+        let made = h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
+        h.app.run("solid.box", plate(body, 5.0, z)).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": made["occurrence"], "translate": to})).unwrap();
+    }
+    h.app.run("solid.box", plate("Block", 10.0, 0.0)).unwrap();
+    let at = Vec3::new(20.0, 15.0, 15.0);
+    let hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "through": true, "participants": ["Block"], "name": "H"});
+    let hole = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.settle();
+    let (_, saved) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
+    h.frames(3);
+    let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "LidBody" && point.dist(at) < 1e-6), "{seeded:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, hole, "the same feature");
+    assert!(position.dist(saved) < 1e-6, "OK keeps the hole at {saved:?}, not at {position:?}");
+}
+
+/// #44846: every way a Single hole's part, and the part it was picked on, can stand. The hole is
+/// drilled at its saved place read in the frame of the Block it cuts, and Edit Hole with another
+/// diameter leaves that place, the bodies cut and the other parts as they were.
+///
+/// - picked on: the Block's face, an opening in it (the hole made in the Block's component, or in the
+///   design's root), or the face of a Lid the hole does not cut;
+/// - Block and Lid: each where it was modelled, moved, or moved and turned;
+/// - the bodies cut named, or left to the hole's component;
+/// - made before the parts were placed, or after.
+///
+/// A Decoy made first has the Block's face in its own frame and stands elsewhere. Not here: a new
+/// hole over an opening (#44852), and a new hole picked on a Lid placed unlike the Block, which is
+/// drilled off the place picked.
+#[test]
+fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
+    use solidcraft_engine::doc::{IDENTITY, Mat, apply_point};
+    use solidcraft_engine::kernel::{PointClass, measure};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum On {
+        Face,
+        Opening,
+        RootOpening,
+        Lid(usize),
+    }
+    let ways = [None, Some(json!({"translate": [7, 3, 0]})), Some(json!({"translate": [50, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}))];
+    let mut rows = Vec::new();
+    for block in 0..ways.len() {
+        for placed_first in [false, true] {
+            rows.extend([true, false].map(|named| (block, On::Face, named, placed_first)));
+            rows.extend((0..ways.len()).filter(|lid| !placed_first || *lid == block).map(|lid| (block, On::Lid(lid), true, placed_first)));
+        }
+        rows.extend([On::Opening, On::RootOpening].map(|on| (block, on, true, false)));
+    }
+    assert_eq!(rows.len(), 30);
+    let check = |row: (usize, On, bool, bool)| {
+        let (block, on, named, placed_first) = row;
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        let slab = |name: &str, height: f64, z: f64| json!({"length": 120, "width": 120, "height": height, "corner": [-60, -60, z], "operation": "new", "body_name": name});
+        let part = |h: &mut Harness, name: &str, body: serde_json::Value| {
+            let made = h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+            h.app.run("solid.box", body).unwrap();
+            made["occurrence"].clone()
+        };
+        let place = |h: &mut Harness, occurrence: &serde_json::Value, way: usize| -> Mat {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let Some(mut to) = ways[way].clone() else { return IDENTITY };
+            to["occurrence"] = occurrence.clone();
+            serde_json::from_value(h.app.run("occurrence.move", to).unwrap()["transform"].clone()).unwrap()
+        };
+        let decoy = part(&mut h, "Decoy", slab("DecoyBody", 10.0, 0.0));
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": decoy, "translate": [300, 0, 0]})).unwrap();
+        let base = part(&mut h, "Base", slab("Block", 10.0, 0.0));
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let lid = match on {
+            On::Lid(way) => Some((part(&mut h, "Lid", slab("LidBody", 5.0, 10.0)), way)),
+            _ => None,
+        };
+        let own = Vec3::new(22.0, 13.0, if lid.is_some() { 15.0 } else { 10.0 });
+        let place_all = |h: &mut Harness| (place(h, &base, block), lid.as_ref().map_or(IDENTITY, |(lid, way)| place(h, lid, *way)));
+        let before = placed_first.then(|| place_all(&mut h));
+        h.app.run("component.activate", json!({"component": if lid.is_some() || on == On::RootOpening { "root" } else { "Base" }})).unwrap();
+        let at = before.as_ref().map_or(own, |(block, _)| apply_point(block, own));
+        let mut hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "depth": if lid.is_some() { 10 } else { 4 }, "name": "H"});
+        if named {
+            hole["participants"] = json!(["Block"]);
+        }
+        let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+        if matches!(on, On::Opening | On::RootOpening) {
+            // An opening made since at the hole's place, by a feature before it.
+            h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+            h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
+            h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
+        }
+        let (block_at, lid_at) = before.unwrap_or_else(|| place_all(&mut h));
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.settle();
+
+        let saved = |h: &Harness| (last_hole(h), h.app.session.doc.feature(id).unwrap().participants.clone());
+        let others = |h: &Harness| {
+            let st = h.app.session.model.state();
+            st.bodies.iter().filter(|b| b.name != "Block").map(|b| (b.name.clone(), measure(&b.body).unwrap().volume)).collect::<Vec<_>>()
+        };
+        // Whether the Block is cut 3.5 mm beside the hole's axis: by 8 mm, not by 6 mm.
+        let wide = |h: &Harness| {
+            let st = h.app.session.model.state();
+            let block = &st.body("Block").unwrap().body;
+            [(3.5, 0.0), (-3.5, 0.0), (0.0, 3.5), (0.0, -3.5)]
+                .map(|(x, y)| block.classify_point(Vec3::new(22.0 + x, 13.0 + y, 8.0)).unwrap() != PointClass::Inside)
+        };
+        let (was, stood) = (saved(&h), others(&h));
+        assert!(was.0.1.dist(own) < 1e-6, "{row:?}: saved at {:?}", was.0.1);
+        assert_eq!(wide(&h), [false; 4], "{row:?}");
+
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(3);
+        let seeded = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        let (body, shown) = match on {
+            On::Face => ("Block", apply_point(&block_at, own)),
+            On::Opening | On::RootOpening => ("", apply_point(&block_at, own)),
+            On::Lid(_) => ("LidBody", apply_point(&lid_at, own)),
+        };
+        assert!(
+            matches!(seeded.as_slice(), [Sel::Face { body: on, point, .. }] if on == body && point.dist(shown) < 1e-6),
+            "{row:?}: {body:?} at {shown:?}, not {seeded:?}"
+        );
+        let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the hole dialog") };
+        *diameter = "8".into();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{row:?}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let now = saved(&h);
+        assert_eq!(now.0.0, was.0.0, "{row:?}: the same feature");
+        assert!(now.0.1.dist(was.0.1) < 1e-6, "{row:?}: OK keeps the hole at {:?}, not at {:?}", was.0.1, now.0.1);
+        assert_eq!(now.1, was.1, "{row:?}: the bodies it cuts");
+        assert_eq!(wide(&h), [true; 4], "{row:?}: the Block has the wider hole at the same place");
+        for ((name, before), (_, after)) in stood.iter().zip(others(&h)) {
+            assert!((before - after).abs() < 1e-6, "{row:?}: {name} is left alone");
+        }
+    };
+    // Every row is tried, so one run names all that fail.
+    let failed: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(row))).err()?;
+            let text = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(ToString::to_string));
+            Some(format!("{row:?}: {}", text.unwrap_or_default()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of 30 rows:\n{}", failed.len(), failed.join("\n"));
+}
+
+/// #44846: a hole the design's root makes through two parts, over an opening in the second one, with
+/// only the first one moved: Edit Hole shows and keeps its place in the part with the opening.
+#[test]
+fn editing_a_hole_through_two_parts_keeps_it_at_its_opening() {
+    let mut h = Harness::new();
+    let slab = |name: &str, height: f64, z: f64| json!({"length": 120, "width": 120, "height": height, "corner": [-60, -60, z], "operation": "new", "body_name": name});
+    let lower = h.app.run("component.create", json!({"name": "Under", "grounded": false})).unwrap()["occurrence"].clone();
+    h.app.run("solid.box", slab("Lower", 10.0, -12.0)).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Base", "grounded": false})).unwrap();
+    h.app.run("solid.box", slab("Block", 10.0, 0.0)).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let hole = json!({"position": [22, 13, 10], "diameter": 6, "depth": 15, "participants": ["Lower", "Block"], "name": "H"});
+    let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
+    h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": lower, "translate": [7, 3, 0]})).unwrap();
+    h.settle();
+    let (at, cut) = (Vec3::new(22.0, 13.0, 10.0), h.app.session.doc.feature(id).unwrap().participants.clone());
+
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let seeded = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert!(matches!(seeded.as_slice(), [Sel::Face { point, .. }] if point.dist(at) < 1e-6), "{seeded:?}");
+    let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the hole dialog") };
+    *diameter = "8".into();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, id, "the same feature");
+    assert!(position.dist(at) < 1e-6, "OK keeps the hole at {at:?}, not at {position:?}");
+    assert_eq!(h.app.session.doc.feature(id).unwrap().participants, cut, "the bodies it cuts");
+}
+
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
 /// hole, the first defines `ScrewDepth` and both holes use it, instead of the second hole being
 /// refused because the parameter already exists.
