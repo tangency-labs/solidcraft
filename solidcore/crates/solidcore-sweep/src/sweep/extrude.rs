@@ -624,6 +624,54 @@ mod tests {
         }
     }
 
+    /// The quadratic on the control points `p`, its middle one of weight `w`, or without weights.
+    fn quadratic(p: [Point3; 3], w: Option<f64>) -> Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+        let points = match w {
+            Some(w) => vec![
+                CPoint::weighted(p[0], 1.0),
+                CPoint::weighted(p[1], w),
+                CPoint::weighted(p[2], 1.0),
+            ],
+            None => p.into_iter().map(CPoint::from_point).collect(),
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurb = NurbCurve::new(points, 2, knots).unwrap();
+        Curve::from(BSplineCurve::from_nurb(nurb, 3, false))
+    }
+
+    /// The numbers of faces, edges and vertices, and the volume, of `curves` extruded by `h`
+    /// along Z with a draft, or why that is no closed solid with its normals outward.
+    fn drafted(
+        curves: &[Curve],
+        h: f64,
+        angle_deg: f64,
+        corner: OffsetCornerType,
+    ) -> std::result::Result<((usize, usize, usize), f64), String> {
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::topology::brep::outward_solid_failure;
+        let mut k = Kernel::default();
+        let draft = Some(Draft { angle_deg, corner });
+        let mut body = match extrude(&mut k, curves, Vec3::Z, h, draft, true, &TOL) {
+            Ok(TaperExtrude::Solid(body)) => body,
+            other => return Err(format!("{:?}", other.map(|_| ()))),
+        };
+        let counts = (
+            body.face_list().len(),
+            body.edge_list().len(),
+            body.vertex_list().len(),
+        );
+        if !is_manifold_solid(&body).unwrap() {
+            return Err(format!("not a closed solid, {counts:?}"));
+        }
+        if let Some(failure) = outward_solid_failure(&mut k, &mut body).unwrap() {
+            return Err(format!("{failure:?}"));
+        }
+        Ok((counts, brep_volume_default(&k, &mut body, 1e-9).unwrap()))
+    }
+
     /// #46910: three quarters of a ring about the origin and the two lines of the square corner
     /// left, counterclockwise, `moved[i]` added to both coordinates of curve `i`: at each joint
     /// the two curves miss each other by less than the tolerance one closed loop is taken
@@ -638,35 +686,11 @@ mod tests {
     /// `5 r²/6` and `r (1 + asinh(1)/√2)`.
     #[test]
     fn a_draft_closes_smooth_curves_that_miss_each_other_by_a_hair() {
-        use crate::mass::integrator::properties::brep_volume_default;
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        use crate::nurbs::crv_basic::Curve as NurbCurve;
-        use crate::nurbs::math::CPoint;
-        use crate::topology::brep::outward_solid_failure;
         use std::f64::consts::{FRAC_1_SQRT_2, PI};
         let (r, h) = (5.0, 2.0);
         let profile = |conics: bool, moved: [f64; 5]| -> Vec<Curve> {
             let at = |i: usize, x: f64, y: f64| Point3::new(x + moved[i], y + moved[i], 0.0);
-            let quarter = |p: [Point3; 3]| {
-                let point = |q: Point3, w: f64| {
-                    if conics {
-                        CPoint::weighted(q, w)
-                    } else {
-                        CPoint::from_point(q)
-                    }
-                };
-                let points = vec![
-                    point(p[0], 1.0),
-                    point(p[1], FRAC_1_SQRT_2),
-                    point(p[2], 1.0),
-                ];
-                let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-                Curve::from(BSplineCurve::from_nurb(
-                    NurbCurve::new(points, 2, knots).unwrap(),
-                    3,
-                    false,
-                ))
-            };
+            let quarter = |p: [Point3; 3]| quadratic(p, conics.then_some(FRAC_1_SQRT_2));
             let line = |p: Point3, q: Point3| {
                 Curve::from(Line::create_line_segment(3, p, q, None).unwrap())
             };
@@ -701,33 +725,18 @@ mod tests {
                         [0.0, gap, 0.0, gap, 0.0],
                     ] {
                         let what = format!("conics {conics}, {angle_deg}°, moved {moved:?}");
-                        let mut k = Kernel::default();
-                        let draft = Some(Draft {
-                            angle_deg,
-                            corner: OffsetCornerType::LinearExtension,
-                        });
                         let curves = profile(conics, moved);
-                        let mut body = match extrude(&mut k, &curves, Vec3::Z, h, draft, true, &TOL)
-                        {
-                            Ok(TaperExtrude::Solid(body)) => body,
-                            other => {
-                                wrong.push(format!("{what}: {:?}", other.map(|_| ())));
+                        let corner = OffsetCornerType::LinearExtension;
+                        let (got, volume) = match drafted(&curves, h, angle_deg, corner) {
+                            Ok(solid) => solid,
+                            Err(why) => {
+                                wrong.push(format!("{what}: {why}"));
                                 continue;
                             }
                         };
-                        let got = (
-                            body.face_list().len(),
-                            body.edge_list().len(),
-                            body.vertex_list().len(),
-                        );
-                        if got != counts || !is_manifold_solid(&body).unwrap() {
-                            wrong.push(format!("{what}: not a closed solid of its walls, {got:?}"));
-                            continue;
+                        if got != counts {
+                            wrong.push(format!("{what}: {got:?} against {counts:?}"));
                         }
-                        if let Some(failure) = outward_solid_failure(&mut k, &mut body).unwrap() {
-                            wrong.push(format!("{what}: {failure:?}"));
-                        }
-                        let volume = brep_volume_default(&k, &mut body, 1e-9).unwrap();
                         // (a joint's gap moves a wall by no more than itself)
                         if (volume - exact).abs() > 1e-6 + around * h * 2.0 * gap {
                             wrong.push(format!("{what}: volume {volume} against {exact}"));
@@ -737,6 +746,96 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #46910: the same outline of conics and lines with a step outward at (5, 0), a curve shorter
+    /// than the widest tolerance the walls are stitched with and apart from both its neighbours.
+    /// The draft builds no wall on it and closes without it, as upstream's does, wherever it is in
+    /// the list but first. The quarter after it is an ellipse's, `π r step / 4` larger. What the
+    /// step changes along the slanting walls, left out of the volume by hand, is under `0.3 step`.
+    #[test]
+    fn a_draft_closes_without_a_short_curve_apart_from_its_neighbours() {
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+        let (r, h, gap) = (5.0, 2.0, 4e-7);
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let conic = |p: [Point3; 3]| quadratic(p, Some(FRAC_1_SQRT_2));
+        let line = |p, q| Curve::from(Line::create_line_segment(3, p, q, None).unwrap());
+        let (area, around) = (0.75 * PI * r * r + r * r, 1.5 * PI * r + 2.0 * r);
+        for (angle_deg, counts) in [(5.0, (7, 15, 10)), (-5.0, (9, 19, 12))] {
+            let g = -det::tan(angle_deg * PI / 180.0);
+            for step in [3e-5, 1e-4, 3.9e-4] {
+                let out = r + step;
+                let exact = (area + PI * r * step / 4.0) * h
+                    + around * g * h * h / 2.0
+                    + (0.75 * PI + 1.0) * g * g * h * h * h / 3.0;
+                // (the short curve second, last and third)
+                for first in [0, 2, 5] {
+                    let mut curves = vec![
+                        conic([at(0.0, -r), at(r, -r), at(r, 0.0)]),
+                        conic([
+                            at(r + gap, 0.0),
+                            at(r + step / 2.0, 0.0),
+                            at(out - gap, 0.0),
+                        ]),
+                        conic([at(out, 0.0), at(out, r), at(0.0, r)]),
+                        conic([at(0.0, r), at(-r, r), at(-r, 0.0)]),
+                        line(at(-r, 0.0), at(-r, -r)),
+                        line(at(-r, -r), at(0.0, -r)),
+                    ];
+                    curves.rotate_left(first);
+                    let what = format!("{angle_deg}°, step {step}, curve {first} first");
+                    let corner = OffsetCornerType::LinearExtension;
+                    let (got, volume) = drafted(&curves, h, angle_deg, corner)
+                        .unwrap_or_else(|why| panic!("{what}: {why}"));
+                    assert_eq!(got, counts, "{what}");
+                    assert!(
+                        (volume - exact).abs() < 0.3 * step,
+                        "{what}: volume {volume} against {exact}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #46910: a square of straight B-splines, one side in three pieces, the middle one or the
+    /// whole side moved by a hair. The walls of the pieces beside the middle one continue over
+    /// it, so the draft closes without it, as upstream's does: with one wall on the three. The
+    /// whole side moved left the draft without a wall there, and no closed solid.
+    #[test]
+    fn a_draft_of_straight_splines_closes_with_a_piece_of_a_side_or_all_of_it_apart() {
+        let (a, h, gap) = (10.0, 2.0, 4e-7);
+        let straight = |p: (f64, f64), q: (f64, f64), up: f64| {
+            let at = |x: f64, y: f64| Point3::new(x, y + up, 0.0);
+            let middle = at((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+            quadratic([at(p.0, p.1), middle, at(q.0, q.1)], None)
+        };
+        for angle_deg in [5.0, -5.0] {
+            let s = -h * det::tan(angle_deg * std::f64::consts::PI / 180.0);
+            let exact = h * (a * a + 2.0 * a * s + 4.0 * s * s / 3.0);
+            for corner in [
+                OffsetCornerType::CurveExtension,
+                OffsetCornerType::LinearExtension,
+            ] {
+                for (moved, counts) in [([0.0, gap, 0.0], (7, 16, 11)), ([gap; 3], (8, 18, 12))] {
+                    let curves = [
+                        straight((0.0, 0.0), (a, 0.0), 0.0),
+                        straight((a, 0.0), (a, a), 0.0),
+                        straight((a, a), (7.0, a), moved[0]),
+                        straight((7.0, a), (3.0, a), moved[1]),
+                        straight((3.0, a), (0.0, a), moved[2]),
+                        straight((0.0, a), (0.0, 0.0), 0.0),
+                    ];
+                    let what = format!("{angle_deg}°, {corner:?}, moved {moved:?}");
+                    let (got, volume) = drafted(&curves, h, angle_deg, corner)
+                        .unwrap_or_else(|why| panic!("{what}: {why}"));
+                    assert_eq!(got, counts, "{what}");
+                    assert!(
+                        (volume - exact).abs() < 1e-5 + 4.0 * a * h * gap,
+                        "{what}: volume {volume} against {exact}"
+                    );
+                }
+            }
+        }
     }
 
     /// #30493: an `a` × `b` rectangle with corners of radius `r`, centred on `o` in the plane of
