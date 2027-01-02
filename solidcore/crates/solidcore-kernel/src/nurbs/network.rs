@@ -2953,7 +2953,7 @@ fn build(
         }
     }
     if closed && nv < 3 {
-        ring_directions(&mut us, &mut x)?;
+        ring_directions(&mut us, &mut vs, &mut x)?;
     } else if nv < 2 {
         // No order along the u-curves: each runs the way the one before it does.
         for i in 1..nu {
@@ -5773,32 +5773,152 @@ fn flip_ring(t: &mut Track, row: &mut [Crossing]) {
     }
 }
 
+/// Unit normal of the oriented area enclosed by the closed ring `t`, or `None` when the ring
+/// encloses negligible net area (degenerate or self-crossing).
+fn ring_area_normal(t: &mut Track) -> Step<Option<Vec3>> {
+    const SAMPLES: u32 = 64;
+    let first = t.point(0.0)?;
+    let mut prev = first;
+    let mut area = Vec3::ZERO;
+    let mut perim = 0.0;
+    for k in 1..=SAMPLES {
+        let p = if k == SAMPLES {
+            first
+        } else {
+            t.point(f64::from(k) / f64::from(SAMPLES))?
+        };
+        area += (prev - first).cross(p - first);
+        perim += prev.distance(p);
+        prev = p;
+    }
+    let mag = area.length();
+    if mag > 1e-6 * perim * perim {
+        Ok(Some(area * (1.0 / mag)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Mean alignment of the crossing curves `vs` with the closed ring `u`'s oriented area normal at
+/// `u`'s crossings `row`, each curve's tangent read within its kept span `spans`. `None` when `u`
+/// has no well-defined area normal or no crossing curve gives a finite direction.
+fn ring_flow(
+    u: &mut Track,
+    vs: &mut [Track],
+    row: &[Crossing],
+    spans: &[[f64; 2]],
+) -> Step<Option<f64>> {
+    let Some(normal) = ring_area_normal(u)? else {
+        return Ok(None);
+    };
+    let mut sum = 0.0;
+    let mut count = 0_u32;
+    for ((v, c), &span) in vs.iter_mut().zip(row).zip(spans) {
+        if v.point {
+            continue;
+        }
+        let (d1, _) = v.ders(c.r, span)?;
+        let len = d1.length();
+        if len > 0.0 && len.is_finite() {
+            sum += normal.dot(d1) / len;
+            count += 1;
+        }
+    }
+    Ok((count > 0).then(|| sum / f64::from(count)))
+}
+
+/// Whether ring `i` should flip relative to ring `j` when both rings are crossed by two curves
+/// (`s_j` and `s_i` are the second curve's arc-length fractions from the seam): compares points
+/// spaced evenly along both arcs between the two crossings (invariant to which curve is the seam),
+/// breaking a near-tie by how closely the second crossing's fraction matches.
+fn flip_by_two_crossings(us: &mut [Track], j: usize, i: usize, s_j: f64, s_i: f64) -> Step<bool> {
+    const HALF: u32 = 16;
+    let (mut same, mut other) = (0.0, 0.0);
+    for k in 0..HALF {
+        let f = (f64::from(k) + 0.5) / f64::from(HALF);
+        let q1 = track(us, j)?.point(f * s_j)?;
+        let t = track(us, i)?;
+        same += t.point(f * s_i)?.distance(q1);
+        other += t.point(1.0 - f * (1.0 - s_i))?.distance(q1);
+        let q2 = track(us, j)?.point(s_j + f * (1.0 - s_j))?;
+        let t = track(us, i)?;
+        same += t.point(s_i + f * (1.0 - s_i))?.distance(q2);
+        other += t.point((1.0 - f) * s_i)?.distance(q2);
+    }
+    let scale = same + other;
+    if (same - other).abs() > 1e-9 * scale {
+        Ok(other < same)
+    } else {
+        Ok(((1.0 - s_i) - s_j).abs() < (s_i - s_j).abs())
+    }
+}
+
 /// With fewer than three curves across, which way round each ring runs is not read from its
-/// crossings (two crossings, or one, are in order either way): each runs the way of the one
-/// before it, the way whose points at the same arc length from their seams are nearer (the
-/// rule an open loft's curves follow at their ends, taken all round).
-fn ring_directions(us: &mut [Track], x: &mut [Vec<Crossing>]) -> Step<()> {
+/// crossings (two crossings, or one, are in order either way): when crossing curves pass cleanly
+/// through consecutive rings' planes, each ring is oriented to keep the same handedness around the
+/// flow of the crossing curves (independent of which curve is first and of how a bent tube turns);
+/// otherwise, with two curves across, points are compared along both arcs between the crossings,
+/// and with fewer, at the same arc length from their seams.
+fn ring_directions(us: &mut [Track], vs: &mut [Track], x: &mut [Vec<Crossing>]) -> Step<()> {
     const SAMPLES: u32 = 32;
-    let mut prev: Option<usize> = None;
+    const FLOW_FLOOR: f64 = 0.1;
+    let nv = vs.len();
+    let spans: Vec<[f64; 2]> = (0..nv)
+        .map(|m| {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for row in x.iter() {
+                if let Some(c) = row.get(m) {
+                    lo = lo.min(c.r);
+                    hi = hi.max(c.r);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() && hi > lo {
+                [lo, hi]
+            } else {
+                [0.0, 1.0]
+            }
+        })
+        .collect();
+    let mut prev: Option<(usize, Option<f64>)> = None;
     for i in 0..us.len() {
         if track(us, i)?.point {
             continue;
         }
-        if let Some(j) = prev {
-            let (mut same, mut other) = (0.0, 0.0);
-            for k in 0..SAMPLES {
-                let s = f64::from(k) / f64::from(SAMPLES);
-                let q = track(us, j)?.point(s)?;
-                let t = track(us, i)?;
-                same += t.point(s)?.distance(q);
-                other += t.point(1.0 - s)?.distance(q);
-            }
-            if other < same {
+        let mut flow_i = if nv >= 1 {
+            let row = x.get(i).ok_or_else(|| internal("a ring's crossings"))?;
+            ring_flow(track(us, i)?, vs, row, &spans)?
+        } else {
+            None
+        };
+        if let Some((j, flow_j)) = prev {
+            let flip = match (flow_j, flow_i) {
+                (Some(fj), Some(fi)) if fj.abs() > FLOW_FLOOR && fi.abs() > FLOW_FLOOR => {
+                    fj * fi < 0.0
+                }
+                _ if nv == 2 => {
+                    let s_j = cross_at(x, j, 1)?.s;
+                    let s_i = cross_at(x, i, 1)?.s;
+                    flip_by_two_crossings(us, j, i, s_j, s_i)?
+                }
+                _ => {
+                    let (mut same, mut other) = (0.0, 0.0);
+                    for k in 0..SAMPLES {
+                        let s = f64::from(k) / f64::from(SAMPLES);
+                        let q = track(us, j)?.point(s)?;
+                        let t = track(us, i)?;
+                        same += t.point(s)?.distance(q);
+                        other += t.point(1.0 - s)?.distance(q);
+                    }
+                    other < same
+                }
+            };
+            if flip {
                 let row = x.get_mut(i).ok_or_else(|| internal("a ring's crossings"))?;
                 flip_ring(track(us, i)?, row);
+                flow_i = flow_i.map(|f| -f);
             }
         }
-        prev = Some(i);
+        prev = Some((i, flow_i));
     }
     Ok(())
 }
@@ -11138,5 +11258,256 @@ mod tests {
         ]);
         assert!(net_doubles_back(&s));
         assert_eq!(notes, vec![SideNote::TurnsBack { curve: u_id(0) }]);
+    }
+
+    /// Surface area of a B-spline surface by midpoint quadrature on an `m × m` grid.
+    fn approx_area(s: &BSplineSurface, m: usize) -> f64 {
+        let n = s.nurb.as_ref().unwrap();
+        let (du, dv) = domain(n);
+        let (hu, hv) = ((du[1] - du[0]) / m as f64, (dv[1] - dv[0]) / m as f64);
+        let mut area = 0.0;
+        for i in 0..m {
+            let u0 = du[0] + i as f64 * hu;
+            let u1 = du[0] + (i + 1) as f64 * hu;
+            for j in 0..m {
+                let v0 = dv[0] + j as f64 * hv;
+                let v1 = dv[0] + (j + 1) as f64 * hv;
+                let p00 = eval(n, u0, v0);
+                let p10 = eval(n, u1, v0);
+                let p01 = eval(n, u0, v1);
+                let p11 = eval(n, u1, v1);
+                area += 0.5 * (p10 - p00).cross(p01 - p00).length();
+                area += 0.5 * (p10 - p11).cross(p01 - p11).length();
+            }
+        }
+        area
+    }
+
+    /// #46735: a tube through closed circular sections and 1, 2, or 3 guide curves keeps the same
+    /// untwisted shape regardless of curve order, section order, section start point, or section
+    /// sense — including half-torus tubes (where both ways round are equally near in 3D), unequal
+    /// radii, 3 sections, a straight cylinder with a slanted second curve, and a flat washer.
+    #[test]
+    fn closed_ring_tube_orientation_is_independent_of_curve_and_section_order() {
+        use std::f64::consts::{PI, TAU};
+        let circle_xz = |cx: f64, r: f64, phase: f64, rev: bool| {
+            let sign = if rev { -1.0 } else { 1.0 };
+            curve(move |t| {
+                let a = phase + sign * TAU * t;
+                v(cx + r * det::cos(a), 0.0, r * det::sin(a))
+            })
+        };
+        let circle_yz = |cy: f64, r: f64| {
+            curve(move |t| {
+                let a = TAU * t;
+                v(0.0, cy + r * det::cos(a), r * det::sin(a))
+            })
+        };
+        let half_arc_xy = |cx: f64, r: f64, z: f64| {
+            curve(move |t| {
+                let a = PI * t;
+                v(cx + r * det::cos(a), r * det::sin(a), z)
+            })
+        };
+        let build_area = |u: Vec<NetworkCurve>, vc: Vec<NetworkCurve>| {
+            let s = network_surface(&Kernel::default(), u, vc, TOL)
+                .unwrap()
+                .unwrap();
+            approx_area(&s, 128)
+        };
+
+        // 1. Issue #46735 row 1: R=20, r=5 half-torus with Upper (z=5, r=20) & Inner (z=0, r=15).
+        // True half-torus area is 2 π² R r = 1973.92; with 2 curves the untwisted Gordon surface
+        // has area ~1573.49 mm² (twisted was 1386.04 mm²).
+        let a_ui = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0), half_arc_xy(0.0, 15.0, 0.0)],
+        );
+        let a_iu = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 15.0, 0.0), half_arc_xy(0.0, 20.0, 5.0)],
+        );
+        let a_rev_u = build_area(
+            vec![
+                circle_xz(-20.0, 5.0, 0.0, false),
+                circle_xz(20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0), half_arc_xy(0.0, 15.0, 0.0)],
+        );
+        let a_shifted_flipped = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 1.2, true),
+                circle_xz(-20.0, 5.0, 2.7, false),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0), half_arc_xy(0.0, 15.0, 0.0)],
+        );
+        for (label, got) in [
+            ("Upper,Inner", a_ui),
+            ("Inner,Upper", a_iu),
+            ("reversed sections", a_rev_u),
+            ("shifted & flipped sections", a_shifted_flipped),
+        ] {
+            assert!(
+                (got - 1573.49).abs() < 2.0,
+                "row 1 {label}: expected ~1573.49, got {got:.3}"
+            );
+            assert!(
+                (got - a_iu).abs() < 1e-2,
+                "row 1 {label}: {got:.4} differs from Inner,Upper {a_iu:.4}"
+            );
+        }
+
+        // 2. Issue #46735 row 2: offset Upper (r=20 about (-2.5, 0) at z=5*sqrt(3)/2) & Inner.
+        let z_off = 5.0 * 3.0_f64.sqrt() / 2.0;
+        let r2_ui = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(-2.5, 20.0, z_off), half_arc_xy(0.0, 15.0, 0.0)],
+        );
+        let r2_iu = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 15.0, 0.0), half_arc_xy(-2.5, 20.0, z_off)],
+        );
+        assert!(
+            (r2_ui - 1540.12).abs() < 2.0 && (r2_ui - r2_iu).abs() < 1e-2,
+            "row 2: {r2_ui:.4} vs {r2_iu:.4}"
+        );
+
+        // 3. One curve only (Upper) still orients M3 untwisted (matches flipped M3).
+        let one_same = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0)],
+        );
+        let one_flip = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 5.0, 0.0, true),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0)],
+        );
+        assert!(
+            (one_same - one_flip).abs() < 1e-2,
+            "one curve: {one_same:.4} vs {one_flip:.4}"
+        );
+
+        // 4. Different section radii (r=5 and r=8) with two curves in both orders.
+        let inner_var = curve(|t| {
+            let a = PI * t;
+            let r = 15.0 - 3.0 * t;
+            v(r * det::cos(a), r * det::sin(a), 0.0)
+        });
+        let upper_var = curve(|t| {
+            let a = PI * t;
+            v(20.0 * det::cos(a), 20.0 * det::sin(a), 5.0 + 3.0 * t)
+        });
+        let inner_var2 = curve(|t| {
+            let a = PI * t;
+            let r = 15.0 - 3.0 * t;
+            v(r * det::cos(a), r * det::sin(a), 0.0)
+        });
+        let upper_var2 = curve(|t| {
+            let a = PI * t;
+            v(20.0 * det::cos(a), 20.0 * det::sin(a), 5.0 + 3.0 * t)
+        });
+        let var_ui = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 8.0, 0.0, false),
+            ],
+            vec![upper_var, inner_var],
+        );
+        let var_iu = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_xz(-20.0, 8.0, 0.0, false),
+            ],
+            vec![inner_var2, upper_var2],
+        );
+        assert!(
+            (var_ui - var_iu).abs() < 1e-2,
+            "unequal radii: {var_ui:.4} vs {var_iu:.4}"
+        );
+
+        // 5. Three sections around the half-torus in both curve orders.
+        let three_ui = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_yz(20.0, 5.0),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 20.0, 5.0), half_arc_xy(0.0, 15.0, 0.0)],
+        );
+        let three_iu = build_area(
+            vec![
+                circle_xz(20.0, 5.0, 0.0, false),
+                circle_yz(20.0, 5.0),
+                circle_xz(-20.0, 5.0, 0.0, false),
+            ],
+            vec![half_arc_xy(0.0, 15.0, 0.0), half_arc_xy(0.0, 20.0, 5.0)],
+        );
+        assert!(
+            (three_ui - three_iu).abs() < 1e-2,
+            "three sections: {three_ui:.4} vs {three_iu:.4}"
+        );
+
+        // 6. Straight cylinder with one vertical guide (0°) and one slanted guide (162° -> 198°,
+        // crossing s = 0.45 and s = 0.55): must stay untwisted (area ≈ 2 π r h = 400 π ≈ 1256.6).
+        let circle_xy = |z: f64, r: f64, rev: bool| {
+            let sign = if rev { -1.0 } else { 1.0 };
+            curve(move |t| {
+                let a = sign * TAU * t;
+                v(r * det::cos(a), r * det::sin(a), z)
+            })
+        };
+        let slant = |t: f64| {
+            let a = (0.45 + 0.10 * t) * TAU;
+            v(10.0 * det::cos(a), 10.0 * det::sin(a), 20.0 * t)
+        };
+        let cyl = build_area(
+            vec![circle_xy(0.0, 10.0, false), circle_xy(20.0, 10.0, false)],
+            vec![line(v(10.0, 0.0, 0.0), v(10.0, 0.0, 20.0)), curve(slant)],
+        );
+        assert!(
+            (cyl - 400.0 * PI).abs() < 10.0,
+            "slanted cylinder must stay untwisted: got {cyl:.3}, expected ~{:.3}",
+            400.0 * PI
+        );
+
+        // 7. Flat washer (v curves lie in the rings' plane, zero flow projection): crossing-aligned
+        // fallback must still unflip the reversed outer circle identically in both curve orders
+        // (exact annulus area = π (20² - 10²) = 300 π ≈ 942.48).
+        let w_ab = build_area(
+            vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, true)],
+            vec![
+                line(v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)),
+                line(v(0.0, 10.0, 0.0), v(0.0, 20.0, 0.0)),
+            ],
+        );
+        let w_ba = build_area(
+            vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, true)],
+            vec![
+                line(v(0.0, 10.0, 0.0), v(0.0, 20.0, 0.0)),
+                line(v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0)),
+            ],
+        );
+        assert!(
+            (w_ab - 300.0 * PI).abs() < 2.0 && (w_ab - w_ba).abs() < 1e-2,
+            "flat washer: {w_ab:.4} vs {w_ba:.4} (exact {:.4})",
+            300.0 * PI
+        );
     }
 }
