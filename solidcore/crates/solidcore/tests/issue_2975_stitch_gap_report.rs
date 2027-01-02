@@ -891,7 +891,7 @@ fn lifted_sheets_beside(
                 faces: face_pair(b.face_list()[0], b.face_list()[1]),
                 at: (shared_start + shared_end) * 0.5 + Vec3::new(0.0, 0.0, gap),
             };
-            stitch_faces_joining_first(k, &mut b, stitch_tol, true, &[first])
+            stitch_faces_joining_first(k, &mut b, stitch_tol, true, &[first], false)
         }
     };
     let sewed = stitched.map_or(0, |outcome| outcome.stitched_edges);

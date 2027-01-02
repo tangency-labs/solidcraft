@@ -14,6 +14,8 @@
 //! | [`parted_seams`], [`PartedSeam`] | (none) |
 //! | [`joined_smoothly`] | (none) |
 //! | [`shared_edges`], [`SharedEdge`] | (none) |
+//! | [`Hanging`] | (none) |
+//! | [`open_edges_on_each_other`] | (none) |
 //!
 //! Everything here reads: measuring copies the body when it needs to give edge uses trims they
 //! lack, which can widen an edge. What to do with a parted seam is the caller's:
@@ -26,15 +28,17 @@
 //! the edge the new sewing gives them, from their exact surfaces
 //! ([`tangent_all_along`]), so curved sheets are covered as flat ones are.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use super::p2::RadialGlue;
+use super::p2::{along_each_other, RadialGlue};
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::ANG_TOL_RAD;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::LazyBrep;
 use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::topology::brep::p1 as bp1;
@@ -117,6 +121,298 @@ pub fn shared_edges(b: &Brep) -> Result<Vec<SharedEdge>> {
         }
     }
     Ok(shared)
+}
+
+/// Two faces an edge joins, and [`SharedEdge::agrees`] of it.
+type Hinge = ([FaceId; 2], bool);
+
+/// Which faces hang together by the edges two of them share, and which way up each is against the
+/// others ([`Stitch::keep_two_sided`](super::p1::Stitch)). Sheets joined two and two can come round
+/// to the first the other way up (a plate, and a wall on it joined to the one half of the plate
+/// along one stretch of their line and to the other half along another): a ring that turns over,
+/// whose faces cannot all agree. Kept up as edges are glued, each glue costs a walk to the group's
+/// first face.
+#[derive(Debug, Default)]
+pub(super) struct Hanging {
+    /// Each face joined to an earlier one of its group, and whether the two agree. A face not in
+    /// it is the first of its group.
+    to: BTreeMap<FaceId, (FaceId, bool)>,
+}
+
+impl Hanging {
+    /// The faces of `b` as its shared edges hold them now.
+    pub(super) fn of(b: &Brep) -> Result<Self> {
+        let mut hanging = Self::default();
+        for edge in shared_edges(b)? {
+            hanging.join((edge.faces, edge.agrees));
+        }
+        Ok(hanging)
+    }
+
+    /// The first face of `f`'s group, and whether `f` agrees with it.
+    fn first(&self, mut f: FaceId) -> (FaceId, bool) {
+        let mut agrees = true;
+        while let Some(&(next, same)) = self.to.get(&f) {
+            f = next;
+            agrees = agrees == same;
+        }
+        (f, agrees)
+    }
+
+    /// Whether joining the two faces of `hinge` closes a ring that turns over.
+    pub(super) fn turns_over(&self, ([x, y], agrees): Hinge) -> bool {
+        let ((first, with), (other, against)) = (self.first(x), self.first(y));
+        first == other && (with == against) != agrees
+    }
+
+    /// The two faces of `hinge` joined. Of two that hang together already nothing changes.
+    pub(super) fn join(&mut self, ([x, y], agrees): Hinge) {
+        let ((first, with), (other, against)) = (self.first(x), self.first(y));
+        if first != other {
+            self.to.insert(other, (first, (with == against) == agrees));
+        }
+    }
+
+    /// Joins the faces of `b` that two lamina edges lying on each other and on no third would join,
+    /// before any edge is glued: of the joints that cannot all be made the longest are kept, whatever
+    /// order the faces and edges come in. A joint is all the edges at which two faces meet the same way
+    /// up; of two as long the one that comes first in space goes first.
+    ///
+    /// Two edges lie on each other where `stitch` would glue them
+    /// ([`Stitch::lie_together`](super::p1::Stitch::lie_together), the check it makes itself), so that no
+    /// joint is held free for a pair it then passes over.
+    pub(super) fn join_longest(
+        &mut self,
+        k: &mut Kernel,
+        b: &Brep,
+        stitch: &super::p1::Stitch<'_>,
+    ) -> Result<()> {
+        struct Joint {
+            hinge: Hinge,
+            length: f64,
+            first: [f64; 3],
+        }
+        let tolerance = stitch.stitch_tol_3d();
+        // in steps of the tolerance, so that rounding does not decide
+        let steps = |x: f64| (x / tolerance).round();
+        let before = |a: &[f64; 3], b: &[f64; 3]| {
+            let order = a.iter().zip(b).map(|(x, y)| x.total_cmp(y));
+            order.fold(Ordering::Equal, Ordering::then)
+        };
+        let mut joints: BTreeMap<([FaceId; 2], bool), Joint> = BTreeMap::new();
+        for (e, other, orientation) in lone_pairs(k, b, stitch)? {
+            let interval = edge::interval(b, e)?;
+            let p = curve_of(b, e)?.evaluate_point(k, interval.mid())?;
+            let Some(hinge) = Self::hinge(b, e, other, orientation)? else {
+                continue;
+            };
+            let (length, _) = curve_of(b, e)?.approximate_length(k, &interval, 20, false)?;
+            let place = [p.x, p.y, p.z].map(steps);
+            let joint = joints
+                .entry((face_pair(hinge.0[0], hinge.0[1]), hinge.1))
+                .or_insert(Joint {
+                    hinge,
+                    length: 0.0,
+                    first: place,
+                });
+            joint.length += length;
+            if before(&place, &joint.first) == Ordering::Less {
+                joint.first = place;
+            }
+        }
+        let mut joints: Vec<Joint> = joints.into_values().collect();
+        joints.sort_by(|a, b| {
+            let longer = steps(b.length).total_cmp(&steps(a.length));
+            longer.then(before(&a.first, &b.first))
+        });
+        for joint in joints {
+            // (one that would turn over changes nothing)
+            self.join(joint.hinge);
+        }
+        Ok(())
+    }
+
+    /// The hinge the lamina edges `e` and `other` would make glued, `other`'s curve running the
+    /// way of `e`'s or against it (`orientation`); `None` where either is not the edge of one face.
+    /// Two faces agree across an edge they run along opposite ways.
+    pub(super) fn hinge(
+        b: &Brep,
+        e: EdgeId,
+        other: EdgeId,
+        orientation: OrientType,
+    ) -> Result<Option<Hinge>> {
+        let (Some((x, along_x)), Some((y, along_y))) = (top_use(b, e)?, top_use(b, other)?) else {
+            return Ok(None);
+        };
+        let curves_agree = orientation == OrientType::Same;
+        Ok(Some(([x, y], (along_x == along_y) != curves_agree)))
+    }
+}
+
+/// Every two lamina edges of `b` between the same vertices that `stitch` takes for one, whichever of
+/// them it comes to first ([`Stitch::lie_together`](super::p1::Stitch::lie_together)), with no third
+/// there: the first, the second, and whether the second runs the way of the first.
+fn lone_pairs(
+    k: &mut Kernel,
+    b: &Brep,
+    stitch: &super::p1::Stitch<'_>,
+) -> Result<Vec<(EdgeId, EdgeId, OrientType)>> {
+    let mut between: BTreeMap<[VertexId; 2], Vec<EdgeId>> = BTreeMap::new();
+    for e in bp1::edges(b, None)? {
+        if !edge::is_lamina(b, e)? {
+            continue;
+        }
+        if let (Some(v), Some(w)) = edge::start_end_vertices(b, e)? {
+            let ends = if w < v { [w, v] } else { [v, w] };
+            between.entry(ends).or_default().push(e);
+        }
+    }
+    let mut pairs = Vec::new();
+    for edges in between.into_values() {
+        // The edges lying on each one, by their places in the list.
+        let mut on: Vec<Vec<(usize, OrientType)>> = Vec::new();
+        for (i, &e) in edges.iter().enumerate() {
+            let mut there = Vec::new();
+            for (j, &other) in edges.iter().enumerate().filter(|(j, _)| *j != i) {
+                if let Some(lying) = stitch.lie_together(k, b, [e, other], &mut None)? {
+                    there.push((j, lying.orientation));
+                }
+            }
+            on.push(there);
+        }
+        for (i, (&e, there)) in edges.iter().zip(&on).enumerate() {
+            let &[(j, orientation)] = there.as_slice() else {
+                continue;
+            };
+            let back = on.get(j).map(Vec::as_slice);
+            // each pair is met from both its edges
+            if let (true, Some(&[(back, _)]), Some(&other)) = (i < j, back, edges.get(j)) {
+                if back == i {
+                    pairs.push((e, other, orientation));
+                }
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// An open edge with the points [`open_edges_on_each_other`] asks about.
+struct OpenEdge {
+    /// Its place in the list.
+    index: usize,
+    id: EdgeId,
+    ends: [Point3; 2],
+    middle: Point3,
+}
+
+impl OpenEdge {
+    /// The least x of its ends.
+    fn from(&self) -> f64 {
+        self.ends[0].x.min(self.ends[1].x)
+    }
+
+    /// Whether the two edges have the same ends, to `tolerance`, whichever way each runs.
+    fn same_ends(&self, other: &Self, tolerance: f64) -> bool {
+        let ([a, b], [c, d]) = (self.ends, other.ends);
+        let near = |p: Point3, q: Point3| p.distance(q) <= tolerance;
+        (near(a, c) && near(b, d)) || (near(a, d) && near(b, c))
+    }
+}
+
+/// Every two of `edges` that bound one face each and lie on each other: where two faces of `b` meet
+/// and are not sewn. In each pair the one earlier in the list comes first; the pairs are in order.
+///
+/// It is the measure the sewing itself pairs edges by where it keeps sheets two-sided: the same ends, and
+/// the middle of each on the other, and no more than `tolerance` (or their own tolerances) apart along
+/// their length. Unlike there the ends need not be shared vertices, and every pair is listed where more
+/// than two edges lie on each other. An edge without a curve, or whose curve has no point at its ends or
+/// middle, is in no pair.
+///
+/// # Errors
+/// A dangling id, a cancellation, or a curve the kernel can't drop a point on yet.
+pub fn open_edges_on_each_other(
+    k: &mut Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    tolerance: f64,
+) -> Result<Vec<[usize; 2]>> {
+    let mut open = Vec::new();
+    for (index, &id) in edges.iter().enumerate() {
+        if !edge::is_lamina(b, id)? {
+            continue;
+        }
+        let Some(curve) = edge::curve(b, id)? else {
+            continue;
+        };
+        let interval = edge::interval(b, id)?;
+        let at = |t: f64| match curve.evaluate_point(k, t) {
+            Ok(p) => Ok(Some(p)),
+            Err(err) if err.is_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        };
+        let points = (
+            at(interval.min())?,
+            at(interval.mid())?,
+            at(interval.max())?,
+        );
+        if let (Some(start), Some(middle), Some(end)) = points {
+            open.push(OpenEdge {
+                index,
+                id,
+                ends: [start, end],
+                middle,
+            });
+        }
+    }
+    // Swept along x, so that only edges that start beside each other there are compared.
+    open.sort_by(|e, o| e.from().total_cmp(&o.from()));
+    let mut pairs = Vec::new();
+    for (i, e) in open.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let beside = open.iter().skip(i + 1);
+        for o in beside.take_while(|o| o.from() - e.from() <= tolerance) {
+            if !e.same_ends(o, tolerance)
+                || parameter_at(k, b, e.id, o.middle, tolerance)?.is_none()
+            {
+                continue;
+            }
+            let Some(at) = parameter_at(k, b, o.id, e.middle, tolerance)? else {
+                continue;
+            };
+            let own = edge::tolerance(b, e.id)? + edge::tolerance(b, o.id)?;
+            let within = if own > tolerance { own } else { tolerance };
+            let along = along_each_other(
+                k,
+                (curve_of(b, e.id)?, &edge::interval(b, e.id)?),
+                (curve_of(b, o.id)?, &edge::interval(b, o.id)?),
+                at,
+                within,
+                false,
+            )?;
+            if along.distance <= within {
+                pairs.push([e.index.min(o.index), e.index.max(o.index)]);
+            }
+        }
+    }
+    pairs.sort_unstable();
+    Ok(pairs)
+}
+
+/// The one face a lamina edge bounds, and whether its top runs along the edge the curve's way;
+/// `None` for an edge that is not lamina.
+fn top_use(b: &Brep, e: EdgeId) -> Result<Option<(FaceId, bool)>> {
+    if !edge::is_lamina(b, e)? {
+        return Ok(None);
+    }
+    for eu in edge::edgeuses(b, e, None, None)? {
+        let fu = eu1::faceuse(b, eu)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "edge use without face use"))?;
+        if eu1::faceuse_orientation(b, fu)? == OrientType::Same {
+            let along = eu1::orientation(b, eu)? == OrientType::Same;
+            return Ok(eu1::faceuse_face(b, fu)?.map(|f| (f, along)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`SharedEdge::agrees`] of an edge between two faces.

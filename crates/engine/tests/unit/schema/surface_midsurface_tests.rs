@@ -2,6 +2,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::Vec3Geom as _;
 
 use super::{MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceParams};
 use crate::Session;
@@ -2190,4 +2191,1034 @@ fn a_floor_that_stops_short_beside_one_length_of_a_wall_says_so() {
     // Once the floor reaches every halfway plane, it has nothing to say: then this test can go.
     assert!(floor < expected - 1.0, "{floor} against {expected}, {reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("was not made")), "{floor} against {expected}, {reply}");
+}
+
+/// A box from corner `[x, y, z]`, `[l, w, h]` along x, y and z, joined to the plate or cut from it.
+type Block = ([f64; 3], [f64; 3]);
+
+/// A plate from x = 0 and y = 0, 4 thick from z = 0, `plate` wide and deep, with `cuts` through
+/// it, and the walls standing on it.
+fn plate_with_walls(plate: [f64; 2], cuts: &[Block], walls: &[Block]) -> Session {
+    let block = |(corner, [l, w, h]): &Block, operation: &str| {
+        ("solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": operation, "targets": ["Part"]}))
+    };
+    let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": plate[0], "width": plate[1], "height": 4, "body_name": "Part"}))];
+    commands.extend(cuts.iter().map(|b| block(b, "cut")));
+    commands.extend(walls.iter().map(|b| block(b, "join")));
+    design(&commands)
+}
+
+/// `Part`'s midsurface has area `want`, is one body sewn into one shell that passes the kernel's
+/// check, and no joint is left unmade.
+fn assert_joined_whole(s: &mut Session, what: &str, extra: Value, want: f64) {
+    let warning = assert_one_shell(s, what, extra, want);
+    assert!(!warning.contains("was not made") && !warning.contains("was not moved"), "{what}: {warning}");
+}
+
+/// `Part`'s midsurface has area `want` and is one body sewn into one shell that passes the kernel's
+/// check. The build's warning.
+fn assert_one_shell(s: &mut Session, what: &str, extra: Value, want: f64) -> String {
+    let (area, warning) = midsurface_area(s, "Part", extra);
+    assert!((area - want).abs() < want * 1e-9, "{what}: {area}, not {want}: {warning}");
+    let state = s.model.state();
+    let mids: Vec<_> = state.bodies.iter().filter(|b| b.name.starts_with("Mid")).collect();
+    let [mid] = mids.as_slice() else { panic!("{what}: {} bodies", mids.len()) };
+    assert_eq!(mid.body.shell_count(), 1, "{what}");
+    assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+    warning
+}
+
+/// A wall 4 thick whose underside is level with the plate's top (z = 4), 20 high, on y = 30: its
+/// side there is one edge, longer than the one it shares with the plate, and stayed 2 above the
+/// plate's sheet whole. The part over the plate goes down to z = 2 and the rest keeps its height:
+/// the wall's sheet is its length by 20 and 2 more over the plate, whatever of it that is (past
+/// both ends, past one, from the middle past one, over a slot 10 x 20 cut through the plate). So
+/// with two walls crossing. With the plate cut away to y = 30 on the wall's far side for x > 50
+/// and on its near side for x < 40, one of the wall's faces stands on the plate everywhere (both
+/// from x = 40 to 50): 2 more all along. Under half the wall's thickness (a plate to y = 30) the
+/// wall is on the plate's edge, and past it at both ends.
+#[test]
+fn a_wall_that_runs_past_its_plate_comes_down_to_the_plates_sheet() {
+    let wall = |x0: f64, x1: f64| ([x0, 28.0, 4.0], [x1 - x0, 4.0, 20.0]);
+    let across = ([28.0, -10.0, 4.0], [4.0, 110.0, 20.0]);
+    let slot = ([40.0, 20.0, -1.0], [10.0, 20.0, 6.0]);
+    let offset = [([50.0, -1.0, -1.0], [50.0, 31.0, 6.0]), ([-1.0, 30.0, -1.0], [41.0, 70.0, 6.0])];
+    let square = [90.0, 90.0];
+    let cases: [(&str, [f64; 2], &[Block], &[Block], f64); 7] = [
+        ("past both ends", square, &[], &[wall(-10.0, 100.0)], 8_100.0 + 110.0 * 20.0 + 90.0 * 2.0),
+        ("past one end", square, &[], &[wall(-10.0, 90.0)], 8_100.0 + 100.0 * 20.0 + 90.0 * 2.0),
+        ("from the middle past one end", square, &[], &[wall(-10.0, 50.0)], 8_100.0 + 60.0 * 20.0 + 50.0 * 2.0),
+        ("two crossing", square, &[], &[wall(-10.0, 100.0), across], 8_100.0 + 2.0 * (110.0 * 20.0 + 90.0 * 2.0)),
+        ("over a slot", square, &[slot], &[wall(0.0, 90.0)], 7_900.0 + 90.0 * 20.0 + 80.0 * 2.0),
+        ("the plate's halves apart", square, &offset, &[wall(0.0, 90.0)], 50.0 * 30.0 + 50.0 * 60.0 + 90.0 * 22.0),
+        ("on the plate's edge", [90.0, 30.0], &[], &[wall(-10.0, 100.0)], 2_700.0 + 110.0 * 20.0 + 90.0 * 2.0),
+    ];
+    for (what, plate, cuts, walls, want) in cases {
+        assert_joined_whole(&mut plate_with_walls(plate, cuts, walls), what, json!({}), want);
+    }
+    // The analysis lists the joint as the build makes it.
+    let mut s = plate_with_walls(square, &[], &[wall(-10.0, 100.0)]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(joints_of(&analysis, "t").len(), 1, "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+}
+
+/// A wall on x = 30 ending on the face of a lower one on y = 30 (14 high from z = 0, its sheet up
+/// to z = 14): the taller wall's end is one edge, on the lower wall below z = 14 and free above
+/// it. Its sheet runs to y = 30 below and stops at y = 28 above: 30 x 12 and 28 x the rest. The
+/// lower wall's sheet is 90 x 12.
+#[test]
+fn a_taller_wall_ending_on_a_lower_one_reaches_its_sheet_as_high_as_that_goes() {
+    for (height, above) in [(24.0, 10.0), (44.0, 30.0)] {
+        let walls = [([0.0, 28.0, 0.0], [90.0, 4.0, 14.0]), ([28.0, 0.0, 0.0], [4.0, 28.0, height])];
+        let want = 8_100.0 + 90.0 * 12.0 + 30.0 * 12.0 + 28.0 * above;
+        let mut s = plate_with_walls([90.0, 90.0], &[], &walls);
+        assert_joined_whole(&mut s, &format!("{height} high"), json!({"min_aspect": 3}), want);
+    }
+}
+
+/// A slot through the 90 x 90 plate, 10 long from x = `x`, across the wall on y = 30.
+const fn slot_at(x: f64) -> Block {
+    ([x, 20.0, -1.0], [10.0, 20.0, 6.0])
+}
+
+/// A wall 4 thick and 20 high on y = 30, on the plate's top from x = `x0` to `x1`.
+const fn wall_on(x0: f64, x1: f64) -> Block {
+    ([x0, 28.0, 4.0], [x1 - x0, 4.0, 20.0])
+}
+
+/// `s` with `Part` turned `angle` degrees about `axis` through a point beside it.
+fn turned(mut s: Session, axis: [i32; 3], angle: i32) -> Session {
+    let turn = json!({"bodies": ["Part"], "axis": axis, "angle": format!("{angle} deg"), "origin": [3, -7, 11]});
+    s.execute("solid.move", &turn).unwrap_or_else(|e| panic!("{e}"));
+    s
+}
+
+/// Turns that leave no face of a part along an axis, or none but one.
+const TURNS: [([i32; 3], i32); 5] = [([1, 2, 3], 37), ([0, 0, 1], 30), ([1, 0, 0], 90), ([3, -1, 2], 115), ([0, 1, 0], 20)];
+
+/// A wall over a slot that stops on the plate: both sides of its foot go onto one line, where the
+/// plate's outline then runs in from the plate's end to the slot and back out. The plate's sheet is
+/// closed there and the slot is a hole in it: the plate less its slots, the wall's length by 20, and
+/// 2 more over the plate. With the wall past the plate's end or level with it, two slots, a slot
+/// open at the plate's side y = 0, and the wall ending inside the slot or at it; each as it is and turned.
+/// Without a slot it is 9840, as before.
+#[test]
+fn a_wall_over_a_slot_that_stops_on_the_plate_leaves_the_slot_a_hole() {
+    let open = ([40.0, -1.0, -1.0], [10.0, 41.0, 6.0]);
+    let cases: [(&str, &[Block], Block, f64); 8] = [
+        ("past the plate's end", &[slot_at(40.0)], wall_on(-10.0, 70.0), 7_900.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("level with the plate's end", &[slot_at(40.0)], wall_on(0.0, 70.0), 7_900.0 + 70.0 * 20.0 + 60.0 * 2.0),
+        ("two slots", &[slot_at(20.0), slot_at(40.0)], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 50.0 * 2.0),
+        ("three slots, past the other end", &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], wall_on(15.0, 100.0), 7_500.0 + 85.0 * 20.0 + 45.0 * 2.0),
+        ("a slot open at the plate's side", &[open], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("ending inside the slot", &[slot_at(40.0)], wall_on(-10.0, 45.0), 7_900.0 + 55.0 * 20.0 + 40.0 * 2.0),
+        ("ending at the slot", &[slot_at(40.0)], wall_on(-10.0, 40.0), 7_900.0 + 50.0 * 20.0 + 40.0 * 2.0),
+        ("no slot", &[], wall_on(-10.0, 70.0), 9_840.0),
+    ];
+    for (what, slots, wall, want) in cases {
+        let part = || plate_with_walls([90.0, 90.0], slots, &[wall]);
+        assert_joined_whole(&mut part(), what, json!({}), want);
+        for (axis, angle) in TURNS {
+            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{what}, turned {angle} about {axis:?}"), json!({}), want);
+        }
+    }
+}
+
+/// With holes filled the slot under such a wall is filled too, as a hole beside it would be: the
+/// plate whole, 200 more a slot, and the wall as before, over one, two and three slots, and ending
+/// inside one. As it is and in every turn, those a sewing refused before among them. A slot open at
+/// the plate's side is no hole.
+#[test]
+fn a_slot_under_a_wall_is_filled_with_the_other_holes() {
+    let open = ([40.0, -1.0, -1.0], [10.0, 41.0, 6.0]);
+    let cases: [(&str, &[Block], Block, f64); 5] = [
+        ("one slot", &[slot_at(40.0)], wall_on(-10.0, 70.0), 8_100.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("two slots", &[slot_at(20.0), slot_at(40.0)], wall_on(-10.0, 70.0), 8_100.0 + 80.0 * 20.0 + 50.0 * 2.0),
+        ("three slots", &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], wall_on(15.0, 100.0), 8_100.0 + 85.0 * 20.0 + 45.0 * 2.0),
+        ("ending inside the slot", &[slot_at(40.0)], wall_on(-10.0, 45.0), 8_100.0 + 55.0 * 20.0 + 40.0 * 2.0),
+        ("a slot open at the plate's side", &[open], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 60.0 * 2.0),
+    ];
+    for (what, slots, wall, want) in cases {
+        let part = || plate_with_walls([90.0, 90.0], slots, &[wall]);
+        assert_joined_whole(&mut part(), what, json!({"carry_holes": false}), want);
+        for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+            let what = format!("{what}, turned {angle} about {axis:?}");
+            assert_joined_whole(&mut turned(part(), axis, angle), &what, json!({"carry_holes": false}), want);
+        }
+    }
+}
+
+/// The plate's sheet over a slot under a wall is one face with the slot a hole: two loops.
+#[test]
+fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {
+    let mut s = plate_with_walls([90.0, 90.0], &[slot_at(40.0)], &[wall_on(-10.0, 70.0)]);
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 9_620.0).abs() < 1e-6, "{area}: {warning}");
+    assert!(warning.contains("runs on under a wall that starts at its edge"), "{warning}");
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap();
+    let mut loops: Vec<usize> = mid.body.try_record().unwrap().faces.iter().map(|f| f.loops.len()).collect();
+    loops.sort_unstable();
+    assert_eq!(loops, [1, 2]);
+}
+
+/// Turns in which the wall over two or three slots, over two plates in line or across another was
+/// refused as long as all the sheets were sewn at once: how the part lies decides which two of the
+/// three sheets on a line are joined first. Measured on 0.75.0 with walls on feet that bring them
+/// down to the plate's sheet whole.
+const TURNS_REFUSED: [([i32; 3], i32); 9] = [
+    ([1, 1, 2], 35),
+    ([0, 2, 2], 40),
+    ([-1, -1, 1], 126),
+    ([3, -2, -1], 45),
+    ([2, -2, 2], 74),
+    ([2, -1, 1], 48),
+    ([-3, -1, 2], 45),
+    ([-3, 2, -2], 129),
+    ([1, -3, -1], 6),
+];
+
+/// `part` is joined whole with area `want`, as it is and in each of [`TURNS`] and [`TURNS_REFUSED`].
+fn assert_joined_in_every_turn(part: impl Fn() -> Session, what: &str, want: f64) {
+    assert_joined_whole(&mut part(), what, json!({"min_aspect": 3}), want);
+    for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+        let what = format!("{what}, turned {angle} about {axis:?}");
+        assert_joined_whole(&mut turned(part(), axis, angle), &what, json!({"min_aspect": 3}), want);
+    }
+}
+
+/// A slot 8 x 20 across y = 30 from x = `x`, through a plate.
+const fn narrow_slot_at(x: f64) -> Block {
+    ([x, 20.0, -1.0], [8.0, 20.0, 5.0])
+}
+
+/// A wall over three slots in each of two plates in line, 0 to 90 and 110 to 200.
+fn two_plates_under_a_wall() -> Session {
+    let mut s =
+        plate_with_walls([90.0, 90.0], &[12.0, 40.0, 62.0].map(narrow_slot_at), &[wall_on(-10.0, 210.0), ([110.0, 0.0, 0.0], [90.0, 90.0, 4.0])]);
+    for (corner, [l, w, h]) in [122.0, 150.0, 172.0].map(narrow_slot_at) {
+        let slot = json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "cut", "targets": ["Part"]});
+        s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+    }
+    s
+}
+
+/// Two walls across the plate, 30 and 14 high, the higher one over two slots on each side of the
+/// other.
+fn crossing_walls_over_slots() -> Session {
+    let walls = [([-10.0, 28.0, 4.0], [110.0, 4.0, 30.0]), ([43.0, -10.0, 4.0], [4.0, 110.0, 14.0])];
+    plate_with_walls([90.0, 90.0], &[8.0, 24.0, 58.0, 74.0].map(narrow_slot_at), &walls)
+}
+
+/// A wall past both ends of the plate, over one, two and three slots: the two halves of the plate's
+/// sheet and the wall's end on one line in up to four pieces, and at every piece the halves are sewn to
+/// each other. Sewn piece by piece in the order they come, the three could be joined two and two in
+/// turn, which faces no one way, and the build was refused, for some turns of the part and not others.
+#[test]
+fn a_wall_over_slots_past_both_ends_is_sewn_the_same_way_at_every_piece() {
+    let slots = [slot_at(40.0), slot_at(20.0), slot_at(62.0)];
+    for (n, gone) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+        let want = 8_100.0 - 200.0 * gone + 110.0 * 20.0 + (90.0 - 10.0 * gone) * 2.0;
+        assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], &slots[..n], &[wall_on(-10.0, 100.0)]), &format!("{n} slots"), want);
+    }
+}
+
+/// On one line there can be more than one such pair of halves: two plates in line under one wall, and
+/// a plate parted by a wall that crosses. Each pair is sewn first. The plates less their slots, the
+/// walls as long and high as they are, and 2 more where they stand on the plate.
+#[test]
+fn every_plate_under_a_wall_over_slots_has_its_halves_sewn_first() {
+    let want = 2.0 * 8_100.0 - 6.0 * 160.0 + 220.0 * 20.0 + 2.0 * (180.0 - 48.0);
+    assert_joined_in_every_turn(two_plates_under_a_wall, "two plates in line", want);
+    let want = 8_100.0 - 4.0 * 160.0 + 110.0 * 30.0 + 2.0 * (90.0 - 32.0) + 110.0 * 14.0 + 2.0 * 90.0;
+    assert_joined_in_every_turn(crossing_walls_over_slots, "two walls crossing", want);
+}
+
+/// Slots cut through the plate and 2 up into the wall on it, after the wall is joined: the wall's
+/// sheet loses 10 x 2 at each. Past both ends of the plate, and stopping on it.
+#[test]
+fn a_slot_through_the_plate_and_the_foot_of_its_wall_is_joined_beside_it() {
+    let part = |xs: &[f64], x1: f64| {
+        let mut s = plate_with_walls([90.0, 90.0], &[], &[wall_on(-10.0, x1)]);
+        for x in xs {
+            let slot = json!({"corner": [x, 20, -1], "length": 10, "width": 20, "height": 7, "operation": "cut", "targets": ["Part"]});
+            s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+        }
+        s
+    };
+    assert_joined_in_every_turn(|| part(&[20.0, 40.0, 62.0], 100.0), "past both ends", 7_500.0 + 2_200.0 - 60.0 + 2.0 * 60.0);
+    // 0.75.0 refused this one turned like this.
+    assert_joined_whole(&mut turned(part(&[20.0, 40.0, 62.0], 100.0), [2, -3, -1], 31), "past both ends, turned", json!({}), 9_760.0);
+    assert_joined_in_every_turn(|| part(&[40.0], 70.0), "stopping on the plate", 7_900.0 + 1_600.0 - 20.0 + 2.0 * 60.0);
+}
+
+/// Walls 4 thick and 24 high whose underside is level with the plate's (z = 0), not its top: past the
+/// plate and over a slot each keeps its full height, and over the plate it goes down to the plate's
+/// sheet at z = 2, 22 high. Past both ends over one slot and three, the foot is on the plate in two and
+/// four pieces, each moved whole, and the plate's halves are sewn to each other at all of them; from
+/// past one end over a slot and stopping on the plate, the slot stays a hole. Each in every turn.
+#[test]
+fn a_wall_level_with_the_plates_underside_is_sewn_at_every_piece_of_its_foot() {
+    let wall = |x1: f64| ([-10.0, 28.0, 0.0], [x1 + 10.0, 4.0, 24.0]);
+    let slots = [slot_at(40.0), slot_at(20.0), slot_at(62.0)];
+    for (what, slots, x1, want) in [
+        ("over a slot", &slots[..1], 100.0, 7_900.0 + 110.0 * 24.0 - 80.0 * 2.0),
+        ("over three slots", &slots[..], 100.0, 7_500.0 + 110.0 * 24.0 - 60.0 * 2.0),
+        ("stopping on the plate", &slots[..1], 70.0, 7_900.0 + 80.0 * 24.0 - 60.0 * 2.0),
+    ] {
+        assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], slots, &[wall(x1)]), what, want);
+    }
+    // A slot 10 x 18 up to the wall's far face alone: the near half and the wall's foot run past it in
+    // one piece, and the far half, which goes 2 further to the wall's halfway plane beside it, ends in two.
+    let beside = ([40.0, 32.0, -1.0], [10.0, 18.0, 6.0]);
+    let want = 90.0 * 30.0 + 90.0 * 60.0 - 10.0 * 20.0 + 110.0 * 24.0 - 90.0 * 2.0;
+    assert_joined_in_every_turn(|| plate_with_walls([90.0, 90.0], &[beside], &[wall(100.0)]), "beside a slot", want);
+}
+
+/// A tab 3 thick hangs 20 down from part of the plate's end x = 0, its outer face one with that end, and
+/// a wall on the plate's top crosses above it, past both ends. The plate's sheet starts at x = 1.5 along
+/// the tab and at 0 beside it, and the wall steps down where the sheet under it starts, though the
+/// plate's top runs to x = 0 all along: at 1.5 with the tab under the wall and past it on both sides, or
+/// on one. With the tab up to the wall's near face alone, the sheet's near half starts at 1.5 and its far
+/// half at 0: the wall comes down at 0, joined to the far half all along, and the near half is joined
+/// from 1.5 on. The far half starts at y = 30 and the tab stops at y = 28: those two sheets do not meet,
+/// though the tab stands on the underside both halves share, and the build says that and nothing else.
+/// Each in a mirror (y to 90 - y) too, which changes the wall's faces about, and turned.
+#[test]
+fn a_wall_over_a_tab_under_the_plates_end_steps_down_where_the_sheet_under_it_starts() {
+    // The faces of the plate's far half and of the tab, as it is and mirrored, where they do not meet.
+    let apart = [([4, 8], [1, 5]), ([4, 9], [1, 7])];
+    let cases: [(&str, [f64; 2], f64, f64, bool); 3] = [
+        ("past the wall on both sides", [10.0, 50.0], 8_100.0 - 40.0 * 1.5, 1.5, true),
+        ("past the wall on one side", [0.0, 50.0], 8_100.0 - 50.0 * 1.5, 1.5, true),
+        // (the near half goes 2 further, to y = 30)
+        ("up to the wall", [0.0, 28.0], 8_100.0 - 30.0 * 1.5, 0.0, false),
+    ];
+    for (what, [y0, y1], plate, start, all_meet) in cases {
+        let want = plate + (y1 - y0) * 22.0 + 110.0 * 20.0 + (90.0 - start) * 2.0;
+        for (mirrored, (far, hanging)) in [false, true].into_iter().zip(apart) {
+            let (tab, wall) = if mirrored { (90.0 - y1, 58.0) } else { (y0, 28.0) };
+            let walls = [([0.0, tab, -20.0], [3.0, y1 - y0, 20.0]), ([-10.0, wall, 4.0], [110.0, 4.0, 20.0])];
+            let part = || plate_with_walls([90.0, 90.0], &[], &walls);
+            let what = format!("{what}, mirrored {mirrored}");
+            if all_meet {
+                assert_joined_in_every_turn(part, &what, want);
+                continue;
+            }
+            let note = format!(
+                "Midsurface: the sheet of faces {far:?}: a joint with the sheet of faces {hanging:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet"
+            );
+            assert_eq!(assert_one_shell(&mut part(), &what, json!({"min_aspect": 3}), want), note, "{what}");
+            for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+                let what = format!("{what}, turned {angle} about {axis:?}");
+                assert_eq!(assert_one_shell(&mut turned(part(), axis, angle), &what, json!({"min_aspect": 3}), want), note, "{what}");
+            }
+        }
+    }
+}
+
+/// The plate's top runs on over a block 30 thick beside it, which has no sheet: a wall from x = 40 past
+/// the block's end at 120 to 140 is on the plate's sheet up to that one's end at x = 60, and there it
+/// steps back up: 60 x 90, 100 x 20, and 2 more over 20.
+#[test]
+fn a_wall_that_runs_from_a_plate_onto_a_block_steps_up_where_the_plates_sheet_ends() {
+    let walls = [([60.0, 0.0, -26.0], [60.0, 90.0, 30.0]), ([40.0, 28.0, 4.0], [100.0, 4.0, 20.0])];
+    let mut part = plate_with_walls([60.0, 90.0], &[], &walls);
+    assert_joined_whole(&mut part, "onto a block", json!({}), 5_400.0 + 2_000.0 + 40.0);
+    // With the corner under the plate rounded 1, its sheet ends where the round starts, at x = 59.
+    let mut part = plate_with_walls([60.0, 90.0], &[], &walls);
+    part.execute("solid.fillet", &json!({"edges": [[60, 45, 0]], "radius": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_joined_whole(&mut part, "onto a block, rounded", json!({}), 59.0 * 90.0 + 2_000.0 + 38.0);
+}
+
+/// A plate with one edge of its end x = 0 rounded 1 or chamfered 1, under it or on top: its two faces
+/// share what lies from x = 1 on, so its sheet starts there, and a wall on it past that end steps down
+/// square at x = 1, not along the chamfer. So does a wall that starts at x = -2. An end that runs from
+/// (0, 0) to (45, 90), chamfered under it, is moved in by 1 across it, sqrt(1.25) along x.
+#[test]
+fn a_wall_past_a_plates_rounded_or_chamfered_end_steps_where_the_plates_sheet_ends() {
+    for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for z in [0, 4] {
+            for start in [-10.0, -2.0] {
+                let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
+                s.execute(command, &json!({"edges": [[0, 45, z]], size: 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+                let wall =
+                    json!({"corner": [start, 28, 4], "length": 100.0 - start, "width": 4, "height": 20, "operation": "join", "targets": ["Part"]});
+                s.execute("solid.box", &wall).unwrap_or_else(|e| panic!("{e}"));
+                let want = 89.0 * 90.0 + (100.0 - start) * 20.0 + 89.0 * 2.0;
+                assert_joined_whole(&mut s, &format!("{command} at z = {z}, the wall from {start}"), json!({}), want);
+            }
+        }
+    }
+    let mut s = drawn_plate_with_a_wall(&json!("XY"), &json!([[0, 0], [90, 0], [90, 90], [45, 90]]), 4, 0.0);
+    s.execute("solid.chamfer", &json!({"edges": [[22.5, 45, 0]], "distance": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    let along = 1.25_f64.sqrt();
+    assert_joined_whole(&mut s, "a slanted end", json!({}), 6_075.0 - 90.0 * along + 90.0 * 20.0 + (75.0 - along) * 2.0);
+}
+
+/// The taller wall of [`a_taller_wall_ending_on_a_lower_one_reaches_its_sheet_as_high_as_that_goes`],
+/// 24 high, with the lower one's far top edge rounded 1: that one's sheet ends at z = 13, and the taller
+/// wall's steps back there: 90 x 11, 30 x 11 and 28 x 11.
+#[test]
+fn a_taller_wall_steps_back_where_the_sheet_of_a_lower_rounded_one_ends() {
+    let walls = [([0.0, 28.0, 0.0], [90.0, 4.0, 14.0]), ([28.0, 0.0, 0.0], [4.0, 28.0, 24.0])];
+    let mut s = plate_with_walls([90.0, 90.0], &[], &walls);
+    s.execute("solid.fillet", &json!({"edges": [[45, 32, 14]], "radius": 1, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_joined_whole(&mut s, "a rounded far top edge", json!({"min_aspect": 3}), 8_100.0 + 90.0 * 11.0 + 30.0 * 11.0 + 28.0 * 11.0);
+}
+
+/// Such a wall that also lies on another along part of a side. Ending on the face x = 60 of a wall 14
+/// high, its end goes 2 further, to x = 62, from z = 2 to 14: 10 x 24, 60 x 22 and 2 x 12, beside the
+/// plate and 90 x 12. Its foot past the plate standing from x = -10 to -5 on a second plate, 2 thick
+/// with its top at z = 0, goes 1 down there, to that one's sheet (25 x 90), and stays at z = 0 for the 5
+/// between the two: 110 x 24 less 90 x 2 and 5 x 1 more. Along the plate's side y = 0, its outer face one
+/// with the plate's, the plate's sheet ends on its halfway plane y = 2. And with both faces drafted, 4.8
+/// thick at the bottom and 3.2 at the top: its halfway plane is still y = 30.
+#[test]
+fn a_wall_level_with_the_plates_underside_steps_onto_the_others_it_meets() {
+    let square = [90.0, 90.0];
+    let past = ([-10.0, 28.0, 0.0], [110.0, 4.0, 24.0]);
+    let cases: [(&str, &[Block], f64); 3] = [
+        (
+            "ending on a lower wall",
+            &[([60.0, 0.0, 0.0], [4.0, 90.0, 14.0]), ([-10.0, 28.0, 0.0], [70.0, 4.0, 24.0])],
+            8_100.0 + 90.0 * 12.0 + 10.0 * 24.0 + 60.0 * 22.0 + 2.0 * 12.0,
+        ),
+        ("on a lower plate", &[past, ([-30.0, 0.0, -2.0], [25.0, 90.0, 2.0])], 8_100.0 + 25.0 * 90.0 + 110.0 * 24.0 - 90.0 * 2.0 + 5.0),
+        ("along the plate's side", &[([-10.0, 0.0, 0.0], [110.0, 4.0, 24.0])], 90.0 * 88.0 + 110.0 * 24.0 - 90.0 * 2.0),
+    ];
+    for (what, walls, want) in cases {
+        assert_joined_whole(&mut plate_with_walls(square, &[], walls), what, json!({"min_aspect": 3}), want);
+    }
+    let side = json!({"origin": [-10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    let mut drafted = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 90, "width": 90, "height": 4, "body_name": "Part"})),
+        ("sketch.create", json!({"name": "SWall", "plane": side})),
+        ("sketch.line", json!({"points": [[27.6, 0], [32.4, 0], [31.6, 24], [28.4, 24]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SWall", "distance": 110, "operation": "new", "body_name": "Wall"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["Wall"], "operation": "join"})),
+    ]);
+    assert_joined_whole(&mut drafted, "drafted", json!({}), 8_100.0 + 110.0 * 24.0 - 90.0 * 2.0);
+}
+
+/// The middles of the open edges of `Mid` that lie on another open one, each once, along x, then y, then
+/// z, and the length of them all.
+fn doubled(s: &Session) -> (Vec<Vec3>, f64) {
+    let (ends, _) = sheet_ends(s, "Mid");
+    let on = |a: &[Vec3], b: &[Vec3]| a[4].dist(b[4]) < 1e-6 && a[0].dist(b[0]).min(a[0].dist(b[8])) < 1e-6;
+    let mut found: Vec<&Vec<Vec3>> = ends.iter().enumerate().filter(|(i, e)| ends[..*i].iter().any(|o| on(e, o))).map(|(_, e)| e).collect();
+    let key = |v: Vec3| [v.x, v.y, v.z].map(|x| (x * 1e4).round());
+    found.sort_by(|a, b| key(a[4]).partial_cmp(&key(b[4])).unwrap());
+    (found.iter().map(|e| e[4]).collect(), found.iter().map(|e| e[0].dist(e[8])).sum())
+}
+
+/// `part` as [`assert_joined_whole`] has it, its sheets facing one way or not, and one joint made in part:
+/// the wall's sheet and the plate's lie on one line at a slot on either side of the wall, and are sewn at
+/// those on one side, the longer in all; at the others, `open` long, they lie on each other.
+fn assert_joined_on_one_side(part: impl Fn() -> Session, what: &str, want: f64, open: f64) {
+    for one_way in [true, false] {
+        let extra = json!({"min_aspect": 3, "faces_one_way": one_way});
+        let mut s = part();
+        let (_, warning) = midsurface_area(&mut s, "Part", extra.clone());
+        assert_eq!(warning.matches("was made in part").count(), 1, "{what}, one way {one_way}: {warning}");
+        let (_, length) = doubled(&s);
+        assert!((length - open).abs() < 1e-6, "{what}, one way {one_way}: {length} open, not {open}");
+        assert_joined_whole(&mut part(), &format!("{what}, one way {one_way}"), extra, want);
+    }
+}
+
+/// Slots through the 90 x 90 plate that end under the middle of the wall on it, on y = `y`, 4 thick, 20
+/// high: some reach there from the near side and some from the far one. Half the wall's foot is on the
+/// plate everywhere, so the sheet is the plate less its slots, the wall's length by 20 and 2 more along
+/// the plate. The wall ends on the plate's sheet with one half of it alone at each slot, and joined to
+/// the near half at some and to the far half at others, the sheets would turn over: the build was
+/// refused. It's joined to the plate on one side, the one with more slot in all, and says so. Past both ends of the plate, where the
+/// plate's sheet is in two halves, stopping on it, where it is one with holes, and with a slot at either
+/// end, where the halves meet in one piece; each as it is and turned.
+#[test]
+fn a_wall_with_slots_to_its_middle_from_both_sides_is_joined_to_the_plate_on_one() {
+    // A slot to y = `y` from the near side (`deep` below 0) or the far one.
+    let slot = |x: f64, long: f64, y: f64, deep: f64| -> Block { ([x, y + f64::min(deep, 0.0), -1.0], [long, f64::abs(deep), 6.0]) };
+    let wall = |x0: f64, x1: f64, y: f64| -> Block { ([x0, y - 2.0, 4.0], [x1 - x0, 4.0, 20.0]) };
+    let cases: [(&str, Vec<Block>, Block, f64, f64); 5] = [
+        ("stopping on the plate", vec![slot(21.0, 9.0, 28.0, -13.0), slot(8.0, 6.0, 28.0, 13.0)], wall(-10.0, 87.0, 28.0), 9_919.0 + 100.0, 6.0),
+        (
+            "past both ends",
+            vec![slot(34.0, 9.0, 57.0, -13.0), slot(21.0, 9.0, 57.0, 13.0), slot(47.0, 7.0, 57.0, 13.0)],
+            wall(-10.0, 95.0, 57.0),
+            8_100.0 - 25.0 * 13.0 + 105.0 * 20.0 + 90.0 * 2.0,
+            9.0,
+        ),
+        (
+            "two on one side",
+            vec![slot(8.0, 4.0, 55.0, -13.0), slot(21.0, 7.0, 55.0, -13.0), slot(73.0, 8.0, 55.0, 13.0)],
+            wall(-1.0, 87.0, 55.0),
+            8_100.0 - 19.0 * 13.0 + 88.0 * 20.0 + 87.0 * 2.0,
+            8.0,
+        ),
+        (
+            "a slot at either end",
+            vec![slot(-1.0, 11.0, 30.0, -10.0), slot(80.0, 11.0, 30.0, 10.0)],
+            wall(-10.0, 100.0, 30.0),
+            8_100.0 - 200.0 + 110.0 * 20.0 + 90.0 * 2.0,
+            10.0,
+        ),
+        (
+            "three on each side",
+            (0..6).map(|i| slot(5.0 + 14.0 * f64::from(i), 6.0, 45.0, if i % 2 == 0 { -10.0 } else { 10.0 })).collect(),
+            wall(-10.0, 100.0, 45.0),
+            8_100.0 - 360.0 + 110.0 * 20.0 + 90.0 * 2.0,
+            18.0,
+        ),
+    ];
+    for (what, slots, wall, want, open) in cases {
+        let part = || plate_with_walls([90.0, 90.0], &slots, &[wall]);
+        assert_joined_on_one_side(part, what, want, open);
+        for (axis, angle) in TURNS.into_iter().chain(TURNS_REFUSED) {
+            assert_joined_on_one_side(|| turned(part(), axis, angle), &format!("{what}, turned {angle} about {axis:?}"), want, open);
+        }
+        // Seen in a mirror (x to 90 - x, then y to 90 - y), and turned upside down.
+        let across = |k: usize| {
+            move |(corner, size): &Block| -> Block { (std::array::from_fn(|i| if i == k { 90.0 - corner[i] - size[i] } else { corner[i] }), *size) }
+        };
+        for k in [0, 1] {
+            let slots: Vec<Block> = slots.iter().map(across(k)).collect();
+            assert_joined_on_one_side(|| plate_with_walls([90.0, 90.0], &slots, &[across(k)(&wall)]), &format!("{what}, mirrored {k}"), want, open);
+        }
+        assert_joined_on_one_side(|| turned(part(), [1, 0, 0], 180), &format!("{what}, upside down"), want, open);
+        // The faces in other orders (the slots cut the other way round, the wall standing before them) and
+        // the walls picked in both: the same places stay open.
+        let mut s = part();
+        midsurface_area(&mut s, "Part", json!({"min_aspect": 3}));
+        let (places, _) = doubled(&s);
+        let slots_back: Vec<Block> = slots.iter().rev().copied().collect();
+        let wall_first = || {
+            let mut s = plate_with_walls([90.0, 90.0], &[], &[wall]);
+            for (corner, [l, w, _]) in &slots {
+                let slot = json!({"corner": corner, "length": l, "width": w, "height": 5, "operation": "cut", "targets": ["Part"]});
+                s.execute("solid.box", &slot).unwrap_or_else(|e| panic!("{e}"));
+            }
+            s
+        };
+        for (order, made) in
+            [&part as &dyn Fn() -> Session, &|| plate_with_walls([90.0, 90.0], &slots_back, &[wall]), &wall_first].into_iter().enumerate()
+        {
+            let analysis = made()
+                .execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm", "min_aspect": 3}))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let pairs = analysis.get("pairs").and_then(Value::as_array).cloned().unwrap_or_default();
+            let sure = |p: &&Value| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 4.0).abs() < 1e-9);
+            let mut points: Vec<Value> = pairs.iter().filter(sure).filter_map(|p| p.get("points").cloned()).collect();
+            // The wall and the plate, or the plate's two halves.
+            assert!(matches!(points.len(), 2 | 3), "{what}: {analysis}");
+            let picked = points.clone();
+            points.reverse();
+            for extra in [json!({"min_aspect": 3}), json!({"min_aspect": 3, "pairs": picked}), json!({"min_aspect": 3, "pairs": points})] {
+                let mut s = made();
+                let (area, warning) = midsurface_area(&mut s, "Part", extra.clone());
+                let (now, length) = doubled(&s);
+                assert!((area - want).abs() < 1e-6 && (length - open).abs() < 1e-6, "{what}, order {order}, {extra}: {area}, {length} open");
+                assert!(
+                    now.len() == places.len() && now.iter().zip(&places).all(|(a, b)| a.dist(*b) < 1e-6),
+                    "{what}, order {order}, {extra}: {now:?}, not {places:?}"
+                );
+                assert_eq!(warning.matches("was made in part").count(), 1, "{what}, order {order}, {extra}: {warning}");
+            }
+        }
+        // All the slots from one side: joined at each of them.
+        let near: Vec<Block> = slots.iter().copied().filter(|([_, y, _], _)| *y < wall.0[1]).collect();
+        let gone: f64 = slots.iter().filter(|b| !near.contains(b)).map(|(_, [l, w, _])| if *l > 10.0 { (l - 1.0) * w } else { l * w }).sum();
+        let mut s = plate_with_walls([90.0, 90.0], &near, &[wall]);
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({"min_aspect": 3}));
+        assert!((area - want - gone).abs() < 1e-6 && !warning.contains("was made in part"), "{what}: {area}: {warning}");
+    }
+}
+
+/// Two parts of a comparison of slotted plates that were refused, as they came: a wall 4 thick and 20
+/// high from x = -11 to 86 on y = 28 over slots 5 x 13 up to it and 8 x 13 from it, and one from
+/// x = -14 to 87 on y = 45 over two up to it, 6 and 7 x 13, and one from it, 7 x 13, each turned.
+#[test]
+fn two_turned_plates_with_slots_to_the_middle_of_a_wall_are_built() {
+    type Part = (Vec<Block>, Block, (Value, i32, Value), f64, f64);
+    let parts: [Part; 2] = [
+        (
+            vec![([8.0, 15.0, -1.0], [5.0, 13.0, 6.0]), ([21.0, 28.0, -1.0], [8.0, 13.0, 6.0])],
+            ([-11.0, 26.0, 4.0], [97.0, 4.0, 20.0]),
+            (json!([3, -3, -1]), 153, json!([-14, 25, 46])),
+            8_100.0 - 65.0 - 104.0 + 1_940.0 + 172.0,
+            5.0,
+        ),
+        (
+            vec![([8.0, 32.0, -1.0], [6.0, 13.0, 6.0]), ([47.0, 32.0, -1.0], [7.0, 13.0, 6.0]), ([73.0, 45.0, -1.0], [7.0, 13.0, 6.0])],
+            ([-14.0, 43.0, 4.0], [101.0, 4.0, 20.0]),
+            (json!([2, 3, 2]), 176, json!([16, 38, 16])),
+            8_100.0 - 78.0 - 91.0 - 91.0 + 2_020.0 + 174.0,
+            7.0,
+        ),
+    ];
+    for (i, (slots, wall, (axis, angle, origin), want, open)) in parts.into_iter().enumerate() {
+        let part = || {
+            let mut s = plate_with_walls([90.0, 90.0], &slots, &[wall]);
+            s.execute("solid.move", &json!({"bodies": ["Part"], "axis": axis, "angle": angle, "origin": origin})).unwrap_or_else(|e| panic!("{e}"));
+            s
+        };
+        assert_joined_on_one_side(part, &format!("part {i}"), want, open);
+    }
+}
+
+/// A saved design picks a sheet by its number, and the two halves of a plate lie between the same
+/// two walls, so the number tells them apart. The sheets come in the order 0.75.0 numbered them in,
+/// though the wall was not sewn to the plate there: a point on each, in the order of the numbers its
+/// release CLI saved for a pick there.
+#[test]
+fn the_sheets_beside_a_wall_over_slots_keep_the_numbers_0_75_0_gave_them() {
+    let three = || plate_with_walls([90.0, 90.0], &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], &[wall_on(-10.0, 100.0)]);
+    let (near, far) = ([5.0, 5.0, 2.0], [5.0, 80.0, 2.0]);
+    let cases: [(&str, Session, Vec<[f64; 3]>); 3] = [
+        ("three slots", three(), vec![near, far, [5.0, 30.0, 15.0]]),
+        ("two plates", two_plates_under_a_wall(), vec![near, far, [100.0, 30.0, 15.0], [195.0, 5.0, 2.0], [195.0, 80.0, 2.0]]),
+        (
+            "two walls crossing",
+            crossing_walls_over_slots(),
+            vec![[85.0, 5.0, 2.0], near, far, [85.0, 80.0, 2.0], [45.0, 5.0, 10.0], [45.0, 85.0, 10.0], [5.0, 30.0, 25.0]],
+        ),
+    ];
+    for (what, mut s, points) in cases {
+        let (_, warning) = midsurface_area(&mut s, "Part", json!({"min_aspect": 3, "faces_one_way": false}));
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("{what}: no midsurface: {warning}"));
+        assert_eq!(mid.body.face_count(), points.len(), "{what}");
+        let numbers: Vec<Option<usize>> = points
+            .iter()
+            .map(|[x, y, z]| {
+                let p = Vec3::new(*x, *y, *z);
+                (0..points.len()).find(|f| mid.body.point_lies_on_face(*f, p, 1e-6).is_ok_and(|on| on.is_some()))
+            })
+            .collect();
+        assert_eq!(numbers, (0..points.len()).map(Some).collect::<Vec<_>>(), "{what}");
+    }
+}
+
+/// `midsurface-wall-over-slots-offsets-0.75.0.sc` was saved by the SolidCraft 0.75.0 release CLI:
+/// [`two_plates_under_a_wall`], its midsurface (19640, the wall not joined) and an Offset by 5 of
+/// each sheet. Rebuilt it is 19904, and each Offset is still of the sheet it was drawn on: a near
+/// half 90 x 30 less three times 8 x 10, a far half 90 x 60 less the same, and the wall
+/// 220 x 20 and 2 more over 132.
+#[test]
+fn offsets_saved_by_0_75_0_stay_on_their_halves_of_the_plate() {
+    let mut opened = open_saved("midsurface-wall-over-slots-offsets-0.75.0.sc");
+    let shown = |s: &Session, when: &str, mid: f64, wall: f64| {
+        let (area, warning) = saved_mid(s);
+        assert!((area - mid).abs() < 1e-6, "{when}: {area}: {warning}");
+        for (name, area, right, far) in
+            [("near1", 2_460.0, false, false), ("far1", 5_160.0, false, true), ("near2", 2_460.0, true, false), ("far2", 5_160.0, true, true)]
+        {
+            let state = s.model.state();
+            let off = state.body(&format!("Off-{name}")).unwrap_or_else(|| panic!("{when}: no body {name}"));
+            let (got, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+            assert!((got - area).abs() < 1e-6, "{when}: {name} is {got} mm²");
+            assert!((at.x > 100.0) == right && (at.y > 30.0) == far && ((at.z - 2.0).abs() - 5.0).abs() < 1e-6, "{when}: {name} is at {at:?}");
+        }
+        let state = s.model.state();
+        let off = state.body("Off-wall").unwrap_or_else(|| panic!("{when}: no body of the wall"));
+        let (got, _) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+        assert!((got - wall).abs() < 1e-6, "{when}: the wall's is {got} mm²");
+    };
+    shown(&opened, "opened", 19_640.0, 4_400.0);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    shown(&opened, "rebuilt", 19_904.0, 4_664.0);
+}
+
+/// The step from the plate's sheet up to the rest of the wall runs along the plate's own end
+/// there, whatever its angle, so the two sheets end together. A plate whose end runs from (0, 0)
+/// to (45, 90) meets the wall's halfway plane y = 30 at x = 15: the wall from x = 0 to 90 is on it
+/// for 75. One whose end leans in from x = 0 at its bottom to 4 at its top has its sheet from
+/// x = 2 on, and the step leans with it: 86 long at z = 4 and 88 at z = 2.
+#[test]
+fn a_wall_steps_along_the_plates_own_end() {
+    let slanted = (json!("XY"), json!([[0, 0], [90, 0], [90, 90], [45, 90]]), 4, 0.0, 6_075.0 + 90.0 * 20.0 + 75.0 * 2.0);
+    let side = json!({"origin": [0, 90, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let bevelled = (side, json!([[0, 0], [90, 0], [90, 4], [4, 4]]), 90, -10.0, 88.0 * 90.0 + 100.0 * 20.0 + (86.0 + 88.0) / 2.0 * 2.0);
+    for (plane, points, distance, from, want) in [slanted, bevelled] {
+        let mut s = drawn_plate_with_a_wall(&plane, &points, distance, from);
+        assert_joined_whole(&mut s, &points.to_string(), json!({}), want);
+    }
+}
+
+/// A plate extruded `distance` from the outline through `points` on `plane`, its top at z = 4, and
+/// a wall 4 thick on y = 30, 20 high from there, from x = `from` to 90.
+fn drawn_plate_with_a_wall(plane: &Value, points: &Value, distance: i32, from: f64) -> Session {
+    let wall = json!({"corner": [from, 28, 4], "length": 90.0 - from, "width": 4, "height": 20, "operation": "join", "targets": ["Part"]});
+    design(&[
+        ("sketch.create", json!({"name": "SPlate", "plane": plane})),
+        ("sketch.line", json!({"points": points, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SPlate", "distance": distance, "operation": "new", "body_name": "Part"})),
+        ("solid.box", wall),
+    ])
+}
+
+/// A plate 4 thick and 90 deep, flat for 90 from x = 0 and bent down by `bend` degrees there, 60
+/// long down the slope (both along its top), and a wall on the flat part from x = -10 to 90.
+fn bent_plate_with_a_wall(bend: f64) -> Session {
+    let bend = bend.to_radians();
+    let (sin, cos, inner) = (bend.det_sin(), bend.det_cos(), 4.0 * (bend / 2.0).det_tan());
+    let (x, z) = (-60.0 * cos, 4.0 - 60.0 * sin);
+    let points = json!([[90, 4], [0, 4], [x, z], [x + 4.0 * sin, z - 4.0 * cos], [inner, 0], [90, 0]]);
+    drawn_plate_with_a_wall(&json!({"origin": [0, 90, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), &points, 90, -10.0)
+}
+
+/// Where the plate bends down under the wall, its flat sheet ends where the two halfway planes
+/// meet, at x = m = 2 tan(bend / 2), and the wall's sheet steps down square to the plate there: at
+/// every bend the flat sheet is 90 (90 - m), the sloping one 90 (60 - m) and the wall's 100 x 20
+/// and 2 (90 - m). At 10 degrees that is 15648.154.
+#[test]
+fn a_wall_past_a_bend_steps_down_where_the_flat_sheet_ends() {
+    for bend in [10.0_f64, 5.0, 1.0] {
+        let m = 2.0 * (bend.to_radians() / 2.0).det_tan();
+        let want = 90.0 * (90.0 - m) + 90.0 * (60.0 - m) + 2_000.0 + 2.0 * (90.0 - m);
+        assert_joined_whole(&mut bent_plate_with_a_wall(bend), &format!("bent by {bend}"), json!({}), want);
+    }
+}
+
+/// A plate bent by less than the angular tolerance has no line its two sheets meet in, so nothing
+/// says where the wall's sheet should step: its side stays whole, and the warning gives that
+/// reason. The plate's sheets are what their faces share, 90 x (90 - 2 m) and 90 x (60 - 2 m).
+#[test]
+fn a_wall_past_a_very_slight_bend_is_left_whole_and_says_why() {
+    let m = 2.0 * (0.3_f64.to_radians() / 2.0).det_tan();
+    let (area, warning) = midsurface_area(&mut bent_plate_with_a_wall(0.3), "Part", json!({}));
+    let want = 90.0 * (150.0 - 4.0 * m) + 2_000.0;
+    assert!((area - want).abs() < 1e-6, "{area}, not {want}: {warning}");
+    assert!(warning.contains("so slight an angle to it"), "{warning}");
+}
+
+/// The face a wall stands on can run on past the sheet of the pair it is in, and then there is no
+/// sheet for the wall to come down to: its side stays whole and both sheets say the joint was not
+/// made. A block 30 thick with a pocket 40 x 70 under a skin 4 thick, the wall 50 long on it, away
+/// from the pocket and past the block's end: 40 x 70 + 50 x 20. A plate 60 x 90 flush with a block
+/// beside it, the wall 70 long on the block and past it: 60 x 90 + 70 x 20.
+#[test]
+fn a_wall_on_a_face_with_no_sheet_under_it_stays_as_high_as_it_was() {
+    let block = |corner: [f64; 3], [l, w, h]: [f64; 3], operation: &str| {
+        ("solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": operation, "targets": ["Part"]}))
+    };
+    let first = |l: f64, h: f64| ("solid.box", json!({"corner": [0, 0, 0], "length": l, "width": 90, "height": h, "body_name": "Part"}));
+    let pocketed = [first(90.0, 30.0), block([10.0, 10.0, -1.0], [40.0, 70.0, 27.0], "cut"), block([60.0, 40.0, 30.0], [50.0, 4.0, 20.0], "join")];
+    let beside = [first(60.0, 4.0), block([60.0, 0.0, -26.0], [60.0, 90.0, 30.0], "join"), block([70.0, 28.0, 4.0], [70.0, 4.0, 20.0], "join")];
+    for (what, commands, want) in [("over a pocket", pocketed, 3_800.0), ("beside a block", beside, 6_800.0)] {
+        let (area, warning) = midsurface_area(&mut design(&commands), "Part", json!({}));
+        assert!((area - want).abs() < 1e-6, "{what}: {area}, not {want}: {warning}");
+        assert_eq!(warning.matches("was not made").count(), 2, "{what}: {warning}");
+    }
+}
+
+/// With two of the plate's corners rounded (radius 10), the wall past the plate's straight end comes
+/// down to its sheet as it does without them: the plate without the rounds' corners, and the wall
+/// 100 x 20 and 90 x 2.
+#[test]
+fn a_wall_past_a_plate_with_rounded_corners_comes_down_to_it() {
+    let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
+    round_off(&mut s, &[[90.0, 90.0, 2.0], [90.0, 0.0, 2.0]], 10.0);
+    join_block(&mut s, wall_on(-10.0, 90.0));
+    assert_joined_whole(&mut s, "two corners rounded", json!({}), 8_100.0 - 2.0 * cut_off(10.0) + 2_180.0);
+}
+
+/// `edges` of `Part`, each picked by a point on it, rounded with `radius`.
+fn round_off(s: &mut Session, edges: &[[f64; 3]], radius: f64) {
+    s.execute("solid.fillet", &json!({"edges": edges, "radius": radius, "body": "Part"})).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// What rounding one square corner with `radius` takes off a sheet: the square less a quarter disc.
+fn cut_off(radius: f64) -> f64 {
+    radius * radius * (1.0 - std::f64::consts::FRAC_PI_4)
+}
+
+/// `block` joined to `Part`.
+fn join_block(s: &mut Session, (corner, [l, w, h]): Block) {
+    let block = json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "join", "targets": ["Part"]});
+    s.execute("solid.box", &block).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The four corners of the 90 x 90 plate.
+const PLATE_CORNERS: [[f64; 3]; 4] = [[0.0, 0.0, 2.0], [90.0, 0.0, 2.0], [90.0, 90.0, 2.0], [0.0, 90.0, 2.0]];
+
+/// A rounded corner stays on its curve, and the straight sides beside it are moved in parts as they
+/// are without it. The plate 90 x 90, its corners rounded by 10 or not, and the wall on y = 30, its
+/// two top corners rounded by 5 or not: past the plate's both ends (110 x 20 and 90 x 2), and from
+/// end to end over a slot 10 x 20 (90 x 20 and 80 x 2, the plate 200 less). Turned in space too.
+#[test]
+fn a_rounded_wall_or_plate_is_joined_in_part_with_its_rounds_kept() {
+    let cases: [(&str, &[Block], [f64; 2], f64); 2] = [
+        ("past both ends", &[], [-10.0, 100.0], 8_100.0 + 110.0 * 20.0 + 90.0 * 2.0),
+        ("over a slot", &[slot_at(40.0)], [0.0, 90.0], 7_900.0 + 90.0 * 20.0 + 80.0 * 2.0),
+    ];
+    for (what, cuts, [x0, x1], want) in cases {
+        for (plate, wall) in [(true, false), (false, true), (true, true)] {
+            let part = || {
+                let mut s = plate_with_walls([90.0, 90.0], cuts, &[]);
+                if plate {
+                    round_off(&mut s, &PLATE_CORNERS, 10.0);
+                }
+                join_block(&mut s, wall_on(x0, x1));
+                if wall {
+                    round_off(&mut s, &[[x0, 30.0, 24.0], [x1, 30.0, 24.0]], 5.0);
+                }
+                s
+            };
+            let off = if plate { 4.0 * cut_off(10.0) } else { 0.0 } + if wall { 2.0 * cut_off(5.0) } else { 0.0 };
+            let what = format!("{what}, plate rounded: {plate}, wall rounded: {wall}");
+            assert_joined_whole(&mut part(), &what, json!({}), want - off);
+            let (axis, angle) = TURNS[0];
+            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{what}, turned"), json!({}), want - off);
+        }
+    }
+}
+
+/// A wall from the end of a plate with rounded corners over a slot, stopping on the plate: the slot is a
+/// hole in the plate's sheet, whole under the wall. The slot is 10 x 20, square or with its own four
+/// corners rounded by 3, which stay round in the hole. The wall is 70 x 20, and 60 x 2 either side of
+/// the slot.
+#[test]
+fn a_slot_under_a_wall_on_a_rounded_plate_is_a_hole_with_its_own_rounds() {
+    let slot_corners = [[40.0, 20.0, 2.0], [50.0, 20.0, 2.0], [50.0, 40.0, 2.0], [40.0, 40.0, 2.0]];
+    for rounded in [false, true] {
+        let mut s = plate_with_walls([90.0, 90.0], &[slot_at(40.0)], &[]);
+        round_off(&mut s, &PLATE_CORNERS, 10.0);
+        if rounded {
+            round_off(&mut s, &slot_corners, 3.0);
+        }
+        join_block(&mut s, wall_on(0.0, 70.0));
+        let slot = 200.0 - if rounded { 4.0 * cut_off(3.0) } else { 0.0 };
+        let want = 8_100.0 - 4.0 * cut_off(10.0) - slot + 70.0 * 20.0 + 60.0 * 2.0;
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        assert!((area - want).abs() < want * 1e-9, "slot rounded: {rounded}: {area}, not {want}: {warning}");
+        assert!(!warning.contains("was not made"), "{warning}");
+    }
+}
+
+/// The plate's own side between two rounded corners (radius 10), with a wall 40 wide at it: from
+/// y = 20 to 60 the plate's sheet goes 2 further over the wall's width and the rounds stay. From y = 10,
+/// where a round ends, the side's corner would have to slide along the curve: the side stays whole, as
+/// before, and the warning says why. The wall's sheet is 40 x 22 both times.
+#[test]
+fn a_side_between_rounds_is_stepped_but_not_up_to_a_round() {
+    for (start, further) in [(20.0, 80.0), (10.0, 0.0)] {
+        let mut s = plate_with_walls([90.0, 90.0], &[], &[]);
+        round_off(&mut s, &[[90.0, 90.0, 2.0], [90.0, 0.0, 2.0]], 10.0);
+        join_block(&mut s, ([90.0, start, 0.0], [4.0, 40.0, 24.0]));
+        let want = 8_100.0 - 2.0 * cut_off(10.0) + further + 40.0 * 22.0;
+        if further > 0.0 {
+            assert_joined_whole(&mut s, "between the rounds", json!({}), want);
+        } else {
+            let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+            assert!((area - want).abs() < want * 1e-9, "{area}, not {want}: {warning}");
+            assert!(warning.contains("was not made") && warning.contains("a rounded corner"), "{warning}");
+        }
+    }
+}
+
+/// The other way round, the plate's side meets a wall narrower than it: the wall 40 wide at the
+/// end of the plate 90 deep takes the plate's sheet 2 further over its width (90 x 90 + 40 x 2),
+/// and its own is 40 x 22. And a cap 70 x 20 on a web 90 long: the web's sheet, 90 x 24 up to the
+/// cap, goes 2 further over 70.
+#[test]
+fn a_wall_narrower_than_the_side_it_meets_is_joined_over_its_width() {
+    let narrow = [([90.0, 20.0, 0.0], [4.0, 40.0, 24.0])];
+    assert_joined_whole(&mut plate_with_walls([90.0, 90.0], &[], &narrow), "at the plate's end", json!({}), 8_180.0 + 40.0 * 22.0);
+    let mut capped = design(&[
+        ("solid.box", json!({"corner": [0, 28, 0], "length": 90, "width": 4, "height": 24, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [10, 20, 24], "length": 70, "width": 20, "height": 4, "operation": "join", "targets": ["Part"]})),
+    ]);
+    assert_joined_whole(&mut capped, "a cap on a web", json!({}), 90.0 * 24.0 + 70.0 * 2.0 + 70.0 * 20.0);
+}
+
+/// A wall 90 long and 44 high, 4 thick over half its length and 5 over the other, the step on its
+/// far side, with a plate 40 deep on each side of it at half its height. The near plate runs past
+/// both ends of the wall, or past one: its side is one edge there, along two walls whose halfway
+/// planes lie 2 and 2.5 behind it, and it goes 2 further over 45 and 2.5 over the other 45. The far
+/// plate's sheet, no longer than the wall, is 45 x (40 + 2) and 45 x (39 + 2.5). Whichever order the
+/// pairs are in.
+#[test]
+fn a_plate_past_a_wall_of_two_thicknesses_reaches_the_sheets_of_both() {
+    let part = |start: f64, plate: f64| {
+        let wall = [([start, 40.0, -20.0], [90.0, 4.0, 44.0]), ([start + 45.0, 44.0, -20.0], [45.0, 1.0, 44.0])];
+        let far = [([start, 44.0, 0.0], [45.0, 40.0, 4.0]), ([start + 45.0, 45.0, 0.0], [45.0, 39.0, 4.0])];
+        plate_with_walls([plate, 40.0], &[], &[wall[0], wall[1], far[0], far[1]])
+    };
+    let want = |plate: f64| plate * 40.0 + 45.0 * 2.0 + 45.0 * 2.5 + 45.0 * 42.0 + 45.0 * 41.5 + 90.0 * 44.0;
+    let limit = json!({"max_thickness": "6 mm"});
+    for (what, start, plate) in [("past both ends", 10.0, 110.0), ("past the thin end", 10.0, 100.0), ("past the thick end", 0.0, 100.0)] {
+        assert_joined_whole(&mut part(start, plate), what, limit.clone(), want(plate));
+    }
+    let analysis =
+        part(10.0, 110.0).execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "6 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let mut pairs: Vec<Value> =
+        analysis.get("pairs").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("points").cloned()).collect();
+    assert!(pairs.len() >= 6, "{analysis}");
+    pairs.reverse();
+    assert_joined_whole(&mut part(10.0, 110.0), "the last pair first", json!({"max_thickness": "6 mm", "pairs": pairs}), want(110.0));
+}
+
+/// A tab 20 wide and `t` thick from y = `y` on, leaning out 30 degrees from the end x = 0 of a plate 4
+/// thick, its inner face from the plate's top edge up to z = 24.
+fn leaning_tab(name: &str, t: f64, y: f64) -> [(&'static str, Value); 4] {
+    let lean = 30.0_f64.to_radians();
+    let x = |z: f64, off: f64| (z - 4.0) * lean.det_tan() + off / lean.det_cos();
+    let points = json!([[x(0.0, 0.0), 0], [x(0.0, t), 0], [x(24.0, t), 24], [x(24.0, 0.0), 24]]);
+    [
+        ("sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, y + 20.0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.line", json!({"points": points, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": format!("S{name}"), "distance": 20, "operation": "new", "body_name": name})),
+    ]
+}
+
+/// Two tabs lean out 30 degrees from the end x = 0 of a plate 60 x 100 x 4 ([`leaning_tab`]). At the
+/// plate's halfway plane, 2 below its top edge, the halfway plane of a tab `t` thick is at
+/// x = t / (2 cos 30) - 2 tan 30 = (t - 2) tan 30. So the plate's sheet goes 20 tan 30 further under the
+/// tab 3 thick, and it already ends on the other's line, 2 thick: that part of its side stays, and
+/// doesn't keep the first from being joined, whichever comes first along the side. Each tab's own
+/// sheet is 20 by 22 / cos 30.
+#[test]
+fn a_part_of_a_side_that_lies_on_its_line_leaves_the_others_to_be_joined() {
+    let lean = 30.0_f64.to_radians();
+    let want = 6_000.0 + 2.0 * 20.0 * 22.0 / lean.det_cos() + 20.0 * lean.det_tan();
+    for (what, thick, thin) in [("the part to move first", 10.0, 60.0), ("the part on its line first", 60.0, 10.0)] {
+        let mut commands = vec![("solid.box", json!({"corner": [-60, 0, 0], "length": 60, "width": 100, "height": 4, "body_name": "Part"}))];
+        commands.extend(leaning_tab("Thick", 3.0, thick));
+        commands.extend(leaning_tab("Thin", 2.0, thin));
+        commands.push(("solid.combine", json!({"target": "Part", "tools": ["Thick", "Thin"], "operation": "join"})));
+        assert_joined_whole(&mut design(&commands), what, json!({"max_thickness": "6 mm"}), want);
+    }
+}
+
+/// The same two tabs on a plate whose end has a corner where the thin one stops, and runs on from it
+/// in the same line, or 0.2 back over the last 40 (0.29 degrees, less than the angular tolerance): the
+/// thin tab's part of the plate's side runs to that corner, which stays on its line, and the thick
+/// tab is still joined. Bent back, the plate is 40 * 0.2 / 2 smaller. With the corner at either end of
+/// the side.
+#[test]
+fn a_part_that_stays_up_to_a_corner_the_plates_end_runs_on_from_leaves_the_others_to_be_joined() {
+    let lean = 30.0_f64.to_radians();
+    let joined = 2.0 * 20.0 * 22.0 / lean.det_cos() + 20.0 * lean.det_tan();
+    for back in [0.0, 0.2] {
+        let after = json!([[-60, 0], [0, 0], [0, 60], [-back, 100], [-60, 100]]);
+        let before = json!([[-60, 0], [-back, 0], [0, 40], [0, 100], [-60, 100]]);
+        for (what, points, thick) in [("the corner after it", after, 10.0), ("the corner before it", before, 70.0)] {
+            let mut commands = vec![
+                ("sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+                ("sketch.line", json!({"points": points, "closed": true})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "S", "distance": 4, "operation": "new", "body_name": "Part"})),
+            ];
+            commands.extend(leaning_tab("Thick", 3.0, thick));
+            commands.extend(leaning_tab("Thin", 2.0, 40.0));
+            commands.push(("solid.combine", json!({"target": "Part", "tools": ["Thick", "Thin"], "operation": "join"})));
+            let what = format!("{what}, {back} back");
+            assert_joined_whole(&mut design(&commands), &what, json!({"max_thickness": "6 mm"}), 6_000.0 - 20.0 * back + joined);
+        }
+    }
+}
+
+/// Two walls of different thickness go down from the plate's end x = 0, 4 thick from y = 60 on and
+/// 3 up to y = 20, with nothing under the plate between them. There the plate's end closes it, though
+/// the walls' outer faces are one with it, and its sheet keeps that end, x = 0. A wall on y = 30 past
+/// the end steps down at the same x.
+#[test]
+fn a_wall_steps_down_where_the_plates_sheet_ends_between_two_end_walls() {
+    let walls = [([0.0, 60.0, -20.0], [4.0, 30.0, 20.0]), ([0.0, 0.0, -20.0], [3.0, 20.0, 20.0]), ([-10.0, 28.0, 4.0], [110.0, 4.0, 20.0])];
+    let (area, warning) = midsurface_area(&mut plate_with_walls([90.0, 90.0], &[], &walls), "Part", json!({}));
+    // The plate's sheet starts at x = 2 over the 30 of the one end wall, at 1.5 over the 20 of the
+    // other and at 0 over the 40 between them. The two end walls are 22 high; the wall is 110 x 20 and
+    // 2 more over the plate's 90.
+    let want = 8_100.0 - 30.0 * 2.0 - 20.0 * 1.5 + 50.0 * 22.0 + 110.0 * 20.0 + 2.0 * 90.0;
+    assert!((area - want).abs() < 1e-6, "{area}, not {want}: {warning}");
+}
+
+/// The wall past both ends of its plate (10480 mm²) comes out the same turned and far from the
+/// origin, a hundred times smaller and larger, and with its pairs given in either order.
+#[test]
+fn a_wall_past_its_plate_is_joined_wherever_it_is_and_at_any_size() {
+    let plate = || plate_with_walls([90.0, 90.0], &[], &[([-10.0, 28.0, 4.0], [110.0, 4.0, 20.0])]);
+    let mut turned = plate();
+    for params in [
+        json!({"bodies": ["Part"], "axis": [1, 2, 3], "angle": "37 deg", "origin": [0, 0, 0]}),
+        json!({"bodies": ["Part"], "translate": [1000, -2000, 500]}),
+    ] {
+        turned.execute("solid.move", &params).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_joined_whole(&mut turned, "turned and far off", json!({}), 10_480.0);
+    for by in [0.01, 100.0] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 90.0 * by, "width": 90.0 * by, "height": 4.0 * by, "body_name": "Part"})),
+            (
+                "solid.box",
+                json!({"corner": [-10.0 * by, 28.0 * by, 4.0 * by], "length": 110.0 * by, "width": 4.0 * by, "height": 20.0 * by, "operation": "join", "targets": ["Part"]}),
+            ),
+        ]);
+        assert_joined_whole(&mut s, &format!("{by} times the size"), json!({"max_thickness": 5.0 * by}), 10_480.0 * by * by);
+    }
+    let analysis = plate().execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let mut pairs: Vec<Value> =
+        analysis.get("pairs").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("points").cloned()).collect();
+    assert_eq!(pairs.len(), 3, "{analysis}");
+    for order in ["as listed", "the last first"] {
+        assert_joined_whole(&mut plate(), order, json!({"pairs": pairs}), 10_480.0);
+        pairs.reverse();
+    }
+}
+
+/// A round plate has no straight end for the wall's sheet to step along, and the straight side of
+/// each of its own two sheets has the round at both ends, along which no corner slides: everything
+/// stays as it was, and the warning says so for both.
+/// The disc, of radius 45, without the strip 4 wide the wall stands on, and the wall 110 x 20.
+#[test]
+fn a_wall_past_a_round_plate_keeps_its_side_whole() {
+    use std::f64::consts::PI;
+    let mut s = design(&[
+        ("solid.cylinder", json!({"base": [45, 30, 0], "radius": 45, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [-10, 28, 4], "length": 110, "width": 4, "height": 20, "operation": "join", "targets": ["Part"]})),
+    ]);
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    let half = 2.0_f64;
+    let strip = 2.0 * (half * (2025.0 - half * half).sqrt() + 2025.0 * (half / 45.0).det_asin());
+    let want = 2025.0 * PI - strip + 2_200.0;
+    assert!((area - want).abs() < 1e-3, "{area}, not {want}");
+    assert!(warning.contains("the face where that part ends is not flat") && warning.contains("a rounded corner"), "{warning}");
+}
+
+/// Where one wall ends partway past another it crosses, or is lower than the one it crosses, both
+/// sides of its foot (or of the slot it leaves in the other) come together on its halfway plane.
+/// The sheets are whole there and sewn: the plate 90 x 90, the wall along x 90 x 22, and the one
+/// along y 60 x 22, or 90 x 12 where it is 14 high. That one is 28 x 10 on one side of the other wall,
+/// an aspect of sqrt(280) / 4 = 4.2, under the 5 a wall is taken from by default.
+#[test]
+fn a_wall_that_ends_past_a_crossing_or_is_lower_there_is_sewn() {
+    let along = ([0.0, 28.0, 0.0], [90.0, 4.0, 24.0]);
+    for (what, size, standing) in [("ends partway", [4.0, 60.0, 24.0], 60.0 * 22.0), ("lower", [4.0, 90.0, 14.0], 90.0 * 12.0)] {
+        let mut s = plate_with_walls([90.0, 90.0], &[], &[along, ([28.0, 0.0, 0.0], size)]);
+        assert_joined_whole(&mut s, what, json!({"min_aspect": 3}), 8_100.0 + 90.0 * 22.0 + standing);
+    }
+}
+
+/// `midsurface-wall-past-its-plate-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: a
+/// plate 90 x 90 x 4 and a wall from x = -10 to 100, whose sheet it left 2 above the plate's:
+/// 10300 mm². The make family's pending result version rebuilds it on open; the rebuild says the
+/// midsurface came out differently and keeps it, and Undo shows it rebuilt: 180 mm² more.
+#[test]
+fn a_wall_past_its_plate_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let mut opened = open_saved("midsurface-wall-past-its-plate-0.72.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 10_300.0).abs() < 1e-6, "shown as 0.72.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 10_480.0).abs() < 1e-6, "rebuilt: {area}");
+    assert!(!warning.contains("was not made"), "{warning}");
 }

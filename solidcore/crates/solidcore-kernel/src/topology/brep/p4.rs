@@ -2324,6 +2324,7 @@ pub fn stitch_faces_at_requested_tolerance(
         false,
         true,
         &[],
+        false,
     )?;
     eu3::cover_joined_trims(k, b, &raises.joined(b))?;
     Ok(outcome)
@@ -2334,6 +2335,8 @@ pub fn stitch_faces_at_requested_tolerance(
 /// for a caller that sews its sheets again where the stored order joined others there
 /// ([`crate::heal::stitch::parted`]). Each edge it joined is raised to its UV trims as in
 /// [`stitch_faces`].
+/// With `keep_two_sided`, a pair of edges that would close a ring of sheets that turns over stays
+/// apart ([`Stitch::keep_two_sided`]).
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
@@ -2343,6 +2346,7 @@ pub fn stitch_faces_joining_first(
     tolerance: f64,
     strict_tolerance: bool,
     join_first: &[JoinFirst],
+    keep_two_sided: bool,
 ) -> Result<StitchOutcome> {
     let raises = super::p5::StitchRaises::before(b);
     let mut callback = DefaultStitchCallback::new();
@@ -2359,6 +2363,7 @@ pub fn stitch_faces_joining_first(
         false,
         strict_tolerance,
         join_first,
+        keep_two_sided,
     )?;
     eu3::cover_joined_trims(k, b, &raises.joined(b))?;
     Ok(outcome)
@@ -2389,6 +2394,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         false,
         false,
         &[],
+        false,
     )
 }
 
@@ -2443,6 +2449,7 @@ pub fn stitch_faces_splitting_candidates_with_context<'a>(
         true,
         false,
         &[],
+        false,
     )
 }
 
@@ -2478,12 +2485,13 @@ pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
         false,
         false,
         &[],
+        false,
     )
 }
 
 /// [`stitch_faces_with_callback`] with the stitch's word on its faces
 /// ([`crate::heal::stitch::p1::Stitch::outside`]).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn stitch_faces_configured<'a, C: StitchCallback>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2497,6 +2505,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
     join_first: &[JoinFirst],
+    keep_two_sided: bool,
 ) -> Result<StitchOutcome> {
     // lock brep bounding box, until goes out of scope
     let mut lockit = LockBrepBox::new(k, b)?;
@@ -2519,6 +2528,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     // only the Sew at a requested gap limit is strict here
     stitch.state_squeezed_gaps = strict_tolerance;
     stitch.join_first = join_first.to_vec();
+    stitch.keep_two_sided = keep_two_sided;
 
     let mut lists = None;
     if let Some(faces) = faces {

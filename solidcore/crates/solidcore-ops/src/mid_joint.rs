@@ -19,13 +19,15 @@ use solidcore::surface::mid_joint::{
     joint_lines as kernel_joint_lines, joint_lines_counts, move_side_onto_line as kernel_move_side,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
-    root_fillet as kernel_root_fillet, sharp_edge_meets_joint as kernel_sharp_edge_meets_joint,
-    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
-    without_slits_beside as kernel_without_slits, Along as KernelAlong, Coverage,
-    CurvedSide as KernelCurvedSide, EdgeMove as KernelEdgeMove, Ellipse3,
-    FilletWedge as KernelFilletWedge, JointCircle as KernelJointCircle, Line3,
-    Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
-    MOVE, SIDES, SLITS,
+    root_fillet as kernel_root_fillet, sewn_first as kernel_sewn_first,
+    sharp_edge_meets_joint as kernel_sharp_edge_meets_joint, sides_along as kernel_sides_along,
+    sides_on_line as kernel_sides_on_line, step_side_beside as kernel_step_side,
+    whole_outline_beside as kernel_whole_outline, without_slits_beside as kernel_without_slits,
+    Along as KernelAlong, Contact as KernelContact, Coverage, CurvedSide as KernelCurvedSide,
+    EdgeMove as KernelEdgeMove, Ellipse3, FilletWedge as KernelFilletWedge,
+    JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
+    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet, FIRST, MOVE, SIDES, SLITS,
+    STEP, WHOLE,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -274,9 +276,174 @@ pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
     })
 }
 
+/// A part of a side that meets another wall ([`step_side`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Contact {
+    /// The line that part is moved onto: where the two halfway planes meet.
+    pub line: Line,
+    /// The lines the outline steps along where the part starts and ends, in the side's own
+    /// direction; `None` where it runs to the side's own end.
+    pub ends: [Option<Line>; 2],
+}
+
+/// An outline with parts of one side moved ([`solidcore::surface::mid_joint::Stepped`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stepped {
+    /// The outline's corners, the new ones after the side's first corner.
+    pub corners: Vec<[f64; 3]>,
+    /// Where each new corner was on the side before its part moved, in the same order.
+    pub cuts: Vec<[f64; 3]>,
+    /// The parts moved, each by its first corner's index in `corners`.
+    pub parts: Vec<usize>,
+}
+
+impl Answer for Stepped {}
+
+/// The planar polygon `polygon` with parts of its edge `edge` moved onto other lines, the outline
+/// stepping between them and the rest of the edge, which stays; `None` when that makes no outline
+/// ([`solidcore::surface::mid_joint::step_side`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, a
+/// corner or line that is not finite, an edge past the corners, a line's direction of zero
+/// length, or a line outside the polygon's plane.
+pub fn step_side(
+    polygon: &[[f64; 3]],
+    edge: usize,
+    contacts: &[Contact],
+) -> Result<Option<Stepped>> {
+    step_side_beside(polygon, &[], edge, contacts)
+}
+
+/// [`step_side`] for an outline with curved sides: `polygon` holds its corners, `curves` the sides
+/// that do not run straight between them
+/// ([`solidcore::surface::mid_joint::step_side_beside`]). Only a straight side is stepped, and the
+/// curves stay as they are.
+///
+/// # Errors
+/// As [`step_side`], and for a curved side past the corners.
+pub fn step_side_beside(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+    edge: usize,
+    contacts: &[Contact],
+) -> Result<Option<Stepped>> {
+    run("mid_joint::step_side", |k| {
+        // The counts first: nothing too large is copied before the kernel would refuse it.
+        corner_count(STEP, polygon.len())?;
+        corner_count(STEP, polygon.len().saturating_add(contacts.len()))?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let line = |l: &Line| Line3 {
+            point: vec(l.point),
+            direction: vec(l.direction),
+        };
+        let contacts: Vec<KernelContact> = contacts
+            .iter()
+            .map(|c| KernelContact {
+                line: line(&c.line),
+                ends: [c.ends[0].as_ref().map(line), c.ends[1].as_ref().map(line)],
+            })
+            .collect();
+        let curves = curved_sides(STEP, corners.len(), curves)?;
+        let arrays = |points: Vec<Vec3>| points.into_iter().map(array).collect();
+        Ok(
+            kernel_step_side(k, &corners, &curves, edge, &contacts)?.map(|s| Stepped {
+                corners: arrays(s.corners),
+                cuts: arrays(s.cuts),
+                parts: s.parts,
+            }),
+        )
+    })
+}
+
+/// A sheet's outline with nothing in it run along twice ([`whole_outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Whole {
+    /// The outline's corners, in order.
+    pub outline: Vec<[f64; 3]>,
+    /// The holes its slits led in to, each its corners in order.
+    pub holes: Vec<Vec<[f64; 3]>>,
+}
+
 /// `polygon` without its slits (where the outline runs in along a line and straight back out, as
-/// both sides of a rib's foot moved onto its halfway plane leave it), or `None` when it has none
-/// ([`solidcore::surface::mid_joint::without_slits`]).
+/// both sides of a rib's foot moved onto its halfway plane leave it), one that leads in to a closed
+/// ring closed so that the ring is a hole (the slot the rib runs over), or `None` when it has none
+/// ([`solidcore::surface::mid_joint::whole_outline`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
+/// corner that is not finite; [`crate::Error::Cancelled`] when the work is stopped.
+pub fn whole_outline(polygon: &[[f64; 3]]) -> Result<Option<Whole>> {
+    let corners = |ring: Vec<OutlineCorner>| ring.into_iter().map(|(corner, _)| corner).collect();
+    let whole = whole_outline_beside(polygon, &[])?;
+    Ok(whole.map(|whole| Whole {
+        outline: corners(whole.outline),
+        holes: whole.holes.into_iter().map(corners).collect(),
+    }))
+}
+
+/// [`Whole`] for an outline with curved sides ([`whole_outline_beside`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WholeBeside {
+    /// The outline's corners, in order.
+    pub outline: Vec<OutlineCorner>,
+    /// The holes its slits led in to, each its corners in order.
+    pub holes: Vec<Vec<OutlineCorner>>,
+}
+
+/// [`whole_outline`] for an outline whose sides `curves` are curved
+/// ([`solidcore::surface::mid_joint::whole_outline_beside`]): every curved side is kept, in the
+/// outline or in the hole it is a side of.
+///
+/// # Errors
+/// As [`whole_outline`].
+pub fn whole_outline_beside(
+    polygon: &[[f64; 3]],
+    curves: &[CurvedSide],
+) -> Result<Option<WholeBeside>> {
+    run("mid_joint::whole_outline", |k| {
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(WHOLE, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let curves = curved_sides(WHOLE, corners.len(), curves)?;
+        let arrays = |ring: Vec<(Vec3, Option<usize>)>| -> Vec<OutlineCorner> {
+            let corners = ring.into_iter();
+            corners
+                .map(|(corner, curve)| (array(corner), curve))
+                .collect()
+        };
+        Ok(
+            kernel_whole_outline(k, &corners, &curves)?.map(|whole| WholeBeside {
+                outline: arrays(whole.outline),
+                holes: whole.holes.into_iter().map(arrays).collect(),
+            }),
+        )
+    })
+}
+
+/// The pairs of `sheets` (each its corners in order, and whether a side of it was moved in parts
+/// onto the sheets it stands on) to be sewn to each other before the rest: where the same three
+/// sheets end on one line in several pieces, the two that run on into each other there
+/// ([`solidcore::surface::mid_joint::sewn_first`]).
+///
+/// # Errors
+/// As [`whole_outline`].
+pub fn sewn_first(sheets: &[(&[[f64; 3]], bool)]) -> Result<Vec<[usize; 2]>> {
+    run("mid_joint::sewn_first", |k| {
+        for (corners, _) in sheets {
+            corner_count(FIRST, corners.len())?;
+        }
+        let sheets: Vec<(Vec<Vec3>, bool)> = sheets
+            .iter()
+            .map(|(corners, stood)| (corners.iter().copied().map(vec).collect(), *stood))
+            .collect();
+        kernel_sewn_first(k, &sheets)
+    })
+}
+
+/// `polygon` without its slits: where the outline runs in along a line and straight back out, as
+/// both sides of a rib's foot moved onto its halfway plane leave it
+/// ([`solidcore::surface::mid_joint::without_slits`]). `None` when it has none.
 ///
 /// # Errors
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
@@ -385,6 +552,7 @@ pub struct JointLine {
 }
 
 impl Answer for Vec<JointLine> {}
+impl Answer for Vec<[usize; 2]> {}
 
 /// The angle between two planes ([`planes_angle`]).
 #[derive(Clone, Copy, Debug, PartialEq)]

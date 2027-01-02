@@ -28,6 +28,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`], or [`Brep::stitch_sheets`] with `sheets`, with two edges left apart where
+    /// sewn they would close a ring of sheets that turns over, which no orientation of the faces
+    /// fits.
+    pub fn stitch_two_sided(&self, tolerance: f64, sheets: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_two_sided(self.core(), tolerance, sheets).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_two_sided", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "sheets": sheets}));
+        r
+    }
+
     /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));

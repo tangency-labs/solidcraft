@@ -724,11 +724,19 @@ pub fn stitch_sheets(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
-/// [`stitch`], the faces numbered by the rank of the body each came from.
+/// [`stitch`], the faces numbered by the rank of the face each came from.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn stitch_ranked(_bodies: &[&Body], _tol: f64, _rank: &[usize]) -> Result<Body> {
+    refused("stitch")
+}
+
+/// [`stitch`] with two edges left open where sewn they would close a ring of sheets that turns over.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_two_sided(_bodies: &[&Body], _tol: f64, _rank: Option<&[usize]>, _one_way: bool) -> Result<Body> {
     refused("stitch")
 }
 

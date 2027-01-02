@@ -81,6 +81,22 @@ impl Body {
         Ok(self.shared_edges_lain_on(tol)?.into_iter().map(|on| on.edge).collect())
     }
 
+    /// Every two open edges of the body, as [`stitch_two_sided`] made it at `tol`, that lie on each
+    /// other from end to end: where two faces meet and are not sewn
+    /// ([`solidcore_ops::stitch::open_edges_on_each_other`], measured as the stitch pairs edges, to `tol`, taken as
+    /// [`Body::edges_on_shared_edges`] takes it). Record edge indices, the lower first in each pair,
+    /// the pairs in order.
+    ///
+    /// # Errors
+    /// Those of [`Body::edges_on_shared_edges`].
+    pub fn open_edges_on_each_other(&self, tol: f64) -> Result<Vec<[usize; 2]>> {
+        const WHAT: &str = "open edges on each other";
+        let form = self.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
+        let (body, order) = &*form;
+        crate::watch::under_stop(|| solidcore_ops::stitch::open_edges_on_each_other(body, order, pairing_distance(self.size(), tol)))
+            .map_err(|e| crate::body::ops_failure(WHAT, e))
+    }
+
     /// [`Body::edges_on_shared_edges`], each with the shared edge it lies along.
     fn shared_edges_lain_on(&self, tol: f64) -> Result<Vec<solidcore_ops::stitch::EdgeOnShared>> {
         const WHAT: &str = "edges on shared edges";
@@ -2292,6 +2308,16 @@ pub(crate) fn stitch_as_read(bodies: &[&Body], tol: f64) -> Result<(Body, Option
     stitch_judged(bodies, tol, Sew::Imported, false, None)
 }
 
+/// [`stitch`] for sheets that may not all be joined and keep two sides each (a wall that the one
+/// half of its plate ends on along one stretch of their line and the other half along another): two
+/// edges that would close a ring of sheets that turns over stay open, one on the other
+/// (`solidcore_ops::stitch::stitch_two_sided`). With a `rank` the faces are numbered as
+/// [`stitch_ranked`] numbers them, and with `one_way` the sheets are joined as [`stitch_sheets`]
+/// joins them.
+pub fn stitch_two_sided(bodies: &[&Body], tol: f64, rank: Option<&[usize]>, one_way: bool) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::TwoSided { one_way }, false, rank)
+}
+
 /// Which of the kernel's sewings a stitch runs.
 #[derive(Clone, Copy)]
 enum Sew {
@@ -2301,6 +2327,9 @@ enum Sew {
     Uncovered,
     /// Sheets a user sees each side of ([`stitch_sheets`]).
     Sheets,
+    /// Sheets kept two-sided, the seams joined as [`Sew::Sheets`] does with `one_way`
+    /// ([`stitch_two_sided`]).
+    TwoSided { one_way: bool },
     /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
     /// The Sew command's, for sheets a user sees each side of
@@ -2311,8 +2340,8 @@ enum Sew {
     Imported,
 }
 
-/// [`stitch`], the result's faces numbered by the `rank` of the body each came from (one rank a
-/// body, lowest first), as far as the record's order allows: a shell's faces stay together. The
+/// [`stitch`], the result's faces numbered by the `rank` of the face each came from (one rank a
+/// face, those of the first body, then the next one's; lowest first), as far as the record's order allows: a shell's faces stay together. The
 /// sewing numbers them by how the bodies met, which a caller that has to keep an earlier
 /// numbering cannot rely on.
 pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
@@ -2418,11 +2447,8 @@ fn stitch_judged(
         sew => sew,
     };
     let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
-    // Each face of the joined record by its body's rank.
-    let rank: Option<Vec<usize>> = rank.map(|rank| {
-        let of = |part: &usize| owner(&offsets, *part, 0).and_then(|(k, _)| rank.get(k).copied()).unwrap_or(usize::MAX);
-        c.faces.iter().map(of).collect()
-    });
+    // The faces of the joined record are in its canonical order, each by its place among the bodies'.
+    let rank: Option<Vec<usize>> = rank.map(|rank| c.faces.iter().map(|part| rank.get(*part).copied().unwrap_or(usize::MAX)).collect());
     // Before the check left to the feature's end is kept with it: that check is of the body kept.
     let kept = |body: Body| if stays_surface { kept_a_surface(body) } else { Ok(body) };
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
@@ -6509,6 +6535,7 @@ mod imp {
             Sew::Construction => tagged.stitch(tol),
             Sew::Uncovered => tagged.stitch_uncovered(tol),
             Sew::Sheets => tagged.stitch_sheets(tol),
+            Sew::TwoSided { one_way } => tagged.stitch_two_sided(tol, one_way),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),

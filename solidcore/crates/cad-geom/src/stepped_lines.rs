@@ -1,11 +1,15 @@
 //! Parallel lines that take over from one another along their length: where walls beside a flat
 //! mid-surface sheet meet its plane, a wall thicker over part of its length gives a line that
 //! steps aside there. The stretch each wall runs, how far its line stands from another, where one
-//! gives way to the next, and the strips that cut the sheet at those places.
+//! gives way to the next, and the strips that cut the sheet at those places. And the other way
+//! round: which parts of one side of a sheet run along the walls it meets ([`part_of_side`],
+//! [`joined_parts`]).
 
 use cad_values::{Loop2, Region2, Vec2};
 
-use crate::vector::{add, cross, distance_along, length, length_squared, scaled, sub, unit};
+use crate::vector::{
+    add, cross, distance_along, length, length_and_unit, length_squared, scaled, sub, unit,
+};
 
 /// Whether two unit directions lie along one line, either way round.
 #[must_use]
@@ -43,7 +47,13 @@ pub fn offset_from_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [
 /// The point of the line through `origin` in the unit direction `along` nearest `point`.
 #[must_use]
 pub fn nearest_on_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [f64; 3] {
-    add(origin, scaled(along, distance_along(point, origin, along)))
+    point_on_line(origin, along, distance_along(point, origin, along))
+}
+
+/// The point `distance` along the unit direction `along` from `origin`.
+#[must_use]
+pub fn point_on_line(origin: [f64; 3], along: [f64; 3], distance: f64) -> [f64; 3] {
+    add(origin, scaled(along, distance))
 }
 
 /// Whether curves with the control points `points` run along one straight line, or stay at one
@@ -160,6 +170,91 @@ pub fn cut_strips(origin: Vec2, toward: Vec2, cuts: &[f64], far: f64) -> Vec<Reg
             holes: Vec::new(),
         })
         .collect()
+}
+
+/// The part of a side that runs along an edge on the same line ([`part_of_side`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    /// Where it starts and ends, from the side's first corner.
+    pub span: [f64; 2],
+    /// Which of the edge's two ends it starts and ends at; `None` where it runs to the side's
+    /// own end.
+    pub ends: [Option<usize>; 2],
+}
+
+impl Part {
+    /// Whether the edge runs along the whole side.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.ends == [None, None]
+    }
+}
+
+/// The part of `side` that runs along `edge`, the two on one line, whichever way each runs. An
+/// edge that ends within `tolerance` of the side's end, or past it, runs to that end. `None` for
+/// a part no longer than `tolerance`.
+#[must_use]
+pub fn part_of_side(side: [[f64; 3]; 2], edge: [[f64; 3]; 2], tolerance: f64) -> Option<Part> {
+    let (length, along) = length_and_unit(sub(side[1], side[0]))?;
+    let [t0, t1] = edge.map(|p| distance_along(p, side[0], along));
+    let ((lo, first), (hi, second)) = if t0 <= t1 {
+        ((t0, 0), (t1, 1))
+    } else {
+        ((t1, 1), (t0, 0))
+    };
+    let (starts, stops) = (lo > tolerance, hi < length - tolerance);
+    let span = [
+        if starts { lo } else { 0.0 },
+        if stops { hi } else { length },
+    ];
+    (span[1] - span[0] > tolerance).then_some(Part {
+        span,
+        ends: [starts.then_some(first), stops.then_some(second)],
+    })
+}
+
+/// Parts of a side that together leave no gap ([`joined_parts`]), by their indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinedParts {
+    /// The part they start at.
+    pub first: usize,
+    /// The part they end at.
+    pub last: usize,
+}
+
+/// The `parts` of one side, each with where the line it goes to stands from a common one
+/// ([`offset_from_line`]), put together where one starts within `tolerance` of another's end or
+/// before it, in order along the side. `None` when two that touch go to lines more than
+/// `tolerance` apart: the side is asked onto both there.
+#[must_use]
+pub fn joined_parts(parts: &[(Part, [f64; 3])], tolerance: f64) -> Option<Vec<JoinedParts>> {
+    let mut sorted: Vec<(usize, Part, [f64; 3])> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, (part, offset))| (i, *part, *offset))
+        .collect();
+    sorted.sort_by(|a, b| a.1.span[0].total_cmp(&b.1.span[0]).then(a.0.cmp(&b.0)));
+    let mut out: Vec<JoinedParts> = Vec::new();
+    // Where the parts put together so far end, and where their line stands.
+    let mut held: Option<(f64, [f64; 3])> = None;
+    for (i, part, offset) in sorted {
+        match (held, out.last_mut()) {
+            (Some((end, line)), Some(joined)) if part.span[0] <= end + tolerance => {
+                if length_squared(sub(offset, line)) > tolerance * tolerance {
+                    return None;
+                }
+                if part.span[1] > end {
+                    joined.last = i;
+                    held = Some((part.span[1], line));
+                }
+            }
+            _ => {
+                out.push(JoinedParts { first: i, last: i });
+                held = Some((part.span[1], offset));
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -279,5 +374,60 @@ mod tests {
         };
         assert_eq!(corners, vec![box_of(-6.0, 4.0), box_of(4.0, 14.0)]);
         assert!(cut_strips(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), &[], 10.0).is_empty());
+    }
+
+    #[test]
+    fn a_point_on_a_line_is_its_distance_along_it() {
+        let (origin, along) = ([1.0, 2.0, 3.0], [0.0, -1.0, 0.0]);
+        let at = point_on_line(origin, along, 5.0);
+        assert_eq!(at, [1.0, -3.0, 3.0]);
+        assert_eq!(nearest_on_line([9.0, -3.0, 4.0], origin, along), at);
+    }
+
+    #[test]
+    fn the_part_of_a_side_along_an_edge_says_which_ends_are_its_own() {
+        let side = [[-10.0, 0.0, 4.0], [100.0, 0.0, 4.0]];
+        let edge = |a: f64, b: f64| [[a, 0.0, 4.0], [b, 0.0, 4.0]];
+        // A side 110 long over an edge from 0 to 90, given either way round.
+        let part = part_of_side(side, edge(0.0, 90.0), 1e-6);
+        assert_eq!(
+            part,
+            Some(Part {
+                span: [10.0, 100.0],
+                ends: [Some(0), Some(1)]
+            })
+        );
+        let part = part_of_side(side, edge(90.0, 0.0), 1e-6);
+        assert_eq!(part.map(|p| p.ends), Some([Some(1), Some(0)]));
+        // One that reaches the side's end, one past both, and one that only touches it.
+        let part = part_of_side(side, edge(-10.0, 90.0), 1e-6);
+        assert_eq!(part.map(|p| p.ends), Some([None, Some(1)]));
+        assert!(part_of_side(side, edge(-20.0, 120.0), 1e-6).is_some_and(|p| p.is_whole()));
+        assert_eq!(part_of_side(side, edge(100.0, 120.0), 1e-6), None);
+        assert_eq!(part_of_side([[0.0; 3]; 2], edge(0.0, 1.0), 1e-6), None);
+    }
+
+    #[test]
+    fn parts_that_touch_are_one_and_on_two_lines_they_are_refused() {
+        let part = |a: f64, b: f64| Part {
+            span: [a, b],
+            ends: [Some(0), Some(1)],
+        };
+        let (low, lower) = ([0.0, 0.0, -2.0], [0.0, 0.0, -3.0]);
+        // 40..90 and 0..50 overlap, 100..110 stands apart, 10..20 lies inside the second.
+        let parts = [
+            (part(40.0, 90.0), low),
+            (part(0.0, 50.0), low),
+            (part(100.0, 110.0), lower),
+            (part(10.0, 20.0), low),
+        ];
+        let joined = |first, last| JoinedParts { first, last };
+        assert_eq!(
+            joined_parts(&parts, 1e-6),
+            Some(vec![joined(1, 0), joined(2, 2)])
+        );
+        let clash = [(part(0.0, 50.0), low), (part(50.0, 90.0), lower)];
+        assert_eq!(joined_parts(&clash, 1e-6), None);
+        assert_eq!(joined_parts(&[], 1e-6), Some(Vec::new()));
     }
 }

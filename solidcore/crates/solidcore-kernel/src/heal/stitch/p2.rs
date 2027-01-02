@@ -36,6 +36,8 @@
 //!   #2506, not upstream).
 //! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
 //!   ([`Stitch::join_first`], #38412, not upstream): none by default.
+//! - `DoStitching`'s edge gluing leaves apart a pair that would close a ring of sheets that turns
+//!   over ([`Stitch::keep_two_sided`], not upstream): off by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -59,10 +61,11 @@ use std::collections::BTreeMap;
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
-use super::parted::{face_pair, parameter_at};
+use super::parted::{face_pair, parameter_at, Hanging};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
@@ -70,7 +73,7 @@ use crate::geom::tol::{update_object_tolerance, within_contact_tol, zone_tol3d, 
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Vec3, BIG_DOUBLE, PI};
+use crate::math::{Point3, Vec3, BIG_DOUBLE, PI};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
@@ -103,6 +106,84 @@ fn smos_min(a: f64, b: f64) -> f64 {
     } else {
         b
     }
+}
+
+/// Two edges the sewing takes for one ([`Stitch::lie_together`]).
+pub(super) struct Lying {
+    /// The tolerance they were held to.
+    tolerance: f64,
+    /// The middle of the first.
+    middle: Point3,
+    /// The first's direction there.
+    axis: Vec3,
+    /// The parameter of the second at that middle.
+    parameter: f64,
+    /// Whether the second runs the way of the first.
+    pub(super) orientation: OrientType,
+    /// The second's parameters at the start and the end of the first.
+    ends: [f64; 2],
+    /// The largest distance found between them: 0 for two lines, which their ends and middle settle.
+    distance: f64,
+}
+
+/// How a second curve runs along a first ([`along_each_other`]).
+pub(super) struct Along {
+    /// The first's direction at its middle.
+    axis: Vec3,
+    /// Whether the second runs the same way there.
+    orientation: OrientType,
+    /// The second's parameters at the start and the end of the first.
+    ends: [f64; 2],
+    /// The largest distance found between the two: 0 for two lines.
+    pub(super) distance: f64,
+}
+
+/// How `other` runs along `curve`, each over its interval, `other`'s parameter at the middle of
+/// `curve` being `parameter`: the distance is read at five points and, where those are within
+/// `tolerance` and unless `fast`, along the whole of the two.
+pub(super) fn along_each_other(
+    k: &mut Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    (other, other_interval): (&Curve, &Extent1d),
+    parameter: f64,
+    tolerance: f64,
+    fast: bool,
+) -> Result<Along> {
+    // Check relative orientation of the edge curves.
+    let pv = curve.evaluate(k, interval.evaluate(0.5), 1, true, true)?;
+    let pv_other = other.evaluate(k, parameter, 1, true, true)?;
+    let axis = tangent(&pv)?;
+    let (orientation, ends) = if axis.dot(tangent(&pv_other)?) < 0.0 {
+        let ends = [other_interval.max(), other_interval.min()];
+        (OrientType::Opposite, ends)
+    } else {
+        let ends = [other_interval.min(), other_interval.max()];
+        (OrientType::Same, ends)
+    };
+    let lines = (curve.degree()? == 1 && curve.number_natural_knots(k)? == 4)
+        && (other.degree()? == 1 && other.number_natural_knots(k)? == 4);
+    let mut distance = 0.0;
+    if !lines {
+        let largest = |samples| {
+            let [start, end] = ends;
+            let tol = Some(tolerance);
+            curve
+                .curve_max_distance_between(k, interval, other, start, end, samples, tol)
+                .map(|d| d.distance)
+        };
+        // do a quick 5 point distance check
+        distance = largest(5)?;
+        // when asked - do a precise distance check
+        if distance <= tolerance && !fast {
+            distance = largest(0)?;
+        }
+    }
+    Ok(Along {
+        axis,
+        orientation,
+        ends,
+        distance,
+    })
 }
 
 /// A null pointer upstream dereferences (undefined behaviour there).
@@ -166,7 +247,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 /// and [`Self::other_way_is_right`] tells which one is taken.
 pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
-    point: crate::math::Point3,
+    point: Point3,
     /// The first edge's tangent there.
     axis: Vec3,
     /// The stitch tolerance (`Stitch::stitch_tol_3d`), the floor of every pair's gluing
@@ -1299,6 +1380,13 @@ impl Stitch<'_> {
             };
             // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
             // reads the B-rep as the one before left it, and the run ends whatever they return
+            let mut hanging = if self.keep_two_sided {
+                let mut hanging = Hanging::of(b)?;
+                hanging.join_longest(k, b, self)?;
+                Some(hanging)
+            } else {
+                None
+            };
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
             let mut glued = Ok(());
             'rounds: for &asked_only in rounds {
@@ -1319,6 +1407,7 @@ impl Stitch<'_> {
                         &mut cand_edges,
                         &mut modified_faces,
                         out,
+                        hanging.as_mut(),
                         run.as_mut(),
                     );
                     if glued.is_err() {
@@ -1406,6 +1495,91 @@ impl Stitch<'_> {
         Ok(())
     }
 
+    /// Whether the sewing takes the edges `e` and `test_e`, which end at the same vertices, for one:
+    /// the middle of `e` lies on `test_e` and the two keep within the tolerance along their whole
+    /// length. `None` where they do not; how far apart they are then lowers `min_gap`, where one is
+    /// asked for.
+    ///
+    /// The gluing and [`Hanging::join_longest`], which holds joints free for it, both ask this.
+    pub(super) fn lie_together(
+        &self,
+        k: &mut Kernel,
+        b: &Brep,
+        [e, test_e]: [EdgeId; 2],
+        min_gap: &mut Option<f64>,
+    ) -> Result<Option<Lying>> {
+        let tol_3d = self.stitch_tol_3d();
+        let e_ivl = edge::interval(b, e)?;
+        let te_ivl = edge::interval(b, test_e)?;
+        let e_curve = curve_of(b, e)?;
+        let te_curve = curve_of(b, test_e)?;
+
+        // select new tolerance
+        let tolerance = if self.strict_tolerance {
+            tol_3d
+        } else {
+            smos_max(tol_3d, edge::tolerance(b, test_e)? + edge::tolerance(b, e)?)
+        };
+
+        let middle = e_curve.evaluate_point(k, e_ivl.evaluate(0.5))?;
+
+        // If we're finding pdMinUnstitchedEdgeGap, collect every solution.
+        let drop_tol = if min_gap.is_none() {
+            tolerance
+        } else {
+            BIG_DOUBLE
+        };
+
+        // skip edge pair if pE->midPoint is not within tolerance of pTestE
+        let dropped = match te_curve.drop_point(
+            k,
+            &te_ivl,
+            middle,
+            None,
+            drop_tol,
+            Some(te_ivl.mid()),
+            SolverOperation::Minimize,
+        ) {
+            Ok(d) if d.success => d,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            // no drop point, or a failing status
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let mut too_far = |distance: f64| {
+            let far = distance > tolerance;
+            if let (true, Some(gap)) = (far, min_gap.as_mut()) {
+                if distance < *gap {
+                    *gap = distance;
+                }
+            }
+            far
+        };
+        if too_far(dropped.distance) {
+            return Ok(None);
+        }
+
+        let along = along_each_other(
+            k,
+            (e_curve, &e_ivl),
+            (te_curve, &te_ivl),
+            dropped.parameter,
+            tolerance,
+            self.fast_edge_compare,
+        )?;
+        if too_far(along.distance) {
+            return Ok(None);
+        }
+        Ok(Some(Lying {
+            tolerance,
+            middle,
+            axis: along.axis,
+            parameter: dropped.parameter,
+            orientation: along.orientation,
+            ends: along.ends,
+            distance: along.distance,
+        }))
+    }
+
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
     /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
@@ -1422,6 +1596,7 @@ impl Stitch<'_> {
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
         out: &mut Stitching,
+        mut hanging: Option<&mut Hanging>,
         mut run: Option<&mut EdgeGlues>,
     ) -> Result<()> {
         let tol_3d = self.stitch_tol_3d();
@@ -1485,116 +1660,21 @@ impl Stitch<'_> {
                         continue;
                     }
 
-                    let e_ivl = edge::interval(b, e)?;
-                    let te_ivl = edge::interval(b, test_e)?;
-                    let e_curve = curve_of(b, e)?;
-                    let te_curve = curve_of(b, test_e)?;
-
-                    // select new tolerance
-                    let this_tol = if self.strict_tolerance {
-                        tol_3d
-                    } else {
-                        smos_max(tol_3d, edge::tolerance(b, test_e)? + edge::tolerance(b, e)?)
-                    };
-
-                    let mid_pnt = e_curve.evaluate_point(k, e_ivl.evaluate(0.5))?;
-
-                    // If we're finding pdMinUnstitchedEdgeGap, collect every solution.
-                    let guess = te_ivl.mid();
-                    let drop_tol = if out.min_unstitched_edge_gap.is_none() {
-                        this_tol
-                    } else {
-                        BIG_DOUBLE
-                    };
-
-                    // skip edge pair if pE->midPoint is not within tolerance of pTestE
-                    let dropped = match te_curve.drop_point(
-                        k,
-                        &te_ivl,
-                        mid_pnt,
-                        None,
-                        drop_tol,
-                        Some(guess),
-                        SolverOperation::Minimize,
-                    ) {
-                        Ok(d) if d.success => d,
-                        Err(err) if err.is_unported_or_cancelled() => return Err(err),
-                        // no drop point, or a failing status
-                        Ok(_) | Err(_) => continue,
-                    };
-                    let mut dist_to_curve = dropped.distance;
-
-                    if dist_to_curve > this_tol {
-                        if let Some(min_gap) = out.min_unstitched_edge_gap.as_mut() {
-                            if dist_to_curve < *min_gap {
-                                *min_gap = dist_to_curve;
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Check relative orientation of the edge curves.
-                    let pv = e_curve.evaluate(k, e_ivl.evaluate(0.5), 1, true, true)?;
-                    let pv_test = te_curve.evaluate(k, dropped.parameter, 1, true, true)?;
-
-                    let mut orientation = OrientType::Same;
-                    let mut t_start = te_ivl.min();
-                    let mut t_end = te_ivl.max();
-                    if tangent(&pv)?.dot(tangent(&pv_test)?) < 0.0 {
-                        orientation = OrientType::Opposite;
-                        core::mem::swap(&mut t_start, &mut t_end);
-                    }
-
                     // skip edge pairs not within tolerance of one another
-                    let edges_are_lines = (e_curve.degree()? == 1
-                        && e_curve.number_natural_knots(k)? == 4)
-                        && (te_curve.degree()? == 1 && te_curve.number_natural_knots(k)? == 4);
-                    dist_to_curve = 0.0;
-                    if !edges_are_lines {
-                        // do a quick 5 point distance check
-                        dist_to_curve = e_curve
-                            .curve_max_distance_between(
-                                k,
-                                &e_ivl,
-                                te_curve,
-                                t_start,
-                                t_end,
-                                5,
-                                Some(this_tol),
-                            )?
-                            .distance;
-                        if dist_to_curve > this_tol {
-                            if let Some(min_gap) = out.min_unstitched_edge_gap.as_mut() {
-                                if dist_to_curve < *min_gap {
-                                    *min_gap = dist_to_curve;
-                                }
-                            }
-                            continue;
-                        }
-
-                        // when asked - do a precise distance check
-                        if !self.fast_edge_compare {
-                            dist_to_curve = e_curve
-                                .curve_max_distance_between(
-                                    k,
-                                    &e_ivl,
-                                    te_curve,
-                                    t_start,
-                                    t_end,
-                                    0,
-                                    Some(this_tol),
-                                )?
-                                .distance;
-                            if dist_to_curve > this_tol {
-                                if let Some(min_gap) = out.min_unstitched_edge_gap.as_mut() {
-                                    if dist_to_curve < *min_gap {
-                                        *min_gap = dist_to_curve;
-                                    }
-                                }
-                                continue;
-                            }
-                        }
-                    }
+                    let min_gap = &mut out.min_unstitched_edge_gap;
+                    let Some(Lying {
+                        tolerance: this_tol,
+                        middle: mid_pnt,
+                        axis,
+                        parameter,
+                        orientation,
+                        ends: [t_start, t_end],
+                        distance: dist_to_curve,
+                    }) = self.lie_together(k, b, [e, test_e], min_gap)?
+                    else {
+                        continue;
+                    };
+                    let e_ivl = edge::interval(b, e)?;
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
@@ -1624,7 +1704,7 @@ impl Stitch<'_> {
                         }
                         let glue = RadialGlue {
                             point: mid_pnt,
-                            axis: tangent(&pv)?,
+                            axis,
                             tolerance: tol_3d,
                             fast: self.fast_edge_compare,
                         };
@@ -1632,9 +1712,21 @@ impl Stitch<'_> {
                             k,
                             b,
                             (e, e_ivl.evaluate(0.5)),
-                            (test_e, dropped.parameter),
+                            (test_e, parameter),
                             &others,
                         )? {
+                            continue;
+                        }
+                    }
+
+                    // (not upstream) skip a pair whose faces hang together the other way up
+                    let hinge = if hanging.is_some() {
+                        Hanging::hinge(b, e, test_e, orientation)?
+                    } else {
+                        None
+                    };
+                    if let (Some(hanging), Some(hinge)) = (&hanging, hinge) {
+                        if hanging.turns_over(hinge) {
                             continue;
                         }
                     }
@@ -1701,6 +1793,9 @@ impl Stitch<'_> {
                         run.as_deref_mut(),
                     ) {
                         Ok(()) => {
+                            if let (Some(hanging), Some(hinge)) = (hanging.as_deref_mut(), hinge) {
+                                hanging.join(hinge);
+                            }
                             if !choice.keep_first {
                                 *v_edges
                                     .get_mut(jj)
@@ -2586,12 +2681,8 @@ mod tests {
         let k = &Kernel::default();
         // no common edge: glue
         let mut b = Brep::new();
-        let v1 = b
-            .add_vertex(crate::math::Point3::new(0.0, 0.0, 0.0))
-            .unwrap();
-        let v2 = b
-            .add_vertex(crate::math::Point3::new(1.0, 0.0, 0.0))
-            .unwrap();
+        let v1 = b.add_vertex(Point3::new(0.0, 0.0, 0.0)).unwrap();
+        let v2 = b.add_vertex(Point3::new(1.0, 0.0, 0.0)).unwrap();
         let (glue, squeeze, e) = glue_or_squeeze(k, &b, v1, v2, 1.0).unwrap();
         assert!(glue && !squeeze && e.is_none());
     }
@@ -2631,7 +2722,7 @@ mod tests {
     }
 
     /// The line segments from each of `corners` to the next, round to the first.
-    fn polygon(corners: &[crate::math::Point3]) -> Vec<Curve> {
+    fn polygon(corners: &[Point3]) -> Vec<Curve> {
         use crate::primitive::api_curves::create_line_segment;
         (0..corners.len())
             .map(|i| {
@@ -2659,7 +2750,7 @@ mod tests {
     }
 
     fn vertex_at(b: &Brep, x: f64, y: f64) -> VertexId {
-        let at = crate::math::Point3::new(x, y, 0.0);
+        let at = Point3::new(x, y, 0.0);
         bp1::vertices(b, None)
             .unwrap()
             .into_iter()

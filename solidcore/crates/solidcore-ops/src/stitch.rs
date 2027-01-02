@@ -146,6 +146,23 @@ pub fn stitch_sheets(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, how)
 }
 
+/// [`stitch`] (with `sheets`, [`stitch_sheets`]) for sheets that may not all be joined and keep two
+/// sides each: a wall on one plate, say, that the plate's one half ends on along one stretch of
+/// their line and its other half along another. Joined to both, the sheets hang in a ring that turns
+/// over, which [`stitch`] refuses. Here two edges that would close such a ring stay apart, lamina,
+/// one on the other. Where no two would, the result is [`stitch`]'s.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_two_sided(body: Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    let how = How {
+        two_sided: true,
+        sheets,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`cover_widest_tolerance`]): the body keeps its own tolerance, as Repair Part needs, which
 /// sews parts whose check already fails the tolerance-bound tests. The edges sewn are raised to
@@ -193,6 +210,9 @@ struct How {
     sheets: bool,
     /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
     imported: bool,
+    /// Leave apart two edges that would close a ring of sheets that turns over
+    /// ([`stitch_two_sided`]).
+    two_sided: bool,
 }
 
 impl How {
@@ -204,6 +224,7 @@ impl How {
             requested: false,
             sheets: false,
             imported: false,
+            two_sided: false,
         }
     }
 }
@@ -279,10 +300,11 @@ fn sewn(
         cover,
         requested,
         imported,
+        two_sided,
         ..
     } = how;
-    let outcome = if !join_first.is_empty() {
-        stitch_faces_joining_first(k, &mut b, tolerance, requested, join_first)
+    let outcome = if two_sided || !join_first.is_empty() {
+        stitch_faces_joining_first(k, &mut b, tolerance, requested, join_first, two_sided)
     } else if requested {
         stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
     } else {
@@ -977,6 +999,24 @@ pub fn edges_on_shared_edges(body: &Body, order: &Order, reach: f64) -> Result<V
     }
     read_body("stitch::edges_on_shared_edges", body, |k, b| {
         solidcore::query::shared_edges::edges_on_shared_edges(k, b, &order.edges, reach).map(Ok)
+    })?
+}
+
+/// Every two open edges of `body` (`order` its record's) that lie on each other from end to end: where
+/// two faces meet and are not sewn, as [`stitch_two_sided`] leaves a joint that would turn the sheets
+/// over. In record edge indices, the lower first in each pair, the pairs in order; the body is only
+/// read. The kernel says which, by the measure its sewing pairs edges by
+/// ([`solidcore::heal::stitch::parted::open_edges_on_each_other`]), `reach` being the distance the
+/// stitch was made at.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn open_edges_on_each_other(body: &Body, order: &Order, reach: f64) -> Result<Vec<[usize; 2]>> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    read_body("stitch::open_edges_on_each_other", body, |k, b| {
+        solidcore::heal::stitch::parted::open_edges_on_each_other(k, b, &order.edges, reach).map(Ok)
     })?
 }
 
