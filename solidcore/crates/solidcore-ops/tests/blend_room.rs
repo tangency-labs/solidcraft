@@ -4192,38 +4192,29 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
 }
 
 /// A strip's top edge picked with its two long ones, a small boss on the top in the band's way
-/// (#36478, #36570): 0.69.0 cut the boss loose and took its foot. It stands on the blends, whole
-/// above the top, in one solid with the part.
+/// (#36478, #36570, #40074).
 ///
-/// The volume is the part's without the boss, the `3 pi r^2` of the boss above the top and the
-/// column kept under it. The section `h` below the top is the block's less what the two long
-/// blends take and what lies nearer the strip than the top blend's section there. Under the round
-/// the column reaches down to the blends' faces: 7760.264135 + 1.026358 + 0.284740. Under the
-/// chamfer that is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's foot,
-/// and that sliver goes on down as far as the kept layer does, four times the chamfer.
+/// For chamfers 0.69.0 cut the boss loose and took its foot. It stands on the blends, whole above
+/// the top, in one solid with the part. The volume is the part's without the boss, the `3 pi r^2` of
+/// the boss above the top and the column kept under it. The section `h` below the top is the
+/// block's less what the two long blends take and what lies nearer the strip than the top blend's
+/// section there. That is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's
+/// foot, and that sliver goes on down as far as the kept layer does, four times the chamfer.
+///
+/// For rounds (`c = 3, r = 8.087`), the two long edges' bands overlap across the `3 sqrt(2)`
+/// strip (`2 * 8.087 * tan(22.5 deg) = 6.699 > 4.243`), and a single `r = 8.087` ball tangent
+/// to `x = 0` and `y = 20` swallows the strip whole and leaves at most
+/// `8000 - 20 * 8.087^2 * (1 - pi/4) + pi * 0.33^2 * 3 = 7720.329 mm^3`. 0.69.0's `7761.014`
+/// was `40.685 mm^3` above that bound because the chain construction built two separate crossing
+/// rounds meeting in a sharp crease along the strip (#40074): without the boss the two long edges
+/// alone leave `8000 - 20 * 8.087^2 * (1 - pi/4) = 7719.3026`, and with the end edge 0.69.0 to
+/// 0.79.0 left 7760.2641, more with one more edge rounded. Because the top end edge's own
+/// round reaches past the single round, it is now refused with `BandsOverlap` leaving the part
+/// untouched.
 #[test]
 fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     all_fixes();
-    for (c, size, kind, [x, y], r, want, sliver) in [
-        (
-            1.0,
-            1.309,
-            Blend::Chamfer,
-            [2.12, 19.89],
-            0.11,
-            7967.968603,
-            0.0126378 * 4.0 * 1.309,
-        ),
-        (
-            3.0,
-            8.087,
-            Blend::Round,
-            [9.06, 19.67],
-            0.33,
-            7761.575233,
-            0.0,
-        ),
-    ] {
+    let make = |c: f64, [x, y]: [f64; 2], r: f64| {
         let cut = [
             (0.0, 0.0),
             (20.0, 0.0),
@@ -4242,21 +4233,46 @@ fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
             edge_at(&b, [0.0, 20.0 - c, 5.0]),
             edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 20.0]),
         ];
-        blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
-        assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        let got = b.volume(1e-12).unwrap();
-        assert!(
-            got > want - 2e-5 && got < want + sliver + 2e-5,
-            "{kind:?}: {got} vs {want}"
-        );
-        assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
-        let over = make_box([-1.0, -1.0, 20.0], [22.0, 22.0, 9.0]).unwrap();
-        let above = with_tool(b, over, BooleanOp::Intersect)
-            .volume(1e-12)
-            .unwrap();
-        let whole = 3.0 * std::f64::consts::PI * r * r;
-        assert!((above - whole).abs() < 1e-6, "{kind:?}: {above} vs {whole}");
+        (b, edges)
+    };
+
+    // Chamfer: the three prisms legitimately meet in a crease, and the boss stands on them.
+    let (b, edges) = make(1.0, [2.12, 19.89], 0.11);
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[1.309; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = b.volume(1e-12).unwrap();
+    let (want, sliver) = (7967.968603, 0.0126378 * 4.0 * 1.309);
+    assert!(
+        got > want - 2e-5 && got < want + sliver + 2e-5,
+        "Chamfer: {got} vs {want}"
+    );
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let over = make_box([-1.0, -1.0, 20.0], [22.0, 22.0, 9.0]).unwrap();
+    let above = with_tool(b, over, BooleanOp::Intersect)
+        .volume(1e-12)
+        .unwrap();
+    let whole = 3.0 * std::f64::consts::PI * 0.11 * 0.11;
+    assert!((above - whole).abs() < 1e-6, "{above} vs {whole}");
+
+    // Round: refused instead of building two crossing rounds in a sharp crease (#40074).
+    let (b, edges) = make(3.0, [9.06, 19.67], 0.33);
+    let before = b.volume(1e-12).unwrap();
+    match blend(&b, Blend::Round, &edges, &[8.087; 3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BandsOverlap),
+            ..
+        }) => {}
+        other => panic!("Round: expected TooLarge(BandsOverlap), got {other:?}"),
     }
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
 /// A boss square on the strip whose chamfers swallow it (#36570): the strip's own constructions
@@ -7328,6 +7344,160 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let below = half(rounded(&[whole]), 12.875 - 30.0);
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// #40074: a narrow flat's two long edges with one of its end edges picked too must never build
+/// two separate crossing rounds meeting in a crease along the flat.
+///
+/// Closed forms for a symmetric prism of half-angle `theta`, flat width 1 at `x0 = 0.5 / tan(theta)`,
+/// back wall at `x1`, height `H`, and one round of radius `r` touching both converging sides:
+/// - unblended volume: `H * (x1^2 * tan(theta) - 0.25 / tan(theta))`
+/// - one-round volume: `H * (x1^2 * tan(theta) - r^2 * (1 / tan(theta) - (pi / 2 - theta)))`
+///
+/// On a 60° wedge with `r = 1.732`, the one-round ball reaches `x = 1.732` while the end edge's
+/// own round reaches `x = 0.866 + 1.732 = 2.598`, so the 3-edge (and 4-edge with a far edge)
+/// ask is refused with `BandsOverlap` leaving the body untouched (while the two long edges alone
+/// build the exact one-round volume `5197.974933 mm³`). On a sharper 30° wedge with `r = 2.0`,
+/// the one-round ball reaches `x = 5.727 > 3.866`, swallowing the end edge's round whole, so the
+/// 3-edge ask builds the exact one-round wedge (`1011.927056 mm³`). On plates whose sides beyond
+/// the flat are parallel (no single round can replace the two opposing rounds), rounding the long
+/// edges together with end edges still builds cleanly (1.2 mm clipped-corner plate at `r = 0.624`
+/// builds `370.7688 mm³`, matching 0.72.0).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test expectations, not ops geometry
+fn narrow_flat_two_long_edges_with_an_end_edge_never_build_crossing_rounds() {
+    all_fixes();
+    let wedge_volumes = |half_deg: f64, x1: f64, h: f64, r: f64| -> (f64, f64) {
+        let th = half_deg.to_radians();
+        let t = th.tan();
+        let full_tri = x1 * x1 * t;
+        let v0 = h * (full_tri - 0.25 / t);
+        let v_round = h * (full_tri - r * r * (1.0 / t - (std::f64::consts::FRAC_PI_2 - th)));
+        (v0, v_round)
+    };
+
+    // 1) #40074 exact 60° wedge (half-angle 30°), 1 mm flat, H = 24.9, r = 1.732.
+    let (x0, x1, h, r) = (
+        0.5 / 30.0_f64.to_radians().tan(),
+        19.1084_f64,
+        24.9_f64,
+        1.732_f64,
+    );
+    let y1 = x1 * 30.0_f64.to_radians().tan();
+    let ring60 = [(x0, -0.5), (x1, -y1), (x1, y1), (x0, 0.5)];
+    let (v0_60, v_round_60) = wedge_volumes(30.0, x1, h, r);
+    let p_a = [x0, 0.5, h * 0.5];
+    let p_end = [x0, 0.0, 0.0];
+    let p_b = [x0, -0.5, h * 0.5];
+    let p_far = [x1, 0.0, h];
+
+    // Two long edges alone build the exact one-round volume.
+    let b2 = prism(&ring60, h);
+    let e2 = [edge_at(&b2, p_a), edge_at(&b2, p_b)];
+    blend(&b2, Blend::Round, &e2, &[r, r], &[], Corners::Filled).unwrap();
+    assert!(b2.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (b2.volume(1e-10).unwrap() - v_round_60).abs() < 1e-4,
+        "{} vs {v_round_60}",
+        b2.volume(1e-10).unwrap()
+    );
+
+    // Two long edges + one end edge (alone or with a far edge): refused with BandsOverlap.
+    for picks in [vec![p_a, p_end, p_b], vec![p_a, p_end, p_b, p_far]] {
+        let b = prism(&ring60, h);
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![r; edges.len()];
+        match blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) => {}
+            other => panic!("expected TooLarge(BandsOverlap), got {other:?}"),
+        }
+        assert!(
+            (b.volume(1e-10).unwrap() - v0_60).abs() < 1e-6,
+            "body must stay untouched"
+        );
+    }
+
+    // 2) Sharper 30° wedge (half-angle 15°), 1 mm flat, H = 20, r = 2.0: one round swallows the
+    //    end edge's round completely, so 3 edges build the exact one-round wedge.
+    let (x0_30, x1_30, h_30, r_30) = (
+        0.5 / 15.0_f64.to_radians().tan(),
+        15.0_f64,
+        20.0_f64,
+        2.0_f64,
+    );
+    let y1_30 = x1_30 * 15.0_f64.to_radians().tan();
+    let ring30 = [(x0_30, -0.5), (x1_30, -y1_30), (x1_30, y1_30), (x0_30, 0.5)];
+    let (_, v_round_30) = wedge_volumes(15.0, x1_30, h_30, r_30);
+    let b30 = prism(&ring30, h_30);
+    let e30 = [
+        edge_at(&b30, [x0_30, 0.5, 10.0]),
+        edge_at(&b30, [x0_30, 0.0, 0.0]),
+        edge_at(&b30, [x0_30, -0.5, 10.0]),
+    ];
+    blend(&b30, Blend::Round, &e30, &[r_30; 3], &[], Corners::Filled).unwrap();
+    assert!(b30.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        (b30.volume(1e-10).unwrap() - v_round_30).abs() < 1e-4,
+        "{} vs {v_round_30}",
+        b30.volume(1e-10).unwrap()
+    );
+
+    // 3) Parallel-sided plates have no single round that can replace the two opposing rounds:
+    //    both the 1.2 mm clipped-corner plate at r = 0.624 (370.7688 mm³, matching 0.72.0) and
+    //    the 1 mm rectangular plate at r = 0.8 still build cleanly.
+    let clipped = prism(
+        &[
+            (0.0, 0.0),
+            (22.0, 0.0),
+            (22.42, 0.36),
+            (22.42, 0.84),
+            (22.0, 1.2),
+            (0.0, 1.2),
+        ],
+        14.0,
+    );
+    let e_clipped = [
+        edge_at(&clipped, [11.0, 0.0, 14.0]),
+        edge_at(&clipped, [22.21, 0.18, 14.0]),
+        edge_at(&clipped, [22.42, 0.6, 14.0]),
+        edge_at(&clipped, [22.21, 1.02, 14.0]),
+        edge_at(&clipped, [11.0, 1.2, 14.0]),
+    ];
+    blend(
+        &clipped,
+        Blend::Round,
+        &e_clipped,
+        &[0.624; 5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(clipped.check(CheckLevel::All).unwrap().is_valid());
+    let got_clipped = clipped.volume(1e-10).unwrap();
+    assert!(
+        (got_clipped - 370.7688).abs() < 1e-3,
+        "clipped plate volume {got_clipped} vs 370.7688"
+    );
+
+    let plate = make_box([0.0, 0.0, 0.0], [1.0, 20.0, 20.0]).unwrap();
+    let e_plate = [
+        edge_at(&plate, [0.0, 0.0, 10.0]),
+        edge_at(&plate, [0.5, 0.0, 0.0]),
+        edge_at(&plate, [1.0, 0.0, 10.0]),
+    ];
+    blend(
+        &plate,
+        Blend::Round,
+        &e_plate,
+        &[0.8; 3],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(plate.check(CheckLevel::All).unwrap().is_valid());
 }
 
 /// SolidCraft #36046: a blend ending on the round wall of a notch shallower than itself follows
