@@ -4150,30 +4150,31 @@ fn carried_rolled(
                 }
                 continue;
             }
-            let beside = off(classify(k, target, rollover.face, uv, tolerance)?)
+            let off_beyond = off(classify(k, target, rollover.face, uv, tolerance)?);
+            let beside = off_beyond
                 && !(beside_at_ends && (index == 0 || index == last))
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
                     .unwrap_or(false);
-            if beside {
-                let past = sides.beside_ends
-                    && match (t, solver.base().surface(rail)?) {
-                        (Some(t), Some(slot)) => {
-                            let contact =
-                                slot.surface.surface.base_point_extending_for_call(k, uv)?;
-                            past_the_smooth_edge(
-                                k,
-                                target,
-                                &sides.curve,
-                                t,
-                                rollover.edge,
-                                contact,
-                                tolerance,
-                            )?
-                        }
-                        _ => false,
-                    };
-                if !past {
+            if beside && !sides.beside_ends {
+                return Ok(false);
+            }
+            // between ends that lean, an end's contact just past the face beyond too: near enough to
+            // that face to be let through above, it may have come back over the smooth edge
+            if off_beyond && sides.beside_ends {
+                let (Some(t), Some(slot)) = (t, solver.base().surface(rail)?) else {
+                    return Ok(false);
+                };
+                let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                if !past_the_smooth_edge(
+                    k,
+                    target,
+                    &sides.curve,
+                    t,
+                    rollover.edge,
+                    contact,
+                    tolerance,
+                )? {
                     return Ok(false);
                 }
             }
