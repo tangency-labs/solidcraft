@@ -1,0 +1,1 @@
+blend: a round or chamfer saved on a whole edge leaves out the stretch an earlier round added at the edge's end (#38633)
