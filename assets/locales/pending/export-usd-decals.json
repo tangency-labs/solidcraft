@@ -1,0 +1,35 @@
+{
+  "en": {
+    "file_menu.openusd_images": "Decals and canvases in OpenUSD (.usdz)"
+  },
+  "ar": {
+    "file_menu.openusd_images": "الملصقات واللوحات المرجعية في OpenUSD ‏(.usdz)"
+  },
+  "de": {
+    "file_menu.openusd_images": "Aufkleber und Referenzbilder in OpenUSD (.usdz)"
+  },
+  "es": {
+    "file_menu.openusd_images": "Calcomanías y lienzos en OpenUSD (.usdz)"
+  },
+  "eu": {
+    "file_menu.openusd_images": "Kalkomaniak eta oihalak OpenUSD-n (.usdz)"
+  },
+  "fr": {
+    "file_menu.openusd_images": "Décalcomanies et canevas dans OpenUSD (.usdz)"
+  },
+  "he": {
+    "file_menu.openusd_images": "מדבקות וקנבסים ב-OpenUSD ‏(.usdz)"
+  },
+  "ja": {
+    "file_menu.openusd_images": "OpenUSD にデカールとキャンバスを含める (.usdz)"
+  },
+  "ko": {
+    "file_menu.openusd_images": "OpenUSD에 데칼과 캔버스 포함(.usdz)"
+  },
+  "vi": {
+    "file_menu.openusd_images": "Decal và hình ảnh Canvas trong OpenUSD (.usdz)"
+  },
+  "zh": {
+    "file_menu.openusd_images": "在 OpenUSD 中包含贴花和画布（.usdz）"
+  }
+}
