@@ -14,6 +14,23 @@ fn identity(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && id.chars().nth(MAX_NAME).is_none() && !id.chars().any(char::is_control)
 }
 
+// Escape the escape character first so a literal "%2F" stays distinct from a slash.
+fn reading_id(row: &StudyAcquisition) -> String {
+    let field = |s: &str| s.replace('%', "%25").replace('/', "%2F");
+    format!("{}/{}", field(&row.report), field(&row.acquisition))
+}
+
+fn in_mm(value: f64, scale: f64, field: &str) -> Result<f64, String> {
+    let mm = value * scale;
+    if !mm.is_finite() {
+        return Err(format!("{field} is out of range"));
+    }
+    if value != 0.0 && mm == 0.0 {
+        return Err(format!("{field} is too small to resolve in mm"));
+    }
+    Ok(mm)
+}
+
 fn readings(source: &StudyReadings) -> Result<Cow<'_, [StudyAcquisition]>, String> {
     let (csv, column) = match source {
         StudyReadings::Records(rows) if rows.len() <= 4096 => return Ok(Cow::Borrowed(rows)),
@@ -71,11 +88,12 @@ fn records<'a>(
     let mut chosen = BTreeMap::new();
     for row in rows {
         let StudyAcquisition { assembly, component, revision, operation, report, acquisition, value } = row;
-        if ![assembly, component, revision, operation, report, acquisition].into_iter().all(|s| identity(s)) || !(value * scale).is_finite() {
+        if ![assembly, component, revision, operation, report, acquisition].into_iter().all(|s| identity(s)) {
             return Err("give finite readings and nonempty, bounded identities".into());
         }
         let key = (report, acquisition);
-        let label = format!("{report}/{acquisition}");
+        let label = reading_id(row);
+        in_mm(*value, scale, "reading").map_err(|why| format!("{label}: {why}"))?;
         if let Some(first) = ids.insert(key, row) {
             if (first.assembly.as_str(), &first.component, &first.revision, &first.operation, first.value)
                 != (assembly.as_str(), component, revision, operation, *value)
@@ -96,7 +114,7 @@ fn records<'a>(
                 }
                 let (keep, omit) = if (&old.report, &old.acquisition) < key { (old, row) } else { (row, old) };
                 chosen.insert(component, keep);
-                excluded.push(format!("{}/{}: repeat", omit.report, omit.acquisition));
+                excluded.push(format!("{}: repeat", reading_id(omit)));
             }
         }
     }
@@ -111,20 +129,22 @@ pub(super) fn population(input: &MatingInput) -> Result<StudyPopulation, String>
     let mut excluded = Vec::new();
     let bore_rows = readings(&input.bores)?;
     let pin_rows = readings(&input.pins)?;
-    let bores = records(input, &bore_rows, scale, &mut excluded)?;
-    let pins = records(input, &pin_rows, scale, &mut excluded)?;
+    let mut bores = records(input, &bore_rows, scale, &mut excluded)?;
+    let mut pins = records(input, &pin_rows, scale, &mut excluded)?;
     let (mut assemblies, mut components) = (BTreeSet::new(), BTreeSet::new());
     let mut complete = BTreeMap::new();
     let mut pairs = Vec::new();
-    let pair = |b: &StudyAcquisition, p: &StudyAcquisition, weight: f64| StudyMating {
-        assembly: b.assembly.clone(),
-        pin_assembly: p.assembly.clone(),
-        bore_component: b.component.clone(),
-        pin_component: p.component.clone(),
-        bore: format!("{}/{}", b.report, b.acquisition),
-        pin: format!("{}/{}", p.report, p.acquisition),
-        clearance_mm: (b.value - p.value) * scale,
-        weight,
+    let pair = |b: &StudyAcquisition, p: &StudyAcquisition, weight: f64| -> Result<StudyMating, String> {
+        Ok(StudyMating {
+            assembly: b.assembly.clone(),
+            pin_assembly: p.assembly.clone(),
+            bore_component: b.component.clone(),
+            pin_component: p.component.clone(),
+            bore: reading_id(b),
+            pin: reading_id(p),
+            clearance_mm: in_mm(b.value - p.value, scale, "clearance")?,
+            weight,
+        })
     };
     for link in &input.links {
         if ![&link.assembly, &link.bore, &link.pin].into_iter().all(|s| identity(s))
@@ -134,16 +154,23 @@ pub(super) fn population(input: &MatingInput) -> Result<StudyPopulation, String>
         {
             return Err("give distinct assembly and component identities".into());
         }
-        let (Some(&b), Some(&p)) = (bores.get(link.bore.as_str()), pins.get(link.pin.as_str())) else {
+        let members = (bores.remove(link.bore.as_str()), pins.remove(link.pin.as_str()));
+        let (Some(b), Some(p)) = members else {
+            if let Some(row) = members.0.or(members.1) {
+                excluded.push(format!("{}: missing partner", reading_id(row)));
+            }
             excluded.push(format!("{}: missing bore or pin", link.assembly));
             continue;
         };
         if b.assembly != link.assembly || p.assembly != link.assembly {
             excluded.push(format!("{}: broken membership", link.assembly));
-            pairs.push(pair(b, p, 0.0));
+            pairs.push(pair(b, p, 0.0)?);
             continue;
         }
         complete.insert(link.assembly.clone(), (b, p));
+    }
+    for row in bores.into_values().chain(pins.into_values()) {
+        excluded.push(format!("{}: unlinked component", reading_id(row)));
     }
     let n = complete.len();
     let independent = input.policy == StudyMatingPolicy::Independent;
@@ -151,14 +178,11 @@ pub(super) fn population(input: &MatingInput) -> Result<StudyPopulation, String>
     for &(b, p) in complete.values() {
         if independent {
             for &(_, mate) in complete.values() {
-                pairs.push(pair(b, mate, 1.0 / count as f64));
+                pairs.push(pair(b, mate, 1.0 / count as f64)?);
             }
         } else {
-            pairs.push(pair(b, p, 1.0 / count as f64));
+            pairs.push(pair(b, p, 1.0 / count as f64)?);
         }
-    }
-    if pairs.iter().any(|p| !p.clearance_mm.is_finite()) {
-        return Err("clearance is out of range".into());
     }
     let interference = (count > 0).then(|| pairs.iter().filter(|p| p.clearance_mm < 0.0 && p.weight > 0.0).count() as f64 / count as f64);
     excluded.sort();

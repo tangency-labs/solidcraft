@@ -668,6 +668,80 @@ fn draw_complete_matings_and_reopen_the_same_population() {
 }
 
 #[test]
+fn mating_preview_excludes_unlinked_readings_on_either_side_without_changing_the_pairs() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    p["mating_preview"] = assemblies();
+    let before = run(&p);
+    for (side, id) in [("bores", "spare-bore"), ("pins", "spare-pin")] {
+        let rows = p["mating_preview"][side].as_array_mut().unwrap();
+        let mut extra = rows[0].clone();
+        extra["component"] = json!(id);
+        extra["acquisition"] = json!(id);
+        rows.push(extra);
+    }
+    let report = &run(&p)["mating_preview"];
+    assert_eq!(report["pairs"], before["mating_preview"]["pairs"]);
+    assert_eq!(report["excluded"], json!(["r1/spare-bore: unlinked component", "r1/spare-pin: unlinked component"]));
+}
+
+#[test]
+fn mating_preview_distinguishes_a_slash_in_the_report_from_one_in_the_acquisition() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    let mut data = assemblies();
+    for (row, (report, acquisition)) in data["bores"].as_array_mut().unwrap().iter_mut().zip([("r/a", "b"), ("r", "a/b")]) {
+        row["report"] = json!(report);
+        row["acquisition"] = json!(acquisition);
+    }
+    p["mating_preview"] = data;
+    let report = &run(&p)["mating_preview"];
+    assert_eq!(report["pairs"][0]["bore"], "r%2Fa/b");
+    assert_eq!(report["pairs"][1]["bore"], "r/a%2Fb");
+    assert_eq!(report["excluded"], json!([]));
+}
+
+#[test]
+fn mating_preview_accounts_for_each_acquisition() {
+    let mut data = assemblies();
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    let bores = data["bores"].as_array_mut().unwrap();
+    bores[0]["report"] = json!("r/a");
+    bores[0]["acquisition"] = json!("b");
+    let mut repeat = bores[0].clone();
+    repeat["report"] = json!("r");
+    repeat["acquisition"] = json!("a/b");
+    bores.push(repeat);
+    let mut extra = bores[0].clone();
+    extra["component"] = json!("b3");
+    extra["report"] = json!("r%2Fa");
+    bores.push(extra);
+    data["pins"].as_array_mut().unwrap().remove(0);
+    p["mating_preview"] = data;
+    let report = &run(&p)["mating_preview"];
+    assert_eq!(report["eligible"], json!(["A"]));
+    assert_eq!(report["pairs"][0]["bore"], "r/a%2Fb");
+    assert_eq!(report["pairs"][0]["weight"], 1.0);
+    assert_eq!(report["excluded"], json!(["B: missing bore or pin", "r%252Fa/b: unlinked component", "r%2Fa/b: repeat", "r1/b2: missing partner"]));
+}
+
+#[test]
+fn mating_preview_rejects_underflow_of_readings_and_differences() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    let mut data = assemblies();
+    data["unit"] = json!("nm");
+    // In the second case both readings survive conversion, but their difference does not.
+    for (bore, pin, field) in [(1e-318, 2e-318, "reading"), (1e-317, 1.1e-317, "clearance")] {
+        data["bores"][0]["value"] = json!(bore);
+        data["pins"][1]["value"] = json!(pin);
+        p["mating_preview"] = data.clone();
+        let error = refusal(&p);
+        assert!(error.contains(field) && error.contains("too small"), "{error}");
+    }
+    data["pins"][1]["value"] = data["bores"][0]["value"].clone();
+    p["mating_preview"] = data;
+    assert_eq!(run(&p)["mating_preview"]["pairs"][0]["clearance_mm"], 0.0);
+}
+
+#[test]
 fn audit_swaps_replays_repeats_and_missing_members_before_use() {
     let inspect = |data: &Value| {
         let mut p = gap("0.3 mm", "0.4 mm", json!(null));

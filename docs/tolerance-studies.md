@@ -89,7 +89,8 @@ deviation is √(0.1² + 0.1333²) = 0.166667 mm, so 99.73 % of the gaps lie wit
 A `limits_only` variable moves the `mean` by its whole range. Each number of `expected_outside` is then
 taken at the worst mean for it, so `outside_ppm` may be less than the two sides added up.
 
-For one measured contribution the failure fractions count the finite population exactly.
+For one measured contribution the failure fractions count the finite population exactly,
+including when other terms cancel or add a fixed offset.
 For other sums, `all_normal: false` flags a possible approximation. With `limits_only` variables or drift they are an
 upper bound, as long as every other variable is normal. A uniform or triangular process makes them an
 estimate, also together with `limits_only` variables or drift: more parts can fail than they say.
@@ -248,7 +249,9 @@ identity fields and a numeric `value`. Supply 1 to 64 distinct assemblies and up
 readings per side. The report and acquisition ids identify a reading on that side. A replay
 has no additional weight, a conflicting replay is refused. For repeats the lexicographically
 first report and acquisition id at the requested revision and operation wins. Keep all
-records in the portable request. Exclusions name the other readings and incomplete assemblies.
+records in the portable request. Pairs and exclusions identify readings as `report/acquisition`.
+Within each id, `%` is written as `%25` and `/` as `%2F`. Exclusions name the other readings,
+including unlinked components and readings without a partner, and incomplete assemblies.
 
 For `paired`, each eligible assembly has one vote. One draw selects one complete clearance.
 Here both keys give +0.010 mm. With `independent` the same complete population yields four

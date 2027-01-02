@@ -88,6 +88,10 @@ impl ClosingSpread {
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         let mut drift = 0.0;
+        // A fixed reference translates the observed population without adding a draw.
+        let mut fixed = closing.nominal;
+        let mut population = None;
+        let mut other_variation = false;
         // What each size is added up from, as the prediction takes it: from its nominal size, by its drift.
         let mut addends = vec![0.0; variables.len()];
         for influence in &closing.influences {
@@ -104,6 +108,17 @@ impl ClosingSpread {
             };
             // One that cancels moves nothing, also where its distance from nominal is past a double.
             let moved = |size: f64| if cancels { 0.0 } else { influence.sensitivity * (size - variable.nominal) };
+            if !cancels {
+                if spread.sigma == 0.0 && spread.drift == 0.0 {
+                    fixed += moved(spread.mean);
+                } else if population.is_none()
+                    && let Some(values) = variable.distribution.as_ref().and_then(|d| d.observations())
+                {
+                    population = Some((influence.sensitivity, variable.nominal, values));
+                } else {
+                    other_variation = true;
+                }
+            }
             drift += (influence.sensitivity * spread.drift).abs();
             if let Some(addends) = addends.get_mut(influence.variable) {
                 let furthest = spread.ends.map_or(spread.mean.abs(), |ends| ends.min.abs().max(ends.max.abs()));
@@ -133,14 +148,14 @@ impl ClosingSpread {
             let end = |limit: f64| rounding + limit.abs() * f64::EPSILON;
             // A single measured contribution has an exact finite population.
             // In particular a clearance already contains both observed members.
-            if let [one] = closing.influences.as_slice()
-                && let Some(variable) = variables.get(one.variable)
-                && let Some(values) = variable.distribution.as_ref().and_then(|d| d.observations())
+            if !other_variation
+                && limits_only.is_empty()
+                && let Some((sensitivity, nominal, values)) = population
             {
                 let mut below = 0;
                 let mut above = 0;
                 for size in values {
-                    let actual = closing.nominal + one.sensitivity * (size - variable.nominal);
+                    let actual = fixed + sensitivity * (size - nominal);
                     below += usize::from(requirement.min.is_some_and(|min| actual < min - end(min)));
                     above += usize::from(requirement.max.is_some_and(|max| actual > max + end(max)));
                 }

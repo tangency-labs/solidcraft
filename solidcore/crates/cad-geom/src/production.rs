@@ -52,6 +52,46 @@ fn density(z: f64) -> f64 {
     det::exp(-0.5 * z * z) / (2.0 * PI).sqrt()
 }
 
+// Reflect intervals below the mean so neither tail rounds towards one.
+// The density is even, so the signed moment formulas keep their original bounds.
+fn normal_mass(a: f64, b: f64) -> f64 {
+    if b <= 0.0 {
+        tail(-b) - tail(-a)
+    } else {
+        tail(a) - tail(b)
+    }
+}
+
+// On a narrow window subtracting E[Z]² from E[Z²] loses the variance even
+// with accurate tails. Integrate around the midpoint in units of half the width.
+// For z = mid + h*t the density is proportional to exp(-mid*h*t - h²*t²/2).
+fn inspected_moments(a: f64, b: f64, kept: f64) -> (f64, f64) {
+    let (mid, h) = ((a + b) * 0.5, (b - a) * 0.5);
+    if mid.abs() * h + h * h * 0.5 > 1.0 {
+        let shift = (density(a) - density(b)) / kept;
+        let variance = 1.0 + (a * density(a) - b * density(b)) / kept - shift * shift;
+        return (shift, variance);
+    }
+    // The exponent's absolute coefficients sum to at most one. Terms above
+    // degree 36 need at least 19 factors, so their sum is bounded by e/19!.
+    // Differentiate the exponential for the recurrence. Only even powers
+    // survive integration on [-1, 1], with average 1/(power + 1).
+    let (mut prev, mut term) = (0.0, 1.0);
+    let (mut mass, mut first, mut second) = (1.0, 0.0, 1.0 / 3.0);
+    for power in 1..=36 {
+        let n = f64::from(power);
+        (prev, term) = (term, (-mid * h * term - h * h * prev) / n);
+        if power % 2 == 0 {
+            mass += term / (n + 1.0);
+            second += term / (n + 3.0);
+        } else {
+            first += term / (n + 2.0);
+        }
+    }
+    let mean = first / mass;
+    (mid + h * mean, h * h * (second / mass - mean * mean))
+}
+
 impl Distribution {
     fn checked(law: Law, mean: f64, sigma: f64, lower: f64, upper: f64) -> Option<Self> {
         (mean.is_finite()
@@ -139,12 +179,11 @@ impl Distribution {
         // there as well, including when a finite endpoint divided by σ overflows.
         let z = |x: f64| ((x - mean) / sigma).clamp(-40.0, 40.0);
         let (a, b) = (z(lo), z(hi));
-        let kept = tail(a) - tail(b);
+        let kept = normal_mass(a, b);
         if !(sigma > 0.0 && b - a >= 0.001 && kept >= 1e-8) {
             return None;
         }
-        let shift = (density(a) - density(b)) / kept;
-        let variance = 1.0 + (a * density(a) - b * density(b)) / kept - shift * shift;
+        let (shift, variance) = inspected_moments(a, b, kept);
         if variance <= 0.0 {
             return None;
         }
@@ -288,11 +327,11 @@ impl Distribution {
                     b.start + (b.end - b.start) * ((x - b.left) / b.width).max(0.0)
                 }),
             Law::Normal(m, s) => {
-                let top = |v: f64| tail((v - m) / s);
                 if self.lower.is_infinite() {
                     return tail((m - x) / s);
                 }
-                (top(self.lower) - top(x)) / (top(self.lower) - top(self.upper))
+                let a = (self.lower - m) / s;
+                normal_mass(a, (x - m) / s) / normal_mass(a, (self.upper - m) / s)
             }
             Law::Rayleigh(s) => {
                 let z = x / s;
@@ -508,6 +547,25 @@ mod tests {
         }
         let (m, s) = Distribution::rayleigh(2.0).unwrap().moments();
         close(m * m + s * s, 8.0);
+    }
+
+    #[test]
+    fn lower_tail_inspection_matches_its_reflection() {
+        let (lo, hi) = (-4.6241, -4.623);
+        let lower = Distribution::normal(0.0, 1.0, Some((lo, hi))).unwrap();
+        let upper = Distribution::normal(0.0, 1.0, Some((-hi, -lo))).unwrap();
+        let (mean, sigma) = lower.moments();
+        assert!((lo..=hi).contains(&mean));
+        assert!(sigma * sigma <= (hi - lo) * (hi - lo) / 4.0);
+        close(mean, -upper.moments().0);
+        close(sigma / upper.moments().1, 1.0);
+        // Integrate exp(-z²/2) term by term, then use the boundary densities
+        // for the first two moments of the conditional distribution.
+        close(mean, -4.623_549_533_792_261);
+        close(sigma * sigma / 1.008_331_988_566_216e-7, 1.0);
+        let mid = (lo + hi) / 2.0;
+        close(lower.cdf(mid), 0.499_364_262_233_614_7);
+        close(lower.cdf(mid) + upper.cdf(-mid), 1.0);
     }
 
     #[test]
