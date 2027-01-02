@@ -83,6 +83,77 @@ fn cut(a: &Body, b: &Body) -> Body {
 
 const PI: f64 = std::f64::consts::PI;
 
+/// The rounded loft of #42985, joined to a box, rounded and split on its upper rim.
+/// The lower piece must occupy [0,40] x [-30,30] x [0,20], also after a cyclic
+/// rotation of the axes. The neighbouring split at 19.98 already exported correctly.
+#[test]
+fn a_rounded_loft_split_at_its_end_exports_at_every_quality() {
+    use solidcore_record::Seg2;
+
+    for (turned, height) in [(false, 20.0), (true, 20.0), (false, 19.98)] {
+        let case = format!("turned={turned}, split={height}");
+        let world = |x, y, z| if turned { Vec3::new(z, x, y) } else { Vec3::new(x, y, z) };
+        let section_plane = |z| Plane { origin: world(0.0, 0.0, z), x: world(1.0, 0.0, 0.0), y: world(0.0, 1.0, 0.0) };
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let arc = |x, y, start| Seg2::Arc { center: Vec2::new(x, y), radius: 8.0, start, sweep: PI * 0.5 };
+        let lower = Loop2 {
+            segs: vec![
+                line((8.0, -15.0), (32.0, -15.0)),
+                arc(32.0, -7.0, -PI * 0.5),
+                line((40.0, -7.0), (40.0, 7.0)),
+                arc(32.0, 7.0, 0.0),
+                line((32.0, 15.0), (8.0, 15.0)),
+                arc(8.0, 7.0, PI * 0.5),
+                line((0.0, 7.0), (0.0, -7.0)),
+                arc(8.0, -7.0, PI),
+            ],
+        };
+        let upper = Loop2 {
+            segs: vec![
+                line((8.0, -30.0), (40.0, -30.0)),
+                line((40.0, -30.0), (40.0, 30.0)),
+                line((40.0, 30.0), (8.0, 30.0)),
+                arc(8.0, 22.0, PI * 0.5),
+                line((0.0, 22.0), (0.0, -22.0)),
+                arc(8.0, -22.0, PI),
+            ],
+        };
+        let sections =
+            [(section_plane(0.0), Region2 { outer: lower, holes: vec![] }), (section_plane(20.0), Region2 { outer: upper, holes: vec![] })];
+        // Four separate arcs and four lines below, two arcs and four lines above:
+        // no adjacent segments belong to one drawn curve, as in the command script.
+        let loft = crate::loft_regions_joined(&sections, &[false; 14]).unwrap_or_else(|e| panic!("{case}: loft: {e}"));
+        let head = crate::box_solid(world(0.0, -30.0, 20.0), world(40.0, 30.0, 40.0)).unwrap_or_else(|e| panic!("{case}: box: {e}"));
+        let joined = crate::boolean(&loft, &head, BoolOp::Union)
+            .unwrap_or_else(|e| panic!("{case}: join: {e}"))
+            .unwrap_or_else(|| panic!("{case}: empty join"));
+        let rounded =
+            crate::fillet(&joined, &[world(0.0, -30.0, 30.0), world(0.0, 30.0, 30.0)], 8.0).unwrap_or_else(|e| panic!("{case}: round: {e}"));
+        // The plane form of solid.split_body calls half_space for each side. Keep
+        // the negative side here, as keep_name_at=[20,0,10] does in the report.
+        let (part, _) = crate::half_space(&rounded, &section_plane(height), false).unwrap_or_else(|e| panic!("{case}: split: {e}"));
+        let part = part.unwrap_or_else(|| panic!("{case}: empty lower piece"));
+        let measured = crate::measure(&part).unwrap_or_else(|e| panic!("{case}: measure: {e}"));
+        let min = world(0.0, -30.0, 0.0);
+        let max = world(40.0, 30.0, height);
+        if height == 20.0 {
+            assert!(measured.bbox.min.dist(min) < 1e-5 && measured.bbox.max.dist(max) < 1e-5, "{case}: {:?}", measured.bbox);
+        }
+        let along = |p: Vec3| if turned { p.x } else { p.z };
+        assert!(along(measured.bbox.min).abs() < 1e-5 && (along(measured.bbox.max) - height).abs() < 1e-5, "{case}: {:?}", measured.bbox);
+        // MeshQuality's Standard, Fine and Finest use these shares of the box diagonal,
+        // floored at 1 micrometre. At the rim the exact diagonal is sqrt(40²+60²+20²).
+        let size = (max - min).len();
+        for share in [2e-4, 5e-5, 1e-5] {
+            let chord = (size * share).max(0.001);
+            let (mesh, stats) = part.export_mesh(&crate::MeshSpec::chord(chord)).unwrap_or_else(|e| panic!("{case}, share={share}: export: {e}"));
+            assert!(stats.unmeshed.is_empty(), "{case}, share={share}: {:?}", stats.unmeshed);
+            assert!(!mesh.triangles.is_empty(), "{case}, share={share}");
+            assert_watertight(&mesh, &format!("{case}, share={share}"));
+        }
+    }
+}
+
 /// A flat face is exact for any triangulation of its boundary, so a box is two triangles a
 /// face whatever its size (it was a grid capped at a fifth of the body's diagonal: 124
 /// triangles for 20 x 10 x 5).
