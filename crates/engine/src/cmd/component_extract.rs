@@ -1021,7 +1021,7 @@ struct Scope {
     /// Its features and its subcomponents', and the features outside that built its bodies, with the
     /// sketches drawn on those bodies: they all leave this design.
     inside: BTreeSet<u64>,
-    /// The other sketches outside that all of those features use, and the Import features of the linked
+    /// The other sketches outside that any of those features uses, and the Import features of the linked
     /// parts that go along ([`Scope::along`]): copied to the new design, kept here.
     carried: BTreeSet<u64>,
     /// The features outside that built its bodies.
@@ -6334,6 +6334,7 @@ mod tests {
             run(&mut s, "sketch.finish", json!({}));
             let post = run(&mut s, "component.create", json!({"name": "Post"}))["occurrence"].as_u64().unwrap();
             if moved {
+                run(&mut s, "occurrence.ground", json!({"occurrence": post, "grounded": false}));
                 run(&mut s, "occurrence.move", json!({"occurrence": post, "translate": [50, 0, 0], "capture": true}));
             }
             run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 9, "operation": "new", "body_name": "Foot"}));
