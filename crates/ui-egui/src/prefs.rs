@@ -9201,6 +9201,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("panel_window_title_bar", json!(false), PAGE_LAYOUT),
             ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
@@ -18547,6 +18548,31 @@ mod settings_search_tests {
         h.step(&serde_json::json!({"text": "7"})).expect("type");
         h.frames(2);
         assert!(h.app.prefs_window.shell.filter.is_empty(), "typed `{}` into the search", h.app.prefs_window.shell.filter);
+    }
+
+    /// #42084: Ctrl+S in a Preferences number box saves the design, also when the box can't read
+    /// what is typed: its value is none of the design's.
+    #[test]
+    fn ctrl_s_in_a_preferences_number_box_saves_the_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("own.sc");
+        h.app.run("file.save_as", serde_json::json!({"path": path})).unwrap();
+        h.app.run("parameters.add", serde_json::json!({"name": "width", "expression": "10 mm"})).unwrap();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_GENERAL);
+        h.frames(2);
+        crate::prefs::reveal_preference(&mut h, "prefs:max_step_file_mb");
+        let field = crate::scenario::rect_of("prefs:max_step_file_mb").expect("STEP limit field");
+        h.step(&serde_json::json!({"click": [field.center().x, field.center().y]})).expect("click the field");
+        h.frames(2);
+        h.step(&serde_json::json!({"text": "abc"})).expect("type");
+        let limit = h.app.preferences.max_step_file_mb;
+        assert!(h.app.session.is_dirty());
+        h.step(&serde_json::json!({"key": "S", "cmd": true})).unwrap();
+        h.frames(6);
+        h.settle();
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.preferences.max_step_file_mb, limit, "the preference keeps its value");
     }
 
     /// The selected match is scrolled to when the arrows move it, not on every frame, so the

@@ -1,0 +1,1 @@
+blend: two rounds of a constant chord that meet where a face runs on smoothly into one of another curvature end on one arc (#17390)

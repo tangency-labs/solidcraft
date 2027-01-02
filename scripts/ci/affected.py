@@ -20,7 +20,8 @@ With --changed it prints what a pull request tests, instead:
   tests=a b c            the workspace packages the paths themselves change
   solidcore_tests=a b c  the crates of solidcore/ the paths change
   unread=PATH            (a line each) a changed file no package was found for: only the batch tests it
-  extra_tests=FILTER     a nextest filter of further tests: those of a kernel change's kind (KERNEL_KINDS)
+  solidcore_extra=FILTER the same for SolidCore's own tests (SOLIDCORE_NAMED_TESTS)
+  extra_tests=FILTER     a nextest filter of further tests: those of a kernel change's kind (KERNEL_KINDS) and NAMED_TESTS
 The packages that depend on those are compiled on the pull request (Clippy, the test build) and tested
 once, in its merge batch, which takes the selection above. So do the files that can change every
 package: a lockfile, a workspace manifest, the toolchain or .cargo/ picks no package here, and
@@ -79,8 +80,35 @@ KERNEL_KINDS = {
         ENGINE: "test(/^tests::.*(offset|shell|thicken|hollow)/) | test(/^cmd::surface::tests::.*thicken/)"
                 " | test(/^shell_(opening_)?regressions::/)"}),
     "make": (("sweep", "/loft"), {ENGINE: "test(/^tests::.*(sweep|loft|coil|extrude|extend)/) | test(/^thread_tests::/)"}),
+    "surface": (("surface", "sheet", "patch", "stitch", "/trim"), {ENGINE: "test(/^tests::.*(patch|surface|stitch|trim)/)"}),
     "exchange": (("/step_in", "solidcore-step/"), {ENGINE: "test(/^tests::.*(import|step_)/) | test(/^cmd::drawing_gdt::/)"}),
 }
+# Files that a test of another package reads or depends on, and that test, by name: the pull request runs it
+# too. Each one turned a merge batch red after the pull request had passed without it.
+# (pattern of the changed path, package, nextest filter)
+NAMED_TESTS = (
+    # The Home page's pictures are made from the sample scripts.
+    (r"crates/engine/src/sample\.rs", "solidcraft-ui-egui",
+     "test(=home::tests::shipped_sample_pictures_are_bounded_and_match_the_current_scripts)"),
+    # The MCP server's search is tested on the engine's command schemas.
+    (r"crates/engine/src/schema(/.*)?\.rs", "solidcraft-mcp", "test(/^find::tests::/)"),
+    # The importers of other programs' files are tested in solidcraft-io.
+    (r"crates/cadmpeg/src/.*", "solidcraft-io", "test(/^native_cad::/)"),
+    # How designs saved by earlier versions find their regions again.
+    (r"crates/sketch/src/.*", ENGINE, "test(/saved_by/)"),
+    # Trimming and splitting a face, through the kernel's adapter.
+    (r"solidcore/crates/solidcore-ops/src/(.*/)?(trim|split)\.rs", ADAPTER, "test(/^surface_trim::tests::/) | test(/^splitface::/)"),
+    # Names of faces and edges, and the undercut check, ask the kernel for distances and hits.
+    (r"solidcore/crates/solidcore-kernel/src/query(/.*)?\.rs", "solidcraft-doc", "test(/^naming::tests::/)"),
+    (r"solidcore/crates/solidcore-kernel/src/query(/.*)?\.rs", "solidcraft-feature-fabrication", "test(/^undercut::tests::/)"),
+)
+# The same inside solidcore/, for its own tests.
+SOLIDCORE_NAMED_TESTS = (
+    # Surfaces through a net of curves.
+    (r"solidcore/crates/solidcore-kernel/src/(nurbs|surface)(/.*)?\.rs", "solidcore-ops", "test(/^net_sheet::/)"),
+)
+# A file of tests only: it changes nothing another package's test could see.
+TEST_FILE = re.compile(r"/tests/|tests?\.rs$")
 # Changes here can affect every package. The CI workflow and the Windows check it calls are two;
 # other workflows are not.
 FULL_PREFIXES = (".cargo/", ".config/", "scripts/")
@@ -90,7 +118,8 @@ FULL_FILES = ("Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml", ".github/w
 # embedded (below). The TypeScript client (typescript/) is no Rust package: Select checks'
 # `typescript` runs its own tests for it.
 IGNORED_PREFIXES = ("docs/", "packaging/", ".github/", "scripts/claim/", "scripts/triage/", "typescript/")
-IGNORED_FILES = ("vendor/README.md",)
+# deny.toml: only the dependency check reads it, a job of its own.
+IGNORED_FILES = ("vendor/README.md", "deny.toml")
 # Root files that a crate embeds (include_str!), so they are not ignorable documentation.
 EMBEDDED = {
     "ATTRIBUTION.md": "solidcraft-ui-egui",
@@ -326,15 +355,15 @@ def kernel_kinds(paths):
     for path in paths:
         if path.startswith(RESULT_NOTES):
             kinds.add(path[len(RESULT_NOTES):].split("-")[0])
-        elif path.startswith(KERNEL_CODE) and path.endswith(".rs") and not re.search(r"/tests/|tests?\.rs$", path):
+        elif path.startswith(KERNEL_CODE) and path.endswith(".rs") and not TEST_FILE.search(path):
             kinds |= {kind for kind, (words, _) in KERNEL_KINDS.items() if any(w in path for w in words)}
     return kinds & set(KERNEL_KINDS)
 
 
 def extra_tests(paths, tests):
-    """The nextest filter of what a kernel change also runs (KERNEL_KINDS), or "". A package of `tests` runs
+    """The nextest filter of what a kernel change (KERNEL_KINDS) and a file of NAMED_TESTS also run, or "". A package of `tests` runs
     all its tests anyway. Without `tests` (a change in solidcore/ alone) nothing: no test job of the workspace
-    runs then, and it would build the whole workspace for these."""
+    runs then, and it would build the whole workspace for these. The merge batch runs them."""
     if not tests:
         return ""
     wanted = {}
@@ -342,6 +371,25 @@ def extra_tests(paths, tests):
         for package, tests_of in KERNEL_KINDS[kind][1].items():
             if package not in tests and tests_of not in wanted.setdefault(package, []):
                 wanted[package].append(tests_of)
+    named_tests(NAMED_TESTS, paths, tests, wanted)
+    return as_filter(wanted)
+
+
+def named_tests(table, paths, tests, wanted):
+    """Adds to `wanted` ({package: [filter]}) what the files of `table` also run."""
+    for pattern, package, tests_of in table:
+        if package not in tests and any(re.fullmatch(pattern, p) and not TEST_FILE.search(p) for p in paths) and tests_of not in wanted.setdefault(package, []):
+            wanted[package].append(tests_of)
+
+
+def solidcore_extra(paths, crates):
+    """extra_tests() for SolidCore's own tests: SOLIDCORE_NAMED_TESTS, without the crates tested anyway."""
+    wanted = {}
+    named_tests(SOLIDCORE_NAMED_TESTS, paths, crates, wanted)
+    return as_filter(wanted)
+
+
+def as_filter(wanted):
     return " | ".join(f"(package(={p}) & ({' | '.join(fs)}))" for p, fs in sorted(wanted.items()) if fs)
 
 
@@ -583,7 +631,7 @@ def main():
     if a.changed:
         tests, solidcore_tests, unread = changed(meta, paths)
         lines = [f"tests={' '.join(tests)}", f"solidcore_tests={' '.join(solidcore_tests)}",
-                 f"extra_tests={extra_tests(paths, tests)}"]
+                 f"extra_tests={extra_tests(paths, tests)}", f"solidcore_extra={solidcore_extra(paths, solidcore_tests)}"]
         # A path is a contributor's text: one line each, and only plain characters.
         lines += [f"unread={re.sub(r'[^A-Za-z0-9_./+ -]', '?', p)}" for p in unread]
     else:

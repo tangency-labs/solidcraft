@@ -817,6 +817,8 @@ const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tange
 pub(crate) const THICKEN_FACES: &str = "Faces";
 
 fn inputs(k: &Surf) -> Vec<SelInput> {
+    // The points on the pieces to keep: several on one face count one by one.
+    let keep = |label| SelInput { accept: FACES, multi: true, ..SelInput::face_place(label) }.places();
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
@@ -870,9 +872,9 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
             SelInput::new("ui.trim_tool", BODIES | PLANES | FACES | CURVES, true).tip("ui.trim_tool_tip"),
-            SelInput::new("Keep (points on it)", FACES, true).places(),
+            keep("Keep (points on it)"),
             SelInput::new("Other surface (mutual trim)", BODIES, false),
-            SelInput::new("Keep of the other surface", FACES, true).places(),
+            keep("Keep of the other surface"),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
@@ -2569,6 +2571,10 @@ pub(crate) fn commands_in(
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // An extension's kept reference face goes with the law mode only (#35407).
+        if cmd == "surface.extend" && m.get("mode").and_then(Value::as_str) != Some("law") {
+            m.remove("face");
+        }
         // Hidden for one face alone, Corners and the tolerance neither stop it nor change what the
         // feature has saved: a redefine that names neither keeps them.
         if let Surf::Offset { chain, .. } = k
@@ -2652,7 +2658,7 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Optio
 
 /// The frame body `name` is shown in, with the moves not captured yet; `frame` (the feature's
 /// component's) when no body has that name.
-fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
     let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
     found.map_or(*frame, |(.., m)| *m)
@@ -3214,7 +3220,7 @@ pub fn for_feature(
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, face, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -3224,9 +3230,21 @@ pub fn for_feature(
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
+            // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
+            // the face where it is now, shown where its edges are; dropped with the law mode
+            // (`commands`).
+            if let Some(p) = face {
+                let now = face_names
+                    .first()
+                    .filter(|n| !n.is_empty())
+                    .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                let p = now.map_or(p.0, |(_, on)| on);
+                extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
+            }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.
-            let to_name = face_names.first().filter(|name| !name.is_empty());
+            // (its name comes after the reference face's)
+            let to_name = kind.extend_target_slot().and_then(|slot| face_names.get(slot)).filter(|name| !name.is_empty());
             let to_pick = match (up_to, to_name) {
                 (Some(ExtendTo::Face(t)), Some(name)) => {
                     let saved = (!*picks_on_bodies).then_some(frame);
@@ -3447,6 +3465,9 @@ pub fn for_feature(
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
+            // A fixed plane and the tool's point are kept in the frame of the body that is split, and
+            // in the feature's component where there are several.
+            let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
             // A fixed plane is kept as given (origin and normal), not swapped for a pick. A face
             // tool of a split across bodies reopens on its own body, by its saved name if it has one.
             let tool_items: Vec<Sel> = match (tool, plane) {
@@ -3461,14 +3482,10 @@ pub fn for_feature(
                     .collect()
                 }
                 (None, PlaneRef::Custom { plane }) if sketch.is_none() => {
-                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&saved, plane));
                     Vec::new()
                 }
-                _ => {
-                    // The tool's point is kept in the frame of the body that is split.
-                    let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
-                    tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect()
-                }
+                _ => tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect(),
             };
             keep_tool_face(&mut kept, tool.as_ref(), &tool_items);
             // The saved direction in world axes, as a picked direction is: Edit Feature maps both
