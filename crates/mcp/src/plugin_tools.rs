@@ -41,7 +41,37 @@ fn listed(b: &mut dyn Backend, name: Option<&str>) -> Result<Vec<Value>, String>
 /// at most [`MAX_DESCRIPTION`] characters.
 fn plugin_text(text: &str) -> String {
     let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_DESCRIPTION).collect();
-    clean.replace(OPEN, "").replace(CLOSE, "")
+    without_markers(&clean)
+}
+
+/// `text` without a marker, also none that taking one out would join up from what is around it.
+fn without_markers(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        clean.push(c);
+        if let Some(marker) = [OPEN, CLOSE].into_iter().find(|marker| clean.ends_with(marker)) {
+            clean.truncate(clean.len() - marker.len());
+        }
+    }
+    clean
+}
+
+/// The descriptions and titles in a plugin's input schema, without markers. What a value may be
+/// stays as declared.
+fn clean_schema(schema: &mut Value) {
+    match schema {
+        Value::Object(o) => {
+            for (key, v) in o {
+                match (key.as_str(), v) {
+                    ("description" | "title", Value::String(text)) => *text = without_markers(text),
+                    ("const" | "default" | "enum" | "examples", _) => {}
+                    (_, v) => clean_schema(v),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(clean_schema),
+        _ => {}
+    }
 }
 
 fn str_field<'a>(t: &'a Value, key: &str) -> &'a str {
@@ -49,9 +79,9 @@ fn str_field<'a>(t: &'a Value, key: &str) -> &'a str {
 }
 
 /// One listed plugin tool as an MCP tool definition.
-fn definition(t: &Value) -> Option<Value> {
+pub(crate) fn definition(t: &Value) -> Option<Value> {
     let name = t.get("name")?.as_str().filter(|n| is_plugin_tool(n))?;
-    let (plugin, entry) = (str_field(t, "plugin"), str_field(t, "entry"));
+    let (plugin, entry) = (plugin_text(str_field(t, "plugin")), plugin_text(str_field(t, "entry")));
     let plugin_name = plugin_text(str_field(t, "plugin_name"));
     let version = plugin_text(str_field(t, "plugin_version"));
     let effect = str_field(t, "effect");
@@ -99,7 +129,8 @@ fn definition(t: &Value) -> Option<Value> {
          {OPEN}{}{CLOSE}",
         plugin_text(str_field(t, "description"))
     );
-    let schema = t.get("input_schema").filter(|s| s.is_object()).cloned().unwrap_or_else(|| json!({"type": "object"}));
+    let mut schema = t.get("input_schema").filter(|s| s.is_object()).cloned().unwrap_or_else(|| json!({"type": "object"}));
+    clean_schema(&mut schema);
     let mut d = tool(name, &title, &description, schema, annotation);
     d["plugin"] = json!({"id": plugin, "name": plugin_name, "version": version, "entry": entry, "kind": kind, "effect": effect});
     Some(d)
