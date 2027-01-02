@@ -1671,6 +1671,12 @@ pub struct Caches {
     /// Shared as [`Self::face_box_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false;
     /// clearing it changes no result, only speed. Typed by that layer, as [`Self::layer_memo`].
     pub(crate) crossing_memo: LayerMemo,
+    /// Not upstream (tangency-labs/solidcraft#44970): the balls found along edges to be rounded, by
+    /// what their solve reads (`blend::contact_crossings` in solidcore-blend), so the tries of a
+    /// refused round solve each once. Shared as [`Self::face_box_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed. Typed
+    /// by that layer, as [`Self::layer_memo`].
+    pub ball_memo: LayerMemo,
     /// Not upstream: the outlines of faces with many edges, kept while their B-rep is not
     /// written to (`query::face::outline_memo`). Off when [`Kernel::memoize_curve_caches`] is
     /// false; clearing it changes no result, only speed. A [`RefCell`] and not shared: it
@@ -1833,6 +1839,7 @@ impl Default for Caches {
             face_box_memo: Arc::default(),
             station_memo: Arc::default(),
             crossing_memo: Arc::default(),
+            ball_memo: Arc::default(),
             face_outline_memo: RefCell::default(),
             loop_samples_memo: RefCell::default(),
             layer_memo: Arc::default(),
@@ -2305,6 +2312,7 @@ pub struct WorkCounters {
     line_solves_at_limit: Cell<u64>,
     line_searches_reused: Cell<u64>,
     edge_source_caches_built: Cell<u64>,
+    balls_solved: Cell<u64>,
     line_components: Cell<u64>,
     line_strips: Cell<u64>,
     line_strip_boxes: Cell<u64>,
@@ -2714,6 +2722,13 @@ impl WorkCounters {
     #[must_use]
     pub fn edge_source_caches_built(&self) -> u64 {
         self.edge_source_caches_built.get()
+    }
+
+    /// Balls solved against the faces beside an edge to be rounded (`contact_crossings` in
+    /// solidcore-blend); those taken from the memo are not counted. Not the fork's.
+    #[must_use]
+    pub fn balls_solved(&self) -> u64 {
+        self.balls_solved.get()
     }
 
     /// Components of what the certified passes of a solve kept (`certified_line`,
@@ -3351,6 +3366,7 @@ impl WorkCounters {
         self.line_solves_at_limit.set(0);
         self.line_searches_reused.set(0);
         self.edge_source_caches_built.set(0);
+        self.balls_solved.set(0);
         self.line_components.set(0);
         self.line_strips.set(0);
         self.line_strip_boxes.set(0);
@@ -3987,6 +4003,7 @@ impl WorkCounters {
             line_solves_at_limit,
             line_searches_reused,
             edge_source_caches_built,
+            balls_solved,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -4103,6 +4120,7 @@ impl WorkCounters {
             line_solves_at_limit,
             line_searches_reused,
             edge_source_caches_built,
+            balls_solved,
             line_components,
             line_strips,
             line_strip_boxes,
@@ -4354,6 +4372,12 @@ impl WorkCounters {
     pub(crate) fn add_edge_source_cache_built(&self) {
         self.edge_source_caches_built
             .set(self.edge_source_caches_built.get().saturating_add(1));
+    }
+
+    /// Counts one ball solved ([`WorkCounters::balls_solved`]).
+    pub fn add_ball_solved(&self) {
+        self.balls_solved
+            .set(self.balls_solved.get().saturating_add(1));
     }
 
     /// Counts one crossing the certified line pass added.
@@ -5072,6 +5096,7 @@ pub struct SharedMemos {
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     station_memo: LayerMemo,
     crossing_memo: LayerMemo,
+    ball_memo: LayerMemo,
 }
 
 impl Clone for SharedMemos {
@@ -5087,6 +5112,7 @@ impl Clone for SharedMemos {
             face_box_memo: Arc::clone(&self.face_box_memo),
             station_memo: Arc::clone(&self.station_memo),
             crossing_memo: Arc::clone(&self.crossing_memo),
+            ball_memo: Arc::clone(&self.ball_memo),
         }
     }
 }
@@ -5106,6 +5132,7 @@ impl Kernel {
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
             station_memo: Arc::clone(&self.caches.station_memo),
             crossing_memo: Arc::clone(&self.caches.crossing_memo),
+            ball_memo: Arc::clone(&self.caches.ball_memo),
         }
     }
 
@@ -5121,6 +5148,7 @@ impl Kernel {
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
         self.caches.station_memo = Arc::clone(&memos.station_memo);
         self.caches.crossing_memo = Arc::clone(&memos.crossing_memo);
+        self.caches.ball_memo = Arc::clone(&memos.ball_memo);
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -5150,6 +5178,7 @@ impl Kernel {
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 station_memo: Arc::clone(&k.caches.station_memo),
                 crossing_memo: Arc::clone(&k.caches.crossing_memo),
+                ball_memo: Arc::clone(&k.caches.ball_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,

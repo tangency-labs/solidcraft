@@ -3585,6 +3585,90 @@ fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
     }
 }
 
+/// A refused round is tried again in several ways, and each asks where its ball rolls along the
+/// edge (tangency-labs/solidcraft#44970). On the same faces a ball is solved once, whoever asks:
+/// the same body again, or a copy of it. Another size, or an edge of the faces with another
+/// tolerance, is another ball.
+#[test]
+fn a_ball_asked_for_again_on_the_same_faces_is_not_solved_again() {
+    use solidcore::blend::contact_crossings::contact_crossings;
+    all_fixes();
+    let b = block_with_a_slanted_tangent_seam(12.0);
+    let front = edge_at(&b, [6.0, 0.0, 10.0]);
+    let (k, mut brep) = kernel_copy(&b);
+    let e = brep.edge_list()[front];
+    let solved = |brep: &mut solidcore::topology::Brep, r: f64| {
+        let before = k.work_counters.balls_solved();
+        let found = contact_crossings(&k, brep, e, r).unwrap();
+        (found, k.work_counters.balls_solved() - before)
+    };
+    let (found, all) = solved(&mut brep, 1.0);
+    assert_eq!(found.as_ref().map(Vec::len), Some(1));
+    assert!(all >= 65, "{all}");
+    assert_eq!(solved(&mut brep, 1.0), (found.clone(), 0));
+    let mut copy = brep.clone_for_trial().unwrap();
+    assert_eq!(solved(&mut copy, 1.0), (found, 0));
+    assert!(solved(&mut brep, 2.0).1 >= 65);
+    copy.edge_mut(e).unwrap().tolerance *= 2.0;
+    assert_eq!(solved(&mut copy, 1.0).1, all);
+}
+
+/// As [`a_ball_asked_for_again_on_the_same_faces_is_not_solved_again`], where an edge of the faces
+/// has a curve on a surface: the front arc of the block's cylinder, given as its trim on the
+/// cylinder. Such a curve keeps an approximation of itself for the next question. A closer one
+/// kept there makes it another ball.
+#[test]
+fn a_ball_beside_a_curve_on_a_surface_is_not_solved_again() {
+    use solidcore::blend::contact_crossings::contact_crossings;
+    use solidcore::curve::crv_on_surf::CrvOnSurf;
+    use solidcore::curve::curve::{Curve as KernelCurve, CurveKind};
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::{edgeuse::p1::face, Brep};
+    all_fixes();
+    let b = block_with_a_slanted_tangent_seam(12.0);
+    let front = edge_at(&b, [6.0, 0.0, 10.0]);
+    // 4 beyond the seam along x, so 4 cos 30 degrees across it: z = -10 + sqrt(20^2 - 12)
+    let arc = edge_at(&b, [16.0, 0.0, 9.697_715_603_592_208]);
+    let (k, mut brep) = kernel_copy(&b);
+    let (e, arc) = (brep.edge_list()[front], brep.edge_list()[arc]);
+    let solved = |brep: &mut Brep| {
+        let before = k.work_counters.balls_solved();
+        let found = contact_crossings(&k, brep, e, 1.0).unwrap();
+        (found, k.work_counters.balls_solved() - before)
+    };
+    let (found, all) = solved(&mut brep);
+    assert!(all >= 65, "{all}");
+    let trims = brep.edgeuses().iter().filter(|(_, u)| u.edge == Some(arc));
+    let on_the_cylinder = trims
+        .filter_map(|(id, u)| {
+            let f = face(&brep, id).unwrap()?;
+            let surface = brep.face(f).unwrap().surface.clone()?;
+            Some((u.uv_trim_curve.clone()?, surface))
+        })
+        .find(|(_, surface)| !matches!(surface.kind(), SurfaceKind::Plane(_)));
+    let (trim, cylinder) = on_the_cylinder.unwrap();
+    let lifted = CrvOnSurf::new(&k, trim, cylinder, None, 2).unwrap();
+    brep.edge_mut(arc).unwrap().curve = Some(KernelCurve::from(lifted));
+    assert_eq!(solved(&mut brep), (found.clone(), all));
+    assert_eq!(solved(&mut brep), (found.clone(), 0));
+    let mut copy = brep.clone_for_trial().unwrap();
+    assert_eq!(solved(&mut copy), (found.clone(), 0));
+    let mut keep_within = |tolerance: f64| {
+        let curve = copy.edge_mut(arc).unwrap().curve.as_mut().unwrap();
+        let CurveKind::CrvOnSurf(on_surface) = curve.kind_mut() else {
+            panic!("not a curve on a surface");
+        };
+        let before = on_surface.bs_approx_max_gap_3d();
+        on_surface
+            .get_or_create_bs_approx(&k, tolerance, None, None)
+            .unwrap();
+        let closer = on_surface.bs_approx_max_gap_3d() < before;
+        (closer, solved(&mut copy))
+    };
+    assert_eq!(keep_within(1e-3), (false, (found.clone(), 0)));
+    assert_eq!(keep_within(1e-7), (true, (found, all)));
+}
+
 /// A block 40 x 20 whose sides lean inwards below z = 20 and stand upright from there to z = 22:
 /// at z = 0 the two ends (x = 0 and 40) lie 2 inside the upright ones and the back (y = 20)
 /// `back`. The front stays upright. The back's upright corners and the leaning ones below them
