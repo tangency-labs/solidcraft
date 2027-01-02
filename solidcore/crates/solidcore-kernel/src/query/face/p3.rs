@@ -1626,6 +1626,7 @@ fn cell_directed_max(
     face_zone_tol_3d: f64,
     cell: &Extent2d,
     dir: Vec3,
+    mut visit_inside: impl FnMut(Point3),
 ) -> Result<CellDirectedMax> {
     // A blend's net is a seed, never its definition. Restrict only that seed to
     // the cell: repeatedly reading a whole closed blend's net also repeatedly
@@ -1725,6 +1726,9 @@ fn cell_directed_max(
         // at 1). The boundary's own extremes come from the edges' tight boxes.
         if pt_class.point_class() == PointClassType::Face {
             in_face_top = in_face_top.max(value);
+            if classified {
+                visit_inside(pos);
+            }
         }
     }
     // Every solution takes the greatest value to the solver's tolerance.
@@ -1822,7 +1826,10 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
         };
         let mut row = |d: f64, weight: f64| {
             strict = strict && is_positive(d);
-            level = level && slack.is_some_and(|slack| d >= clear * slack * weight);
+            // (a product that is infinite, or so small that its slack can lose digits, tells no
+            // level row)
+            let whole = weight.is_finite() && weight * f64::EPSILON >= f64::MIN_POSITIVE;
+            level = level && whole && slack.is_some_and(|slack| d >= clear * slack * weight);
         };
         if net.rational {
             let p = across.saturating_sub(1);
@@ -2852,9 +2859,63 @@ fn face_directed_max(
             max_cells: FACE_EXTREME_MAX_CELLS,
         },
         &mut |lb, solve_on, cell, dir| {
-            cell_directed_max(k, lb, f, surface, solve_on, face_zone_tol_3d, cell, dir)
+            cell_directed_max(
+                k,
+                lb,
+                f,
+                surface,
+                solve_on,
+                face_zone_tol_3d,
+                cell,
+                dir,
+                |_| {},
+            )
         },
     )
+}
+
+/// Radius at an interior contact with an axial support plane. Use the same
+/// directed extrema as the face box, but count only evaluated points that
+/// classify inside the trims and reach the plane. An enclosure alone cannot
+/// provide a contact radius.
+pub(crate) fn axial_support_radius(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    z: f64,
+    dir: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(None);
+    }
+    let domain = b.face(f)?.uv_domain;
+    let zone = zone_tol3d(k, b.face(f)?.tolerance);
+    let mut radius: Option<f64> = None;
+    face_directed_max_with(
+        k,
+        &mut LazyBrep::from(b),
+        f,
+        &surface,
+        &domain,
+        zone,
+        dir,
+        dir.z * z - tolerance - EFF_ZERO_SQRT,
+        SearchLimits {
+            max_depth: FACE_EXTREME_MAX_DEPTH,
+            max_cells: FACE_EXTREME_MAX_CELLS,
+        },
+        &mut |lb, solve_on, cell, search_dir| {
+            cell_directed_max(k, lb, f, &surface, solve_on, zone, cell, search_dir, |p| {
+                if search_dir == dir && (p.z - z).abs() <= tolerance {
+                    let r = det::hypot(p.x, p.y);
+                    radius = Some(radius.map_or(r, |previous| previous.max(r)));
+                }
+            })
+        },
+    )?;
+    Ok(radius)
 }
 
 /// How far [`face_directed_max_with`] divides: [`FACE_EXTREME_MAX_DEPTH`] and
@@ -5719,6 +5780,36 @@ mod tests {
         // a rounding that is not told, or too great for the search's own margin
         assert_eq!(ways(1.0, -Vec3::X, None), vec![]);
         assert_eq!(ways(1.0, -Vec3::X, Some(EFF_ZERO_SQRT)), vec![]);
+    }
+
+    /// #43949: a patch whose control points dip by 1 before they rise by 2 rises no way, however
+    /// small or large its weights are: at 1e-200 their products are 0 and at 1e200 infinite, and
+    /// the dip would pass for level.
+    #[test]
+    fn a_patch_whose_weights_cannot_be_multiplied_is_not_seen_to_rise() {
+        let k = Kernel::default();
+        let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        for scale in [1.0, 1e-200, 1e200] {
+            let net: Vec<Vec<CPoint>> = [(0.0, 1.0), (1.0, 0.0), (2.0, 2.0)]
+                .iter()
+                .map(|&(x, z)| {
+                    [(0.0, 1.0), (1.0, 2.0), (2.0, 1.0)]
+                        .iter()
+                        .map(|&(y, weight)| {
+                            let w = weight * scale;
+                            CPoint::new(x * w, y * w, z * w, w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let nurb = NurbSurface::new(net, 2, 2, knots.clone(), knots).unwrap();
+            let patch = Surface::from(BSplineSurface::from_nurb(nurb, false));
+            for dir in [Vec3::Z, -Vec3::Z] {
+                let ways = cell_rises(&k, &patch, &cell, dir, Some(1e-15)).unwrap();
+                assert_eq!(ways, vec![], "weights of {scale:e}, {dir:?}");
+            }
+        }
     }
 
     /// #43949: a sliver of a ring beside its highest circle is boxed downward to its own

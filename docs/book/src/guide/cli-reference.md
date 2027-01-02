@@ -83,7 +83,10 @@ design never has its design replaced.
 A command that fails stops the script. A feature can also fail later, when a parameter change
 rebuilds it; `run` then exits with status 1, lists the failing features and writes none of
 its `--out` and `--save` files, because the bodies lack what those features should have made.
-`--allow-errors` writes them anyway. `eval` prints its report in full, with each failing
+`--allow-errors` writes them anyway. A file the script's own steps wrote before the run stopped, as
+`file.save` and `file.export` do, is on disk by then: `file.save` without a `path` writes over the
+design given as `--in`. The error lists the files those steps reported; one a step changed beside
+its own, such as a linked drawing file that `file.save` updates, may be missing from the list. `eval` prints its report in full, with each failing
 feature's `error` in `timeline`, and then exits with status 1 for the same reason and lists the
 failing features on stderr; `eval --allow-errors` exits with status 0, for a design you are
 inspecting because it fails.
@@ -144,7 +147,7 @@ instead of the script's at the first step that sets it, so a plain JSON command 
 whose sizes come from the command line; a later `parameters.change` in the script still changes it: `solidcraft-cli run cabinet.json --param "W=900 mm"`. A script
 given as `--in` runs as it loads, before any override, so overrides are refused there. A missing `=`, an
 empty name or expression, or an expression that does not evaluate fails the run with the command's own
-message, and nothing is written. `eval` takes the same two options.
+message, and no `--out` or `--save` file is written. `eval` takes the same two options.
 
 ```sh
 solidcraft-cli run part.sc --param width=30mm --param depth=width/2 --out part.step

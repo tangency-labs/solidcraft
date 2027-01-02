@@ -19,7 +19,7 @@
 //! builds from a record.
 use super::pcurve::loop_is_clockwise;
 use super::vec::{v3, VecExt};
-use super::{Curve, Curve2, CurveEval, Surface, SurfaceEval};
+use super::{Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
 
 /// An edge as the check reads it: the curve it is parameterised on (its NURBS form where it has
 /// one), its interval there, its vertices (into the vertex list) and its tolerance.
@@ -514,9 +514,12 @@ fn check_face(
                         r#loop,
                         position: index(position),
                     };
-                    let pole = surface
-                        .pole_if_certified(*start, reach)
-                        .map_err(|err| unevaluable(record, err))?;
+                    // A start farther past its patch is no pole, as where the pcurves are
+                    // built: the loop is held to the test without one (#43650).
+                    let pole = match surface.pole_if_certified(*start, reach) {
+                        Err(EvalError::OffRange(_)) => [false; 2],
+                        flags => flags.map_err(|err| unevaluable(record, err))?,
+                    };
                     for d in 0..2 {
                         let (Some(Some(p)), Some(false)) = (period.get(d), pole.get(d)) else {
                             continue;
