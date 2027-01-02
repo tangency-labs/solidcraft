@@ -142,13 +142,15 @@ impl Probe<'_> {
     /// an edge or a vertex of it (`query::face::p1::point_on_face`). `false` for a face past
     /// the record's or a query that fails.
     pub fn lies_on_face(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> bool {
-        let Some(f) = self.face(face) else {
-            return false;
-        };
-        matches!(
-            face_p1::point_on_face(self.k, self.b, f, p3(p), tolerance),
-            Ok(Some(_))
-        )
+        self.on_face(face, p, tolerance) == Some(true)
+    }
+
+    /// [`Probe::lies_on_face`], with `None` for a face past the record's or a query that fails.
+    pub fn on_face(&mut self, face: usize, p: [f64; 3], tolerance: f64) -> Option<bool> {
+        let f = self.face(face)?;
+        face_p1::point_on_face(self.k, self.b, f, p3(p), tolerance)
+            .ok()
+            .map(|n| n.is_some())
     }
 
     /// Whether `p`, within `tolerance` of record face `face`'s surface, lies inside the face's

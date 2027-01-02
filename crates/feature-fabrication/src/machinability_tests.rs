@@ -322,7 +322,8 @@ fn reference(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], min_wall: f64,
                 return (Vec::new(), false, pairs, checks);
             };
             if let Some(at) = found {
-                out.push(ThinWall { faces: [a.face, b.face], thickness, at });
+                let half = a.normal * (thickness * 0.5);
+                out.push(ThinWall { faces: [a.face, b.face], thickness, at, ends: [at + half, at - half] });
             }
         }
     }

@@ -74,6 +74,8 @@ pub struct ThinWall {
     pub thickness: f64,
     /// A point in the middle of the wall.
     pub at: [f64; 3],
+    /// The point of each face there, in the order of `faces`.
+    pub ends: [[f64; 3]; 2],
 }
 
 /// Two opposite parallel planar walls facing each other along a reachable setup, with clear air
@@ -143,7 +145,11 @@ pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) ->
         corners: found.corners.iter().map(|c| Corner { edge: c.edge, faces: c.faces, setup: c.setup, length: c.length, at: c.at.into() }).collect(),
         undercuts: found.undercuts.iter().map(|u| Undercut { face: u.face, at: u.at.into() }).collect(),
         unjudged: found.unjudged.iter().map(|u| Unjudged { face: u.face, surface: u.surface, at: u.at.map(<[f64; 3]>::from) }).collect(),
-        thin_walls: found.thin_walls.iter().map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: w.at.into() }).collect(),
+        thin_walls: found
+            .thin_walls
+            .iter()
+            .map(|w| ThinWall { faces: w.faces, thickness: w.thickness, at: w.at.into(), ends: w.ends.map(Into::into) })
+            .collect(),
         gaps: found.gaps.iter().map(|g| Gap { faces: g.faces, setup: g.setup, width: g.width, at: g.at.into() }).collect(),
     })
 }
