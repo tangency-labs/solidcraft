@@ -1,0 +1,1 @@
+make: a surface whose control net folds only as seen along its area, as a tall wave swept along a line, is no longer taken as doubling back, so a way chosen because of it can come out differently (#45419)
