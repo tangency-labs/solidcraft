@@ -1471,15 +1471,20 @@ fn joining_sections_of_an_edited_loft_drops_its_connectors_and_leaves() {
     assert!(extra(&h, "connectors") != json!([]) && extra(&h, "leave") != json!([null, null]), "the feature's own came back");
     let pick = |sketch, index| Sel::Profile { sketch, index };
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick(b, 0), pick(c, 0), pick(b, 1)];
-    // The dialog scrolls down to say why this loft is refused: let it arrive, then scroll back to the list.
-    h.frames_after_preview(4);
+    if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *continuity = [Continuity::G1, Continuity::G1];
+    }
+    // The dialog scrolls down to say why this loft is refused: let it arrive, then scroll back to the list. It
+    // says so only after a second preview, which starts once the inputs have stood still for a while.
+    let started = std::time::Instant::now();
+    while h.app.preview.error.is_none() {
+        assert!(started.elapsed().as_secs() < 60, "the loft is refused");
+        h.frames_after_preview(1);
+    }
     h.frames(60);
     let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
     h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": 1000}));
     h.frames(60);
-    if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
-        *continuity = [Continuity::G1, Continuity::G1];
-    }
     click(&mut h, "dialog:loft:section:3:up");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick(b, 0), pick(b, 1), pick(c, 0)]);
     ok(&mut h);
