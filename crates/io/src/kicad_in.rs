@@ -2957,6 +2957,26 @@ fn short_reason(reason: &str) -> String {
     if out.is_empty() { "unsupported".to_string() } else { out }
 }
 
+/// The bodies of a STEP model that its file places: not its templates of parts placed elsewhere.
+fn placed_bodies(imported: &solidcraft_kernel::StepImport) -> impl Iterator<Item = &solidcraft_kernel::ImportedBody> {
+    imported.bodies.iter().enumerate().filter(|(k, _)| imported.template_bodies.binary_search(k).is_err()).map(|(_, b)| b)
+}
+
+/// Is the solid `item` missing from a product that the file of `imported` places? Not when only
+/// templates of parts placed elsewhere lost it: a template's own place can fail where the parts made
+/// from it came in.
+fn lost_where_placed(imported: &solidcraft_kernel::StepImport, item: u64) -> bool {
+    fn lost(node: &solidcraft_kernel::StepNode, item: u64) -> bool {
+        node.left_out.iter().any(|l| l.item == item) || node.children.iter().any(|child| lost(child, item))
+    }
+    let came_in: std::collections::HashSet<u64> = placed_bodies(imported).map(|b| b.source_item).collect();
+    // A template none of whose solids came in has no body to say it is one: other products have them.
+    let made_elsewhere = |root: &solidcraft_kernel::StepNode| {
+        root.bodies.is_empty() && root.children.is_empty() && root.left_out.iter().all(|l| came_in.contains(&l.item))
+    };
+    imported.placed_roots().any(|root| lost(root, item) && !made_elsewhere(root))
+}
+
 /// The model as exact solids, whole bodies with their face paint; only scale is baked into the
 /// definition. `Err` says why the model has to stay a mesh: one body that is not an exact closed
 /// solid is enough, so that no body is lost.
@@ -2966,13 +2986,14 @@ fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<Stri
         return Err("non-uniform scale cannot be applied exactly".into());
     }
     let imported = solidcraft_kernel::step_import_shared(text).map_err(|e| short_reason(&e.to_string()))?;
-    let exact: Vec<_> = imported.bodies.iter().filter(|b| b.closed && !b.body.is_mesh()).collect();
-    let missing = imported.bodies.len().saturating_sub(exact.len());
+    let placed: Vec<_> = placed_bodies(&imported).collect();
+    let exact: Vec<_> = placed.iter().filter(|b| b.closed && !b.body.is_mesh()).collect();
+    let missing = placed.len().saturating_sub(exact.len());
     if exact.is_empty() {
         return Err("no exact solids".into());
     }
     if missing > 0 {
-        return Err(format!("{missing} of {} bodies are not exact closed solids", imported.bodies.len()));
+        return Err(format!("{missing} of {} bodies are not exact closed solids", placed.len()));
     }
     if x == 1.0 {
         return Ok(text.to_string());
@@ -3003,16 +3024,16 @@ fn step_model_meshes(
     totals: &mut (usize, usize),
 ) -> std::result::Result<(Vec<solidcraft_doc::MeshData>, Vec<String>), String> {
     let imported = solidcraft_kernel::step_import_shared(text).map_err(|error| short_reason(&error.to_string()))?;
-    let mut missing: Vec<String> = imported
+    let (missing, of_templates): (Vec<_>, Vec<_>) = imported
         .report
         .issues
         .iter()
         .filter(|issue| matches!(issue.kind, solidcraft_kernel::IssueKind::NotImported | solidcraft_kernel::IssueKind::Refused))
-        .map(|issue| short_reason(&issue.detail))
-        .collect();
-    let total = imported.bodies.len().saturating_add(missing.len());
+        .partition(|issue| issue.item.is_none_or(|item| lost_where_placed(&imported, item)));
+    let mut missing: Vec<String> = missing.iter().map(|issue| short_reason(&issue.detail)).collect();
+    let total = placed_bodies(&imported).count().saturating_add(missing.len());
     let mut meshes = Vec::new();
-    for body in &imported.bodies {
+    for body in placed_bodies(&imported) {
         let parts = match model_body_meshes(&body.name, &body.body, body.color) {
             Ok(parts) => parts,
             Err(error) => {
@@ -3033,6 +3054,10 @@ fn step_model_meshes(
     if !missing.is_empty() {
         let why = missing.first().map(String::as_str).unwrap_or("unsupported");
         warnings.push(model_loss_warning(label, missing.len(), total, why));
+    }
+    // Every part the model shows is there: said, and not counted as one of them.
+    if let Some(issue) = of_templates.first() {
+        warnings.push(format!("{label}: a template of parts placed elsewhere not imported ({})", short_reason(&issue.detail)));
     }
     Ok((meshes, warnings))
 }

@@ -14,6 +14,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
         Arc::new(StepImport {
             bodies: Vec::new(),
             tree: Vec::new(),
+            template_bodies: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
             step_tasks: Vec::new(),
@@ -5387,6 +5388,35 @@ fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
             assert_eq!(step_import_of_design(&text, None, None, StepReadMode::default(), &imp.tree).unwrap().tree, imp.tree);
         }
     }
+}
+
+/// The same in an assembly file, which reads the block at its own place too and says that body is only
+/// a template: the shape left out of the block need not be placed by the holder. A block that only a
+/// left out shape of the holder maps is no template, and neither is one that an older design holds in
+/// both shapes, for the holder shows one of them.
+#[test]
+fn a_mapped_part_with_alternatives_is_a_template_below_an_assembly() {
+    let rig = format!("{}#979=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#970,#900,$);\n", product(970, "Rig"));
+    let exploded = "#980=MANIFOLD_SOLID_BREP('Own',#100);\n#990=SHAPE_REPRESENTATION('exploded',(#963),#20);\n\
+        #991=SHAPE_DEFINITION_REPRESENTATION(#904,#990);\n#992=NAME_ATTRIBUTE('alternative shape representation',#991);\n";
+    let block = [EXACT, LOD_1_IS_ALTERNATIVE];
+    let mapped = mapped_block(&[&block[..], &[&rig]].concat(), "");
+    let only_exploded = mapped_block(&[&block[..], &[&rig]].concat(), exploded).replace("(#963,#980)", "(#980)");
+    for (text, below, is_template) in [(&mapped, 101, true), (&only_exploded, 980, false)] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            let block = imp.tree.iter().find(|n| n.name == "Block").unwrap();
+            let rig = imp.tree.iter().find(|n| n.name == "Rig").unwrap();
+            assert_eq!((imp.tree.len(), &block.items[..], &rig.children[0].items[..]), (2, &[101][..], &[below][..]), "{:?}", imp.warnings);
+            assert_eq!(imp.template_bodies, if is_template { block.bodies.clone() } else { Vec::new() }, "{:?}", imp.warnings);
+            let again = step_import_of_design(text, None, None, StepReadMode::default(), &imp.tree).unwrap();
+            assert_eq!((&again.tree, &again.template_bodies), (&imp.tree, &imp.template_bodies));
+        }
+    }
+    let then = step_import(&mapped.replace("NAME_ATTRIBUTE('alternative", "NAME_ATTRIBUTE('other")).unwrap();
+    let kept = step_import_of_design(&mapped, None, None, StepReadMode::default(), &then.tree).unwrap();
+    assert_eq!((then.bodies.len(), &kept.tree), (3, &then.tree), "{:?}", kept.warnings);
+    assert!(then.template_bodies.is_empty() && kept.template_bodies.is_empty());
 }
 
 /// A second main shape of the block, the exact solid #106: the part is made of both.
@@ -13821,6 +13851,99 @@ fn mapped_template_product_adds_no_standalone_cube() {
         assert!((x - want).abs() < 1e-6, "{xs:?}");
     }
     assert_eq!(imp.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["row"]);
+}
+
+/// [`mapped_cube_row`] with "row" placed in the assembly "machine".
+fn assembled_cube_row(extra: &str) -> String {
+    mapped_cube_row(&format!(
+        "{extra}\
+         #9001=PRODUCT('machine','machine','',(#80));\n\
+         #9002=PRODUCT_DEFINITION_FORMATION('','',#9001);\n\
+         #9003=PRODUCT_DEFINITION('design','',#9002,#82);\n\
+         #9004=PRODUCT_DEFINITION_SHAPE('','',#9003);\n\
+         #9005=SHAPE_REPRESENTATION('machine',(#4000),$);\n\
+         #9006=SHAPE_DEFINITION_REPRESENTATION(#9004,#9005);\n\
+         #9007=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','row:1','',#9003,#85,$);\n"
+    ))
+}
+
+/// An assembly file's template is read, since saved designs count its body, but reported: its
+/// standalone cube, on the first of the row's three, is the one a new import leaves out.
+#[test]
+fn mapped_template_product_of_an_assembly_is_reported() {
+    let text = assembled_cube_row(MAPPED_CUBE_PRODUCT);
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 4, "{:?}", imp.warnings);
+    let [template] = imp.template_bodies[..] else { panic!("one template body: {:?}", imp.template_bodies) };
+    assert_eq!(imp.bodies[template].path, ["cube"]);
+    let mut xs: Vec<f64> = imp.bodies.iter().enumerate().filter(|(k, _)| *k != template).map(|(_, b)| measure(&b.body).unwrap().bbox.min.x).collect();
+    xs.sort_by(f64::total_cmp);
+    assert_eq!(xs.len(), 3);
+    for (x, want) in xs.iter().zip([0.0, 30.0, 60.0]) {
+        assert!((x - want).abs() < 1e-6, "{xs:?}");
+    }
+    assert_eq!(imp.tree.len(), 2);
+    assert_eq!(imp.placed_roots().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["machine"]);
+    let kept = super::store::decode(&super::store::encode(&imp).unwrap()).unwrap();
+    assert_eq!(kept.template_bodies, imp.template_bodies);
+    // The one body someone asks for is never left out.
+    let selected = step_import_selection_shared(&text, Some(template)).unwrap();
+    assert_eq!((selected.bodies.len(), selected.template_bodies.len()), (1, 0));
+}
+
+/// A template stays a body of its own when the copies made from it did not come in: "row" sits in
+/// "machine" below four placements, each a usable scale of 1e100, whose product is out of range.
+/// "machine" has a solid of its own, so the template is not all that came in. At a scale of 1 the
+/// copies come in, and the template is one.
+#[test]
+fn a_template_whose_copies_fail_where_the_assembly_places_them_stays() {
+    for (scale, copies) in [("1.E100", 0), ("1.", 3)] {
+        let mut chain = String::from("#102=MANIFOLD_SOLID_BREP('Own',#100);\n");
+        // Each level holds the one before: "row" (#85, its shape #70), then level 1 to 3, "machine".
+        for k in 0..4u64 {
+            let n = 7000 + 20 * k;
+            let (child, child_shape) = if k == 0 { (85, 70) } else { (n - 18, n - 16) };
+            let (name, own) = if k == 3 { ("machine", "#102,") } else { ("level", "") };
+            chain += &format!("#{n}=PRODUCT('{name}','{name}','',(#80));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n", n + 1);
+            chain += &format!("#{}=PRODUCT_DEFINITION('design','',#{},#82);\n#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n", n + 2, n + 1, n + 3, n + 2);
+            chain += &format!("#{}=SHAPE_REPRESENTATION('{name}',({own}#4000),$);\n", n + 4);
+            chain += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", n + 5, n + 3, n + 4);
+            chain += &format!("#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#{},#{child},$);\n", n + 6, n + 2);
+            chain += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n", n + 7, n + 6);
+            chain += &format!("#{}=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#4001,{scale},$);\n", n + 8);
+            chain += &format!(
+                "#{}=(REPRESENTATION_RELATIONSHIP('','',#{child_shape},#{})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIONSHIP());\n",
+                n + 9,
+                n + 4,
+                n + 8
+            );
+            chain += &format!("#{}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{},#{});\n", n + 10, n + 9, n + 7);
+        }
+        let imp = step_import(&mapped_cube_row(&format!("{MAPPED_CUBE_PRODUCT}{chain}"))).unwrap();
+        let mut paths: Vec<&str> = imp.bodies.iter().map(|b| b.path[0].as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [&["cube"][..], &vec!["machine"; copies + 1]].concat(), "scale {scale}: {:?}", imp.warnings);
+        assert_eq!(imp.template_bodies.len(), usize::from(copies > 0), "scale {scale}: {:?}", imp.warnings);
+        assert_eq!(imp.placed_roots().count(), 2 - imp.template_bodies.len(), "scale {scale}");
+    }
+}
+
+/// Beside an assembly, a product with a shape nothing maps is no template, and neither is one that
+/// no other product uses at all: both stay, or their parts would be lost.
+#[test]
+fn a_product_an_assembly_does_not_place_is_no_template() {
+    let spare = format!(
+        "{MAPPED_CUBE_PRODUCT}#102=MANIFOLD_SOLID_BREP('Spare',#100);\n\
+         #62=SHAPE_REPRESENTATION('spare',(#102),$);\n\
+         #96=SHAPE_DEFINITION_REPRESENTATION(#94,#62);\n"
+    );
+    let unused = assembled_cube_row(MAPPED_CUBE_PRODUCT).replace("(#5003,#5013,#5023,#5033,#4000)", "(#101,#4000)");
+    for (text, bodies) in [(assembled_cube_row(&spare), 5), (unused, 2)] {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), bodies, "{:?}", imp.warnings);
+        assert!(imp.template_bodies.is_empty(), "{:?}", imp.template_bodies);
+        assert_eq!(imp.placed_roots().count(), 2);
+    }
 }
 
 #[test]

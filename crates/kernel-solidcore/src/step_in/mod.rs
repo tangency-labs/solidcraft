@@ -1271,13 +1271,34 @@ impl Reader {
         Some(mapped)
     }
 
-    /// A flat file can define its parts as mapped shapes. Omit a template when all of
-    /// its shapes are reached from a root that will be kept. A cycle alone cannot
-    /// hide all its products. A mapping places the shape in use, so the part's
-    /// alternatives need not be mapped, unless `every_shape` counts.
+    /// The shapes of `pd` and of every component placed below it, once for each placement, as the
+    /// import walk visits them, but for those `is_unused` says of a product and its shape. `None`
+    /// past `limit`, or nested deeper than that walk goes.
+    fn placed_shapes(&self, pd: u64, is_unused: impl Fn(u64, u64) -> bool, work: &mut usize, limit: usize) -> Option<Vec<u64>> {
+        let mut shapes = Vec::new();
+        let mut todo = vec![(pd, 0)];
+        while let Some((pd, depth)) = todo.pop() {
+            let own = self.rep_closure(self.pd_reps.get(&pd).map(Vec::as_slice).unwrap_or_default());
+            let usages = self.children.get(&pd).map(Vec::as_slice).unwrap_or_default();
+            *work += own.len() + usages.len();
+            if *work > limit || depth > MAX_ASSEMBLY_DEPTH {
+                return None;
+            }
+            shapes.extend(own.into_iter().filter(|rep| !is_unused(pd, *rep)));
+            let components = usages.iter().filter_map(|usage| self.ex.get(*usage)?.params().get(4)?.as_ref_id());
+            todo.extend(components.map(|component| (component, depth + 1)));
+        }
+        Some(shapes)
+    }
+
+    /// A file can define its parts as mapped shapes. A product without components is a
+    /// template when all of its shapes are reached from a root that will be kept, or from
+    /// a component below one. A cycle alone cannot hide all its products. A mapping places the
+    /// shape in use, so the part's alternatives need not be mapped, unless `every_shape` counts.
     fn mapped_template_products(&mut self, roots: &[u64], every_shape: bool) -> HashSet<u64> {
         let limit = MAX_CLOSURE_WORK.min(MAX_VISITS);
-        if !(2..=limit).contains(&roots.len()) || !self.children.is_empty() {
+        let is_part = |children: &HashMap<u64, Vec<u64>>, pd: &u64| children.get(pd).is_none_or(Vec::is_empty);
+        if !(2..=limit).contains(&roots.len()) || !roots.iter().any(|pd| is_part(&self.children, pd) && self.pd_reps.contains_key(pd)) {
             return HashSet::new();
         }
         let used: HashMap<u64, u64> = self.alternatives.iter().map(|p| (p.definition, shapes_that(&p.shapes, |s| s.used))).collect();
@@ -1285,19 +1306,16 @@ impl Reader {
         let mut products = Vec::new();
         let mut work = roots.len();
         for &pd in roots {
-            let Some(reps) = self.pd_reps.get(&pd).filter(|reps| !reps.is_empty()) else { continue };
-            let mut shapes = self.rep_closure(reps);
-            work += shapes.len();
-            if work > limit {
-                return HashSet::new();
+            let Some(shapes) = self.placed_shapes(pd, is_unused, &mut work, limit) else { return HashSet::new() };
+            if !shapes.is_empty() {
+                products.push((pd, shapes));
             }
-            shapes.retain(|rep| !is_unused(pd, *rep));
-            products.push((pd, shapes));
         }
         let Some(sources) = self.mapped_shapes(products.iter().flat_map(|(_, shapes)| shapes.iter().copied()), &mut work) else {
             return HashSet::new();
         };
-        let (templates, kept): (Vec<_>, Vec<_>) = products.into_iter().partition(|(_, shapes)| shapes.iter().all(|rep| sources.contains(rep)));
+        let (templates, kept): (Vec<_>, Vec<_>) =
+            products.into_iter().partition(|(pd, shapes)| is_part(&self.children, pd) && shapes.iter().all(|rep| sources.contains(rep)));
         if templates.is_empty() || kept.is_empty() {
             return HashSet::new();
         }
@@ -1658,9 +1676,9 @@ impl Reader {
     /// its import. A part it holds in a shape the file only names as an alternative stays in that
     /// shape, and a design made before the reader knew alternatives, with a body for each shape,
     /// keeps them all. The `templates` are then those of that time: the parts that are roots of the
-    /// saved tree are roots again.
+    /// saved tree are roots again. An assembly file has none: its templates are read as well.
     fn keep_shapes(&mut self, roots: &[u64], templates: &mut HashSet<u64>, saved: &[StepNode]) {
-        let as_saved = self.mapped_template_products(roots, true);
+        let as_saved = if self.children.is_empty() { self.mapped_template_products(roots, true) } else { HashSet::new() };
         let nodes = solidcraft_kernel_api::import::nodes(saved);
         if nodes.is_empty() || nodes.iter().any(|n| n.items.len() != n.bodies.len()) {
             // Older than the items, or the tree, and so than the alternatives.
@@ -3092,6 +3110,8 @@ enum ReadingState {
 struct LiveReading {
     rd: Reader,
     tree: Vec<StepNode>,
+    /// The roots of `tree` that are only templates ([`StepImport::template_bodies`]).
+    template_roots: Vec<usize>,
     /// Whether the file had one root product before a body was selected.
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
@@ -3260,7 +3280,10 @@ impl LiveReading {
         }
         // A selected body is counted among those of every shape, as before the reader knew
         // alternatives: the numbers designs and scripts hold stay the same.
-        let mut templates = rd.mapped_template_products(&roots, body_index.is_some());
+        let found = rd.mapped_template_products(&roots, body_index.is_some());
+        // A flat file's templates are not read. An assembly file's are, and the import says which
+        // they are: designs saved with them keep their bodies by index.
+        let (mut templates, repeated) = if rd.children.is_empty() { (found, HashSet::new()) } else { (HashSet::new(), found) };
         if body_index.is_some() {
             rd.use_every_shape();
         } else if let Some(saved) = mode.saved {
@@ -3268,7 +3291,11 @@ impl LiveReading {
         }
         let identity = IDENTITY;
         let mut tree = Vec::new();
+        let mut template_roots = Vec::new();
         for pd in roots.into_iter().filter(|pd| !templates.contains(pd)) {
+            if body_index.is_none() && repeated.contains(&pd) {
+                template_roots.push(tree.len());
+            }
             tree.push(rd.node(pd, identity, identity, &[], None, 0, &mut Vec::new()));
         }
         // The alternatives of a template left out above stay out with it.
@@ -3350,6 +3377,7 @@ impl LiveReading {
         Ok(LiveReading {
             rd,
             tree,
+            template_roots,
             source_single_root,
             body_index,
             key,
@@ -3429,6 +3457,18 @@ impl LiveReading {
         for n in &mut tree {
             rd.remap_node(n);
         }
+        // The search for templates goes by the shapes alone. What came in decides: a template stays
+        // out only when a product the file places brought in each of its solids, whose placement can
+        // still have failed in that product (an assembly's scales multiplied out of range).
+        let templates: Vec<&StepNode> = self.template_roots.iter().filter_map(|root| tree.get(*root)).collect();
+        let alone: HashSet<usize> = templates.iter().flat_map(|root| root.bodies.iter().copied()).collect();
+        let placed: HashSet<u64> = rd.bodies.iter().enumerate().filter(|(k, _)| !alone.contains(k)).map(|(_, b)| b.source_item).collect();
+        let mut template_bodies: Vec<usize> = templates
+            .iter()
+            .filter(|root| root.items.iter().all(|item| placed.contains(item)))
+            .flat_map(|root| root.bodies.iter().copied())
+            .collect();
+        template_bodies.sort_unstable();
         rd.check_stated();
         rd.note_shapes();
         let representations = rd.representations(self.body_index.is_some());
@@ -3524,6 +3564,7 @@ impl LiveReading {
         Ok(StepImport {
             bodies,
             tree,
+            template_bodies,
             warnings,
             report,
             representations,

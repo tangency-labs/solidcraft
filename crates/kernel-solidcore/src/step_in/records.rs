@@ -289,6 +289,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
     warnings.retain(|_| !drop.next().is_some_and(|d| *d));
     Ok(StepImport {
         tree: renumbered(&records.tree, &kept, &bodies),
+        template_bodies: Vec::new(),
         bodies,
         warnings,
         report,
@@ -509,6 +510,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let key = recent_key(&records, digest);
     let imp = Arc::new(StepImport {
         tree,
+        template_bodies: Vec::new(),
         bodies: imported_bodies,
         warnings: imp_warnings,
         report,

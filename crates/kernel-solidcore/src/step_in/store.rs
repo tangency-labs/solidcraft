@@ -76,7 +76,8 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Read
 /// 5: the import keeps the shapes of the parts the file gives alternatives of.
 /// 6: bodies keep the names the file gives their colours.
 /// 7: flat faces written as B-splines are planes, so an import kept before that is read again.
-const MAGIC: &[u8; 8] = b"SCSTEPI7";
+/// 10: the import says which bodies are only templates, so an import kept before that is read again.
+const MAGIC: &[u8; 8] = b"SCSTEP10";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
@@ -195,6 +196,7 @@ struct Kept {
     /// length of its encoded B-rep, which follows the healed parts' in the bytes.
     shares: Vec<u64>,
     tree: Vec<StepNode>,
+    template_bodies: Vec<usize>,
     /// The read's own warnings and report: what the check found is in `check`.
     warnings: Vec<String>,
     report: ImportReport,
@@ -559,6 +561,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         bodies,
         shares: share_lengths,
         tree: read.tree.clone(),
+        template_bodies: read.template_bodies.clone(),
         warnings: read.warnings.clone(),
         report: read.report.clone(),
         check,
@@ -689,6 +692,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     Ok(StepImport {
         bodies,
         tree: kept.tree,
+        template_bodies: kept.template_bodies,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         representations: kept.representations,
@@ -820,6 +824,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     Ok(StepImport {
         bodies,
         tree: kept.tree,
+        template_bodies: kept.template_bodies,
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         representations: kept.representations,

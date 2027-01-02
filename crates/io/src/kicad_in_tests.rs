@@ -348,6 +348,41 @@ fn a_model_that_stays_out_says_why_in_a_few_words() {
     );
 }
 
+/// A template of parts placed elsewhere can fail where the parts made from it come in: "holder"
+/// maps the pin a hundred orders of magnitude too large, and "part" maps "holder" as much smaller.
+/// The model has its one pin, so nothing of it is missing, and what the template lost is still said.
+/// A solid that "part" itself loses is counted.
+#[test]
+fn a_model_counts_what_its_placed_parts_lost_and_only_names_what_a_template_did() {
+    let pin = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 5.0)).unwrap();
+    let step =
+        solidcraft_kernel::step_export_bodies(&[solidcraft_kernel::ExportBody { name: "pin".into(), body: &pin, color: None }], &Default::default())
+            .unwrap();
+    let id = |kind: &str| step.lines().find(|l| l.contains(&format!("={kind}("))).and_then(|l| l.split('=').next()).unwrap().to_string();
+    let (shape, context, definition) = (id("ADVANCED_BREP_SHAPE_REPRESENTATION"), id("PRODUCT_CONTEXT"), id("PRODUCT_DEFINITION_CONTEXT"));
+    let mut more = String::from("#9000=CARTESIAN_POINT('',(0.,0.,0.));\n#9001=AXIS2_PLACEMENT_3D('',#9000,$,$);\n");
+    more += &format!("#9002=REPRESENTATION_MAP(#9001,{shape});\n#9003=REPRESENTATION_MAP(#9001,#9014);\n");
+    more += "#9004=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#9000,1.E100,$);\n#9005=MAPPED_ITEM('',#9002,#9004);\n";
+    more += "#9006=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#9000,1.E-100,$);\n#9007=MAPPED_ITEM('',#9003,#9006);\n";
+    more += "#9008=MANIFOLD_SOLID_BREP('lost',#9009);\n#9009=CLOSED_SHELL('',());\n";
+    for (n, name, items) in [(9010, "holder", "#9005,"), (9020, "part", "#9007,LOST"), (9030, "assembly", "")] {
+        more += &format!("#{n}=PRODUCT('{name}','{name}','',({context}));\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{n});\n", n + 1);
+        more += &format!("#{}=PRODUCT_DEFINITION('design','',#{},{definition});\n", n + 2, n + 1);
+        more += &format!("#{}=PRODUCT_DEFINITION_SHAPE('','',#{});\n#{}=SHAPE_REPRESENTATION('{name}',({items}#9001),$);\n", n + 3, n + 2, n + 4);
+        more += &format!("#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n", n + 5, n + 3, n + 4);
+    }
+    more += "#9040=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','part:1','',#9032,#9022,$);\nENDSEC;\nEND-ISO";
+    let text = step.replace("ENDSEC;\nEND-ISO", &more);
+    let template = "x.step: a template of parts placed elsewhere not imported (";
+    for (lost, first) in [("", None), ("#9008,", Some("x.step: 1 of 2 solids not imported ("))] {
+        let (meshes, warnings) = step_model_meshes(&text.replace("LOST", lost), "x.step", &mut (0, 0)).unwrap();
+        assert_eq!(meshes.len(), 1, "{lost}: {warnings:?}");
+        let expected: Vec<&str> = first.into_iter().chain([template]).collect();
+        assert_eq!(warnings.len(), expected.len(), "{lost}: {warnings:?}");
+        assert!(warnings.iter().zip(&expected).all(|(w, start)| w.starts_with(start)), "{lost}: {warnings:?}");
+    }
+}
+
 #[test]
 fn curved_outlines_and_circular_cutouts_make_an_annular_board() {
     let source = r#"(kicad_pcb (general (thickness 1.6))

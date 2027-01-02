@@ -333,15 +333,25 @@ fn step_import_nested(doc: &Document, comp: u64, link: &DesignLink) -> bool {
 /// Whether the linked STEP import of `link` skips no placement, as a flattened import
 /// (`flatten: true`) never does: it builds every body where the file places it, with no
 /// components below it to show a later placement of a part. The stored skip list says so, and
-/// a save without linked bodies keeps it (only the STEP text is left out). A nested import whose
+/// a save without linked bodies keeps it (only the STEP text is left out). It may still hold the
+/// file's templates, each a whole root product. A nested import whose
 /// file placed no part twice skips nothing either; [`step_import_nested`] tells it apart.
 fn step_import_flat(doc: &Document, link: &DesignLink) -> bool {
-    doc.feature(link.feature).is_some_and(|f| matches!(&f.kind, FeatureKind::Import { skip, .. } if skip.is_empty()))
+    doc.feature(link.feature).is_some_and(|f| match &f.kind {
+        FeatureKind::Import { skip, .. } if skip.is_empty() => true,
+        FeatureKind::Import { skip, components, .. } => {
+            let (built, templates): (Vec<_>, Vec<_>) = components.iter().partition(|root| root.builds_any(skip));
+            !built.is_empty()
+                && templates.iter().all(|root| root.children.is_empty())
+                && skip.len() == templates.iter().map(|root| root.bodies.len()).sum::<usize>()
+        }
+        _ => false,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct StepImportMode {
-    /// Keep every placement unskipped (`skip.is_empty()`).
+    /// Keep every placement unskipped ([`step_import_flat`]).
     flat_skip: bool,
     /// Use [`solidcraft_io::flat_body_names`] (`flatten: true`: no child components under the link).
     flat_names: bool,
@@ -1381,6 +1391,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
             });
             feature
         };
+        let mut feature = feature;
         let step_file = link.step_names.is_some();
         // Repairs affect the bodies on every open; ordinary read warnings only repeat
         // when the source changed. Shared reads retain the two lists separately.
@@ -1422,7 +1433,9 @@ pub(super) fn read_left_out_bodies_with_repairs(
         let mut update_source_names = false;
         // A STEP file that changed: what it made before, for its components to follow.
         let old_step = match doc.feature(link.feature).map(|f| &f.kind) {
-            Some(FeatureKind::Import { components, skip, .. }) if step_file && changed => {
+            Some(stored @ FeatureKind::Import { components, skip, .. }) if step_file && changed => {
+                let flat = step_import_mode(doc, comp, &link).flat_skip;
+                feature.import = super::file::import::keep_built_templates(&mut feature.kind, &feature.import, stored, flat);
                 Some(super::file::import::OldStep { tree: components.clone(), names: names_before.clone(), skip: skip.clone() })
             }
             _ => None,
@@ -2930,7 +2943,7 @@ fn source_bodies(
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.
     if let FeatureKind::Import { skip, .. } = &mut feature.kind {
-        *skip = if mode.flat_skip { Vec::new() } else { super::file::import::step_skip(&feature.import) };
+        *skip = super::file::import::linked_step_skip(&feature.import, mode.flat_skip);
     }
     if mode.flat_names {
         feature.body_names = solidcraft_io::flat_body_names(&feature.import, &feature.body_names);
@@ -6144,13 +6157,19 @@ fn apply_evaluated_link(
     old: &ImportSource,
     file: &Path,
     before: Option<std::sync::Arc<solidcraft_doc::ModelState>>,
-    eval: EvaluatedLink,
+    mut eval: EvaluatedLink,
     keep: tree::Keep,
 ) -> Result<()> {
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = keep.structure().then(|| ctx.s.model.state());
-    let import = eval.import.clone();
+    let step_mode = step_import_mode(&ctx.s.doc, comp, link);
+    let import = match ctx.s.doc.feature(link.feature).map(|f| &f.kind) {
+        Some(stored) if link.step_names.is_some() => {
+            super::file::import::keep_built_templates(&mut eval.kind, &eval.import, stored, step_mode.flat_skip)
+        }
+        _ => eval.import.clone(),
+    };
     ctx.kept_imports.push(eval.import);
     ctx.link_warnings[slot].extend(eval.warnings);
     ctx.link_warnings[slot].extend(eval.repair_notes);
@@ -6192,7 +6211,7 @@ fn apply_evaluated_link(
         ));
     }
     let same = !units_anew && same_file;
-    let flat_names = step_import_mode(&ctx.s.doc, comp, link).flat_names;
+    let flat_names = step_mode.flat_names;
     let new_source_names =
         if link.step_names.is_some() { step_source_names(link, &import, &eval.body_names, flat_names) } else { eval.body_names.clone() };
     let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);

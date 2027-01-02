@@ -138,7 +138,7 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         file: file.to_string(),
         step: step.into(),
         components: imp.tree.clone(),
-        skip: Vec::new(),
+        skip: template_skip(&imp),
         records: None,
         body_index: None,
     };
@@ -195,10 +195,11 @@ impl Plan {
     /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
     /// keeps is the import's own component only when the file had no other root.
     pub(super) fn of(imp: &StepImport, selected: bool) -> Plan {
-        let mut plan = Plan::default();
+        let mut plan = Plan { skip: template_skip(imp), ..Plan::default() };
         // One root product is the import's own component; several are components under it.
-        // (A root whose solids all failed holds no component.)
-        let roots: Vec<&StepNode> = imp.tree.iter().filter(|n| has_bodies(n, 0)).collect();
+        // (A root whose solids all failed holds no component, and one that is only a template of
+        // parts placed elsewhere is not built.)
+        let roots: Vec<&StepNode> = imp.placed_roots().filter(|n| has_bodies(n, 0)).collect();
         let nodes: Vec<&StepNode> = match roots.as_slice() {
             [root] if !selected || imp.report.single_root => root.children.iter().collect(),
             roots => roots.to_vec(),
@@ -252,6 +253,66 @@ impl Plan {
         collect_bodies(node, &mut all, 0);
         self.bodies.extend(all.into_iter().map(|b| (b as usize, parent, inverse)));
     }
+}
+
+/// The bodies of `imp` that a new import does not build because they are only templates
+/// ([`StepImport::template_bodies`]), as an Import feature's skipped bodies.
+pub(crate) fn template_skip(imp: &StepImport) -> Vec<u64> {
+    imp.template_bodies.iter().map(|b| *b as u64).collect()
+}
+
+/// The bodies a linked STEP file's Import feature skips. `flat`: it shows every placement itself.
+pub(crate) fn linked_step_skip(imp: &StepImport, flat: bool) -> Vec<u64> {
+    if flat { template_skip(imp) } else { step_skip(imp) }
+}
+
+/// Each root product with what finds it in another read of its file: its name, and its place among
+/// the roots of that name. The names an exporting program makes up count as one, for it may number
+/// them anew.
+fn keyed_roots(tree: &[StepNode]) -> Vec<((&str, usize), &StepNode)> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    tree.iter()
+        .map(|root| {
+            let name = if solidcraft_io::translator_name(&root.name) { "" } else { root.name.trim() };
+            let nth = seen.entry(name).or_default();
+            *nth += 1;
+            ((name, *nth), root)
+        })
+        .collect()
+}
+
+/// Keep a linked STEP file's templates that its Import feature `stored` built, as releases that did
+/// not know templates did: the design may use their bodies. Each template goes by its own root
+/// product alone, whatever the design deleted of the others. `kind` is the feature the file gives
+/// now, `imp` the file as read and `flat` as in [`linked_step_skip`]. Returns the file with the
+/// templates still left out.
+pub(crate) fn keep_built_templates(
+    kind: &mut FeatureKind,
+    imp: &std::sync::Arc<StepImport>,
+    stored: &FeatureKind,
+    flat: bool,
+) -> std::sync::Arc<StepImport> {
+    let (FeatureKind::Import { skip, .. }, FeatureKind::Import { components: was, skip: was_skipped, .. }) = (kind, stored) else {
+        return imp.clone();
+    };
+    if imp.template_bodies.is_empty() {
+        return imp.clone();
+    }
+    let was: HashMap<(&str, usize), &StepNode> = keyed_roots(was).into_iter().collect();
+    let kept: BTreeSet<usize> = keyed_roots(&imp.tree)
+        .into_iter()
+        .filter(|(_, root)| root.bodies.iter().any(|b| imp.template_bodies.binary_search(b).is_ok()))
+        .filter(|(key, _)| was.get(key).is_some_and(|root| root.builds_any(was_skipped)))
+        .flat_map(|(_, root)| root.bodies.iter().copied())
+        .collect();
+    if kept.is_empty() {
+        return imp.clone();
+    }
+    // A copy, so the shared import other reads of the same file find is not changed.
+    let mut import = (**imp).clone();
+    import.template_bodies.retain(|b| !kept.contains(b));
+    *skip = linked_step_skip(&import, flat);
+    std::sync::Arc::new(import)
 }
 
 fn has_bodies(node: &StepNode, depth: usize) -> bool {
@@ -446,10 +507,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let mut new_skip: std::collections::HashSet<u64> =
         Plan::of(imp, matches!(f.kind, FeatureKind::Import { body_index: Some(_), .. })).skip.into_iter().collect();
     // A flat import (`flatten`) built the later instances a nested one skips: a body only `imp`
-    // has is then built too.
-    let flat = new_skip.iter().any(|k| matched.by_new.get(*k as usize).copied().flatten().is_some_and(|old| !old_skip.contains(&(old as u64))));
-    if flat {
-        new_skip.clear();
+    // has is then built too, unless it is only a template, which no import builds.
+    let templates: std::collections::HashSet<u64> = template_skip(imp).into_iter().collect();
+    let built = |k: &u64| matched.by_new.get(*k as usize).copied().flatten().is_some_and(|old| !old_skip.contains(&(old as u64)));
+    if new_skip.difference(&templates).any(built) {
+        new_skip = templates;
     }
     let skip: Vec<u64> = (0..count as u64)
         .filter(|k| match matched.by_new.get(*k as usize).copied().flatten() {
@@ -779,7 +841,7 @@ pub(crate) fn add_in_component(
     // A single root product is the import's own component; seed it with the root's metadata.
     if seed_metadata
         && let Tree::Step(imp) = &tree
-        && let [root] = imp.tree.as_slice()
+        && let [root] = imp.placed_roots().collect::<Vec<_>>().as_slice()
     {
         seed_component_metadata(s.doc_mut(), top, &root.metadata);
     }
@@ -1519,7 +1581,7 @@ impl Session {
     }
 }
 
-/// Repeated STEP assembly placements omitted by the Import feature.
+/// Repeated STEP assembly placements, and templates, omitted by the Import feature.
 pub(crate) fn step_skip(import: &StepImport) -> Vec<u64> {
     Plan::of(import, false).skip
 }
@@ -1758,9 +1820,13 @@ pub(crate) fn sync_step_structure(
 ) -> Result<Vec<String>> {
     let mut made = Made::default();
     let roots: Vec<&StepNode> = old.tree.iter().filter(|n| has_bodies(n, 0)).collect();
-    let nodes: Vec<&StepNode> = match roots.as_slice() {
-        [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
-        roots => roots.to_vec(),
+    // The one root the import built was its own component when the others were only templates. One
+    // left because the design deleted the others has a component of its own.
+    let built_roots: Vec<&StepNode> = roots.iter().copied().filter(|n| n.builds_any(&old.skip)).collect();
+    let nodes: Vec<&StepNode> = match (roots.as_slice(), built_roots.as_slice()) {
+        ([root], _) if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
+        ([_, _, ..], [root]) if Made::component(doc, top, old, root, 0).is_none() => root.children.iter().collect(),
+        (roots, _) => roots.to_vec(),
     };
     // Once the import filled all its component slots, later products stayed as bodies in
     // the parent. They never had occurrences for the user to delete. Count distinct rigid
