@@ -3187,7 +3187,7 @@ mod tests {
             assert_eq!(noted(d, true), [], "outside, {d}");
         }
         for (d, flip) in [(6.0, false), (6.5, false), (6.0, true), (6.5, true)] {
-            let closely = ruled_surface_close(&wall, &[top], &normal_strip(d, flip), 1e-3);
+            let closely = ruled_surface_close(&wall, &[top], &normal_strip(d, flip), 1e-3, None);
             assert_eq!(!noted(d, flip).is_empty(), closely.is_err_and(|e| e.to_string().contains("fold over itself")), "{d} {flip}");
         }
         let r = normal_strip(8.0, false);
