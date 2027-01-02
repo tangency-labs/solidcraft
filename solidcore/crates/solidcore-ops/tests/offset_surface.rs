@@ -2549,6 +2549,114 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
     }
 }
 
+/// What is left of an `l` × `w` × `h` block once its upright edges are rounded `corner` and the loop
+/// round its top `round`, by Pappus. The top round takes the square of side `round` less its quarter
+/// disc off the eight edges: along the four straight ones, and turned once about the uprights'
+/// axes round the four corners. The square's middle is `corner - round / 2` from the axis, and the
+/// quarter disc's `corner - round + 4 round / (3 π)`.
+fn block_rounded_round_its_top([l, w, h]: [f64; 3], corner: f64, round: f64) -> f64 {
+    let (square, disc) = (round * round, PI / 4.0 * round * round);
+    let straight = 2.0 * (l - 2.0 * corner) + 2.0 * (w - 2.0 * corner);
+    let turned =
+        square * (corner - round / 2.0) - disc * (corner - round + 4.0 * round / (3.0 * PI));
+    (l * w - (4.0 - PI) * corner * corner) * h - (square - disc) * straight - 2.0 * PI * turned
+}
+
+/// The radius of the round `surface` is: a cylinder's, a torus's tube or a kept blend's.
+fn round_radius(surface: &Surface) -> Option<f64> {
+    use solidcore_record::brep::blend::{BlendDefinition, RadiusRecord};
+    match surface {
+        Surface::Cylinder { radius, .. } => Some(*radius),
+        Surface::Torus { minor_radius, .. } => Some(*minor_radius),
+        Surface::Blend { definition } => match definition.as_ref() {
+            BlendDefinition::ExactRound(round) => Some(round.radius),
+            BlendDefinition::Procedural(blend) => match &blend.radius {
+                RadiusRecord::Constant { offsets } => Some(offsets[0].abs()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// #30027: a 60 × 40 × 25 block with its uprights rounded 8 and the loop round its top rounded
+/// 3.0001, hollowed to walls of 3 with its bottom open. It is the same shell at the origin and at
+/// `(100000, -200000, 50000)`, where it was refused.
+///
+/// The cavity is the 54 × 34 × 22 block with its uprights rounded 5 and the loop round its top
+/// rounded 0.0001, what the outside round has over the wall. The outside and the cavity have 17
+/// faces each (the end, 4 flat sides, 4 uprights, and 4 straight and 4 corner rounds), and the rim
+/// makes 35. Each has 3 loops of 8 vertices (48 in all) and of 8 edges, with 8 edges from each
+/// loop to the next (80 in all).
+///
+/// The cavity's small rounds are 3e-7 mm³ of the volume, so the faces' own radii show them.
+#[test]
+fn a_block_rounded_round_its_top_just_over_the_wall_shells_alike_far_from_the_origin() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pick;
+
+    all_fixes();
+    let (size, wall, over) = ([60.0, 40.0, 25.0], 3.0, 1e-4);
+    let uprights = [[0.0, 0.0], [60.0, 0.0], [0.0, 40.0], [60.0, 40.0]].map(|[x, y]| [x, y, 12.5]);
+    // the middles of the straight edges, and on each arc of radius 8 the point 4.8 and 6.4 from
+    // its centre
+    let top = [
+        [30.0, 0.0],
+        [30.0, 40.0],
+        [0.0, 20.0],
+        [60.0, 20.0],
+        [3.2, 1.6],
+        [56.8, 1.6],
+        [3.2, 38.4],
+        [56.8, 38.4],
+    ]
+    .map(|[x, y]| [x, y, 25.0]);
+    for corner in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let at = |p: [f64; 3]| [0, 1, 2].map(|i| corner[i] + p[i]);
+        let body = make_box(corner, size).unwrap();
+        for (picks, radius) in [(&uprights[..], 8.0), (&top[..], wall + over)] {
+            let picks: Vec<_> = picks.iter().map(|&p| at(p)).collect();
+            let edges = pick::edges(&body, &picks, 1e-2).unwrap().unwrap();
+            let radii = vec![radius; edges.len()];
+            blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
+        }
+        let bottom = pick::faces(&body, &[at([30.0, 20.0, 0.0])], 1e-2)
+            .unwrap()
+            .unwrap();
+        shell(&body, &body.own_order(), &bottom, -wall)
+            .unwrap_or_else(|e| panic!("at {corner:?}: {e:?}"));
+
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "at {corner:?}: {}", report.text);
+        assert_eq!(body.counts().unwrap(), [35, 80, 48], "at {corner:?}");
+
+        // a straight round as small as the cavity's may be held as the spline it is, which states
+        // no radius
+        let mut radii: Vec<f64> = (body.to_record().unwrap().0.faces.iter())
+            .filter(|f| !matches!(f.surface, Surface::Plane { .. }))
+            .map(|f| round_radius(&f.surface).unwrap_or(over))
+            .collect();
+        radii.sort_by(f64::total_cmp);
+        // four straight and four corner rounds round each top, and four uprights each
+        let rounds = [(over, 8), (wall + over, 8), (5.0, 4), (8.0, 4)];
+        let want: Vec<f64> = (rounds.iter().flat_map(|&(r, n)| vec![r; n])).collect();
+        let same = |(a, b): (&f64, &f64)| (a - b).abs() < 1e-9;
+        assert!(
+            radii.len() == want.len() && radii.iter().zip(&want).all(same),
+            "at {corner:?}: rounds {radii:?}, want {want:?}"
+        );
+
+        let want = block_rounded_round_its_top(size, 8.0, wall + over)
+            - block_rounded_round_its_top([54.0, 34.0, 22.0], 5.0, over);
+        // the accuracy the volume is measured to
+        let got = body.volume(1e-8).unwrap();
+        assert!(rel(got, want) < 1e-8, "at {corner:?}: {got}, want {want}");
+    }
+}
+
 /// A loft through five elliptical sections, as an imported fuselage skin is often held: one
 /// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
 /// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
