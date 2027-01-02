@@ -38,17 +38,18 @@
 //! chorded polylines. No recursion.
 
 use crate::blend::fillet_executive::FilletLaw;
+use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::round_room::{refused, RoundRefusal};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::certified::{unit, unit_error, unit_error_of, Bounded, Verdict};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::surface::implicit::{lies_on, Implicit};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, face, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, face, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Result, SolidError};
 
 const OP: &str = "blend::band_room";
@@ -217,6 +218,68 @@ pub(crate) fn plane_normal(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec
         }
         _ => Ok(None),
     }
+}
+
+/// The faces that make up the flat face `g`: `g`, and every face that its plane runs on into
+/// across a smooth edge, as the top that a drawn line cuts in two (SolidCraft #46596). `g` alone
+/// where it is not flat. A face is in the plane where its normal is `g`'s and each of its vertices
+/// is within `tol` of that plane.
+///
+/// # Errors
+/// Those of the topology walks, the plane and the tangency tests.
+pub(crate) fn flat_pieces(
+    k: &Kernel,
+    target: &mut Brep,
+    g: FaceId,
+    tol: f64,
+    tangency_tol: f64,
+) -> Result<Vec<FaceId>> {
+    let mut pieces = vec![g];
+    let Some(normal) = plane_normal(k, target, g)? else {
+        return Ok(pieces);
+    };
+    let mut origin = None;
+    let mut next = 0;
+    while let Some(&f) = pieces.get(next) {
+        next += 1;
+        for e in face_edges(target, f)? {
+            if origin.is_none() {
+                origin = a_vertex_of(target, e)?;
+            }
+            let (Some(origin), &[a, b]) = (origin, edge::faces(target, e, None)?.as_slice()) else {
+                continue;
+            };
+            let other = if a == f { b } else { a };
+            if pieces.contains(&other) {
+                continue;
+            }
+            let along = plane_normal(k, target, other)?
+                .is_some_and(|n| n.cross(normal).length() <= EFF_ZERO_SQRT);
+            if !along || !test_manifold_tangent_rollover(k, target, e, tangency_tol)?.0 {
+                continue;
+            }
+            let mut in_plane = true;
+            for v in face::p4::vertices(target, other, None, false, None)? {
+                let p = vertex::point(target, v)?;
+                in_plane = in_plane && (p - origin).dot(normal).abs() <= tol;
+            }
+            if in_plane {
+                pieces.push(other);
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// The edges of face `f`.
+fn face_edges(target: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
+    face::p4::edges(target, f, None, false, None)
+}
+
+/// The point of the start vertex of `e`, of its end vertex where it has no other.
+fn a_vertex_of(target: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let (start, end) = edge::start_end_vertices(target, e)?;
+    start.or(end).map(|v| vertex::point(target, v)).transpose()
 }
 
 /// One face of the edge: its in-face unit direction square to the edge, into the face, and

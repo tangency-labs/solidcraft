@@ -75,6 +75,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::cliff_overflow::SOLVER_EDGE;
 use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
+use crate::blend::band_room::flat_pieces;
 use crate::blend::fillet_cliff_overflow::{
     continued_surface, cut_fillet_at_open_end, section_edge, section_end, section_end_face,
     Refusal, SectionEnd,
@@ -504,7 +505,8 @@ fn open_square_wall_run_on_flat_face(
     Ok(true)
 }
 
-/// Whether `ext` (an in-material extension of a convex blend's own support face `f`) cuts behind
+/// Whether `ext` (an in-material extension of a convex blend's own support face `f`, whose
+/// `pieces` are more than one where lines cut it, SolidCraft #46596) cuts behind
 /// a protruding solid feature standing on `f` (such as a rib or boss), rather than extending
 /// across a single straight floor/step edge or past a concave cavity's filled corner.
 ///
@@ -515,12 +517,12 @@ fn open_square_wall_run_on_flat_face(
 fn extension_cuts_behind_protrusion(
     k: &Kernel,
     target: &mut Brep,
-    f: FaceId,
+    pieces: &[FaceId],
     ext: &Extension,
     straight_blended_edge: bool,
     tol: f64,
 ) -> Result<bool> {
-    let mut concave_walls: Vec<Option<(EdgeId, FaceId, usize)>> =
+    let mut concave_walls: Vec<Option<(EdgeId, [FaceId; 2], usize)>> =
         Vec::with_capacity(ext.boundary.len());
     for &(e, lp_idx) in &ext.boundary {
         if !is_concave_edge(k, target, e)? {
@@ -528,9 +530,9 @@ fn extension_cuts_behind_protrusion(
             continue;
         }
         let faces = edge::faces(target, e, None)?;
-        let wall = match faces.as_slice() {
-            [a, b] if *a == f => *b,
-            [a, b] if *b == f => *a,
+        let (f, wall) = match *faces.as_slice() {
+            [a, b] if pieces.contains(&a) && !pieces.contains(&b) => (a, b),
+            [a, b] if pieces.contains(&b) && !pieces.contains(&a) => (b, a),
             _ => {
                 concave_walls.push(None);
                 continue;
@@ -551,10 +553,10 @@ fn extension_cuts_behind_protrusion(
                 }
             }
         }
-        concave_walls.push(Some((e, wall, lp_idx)));
+        concave_walls.push(Some((e, [f, wall], lp_idx)));
     }
     for pair in concave_walls.windows(2) {
-        let [Some((e1, w1, lp1)), Some((e2, w2, lp2))] = *pair else {
+        let [Some((e1, [f, w1], lp1)), Some((e2, [_, w2], lp2))] = *pair else {
             continue;
         };
         if e1 == e2 {
@@ -5015,11 +5017,34 @@ impl FilletSession<'_> {
         let mut along: Vec<Curve> = Vec::new();
         let mut void_loops: Vec<Curve> = Vec::new();
         let mut cuts_behind_protrusion_face: Option<FaceId> = None;
+        let mut blended_faces: BTreeSet<FaceId> = BTreeSet::new();
+        for &e in blended_edges {
+            blended_faces.extend(edge::faces(self.objects.target, e, None)?);
+        }
         for &f in &target_faces {
             let mut rails = Vec::new();
             let mut own_convex_rails: Vec<(EdgeId, bool)> = Vec::new();
             let mut cliff_rails = Vec::new();
             let rim = continued_walls.get(&f);
+            // (SolidCraft #46596) the other pieces of a flat end face that lines cut in pieces: the
+            // first piece a rail lies on is carried on to it for all of them. A face beside a
+            // blended edge is carried on alone: how far the blend goes past it is another choice.
+            // So is every face beside a concave blend, as its end is judged on its one face
+            let ends_here = on_faces.iter().any(|on| on.contains(&f));
+            let mut beside = if ends_here && !any_adds && !blended_faces.contains(&f) {
+                flat_pieces(k, self.objects.target, f, tol, face_tangency)?
+            } else {
+                Vec::new()
+            };
+            beside.retain(|&g| g != f);
+            let pieces = [&[f], beside.as_slice()].concat();
+            let another_carries = |on: &[FaceId]| {
+                let mut pieces = target_faces
+                    .iter()
+                    .filter(|g| on.contains(g) && (**g == f || beside.contains(g)));
+                let free = pieces.clone().find(|g| !continued_walls.contains_key(g));
+                free.or_else(|| pieces.next()) != Some(&f)
+            };
             for (&e, on) in lamina_edges.iter().zip(&on_faces) {
                 if on.contains(&f) {
                     let rail = rail_of(k, &sheet, e)?;
@@ -5038,7 +5063,7 @@ impl FilletSession<'_> {
                         });
                     if fills_void {
                         cliff_rails.push(rail);
-                    } else {
+                    } else if !another_carries(on) {
                         let own_convex_blended =
                             edge::faces(&sheet, e, None)?
                                 .iter()
@@ -5090,6 +5115,7 @@ impl FilletSession<'_> {
                         f,
                         &to_end,
                         blended_edges,
+                        &[],
                         tol,
                         None,
                         true,
@@ -5112,6 +5138,7 @@ impl FilletSession<'_> {
                         f,
                         rails,
                         blended_edges,
+                        if rim.is_some() { &[] } else { &beside },
                         tol,
                         rim,
                         rim.is_some() || all_obstacle_walls.contains(&f),
@@ -5187,7 +5214,7 @@ impl FilletSession<'_> {
                                     && extension_cuts_behind_protrusion(
                                         k,
                                         self.objects.target,
-                                        f,
+                                        &pieces,
                                         ext,
                                         straight_blended_edge,
                                         tol,

@@ -78,6 +78,7 @@ mod shared_section;
 pub mod short_piece;
 pub mod straight_wedge;
 pub mod strip_under_round;
+pub mod swallowed_lines;
 mod tangent_seam;
 pub mod touching_faces;
 pub mod wall_carried_down;

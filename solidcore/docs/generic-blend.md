@@ -835,6 +835,17 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An end face that lines cut in pieces.** A line drawn on a plate's top makes two faces of one flat
+end face, and a post can stand on the piece past the line. Whether something stands in the End's
+way, and where the end face is carried on under the post, is a question about the whole flat face.
+Its pieces are therefore read together: the End's face and every face its plane runs on into across
+a smooth edge (`band_room::flat_pieces`). The side edge runs on past a line that ends on it, the end
+section is classified on each piece, and the face under the post is bounded by the outline of the
+pieces together, which the lines are no part of. Only a blend that takes material off is judged this
+way; a concave blend's End keeps to its one end face, and a face beside the blended edge is
+not joined with its pieces. Test:
+`solidcore-ops/tests/blend_chamfer_corner.rs` `a_post_past_a_line_on_the_end_face_is_left_whole`.
+
 **An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
 wall's upright edge rounded: the plate's top S closes to a point between the slot's rim and the foot
 of the upright's round F, and F runs on smoothly into the wall H. A round of the rim that is wide
@@ -1534,6 +1545,16 @@ at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`. A
 such faces that was asked to keep the edges and moves one all the same, curved end faces included,
 is counted (`solidcore_ops::rounds_rolled_past`), so that a caller can say so. Test: `blend.rs`
 `rounds_rolled_past_counts_a_round_wider_than_both_its_faces`.
+
+**Lines on a side that the blend takes off whole.** Lines drawn on the side of a step cut that flat
+side in pieces, and the far edge of the piece beside the blended edge is then a line and not the
+step's foot. Where the blend is wider than the whole side, and the side lies between the ends of the
+blended edge, the blend takes off the side with its lines. So the lines come out of a copy first,
+with those that lie in the band on the edge's other face, and the blend is the one of the same part
+without them (`blend::swallowed_lines`, `solidcore-ops/src/blend/swallowed_lines.rs`). Picked pieces
+of one edge, cut by a line across it, are read as one edge. Any refusal is then also the one of the
+part without the lines. A line that the blend would leave a part of stays, and the blend goes on as
+before. Test: `blend_room.rs` `a_blend_wider_than_a_step_takes_its_side_with_the_lines_on_it`.
 
 A round or chamfer of a whole circular rim between a plane square to its axis and a coaxial
 cylinder, wider than one of the two faces whose far side is a concave coaxial circle (a short

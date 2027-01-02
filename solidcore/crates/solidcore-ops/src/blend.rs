@@ -172,6 +172,7 @@ mod room;
 mod round_into_wall;
 mod sized_cut;
 mod strip_under_round;
+mod swallowed_lines;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
@@ -7928,6 +7929,22 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    // (not upstream, #46755) a blend wider than a flat side beside its edge that drawn lines cut in
+    // pieces: the lines go with the side, so they come out first, and the blend is the one of the
+    // same part without them
+    if setbacks.is_empty() {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+        };
+        if let Some(made) = crate::attempts::run_opt("ops.blend.without_lines", || {
+            swallowed_lines::blend_without_lines(body, asked, kind, corners, options, in_turn)
+        })? {
+            return Ok(made);
+        }
+    }
     // where picks by place end, for the last try below to know them again
     let picked_ends = if order.is_none() && in_turn == InTurn::No && edges.len() >= 2 {
         taken_whole::picked_ends(body, edges).ok().flatten()
