@@ -55,7 +55,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::line_query::closest_params;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{
-    ObjectKind, Solution, SolutionEnd, SolutionObject, SolutionType,
+    ObjectKind, Solution, SolutionArray, SolutionEnd, SolutionObject, SolutionType,
 };
 use crate::geom::tol::{
     coincidence_tol_3d, contact_tol_3d, within_coincidence_tol, xsect_tol3d,
@@ -65,8 +65,8 @@ use crate::intersect::point_class::{
     ClassGeometry, ClassObject, PointClassType, PointClassification,
 };
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
-use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
+use crate::math::{max2, min2, Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::surface::surface::p1::{map_to_2d, map_to_2d_dir, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
 use crate::surface::trim_srf_cache::TrimSrfCache;
@@ -1811,32 +1811,54 @@ impl<O: ClassObject> CurveClassification<O> {
                 tol2d,
             });
         }
-        let mut solutions = source.global_curve_intersect(
-            k,
-            &self.interval(),
-            trim,
-            &trim.natural_interval(),
-            tol2d,
-            &CurveIntersectOptions {
-                handles: [
-                    Some(Side::Source(source.natural_interval())),
-                    Some(Side::Target(trim.natural_interval())),
-                ],
-                ..CurveIntersectOptions::default()
-            },
-        )?;
-        let met = !solutions.is_empty();
-        if met {
-            cull_or_refine_cci_in_3d(
+        let edge_curve = curve(geometry, eu.edge.curve)?;
+        let hits_within = |tol2d: f64| -> Result<(usize, SolutionArray<Side>)> {
+            let mut solutions = source.global_curve_intersect(
                 k,
-                surface,
-                source,
                 &self.interval(),
-                curve(geometry, eu.edge.curve)?,
-                &eu.edge.interval,
-                tol3d,
-                &mut solutions,
+                trim,
+                &trim.natural_interval(),
+                tol2d,
+                &CurveIntersectOptions {
+                    handles: [
+                        Some(Side::Source(source.natural_interval())),
+                        Some(Side::Target(trim.natural_interval())),
+                    ],
+                    ..CurveIntersectOptions::default()
+                },
             )?;
+            let found = solutions.len();
+            if found > 0 {
+                cull_or_refine_cci_in_3d(
+                    k,
+                    surface,
+                    source,
+                    &self.interval(),
+                    edge_curve,
+                    &eu.edge.interval,
+                    tol3d,
+                    &mut solutions,
+                )?;
+            }
+            Ok((found, solutions))
+        };
+        let (found, mut solutions) = hits_within(tol2d)?;
+        let met = found > 0;
+        // (not upstream) `tol2d` is the tolerance along the trim curve. Where the surface is
+        // longer across it (a cylinder's angle against its height), two curves that far apart in
+        // UV are a run there and not in 3D: the cull drops the run, and with it a crossing inside
+        // it. The crossing is found at the tolerance of the surface's longest direction, where
+        // what is within it in UV is within it in 3D.
+        if solutions.len() < found {
+            let tight = tightest_tol_2d(k, tol3d, trim, surface)?;
+            if tight > 0.0 && tight < tol2d {
+                let (_, closer) = hits_within(tight)?;
+                for hit in closer.as_slice() {
+                    if !holds_hit(solutions.as_slice(), hit)? {
+                        solutions.add(hit);
+                    }
+                }
+            }
         }
         Ok(EdgeuseHits {
             solutions: met.then(|| {
@@ -1850,6 +1872,41 @@ impl<O: ClassObject> CurveClassification<O> {
             tol2d,
         })
     }
+}
+
+/// Not upstream: the smallest UV length `tol_3d` maps to in any direction at the ends and the
+/// middle of the UV curve `trim` on `surface` (a cone's angle is longer at one end than the
+/// other).
+fn tightest_tol_2d(k: &Kernel, tol_3d: f64, trim: &Curve, surface: &Surface) -> Result<f64> {
+    let interval = trim.natural_interval();
+    let mut tightest = f64::INFINITY;
+    for at in [0.0, 0.5, 1.0] {
+        let p = trim.evaluate_point(k, interval.evaluate(at))?;
+        let here = map_to_2d_dir(k, tol_3d, Point2::new(p.x, p.y), Vec2::ZERO, surface)?;
+        tightest = min2(tightest, here);
+    }
+    Ok(xsect_tol3d(k, tightest))
+}
+
+/// Not upstream: whether one of `solutions` already holds `hit`: its start lies in that
+/// solution's range on both curves, up to the solver's rounding.
+fn holds_hit<O: SolutionObject>(solutions: &[Solution<O>], hit: &Solution<O>) -> Result<bool> {
+    for s in solutions {
+        let end = if s.solution_type == SolutionType::RangeOfValues {
+            &s.end
+        } else {
+            &s.start
+        };
+        let mut held = true;
+        for i in 0..2 {
+            let (a, b, t) = (s.start.param(i)?, end.param(i)?, hit.start.param(i)?);
+            held &= t >= min2(a, b) - EFF_ZERO_SQRT && t <= max2(a, b) + EFF_ZERO_SQRT;
+        }
+        if held {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream: the u and v ranges `(lo_u, lo_v, hi_u, hi_v)` of the certified hull box
@@ -2851,5 +2908,102 @@ mod tests {
             Point3::new(100.0, 5.0, 0.0),
             1e-4
         ));
+    }
+
+    /// A flat patch 2500 mm wide across its u from 0 to 1 and as long as its v, as an imported
+    /// cylinder is far longer a unit of its angle than of its height. A trim curve leans from
+    /// u = 0.5016 to 0.4984 (4 mm each way) while it climbs from v = 10 to 20, across the upright
+    /// line at u = 0.5, which it meets at v = 15, its middle by symmetry. In UV the two are nowhere
+    /// farther apart than the tolerance along the trim curve (over 0.002, a height), so they are a
+    /// run there, which 3D refuses at 4 mm: the crossing inside the run is still found, once. A
+    /// trim curve that stays 0.0016 beside the line meets it nowhere.
+    #[test]
+    fn a_crossing_inside_a_run_the_3d_cull_refuses_is_found() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        struct OnPatch {
+            source: Curve,
+            trim: Curve,
+            edge: Curve,
+        }
+        impl ClassGeometry<H> for OnPatch {
+            fn topology_zone_tol_3d(&self, h: H) -> Option<f64> {
+                (h == H::Edge).then_some(2e-3)
+            }
+            fn curve(&self, h: H) -> Option<&Curve> {
+                Some(match h {
+                    H::Source => &self.source,
+                    H::Target => &self.trim,
+                    H::Edge => &self.edge,
+                })
+            }
+            fn surface(&self, _: H) -> Option<&Surface> {
+                None
+            }
+            fn volume(&self, _: H) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _: H) -> Option<Point3> {
+                None
+            }
+        }
+
+        let k = Kernel::default();
+        let net = [0.0, 2500.0]
+            .map(|x| [0.0, 40.0].map(|y| CPoint::new(x, y, 0.0, NOW)).to_vec())
+            .to_vec();
+        let (across, up) = (vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 40.0, 40.0]);
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NlSurface::new(net, 1, 1, across, up).unwrap(),
+            false,
+        ));
+        let line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(Line::from_points(
+                Vec3::new(a[0], a[1], 0.0),
+                Vec3::new(b[0], b[1], 0.0),
+                2,
+            ))
+        };
+        let crossings = |from: f64, to: f64| -> Vec<Point3> {
+            let u = 0.5;
+            let source = line([u, 0.0], [u, 40.0]);
+            let trim = line([u + from, 10.0], [u + to, 20.0]);
+            let edge = lifted(&k, &trim, &surface).unwrap();
+            let interval = edge.natural_interval();
+            let span = source.natural_interval();
+            let geometry = OnPatch { source, trim, edge };
+            let cc = CurveClassification::with_curve_interval(&k, H::Source, span, 2e-3);
+            let edgeuse = BoundaryEdgeuse {
+                edgeuse: H::Edge,
+                edge: BoundaryEdge {
+                    edge: H::Edge,
+                    curve: H::Edge,
+                    interval,
+                    face_gap: None,
+                    zone_tol_3d: 2e-3,
+                    seam: None,
+                },
+                trim_curve: Some(H::Target),
+            };
+            let hits = cc
+                .ts_bound_edgeuse_hits(&k, &geometry, &surface, edgeuse, true)
+                .unwrap();
+            assert!(hits.tol2d > 0.0016, "no run in UV at {}", hits.tol2d);
+            hits.solutions
+                .unwrap_or_default()
+                .iter()
+                .map(|s| {
+                    assert_eq!(s.solution_type, SolutionType::SingleValue);
+                    let at = s.start.parameters[0];
+                    geometry.source.evaluate_point(&k, at).unwrap()
+                })
+                .collect()
+        };
+        let leaning = crossings(0.0016, -0.0016);
+        assert_eq!(leaning.len(), 1, "{leaning:?}");
+        assert!((leaning[0].y - 15.0).abs() < 1e-6, "{leaning:?}");
+        assert_eq!(crossings(0.0016, 0.0016), Vec::new());
     }
 }
