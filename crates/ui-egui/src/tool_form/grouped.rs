@@ -46,7 +46,7 @@ pub(super) fn show(
 ) -> Rect {
     kit::row(ui, label, |ui| {
         let widget = ui.make_persistent_id(egui::IdSalt::new(id));
-        let rows = if egui::ComboBox::is_open(ui.ctx(), widget) { options() } else { Vec::new() };
+        let rows = if kit::dropdown_is_open(ui, id) { options() } else { Vec::new() };
         let targets: Vec<String> = rows.iter().map(|row| format!("dialog:{id}:{}", row.key)).collect();
         let listed: Vec<_> =
             rows.iter().zip(&targets).map(|(row, target)| SearchOption { value: &row.key, label: &row.label, handle: Some(target) }).collect();
