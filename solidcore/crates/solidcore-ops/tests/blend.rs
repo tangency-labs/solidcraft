@@ -55001,6 +55001,77 @@ fn rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie
     }
 }
 
+/// Two equal half-round grooves in neighbouring sides of a block meet at its corner, and the edge
+/// between them is rounded to the grooves' own radius. The middle row of the round's control net, where the tangents at its
+/// two contacts meet, then stops where the round is widest and goes back the way it came, which
+/// the surface check took for a fold. A seam that cut the edge there hid it, so the grooves'
+/// seams are turned as well.
+///
+/// The volume taken off lies between the edge and the ball's envelope. By the divergence theorem
+/// about the point where the axes cross it is a third of the flux through the round less that
+/// through the two strips of the grooves, `4 R^2 r`, integrated outside the kernel by
+/// Gauss-Legendre quadrature along the edge and across the ball's arc.
+#[test]
+fn a_round_of_the_grooves_own_radius_builds_where_two_equal_grooves_meet() {
+    use solidcore_ops::{boolean::boolean, pick, BooleanOp};
+
+    all_fixes();
+    // the grooves' radius, the round's, the grooves' seams in degrees, the volume taken off
+    for (groove, radius, seams, taken) in [
+        (5.0, 5.0, [45.0_f64, 0.0_f64], 31.834_922_878),
+        (5.0, 5.0, [90.0, 0.0], 31.834_922_878),
+        (5.0, 5.0, [180.0, 180.0], 31.834_922_878),
+        (5.0, 5.0, [0.0, 0.0], 31.834_922_878),
+        (6.0, 6.0, [90.0, 0.0], 55.010_746_734),
+        (5.0, 4.9, [90.0, 0.0], 30.612_023_340),
+        (5.0, 5.1, [90.0, 0.0], 33.080_144_716),
+    ] {
+        let row = format!("{groove} {radius} {seams:?}");
+        let [(s0, c0), (s1, c1)] =
+            seams.map(|a| (det::sin(a.to_radians()), det::cos(a.to_radians())));
+        let bar = |x: [f64; 4], y: [f64; 4], z: [f64; 4]| {
+            let bar = make_cylinder([0.0, 0.0, -60.0], groove, 120.0).unwrap();
+            bar.transform(&[x, y, z, [0.0, 0.0, 0.0, 1.0]]).unwrap();
+            bar
+        };
+        // along x and along y, each turned about its own axis (images of x, y and z)
+        let along_x = bar(
+            [0.0, c0, s0, 0.0],
+            [0.0, -s0, c0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        );
+        let along_y = bar(
+            [s1, 0.0, c1, 0.0],
+            [c1, 0.0, -s1, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        );
+        let body = make_box([0.0, 0.0, -15.0], [40.0, 40.0, 30.0]).unwrap();
+        let body = boolean(body, along_x, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = boolean(body, along_y, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (x, z) = (0.8 * groove, 0.6 * groove);
+        let mut edges = pick::edges(&body, &[[x, x, z], [x, x, -z]], 1e-3)
+            .unwrap()
+            .unwrap();
+        edges.sort_unstable();
+        edges.dedup();
+        let before = volume(&body);
+        blend(&body, Blend::Round, &edges, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("{row}: {error:?}"));
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{row}: {check:?}");
+        let got = before - volume(&body);
+        assert!(
+            (got - taken).abs() < 1e-6 * taken,
+            "{row}: {got} vs {taken}"
+        );
+    }
+}
+
 /// #41228: the rim of a hole drilled at a slant into a flat face, rounded. It is the fault of
 /// [`rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie`] on the
 /// everyday part: the ball's centre runs on an ellipse here too. In the app, holes leaning 51 to 57
