@@ -296,6 +296,196 @@ fn a_sweep_round_a_closed_path_has_no_caps() {
     assert!(o.iter().all(|x| x.contains("Profile")), "no caps round a closed path: {o:?}");
 }
 
+/// #38472: a profile on a corner of a closed path gives one body, whichever side the path is given
+/// from. A regular octagon of side 40, its first corner at 0 degrees: the outline `d` outside it
+/// holds `320 d + S d^2` more than the octagon and the one `d` inside it `320 d - S d^2` less, with
+/// `S = 8 tan(45/2) = 8 (sqrt 2 - 1)`, as each corner turns 45 degrees. A 4 wide, 3 high profile
+/// - in the plane of the side it stands at an end of, outside, is `d = 4 sin 45 = 2 sqrt 2` from
+///   the side it is drawn across: `V = 3 (640 sqrt 2 + 8 S) = 2112 sqrt 2 - 192`. Given from the
+///   side's far end, that side last, it came out as 1045.18;
+/// - square to the side that leaves its corner, inside, is `d = 4`: `V = 3 (1280 - 16 S) =
+///   4224 - 384 sqrt 2`. It could come out as if drawn across the side that arrives.
+///
+/// One square to the side that arrives, the path given from its corner, is carried as before, as if
+/// across the side that leaves, `d = 2 sqrt 2`: `V = 3 (640 sqrt 2 - 8 S) = 1728 sqrt 2 + 192`. So
+/// is one 44 wide in the plane of a side of 40, over both its corners, from the one it is drawn
+/// at, `d = 44 sin 45 = 22 sqrt 2` inside: `V = 3 (7040 sqrt 2 - 968 S) = 23232 - 2112 sqrt 2`.
+#[test]
+fn a_profile_on_a_corner_of_a_closed_path_sweeps_one_body_from_any_first_side() {
+    let r = 20.0 / (PI / 8.0).det_sin();
+    let corner = |i: usize| {
+        let a = PI / 4.0 * (i % 8) as f64;
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
+    };
+    let from = |k: usize| -> Vec<crate::PathSeg> { (k..k + 8).map(|i| crate::PathSeg::Line { a: corner(i), b: corner(i + 1) }).collect() };
+    let back = |k: usize| -> Vec<crate::PathSeg> { from(k).iter().rev().map(crate::PathSeg::reversed).collect() };
+    let wide = |a: f64, b: f64| pieces_of(&region(Loop2::polygon(&[Vec2::new(a, 0.0), Vec2::new(b, 0.0), Vec2::new(b, 3.0), Vec2::new(a, 3.0)])));
+    let side = |i: usize| (corner(i + 1) - corner(i)).normalized().unwrap();
+    let at = |i: usize, x: Vec3| Plane { origin: corner(i), x, y: Vec3::Z };
+    let swept = |plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], want: f64, what: &str| {
+        let b = smlib_sweeps::sweep(plane, pieces, path, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{what}");
+        close(volume(&b), want, 1e-6, what);
+    };
+    let root = 2f64.sqrt();
+    let outside = 2112.0 * root - 192.0;
+    let inside = 4224.0 - 384.0 * root;
+    for k in 0..8 {
+        swept(&at(0, side(0)), &wide(-4.0, 0.0), &from(k), outside, &format!("beside the start of the first side, from {k}"));
+        swept(&at(1, side(0)), &wide(0.0, 4.0), &from(k), outside, &format!("beside the end of the first side, from {k}"));
+        swept(&at(0, side(0)), &wide(-4.0, 0.0), &back(k), outside, &format!("beside the first side, the other way round, from {k}"));
+        swept(&at(0, Vec3::Z.cross(side(0))), &wide(0.0, 4.0), &from(k), inside, &format!("square to the first side, from {k}"));
+    }
+    let narrower = 1728.0 * root + 192.0;
+    swept(&at(0, Vec3::Z.cross(side(7))), &wide(0.0, 4.0), &from(0), narrower, "square to the last side");
+    swept(&at(1, side(0)), &wide(-44.0, 0.0), &from(1), 23232.0 - 2112.0 * root, "over the whole of the last side");
+}
+
+/// #38472: a profile clear of the path's corners is swept from the path's start, on its plane, as
+/// before, though another corner on that plane is nearer. Round (0, 0), (100, 0), (100, 140) and
+/// (0, 40), a profile 22 to 26 up the side x = 0, 3 high, is square to the first side and that far
+/// inside it. The outline `d` inside holds `P d - S d^2` less than the path's, with the length
+/// `P = 280 + 100 sqrt 2` and `S = 1 + 1 + tan 67.5 + tan 22.5 = 2 + 2 sqrt 2` (turns of 90, 90, 135
+/// and 45 degrees), so `V = 3 (4 P - (26^2 - 22^2) S) = 2208 + 48 sqrt 2`. Taken as if it stood on
+/// the corner (0, 40) it was about 2649.
+#[test]
+fn a_profile_clear_of_a_closed_paths_corners_is_swept_from_the_paths_start() {
+    let c = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 140.0, 0.0), Vec3::new(0.0, 40.0, 0.0)];
+    let path: Vec<crate::PathSeg> = (0..4).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 4] }).collect();
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let profile = region(Loop2::polygon(&[Vec2::new(22.0, 0.0), Vec2::new(26.0, 0.0), Vec2::new(26.0, 3.0), Vec2::new(22.0, 3.0)]));
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap();
+    assert_eq!(b.validity(), Vec::<String>::new());
+    close(volume(&b), 2208.0 + 48.0 * 2f64.sqrt(), 1e-6, "clear of the corners");
+}
+
+/// #43932 beside #38472: the same wherever the last corner lies, `e` past the profile's plane, on it or
+/// short of it: the path crosses that plane just before the corner, at it, or only at its start. With
+/// `a = atan(e / (40 - e))` the turns are `90 - a`, 90, 135 and `45 + a` degrees, and `V = 3 (4 P -
+/// (26^2 - 22^2) S)` as above, `S` the sum of the tangents of half the turns.
+#[test]
+fn a_profile_clear_of_a_closed_paths_corner_stays_at_the_start_wherever_the_corner_is() {
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+    let profile = region(Loop2::polygon(&[Vec2::new(22.0, 0.0), Vec2::new(26.0, 0.0), Vec2::new(26.0, 3.0), Vec2::new(22.0, 3.0)]));
+    for e in [-0.5, -0.01, -1e-5, 0.0, 1e-5, 0.01, 0.5] {
+        let c = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 140.0, 0.0), Vec3::new(-e, 40.0 - e, 0.0)];
+        let path: Vec<crate::PathSeg> = (0..4).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 4] }).collect();
+        let length: f64 = (0..4).map(|i| c[i].dist(c[(i + 1) % 4])).sum();
+        let a = (e / (40.0 - e)).det_atan();
+        let turns: f64 = [FRAC_PI_2 - a, FRAC_PI_2, 0.75 * PI, 0.25 * PI + a].iter().map(|t| (0.5 * t).det_tan()).sum();
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap_or_else(|x| panic!("{e}: {x}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{e}");
+        close(volume(&b), 3.0 * (4.0 * length - 192.0 * turns), 1e-6, &format!("corner {e} past the plane"));
+    }
+}
+
+/// #43932 round a closed path: a frame of side 40 from the middle of its right side, the 4 x 3 profile
+/// about the middle of the left one, on the plane the path starts on. It is swept as it stands across
+/// the left side, so `V = 12 (160)`, 2 to each side of the path. Hollow, with a hole of 2 x 1 about the
+/// path, it is a tube and `V = 10 (160)`.
+#[test]
+fn a_profile_on_the_far_side_of_a_closed_path_is_swept_as_it_stands() {
+    let c = [(20.0, 0.0), (20.0, 20.0), (-20.0, 20.0), (-20.0, -20.0), (20.0, -20.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+    let path: Vec<crate::PathSeg> = (0..5).map(|i| crate::PathSeg::Line { a: c[i], b: c[(i + 1) % 5] }).collect();
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let ring =
+        |x: f64, y: f64| Loop2::polygon(&[Vec2::new(-20.0 - x, -y), Vec2::new(-20.0 + x, -y), Vec2::new(-20.0 + x, y), Vec2::new(-20.0 - x, y)]);
+    let hollow = Region2 { outer: ring(2.0, 1.5), holes: vec![ring(1.0, 0.5)] };
+    for (what, profile, want) in [("frame", region(ring(2.0, 1.5)), 1920.0), ("tube", hollow, 1600.0)] {
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap_or_else(|x| panic!("{what}: {x}"));
+        assert_eq!(b.validity(), Vec::<String>::new(), "{what}");
+        close(volume(&b), want, 1e-6, what);
+        let m = crate::measure(&b).unwrap();
+        assert!((m.bbox.min.x + 22.0).abs() < 1e-6 && (m.bbox.max.x - 22.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
+    }
+}
+
+/// #38472 with an arc for a side: a circle of radius 20 less the piece below y = -10, so 240
+/// degrees of arc and a chord of `20 sqrt 3`, given in halves, that meet at 60 degree turns. From
+/// each of the three starts, a 4 wide, 3 high profile outside:
+/// - square to the arc where it leaves the chord. The chord's band is `4 (20 sqrt 3)`, the arc's
+///   `(4 pi / 3) (20 (4) + 4^2 / 2)`, and each corner's mitre adds `4^2 tan 30`:
+///   `V = 3 (80 sqrt 3 + 352 pi / 3 + 32 / sqrt 3) = 272 sqrt 3 + 352 pi`;
+/// - in the chord's plane beside its start, so drawn across the arc that arrives there, at 60
+///   degrees to it and `d = 4 sin 60 = 2 sqrt 3` wide. Its far end is `r` from the centre with
+///   `r^2 = (10 sqrt 3 + 4)^2 + 10^2 = 416 + 80 sqrt 3`, so the arc's band is
+///   `(4 pi / 3) (r^2 - 20^2) / 2`, the chord's `20 sqrt 3 d = 120` and the mitres `2 d^2 tan 30`:
+///   `V = 3 ((4 pi / 3) (8 + 40 sqrt 3) + 120 + 8 sqrt 3)`.
+#[test]
+fn a_profile_on_a_corner_between_a_line_and_an_arc_sweeps_one_body_from_any_first_side() {
+    let root = 3f64.sqrt();
+    let (a, b) = (Vec3::new(-10.0 * root, -10.0, 0.0), Vec3::new(10.0 * root, -10.0, 0.0));
+    let middle = Vec3::new(0.0, -10.0, 0.0);
+    let path = [
+        crate::PathSeg::Line { a: middle, b },
+        crate::PathSeg::Arc { a: b, center: Vec3::ZERO, axis: Vec3::Z, angle: 4.0 * PI / 3.0 },
+        crate::PathSeg::Line { a, b: middle },
+    ];
+    let wide = |from: f64| {
+        let to = from + 4.0;
+        pieces_of(&region(Loop2::polygon(&[Vec2::new(from, 0.0), Vec2::new(to, 0.0), Vec2::new(to, 3.0), Vec2::new(from, 3.0)])))
+    };
+    let square = Plane { origin: b, x: b * (1.0 / 20.0), y: Vec3::Z };
+    let beside = Plane { origin: a, x: Vec3::X, y: Vec3::Z };
+    for k in 0..3 {
+        let mut path = path;
+        path.rotate_left(k);
+        for (what, plane, from, want) in [
+            ("square to the arc", &square, 0.0, 272.0 * root + 352.0 * PI),
+            ("beside the chord", &beside, -4.0, 3.0 * (4.0 * PI / 3.0 * (8.0 + 40.0 * root) + 120.0 + 8.0 * root)),
+        ] {
+            let body = smlib_sweeps::sweep(plane, &wide(from), &path, false).unwrap_or_else(|e| panic!("{what}, from {k}: {e}"));
+            assert_eq!(body.validity(), Vec::<String>::new(), "{what}, from {k}");
+            close(volume(&body), want, 1e-6, &format!("{what}, from {k}"));
+        }
+    }
+}
+
+/// #38472 with a twist: a 4 x 4 square centred on a corner of a regular octagon of side 40, square
+/// to the side that leaves, turned a quarter (onto itself) on the way round, from each first side.
+/// Its middle is on the path, so the twist and the mitres change nothing: `V = 16 (320) = 5120`.
+#[test]
+fn a_twisted_sweep_from_a_corner_of_a_closed_path_is_one_body_from_any_first_side() {
+    let r = 20.0 / (PI / 8.0).det_sin();
+    let corner = |i: usize| {
+        let a = PI / 4.0 * (i % 8) as f64;
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
+    };
+    let along = (corner(1) - corner(0)).normalized().unwrap();
+    let plane = Plane { origin: corner(0), x: Vec3::Z.cross(along), y: Vec3::Z };
+    let square = numbered(&region(Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)])));
+    let ctl = crate::SweepOptions { twist: PI / 2.0, ..Default::default() };
+    for k in 0..8 {
+        let path: Vec<crate::PathSeg> = (k..k + 8).map(|i| crate::PathSeg::Line { a: corner(i), b: corner(i + 1) }).collect();
+        let b = smlib_sweeps::sweep_controlled(&plane, &square, &path, &ctl).unwrap_or_else(|e| panic!("from {k}: {e}"));
+        close(volume(&b), 5120.0, 1e-6, &format!("twisted, from {k}"));
+    }
+}
+
+/// #38472 with an angle to a flat face (#40204): a profile 4 across the path and 2 along Z, centred
+/// on a corner of the same octagon, first turned a quarter about the path. From each first side it
+/// stands 4 high and 2 across: `V = 8 (320) = 2560`, from z = -2 to 2.
+#[test]
+fn an_angle_to_the_faces_holds_from_a_corner_of_a_closed_path() {
+    let r = 20.0 / (PI / 8.0).det_sin();
+    let corner = |i: usize| {
+        let a = PI / 4.0 * (i % 8) as f64;
+        Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)
+    };
+    let along = (corner(1) - corner(0)).normalized().unwrap();
+    let plane = Plane { origin: corner(0), x: Vec3::Z.cross(along), y: Vec3::Z };
+    let flat = numbered(&region(Loop2::polygon(&[Vec2::new(-2.0, -1.0), Vec2::new(2.0, -1.0), Vec2::new(2.0, 1.0), Vec2::new(-2.0, 1.0)])));
+    let ctl = crate::SweepOptions { orientation: crate::SweepOrientation::Direction(Vec3::Z), lean: PI / 2.0, ..Default::default() };
+    for k in 0..8 {
+        let path: Vec<crate::PathSeg> = (k..k + 8).map(|i| crate::PathSeg::Line { a: corner(i), b: corner(i + 1) }).collect();
+        let b = smlib_sweeps::sweep_controlled(&plane, &flat, &path, &ctl).unwrap_or_else(|e| panic!("from {k}: {e}"));
+        close(volume(&b), 2560.0, 1e-6, &format!("leaned, from {k}"));
+        let bb = b.exact_bounds().unwrap();
+        close(bb.max.z, 2.0, 1e-6, &format!("top, from {k}"));
+        close(bb.min.z, -2.0, 1e-6, &format!("bottom, from {k}"));
+    }
+}
+
 /// #19621: a closed path of tangent arcs that turn both ways, a six-lobed flower round (60, 60)
 /// in z = 0. Six lobes of radius 12 about the points 30 from the centre at 0°, 60°, ..., and six
 /// valleys of radius d - 12 about the points 40 from it at 30°, 90°, ..., where d, the distance
@@ -2418,4 +2608,115 @@ fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
     let b_xy = crate::extrude_tapered(&xy, &holed, 30.0, 1.0, taper, corner).unwrap();
     assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
     close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
+}
+
+/// #43932: a path whose start lies in the profile's plane may still cross that plane nearer the
+/// profile (on the leg listed last, on a longer leg extending past the profile, or on the middle
+/// leg of a three-leg S-path). `at_path_start` must carry the profile back from the nearest
+/// crossing (including segment endpoints within tolerance even without a sign change), and leave
+/// `plane` unchanged when `start` itself is nearest.
+#[test]
+fn a_sweep_whose_path_starts_in_the_profile_plane_starts_at_the_nearest_crossing() {
+    let disc = region(Loop2::circle(Vec2::ZERO, 6.0));
+    let pieces = pieces_of(&disc);
+    let area = PI * 36.0;
+    let profile_plane = |y: f64| Plane { origin: Vec3::new(65.0, y, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let u_path = |x_first: f64, x_last: f64| {
+        vec![
+            crate::PathSeg::Line { a: Vec3::new(x_first, 20.0, 0.0), b: Vec3::new(50.0, 20.0, 0.0) },
+            crate::PathSeg::Arc { a: Vec3::new(50.0, 20.0, 0.0), center: Vec3::new(50.0, 0.0, 0.0), axis: Vec3::Z, angle: PI },
+            crate::PathSeg::Line { a: Vec3::new(50.0, -20.0, 0.0), b: Vec3::new(x_last, -20.0, 0.0) },
+        ]
+    };
+    let rev_path = |path: &[crate::PathSeg]| path.iter().rev().map(crate::PathSeg::reversed).collect::<Vec<_>>();
+
+    // Equal-leg U (both ends at x = 65), checked from either leg and in either path order.
+    let eq_u = u_path(65.0, 65.0);
+    let eq_vol = area * (30.0 + 20.0 * PI);
+    for (label, path, y) in [
+        ("equal U, profile on first leg", eq_u.clone(), 20.0),
+        ("equal U, profile on last leg", eq_u.clone(), -20.0),
+        ("reversed equal U, profile on last leg", rev_path(&eq_u), 20.0),
+        ("reversed equal U, profile on first leg", rev_path(&eq_u), -20.0),
+    ] {
+        let b = smlib_sweeps::sweep(&profile_plane(y), &pieces, &path, false).unwrap();
+        let m = crate::measure(&b).unwrap();
+        close(m.volume, eq_vol, 1e-3, label);
+        assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "{label}: x bounds {:?}", m.bbox);
+    }
+
+    // Profile at start stays bit-for-bit unchanged (no round-trip through carried_through).
+    let start_plane = profile_plane(20.0);
+    let kept = smlib_sweeps::at_path_start(&start_plane, pieces.iter().map(|p| &p.seg), &eq_u, false).unwrap();
+    assert_eq!(kept, start_plane);
+
+    // Second leg extended to x = 80 and x = 250; profile stays at x = 65 on that leg.
+    for x_last in [80.0, 250.0] {
+        let path = u_path(65.0, x_last);
+        let want = area * (15.0 + 20.0 * PI + (x_last - 50.0));
+        for (label, p) in [("forward", path.clone()), ("reversed", rev_path(&path))] {
+            let b = smlib_sweeps::sweep(&profile_plane(-20.0), &pieces, &p, false).unwrap();
+            let m = crate::measure(&b).unwrap();
+            close(m.volume, want, 1e-3, &format!("x={x_last} {label}"));
+            assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - x_last).abs() < 0.05, "x={x_last} {label}: {:?}", m.bbox);
+        }
+    }
+
+    // Endpoint slightly short of x = 65 within tolerance (no sign change on leg 2).
+    let rounded_u = u_path(65.0 + 1e-12, 65.0 - 1e-12);
+    let b = smlib_sweeps::sweep(&profile_plane(-20.0), &pieces, &rounded_u, false).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, eq_vol, 1e-3, "rounded endpoint U");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "rounded endpoint U: {:?}", m.bbox);
+
+    // Three legs at y = 60, 20 and -20 with both ends at x = 65; profile on the middle leg.
+    let s_path = [
+        crate::PathSeg::Line { a: Vec3::new(65.0, 60.0, 0.0), b: Vec3::new(50.0, 60.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(50.0, 60.0, 0.0), center: Vec3::new(50.0, 40.0, 0.0), axis: Vec3::Z, angle: PI },
+        crate::PathSeg::Line { a: Vec3::new(50.0, 20.0, 0.0), b: Vec3::new(80.0, 20.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(80.0, 20.0, 0.0), center: Vec3::new(80.0, 0.0, 0.0), axis: -Vec3::Z, angle: PI },
+        crate::PathSeg::Line { a: Vec3::new(80.0, -20.0, 0.0), b: Vec3::new(65.0, -20.0, 0.0) },
+    ];
+    let b = smlib_sweeps::sweep(&profile_plane(20.0), &pieces, &s_path, false).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, 2.0 * eq_vol, 1e-3, "three-leg path, profile on middle leg");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 106.0).abs() < 0.05, "three-leg path: {:?}", m.bbox);
+
+    // Controlled sweep (parallel/twist caller) on equal-leg U with profile on the last leg.
+    let ctl = crate::SweepOptions::default();
+    let b = smlib_sweeps::sweep_controlled(&profile_plane(-20.0), &numbered(&disc), &eq_u, &ctl).unwrap();
+    let m = crate::measure(&b).unwrap();
+    close(m.volume, eq_vol, 1e-3, "controlled sweep, profile on last leg");
+    assert!((m.bbox.min.x - 24.0).abs() < 0.05 && (m.bbox.max.x - 65.0).abs() < 0.05, "controlled sweep: {:?}", m.bbox);
+
+    // Surface sweep on equal-leg U with profile on the last leg (area matches by chance; check X bounds).
+    let chains = vec![disc.outer.segs.clone()];
+    let sheet = crate::surfaces::sweep_sheet_with(&profile_plane(-20.0), &chains, &eq_u, &ctl).unwrap();
+    let sm = crate::measure(&sheet).unwrap();
+    close(sm.area, TAU * 6.0 * (30.0 + 20.0 * PI), 1e-3, "surface sweep area");
+    assert!((sm.bbox.min.x - 24.0).abs() < 0.05 && (sm.bbox.max.x - 65.0).abs() < 0.05, "surface sweep: {:?}", sm.bbox);
+
+    // An endpoint within tolerance of the profile plane must not skip a sign-changing crossing
+    // inside the last sample interval (100 mm arc crosses at y ≈ -3.9989 and ends at y ≈ +3.9989).
+    let small_disc = region(Loop2::circle(Vec2::ZERO, 0.1));
+    let small_pieces = pieces_of(&small_disc);
+    let arc_start = Vec3::new(-100.0, 0.0, 0.0);
+    let near_end_arc = [crate::PathSeg::Arc { a: arc_start, center: Vec3::ZERO, axis: Vec3::Z, angle: PI + 0.04 - 1e-8 }];
+    let near_plane = Plane { origin: Vec3::new(100.0 * 0.04_f64.det_cos(), -100.0 * 0.04_f64.det_sin(), 0.0), x: Vec3::Y, y: Vec3::Z };
+    let moved = smlib_sweeps::at_path_start(&near_plane, small_pieces.iter().map(|p| &p.seg), &near_end_arc, true).unwrap();
+    assert!(moved.origin.dist(arc_start) < 1e-3, "expected crossing at y ≈ -3.9989 (moved origin {arc_start:?}), got {:?}", moved.origin);
+
+    // A path leaving its start along the profile's plane keeps the profile's plane unchanged even
+    // when a later joint in the same plane is nearer the profile (l1.start is ~9.68 mm away,
+    // a1.start is ~4.91 mm away).
+    let in_plane_disc = region(Loop2::circle(Vec2::ZERO, 2.464));
+    let in_plane_pieces = pieces_of(&in_plane_disc);
+    let in_plane_profile = Plane { origin: Vec3::new(0.0, 9.699, 7.309), x: Vec3::Y, y: Vec3::Z };
+    let in_plane_start_path = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 10.647, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(0.0, 10.647, 0.0), center: Vec3::new(39.578, 10.647, 0.0), axis: -Vec3::Z, angle: FRAC_PI_2 },
+        crate::PathSeg::Line { a: Vec3::new(39.578, 50.225, 0.0), b: Vec3::new(53.835, 50.225, 0.0) },
+    ];
+    let kept_in_plane = smlib_sweeps::at_path_start(&in_plane_profile, in_plane_pieces.iter().map(|p| &p.seg), &in_plane_start_path, false).unwrap();
+    assert_eq!(kept_in_plane, in_plane_profile);
 }

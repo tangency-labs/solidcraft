@@ -4,6 +4,7 @@
 
 pub mod inset;
 pub mod measure;
+mod near_boxes;
 pub mod placement;
 pub mod profile;
 pub mod reach;

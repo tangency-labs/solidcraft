@@ -54,6 +54,7 @@ center_of_mass	false
 centerline	false
 chain	false
 chamfer	false
+check_body	false
 checkpoint	false
 chevron	false
 chevron_right	false
@@ -225,6 +226,7 @@ jog	false
 joint	false
 joint_folder	false
 joint_origin	false
+joint_plate	false
 kofi	false
 library	false
 line	false
@@ -465,16 +467,19 @@ warning	false
 web	false
 wedge	false
 weld	false
+weld_check	false
 weld_contour_fillet_blended	false
 weld_contour_fillet_concave	false
 weld_contour_fillet_convex	false
 weld_contour_fillet_flat	false
 weld_contour_fillet_none	false
+weld_part	false
 weld_side_arrow	false
 weld_side_both	false
 weld_side_other	false
 weld_symbol_edge	false
 weld_symbol_fillet	false
+weld_symbol_interface	false
 weld_symbol_plug	false
 weld_symbol_seam	false
 weld_symbol_spot	false

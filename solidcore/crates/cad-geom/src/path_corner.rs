@@ -263,6 +263,15 @@ pub struct MitreCut {
     pub near_plane: bool,
 }
 
+/// Where part of a section is left behind the plane halving a corner along one of its sides.
+#[derive(Clone, Copy, Debug)]
+enum Behind {
+    /// The path turns back toward the plane at this point.
+    TurnsBack(Vec3),
+    /// The side ends at this point.
+    Ends(Vec3),
+}
+
 /// An arc of a [`Step`]: its angle at the end nearer the corner, the angle it turns by going
 /// away from the corner, and 1 where its centre lies on the inside of the corner, else -1.
 #[derive(Clone, Copy, Debug)]
@@ -876,11 +885,39 @@ impl PathCorner {
     /// radius points square away from the plane.
     ///
     /// `None` where the section is wholly past the plane before the path turns back, where the
-    /// side ends first (all its walls behind the plane are then the corner's), where a segment is
-    /// not known (no line or arc in the corner's plane) and where the section reaches an arc's
-    /// centre (or comes within `FLAT` of it).
+    /// side ends first ([`PathCorner::ends_behind`]), where a segment is not known (no line or arc
+    /// in the corner's plane) and where the section reaches an arc's centre (or comes within
+    /// `FLAT` of it).
     #[must_use]
     pub fn turns_back(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
+        match self.left_behind(side, section)? {
+            Behind::TurnsBack(p) => Some(p),
+            Behind::Ends(_) => None,
+        }
+    }
+
+    /// Where `side` ends, with the whole of it known (lines and arcs in the corner's plane), while
+    /// part of the section, square to the path at the corner and carried along it, is still
+    /// behind the plane halving the corner: the point of the path there. Along the whole side that
+    /// part of the walls lies behind the plane; where the side ends the path, a cut on the plane
+    /// leaves it out from the corner to the end. `None` where the section is wholly past the plane
+    /// first, where the path turns back first ([`PathCorner::turns_back`]), where a segment is not
+    /// known and where the section reaches an arc's centre; where the side ends with the section
+    /// past or on the plane (within `FLAT`), as a point on it there has walls that end on the
+    /// plane, where those of the other side do; and where none of the section is past the plane
+    /// by then either: the plane never crosses that side's walls, and no cut on it truncates them.
+    #[must_use]
+    pub fn ends_behind(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
+        match self.left_behind(side, section)? {
+            Behind::Ends(p) => Some(p),
+            Behind::TurnsBack(_) => None,
+        }
+    }
+
+    /// Where part of the section is left behind the plane halving the corner along `side`: where
+    /// the path turns back toward it, or where the side ends ([`PathCorner::turns_back`],
+    /// [`PathCorner::ends_behind`]).
+    fn left_behind(&self, side: CornerSide, section: &SectionReach) -> Option<Behind> {
         // The normal of the plane halving the corner, toward this side's run.
         let out = self.steps(CornerSide::After).first()?.ways[0];
         let across = (Vec2::new(1.0, 0.0) + out).normalized()?;
@@ -893,7 +930,11 @@ impl PathCorner {
             return None;
         }
         let past = |p: Vec2| p.dot(toward) > FLAT;
-        let behind_at = |p: Vec2| Some(self.frame.to_world(p));
+        let behind = |p: Vec2| p.dot(toward) < -FLAT;
+        let behind_at = |p: Vec2| Some(Behind::TurnsBack(self.frame.to_world(p)));
+        // Whether the plane crosses the section where the last step ends: part of it past the
+        // plane and part behind it, off it either way.
+        let mut left_at_end = true;
         for step in self.steps(side) {
             let away = step.ways[0].dot(toward) > 0.0;
             match step.round {
@@ -910,6 +951,9 @@ impl PathCorner {
                     if wholly_past(step.to) {
                         return None;
                     }
+                    let at_end = levels.map(|l| step.to + n * l);
+                    left_at_end =
+                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
                 }
                 Some(r) => {
                     let radii = levels.map(|l| r.radius - r.toward * l);
@@ -942,10 +986,19 @@ impl PathCorner {
                     if wholly_past(r.start + r.turn) {
                         return None;
                     }
+                    let spoke = Vec2::from_angle(r.start + r.turn);
+                    let at_end = radii.map(|q| r.center + spoke * q);
+                    left_at_end =
+                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
                 }
             }
         }
-        None
+        let whole = match side {
+            CornerSide::Before => self.whole[0],
+            CornerSide::After => self.whole[1],
+        };
+        let end = self.steps(side).last()?.to;
+        (whole && left_at_end).then(|| Behind::Ends(self.frame.to_world(end)))
     }
 
     /// What the mitre takes from the sweep of a section along `side`, carried straight on past the
@@ -1715,6 +1768,68 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// The corner above, the side after it ending before it turns back. An arc of radius 3
+    /// through a twelfth of a turn ends at (0, 17) + 3 (cos 120°, sin 120°) = (-1.5, 19.598),
+    /// 3 sin 75° - 3 sin 45° = 0.7765 past the plane: a section reaching 1 in, on a circle of
+    /// radius 2 there, is 2 sin 75° - 3 sin 45° = -0.189, still behind it; one reaching 0.5 in is
+    /// 2.5 sin 75° - 3 sin 45° = 0.2935 past it. A line 0.5 long is past the plane, for a section
+    /// reaching d in, d tan 45° = d along: one reaching 1 in is not by its end, at (-0.5, 20), one
+    /// reaching 0.4 in is, and one reaching 0.5 in comes onto the plane just there, so its walls
+    /// end on the plane and none are left behind. A section from 0.6 to 1 in is wholly behind the
+    /// plane there: the plane never crosses its walls, and it is not said to leave any behind. An eighth of a turn ends where it turns back:
+    /// either way, part of a section reaching 1 in is left behind.
+    #[test]
+    fn a_side_that_ends_before_the_section_is_past_the_plane_leaves_part_of_it_behind() {
+        let up = [line([0.0, 0.0], [0.0, 20.0])];
+        let twelfth = PathCorner::new(&up, &[arc([0.0, 20.0], [0.0, 17.0], PI / 6.0)]).unwrap();
+        let end = twelfth
+            .ends_behind(CornerSide::After, &reach(1.0, 1.0))
+            .unwrap();
+        let h = 3f64.sqrt() / 2.0;
+        assert!(
+            end.dist(Vec3::new(-1.5, 17.0 + 3.0 * h, 0.0)) < 1e-12,
+            "{end:?}"
+        );
+        assert!(
+            twelfth
+                .turns_back(CornerSide::After, &reach(1.0, 1.0))
+                .is_none()
+        );
+        assert!(
+            twelfth
+                .ends_behind(CornerSide::After, &reach(0.5, 1.0))
+                .is_none()
+        );
+        let short = PathCorner::new(&up, &[line([0.0, 20.0], [-0.5, 20.0])]).unwrap();
+        let end = short
+            .ends_behind(CornerSide::After, &reach(1.0, 1.0))
+            .unwrap();
+        assert!(end.dist(Vec3::new(-0.5, 20.0, 0.0)) < 1e-12, "{end:?}");
+        assert!(
+            short
+                .ends_behind(CornerSide::After, &reach(0.4, 1.0))
+                .is_none()
+        );
+        assert!(
+            short
+                .ends_behind(CornerSide::After, &reach(0.5, 1.0))
+                .is_none()
+        );
+        assert!(
+            short
+                .ends_behind(CornerSide::After, &reach(1.0, -0.6))
+                .is_none()
+        );
+        let eighth = PathCorner::new(&up, &[arc([0.0, 20.0], [0.0, 17.0], PI / 4.0)]).unwrap();
+        let section = reach(1.0, 1.0);
+        assert!(
+            eighth
+                .turns_back(CornerSide::After, &section)
+                .or_else(|| eighth.ends_behind(CornerSide::After, &section))
+                .is_some()
+        );
     }
 
     #[test]

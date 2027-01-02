@@ -170,7 +170,8 @@ use crate::EntityRef;
 
 use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
-    crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
+    crossing_inside_coincident_pair, missing_strip_edges, seam_strip_contacts, strip_contacts,
+    Matched,
 };
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::{
@@ -1300,8 +1301,147 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
+        // Not upstream (#43995): no single edge runs from one end of the gap to the other
+        // where each B-rep has a vertex between them, but two edges of each may, one on the other
+        if !made_new_topology
+            && deleted_vertices.is_empty()
+            && deleted_edges.is_empty()
+            && self.ends_loop(brep, brep_vertex, false)?
+            && self.ends_loop(brep, other_vertex, true)?
+            && self.relate_across_a_corner(k, brep, brep_vertex, other_vertex)?
+        {
+            return Ok(true);
+        }
+
         // all done
         Ok(made_new_topology)
+    }
+
+    /// Relates the edges of the two pairs that close a gap of the intersection loop, one
+    /// pair in each B-rep, and the vertices the pairs go through; whether there were such pairs.
+    /// The gap ends at `vertex` and its mate `other_vertex`. The pairs are found only where the
+    /// vertices they go through lie within their intersection tolerance of each other, both
+    /// pairs end at one mated pair of vertices, and each edge lies along its partner within
+    /// the sum of their tolerances (`run_along_gap_bound`).
+    ///
+    /// Not upstream (#43995): a pocket's corner 0.00001 outside a cone's circle, at the vertex
+    /// where the cone's seam ends on it. The circle crosses the pocket's sides just before the
+    /// corner, and from one crossing to the other runs through the corner on the pocket and
+    /// through the seam's end on the cone.
+    ///
+    /// # Errors
+    ///
+    /// Those of the vertex and edge walks and of [`TopologyIntersector::relate`].
+    fn relate_across_a_corner(
+        &mut self,
+        k: &Kernel,
+        brep: &mut impl IntersectorBrepP3<O>,
+        vertex: O,
+        other_vertex: O,
+    ) -> Result<bool> {
+        for (first, middle, second, end) in self.pairs_to_a_loop_end(brep, vertex, false)? {
+            for (o_first, o_middle, o_second, o_end) in
+                self.pairs_to_a_loop_end(brep, other_vertex, true)?
+            {
+                if !self.is_mated_pair(Some(end), Some(o_end)) {
+                    continue;
+                }
+                let tolerance =
+                    xsect_tol_3d_from_zones(k, tol_of(brep, middle)?, tol_of(brep, o_middle)?);
+                // (less its rounding, as for a proto vertex on two vertices)
+                let (p, q) = (brep.vertex_point(middle)?, brep.vertex_point(o_middle)?);
+                let apart = p.distance(q) - gamma(8) * (p.length() + q.length());
+                // The joined vertex reaches twice as far as the two are apart where neither's
+                // zone holds the other. A gap's end within that reach is no vertex of its own.
+                let zone = max2(tol_of(brep, middle)?, tol_of(brep, o_middle)?);
+                let reach = if apart <= zone { zone } else { 2.0 * apart };
+                let mut clear = true;
+                for (joined, ends) in [(middle, [vertex, end]), (o_middle, [other_vertex, o_end])] {
+                    let at = brep.vertex_point(joined)?;
+                    for v in ends {
+                        clear &= at.distance(brep.vertex_point(v)?) > reach + tol_of(brep, v)?;
+                    }
+                }
+                // written so that a NaN distance refuses
+                if clear
+                    && apart <= tolerance
+                    && Self::lies_along(k, brep, first, o_first)?
+                    && Self::lies_along(k, brep, second, o_second)?
+                {
+                    self.relate(k, brep, Some(middle), Some(o_middle))?;
+                    self.relate(k, brep, Some(first), Some(o_first))?;
+                    self.relate(k, brep, Some(second), Some(o_second))?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The pairs of edges without a mate that run from `vertex` (of the other B-rep when
+    /// `other_side`) through one vertex without a mate to another end of the intersection loop
+    /// ([`Self::ends_loop`]): the first edge, the vertex between, the second edge and that end.
+    ///
+    /// # Errors
+    ///
+    /// Those of the vertex and edge walks.
+    fn pairs_to_a_loop_end(
+        &self,
+        brep: &impl IntersectorBrepP2<O>,
+        vertex: O,
+        other_side: bool,
+    ) -> Result<Vec<(O, O, O, O)>> {
+        let mated = |x: O| {
+            if other_side {
+                self.brep_mate(Some(x)).is_some()
+            } else {
+                self.other_mate(Some(x)).is_some()
+            }
+        };
+        let mut pairs = Vec::new();
+        for first in brep.vertex_edges(vertex)? {
+            let Some(middle) = brep.edge_other_vertex(first, Some(vertex))? else {
+                continue;
+            };
+            if middle == vertex || mated(first) || mated(middle) {
+                continue;
+            }
+            for second in brep.vertex_edges(middle)? {
+                if second == first || mated(second) {
+                    continue;
+                }
+                let Some(end) = brep.edge_other_vertex(second, Some(middle))? else {
+                    continue;
+                };
+                if end != vertex && end != middle && self.ends_loop(brep, end, other_side)? {
+                    pairs.push((first, middle, second, end));
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// Whether the edges `a` and `b` lie along each other within the sum of their tolerances,
+    /// proved over their whole lengths (`run_along_gap_bound`); a pair without a bound does not.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown handle or an edge without a curve; those of
+    /// the bound.
+    fn lies_along(k: &Kernel, brep: &impl IntersectorBrep<O>, a: O, b: O) -> Result<bool> {
+        let unknown = || invalid(OP_CLOSE_LOOP, "edge handle is unknown");
+        let curve = |e| curve_of(brep, brep.edge_curve(e).ok_or_else(unknown)?);
+        let interval = |e| brep.edge_interval(e).ok_or_else(unknown);
+        let tolerance = tol_of(brep, a)? + tol_of(brep, b)?;
+        let gap = crate::intersect::curve_class::run_along_gap_bound(
+            k,
+            curve(a)?,
+            &interval(a)?,
+            curve(b)?,
+            &interval(b)?,
+            tolerance,
+        )?;
+        Ok(gap.is_some_and(|gap| gap <= tolerance))
     }
 
     /// The edges of `vertex` (of the other B-rep when `other_side`), in the vertex's order,
@@ -1812,6 +1952,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // proto topology of theirs yet), so that the contacts a rule declares from them are
         // known before the first of their proto vertices is made.
         let mut intersections = Vec::new();
+        // the pairs whose crossing lies inside a coincident pair of their faces
+        let mut dropped_crossings: Vec<(O, O)> = Vec::new();
         // Not upstream: each face's edge piece boxes and control net span boxes, made the
         // first time a pair asks (`chords_apart`, `spans_apart`).
         let mut edge_pieces: std::collections::BTreeMap<O, Option<EdgePieces>> =
@@ -1997,6 +2139,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // whose crossing lies inside a coincident pair of their faces make no curve,
                 // no edge definition and no vertex definitions for it
                 if !are_coincident && crossing_inside_coincident_pair(k, brep, f1, f2)? {
+                    dropped_crossings.push((f1, f2));
                     continue;
                 }
 
@@ -2093,6 +2236,21 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // whose UV piece is certified outside E's trim on the face right before E's vertex V,
         // unsupported by E's other faces Z or any other event at its free end, is no edge.
         drop_grazing_edge_spurs(k, brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcraft#43110): the edges of a strip whose crossing was
+        // dropped above, where the curves of the faces beside it stop short of them (module docs
+        // of `coincident_strip`).
+        deleted.extend(missing_strip_edges(
+            k,
+            brep,
+            &dropped_crossings,
+            Matched {
+                corners: &self.vertices_on_edges,
+                edges: &self.coincident_line_edges,
+            },
+            &mut intersections,
+            approx_tol,
+        )?);
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
