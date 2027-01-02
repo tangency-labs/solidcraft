@@ -7676,35 +7676,52 @@ fn involved_points(sk: &Sketch, cs: &[usize], ps: &[usize]) -> Vec<usize> {
     out
 }
 
-/// The free points that go with the moved points (#15697): on no curve, and neither fixed nor
-/// linked. They move too: left behind, the solve drags the moved shape back toward them and bends
-/// it, or the dimensions between them are lost (#46567). They are
+/// The points that go with the moved points, though no moved curve uses them (#15697). Left
+/// behind, the solve drags the moved shape back toward them and bends it, or the dimensions
+/// between them are lost (#46567). `place` is where the move takes a point. They are
 /// - a virtual sharp corner whose two sides move whole, whatever else is tied to it: it goes as
-///   the corner did before it was rounded or cut, and a dimension to what stays is let go;
-/// - points held, directly or through each other, by moved points and by nothing that stays, like
-///   a rounded rectangle's centre kept at the middle of its construction diagonal. A point with a
-///   driving dimension counts only with `dimensioned`: without, it stays and the dimension is let go.
-fn riders(sk: &Sketch, moved: &[usize], dimensioned: bool) -> Vec<usize> {
+///   the corner did before it was rounded or cut, with the end of any line still drawn to it (a
+///   Center Rectangle's diagonals), and a dimension to what stays is let go. One that cannot move,
+///   as the sketch origin, goes only where `place` leaves it;
+/// - free points on no curve held, directly or through each other, by moved points and by nothing
+///   that stays, like a rounded rectangle's centre kept at the middle of its construction
+///   diagonal. Without `dimensioned` a dimension ties no such point: one that only a dimension
+///   ties to the selection stays, and the dimension is let go.
+fn riders(sk: &Sketch, moved: &[usize], place: &dyn Fn(Vec2) -> Vec2, dimensioned: bool) -> Vec<usize> {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
-    let on_curves: HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-    let free = |q: usize| !on_curves.contains(&q) && sk.points.get(q).is_some_and(|p| !p.fixed && p.link.is_none());
+    // The points curves use, and those of them that are more than a curve's end.
+    let (mut used, mut inner) = (HashSet::new(), HashSet::new());
+    for kind in sk.curves.iter().map(|c| &c.kind) {
+        let ends = kind.ends();
+        for q in kind.point_ids() {
+            used.insert(q);
+            if ends.is_none_or(|(a, b)| q != a && q != b) {
+                inner.insert(q);
+            }
+        }
+    }
     let mut moves: HashSet<usize> = moved.iter().copied().collect();
-    // What holds a point where it is. Fix holds a corner only as it does one that is not rounded:
-    // it moves with its sides and is fixed there.
-    let (mut fixed, mut pierced) = (HashSet::new(), HashSet::new());
+    let goes = |q: usize| sk.points.get(q).is_some_and(|p| (!p.fixed && p.link.is_none()) || place(p.pos).dist(p.pos) <= TOL);
+    // The points that stay unless picked: fixed ones (a fixed corner goes with its sides, as one
+    // that is not rounded does), ones on another sketch's curve, and a pattern's, which the
+    // pattern places.
+    let (mut stays, mut pierced) = (HashSet::new(), HashSet::new());
     let mut sides: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for k in &sk.constraints {
         match k.kind {
             ConstraintKind::Fix { p } => {
-                fixed.insert(p);
+                stays.insert(p);
             }
             ConstraintKind::Pierce { p, .. } => {
                 pierced.insert(p);
+                stays.insert(p);
             }
+            ConstraintKind::PatternPoint { p, q, center, .. } => stays.extend([p, q].into_iter().chain(center)),
             // A circle has no ends: its centre can move with the selection while its edge stays.
             ConstraintKind::PointOnCurve { p, c }
                 if !moves.contains(&p)
-                    && free(p)
+                    && !inner.contains(&p)
+                    && goes(p)
                     && sk.curves.get(c).is_some_and(|x| x.kind.ends().is_some() && x.kind.point_ids().iter().all(|q| moves.contains(q))) =>
             {
                 sides.entry(p).or_default().insert(c);
@@ -7719,13 +7736,16 @@ fn riders(sk: &Sketch, moved: &[usize], dimensioned: bool) -> Vec<usize> {
     let touched = sk.groups_touching(&[], moved);
     let grouped: HashSet<&str> =
         sk.groups.iter().filter(|g| !g.is_open() && !touched.contains(&g.id)).flat_map(|g| g.points.iter().map(|(id, _)| id.as_str())).collect();
-    let alone =
-        |q: usize| free(q) && !fixed.contains(&q) && !pierced.contains(&q) && !sk.points.get(q).is_some_and(|p| grouped.contains(p.id.as_str()));
-    let ties: Vec<Vec<usize>> = sk.constraints.iter().map(|k| sk.constraint_points(&k.kind)).collect();
+    let free = |q: usize| {
+        !used.contains(&q)
+            && !stays.contains(&q)
+            && sk.points.get(q).is_some_and(|p| !p.fixed && p.link.is_none() && !grouped.contains(p.id.as_str()))
+    };
+    // The constraints on each free point: one on no curve is only ever named as a point.
     let mut tied: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, points) in ties.iter().enumerate() {
-        for &q in points {
-            if !moves.contains(&q) && alone(q) {
+    for (i, k) in sk.constraints.iter().enumerate().filter(|(_, k)| dimensioned || !k.kind.is_dimension()) {
+        for q in k.kind.indices().0 {
+            if !moves.contains(&q) && free(q) {
                 tied.entry(q).or_default().push(i);
             }
         }
@@ -7741,11 +7761,8 @@ fn riders(sk: &Sketch, moved: &[usize], dimensioned: bool) -> Vec<usize> {
         while let Some(&q) = set.get(next) {
             next += 1;
             for &i in tied.get(&q).into_iter().flatten() {
-                if !read.insert(i) {
-                    continue;
-                }
-                held |= !dimensioned && sk.constraints.get(i).is_some_and(|k| !k.driven && k.kind.is_dimension());
-                for &p in ties.get(i).into_iter().flatten() {
+                let Some(k) = sk.constraints.get(i).filter(|_| read.insert(i)) else { continue };
+                for p in sk.constraint_points(&k.kind) {
                     if moves.contains(&p) {
                         carried = true;
                     } else if !tied.contains_key(&p) {
@@ -8644,7 +8661,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::move_text(sk, &link, t, ang, c)?);
         }
-        let riding = riders(sk, &involved_points(sk, &cs, &ps), true);
+        let riding = riders(sk, &involved_points(sk, &cs, &ps), &f, true);
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
         let elsewhere = !text_curves.is_empty() || !moved_drawn.is_empty();
@@ -8778,10 +8795,10 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             cs.append(&mut rounds);
         }
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
-        let mut riding = riders(sk, &involved_points(sk, &cs, &ps), true);
-        if stretched {
-            // A pattern original's cut corners are not among what a stretch has to keep: they go
-            // along below, past the refusal, and their rounds are fitted to them.
+        let mut riding = riders(sk, &involved_points(sk, &cs, &ps), &f, true);
+        if !rounds.is_empty() {
+            // The rounds keep their size, and so do the dimensions between them and their corners:
+            // those corners go along below, past the refusal.
             let cut = sk.pattern_corners_of(&[cs.as_slice(), rounds.as_slice()].concat());
             riding.retain(|q| !cut.contains(q));
         }
@@ -9155,7 +9172,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A rounded or cut corner's sharp point goes with its sides, and the dimensions measured
         // to it scale with the rest (#46567). A point of its own that is only dimensioned to the
         // selection is not picked: it stays at its place.
-        let riding = riders(sk, &involved_points(sk, &cs, &ps), false);
+        let riding = riders(sk, &involved_points(sk, &cs, &ps), &f, false);
         ps.extend(riding);
         // A constraint tying the selection to a point that stays (the sketch origin, a corner with
         // a side that is not picked) is let go when the scale moves the selection away from it,
