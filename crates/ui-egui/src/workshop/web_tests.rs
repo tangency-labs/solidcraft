@@ -264,6 +264,69 @@ fn nothing_is_fetched_before_yes_then_the_design_opens_read_only() {
     assert!(h.app.session.read_only, "a design from the web opens read-only");
 }
 
+/// A site's name can be longer than the question is wide, and its end says whose site it is: the
+/// whole name shows, on as many lines as it takes.
+#[test]
+fn the_question_shows_the_whole_name_of_a_site() {
+    crate::i18n::install();
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.web_fetch = Some(host(|_| Ok(Fetched::Done)).0);
+    let ctx = crate::fonts::test_context();
+    let label = "a".repeat(60);
+    let site = std::format!("files.example.com.{label}.{label}.{label}.other.example");
+    super::open_link(&mut h.app, &ctx, &std::format!("solidcraft://open?url=https%3A%2F%2F{site}%2Fbracket.sc"));
+    let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 560.0));
+    for i in 0..4 {
+        let input = egui::RawInput { screen_rect: Some(bounds), time: Some(f64::from(i) * 0.1), ..Default::default() };
+        let output = ctx.run_ui(input, |ui| crate::ui_kit::scope(ui, |ui| web::show(&mut h.app, ui.ctx())));
+        if i < 3 {
+            continue;
+        }
+        let shapes = crate::test_support::text_shapes(&output);
+        let shown = shapes.into_iter().find(|shape| shape.galley.text() == site).expect("the site's name");
+        assert!(!shown.galley.elided, "the name is cut off");
+        assert!(shown.galley.rows.len() > 1, "a name this long takes several lines");
+        assert!(bounds.contains_rect(shown.galley.rect.translate(shown.pos.to_vec2())), "the name leaves the window");
+    }
+}
+
+/// A report being written hides the question. The keys wait their second from when it shows.
+#[test]
+fn the_question_waits_its_second_after_a_report_hid_it() {
+    crate::i18n::install();
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.web_fetch = Some(host(|_| Ok(Fetched::Done)).0);
+    let ctx = crate::fonts::test_context();
+    super::open_link(&mut h.app, &ctx, "solidcraft://open?url=https%3A%2F%2Fparts.example%2Fbracket.sc");
+    crate::ui_kit::set_input_blocked(true);
+    for i in 0..4 {
+        frame(&mut h.app, &ctx, f64::from(i), Vec::new());
+    }
+    crate::ui_kit::set_input_blocked(false);
+    assert!(h.app.web_open.ask.is_some() && h.app.web_open.asked_at.is_none());
+    for i in 0..4 {
+        frame(&mut h.app, &ctx, 5.0 + f64::from(i) * 0.1, Vec::new());
+    }
+    frame(&mut h.app, &ctx, 5.5, vec![enter()]);
+    assert!(h.app.web_open.ask.is_some(), "Enter as the question appears answered it");
+    frame(&mut h.app, &ctx, 6.5, vec![enter()]);
+    assert!(h.app.web_open.ask.is_none() && web::busy(&h.app), "Enter after a second opens it");
+}
+
+/// A link can arrive while the window shows only the view.
+#[test]
+fn the_question_shows_in_clean_view() {
+    crate::i18n::install();
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.web_fetch = Some(host(|_| Ok(Fetched::Done)).0);
+    h.app.run("tab.window.clean", serde_json::json!({"window": 0, "on": true})).unwrap();
+    h.frames(2);
+    assert!(crate::view_windows::is_clean(&h.app));
+    web::open_link(&mut h.app, "solidcraft://open?url=https%3A%2F%2Fparts.example%2Fbracket.sc");
+    h.frames(2);
+    assert!(h.app.web_open.asked_at.is_some(), "the question did not show");
+}
+
 /// The form takes an address and hands it to the same question; without the host's download
 /// (the browser, tests) neither is offered.
 #[test]

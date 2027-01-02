@@ -50,7 +50,7 @@ pub(crate) struct State {
     typed_focus: bool,
     pub(crate) ask: Option<Ask>,
     /// When the question first drew (`egui::InputState::time`), for [`super::KEY_DELAY`].
-    asked_at: Option<f64>,
+    pub(crate) asked_at: Option<f64>,
     job: Option<(String, Receiver<Result<Outcome, Trouble>>)>,
 }
 
@@ -270,6 +270,11 @@ fn show_question(app: &mut SolveApp, ctx: &egui::Context) {
         app.web_open.asked_at = None;
         return;
     };
+    // A report being written hides the question, which then hasn't drawn yet.
+    if ui_kit::input_blocked() {
+        app.web_open.ask = Some(ask);
+        return;
+    }
     let now = ctx.input(|i| i.time);
     let asked_at = *app.web_open.asked_at.get_or_insert(now);
     super::hold_keys(ctx, now - asked_at);
@@ -279,7 +284,9 @@ fn show_question(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("workshop.open"), tr!("workshop.cancel"), None)
         .show(ctx, true, |ui| {
             ui_kit::text(ui, &ask.design.name, ui_kit::Text::Heading("web_open_name"));
-            ui_kit::row(ui, tr!("web_open.site"), |ui| ui_kit::text(ui, &ask.design.address.site, ui_kit::Text::Inline));
+            // Wrapped, never cut off: the end of a long name says whose site it is.
+            ui_kit::text(ui, tr!("web_open.site"), ui_kit::Text::Hint("web_open_site_label"));
+            ui_kit::text(ui, &ask.design.address.site, ui_kit::Text::Report("web_open_site", false));
             if let Some(from) = &ask.sent_from {
                 ui_kit::text(ui, &tr!("web_open.sent_on", from = from), ui_kit::Text::Report("web_open_sent_on", false));
             }

@@ -7765,6 +7765,10 @@ impl SolveApp {
             }
             insert_design_options::show(self, ui.ctx());
             network_prompt::show(self, ui.ctx());
+            // A link from a web page can arrive in clean view too; the main window asks.
+            if !self.view_windows.is_child() {
+                workshop::web::show(self, ui.ctx());
+            }
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
