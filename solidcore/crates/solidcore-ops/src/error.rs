@@ -1781,8 +1781,9 @@ impl OffsetRefusal {
             | Self::FacesApart
             | Self::LoopsCross { .. }
             | Self::LoopGapUncertified
-            | Self::ReachUncertified
-            | Self::Unsound { .. } => true,
+            | Self::ReachUncertified => true,
+            // (a corner on the wrong side of a fold: the space the face sweeps puts it there too)
+            Self::Unsound { what } => !matches!(what, Unsoundness::CornerOffFold { .. }),
             Self::NotCertified { .. }
             | Self::Collapses { .. }
             | Self::HollowNotKept { .. }
@@ -2222,6 +2223,13 @@ pub enum Unsoundness {
     },
     /// An edge of the body has an empty parameter interval: no record of the body is valid.
     EdgeWithoutInterval,
+    /// A corner of a moved face beside a fold between two flats that stay lies on the wrong side
+    /// of the fold, `off` from its place: the body is sound, and has the wrong shape
+    /// (solidcraft#39608).
+    CornerOffFold {
+        /// The corner's distance from its place.
+        off: f64,
+    },
 }
 
 impl std::fmt::Display for Unsoundness {
@@ -2239,6 +2247,7 @@ impl std::fmt::Display for Unsoundness {
             Unsoundness::VolumeUndecided => K::VolumeUndecided,
             Unsoundness::FaceWithoutArea { surface } => K::FaceWithoutArea { surface },
             Unsoundness::EdgeWithoutInterval => K::EdgeWithoutInterval,
+            Unsoundness::CornerOffFold { off } => K::CornerOffFold { off },
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,

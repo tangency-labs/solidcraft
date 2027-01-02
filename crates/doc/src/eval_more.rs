@@ -484,7 +484,9 @@ pub(super) fn eval(
                     Some(FaceOntoPlane::Offset(d)) => {
                         if d.abs() > 1e-9 {
                             refuse_round_left_on_edge(MovedBy { doc, f, history }, &mb, changed.then_some(&b), &[p.0], None)?;
-                            b = Traced::step(kernel::offset_faces(&b.body, &[p.0], d)?, &[&b]);
+                            let moved = kernel::offset_faces(&b.body, &[p.0], d)?;
+                            note_corner_off("offset faces", warning, &moved)?;
+                            b = Traced::step(moved, &[&b]);
                         }
                     }
                     Some(FaceOntoPlane::Turn { origin, axis, angle, translate }) => {
@@ -495,7 +497,9 @@ pub(super) fn eval(
                             &[p.0],
                             Some((translate, origin, axis, angle)),
                         )?;
-                        b = Traced::step(kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?, &[&b]);
+                        let moved = kernel::transform_face(&b.body, p.0, translate, origin, axis, angle)?;
+                        note_corner_off("transform face", warning, &moved)?;
+                        b = Traced::step(moved, &[&b]);
                     }
                     None => return Err(DocError::Invalid("not supported yet: replacing a face that is not planar".into())),
                 }

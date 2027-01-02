@@ -150,6 +150,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         unchecked: _,
         rounds: _,
         rounds_extended: _,
+        corner_off: _,
         known: _,
     } = body;
     EncodedIdentity {

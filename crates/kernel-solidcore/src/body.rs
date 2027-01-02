@@ -394,6 +394,9 @@ pub struct Body {
     /// The axes of the cylinders, cones, spheres and tori Offset Face extended beside the faces it
     /// moved to make this body ([`crate::extended_rounds`]); any other operation drops it, and it is not saved.
     pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
+    /// The corner that the face move that made this body put off the face it belongs on
+    /// ([`crate::corner_off_a_fold`]); any other operation drops it, and it is not saved.
+    pub(crate) corner_off: Option<crate::offset_backend::CornerOff>,
     /// Exact history of the operation that made this body, relative to that operation's
     /// operands; `None` when the operation does not report one.
     pub(crate) history: Option<std::sync::Arc<crate::history::History>>,
@@ -1414,6 +1417,7 @@ impl Body {
             face_sources: None,
             regularization_protected: false,
             rounds_extended: None,
+            corner_off: None,
             history: None,
             display_of: None,
             meshes: None,
@@ -2686,7 +2690,7 @@ impl Body {
     /// A proved no-op: keep the geometry with identity history over this step's input.
     /// The preceding fillet's rounds refer to its own input, not to this one.
     pub(crate) fn unchanged_step(&self) -> Body {
-        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
+        Body { history: Some(self.kept_identity()), rounds: None, corner_off: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -4222,6 +4226,7 @@ impl Body {
             face_sources: None,
             regularization_protected: self.regularization_protected,
             rounds_extended: None,
+            corner_off: None,
             // A move keeps every face and edge where it was: one history for every placement.
             history: Some(self.kept_identity()),
             display_of,
@@ -4273,6 +4278,7 @@ impl Body {
             face_sources: None,
             regularization_protected: self.regularization_protected,
             rounds_extended: None,
+            corner_off: None,
             history: Some(self.kept_identity()),
             display_of,
             meshes: None,

@@ -15024,6 +15024,10 @@ fn an_unsound_body_names_its_entity_by_record_index() {
         (K::NotManifoldSolid, Unsoundness::NotManifoldSolid),
         (K::VolumeNotPositive, Unsoundness::VolumeNotPositive),
         (K::VolumeUndecided, Unsoundness::VolumeUndecided),
+        (
+            K::CornerOffFold { off: 0.25 },
+            Unsoundness::CornerOffFold { off: 0.25 },
+        ),
     ];
     for (kernel, ops) in cases {
         let e = in_order(kernel);

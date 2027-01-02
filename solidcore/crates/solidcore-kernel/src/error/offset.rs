@@ -993,6 +993,13 @@ pub enum Unsoundness {
     /// An edge of the body has an empty parameter interval: no record of the body is valid
     /// ([`crate::topology::brep::validation::empty_parameters`], solidcraft#35746).
     EdgeWithoutInterval,
+    /// A corner of a moved face beside a fold between two flats that stay lies on the flat
+    /// across the fold from the one it belongs on, `off` from its place: the body is closed and
+    /// sound, and has the wrong shape (solidcraft#39608).
+    CornerOffFold {
+        /// The corner's distance from its place.
+        off: f64,
+    },
 }
 
 impl Unsoundness {
@@ -1011,7 +1018,8 @@ impl Unsoundness {
             | Self::LoopOrientationUndecided
             | Self::LoopGapNotClosable
             | Self::FaceWithoutArea { .. }
-            | Self::EdgeWithoutInterval => None,
+            | Self::EdgeWithoutInterval
+            | Self::CornerOffFold { .. } => None,
         }
     }
 }
@@ -1822,6 +1830,11 @@ impl core::fmt::Display for Unsoundness {
             Unsoundness::EdgeWithoutInterval => {
                 f.write_str("the body built has an edge with an empty parameter interval")
             }
+            Unsoundness::CornerOffFold { off } => write!(
+                f,
+                "a corner of the moved face lies {off} from its place, on the wrong side of \
+                 the fold beside it"
+            ),
             Unsoundness::ToleranceBeyondBound {
                 entity,
                 tolerance,

@@ -762,6 +762,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
+pub use offset_backend::corner_off_a_fold;
 pub use offset_backend::rounds_left_on_edges;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};

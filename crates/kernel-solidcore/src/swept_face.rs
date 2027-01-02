@@ -709,6 +709,28 @@ fn a_wall_ends_askew(body: &Body, face: usize, plane: &Plane, along: f64) -> Res
     Ok(false)
 }
 
+/// Whether `made` is `body` with its flat faces `faces` moved out by `along`, told by the space they
+/// sweep: where every face beside them runs along the move and none ends askew on the way, that space
+/// is their own shape carried along, and the volume changes by just that (#39608). `false` where the
+/// faces beside them lean, or where the volume says otherwise.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn swept_straight(body: &Body, faces: &[usize], along: f64, made: &Body) -> Result<bool> {
+    let mut swept = 0.0;
+    for &face in faces {
+        let Some(plane) = body.planar_face(face) else { return Ok(false) };
+        if !walls_run_along(body, face, plane.normal()) || a_wall_ends_askew(body, face, &plane, along)? {
+            return Ok(false);
+        }
+        let Some(area) = unless_stopped(body.face_area(face))?.flatten() else { return Ok(false) };
+        swept += area * along.abs();
+    }
+    let volume = |b: &Body| unless_stopped(b.measured_volume());
+    let (Some(before), Some(after)) = (volume(body)?, volume(made)?) else { return Ok(false) };
+    Ok((after - before - swept.copysign(along)).abs() <= SWEPT_SHARE * swept + BODY_SHARE * before)
+}
+
 /// Whether `face` came to lie in `moved` where `by` carries it: each corner and each edge's middle
 /// of it, carried back, on an edge of the face it was. Between two walls that lean the same way
 /// it keeps its size, so the volume agrees, but it slides sideways on its way.
