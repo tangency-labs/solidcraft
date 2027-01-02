@@ -407,9 +407,14 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
 fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
     let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
     let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
+    let is_law_fillet = matches!(
+        &f.kind,
+        FeatureKind::Fillet { style: solidcraft_doc::FilletStyle::Variable { .. } | solidcraft_doc::FilletStyle::Spline { .. }, .. }
+    );
+    let need_fillet_start_names = is_law_fillet && !step_raw.contains_key("fillet_start_names") && f.fillet_start_names.is_empty();
     let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
     let has_edge_picks = has_edge_picks(&f.kind);
-    if !need_face_names && !(has_edge_picks && (need_edge_names || need_edge_refs)) {
+    if !need_face_names && !need_fillet_start_names && !(has_edge_picks && (need_edge_names || need_edge_refs)) {
         return;
     }
     s.flush_deferred_edits();
@@ -512,6 +517,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
             f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
+        }
+    }
+    if need_fillet_start_names {
+        let names = solidcraft_doc::fillet_start_names_for_feature(&s.doc, &st, f);
+        if names.iter().any(|n| !n.is_empty()) {
+            f.fillet_start_names = names;
         }
     }
 }
@@ -1177,6 +1188,13 @@ fn timeline_steps(
                         if f.edge_refs.is_empty() {
                             o.insert("edge_refs".into(), Value::Array(Vec::new()));
                         }
+                    }
+                    if matches!(
+                        &f.kind,
+                        FeatureKind::Fillet { style: solidcraft_doc::FilletStyle::Variable { .. } | solidcraft_doc::FilletStyle::Spline { .. }, .. }
+                    ) && f.fillet_start_names.is_empty()
+                    {
+                        o.insert("fillet_start_names".into(), Value::Array(Vec::new()));
                     }
                     if !f.kind.face_points().is_empty() && !f.plain_face_names && f.face_names.is_empty() {
                         o.insert("face_names".into(), Value::Array(Vec::new()));
