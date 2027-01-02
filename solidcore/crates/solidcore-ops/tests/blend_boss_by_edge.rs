@@ -160,6 +160,9 @@ fn a_boss_at_the_top_edge_of_a_side_blended_all_round() {
     }
 }
 
+/// The tangent of 10 degrees, by which the block's end leans.
+const LEAN: f64 = 0.176_326_980_708_464_98;
+
 /// The plate `length` x 20 x `height` from x = -60, its top at z = 0, with a block over its right
 /// half that stands out 30 in front of it, `wall` above the plate's bottom, the block's end leaning
 /// by 10 degrees in height and in plan, through the plate's upper edge at x = 0.
@@ -169,19 +172,18 @@ fn plate_with_leaning_block(length: f64, height: f64, wall: f64) -> Body {
     let block = make_box([-50.0, -30.0, below], [right + 50.0, 45.0, 10.0 - below]).unwrap();
     // in front of the end's two planes, x = z / 5.67 and x = -y / 5.67 (tan 10 degrees), nothing of
     // the block stays
-    let lean = 0.176_326_980_708_464_98_f64;
     let far = 400.0;
     let mut part = block;
     for outline in [
         [
-            [lean * far, 0.0, far],
-            [-lean * far, 0.0, -far],
+            [LEAN * far, 0.0, far],
+            [-LEAN * far, 0.0, -far],
             [-far, 0.0, -far],
             [-far, 0.0, far],
         ],
         [
-            [lean * far, -far, 0.0],
-            [-lean * far, far, 0.0],
+            [LEAN * far, -far, 0.0],
+            [-LEAN * far, far, 0.0],
             [-far, far, 0.0],
             [-far, -far, 0.0],
         ],
@@ -205,20 +207,27 @@ fn plate_with_leaning_block(length: f64, height: f64, wall: f64) -> Body {
 }
 
 /// What a blend of 6 takes off the plate's lower edge, `length` long: its section, less what of it
-/// lies over the `wall` where the block stands out, from x = 0 on.
+/// lies over the `wall` where the block stands out. That starts on the block's end, at x = -LEAN y at
+/// the depth y behind the plate's front: from x = 0 on the strip itself, before it LEAN times the
+/// strip's moment about the front.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
     let r = 6.0_f64;
     // over the wall the blend stands h up: the strip between the face and the blend there
     let h = (r - wall).max(0.0);
-    let (section, strip) = match kind {
-        Blend::Chamfer => (r * r / 2.0, h * h / 2.0),
-        _ => (
-            r * r * (1.0 - std::f64::consts::FRAC_PI_4),
-            r * h - 0.5 * (h * (r * r - h * h).sqrt() + r * r * det::asin(h / r)),
-        ),
+    let (section, strip, moment) = match kind {
+        Blend::Chamfer => (r * r / 2.0, h * h / 2.0, h * h * h / 6.0),
+        _ => {
+            // the strip is r - sqrt(r^2 - u^2) deep, u from 0 to h
+            let root = h * (r * r - h * h).sqrt() + r * r * det::asin(h / r);
+            (
+                r * r * (1.0 - std::f64::consts::FRAC_PI_4),
+                r * h - 0.5 * root,
+                0.5 * (2.0 * r * r * h - h * h * h / 3.0 - r * root),
+            )
+        }
     };
-    length * section - (length - 60.0) * strip
+    length * section - (length - 60.0) * strip - LEAN * moment
 }
 
 /// One round or chamfer on a plate's upper edge, which ends at a block with a leaning end, and on its
@@ -246,11 +255,11 @@ fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
                     .map(|_| before - volume(&part))
             };
             let (upper, lower) = ([-55.0, 0.0, 0.0], [-55.0, 0.0, -height]);
-            // the upper one ends on the leaning walls: no closed form, so what it takes alone
+            // the upper one as it is blended alone, where no wall is carried on
             let want = off(&[upper]).unwrap() + lower_band(kind, length, wall);
             for picks in [[upper, lower], [lower, upper]] {
                 match off(&picks) {
-                    Ok(off) if (off - want).abs() < 1e-3 => {}
+                    Ok(off) if (off - want).abs() < 1e-4 => {}
                     other => wrong.push(format!("{what}: {other:?}, not {want}")),
                 }
             }
