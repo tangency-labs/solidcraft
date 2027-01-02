@@ -81,7 +81,21 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "faces_one_way", "stays_surface", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
-        &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
+        &[
+            "body",
+            "body_name",
+            "body_names",
+            "continuity",
+            "crown",
+            "curves_3d",
+            "edges",
+            "name",
+            "participants",
+            "points",
+            "profiles",
+            "profiles_3d",
+            "sketch",
+        ],
     );
     assert_keys(input_schema_for::<UnstitchParams>(), &with(&["body", "edges", "faces"]));
     assert_keys(input_schema_for::<ReverseNormalParams>(), &with(&["body", "faces"]));
