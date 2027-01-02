@@ -1,6 +1,6 @@
 //! The Standards window (#40774): what `document.standards` says about the design, for people.
 //! What doesn't match comes first, then the design's own standards, then each drawing's, each with
-//! where it comes from under it. It only shows them: a drawing's button opens the drawing.
+//! where it comes from under it. The design's weld symbol row opens the menu for all its welds.
 //! `ui.start` of `document.standards` (its row under Document Settings) opens it;
 //! `engine.execute` still only returns the JSON. The window follows edits, undo and a switch to
 //! another design. A drawing's view of another configuration has the design built in it to say what
@@ -221,8 +221,32 @@ fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, standard: &Standard
     ui_kit::caption(ui, &label, &source(design, standard));
 }
 
+/// Keep one design-wide choice even in an older design whose welds have
+/// different standards. Their individual entries remain read-only below it.
+fn weld_choice(app: &mut SolveApp, ui: &mut egui::Ui, design: &Document, standard: &StandardInUse, current: bool) {
+    use crate::context_menu::{self, Target};
+    use crate::ui_kit::BackingTooltipExt as _;
+
+    let label = tr!("ui.weld.standard");
+    let value = match design.weld_standard.as_deref() {
+        Some(id) => name(id, standard.edition.as_deref()),
+        None => tr!("ui.standards.none").into(),
+    };
+    let tip = tr!("ui.standards.change_weld_symbols");
+    let response = ui_kit::with_row_label_tooltip(ui, tip, |ui| {
+        ui_kit::row(ui, label, |ui| ui_kit::button_at(ui, "design_weld_standard", ui.max_rect(), value.as_str(), ui_kit::Button::Enabled(current)))
+    })
+    .backing_on_hover_text(tip);
+    if response.clicked() || response.secondary_clicked() {
+        context_menu::toggle_for(app, response.rect, response.rect.left_bottom(), Target::WeldStandard);
+    }
+    if design.weld_standard.is_some() || standard.source == StandardSource::Preference {
+        ui_kit::caption(ui, label, &source(design, standard));
+    }
+}
+
 /// The window's rows for the list `r` read from `design`, and the drawing whose button was clicked.
-fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult) -> Option<u64> {
+fn body(app: &mut SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult, current: bool) -> Option<u64> {
     let mut clicked = None;
     if !r.findings.is_empty() {
         ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| {
@@ -232,8 +256,18 @@ fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResul
         });
     }
     ui_kit::section(ui, "sc_standards_model", tr!("ui.standards.design"), true, |ui| {
+        let mut offer = solidcraft_engine::find_command("weld.standard").is_some();
         for standard in r.standards.iter().filter(|s| s.drawing.is_none()) {
+            if standard.area == StandardArea::WeldSymbols && offer && standard.value == design.weld_standard {
+                weld_choice(app, ui, design, standard, current);
+                offer = false;
+                continue;
+            }
             row(app, design, ui, standard);
+        }
+        // A legacy file can list individual welds without a design standard.
+        if offer && let Some(symbols) = r.standards.iter().find(|s| s.area == StandardArea::WeldSymbols) {
+            weld_choice(app, ui, design, symbols, current);
         }
     });
     let few = design.drawings.len() <= OPEN_DRAWINGS;
@@ -260,6 +294,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut w) = app.standards_window.take() else { return };
     w.follow(app, ctx);
     let reading = w.says_reading(app);
+    let current = w.reading.is_none() && w.read == Some(state(app));
     let mut clicked = None;
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_standards"), "settings", tr!("cmd.document_standards"))
         .fields()
@@ -275,7 +310,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 Some(Err(e)) => {
                     ui_kit::text(ui, e, ui_kit::Text::Error("error"));
                 }
-                Some(Ok(r)) => clicked = body(app, &w.design, ui, r),
+                Some(Ok(r)) => clicked = body(app, &w.design, ui, r, current),
                 None => {}
             }
         });
@@ -297,6 +332,67 @@ mod tests {
     use solidcraft_engine::schema::standards::{StandardArea, StandardFindingKind, StandardsResult};
 
     use crate::scenario::{Harness, handle_at, rect_of};
+
+    #[test]
+    fn the_design_weld_choice_opens_the_six_standards_and_follows_undo() {
+        use crate::context_menu::{self, Target};
+        use solidcraft_engine::doc::weld::SYMBOL_STANDARDS;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let personal = h.app.preferences.weld_symbol_standard.clone();
+        let before = h.app.session.undo.len();
+        h.step(&json!({"start":"document.standards"})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.weld_standard.is_none());
+        assert_eq!(h.app.session.undo.len(), before);
+        let button = "dialog:button:Weld symbol standard:None chosen";
+        h.step(&json!({"click":{"handle":button}})).unwrap();
+        assert_eq!(h.app.menu.target, Target::WeldStandard);
+        let choices = context_menu::entries(&h.app, &Target::WeldStandard);
+        let ids = choices.iter().map(|item| item.params.as_ref().unwrap()["standard"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids, SYMBOL_STANDARDS);
+        context_menu::pick(&mut h.app, "ISO 2553 B").unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.weld_standard.as_deref(), Some("iso2553_2019_b"));
+        assert_eq!(h.app.session.undo.len(), before + 1);
+        let selected = "dialog:button:Weld symbol standard:ISO 2553:2019 B";
+        assert!(handle_at(selected).is_some());
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+        assert!(h.app.standards_window.is_none());
+        h.step(&json!({"start":"document.standards"})).unwrap();
+        h.frames(3);
+        assert!(handle_at(selected).is_some());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert!(handle_at(button).is_some());
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.weld_standard.as_deref(), Some("iso2553_2019_b"));
+        assert!(handle_at(selected).is_some());
+        assert_eq!(h.app.preferences.weld_symbol_standard, personal);
+    }
+
+    #[test]
+    fn refusing_a_weld_switch_keeps_the_symbol_button_and_the_design() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":100,"width":100,"height":10,"body_name":"Base"})).unwrap();
+        h.app.run("solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        h.app.run("weld.standard", json!({"standard":"iso2553_2019_a"})).unwrap();
+        let line = json!([{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]);
+        h.app.run("weld.create", json!({"weld_type":"fillet","size":{"a":"5 mm","s":"7 mm"},"picks":{"line":line}})).unwrap();
+        let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        h.step(&json!({"start":"document.standards"})).unwrap();
+        h.frames(3);
+        let button = "dialog:button:Weld symbol standard:ISO 2553:2019 A";
+        h.step(&json!({"click":{"handle":button}})).unwrap();
+        crate::context_menu::pick(&mut h.app, "AWS A2.4").unwrap();
+        h.settle();
+        assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), before);
+        assert!(handle_at(button).is_some());
+    }
 
     /// An inch design with a datum on its box, and a drawing on the default sheet.
     fn design() -> Harness {

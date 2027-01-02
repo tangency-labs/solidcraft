@@ -16,7 +16,7 @@ pub struct StandardsParams {}
 pub enum StandardArea {
     /// Feature control frames, datum features and dimensions on the model. `value`: iso or asme.
     ModelTolerances,
-    /// The welds' symbols in the design. `value`: iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020.
+    /// The symbol standard of the design or its welds. `value` uses the names accepted by `weld.standard`.
     WeldSymbols,
     /// The limits a weld is built and checked by. `value`: iso5817, iso10042 or aws_d1_1.
     WeldLimits,

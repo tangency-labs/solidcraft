@@ -975,7 +975,9 @@ starts on ISO A3 paper and reads by ISO: with a dimension, a datum or a toleranc
 window says so. It also says when a drawing's number style and its tolerances follow different
 standards, and when a drawing's weld symbols differ from the design's welds.
 
-The window only shows the standards. **Open Drawing** goes to a drawing; `annotation.standard`,
+Under **Design**, choose **Weld symbol standard** to change all welds together. If a symbol
+cannot be converted, all welds keep their settings. **Undo** restores the previous choice.
+**Open Drawing** goes to a drawing. The commands `annotation.standard`,
 `weld.standard`, `drawing.gdt.standard` and `drawing.set` change them. Scripts and agents read the
 same list with `document.standards`. The names and editions say which rules SolidCraft follows; they
 don't certify that a design meets a standard.

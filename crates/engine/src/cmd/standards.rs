@@ -74,7 +74,15 @@ fn tolerances_edition(standard: Standard) -> &'static str {
 
 /// The edition of a weld symbol standard, by the word a weld keeps for it.
 fn symbols_edition(word: &str) -> &'static str {
-    if Family::of(word) == Family::Aws { "AWS A2.4:2020" } else { "ISO 2553:2019" }
+    // JIS, GB/T and GOST can use ISO acceptance limits without using ISO symbols.
+    match word {
+        "iso2553_2019_a" | "iso2553_2019_b" => "ISO 2553:2019",
+        "aws_a2_4_2020" => "AWS A2.4:2020",
+        "jis_z_3021_2016" => "JIS Z 3021:2016",
+        "gb_t_324_2008" => "GB/T 324-2008",
+        "gost_2_312_72" => "GOST 2.312-72",
+        _ => "",
+    }
 }
 
 /// The word and the edition of the limits a weld of `family` is built by: the standard most of

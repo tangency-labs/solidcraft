@@ -357,3 +357,20 @@ fn it_takes_no_parameters() {
     let mut warned = session_at(ParamCheck::Warn);
     assert!(run(&mut warned, STANDARDS, json!({})).get("param_warnings").is_none());
 }
+
+#[test]
+fn each_weld_symbol_standard_keeps_its_own_edition_regardless_of_limits() {
+    let mut s = Session::default();
+    for (id, edition) in [
+        ("iso2553_2019_a", "ISO 2553:2019"),
+        ("iso2553_2019_b", "ISO 2553:2019"),
+        ("aws_a2_4_2020", "AWS A2.4:2020"),
+        ("jis_z_3021_2016", "JIS Z 3021:2016"),
+        ("gb_t_324_2008", "GB/T 324-2008"),
+        ("gost_2_312_72", "GOST 2.312-72"),
+    ] {
+        run(&mut s, "weld.standard", json!({"standard":id}));
+        let result = read_all(&mut s);
+        assert_eq!(rows(&result, StandardArea::WeldSymbols), [(Some(id), Some(edition), StandardSource::Chosen, None)]);
+    }
+}

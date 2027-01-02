@@ -115,7 +115,9 @@ WPS, filler, treatment and tests, which stand in the tail or are kept with the w
 - Several equal welds can share **One Symbol with Several Arrows**; **Separate Symbols** undoes it.
 - The look of the symbols (colour, line, lettering, a bend in the arrow line, the tail's items below each other) is set for
   one weld or for the whole design.
-- **Preferences → Design → Weld symbol standard** chooses the standard new welds are drawn to: ISO 2553 (A or B), AWS A2.4,
+- **Document Settings → Standards → Weld symbol standard** in the Browser sets the standard for
+  all welds in this design. If one weld cannot switch, none changes.
+- **Preferences → Design → Weld symbol standard** supplies the initial choice for designs without their own standard: ISO 2553 (A or B), AWS A2.4,
   JIS Z 3021, GB/T 324 or GOST 2.312-72. Welds that are there keep theirs.
 - **Backing run welded**: Before or After the groove, which the symbol shows.
 

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.standards.change_weld_symbols": "Change the symbol standard for every weld in this design. If any weld cannot switch, all keep their current standard."
+  },
+  "ar": {
+    "ui.standards.change_weld_symbols": "غيّر معيار الرموز لكل اللحامات في هذا التصميم. إذا تعذر تغيير معيار أي لحام، تحتفظ جميع اللحامات بمعيارها الحالي."
+  },
+  "he": {
+    "ui.standards.change_weld_symbols": "שינוי תקן הסמלים לכל הריתוכים בתכן הזה. אם אי אפשר לשנות תקן לריתוך כלשהו, כל הריתוכים יישארו בתקן הנוכחי שלהם."
+  },
+  "ja": {
+    "ui.standards.change_weld_symbols": "この設計のすべての溶接の記号規格を変更します。変更できない溶接が一つでもある場合、すべての溶接で現在の規格を維持します。"
+  },
+  "vi": {
+    "ui.standards.change_weld_symbols": "Đổi tiêu chuẩn ký hiệu cho tất cả mối hàn trong thiết kế này. Nếu có một mối hàn không đổi được, tất cả sẽ giữ nguyên tiêu chuẩn hiện tại."
+  },
+  "zh": {
+    "ui.standards.change_weld_symbols": "更改此设计中所有焊缝的符号标准。如果有任何焊缝无法切换，则所有焊缝均保留原标准。"
+  },
+  "de": {
+    "ui.standards.change_weld_symbols": "Ändert die Symbolnorm für alle Schweißnähte dieses Entwurfs. Kann eine Naht nicht umgestellt werden, behalten alle ihre bisherige Norm."
+  },
+  "ko": {
+    "ui.standards.change_weld_symbols": "이 설계의 모든 용접부에 적용할 기호 표준을 변경합니다. 하나라도 변경할 수 없으면 모든 용접부에 현재 표준을 유지합니다."
+  }
+}
