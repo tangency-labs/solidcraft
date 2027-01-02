@@ -43,6 +43,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch_at_requested_tolerance`], or with `sheets`
+    /// [`Brep::stitch_sheets_at_requested_tolerance`], for solids opened where they meet: each flat
+    /// wall joined across a gap is taken on to the edge it was joined at.
+    pub fn stitch_opened_solids(&self, tolerance: f64, sheets: bool) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_opened_solids(self.core(), tolerance, sheets).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_opened_solids", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "sheets": sheets}));
+        r
+    }
+
     /// [`Brep::stitch`] without raising the body's tolerance to cover the widest sewn item: the
     /// result keeps the tolerances SMLib's own stitch gives it.
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {

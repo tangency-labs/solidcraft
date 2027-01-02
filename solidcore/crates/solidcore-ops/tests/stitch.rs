@@ -3,7 +3,7 @@
 
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
+    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_opened_solids, stitch_sheets,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -707,6 +707,101 @@ fn two_solids_keep_their_spaces_when_the_floors_are_joined_again() {
     assert!((made.volume(1e-6).unwrap() - 16_000.0).abs() < 1e-6);
     let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
+}
+
+/// The box between `low` and `high` without its face at x = `off`: an open box of five faces.
+fn open_box(low: [f64; 3], high: [f64; 3], off: f64) -> Body {
+    let size = [high[0] - low[0], high[1] - low[1], high[2] - low[2]];
+    let solid = make_box(low, size).unwrap();
+    let (record, order) = solid.to_record().unwrap();
+    let at_x = |v: u32| record.vertices.get(v as usize).unwrap().point[0];
+    let on: Vec<u32> = record
+        .edges
+        .iter()
+        .filter(|e| e.vertices.iter().all(|&v| (at_x(v) - off).abs() < 1e-9))
+        .flat_map(|e| e.uses.iter().map(|u| u.face))
+        .collect();
+    let lid = on
+        .iter()
+        .find(|f| on.iter().filter(|g| g == f).count() == 4)
+        .unwrap();
+    solidcore_ops::trim::remove_faces(&solid, &order, &[*lid as usize]).unwrap()
+}
+
+/// Two boxes of side 10, open towards each other, 0.001 apart: sewn within 0.002, the four walls
+/// of one end at the other's rim, past where their own planes were bounded. The result is one
+/// valid closed solid, whose volume lies between the two boxes' and that with the gap filled.
+#[test]
+fn two_open_boxes_a_small_gap_apart_sew_into_one_valid_solid() {
+    all_fixes();
+    let gap = 1e-3;
+    let a = open_box([-10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 0.0);
+    let b = open_box([gap, 0.0, 0.0], [10.0 + gap, 10.0, 10.0], gap);
+    for pair in [[&a, &b], [&b, &a]] {
+        let sewn = |tol| stitch_opened_solids(gather(&pair).unwrap(), tol, false).unwrap();
+        let (body, closed) = sewn(2.0 * gap);
+        assert!(closed);
+        assert_eq!(body.counts().unwrap(), [10, 20, 12]);
+        let volume = body.volume(1e-6).unwrap();
+        assert!(
+            (2000.0 - 1e-6..=2000.0 + 100.0 * gap + 1e-6).contains(&volume),
+            "{volume}"
+        );
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        assert!(!sewn(gap / 2.0).1);
+    }
+}
+
+/// The two open boxes of [`two_open_boxes_a_small_gap_apart_sew_into_one_valid_solid`], with one
+/// corner at an outer end, 10 from the cut, moved 5e-4 off its three edges. Closing the gap at the
+/// cut raises tolerances there; those of the far corner and its edges must stay under its own gap,
+/// or the sewn body would record that fault as within tolerance.
+#[test]
+fn sewing_a_small_gap_does_not_cover_a_fault_away_from_the_cut() {
+    all_fixes();
+    let gap = 1e-3;
+    let a = open_box([-10.0, 0.0, 0.0], [0.0, 10.0, 10.0], 0.0);
+    let b = open_box([gap, 0.0, 0.0], [10.0 + gap, 10.0, 10.0], gap);
+    let faulty = |body: &Body, end: f64| {
+        let mut record = body.to_record().unwrap().0;
+        let corner = record
+            .vertices
+            .iter_mut()
+            .find(|v| (v.point[0] - end).abs() < 1e-9)
+            .unwrap();
+        corner.point[1] += 5e-4;
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (bad_a, bad_b) = (faulty(&a, -10.0), faulty(&b, 10.0 + gap));
+    let valid = |body: &Body| {
+        body.check(solidcore_ops::check::CheckLevel::All)
+            .unwrap()
+            .is_valid()
+    };
+    assert!(valid(&a) && valid(&b) && !valid(&bad_a) && !valid(&bad_b));
+    for pair in [[&bad_a, &b], [&b, &bad_a], [&a, &bad_b], [&bad_b, &a]] {
+        let (body, closed) =
+            stitch_opened_solids(gather(&pair).unwrap(), 2.0 * gap, false).unwrap();
+        assert!(closed);
+        // The gap is 5e-4: a tolerance as wide as that would cover it.
+        let record = body.to_record().unwrap().0;
+        let far = |p: [f64; 3]| (p[1].rem_euclid(10.0) - 5e-4).abs() < 1e-9;
+        let corners: Vec<usize> = (0..record.vertices.len())
+            .filter(|&v| far(record.vertices[v].point))
+            .collect();
+        let [corner] = corners[..] else {
+            panic!("one corner is off its edges: {corners:?}");
+        };
+        assert!(record.vertices[corner].tolerance < 1e-4);
+        let at_it = record
+            .edges
+            .iter()
+            .filter(|e| e.vertices.iter().any(|&v| v as usize == corner));
+        let tolerances: Vec<f64> = at_it.map(|e| e.tolerance).collect();
+        assert_eq!(tolerances.len(), 3);
+        assert!(tolerances.iter().all(|&t| t < 1e-4), "{tolerances:?}");
+    }
 }
 
 /// The six outward faces of the box between `low` and `high`, as separate sheets.

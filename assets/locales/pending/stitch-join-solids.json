@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.stitch_join_solids": "Join solids at shared faces",
+    "ui.stitch_join_solids_tip": "Solids that meet over whole flat faces, like the two halves of a cut body, become one solid. Off: each keeps its faces."
+  },
+  "ar": {
+    "ui.stitch_join_solids": "وصل المجسمات عند الأوجه المشتركة",
+    "ui.stitch_join_solids_tip": "المجسمات التي تلتقي على أوجه مستوية كاملة، مثل نصفي جسم مقطوع، تصبح مجسمًا واحدًا. عند الإيقاف: يحتفظ كل منها بأوجهه."
+  },
+  "de": {
+    "ui.stitch_join_solids": "Volumenkörper an gemeinsamen Flächen verbinden",
+    "ui.stitch_join_solids_tip": "Volumenkörper, die sich über ganze ebene Flächen berühren, wie die zwei Hälften eines geschnittenen Körpers, werden zu einem Volumenkörper. Aus: Jeder behält seine Flächen."
+  },
+  "he": {
+    "ui.stitch_join_solids": "חיבור גופים מוצקים בפאות משותפות",
+    "ui.stitch_join_solids_tip": "גופים מוצקים הנפגשים לאורך פאות מישוריות שלמות, כמו שני חצאי גוף חתוך, הופכים לגוף מוצק אחד. כבוי: כל אחד שומר על פאותיו."
+  },
+  "ja": {
+    "ui.stitch_join_solids": "共有面でソリッドを結合",
+    "ui.stitch_join_solids_tip": "切断したボディの2つの半分のように、平らな面全体で接するソリッドを1つのソリッドにします。オフ: それぞれの面を残します。"
+  },
+  "ko": {
+    "ui.stitch_join_solids": "공유 면에서 솔리드 결합",
+    "ui.stitch_join_solids_tip": "잘린 바디의 두 반쪽처럼 평평한 면 전체로 맞닿은 솔리드가 하나의 솔리드가 됩니다. 끄면 각자의 면을 유지합니다."
+  },
+  "vi": {
+    "ui.stitch_join_solids": "Nối khối đặc tại mặt chung",
+    "ui.stitch_join_solids_tip": "Các khối đặc tiếp xúc nhau trên toàn bộ mặt phẳng, như hai nửa của một khối bị cắt, trở thành một khối đặc. Tắt: mỗi khối giữ các mặt của nó."
+  },
+  "zh": {
+    "ui.stitch_join_solids": "在共用面处合并实体",
+    "ui.stitch_join_solids_tip": "以完整平面相接的实体（例如被切开的实体的两半）变为一个实体。关闭：各自保留其面。"
+  }
+}

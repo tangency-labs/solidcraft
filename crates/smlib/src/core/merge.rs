@@ -41,6 +41,12 @@ pub(crate) fn stitch_sheets_at_requested_tolerance(body: &Body, tolerance: f64) 
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_sheets_at_requested_tolerance)
 }
 
+/// Sew solids opened where they meet, each flat wall taken on to the edge it was joined at
+/// ([`solidcore_ops::stitch::stitch_opened_solids`]).
+pub(crate) fn stitch_opened_solids(body: &Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    stitch_by(body, tolerance, |body, tolerance| solidcore_ops::stitch::stitch_opened_solids(body, tolerance, sheets))
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`solidcore_ops::stitch::stitch_uncovered`]): only the sewn edges' tolerances are raised.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
@@ -53,7 +59,7 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }

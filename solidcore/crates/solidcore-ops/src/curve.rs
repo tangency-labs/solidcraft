@@ -1301,18 +1301,40 @@ pub fn crossings(
     along: Option<[f64; 3]>,
     tolerance: f64,
 ) -> Result<Vec<Crossing>> {
-    if along.is_some_and(|d| !coord_ok(&d)) || !tolerance.is_finite() || tolerance <= 0.0 {
-        return Err(Error::Argument);
-    }
-    let input = |c: &Curve| -> Result<_> {
+    let whole = |c: &Curve| {
         if check_curve(c, &mut Budget::input()).is_err() {
             return Err(Error::Argument);
         }
-        let range = own_range(c).ok_or(Error::Argument)?;
-        let record = solidcore_convert::curve(c).map_err(|_| Error::Argument)?;
-        Ok((record, range))
+        own_range(c).ok_or(Error::Argument)
     };
-    let ((ra, range_a), (rb, range_b)) = (input(a)?, input(b)?);
+    let ranges = [whole(a)?, whole(b)?];
+    crossings_over((a, ranges[0]), (b, ranges[1]), along, tolerance)
+}
+
+/// [`crossings`] of a part of each curve, the range of the record's parameter given with it (an
+/// edge's interval on its curve).
+///
+/// # Errors
+/// As [`crossings`]; [`Error::Argument`] also for a range that is not an edge interval of the
+/// record ([`check_interval`]).
+pub fn crossings_over(
+    (a, range_a): (&Curve, [f64; 2]),
+    (b, range_b): (&Curve, [f64; 2]),
+    along: Option<[f64; 3]>,
+    tolerance: f64,
+) -> Result<Vec<Crossing>> {
+    if along.is_some_and(|d| !coord_ok(&d)) || !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(Error::Argument);
+    }
+    let input = |c: &Curve, range: [f64; 2]| {
+        if check_curve(c, &mut Budget::input()).is_err()
+            || check_interval(&range, c.natural()).is_err()
+        {
+            return Err(Error::Argument);
+        }
+        solidcore_convert::curve(c).map_err(|_| Error::Argument)
+    };
+    let (ra, rb) = (input(a, range_a)?, input(b, range_b)?);
     run("curve::crossings", |k| {
         let made = |record, range| match from_parameters(k, record, range) {
             Ok(made) => Ok(Ok(made)),

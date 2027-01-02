@@ -1361,6 +1361,21 @@ pub fn distance_to_meeting_line(
     solidcore::query::edge_turn::distance_to_meeting_line(Vec3::from(p), plane(one), plane(two))
 }
 
+/// The four points `off` from both of two lines crossing at `at` along `u` and `v`, one in each
+/// angle between them; `None` where a direction has no length or the sine between the two is below
+/// `least_sine` (`query::edge_turn::points_beside_crossing`).
+#[must_use]
+pub fn points_beside_crossing(
+    at: [f64; 3],
+    [u, v]: [[f64; 3]; 2],
+    off: f64,
+    least_sine: f64,
+) -> Option<[[f64; 3]; 4]> {
+    let [at, u, v] = [at, u, v].map(Vec3::from);
+    solidcore::query::edge_turn::points_beside_crossing(at, u, v, off, least_sine)
+        .map(|points| points.map(array))
+}
+
 /// How far two stretches of one line overlap: each of `a` and `b` is an axis (origin, direction)
 /// and a span along it from its origin; 0 unless the axes are one line within `dist_tol` and
 /// `turn_tol` (`query::edge_turn::coaxial_overlap`).
@@ -4198,14 +4213,84 @@ impl Body {
     /// a cylinder's), an edge use in no loop, no usable tangent or binormal, or an edge interval
     /// that is not finite.
     pub fn edge_inward(&self, order: &Order, edge: usize, face: usize) -> Result<[f64; 3]> {
-        let (e, f) = (order::edge(order, edge)?, order::face(order, face)?);
-        let v = with_body("edge_inward", self, |k, b| {
-            if edge::edgeuse_of_face(b, e, Some(f))?.is_none() {
-                return Ok(Err(Error::Argument));
+        let [v] = self.edges_inward(order, &[(edge, [face])])?[..] else {
+            return Err(Error::Internal("edge_inward: no direction".into()));
+        };
+        Ok(v[0])
+    }
+
+    /// [`Body::edge_inward`] for each edge of `pairs` into each of the faces beside it, read
+    /// under one lock: one by one, each reading costs as much as the whole body is large.
+    ///
+    /// # Errors
+    /// As [`Body::edge_inward`], for the first edge and face that has no direction.
+    pub fn edges_inward<const N: usize>(
+        &self,
+        order: &Order,
+        pairs: &[(usize, [usize; N])],
+    ) -> Result<Vec<[[f64; 3]; N]>> {
+        let mut asked = Vec::with_capacity(pairs.len() * N);
+        for (edge, faces) in pairs {
+            for face in faces {
+                asked.push((order::edge(order, *edge)?, order::face(order, *face)?));
             }
-            q::edge_inward(k, b, e, f).map(Ok)
+        }
+        let read = with_body("edge_inward", self, |k, b| {
+            let mut out = Vec::with_capacity(asked.len());
+            for &(e, f) in &asked {
+                k.check_cancelled("edge_inward")?;
+                if edge::edgeuse_of_face(b, e, Some(f))?.is_none() {
+                    return Ok(Err(Error::Argument));
+                }
+                out.push(array(q::edge_inward(k, b, e, f)?));
+            }
+            Ok(Ok(out))
         })??;
-        Ok(array(v))
+        let mut read = read.into_iter();
+        Ok(pairs
+            .iter()
+            .map(|_| std::array::from_fn(|_| read.next().unwrap_or_default()))
+            .collect())
+    }
+
+    /// Points beside the rim of record face `face` ([`Body::rim_edges`] of the face alone, so no
+    /// seam), on the face's side of it: at the middles of `stations` equal parts of each rim
+    /// edge's interval, `widths` times the edge's band in from the edge
+    /// ([`solidcore::query::api_queries::points_beside_edge`]). The band is the edge's own
+    /// tolerance, or `tolerance` where that is larger; it is given with each point. A point can
+    /// lie past another edge of the face, near a sharp corner or where the face is narrow:
+    /// [`Body::point_on_face`] tells.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a tolerance that is not finite and
+    /// positive; as [`Body::rim_edges`]; the kernel's error for an edge with no usable tangent or
+    /// binormal, a stop among them.
+    pub fn points_beside_rim(
+        &self,
+        order: &Order,
+        face: usize,
+        stations: u32,
+        widths: f64,
+        tolerance: f64,
+    ) -> Result<Vec<([f64; 3], f64)>> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(Error::Argument);
+        }
+        let f = order::face(order, face)?;
+        with_body("points_beside_rim", self, |k, b| {
+            let rims = match rim_edges(b, &[f])? {
+                Ok(rims) => rims,
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut out = Vec::new();
+            for e in rims {
+                k.check_cancelled("points_beside_rim")?;
+                let band = b.edge(e)?.tolerance.max(tolerance);
+                let points = q::points_beside_edge(k, b, e, f, stations, widths, band)?;
+                out.extend(points.into_iter().map(|p| (array(p), band)));
+            }
+            Ok(Ok(out))
+        })?
     }
 
     /// Read a single record face's surface and trims under one lock of the B-rep. The callback

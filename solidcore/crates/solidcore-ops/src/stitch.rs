@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
 };
+use solidcore::heal::tolerance_defects::grow_planes_to_edges;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::BrepQuery;
@@ -63,7 +64,8 @@ use solidcore::topology::brep::p5::{
     remove_topological_joins_between_curves,
 };
 use solidcore::topology::brep::validation::{
-    check_brep_scoped, validate_and_update_tolerances, CheckLevel, ValidityScope,
+    check_brep_scoped, update_tolerances_of_edges, validate_and_update_tolerances, CheckLevel,
+    ValidityScope,
 };
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::edgeuse::p3::has_very_long_edges;
@@ -71,7 +73,7 @@ use solidcore::topology::face::p1::swap_uv_with_notifications;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 use solidcore::EntityRef;
 
 use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
@@ -122,6 +124,23 @@ pub fn stitch_sheets_at_requested_tolerance(body: Body, tolerance: f64) -> Resul
     let how = How {
         requested: true,
         sheets: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
+/// [`stitch_at_requested_tolerance`], or with `sheets` [`stitch_sheets_at_requested_tolerance`],
+/// for solids opened where they meet: a flat wall joined across a gap is taken on to the edge it
+/// was joined at, which its own bounds stop short of and the check of a solid refuses. The other
+/// sewings leave each face the bounds, and so the area, it came with.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_opened_solids(body: Body, tolerance: f64, sheets: bool) -> Result<(Body, bool)> {
+    let how = How {
+        requested: true,
+        reach: true,
+        sheets,
         ..How::construction(tolerance)
     };
     stitch_with(body, how)
@@ -188,6 +207,9 @@ struct How {
     cover: bool,
     /// Explicit Sew: the gap limit rather than entity uncertainty in both passes.
     requested: bool,
+    /// Take each plane of a closed result on to the edge it was joined at
+    /// ([`grow_planes_to_edges`]).
+    reach: bool,
     /// Sew seams again whose sheets run on into each other facing opposite ways
     /// ([`with_smooth_seams_joined`]).
     sheets: bool,
@@ -202,6 +224,7 @@ impl How {
             tolerance,
             cover: true,
             requested: false,
+            reach: false,
             sheets: false,
             imported: false,
         }
@@ -278,6 +301,7 @@ fn sewn(
         tolerance,
         cover,
         requested,
+        reach,
         imported,
         ..
     } = how;
@@ -315,6 +339,22 @@ fn sewn(
         }
         return Ok(Err(status(e)));
     }
+    // Sheets left open keep the areas they came with.
+    if reach && lamina == 0 {
+        match grow_planes_to_edges(k, &mut b) {
+            // A failed update leaves the test of the result to judge.
+            Ok(moved) if !moved.is_empty() => {
+                if let Err(e) = state_tolerances_at(k, &mut b, &moved) {
+                    if e.is_cancelled() {
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => return Ok(Err(status(e))),
+        }
+    }
     if imported {
         give_missing_trims(k, &mut b)?;
     }
@@ -332,6 +372,48 @@ fn sewn(
         lamina,
         renumbered,
     }))
+}
+
+/// States the tolerances of the edges `moved` ([`grow_planes_to_edges`]) and of their vertices
+/// again; tolerances only grow.
+///
+/// Another edge that ends at one of those vertices may stop short of it by the gap that was
+/// closed, so its gaps count for that vertex too. Its own tolerance and its other vertex's stay as
+/// they were: a gap there is a fault the body came with, for the check to find.
+fn state_tolerances_at(k: &mut Kernel, b: &mut Brep, moved: &[EdgeId]) -> solidcore::Result<()> {
+    let level = CheckLevel::Level2 as u8;
+    update_tolerances_of_edges(k, b, moved, level)?;
+    let mut ends = BTreeSet::new();
+    for &e in moved {
+        ends.extend(edge::vertices(b, e, None)?.into_iter().flatten());
+    }
+    let mut near = BTreeSet::new();
+    for &v in &ends {
+        near.extend(vertex::edges(b, v, None)?);
+    }
+    for e in moved {
+        near.remove(e);
+    }
+    let mut edges = Vec::new();
+    let mut far = BTreeMap::new();
+    for &e in &near {
+        edges.push((e, edge::tolerance(b, e)?));
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            if !ends.contains(&v) {
+                far.insert(v, b.vertex(v)?.tolerance);
+            }
+        }
+    }
+    let near: Vec<EdgeId> = near.into_iter().collect();
+    let stated = update_tolerances_of_edges(k, b, &near, level);
+    // (put back after a failure too, which may come with some of them raised)
+    for (e, tolerance) in edges {
+        b.edge_mut(e)?.tolerance = tolerance;
+    }
+    for (v, tolerance) in far {
+        b.vertex_mut(v)?.tolerance = tolerance;
+    }
+    stated.map(|_| ())
 }
 
 /// Most times [`with_smooth_seams_joined`] sews one body again.
@@ -1416,7 +1498,7 @@ pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(
 fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
     b.refresh_cached_topology();
     for &v in vertices {
-        if solidcore::topology::vertex::edges(b, v, None)?.len() != 2 {
+        if vertex::edges(b, v, None)?.len() != 2 {
             return Ok(false);
         }
     }
