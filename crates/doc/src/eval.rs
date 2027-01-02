@@ -2424,6 +2424,23 @@ fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::Pat
     );
 }
 
+/// Say in `warning` how far the move `op` of a face that made `moved` left a corner off the face it
+/// belongs on, where the kernel tells it (#39608). For Offset Face, Transform Face and Replace Face: a
+/// weld or a thread that moves a face on its way keeps the body as it comes.
+///
+/// # Errors
+/// A corner so far off that the body has the wrong shape.
+pub(crate) fn note_corner_off(op: &str, warning: &mut Option<String>, moved: &Body) -> Result<()> {
+    if let Some(off) = kernel::corner_off_a_fold(op, moved)? {
+        let off = format!("{off:.1e}").parse().unwrap_or(off);
+        append_warning(
+            warning,
+            format!("a corner of the moved face is {} mm off the face beside it, which folds there: check the shape at that corner", show_mm(off)),
+        );
+    }
+    Ok(())
+}
+
 /// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
 /// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
 /// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
@@ -2441,6 +2458,7 @@ fn offset_faces_noting(
     let body = &mb.body;
     refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
     let moved = kernel::offset_faces(body, faces, d)?;
+    note_corner_off("offset faces", warning, &moved)?;
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
             warning,
@@ -38484,10 +38502,11 @@ impl FaceMotion {
     }
 
     /// `before` is [`before_this`] of `owner`.
-    fn apply(self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
+    fn apply(self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>, warning: &mut Option<String>) -> Result<()> {
         let motion = (self.translate, self.origin, self.axis, self.angle);
         refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
         let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
+        note_corner_off("transform face", warning, &result)?;
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
         }
@@ -41770,7 +41789,7 @@ fn replay_planned(
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
                 let before = before_this(began_with.as_ref(), target);
-                moved.apply(MovedBy { doc, f, history }, target, before)?;
+                moved.apply(MovedBy { doc, f, history }, target, before, warning)?;
             }
             continue;
         }
@@ -49142,6 +49161,7 @@ fn eval_feature_kind(
                 MovedBy { doc, f, history },
                 owner,
                 None,
+                warning,
             )?;
             // Also record point-only picks from documents without a stored name: a copied
             // body can already carry this completed edit when its creator is replayed.

@@ -1582,6 +1582,15 @@ pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
     &[]
 }
 
+/// How far the move of a face that made `b` put a corner off the face it belongs on: not known of a
+/// body another kernel holds.
+///
+/// # Errors
+/// None here.
+pub const fn corner_off_a_fold(_op: &str, _b: &Body) -> Result<Option<f64>> {
+    Ok(None)
+}
+
 /// What a terminal face is, under the solidcore build's name (#32651).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalKind {

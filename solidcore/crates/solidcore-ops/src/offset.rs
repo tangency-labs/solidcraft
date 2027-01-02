@@ -69,6 +69,7 @@ use solidcore::offset::wall_room::{
 };
 use solidcore::query::api_queries::unit_direction;
 use solidcore::surface::surface::{Surface, SurfaceKind};
+use solidcore::topology::brep::fold_ends::{before_the_move, corner_off_its_fold, Unmoved};
 use solidcore::topology::brep::local_events::{
     classify_planar, Decision, EventKind as LocalKind, EventReport,
     Unclassified as LocalUnclassified,
@@ -590,6 +591,7 @@ fn unsound(
         K::VolumeUndecided => Unsoundness::VolumeUndecided,
         K::FaceWithoutArea { surface } => Unsoundness::FaceWithoutArea { surface },
         K::EdgeWithoutInterval => Unsoundness::EdgeWithoutInterval,
+        K::CornerOffFold { off } => Unsoundness::CornerOffFold { off },
         K::ToleranceBeyondBound {
             entity,
             tolerance,
@@ -935,6 +937,79 @@ pub fn shell_with(
 }
 
 std::thread_local! {
+    static CORNERS_LEFT: std::cell::RefCell<Option<LeftCorners>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What [`leaving_corners`] found of the corners of the body it made.
+#[derive(Clone, Debug, Default)]
+pub struct LeftCorners {
+    /// How far off the face it belongs on the worst corner lies, if far enough to tell of.
+    pub off: Option<f64>,
+    /// The refusal, where that is too far.
+    pub refusal: Option<Error>,
+}
+
+/// `attempt`, an [`offset_faces_with`] or [`transform_face_with`], which is not refused for a corner
+/// off its fold (solidcraft#39608): the refusal is given beside what it made. For a caller that reads
+/// the body once more and can make it another way, as where solids that touch came out as one.
+pub fn leaving_corners<T>(attempt: impl FnOnce() -> T) -> (T, LeftCorners) {
+    struct Restore(Option<LeftCorners>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CORNERS_LEFT.with(|left| left.replace(self.0.take()));
+        }
+    }
+    let restore = Restore(CORNERS_LEFT.with(|left| left.replace(Some(LeftCorners::default()))));
+    let made = attempt();
+    let found = CORNERS_LEFT.with(|left| left.replace(None));
+    drop(restore);
+    (made, found.unwrap_or_default())
+}
+
+/// Forgets the corner the last move on this thread left off.
+fn forget_corners() {
+    CORNERS_LEFT.with(|left| {
+        if let Some(found) = left.borrow_mut().as_mut() {
+            *found = LeftCorners::default();
+        }
+    });
+}
+
+/// What `read` tells of the corners of a move, nothing where it fails: the move is made as it would
+/// be unasked. Only a stop ends the call.
+fn if_told<T>(read: solidcore::Result<Option<T>>) -> solidcore::Result<Option<T>> {
+    match read {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        told => told,
+    }
+}
+
+/// Reads the corners of `made`, and notes the one that lies off its fold for [`leaving_corners`].
+///
+/// # Errors
+/// One too far off, unless the caller is left to refuse it; a stop.
+fn read_corners(
+    k: &Kernel,
+    made: &Brep,
+    before: Option<Unmoved>,
+    index: &dyn Fn(EntityRef) -> Option<RecordEntity>,
+) -> Result<()> {
+    let found = if_told(corner_off_its_fold(k, made, before)).map_err(|e| status(e, index))?;
+    let Some(found) = found else { return Ok(()) };
+    let refusal = found.too_far.then(|| status(found.refusal(), index));
+    CORNERS_LEFT.with(|left| match left.borrow_mut().as_mut() {
+        Some(left) => {
+            *left = LeftCorners {
+                off: Some(found.off),
+                refusal,
+            };
+            Ok(())
+        }
+        None => refusal.map_or(Ok(()), Err),
+    })
+}
+
+std::thread_local! {
     static LEFT_A_CLOSING_HAIR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1159,11 +1234,7 @@ pub fn offset_faces_with(
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
-    with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
-        let picked = match faces_of(b, order, faces) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(e)),
-        };
+    let mut moves = |k: &mut Kernel, b: &mut Brep, picked: &[FaceId], proof, kept: &mut _| {
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
         // a solid facing out: a manifold body facing in has no inside to move faces into. A surface
@@ -1174,7 +1245,7 @@ pub fn offset_faces_with(
             if !sheet.is_open() {
                 return Ok(Err(Error::Argument));
             }
-            let moved = match move_sheet_faces(k, b, order, &picked, distance, sheet)? {
+            let moved = match move_sheet_faces(k, b, order, picked, distance, sheet)? {
                 Ok(rounds) => rounds,
                 Err(e) => return Ok(Err(e)),
             };
@@ -1195,7 +1266,7 @@ pub fn offset_faces_with(
             // (Proved: the expect above proved the body, or read its proof, so it is not proved
             // again; Closed: its orientation is taken as given)
             if let Err(e) = bare(room_answer(
-                face_offset_room_of_proved(k, b, &picked, inward)?,
+                face_offset_room_of_proved(k, b, picked, inward)?,
                 inward,
             )) {
                 return Ok(Err(e));
@@ -1212,7 +1283,7 @@ pub fn offset_faces_with(
         // move is the solid's offset, trimmed at the axis as [`offset_solid`] trims it (the
         // general move keeps the tube crossing itself through the axis, and is refused). The
         // face made keeps the moved face's attributes, as a face the general move moves does.
-        if let [f] = picked.as_slice() {
+        if let [f] = picked {
             if let Some(mut made) = torus_grown_past_its_hole(k, b, distance)? {
                 carry_face_attributes(b, *f, &mut made)?;
                 return match contract {
@@ -1224,7 +1295,7 @@ pub fn offset_faces_with(
         // (solidcraft#38844) a closed hollow that touches another cut where the faces move: the
         // two corners part, so the hollow moves as a solid of its own
         // (where that fails or is refused, `b` is as it was, and the general move has its turn)
-        match offset_faces_by_shell(k, b, &picked, distance) {
+        match offset_faces_by_shell(k, b, picked, distance) {
             Ok(None) => {}
             Ok(Some(made)) => {
                 let placed = match contract {
@@ -1247,7 +1318,7 @@ pub fn offset_faces_with(
             }
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         }
-        let ring = match picked.as_slice() {
+        let ring = match picked {
             [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
                 k, b, *f, distance,
             ) {
@@ -1263,7 +1334,7 @@ pub fn offset_faces_with(
             // (not upstream) a wall that holes on its rim cut into arcs, for the retry below; where
             // it cannot be read there is none, and only a stop ends the call
             let cut = match solidcore::topology::brep::local_operation::cut_cylinder_wall(
-                k, b, &picked, distance,
+                k, b, picked, distance,
             ) {
                 Ok(found) => found,
                 Err(e) => match ring_failed(status(e, &in_order(order))) {
@@ -1276,7 +1347,7 @@ pub fn offset_faces_with(
             // for the one that fills holes; the others read a copy without them, as they did)
             let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
-            if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+            if let Err(e) = exec.offset_faces(k, b, picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
@@ -1286,7 +1357,7 @@ pub fn offset_faces_with(
                 // cross uncut and is refused; they move by their rings together instead
                 let rings = picked.len() > 1
                     && match solidcore::topology::brep::local_operation::offset_complete_cylinders(
-                        k, b, &picked, distance,
+                        k, b, picked, distance,
                     ) {
                         Ok(found) => found.is_some(),
                         Err(e) => match ring_failed(status(e, &in_order(order))) {
@@ -1310,7 +1381,7 @@ pub fn offset_faces_with(
                 let filled = if cancelled || rings || past_holes {
                     None
                 } else {
-                    match fill_narrow_holes(k, &before, &picked, distance) {
+                    match fill_narrow_holes(k, &before, picked, distance) {
                         Ok(found) => found,
                         Err(e) => return Ok(Err(status(e, &in_order(order)))),
                     }
@@ -1339,7 +1410,7 @@ pub fn offset_faces_with(
                     let made = if cancelled {
                         None
                     } else {
-                        match solidcore::prism::end_move::prism_end_move(k, b, &picked, distance) {
+                        match solidcore::prism::end_move::prism_end_move(k, b, picked, distance) {
                             Ok(made) => made,
                             Err(e) => return Ok(Err(status(e, &in_order(order)))),
                         }
@@ -1358,6 +1429,21 @@ pub fn offset_faces_with(
             Contract::Proved => replace_keeping(k, b, moved, expect, kept),
             Contract::Closed => replace_closed(k, b, moved, expect),
         }
+    };
+    with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
+        let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        // (solidcraft#39608) whichever way the faces were moved, a corner can come out on the wrong
+        // side of a fold beside them: the body is closed and sound, and has the wrong shape
+        forget_corners();
+        let before = if_told(before_the_move(k, b, &picked, distance))?;
+        let moved = moves(k, b, &picked, proof, kept)?;
+        if moved.is_err() {
+            return Ok(moved);
+        }
+        Ok(read_corners(k, b, before, &in_order(order)))
     })??;
     Ok(rounds_kept)
 }
@@ -1673,10 +1759,7 @@ fn transform_face_once(
         angle,
     )
     .map_err(|_| Error::Argument)?;
-    with_body_proof("TransformFace", body, |k, b, proof, kept| {
-        if !b.face_list().contains(&picked) {
-            return Ok(Err(Error::Argument));
-        }
+    let moves = |k: &mut Kernel, b: &mut Brep, proof, kept: &mut _| {
         let expect = Expect::under(k, b, proof, contract)?;
         if !expect.solid() {
             return Ok(Err(Error::Argument));
@@ -1729,6 +1812,25 @@ fn transform_face_once(
             Contract::Closed => replace_closed(k, b, moved, expect)?,
         }
         .map(|()| true))
+    };
+    with_body_proof("TransformFace", body, |k, b, proof, kept| {
+        if !b.face_list().contains(&picked) {
+            return Ok(Err(Error::Argument));
+        }
+        // (solidcraft#39608) a flat face moved without a turn can end a corner on the wrong side of
+        // a fold, as in Offset Face
+        forget_corners();
+        let before = if angle == 0.0 {
+            let out = outward_move(k, b, picked, Vec3::from_array(translate));
+            if_told(out.and_then(|out| before_the_move(k, b, &[picked], out)))?
+        } else {
+            None
+        };
+        let moved = moves(k, b, proof, kept)?;
+        if !matches!(moved, Ok(true)) {
+            return Ok(moved);
+        }
+        Ok(read_corners(k, b, before, &in_order(order)).map(|()| true))
     })?
 }
 

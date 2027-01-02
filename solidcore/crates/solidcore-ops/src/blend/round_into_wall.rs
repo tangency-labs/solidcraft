@@ -1238,7 +1238,11 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
     }
     let carried = stump.copy()?;
     let (_, order) = carried.to_record()?;
-    match crate::offset::offset_faces(&carried, &order, &faces, wall.depth) {
+    // (solidcraft#39608) the blend is not refused for a corner of the wall off a fold
+    let (moved, _) = crate::offset::leaving_corners(|| {
+        crate::offset::offset_faces(&carried, &order, &faces, wall.depth)
+    });
+    match moved {
         Ok(()) => Ok(Some((stump, carried))),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Err(_) => Ok(None),

@@ -1026,6 +1026,59 @@ fn went_past(e: &SmError) -> bool {
     matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
+/// What [`crate::swept_face::settled`] made of `moved`, the kernel's own body: `b` with its flat faces
+/// `faces` moved out by `along`. Where `moved` stays, it keeps what `corners` tells of a corner of it
+/// off the face it belongs on, for the command to refuse or to tell ([`crate::corner_off_a_fold`],
+/// #39608): a weld or a thread that moves a face on its way takes the body as it is. Nothing is kept
+/// - of another body: `settled` makes one only from the space the faces sweep, carried straight, so its
+///   corners are not the kernel's;
+/// - where that space says that `moved` is right ([`crate::swept_face::swept_straight`]): where solids
+///   of one body touch, the corner lies on a face of the other one.
+///
+/// # Errors
+/// Those of `settled`; a stop.
+fn unless_off_its_fold(
+    b: &Body,
+    faces: &[usize],
+    along: Option<f64>,
+    corners: &solidcore_ops::offset::LeftCorners,
+    moved: &mut Body,
+    settled: Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    let settled = settled?;
+    let Some(mm) = corners.off.filter(|_| settled.is_none()) else { return Ok(settled) };
+    let right = match along {
+        Some(along) => crate::swept_face::swept_straight(b, faces, along, moved)?,
+        None => false,
+    };
+    moved.corner_off = (!right).then(|| CornerOff { mm, too_far: corners.refusal.is_some() });
+    Ok(None)
+}
+
+/// A corner that the move of a face put off the face it belongs on, where that one folds (#39608).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CornerOff {
+    /// How far.
+    mm: f64,
+    /// Whether that is too far for the body to be kept.
+    too_far: bool,
+}
+
+/// How far (mm) the move of a face that made `b` put a corner off the face it belongs on, where a
+/// face beside the moved one folds at its end, if far enough to tell of (#39608). Known only on the
+/// body the move returned. `op` names the move in the refusal.
+///
+/// # Errors
+/// A corner so far off that the body has the wrong shape.
+pub fn corner_off_a_fold(op: &str, b: &Body) -> Result<Option<f64>> {
+    match b.corner_off {
+        Some(CornerOff { too_far: true, .. }) => Err(KernelError::Invalid(format!(
+            "{op}: the face ends at a fold between two flat faces, and its corner would come out on the wrong side of the fold; cut off or fill the strip it would sweep with an extrude instead"
+        ))),
+        corner => Ok(corner.map(|corner| corner.mm)),
+    }
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -1091,7 +1144,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
-    let run = tagged.offset_faces_by_index(&picked.smlib, distance);
+    let (run, corners) = solidcore_ops::offset::leaving_corners(|| tagged.offset_faces_by_index(&picked.smlib, distance));
     let past = run.as_ref().is_err_and(went_past);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
@@ -1120,9 +1173,12 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    if sheet {
-        sheet_crosses_nothing(b, &picked.input, &moved)?;
-    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+    let settled = if sheet {
+        sheet_crosses_nothing(b, &picked.input, &moved).map(|()| None)
+    } else {
+        crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)
+    };
+    if let Some(settled) = unless_off_its_fold(b, &picked.input, Some(distance), &corners, &mut moved, settled)? {
         one_meant(&settled)?;
         moved = settled;
     }
@@ -1184,7 +1240,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
-    let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle) {
+    let (run, corners) = solidcore_ops::offset::leaving_corners(|| tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle));
+    let (r, changed) = match run {
         Ok(r) => r,
         Err(e) if stopped() => return Err(refused(NAME, None, e)),
         Err(e) => {
@@ -1213,7 +1270,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
     let mut moved = moved_faces(r, h, b, &[chosen]);
     let apart = solidcore_ops::boolean::kept_so_far();
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+    let settled = crate::swept_face::settled(NAME, b, &[chosen], along, &moved);
+    if let Some(settled) = unless_off_its_fold(b, &[chosen], along, &corners, &mut moved, settled)? {
         if let Some(along) = along.filter(|_| solidcore_ops::boolean::kept_so_far() != apart) {
             // (moved the same way, a face that lies on this one goes into its own solid where this goes out)
             crate::swept_face::one_meant(NAME, b, &[chosen], &[at], [along, -along], &settled)?;
@@ -1726,5 +1784,34 @@ mod tests {
         require_volume(&wall).unwrap();
         let volume = crate::measure(&wall).unwrap().volume;
         assert!((volume - 200.0).abs() < 1e-6, "{volume}");
+    }
+
+    /// A weld or a thread that moves a face on its way takes the body as it comes, also with a corner
+    /// of it off a fold (#39608); only who asks for the corner is refused. A block 50 x 40 whose front
+    /// turns out at x = 20, where its top folds: moved in by 2, the front's corner comes to x = 16,
+    /// where the top is 62 high, and the kernel takes it at 60. Moved in by 0.02 it is 0.02 off.
+    #[test]
+    fn only_who_asks_for_a_corner_off_a_fold_is_refused() {
+        let polygon = |points: &[[f64; 2]]| {
+            let outer = Loop2::polygon(&points.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
+            Region2 { outer, holes: vec![] }
+        };
+        let plan = polygon(&[[0.0, 0.0], [20.0, 0.0], [50.0, -15.0], [50.0, 40.0], [0.0, 40.0]]);
+        let side = polygon(&[[-10.0, 0.0], [60.0, 0.0], [60.0, 60.0], [20.0, 60.0], [-10.0, 75.0]]);
+        let upright = Plane::new(Vec3::new(0.0, 100.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let plan = crate::extrude_planar_regions(&Plane::XY, &[plan], 0.0, 90.0).unwrap();
+        let side = crate::extrude_planar_regions(&upright, &[side], 0.0, 200.0).unwrap();
+        let part = crate::boolean(&plan, &side, crate::BoolOp::Intersect).unwrap().unwrap();
+        let front = Vec3::new(10.0, 0.0, 30.0);
+        for (by, told) in [(-2.0, None), (-0.02, Some(0.02))] {
+            let moved = crate::offset_faces(&part, &[front], by).unwrap();
+            let volume = crate::measure(&moved).unwrap().volume;
+            assert!(volume < crate::measure(&part).unwrap().volume, "{by}: {volume}");
+            match (corner_off_a_fold("offset faces", &moved), told) {
+                (Err(why), None) => assert!(why.to_string().contains("fold"), "{why}"),
+                (Ok(Some(off)), Some(told)) => assert!((off - told).abs() < 1e-3, "{off}"),
+                (said, _) => panic!("{by}: {said:?}"),
+            }
+        }
     }
 }

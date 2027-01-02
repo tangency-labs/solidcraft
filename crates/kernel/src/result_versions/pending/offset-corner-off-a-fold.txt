@@ -1,0 +1,1 @@
+offset: a flat face moved by Offset Face, Transform Face or Replace Face into the part beside a fold that runs through its corner is refused where its corner came out more than 0.05 mm off the face beside it, and a note says so from 0.001 mm on
