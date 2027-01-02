@@ -2549,6 +2549,127 @@ fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from
     }
 }
 
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let square: f64 = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum();
+    square.sqrt()
+}
+
+/// What is left of an `l` × `w` × `h` block once its upright edges are rounded `corner` and the loop
+/// round its top `round`, by Pappus. The top round takes the square of side `round` less its quarter
+/// disc off the eight edges: along the four straight ones, and turned once about the uprights'
+/// axes round the four corners. The square's middle is `corner - round / 2` from the axis, and the
+/// quarter disc's `corner - round + 4 round / (3 π)`.
+fn block_rounded_round_its_top([l, w, h]: [f64; 3], corner: f64, round: f64) -> f64 {
+    let (square, disc) = (round * round, PI / 4.0 * round * round);
+    let straight = 2.0 * (l - 2.0 * corner) + 2.0 * (w - 2.0 * corner);
+    let turned =
+        square * (corner - round / 2.0) - disc * (corner - round + 4.0 * round / (3.0 * PI));
+    (l * w - (4.0 - PI) * corner * corner) * h - (square - disc) * straight - 2.0 * PI * turned
+}
+
+/// #30027: a 60 × 40 × 25 block with its uprights rounded 8 and the loop round its top rounded
+/// 3.0001, hollowed to walls of 3 with its bottom open. It is the same shell at the origin and at
+/// `(100000, -200000, 50000)`, where it was refused.
+///
+/// The cavity is the 54 × 34 × 22 block with its uprights rounded 5 and the loop round its top
+/// rounded 0.0001, what the outside round has over the wall. The outside and the cavity have 17
+/// faces each (the end, 4 flat sides, 4 uprights, and 4 straight and 4 corner rounds), and the rim
+/// makes 35. Each has 3 loops of 8 vertices (48 in all) and of 8 edges, with 8 edges from each
+/// loop to the next (80 in all).
+///
+/// The cavity's small rounds are 3e-7 mm³ of the volume, so the corners show them, and the middle
+/// of the quarter arc at each end of each round. Every loop has its arcs about the same four axes,
+/// 8 in from the sides, and a round of radius `r` runs from the end's loop to the one `r` below
+/// it, whose arcs are `r` larger.
+#[test]
+fn a_block_rounded_round_its_top_just_over_the_wall_shells_alike_far_from_the_origin() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pick;
+
+    all_fixes();
+    let (size, wall, over) = ([60.0, 40.0, 25.0], 3.0, 1e-4);
+    let uprights = [[0.0, 0.0], [60.0, 0.0], [0.0, 40.0], [60.0, 40.0]].map(|[x, y]| [x, y, 12.5]);
+    // the middles of the straight edges, and on each arc of radius 8 the point 4.8 and 6.4 from
+    // its centre
+    let top = [
+        [30.0, 0.0],
+        [30.0, 40.0],
+        [0.0, 20.0],
+        [60.0, 20.0],
+        [3.2, 1.6],
+        [56.8, 1.6],
+        [3.2, 38.4],
+        [56.8, 38.4],
+    ]
+    .map(|[x, y]| [x, y, 25.0]);
+    for corner in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let at = |p: [f64; 3]| [0, 1, 2].map(|i| corner[i] + p[i]);
+        let body = make_box(corner, size).unwrap();
+        for (picks, radius) in [(&uprights[..], 8.0), (&top[..], wall + over)] {
+            let picks: Vec<_> = picks.iter().map(|&p| at(p)).collect();
+            let edges = pick::edges(&body, &picks, 1e-2).unwrap().unwrap();
+            let radii = vec![radius; edges.len()];
+            blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
+        }
+        let bottom = pick::faces(&body, &[at([30.0, 20.0, 0.0])], 1e-2)
+            .unwrap()
+            .unwrap();
+        shell(&body, &body.own_order(), &bottom, -wall)
+            .unwrap_or_else(|e| panic!("at {corner:?}: {e:?}"));
+
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "at {corner:?}: {}", report.text);
+        assert_eq!(body.counts().unwrap(), [35, 80, 48], "at {corner:?}");
+
+        let record = body.to_record().unwrap().0;
+        // the sides outside and in, the two ends and the rim
+        let flat = |f: &&Face| matches!(f.surface, Surface::Plane { .. });
+        assert_eq!(
+            record.faces.iter().filter(flat).count(),
+            11,
+            "at {corner:?}"
+        );
+        // the ends of the arcs of radius `r` about the four axes at the height `z`
+        let ends = |z: f64, r: f64| {
+            [(8.0, 8.0), (52.0, 8.0), (8.0, 32.0), (52.0, 32.0)]
+                .into_iter()
+                .flat_map(move |(x, y): (f64, f64)| {
+                    let (dx, dy) = (r.copysign(x - 30.0), r.copysign(y - 20.0));
+                    [[x + dx, y, z], [x, y + dy, z]]
+                })
+                .map(at)
+        };
+        let order = body.own_order();
+        let edges: Vec<usize> = (0..record.edges.len()).collect();
+        // outside and in the cavity: the top round's radius, the uprights' and the end's height;
+        // all within the body's tolerance, a tenth of the cavity's round
+        for (r, upright, end) in [(wall + over, 8.0, 25.0), (over, 5.0, 22.0)] {
+            for (z, arc) in [(0.0, upright), (end - r, upright), (end, upright - r)] {
+                for p in ends(z, arc) {
+                    let there = |v: &&Vertex| dist(v.point, p) < 1e-5;
+                    let found = record.vertices.iter().filter(there).count();
+                    assert_eq!(found, 1, "at {corner:?}: corners at {p:?}");
+                }
+            }
+            // the quarter arcs between the rounds, halfway: `e` in from the side and the end
+            let e = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            for p in ends(end - e, upright - e) {
+                let near = body.closest_to_point(&order, &[], &edges, p).unwrap();
+                let off = near.unwrap().distance;
+                assert!(off < 1e-5, "at {corner:?}: an arc {off} from {p:?}");
+            }
+        }
+
+        let want = block_rounded_round_its_top(size, 8.0, wall + over)
+            - block_rounded_round_its_top([54.0, 34.0, 22.0], 5.0, over);
+        // the accuracy the volume is measured to
+        let got = body.volume(1e-8).unwrap();
+        assert!(rel(got, want) < 1e-8, "at {corner:?}: {got}, want {want}");
+    }
+}
+
 /// A loft through five elliptical sections, as an imported fuselage skin is often held: one
 /// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
 /// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
