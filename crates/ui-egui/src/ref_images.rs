@@ -29,6 +29,9 @@ struct Cached {
     /// otherwise (another open document's, or one saved before orientations were).
     orientation: u8,
     decoded: Option<Decoded>,
+    /// Decode error waiting to be reported once to the user via [`report_decode_errors`].
+    error: Option<String>,
+    reported: bool,
 }
 
 thread_local! {
@@ -60,13 +63,51 @@ struct CachedCover {
     cover: Cover,
 }
 
+/// Matches `image::Limits::default()` so every canvas, review picture, shader texture, and
+/// background accepted on `main` keeps opening while oversized images fail before decoding.
+pub(crate) const MAX_IMAGE_ALLOC: u64 = 512 << 20;
+
+fn bounded_decoder<'a>(bytes: &'a [u8], allowed: &[image::ImageFormat]) -> Result<impl image::ImageDecoder + 'a, String> {
+    use image::ImageDecoder as _;
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    if !allowed.contains(&format) {
+        return Err(format!("unsupported image format: {format:?}"));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("the picture has no pixels ({w} x {h})"));
+    }
+    if decoder.total_bytes() > MAX_IMAGE_ALLOC {
+        return Err(format!("the picture is too large ({w} x {h} pixels)"));
+    }
+    Ok(decoder)
+}
+
+/// Decode an image only after verifying its format allowlist, header dimensions, and
+/// `image::Limits` allocation cap.
+pub(crate) fn decode_bounded(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    image::DynamicImage::from_decoder(bounded_decoder(bytes, allowed)?).map_err(|e| e.to_string())
+}
+
+/// [`decode_bounded`] followed by EXIF upright orientation.
+pub(crate) fn decode_bounded_upright(bytes: &[u8], allowed: &[image::ImageFormat]) -> Result<image::DynamicImage, String> {
+    solidcraft_engine::render::image_orientation::upright(bounded_decoder(bytes, allowed)?).map(|(img, _)| img).map_err(|e| e.to_string())
+}
+
 // Codec features are unified across crates. Enabling bounded HDR preparation must
 // not route HDR through this synchronous whole-image canvas decoder.
+pub(crate) fn decode_reference_checked(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    decode_bounded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg])
+}
+
+#[cfg(test)]
 fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
-    match image::guess_format(bytes).ok()? {
-        image::ImageFormat::Png | image::ImageFormat::Jpeg => image::load_from_memory(bytes).ok(),
-        _ => None,
-    }
+    decode_reference_checked(bytes).ok()
 }
 
 /// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
@@ -79,19 +120,46 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
         {
             return cached.decoded.clone();
         }
-        let d = decode_reference(c.bytes()).map(|mut i| {
-            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-            let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-            let rgba = i.to_rgba8();
-            let v = VERSION.with(|v| {
-                v.set(v.get() + 1);
-                v.get()
-            });
-            (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
-        });
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
+        let (d, error) = match decode_reference_checked(c.bytes()) {
+            Ok(mut i) => {
+                solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+                let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
+                let rgba = i.to_rgba8();
+                let v = VERSION.with(|v| {
+                    v.set(v.get() + 1);
+                    v.get()
+                });
+                (Some((v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))), None)
+            }
+            Err(e) => {
+                let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
+                (None, Some(format!("{label} can't be shown: {e}")))
+            }
+        };
+        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone(), error, reported: false });
         d
     })
+}
+
+/// Push any newly cached canvas decode failures to the user-visible message log once each.
+pub(crate) fn report_decode_errors(app: &mut SolveApp) {
+    let errors: Vec<String> = PIXELS.with(|m| {
+        let mut m = m.borrow_mut();
+        m.values_mut()
+            .filter_map(|cached| {
+                if cached.reported {
+                    return None;
+                }
+                let err = cached.error.clone()?;
+                cached.reported = true;
+                Some(err)
+            })
+            .collect()
+    });
+    let now = crate::now_ms();
+    for err in errors {
+        app.messages.push(&err, true, now);
+    }
 }
 
 fn forget_removed(app: &SolveApp) {
@@ -138,6 +206,11 @@ fn faces_hidden(app: &SolveApp, body: &str) -> bool {
     crate::viewport::body_style(app, body) == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index()
 }
 
+/// Whether an Isolate hid parts: one on a weld hides beads alone (W64).
+fn parts_isolated(app: &SolveApp) -> bool {
+    app.session.visibility.before_isolate.as_ref().is_some_and(|before| !before.only_welds)
+}
+
 /// Canvas `c` is drawn at its first placement (used by unit tests for root bodies/canvases).
 #[cfg(test)]
 fn drawn(app: &SolveApp, c: &Canvas) -> bool {
@@ -145,7 +218,7 @@ fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     if !c.visible || app.session.doc.canvas_rolled_back(c) {
         return false;
     }
-    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let isolated = parts_isolated(app) && app.preferences.isolate_others == IsolateShow::Hidden;
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
     edited
         || match face_body(app, c) {
@@ -193,6 +266,10 @@ fn face_body(app: &SolveApp, c: &Canvas) -> Option<String> {
 /// there is (`cover`), hides with its body, and is not drawn where its body is in Wireframe, which draws no faces.
 /// A picture on any other plane is a reference and stays. The one being edited stays in sight.
 fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
+    placed_canvases_filtered(app, false)
+}
+
+fn placed_canvases_filtered(app: &SolveApp, decals_only: bool) -> Vec<(&Canvas, solidcraft_engine::doc::canvas::CanvasCorners, Cover)> {
     use solidcraft_engine::doc::{WorldNames, apply_point, is_identity};
     use solidcraft_engine::schema::view_navigation::IsolateShow;
 
@@ -204,7 +281,7 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
     let state = app.session.model.state();
     let placed = app.session.placed_document();
     let placements = placed.placements();
-    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let isolated = !decals_only && parts_isolated(app) && app.preferences.isolate_others == IsolateShow::Hidden;
     let world_names = std::cell::OnceCell::new();
     let names = || world_names.get_or_init(|| WorldNames::new(&placed, &state));
     let owned: Option<Vec<(u64, String)>> =
@@ -217,18 +294,26 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         }
         // An anchored canvas follows its sketch's points in the sketch's component frame.
         let Ok((owner, local)) = doc.canvas_local_corners(&vals, c, &state) else { continue };
-        let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
+        let edited = !decals_only && app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
         let face_own = face_body(app, c);
         // On the face itself, not on a plane offset from it, the picture is part of the body's look.
         let decal = face_own.is_some() && c.on_face();
-        if decal && !edited && face_own.as_deref().is_some_and(|body| faces_hidden(app, body)) {
+        if decals_only && !decal {
+            continue;
+        }
+        if decal && !decals_only && !edited && face_own.as_deref().is_some_and(|body| faces_hidden(app, body)) {
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
         // edit stays in sight. So does one whose points are being picked (Calibrate and
-        // Straighten): they can lie outside the face (#30270).
+        // Straighten): they can lie outside the face (#30270). One set to show whole is not cut either
+        // (#28785), except in Render, whose finished image shows only the part on the face.
         let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
-        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        let shown =
+            if decal && !picking && (decals_only || !c.whole) { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        if decals_only && shown.as_ref().is_some_and(|region| region.is_empty()) {
+            continue;
+        }
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -264,6 +349,32 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         }
     }
     out
+}
+
+/// The visible face-attached decals as GPU quads, for the Render workspace live preview.
+/// Reference canvases (not directly on a face) and trace overlays are left out.
+pub fn decal_gpu_images(app: &SolveApp) -> Vec<GpuImage> {
+    forget_removed(app);
+    placed_canvases_filtered(app, true)
+        .into_iter()
+        .filter(|(c, _, _)| c.opacity > 0.0)
+        .filter_map(|(c, corners, region)| {
+            let (version, size, rgba) = pixels(c)?;
+            let region = placed_cover(corners, &region);
+            let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
+            Some(GpuImage {
+                id: gpu_key(c.id),
+                version,
+                size,
+                rgba,
+                corners,
+                opacity: c.opacity.clamp(0.0, 1.0) as f32,
+                region,
+                moved_by: Vec::new(),
+                tiled: false,
+            })
+        })
+        .collect()
 }
 
 /// The visible canvases as GPU quads.
@@ -752,6 +863,40 @@ mod codec_tests {
         assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face again");
     }
 
+    /// The Canvas panel's "Show the whole picture" shows a picture past its face, and cuts it to
+    /// the face again (#28785). It stays after the panel closes, and a picture on a plane, which
+    /// always shows whole, does not offer it.
+    #[test]
+    fn a_picture_on_a_face_shows_whole_when_asked() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 100, "name": "Decal"})).unwrap();
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "name": "Reference"})).unwrap();
+        let ids: Vec<_> = h.app.session.doc.canvases.iter().map(|c| c.id).collect();
+        let cut = |h: &crate::scenario::Harness| super::gpu_images(&h.app)[0].region.is_some();
+        assert!(cut(&h), "cut to the face to start with");
+        let undo = h.app.session.undo.len();
+        for (whole, steps) in [(true, 1), (false, 2)] {
+            h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, ids[0], false));
+            h.frames(3);
+            h.step(&json!({"widget": "Show the whole picture"})).unwrap();
+            h.app.tree.canvas_panel = None;
+            h.frames(2);
+            assert_eq!((h.app.session.doc.canvases[0].whole, cut(&h)), (whole, !whole));
+            assert_eq!(h.app.session.undo.len(), undo + steps, "one undo step each");
+        }
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, ids[1], false));
+        h.frames(3);
+        assert!(h.widget("Flip").is_some() && h.widget("Show the whole picture").is_none(), "a picture on a plane has no such row");
+    }
+
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,
     /// which draws no faces. A canvas on an origin plane, or on a plane offset from a face, is a
     /// reference and stays in both.
@@ -931,5 +1076,92 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
+    }
+
+    #[test]
+    fn bounded_ui_decoders_enforce_header_pixel_caps_and_format_allowlists() {
+        let encode = |fmt: image::ImageFormat| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(2, 2).write_to(&mut buf, fmt).unwrap();
+            buf.into_inner()
+        };
+        let png = encode(image::ImageFormat::Png);
+        let webp = encode(image::ImageFormat::WebP);
+        let bmp = encode(image::ImageFormat::Bmp);
+        let tiff = encode(image::ImageFormat::Tiff);
+        let hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x00\x00\x00\x00";
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        };
+        let png_with_header = |w: u32, h: u32, bit_depth: u8, color_type: u8| -> Vec<u8> {
+            let mut out = png.clone();
+            out[16..20].copy_from_slice(&w.to_be_bytes());
+            out[20..24].copy_from_slice(&h.to_be_bytes());
+            out[24] = bit_depth;
+            out[25] = color_type;
+            let crc = crc32(&out[12..29]);
+            out[29..33].copy_from_slice(&crc.to_be_bytes());
+            out
+        };
+        let bomb_dim = png_with_header(20_000, 20_000, 8, 6);
+
+        // 20,000 x 20,000 RGBA (~1.6 GB) hits the 512 MiB allocation limit (not CRC errors), and HDR hits format allowlist.
+        for (bad, must_contain) in [(&bomb_dim[..], "the picture is too large (20000 x 20000 pixels)"), (&hdr[..], "unsupported image format")] {
+            let ref_err = super::decode_reference_checked(bad).unwrap_err();
+            let thumb_err = crate::review_pins::decode_review_thumb_checked(bad).unwrap_err();
+            let mips_err = crate::plugin_shaders::mips(bad, 64).unwrap_err();
+            let bg_err = crate::gpu::decode_background(bad, 64).unwrap_err();
+            for err in [ref_err, thumb_err, mips_err, bg_err] {
+                assert!(err.to_ascii_lowercase().contains(must_contain) && !err.contains("CRC"), "{err}");
+            }
+        }
+
+        // A solid-colour A0 300 dpi grey scan (9933 x 14043, ~139 MB L8) stays within 512 MiB and decodes.
+        let mut scan = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(image::GrayImage::new(9_933, 14_043)).write_to(&mut scan, image::ImageFormat::Png).unwrap();
+        let decoded_scan = super::decode_reference_checked(scan.get_ref()).unwrap();
+        assert_eq!((decoded_scan.width(), decoded_scan.height()), (9_933, 14_043));
+
+        // Canvas decode failures are reported once to app.messages instead of being hidden silently.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", serde_json::json!({"path": crate::scenario::image_file(&png)})).unwrap();
+        let mut oversized = h.app.session.doc.canvases[0].clone();
+        oversized.name = "Front".into();
+        oversized.data = bomb_dim.clone().into();
+        h.app.messages.clear();
+        assert!(super::pixels(&oversized).is_none());
+        super::report_decode_errors(&mut h.app);
+        super::report_decode_errors(&mut h.app);
+        let reported: Vec<_> = h.app.messages.iter().filter(|m| m.error && m.text.contains("Front")).collect();
+        assert_eq!(reported.len(), 1, "decode error must be surfaced once: {reported:?}");
+        assert_eq!(reported[0].text, "Canvas 'Front' can't be shown: the picture is too large (20000 x 20000 pixels)");
+
+        // Valid 2x2 PNG succeeds on all 4 decoders.
+        assert_eq!(super::decode_reference(&png).unwrap().width(), 2);
+        assert_eq!(crate::review_pins::decode_review_thumb(&png).unwrap().width(), 2);
+        assert_eq!(crate::plugin_shaders::mips(&png, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&png, 64).unwrap().resolution(), [2, 2]);
+
+        // WebP allowed in plugin_shaders and background, rejected in ref_images and review_pins.
+        assert!(super::decode_reference(&webp).is_none());
+        assert!(crate::review_pins::decode_review_thumb(&webp).is_none());
+        assert_eq!(crate::plugin_shaders::mips(&webp, 64).unwrap()[0].0, [2, 2]);
+        assert_eq!(crate::gpu::decode_background(&webp, 64).unwrap().resolution(), [2, 2]);
+
+        // BMP and TIFF allowed in background (matching Preferences picker), rejected elsewhere.
+        for img in [&bmp[..], &tiff[..]] {
+            assert!(super::decode_reference(img).is_none());
+            assert!(crate::review_pins::decode_review_thumb(img).is_none());
+            assert!(crate::plugin_shaders::mips(img, 64).is_err());
+            assert_eq!(crate::gpu::decode_background(img, 64).unwrap().resolution(), [2, 2]);
+        }
     }
 }

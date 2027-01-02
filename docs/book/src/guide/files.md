@@ -98,7 +98,15 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+drive and dynamics, with a warning. The reply's `joint_settings` lists what became of each number saved on
+each joint: its saved value and unit, the value written, where it came from (the joint's dynamics, its limits, or
+a motion link) and the attributes that hold it, or that it was left out and why (an effort limit is written
+only with a position drive). `motion.simulate` replies the same list for its run, with each number applied,
+only warned about, left for an export, or not used, so the two can be compared joint by joint. Both give the
+occurrences each joint connects, the axis a growing value turns or slides about in the world, and the
+collision shapes. "Written" says nothing of how a simulator uses a value. `read_back: true` reads the written file
+again with SolidCraft's own reader and says of each attribute whether the file holds the same number, another
+or none, and whether the joint has its two sides the same way round; it runs no simulator. With bodies chosen, a placement that is not rigid, or copies of a
 flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -143,6 +151,10 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+With the PMI included, STEP options shows before the export how many datums, tolerances and dimensions
+the file will hold, and lists each item it will leave out with the reason. To ask the same from a script,
+call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers without writing a file.
+
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
@@ -151,6 +163,11 @@ To send one sketch without the bodies, right-click it in the **Browser** and cho
 Each sketch is one named set of curves where the design has it, and a design with no bodies exports
 too. Construction curves are left out. The details are in
 [`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
+
+A STEP file also says which unit its lengths are in, and SolidCraft writes millimetres, whatever units
+the design shows. When the receiver asks for another, choose centimetres, metres, inches or feet as the
+length unit in the same STEP options, or pass `"units": "in"` (`mm`, `cm`, `m`, `in` or `ft`) to
+`file.export_step`. The model keeps its size.
 
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
@@ -185,9 +202,10 @@ for projection and tolerance settings.
 Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file's bodies as a base feature, and
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
-when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
-warning says why, naming every feature type that is not rebuilt (Preferences ›
-General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
+when one cannot be, its bodies come in as a base feature with its sketches beside them (those
+hidden in FreeCAD start hidden; in a file saved without a window, only those of them that another
+object was built from), and a warning says why, naming every feature type that is not
+rebuilt (Preferences › General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
 object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
 solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
 left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
@@ -214,6 +232,9 @@ made from a vendor STEP often holds the solids' own edges a second time) comes i
 when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
 warning naming how many, rather than the whole file being refused. A file that still fails is
 refused with the errors named.
+
+A storey or a building in a FreeCAD file repeats the shapes of the walls, slabs and windows it holds.
+Each of them comes in once, and one that FreeCAD hides stays out.
 
 A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
 cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
@@ -258,6 +279,12 @@ sub-assemblies become nested components, and a part used several times is one co
 occurrence for each place. The imported assembly is rigid: moving its component moves everything,
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
+
+To look inside assemblies by pulling their parts aside, turn on Preferences › Design › **Open
+assemblies with their parts unlocked**. An assembly you open then starts in
+[Assemble mode](assemblies.md) with nothing holding its parts: drag a part or a sub-assembly, and
+press **Ctrl+Z** to put it back. **Finish Assemble** goes back to modelling. It is off by default,
+and a file you insert into a design still comes in locked.
 
 Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
 on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
@@ -320,6 +347,25 @@ panel, and under **Export** in the right-click menu of a body) open the same dia
 the selected bodies as STL, 3MF or 3MF with face tags (below) to a file you name, and you can change
 the format there.
 
+**Quality** sets how closely the mesh follows curved faces. **Standard**, **Fine** and **Finest**
+follow each body's size. **Custom** shows two more rows: **Tolerance**, the farthest the mesh may
+lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
+**Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
+thin triangles. SolidCraft keeps the choices for the next time.
+
+**Threads in the file.** Threads you leave cosmetic keep a design light, but a cosmetic thread
+prints as a plain cylinder. For a design that has cosmetic threads or cosmetic tapped holes, this
+dialog, Send to Slicer and Send to App have a **Threads** row: **As in the design**, or **Modeled in
+the file**, which cuts them in the exported copy only and leaves the design as it is. **Clearance**
+then moves each thread away from its material by that much per side, so that a printed bolt turns in
+a printed nut; what fits depends on your printer and filament, so print a small test first. A taper
+pipe thread, a thread too shallow for the clearance and a tapped hole are cut at their own size. The
+message after the export is about all the threads of the design, also those on bodies you left out
+of the file, and names each one that went in otherwise than you asked. Both choices are
+kept for the next file. Scripts and agents give the same choice as `model_threads` (`"all"`, or a
+list of feature names) and `thread_clearance` (mm per side) to `file.export`, `file.save_mesh`,
+`file.send_to_slicer`, `file.send_to_app` and `file.open_in_easyprint`.
+
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
 them in `skipped`, with the reason for each in `warnings`. If no body can be meshed, the export
@@ -377,6 +423,17 @@ print faces.
 Scripts and agents can write the same laid-down copies to an STL or 3MF file without a slicer:
 `file.export_stl`, `file.export_3mf`, `file.export` and `file.save_mesh` take
 `lay_on_print_faces: true`, and the reply names the bodies that were laid on their print face.
+
+Laid on their print faces that way, several bodies all end up over the origin. To print them
+together from one file, tick **Lay out side by side** in the **Save As Mesh** window (or give the
+same commands `side_by_side: true`): the file then holds the parts in rows, 5 mm apart, each
+standing on the bed and on its print face if it has one. They stay in the design where they are. In a
+3MF written with `objects: component`, the bodies of one component are one object and move together:
+they keep their places to each other, so they need not be 5 mm apart or each touch the bed. Such an
+object is turned onto a print face only when exactly one of its bodies has one, so look at how it
+stands in the slicer. The status line, or the command's reply, says how much room the parts take together, so you can tell
+whether they fit your bed.
+
 Known limitation: after a shell of a body that is already shelled, no face of that body can be
 marked, as no sketch can be attached to one either; this needs kernel work in solidcore.
 
@@ -486,6 +543,16 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.
 
+Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
+the selected mesh. The reply names the source in its component, its triangle count and
+whether it is closed. The `repair` section shows what **Repair mesh first** would do.
+For example, `repair.triangles_added` counts estimated triangles filling holes.
+`repair.open_edges` and `repair.crowded_edges` count edges still meeting one or more
+than two triangles respectively. A sheet can stay open. When a pinched edge is found,
+`repair.first_pinched_edge` gives both endpoints in the owning component's coordinates
+in mm. A closed result alone does not prove that the shape is unchanged or that conversion
+will succeed. The check discards the trial mesh and leaves the timeline unchanged.
+
 **Replace source mesh** is on by default: the solid takes the mesh body's place and name. Untick
 it (`replace_source: false`) to keep the mesh and add the solid beside it as `<mesh> Solid`, where
 the mesh shows: a placement of the mesh is built into the new solid.
@@ -554,7 +621,8 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
+a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
@@ -808,8 +876,8 @@ flat faces; `file.export` and `file.save_mesh` take `flat_faces: compact`.
 
 ## Default folders
 
-**Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
-default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
+**Preferences → Design → Folders** sets where the save and insert dialogs open. The settings are
+empty by default. An empty setting keeps the old behaviour: the dialog opens in the folder you used last, or
 in the folder of the open design.
 
 - **Designs folder**: **Save** and **Save As** open here for a design that has never been saved.
@@ -817,11 +885,15 @@ in the folder of the open design.
 - **Exports folder**: **File → Export**, **Save As Mesh**, drawings and the other files SolidCraft
   saves open here. When you choose another folder in one of these dialogs, the next one opens in
   that folder until you quit or change the setting.
+- **Insert Design folder**, **Insert STEP folder** and **Insert Mesh folder**: the file window of that
+  command always opens here, for example in your own library of parts. You can still go anywhere else
+  in it.
 
 Type a folder or choose one with **Browse…**. **Clear** empties the setting. A folder that no longer
 exists is ignored, and the dialog opens in the folder you used last. The web app saves through the
 browser, so it has no folder settings. The control channel sets them with
-`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
+`ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`, and the
+others as `insert_design_folder`, `insert_step_folder` and `insert_mesh_folder`.
 
 When **Save As** can't write to the folder you chose, the message names another one to try: your
 Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
@@ -1040,10 +1112,12 @@ stay in the browser's private storage in every browser. Exports such as STEP and
 downloaded.
 
 By default, closing or reloading the tab while a design has unsaved changes shows your browser's
-own "Leave site?" box. To keep your work instead, turn on **Preferences → General → Saving →
-Keep unsaved work in this browser**. SolidCraft then keeps a copy of each open design's unsaved
-changes in this browser's private storage, updated about a second after each change and again
-when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
+own "Leave site?" box. SolidCraft also keeps one backup of the design you are working on, written
+about a second after you pause, and offers it on your next visit. After a large design's backup, or
+one the browser refused, it waits up to 30 seconds before it starts the next. To keep every open
+design instead, turn on **Preferences → General → Saving → Keep unsaved work in this browser**.
+SolidCraft then keeps a copy of each open design's unsaved changes in this browser's private
+storage, updated about a second after each change and again when the tab is hidden. Turning it on alone doesn't skip the box: it is skipped only when **Still
 ask when the tab closes** is also off and every kept copy is current. A change made in the last
 moment before closing can still bring the box up while its copy is written. On your next visit,
 SolidCraft asks **Restore unsaved design: <name>, changed <time>?** (one window lists them all when
@@ -1063,8 +1137,13 @@ starts at 0.5. The same window flips the image and, unless the canvas follows a 
 its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
 and choose **Unlock**.
 
+**To see all of an image that is larger than its face**, tick **Show the whole picture** in the same
+window. Without it, an image on a face shows only on that face.
+
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Modify › Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.
@@ -1120,6 +1199,14 @@ is saved normally.
 Programmatic callers can supply separate tolerances through the additive `regions`
 input to `canvas.to_sketch`. Independent adjustment in the interactive card is
 reserved for a future optional extension; it is not available in this version.
+
+### Lines, arcs and circles
+
+With **Lines, arcs and circles** on, the trace is a light sketch of the shapes the picture
+was drawn with: straight sides that meet in sharp corners, arcs that run smoothly into them,
+and a circle for a round hole. A free curve still becomes splines, as few as it takes to
+stay within about a pixel. The switch is off at first; then every curve and rounded corner
+is a chain of splines. The sizes are read from the picture, so check the ones that matter.
 
 ### Resolution and preview load
 

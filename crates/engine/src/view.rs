@@ -11,7 +11,7 @@ use solidcraft_color::{AnalysisColors, KernelKindColors};
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
+use solidcraft_viewport::{AnalysisMode, Camera, Cone, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh, Turn};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
 pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
@@ -1203,6 +1203,8 @@ impl<'a> SketchPointVisibility<'a> {
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
+        // A lead-in round's helper points lie off it, beside and at the corner it rounds.
+        hidden.extend(sk.lead_in_own_points().into_iter().filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
         // uses them: the trimmed-away end of a projected edge is not there to snap to.
         let sources = sk.cut_sources();
@@ -1493,6 +1495,13 @@ pub fn face_turn(body: &solidcraft_kernel::Body, face: usize) -> Option<Turn> {
     Some(Turn { at, along: *along, sphere: false })
 }
 
+/// The cones faces of `body` lie on, by face, for their outlines: a cone seen from nearer its axis
+/// than its side is nowhere turns away from the eye, so it has none there (#1468).
+pub fn face_cones(body: &solidcraft_kernel::Body) -> Vec<(u32, Cone)> {
+    let cones = solidcraft_kernel::face_cones(body).into_iter();
+    cones.filter_map(|(f, axis, half_angle)| Some((u32::try_from(f).ok()?, Cone { along: *axis, half_angle }))).collect()
+}
+
 /// The turn axes of a body's brushed faces, for a body with finish `finish` and faces with looks
 /// of their own `face_colors`.
 fn brushed_turns(
@@ -1725,6 +1734,10 @@ fn build_scene(
         let shown = if preview.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
         let selected = selected_occurrences.contains(&body.name) || selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = picture_mesh(body)?;
+        // A weld's bead (no feature makes one) is one skin, with lines across it and none along it.
+        // shortcut: made again for each picture, keep it with the bead if long animations get slow
+        let skin = s.weld_of_body(&body.name).is_some().then(|| Arc::new(solidcraft_doc::weld_contact::bead_mesh(&mesh, true)));
+        let shown_mesh = skin.as_ref().unwrap_or(&mesh);
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1739,8 +1752,15 @@ fn build_scene(
         } else {
             s.doc.body_color(body).map_or(p.body, |[r, g, b]| Rgb(to8(r), to8(g), to8(b)))
         };
+        // Weld Check: a weld's bead in its grade's colour, whatever else colours the view.
+        let checked = if selected { None } else { s.weld_bead_grade(&body.name) };
+        let color = checked.map_or(color, |grade| {
+            let [r, g, b] = grade.colour(&p.analysis).map(to8);
+            Rgb(r, g, b)
+        });
         let mut all_faces_opaque: Option<bool> = None;
-        let face_colors = if selected {
+        let mut face_opacity = Vec::new();
+        let face_colors = if selected || checked.is_some() {
             Vec::new()
         } else if s.surface_types {
             // Surface Types: each face in its kind's colour, whatever look the design gives it.
@@ -1760,6 +1780,7 @@ fn build_scene(
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
+                face_opacity.push((f as u32, l.opacity as f32));
             }
             all_faces_opaque = Some(opaque);
             out
@@ -1783,15 +1804,17 @@ fn build_scene(
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
         let (drawn_mesh, values) = match thickness {
             Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
-            None => (Arc::clone(&mesh), None),
+            None => (Arc::clone(shown_mesh), None),
         };
         let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
             mesh: drawn_mesh,
             color,
             face_colors,
+            face_opacity,
             finish,
             turns,
+            cones: face_cones(&body.body),
             opacity,
             shown,
             closed: body.is_closed(),
@@ -1811,9 +1834,9 @@ fn build_scene(
         }
         // Drawn solid, the body hides the edges behind it, which the pictures leave out.
         let solid = body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH && (selected || all_faces_opaque != Some(false));
-        let sides = if solid { cad_geom::edge_sides::edge_sides(&mesh) } else { Vec::new() };
-        for (i, e) in mesh.edges.iter().enumerate() {
-            if !mesh.shaded_edge_visible(i) {
+        let sides = if solid { cad_geom::edge_sides::edge_sides(shown_mesh) } else { Vec::new() };
+        for (i, e) in shown_mesh.edges.iter().enumerate() {
+            if !shown_mesh.shaded_edge_visible(i) {
                 continue;
             }
             sc.lines.push(SceneLine {
@@ -2251,18 +2274,26 @@ pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
 }
 
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
-    let v = &s.visibility;
+    let open = sketch_open(s, id);
+    // Asked first: it is known for the whole design, and settles nearly every sketch of a finished
+    // one. Finding a sketch's placement searches the features, and the view asks in every frame.
+    if !open && !sketch_drawn_unless_hidden(s, id) {
+        return false;
+    }
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if sketch_open(s, id) {
+    if open {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || s.sketch_hidden(id, path) {
-        return false;
-    }
+    !placement_hidden && !s.sketch_hidden(id, path)
+}
+
+/// Is a sketch drawn where nothing hides it: shown on its own, used by no feature, or just before
+/// the history marker?
+pub(crate) fn sketch_drawn_unless_hidden(s: &Session, id: u64) -> bool {
     if s.doc
         .marker
         .and_then(|position| position.checked_sub(1))
@@ -2271,7 +2302,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     {
         return true;
     }
-    v.shown_sketches.contains(&id) || !sketch_consumed(s, id)
+    s.visibility.shown_sketches.contains(&id) || !sketch_consumed(s, id)
 }
 
 /// Is a sketch used by a later feature? A sheet metal base or contour flange, or a perforation's
@@ -2583,6 +2614,44 @@ mod tests {
         assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
     }
 
+    /// A picture shows a weld's bead as the view does: lines at its toes and across it, none along
+    /// it between the strips its convex face is built of.
+    #[test]
+    fn a_convex_nozzle_bead_is_pictured_without_lines_along_its_face() {
+        let mut s = Session::default();
+        // a nozzle 40 across along X at Z 60, on a shell 200 across round Z
+        for cylinder in [
+            json!({"base": [0, 0, 0], "diameter": 200, "height": 120, "axis": [0, 0, 1], "operation": "new_body", "body_name": "Sh"}),
+            json!({"base": [0, 0, -1], "diameter": 190, "height": 122, "axis": [0, 0, 1], "operation": "cut", "targets": ["Sh"]}),
+            json!({"base": [50, 0, 60], "diameter": 40, "height": 80, "axis": [1, 0, 0], "operation": "cut", "targets": ["Sh"]}),
+            json!({"base": [75, 0, 60], "diameter": 40, "height": 65, "axis": [1, 0, 0], "operation": "new_body", "body_name": "Noz"}),
+            json!({"base": [74, 0, 60], "diameter": 32, "height": 67, "axis": [1, 0, 0], "operation": "cut", "targets": ["Noz"]}),
+        ] {
+            s.execute("solid.cylinder", &cylinder).unwrap();
+        }
+        let picks = json!({"line": [{"edge": [98.6531127, -16.3573639, 48.4918878], "body": "Sh", "index": 3}]});
+        s.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 3, "h": 1}, "face": "convex", "picks": picks})).unwrap();
+        // Of a line in the bead's face, clear of both parts: whether it runs round the nozzle. The
+        // first line beside a toe is 0.42 mm off its part, a toe and the root lie on theirs.
+        let along = |line: &[Vec3]| {
+            let (p, q) = (line[line.len() / 2 - 1], line[line.len() / 2]);
+            let from_nozzle = Vec3::new(0.0, q.y, q.z - 60.0);
+            if from_nozzle.len() < 20.1 || Vec3::new(q.x, q.y, 0.0).len() < 100.1 {
+                return None;
+            }
+            Some(Vec3::X.cross(from_nozzle).normalized()?.dot((q - p).normalized()?).abs() > 0.5)
+        };
+        let drawn = s.drawn_world_state().unwrap();
+        let bead = drawn.bodies.last().unwrap();
+        assert!(s.weld_of_body(&bead.name).is_some(), "{} is no bead", bead.name);
+        assert!(bead.mesh().edges.iter().any(|e| along(e) == Some(true)), "the bead has no strips: this test shows nothing");
+        let bare = Guides { grid: false, axes: false, viewport_height_px: 0, ladder: GridLadder::DEFAULT };
+        let lines = scene_with_guides(&s, &home_camera(&s).unwrap(), &[], bare).unwrap().lines;
+        let pictured: Vec<bool> = lines.iter().filter_map(|l| along(&l.points)).collect();
+        assert!(pictured.contains(&false), "the lines across the bead are drawn");
+        assert_eq!(pictured.iter().filter(|along| **along).count(), 0, "lines along the bead's face");
+    }
+
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut
     /// through by the grid), each on its own; the body's own lines stay.
     #[test]
@@ -2793,6 +2862,52 @@ mod tests {
         assert!(cube.is_empty(), "a box has no turned face: {cube:?}");
     }
 
+    /// #1468: a picture's conical faces carry their cones, with a finish or without, moved with
+    /// their body; no other face does.
+    #[test]
+    fn a_pictures_conical_faces_have_their_cones() {
+        let mut s = Session::default();
+        s.execute(
+            "solid.cone",
+            &json!({"base": [60, 0, 0], "axis": [1, 0, 0], "diameter": 60, "top_diameter": 0, "height": 30, "body_name": "Tip", "operation": "new"}),
+        )
+        .unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 20, "height": 5, "body_name": "Disc", "operation": "new"})).unwrap();
+        s.execute("solid.sphere", &json!({"diameter": 20, "center": [0, 60, 0], "body_name": "Ball", "operation": "new"})).unwrap();
+        for finish in [false, true] {
+            if finish {
+                s.execute("appearance.assign", &json!({"bodies": ["Tip"], "appearance": "Steel - Satin PBR"})).unwrap();
+            }
+            let cam = home_camera(&s).unwrap();
+            let cones: Vec<_> = scene(&s, &cam).unwrap().meshes.iter().map(|m| m.cones.clone()).collect();
+            let [tip, disc, ball] = cones.try_into().unwrap();
+            assert!(disc.is_empty() && ball.is_empty(), "{disc:?} {ball:?}");
+            let [(_, cone)] = tip[..] else { panic!("one conical face: {tip:?}") };
+            assert!(cone.along.x.abs() > 1.0 - 1e-9, "{cone:?}");
+            assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-9, "{cone:?}");
+        }
+    }
+
+    /// #1468: the cones of a placed part are read from the part, its axes turned: asking moves no
+    /// record of the placed body, with a cone or without. Here x goes to y, y to -x.
+    #[test]
+    fn a_placed_bodys_cones_are_read_without_moving_its_record() {
+        use solidcraft_kernel as kernel;
+        let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 5.0, 0.0, 1.0]];
+        let cube = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tip = kernel::revolve_about_axis(Vec3::ZERO, Vec3::X, &[[0.0, 0.0], [30.0, 0.0], [0.0, 30.0]]).pop().unwrap();
+        for (body, cones) in [(cube, 0), (tip, 1)] {
+            let placed = kernel::transform_matrix(&body, turned).unwrap();
+            let found = face_cones(&placed);
+            assert!(!placed.lazy_move_made(), "asking moved the record");
+            assert_eq!(found.len(), cones);
+            for (_, cone) in found {
+                assert!(cone.along.y.abs() > 1.0 - 1e-12, "{cone:?}");
+                assert!((cone.half_angle - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{cone:?}");
+            }
+        }
+    }
+
     /// The CPU rasterizer (the last tier of headless pictures, `SOLIDCRAFT_GPU=cpu` or no adapter
     /// under `auto`): curved surfaces get a dark silhouette line where they turn away.
     #[test]
@@ -2962,6 +3077,72 @@ mod tests {
             assert!(!preview.shown_sketches.contains(&sketch), "{} leaves the sketch hidden after the run", command.0);
             assert!(sketch_shown(&s, sketch), "the live session is unchanged");
         }
+    }
+
+    /// A design with a free and a used sketch at the root, in `Outer`, and in `Inner` inside it.
+    /// Returns the sketches, each free one before the used one, and the paths of the two parts.
+    fn sketches_in_nested_parts() -> (Session, [u64; 6], [Vec<u64>; 2]) {
+        let mut s = Session::default();
+        let mut sketches = Vec::new();
+        for part in [None, Some("Outer"), Some("Inner")] {
+            if let Some(name) = part {
+                s.execute("component.create", &json!({"name": name})).unwrap();
+            }
+            for used in [false, true] {
+                let id = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+                s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+                s.execute("sketch.finish", &json!({})).unwrap();
+                if used {
+                    s.execute("solid.extrude", &json!({"sketch": id, "distance": 5, "operation": "new"})).unwrap();
+                }
+                sketches.push(id);
+            }
+        }
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let component = |name: &str| s.doc.components.iter().find(|c| c.name == name).unwrap().id;
+        let paths = ["Outer", "Inner"].map(|name| s.doc.first_path(component(name)));
+        (s, sketches.try_into().unwrap(), paths)
+    }
+
+    #[test]
+    fn a_sketch_shows_by_its_own_eye_its_parts_and_whether_a_feature_uses_it() {
+        let (mut s, sketches, [outer, inner]) = sketches_in_nested_parts();
+        assert_eq!((outer.len(), inner.len()), (1, 2), "Inner is placed in Outer");
+        let [free, used, outer_free, _, inner_free, inner_used] = sketches;
+        let shown = |s: &Session| sketches.into_iter().filter(|id| sketch_shown(s, *id)).collect::<Vec<_>>();
+        let eye = |s: &mut Session, what: serde_json::Value, visible: bool| {
+            let mut params = what;
+            params["visible"] = json!(visible);
+            s.execute("browser.visibility", &params).unwrap();
+        };
+        assert_eq!(shown(&s), [free, outer_free, inner_free], "nothing hidden");
+        eye(&mut s, json!({"paths": [inner]}), false);
+        assert_eq!(shown(&s), [free, outer_free], "the nested part hidden");
+        eye(&mut s, json!({"paths": [inner]}), true);
+        eye(&mut s, json!({"paths": [outer]}), false);
+        assert_eq!(shown(&s), [free], "the part around it hidden");
+        eye(&mut s, json!({"items": [used]}), true);
+        eye(&mut s, json!({"items": [inner_used]}), true);
+        assert_eq!(shown(&s), [free, used], "used sketches shown by their eyes, one in a hidden part");
+        eye(&mut s, json!({"items": [free]}), false);
+        assert_eq!(shown(&s), [used], "a sketch hidden itself");
+        eye(&mut s, json!({"paths": [outer]}), true);
+        assert_eq!(shown(&s), [used, outer_free, inner_free, inner_used], "the parts shown again");
+        // An open sketch is drawn where it is edited, whatever is hidden and uses it.
+        eye(&mut s, json!({"items": [used]}), false);
+        s.execute("sketch.edit", &json!({"sketch": used})).unwrap();
+        assert!(sketch_shown(&s, used), "the open sketch");
+    }
+
+    /// #45915: with a part hidden, only the sketches no feature uses have their placement looked up.
+    #[test]
+    fn a_used_sketch_is_ruled_out_without_finding_its_placement() {
+        let (mut s, sketches, [outer, _]) = sketches_in_nested_parts();
+        s.execute("browser.visibility", &json!({"paths": [outer], "visible": false})).unwrap();
+        let asked = || crate::occurrences::PLACEMENTS_ASKED.with(std::cell::Cell::get);
+        let before = asked();
+        assert_eq!(sketches.iter().filter(|id| sketch_shown(&s, **id)).count(), 1);
+        assert_eq!(asked() - before, 3, "the three free sketches of six");
     }
 
     /// The viewport asks whether each sketch is used several times a frame: the features are

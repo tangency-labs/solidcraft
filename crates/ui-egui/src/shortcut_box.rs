@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 
 #[cfg(test)]
 use crate::modules::command_search::command_score;
-use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
+use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance, fold};
 pub use crate::modules::command_search::{SearchMatch as Row, score, search};
 use crate::ui_intent::{Act, Intent, Module, NodeId, Phase, ValueData};
 use crate::ui_kit::present::command_search::CommandRow;
@@ -176,14 +176,19 @@ pub(crate) fn entries(ids: Vec<String>) -> Vec<String> {
     listed
 }
 
+/// Commands that run with no values but answer only in their reply, which picking one from search
+/// shows nowhere: for scripts and agents. In the window Weld Check, the Welds folder's rows and the
+/// Weld panel's library form show what they say.
+const ANSWER_ONLY: &[&str] = &["weld.library.check", "weld.library.list", "weld.procedure.check", "weld.procedure.list", "weld.status"];
+
 /// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
 /// or starting it does something of its own (a dialog, a tool, the Render workspace's settings,
 /// the Drawing workspace's options panel, values `start` gives it). The rest exist for scripts and
-/// agents; picking one only fails with a missing value ("`name` is required"), so search leaves
-/// them out unless their exact id is typed.
+/// agents; picking one only fails with a missing value ("`name` is required") or shows nothing
+/// ([`ANSWER_ONLY`]), so search leaves them out unless their exact id is typed.
 pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool {
     crate::workspace::destination(c).is_some()
-        || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
+        || !(needs_values(c.id) || ANSWER_ONLY.contains(&c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id))
         || app.starts_its_own_way(c.id)
         || crate::drawing_workspace::can_open_options(c.id)
 }
@@ -229,20 +234,45 @@ const NEEDS_ONE_OF_SEVERAL: &[&str] = &[
 /// command without a schema yet (`schema/unconverted.txt`) counts as running without, so search
 /// keeps listing it as before.
 fn needs_values(id: &str) -> bool {
-    static NEEDING: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
-    NEEDING
-        .get_or_init(|| {
-            command_specs()
-                .into_iter()
-                .filter(|c| {
-                    c.contract
-                        .and_then(|contract| serde_json::to_value(contract.input_schema()).ok())
-                        .is_some_and(|schema| requires(&schema, &schema, 0))
-                })
-                .map(|c| c.id)
-                .collect()
+    NEEDING.get_or_init(commands_needing_values).contains(id)
+}
+
+/// What [`needs_values`] answers from, worked out once in a run.
+static NEEDING: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+
+/// The commands whose input schema requires a key. This writes out the schema of every command:
+/// tens of milliseconds, and several times that when their code is first read from disk.
+fn commands_needing_values() -> BTreeSet<&'static str> {
+    #[cfg(test)]
+    SCHEMAS_READ.with(|n| n.set(n.get() + 1));
+    command_specs()
+        .into_iter()
+        .filter(|c| {
+            c.contract.and_then(|contract| serde_json::to_value(contract.input_schema()).ok()).is_some_and(|schema| requires(&schema, &schema, 0))
         })
-        .contains(id)
+        .map(|c| c.id)
+        .collect()
+}
+
+/// Reads the commands' schemas on a thread of its own, so that search opens without a stop.
+/// Asked after every frame, it starts once. Where there is no thread to be had, and in the
+/// browser, search reads them when it first opens.
+pub(crate) fn read_schemas_ahead() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("search-schemas".into()).spawn(|| {
+                NEEDING.get_or_init(commands_needing_values);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read every command's schema.
+    static SCHEMAS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a JSON Schema requires a key: `required` names one, every `anyOf` or `oneOf` branch
@@ -345,7 +375,7 @@ pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
 
 /// The label nearest a query that matched nothing, among the commands search lists.
 fn closest(query: &str, hidden: &BTreeSet<&str>) -> Option<&'static str> {
-    let q: Vec<_> = query.trim().to_lowercase().chars().take(128).collect();
+    let q: Vec<_> = fold(query.trim()).chars().take(128).collect();
     let limit = match q.len() {
         0..=2 => return None,
         3..=4 => 1,
@@ -821,10 +851,24 @@ mod tests {
             ("delete parameter", "parameters.delete"),
             ("comment parameter", "parameters.comment"),
             ("activate configuration", "config.activate"),
+            ("weld status", "weld.status"),
+            ("list weld library", "weld.library.list"),
         ] {
             assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");
             assert_eq!(ids(&search(&app, id)).first(), Some(&id), "typing the id {id} finds it first");
+        }
+    }
+
+    /// Search never offers a command that only agents, scripts or plugins use, by name or by id.
+    #[test]
+    fn search_never_offers_an_agent_only_command() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for id in crate::workspace::AGENT_ONLY {
+            let label = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} is a command")).label;
+            for query in [label, *id] {
+                assert!(!ids(&search(&app, query)).contains(id), "{query:?} must not offer {id}");
+            }
         }
     }
 
@@ -837,7 +881,7 @@ mod tests {
         for c in command_specs() {
             let keeps = crate::workspace::destination(c).is_some()
                 || crate::tools::Tool::for_command(c.id).is_some()
-                || !(needs_values(c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
+                || !(needs_values(c.id) || ANSWER_ONLY.contains(&c.id) || NEEDS_ONE_OF_SEVERAL.contains(&c.id));
             if keeps {
                 assert!(!hidden.contains(c.id), "{} has a ribbon place, a tool or needs no values, but search leaves it out", c.id);
             }
@@ -848,6 +892,24 @@ mod tests {
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
+    }
+
+    /// The window's first frame has the commands' schemas read beside it: opening search reads
+    /// none itself, and leaves out the same commands as when it does.
+    #[test]
+    fn opening_search_reads_no_schemas_on_the_window_thread() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        // The thread is done long before this; the limit only ends a run in which it never started.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while NEEDING.get().is_none() && std::time::Instant::now() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.call("ui.palette", json!({}));
+        h.frames(3);
+        assert!(h.app.sbox.hidden.is_some(), "search is open and knows what it leaves out");
+        assert_eq!(SCHEMAS_READ.with(std::cell::Cell::get), 0, "opening search read the schemas on the window thread");
+        assert_eq!(NEEDING.get(), Some(&commands_needing_values()));
     }
 
     /// A command that wants one of several values, none of them required by its schema, fails
@@ -1189,9 +1251,16 @@ mod tests {
         assert_eq!(search(&app, "extr").first().map(|x| x.0), Some("solid.extrude"));
         assert_eq!(search(&app, "solid.fil").first().map(|x| x.0), Some("solid.fillet"));
         assert!(search(&app, "constrain").iter().any(|x| x.0 == "sketch.constraint.parallel"), "by panel");
-        for (query, id) in
-            [("g1", "sketch.constraint.tangent"), ("g2", "sketch.constraint.curvature"), ("g2", "sketch.blend_curve"), ("g2", "solid.fillet")]
-        {
+        for (query, id) in [
+            ("g1", "sketch.constraint.tangent"),
+            ("g2", "sketch.constraint.curvature"),
+            ("g2", "sketch.blend_curve"),
+            ("g2", "solid.fillet"),
+            ("boolean", "solid.combine"),
+            ("subtract", "solid.combine"),
+            ("union", "solid.combine"),
+            ("intersect", "solid.combine"),
+        ] {
             assert!(search(&app, query).iter().any(|x| x.0 == id), "{query:?} finds {id}");
         }
         app.sbox.used("solid.shell");
@@ -1461,6 +1530,30 @@ mod tests {
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);
         assert!(command_score("ppl", "Press Pull") > 0);
+        // Accents don't count, in the query or in the name, also over several words.
+        for (query, label) in [
+            ("zmenit vlastnosti", "Změnit vlastnosti dílu"),
+            ("primka", "Přímka"),
+            ("conge", "Congé"),
+            ("Congé", "conge"),
+            ("iceri", "İçeri"),
+            ("kirp", "Kırp"),
+            ("wcisnij", "Wciśnij"),
+            ("zaokraglenie", "Zaokrąglenie"),
+            ("εξωθηση", "Εξώθηση"),
+            ("sor", "Sǿr"),
+            ("cara", "C\u{30c}a\u{301}ra"),
+            ("и\u{306}", "й"),
+        ] {
+            assert!(command_score(query, label) >= 600, "{query}: {label}");
+        }
+        // One fold takes off the accent and then the letter's own stroke or join: design names are
+        // folded once, not twice as above.
+        assert_eq!(fold("ǿ ǽ Ǿ"), "o ae o");
+        // Marks that make another letter still count.
+        assert_eq!(command_score("か", "が"), 0);
+        assert_eq!(command_score("и", "й"), 0);
+        assert_eq!(command_score("и\u{306}", "и"), 0);
         assert_eq!(closest("xyzzy nothing", &BTreeSet::new()), None);
         assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
     }

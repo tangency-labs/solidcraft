@@ -151,6 +151,12 @@ pub struct HoleParams {
     /// starts (e.g. 1 mm), 0 or more.
     #[serde(default)]
     pub head_clearance: Option<LengthExpr>,
+    /// The least material the hole must leave beside it, under a blind one and between its own
+    /// holes, more than 0 (e.g. 1.6 mm for a heat-set insert). Measured from the drilled wall on
+    /// every rebuild: the hole warns when there is less, and is cut all the same. Default: not
+    /// measured.
+    #[serde(default)]
+    pub min_wall: Option<LengthExpr>,
     #[serde(default, deserialize_with = "far_seat")]
     #[schemars(schema_with = "far_seat_schema")]
     pub far: Option<Value>,
@@ -168,8 +174,10 @@ pub struct HoleParams {
     #[schemars(schema_with = "hand_schema")]
     pub hand: Option<String>,
     /// Needs `thread`: the tapped thread's tolerance class, one of the internal classes the
-    /// thread service gives it (6H, 2B, ...); saved for drawings, it bounds a `diameter` given
-    /// and, with `modeled`, sets the size the thread is made at. Blank text is none.
+    /// thread service gives it (6H, 2B, ...); a G or Rp hole takes `internal`, the one tolerance
+    /// its standard gives it, with no class letter. Saved for drawings, it bounds a `diameter`
+    /// given and, with `modeled`, sets the size the thread is made at, the middle of the class.
+    /// Blank text is none.
     #[serde(default)]
     pub thread_class: Option<String>,
     /// Needs `thread`: how deep the thread goes, a positive length independent of the drill's

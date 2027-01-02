@@ -1,11 +1,12 @@
 //! Exact queries on a B-rep record ([`Query`]): points and tangents along its edges, how far a
-//! point is from an edge, where a point lies on its faces and which way they face there, and
-//! which faces a ray meets. The record's curves, surfaces and pcurves are copied into the
-//! kernel's evaluation types through `solidcore-convert` once, when the query is made, and every
-//! answer is the kernel's ([`solidcore::eval::query`]); nothing here computes.
+//! point is from an edge, where a point lies on its faces and which way they face there, which
+//! face an edge carries on past in a direction and which holds the most of one, and which faces a
+//! ray meets. The record's curves, surfaces and pcurves are copied into the kernel's evaluation
+//! types through `solidcore-convert` once, when the query is made, and every answer is the
+//! kernel's ([`solidcore::eval::query`]); nothing here computes.
 
 use solidcore::eval::query as k;
-pub use solidcore::eval::query::AxialExtent;
+pub use solidcore::eval::query::{AxialExtent, FaceHolding, FacePast};
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
@@ -21,6 +22,24 @@ pub struct OutlineStretch {
     pub ends: [Vec3; 2],
     /// It is the whole edge.
     pub whole: bool,
+}
+
+/// The largest circle that fits on a face ([`Query::face_narrower_than`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceWidth {
+    /// Its diameter (mm).
+    pub width: f64,
+    /// Its centre, on the face.
+    pub at: [f64; 3],
+}
+
+impl FaceWidth {
+    /// How long a strip as wide as this circle is with `area` mm² (mm): exact for a rectangle and
+    /// for a band round a cylinder. `None` where that is no length.
+    #[must_use]
+    pub fn length(&self, area: f64) -> Option<f64> {
+        solidcore::eval::query::strip_length(area, self.width)
+    }
 }
 
 /// A record ready for exact queries (see the module docs).
@@ -146,6 +165,28 @@ impl<'a> Query<'a> {
             .map(|v| v.into_iter().map(|(t, p)| (t, record_vec3(p))).collect())
     }
 
+    /// How wide face `f` is where it is narrower than `limit` mm: the largest circle that fits on
+    /// it, measured straight through space ([`solidcore::eval::query::Query::face_narrower_than`],
+    /// where what is proved and what is searched is set out). `None` where a circle `limit` wide
+    /// fits.
+    ///
+    /// # Errors
+    /// [`crate::Error::Refused`] for a `limit` that is not finite and above 0, a face the record
+    /// does not have, one whose surface or trims cannot be read, or one not known to lie closely
+    /// enough to the surface it is measured on; [`crate::Error::Cancelled`] when the token over
+    /// this thread's calls fires ([`crate::cancel`]).
+    pub fn face_narrower_than(&self, f: usize, limit: f64) -> crate::Result<Option<FaceWidth>> {
+        self.inner
+            .face_narrower_than(f, limit, crate::cancel::current().as_ref())
+            .map_err(crate::error::status)
+            .map(|w| {
+                w.map(|w| FaceWidth {
+                    width: w.width,
+                    at: [w.at.x, w.at.y, w.at.z],
+                })
+            })
+    }
+
     /// The stretches of the body's edges on its outline seen along `view` (a unit vector toward
     /// the viewer), for a body of size `size` (mm): edge by edge, each with its interval on the
     /// edge's parameter, its points at the ends and whether it is the whole edge
@@ -202,6 +243,26 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
         self.inner.face_point(f, uv).map(record_vec3)
+    }
+
+    /// Of the faces edge `e` bounds, the one whose direction past the edge at its parameter `t`
+    /// runs most along `leave` ([`k::Query::face_past_edge`]).
+    #[must_use]
+    pub fn face_past_edge(&self, e: usize, t: f64, leave: Vec3, accept: f64) -> Option<FacePast> {
+        self.inner.face_past_edge(e, t, vec3(leave), accept)
+    }
+
+    /// Of the faces edge `e` bounds, the one whose tangent plane at its parameter `t` holds the
+    /// most of the unit direction `dir` ([`k::Query::face_holding`]).
+    #[must_use]
+    pub fn face_holding(&self, e: usize, t: f64, dir: Vec3, accept: f64) -> Option<FaceHolding> {
+        self.inner.face_holding(e, t, vec3(dir), accept)
+    }
+
+    /// Whether face `f`'s surface folds back on itself ([`k::Query::face_folds`]).
+    #[must_use]
+    pub fn face_folds(&self, f: usize) -> Option<bool> {
+        self.inner.face_folds(f)
     }
 
     /// The foot of `p` on face `f`'s surface sought from `near`, and how far `p` lies from it

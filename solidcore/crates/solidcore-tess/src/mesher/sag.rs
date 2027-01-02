@@ -193,9 +193,18 @@ impl<C: ChordAt> Nodes<'_, C> {
         Some((sag, len))
     }
 
+    /// How far the surface leaves side `e` at its quarters ([`quarter_sag`]).
+    fn side_quarters(&self, e: (u32, u32), poles: &impl PoleFlags) -> f64 {
+        let ends = self.node(e.0).zip(self.node(e.1));
+        ends.map_or(0.0, |((xa, ua), (xb, ub))| {
+            quarter_sag(&|q, c| self.off(q, c), poles, [(e.0, ua), (e.1, ub)], [self.on_surface(e.0, xa), self.on_surface(e.1, xb)])
+        })
+    }
+
     /// The side of triangle `t` to split, where the surface leaves the triangle past the tolerance, or
-    /// where one turns more than the facet angle ([`ChordAt::turn_over`]). `sag_of` gives a side's sag and length ([`Self::side`]).
-    fn split(&self, t: [u32; 3], sides: &Sides, poles: &impl PoleFlags, mut sag_of: impl FnMut((u32, u32), &Side) -> Option<(f64, f64)>) -> Option<(u32, u32)> {
+    /// where one turns more than the facet angle ([`ChordAt::turn_over`]). `sag_of` gives a side's sag and length
+    /// ([`Self::side`]), `quarter` its sag at its quarters ([`Self::side_quarters`]).
+    fn split(&self, t: [u32; 3], sides: &Sides, poles: &impl PoleFlags, mut sag_of: impl FnMut((u32, u32), &Side) -> Option<(f64, f64)>, mut quarter: impl FnMut((u32, u32)) -> f64) -> Option<(u32, u32)> {
         let [(pa, qa), (pb, qb), (pc, qc)] = [self.node(t[0])?, self.node(t[1])?, self.node(t[2])?];
         // A triangle whose corners lie on one line in (u, v) bounds no part of the face: its
         // sides' middles lie on that line too, so its children would lie on it as well and stay
@@ -206,13 +215,18 @@ impl<C: ChordAt> Nodes<'_, C> {
         if flat_in_uv(qa, qb, qc) {
             return None;
         }
+        // Where the finer tolerance of a box holds, the lines the triangle was made from may be those
+        // of the rest of the face: a section with an inflection passes through the middle of its
+        // chord there, so the quarters of a side are looked at too. Pinned by
+        // `an_inflection_in_the_box_is_divided`.
+        let quarters = self.chord.finer_than_lines([pa, pb, pc]);
         // The sides inside the face (two triangles on them), long enough to split, with their sag.
         let mut inner: [Option<(f64, (u32, u32))>; 3] = [None; 3];
         for (slot, k) in inner.iter_mut().zip(0..3) {
             let [a, b, _] = rot3(t, k);
             let e = key(a, b);
             let Some(side) = sides.get(&e).filter(|side| side.pair().is_some()) else { continue };
-            *slot = sag_of(e, side).map(|(sag, _)| (sag, e));
+            *slot = sag_of(e, side).map(|(sag, _)| (if quarters { sag.max(quarter(e)) } else { sag }, e));
         }
         let tol = self.chord.over([pa, pb, pc]);
         // The surface's departure from a flat triangle is about quadratic over it: at the
@@ -234,10 +248,14 @@ impl<C: ChordAt> Nodes<'_, C> {
         };
         // The side that turns most of those that turn more than the facet angle, where the lines the
         // triangle was made from do not hold it. Halving a side halves its turn.
+        // The middle of a section with an inflection may lie on its chord, so a side that turns too
+        // much and does not sag at its middle is asked at its quarters. Pinned by
+        // `an_inflection_that_turns_too_much_is_divided`.
         by_sag.or_else(|| {
             let turn = self.chord.turn_over([pa, pb, pc])?;
             let over = inner.iter().flatten().filter_map(|&(sag, e)| {
                 let angle = side_turn(self.s, self.node(e.0)?.1, self.node(e.1)?.1)?;
+                let sag = if turn.exceeds(angle, sag) || !turn.exceeds(angle, f64::INFINITY) { sag } else { quarter(e) };
                 turn.exceeds(angle, sag).then_some((angle, e))
             });
             over.max_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, e)| e)
@@ -299,12 +317,13 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: 
             side.sag = sag;
         }
         settled = crate::par::runs("triangle sags", tris.len(), |run| {
-            let split = |t: &[u32; 3]| nodes.split(*t, &sides, &known, |e, side| nodes.side(e, side.sag, &known));
+            let split = |t: &[u32; 3]| nodes.split(*t, &sides, &known, |e, side| nodes.side(e, side.sag, &known), |e| nodes.side_quarters(e, &known));
             tris.get(run).unwrap_or_default().iter().map(|t| split(t).is_none()).collect::<Vec<_>>()
         })
         .concat();
     }
     let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
+    let mut quarter_sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
     let mut queue: Vec<u32> = (0..tris.len() as u32).rev().collect();
     // Where the tolerance depends on the place, what is held to the finest first: what the limit on
     // points then leaves undivided lies out of the view the finer tolerance is for.
@@ -332,7 +351,7 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: 
                 sag_of.insert(e, measured.0);
             }
             Some(measured)
-        });
+        }, |e| *quarter_sag_of.entry(e).or_insert_with(|| nodes.side_quarters(e, poles)));
         let Some(split) = split else { continue };
         // Splitting a triangle's shorter side leaves a child with its long side and a wider
         // angle, and where the long side's middle lies on the surface (a section with an
@@ -359,6 +378,7 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt + Sync, poles: 
         uv.push(m);
         pos.push(at(m));
         sag_of.remove(&split);
+        quarter_sag_of.remove(&split);
         let changed = split_side(tris, &mut sides, split, mi);
         for t in &changed {
             if let Some(done) = settled.get_mut(*t as usize) {
@@ -447,6 +467,24 @@ fn overlapping_seam_edges(
         }
     }
     split
+}
+
+/// The larger distance from the surface of the two quarter points of the side from `x[0]` to `x[1]`,
+/// whose ends are the nodes `q`, as `off` measures it.
+fn quarter_sag(off: &impl Fn([f64; 2], Vec3) -> f64, poles: &impl PoleFlags, q: [(u32, [f64; 2]); 2], x: [Vec3; 2]) -> f64 {
+    let ([a, b], [xa, xb]) = (q, x);
+    // The middle is no node, so its quarters are taken beside it: next to an end at a pole, along the
+    // parameter that the middle has (the end's own is free there).
+    let middle = mean(poles, [a, b]);
+    let beside = |(i, q): (u32, [f64; 2])| {
+        let free = poles.flags(i, q);
+        let at = |d: usize| match (free.get(d), q.get(d), middle.get(d)) {
+            (Some(false), Some(&end), Some(&m)) => end.midpoint(m),
+            (_, _, m) => m.copied().unwrap_or_default(),
+        };
+        [at(0), at(1)]
+    };
+    off(beside(a), xa * 0.75 + xb * 0.25).max(off(beside(b), xa * 0.25 + xb * 0.75))
 }
 
 /// How much the surface's normal turns from `a` to `b`: `None` where either end has none (a pole).
@@ -798,15 +836,59 @@ impl<P: PoleFlags, C: ChordAt> Flips<'_, P, C> {
         }
         let (pa, pb, pc, pd) = (self.p(a)?, self.p(b)?, self.p(c)?, self.p(d)?);
         let (qa, qb, qc, qd) = (self.q(a)?, self.q(b)?, self.q(c)?, self.q(d)?);
-        let tol = self.chord.over([pa, pb, pc]).min(self.chord.over([pb, pa, pd]));
+        // Held to what holds for any of the four: a new triangle may reach into the box of a finer
+        // plan where neither old one does. Pinned by `an_inflection_that_turns_too_much_is_divided`.
+        let four = [[pa, pb, pc], [pb, pa, pd], [pa, pd, pc], [pd, pb, pc]];
+        let tol = four.iter().fold(f64::INFINITY, |least, &t| least.min(self.chord.over(t)));
         let allowed = tol.max(self.off(mean(self.poles, [(a, qa), (b, qb)]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
         let across = self.off(mean(self.poles, [(c, qc), (d, qd)]), (pc + pd) * 0.5);
         if across > allowed || m1.off > allowed || m2.off > allowed {
             return None;
         }
+        // Nor a triangle held to a finer tolerance than its lines with a side that is off by more at a
+        // quarter of its length, as [`refine`] asks: `allowed` takes the coarser old pair's distance.
+        // (A pair folded over is still undone: that shows more than any sag.) Pinned by
+        // `a_flip_into_the_box_keeps_the_quarters_of_its_sides`.
+        let sag = |q: [(u32, [f64; 2]); 2], x: [Vec3; 2]| quarter_sag(&|q, c| self.off(q, c), self.poles, q, x);
+        let (a, b, c, d) = ((a, qa), (b, qb), (c, qc), (d, qd));
+        let quarters_pass = |x: [Vec3; 3], [qa, qb, qc]: [(u32, [f64; 2]); 3]| {
+            let [xa, xb, xc] = x;
+            !self.chord.finer_than_lines(x)
+                || [([qa, qb], [xa, xb]), ([qb, qc], [xb, xc]), ([qc, qa], [xc, xa])]
+                    .into_iter()
+                    .all(|(q, x)| sag(q, x) <= self.chord.over([xa, xb, xc]))
+        };
+        if worse.is_finite() && !(quarters_pass([pa, pd, pc], [a, d, c]) && quarters_pass([pd, pb, pc], [d, b, c])) {
+            return None;
+        }
         // Nor a side that turns more than the facet angle that was held ([`refine`]).
-        let turn = self.chord.turn_over([pa, pb, pc]).or_else(|| self.chord.turn_over([pb, pa, pd]));
-        if turn.is_some_and(|t| side_turn(self.s, qc, qd).is_some_and(|angle| t.exceeds(angle, across))) {
+        let turn = four.iter().find_map(|&t| self.chord.turn_over(t));
+        if turn.is_some_and(|t| {
+            side_turn(self.s, qc, qd).is_some_and(|angle| {
+                t.exceeds(angle, f64::INFINITY) && (t.exceeds(angle, across) || t.exceeds(angle, sag([c, d], [pc, pd])))
+            })
+        }) {
+            return None;
+        }
+        // Nor a side the pair keeps that turns more, where only the new triangle on it reaches into the
+        // box: [`refine`] asked the old one nothing, and does not come back. Pinned by
+        // `a_flip_into_the_box_keeps_the_turn_of_the_sides_it_leaves`.
+        let turns_more = |new: [Vec3; 3], old: [Vec3; 3], q: [(u32, [f64; 2]); 2], x: [Vec3; 2]| {
+            self.chord.turn_over(new).filter(|_| self.chord.turn_over(old).is_none()).is_some_and(|t| {
+                side_turn(self.s, q[0].1, q[1].1).is_some_and(|angle| {
+                    let middle = || self.off(mean(self.poles, q), (x[0] + x[1]) * 0.5);
+                    t.exceeds(angle, f64::INFINITY) && (t.exceeds(angle, middle()) || t.exceeds(angle, sag(q, x)))
+                })
+            })
+        };
+        let [old1, old2, new1, new2] = four;
+        if worse.is_finite()
+            && turn.is_some()
+            && (turns_more(new1, old1, [c, a], [pc, pa])
+                || turns_more(new1, old2, [a, d], [pa, pd])
+                || turns_more(new2, old2, [d, b], [pd, pb])
+                || turns_more(new2, old1, [b, c], [pb, pc]))
+        {
             return None;
         }
         Some(Flipped { tris: [n1, n2], metrics: [m1, m2] })
@@ -947,6 +1029,180 @@ mod tests {
         flip(&face, 1., &poles, &fixed, &uv, &mut rebuilt);
         assert_eq!(tris, rebuilt);
         assert!(tris.iter().all(|t| t.contains(&1) && t.contains(&3)));
+    }
+
+    /// The cubic wall (u, 0.3 u (u - 1/2)(u - 1), v), 100 mm tall in ten rows, crosses the chord of its
+    /// section at the middle, and its ends turn alike, so the outside tolerance of 0.1 mm takes one
+    /// column. In a box round its middle, finer to 0.001875 mm, the triangles are divided until they
+    /// follow it; on the sides' middles alone they stayed 0.011 mm off.
+    #[test]
+    fn an_inflection_in_the_box_is_divided() {
+        let y = [0.0, 0.05, -0.05, 0.0];
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..4).map(move |i| [i as f64 / 3.0, y[i], v, 1.0])).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([3, 1], knots, [4, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.x - 0.25).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
+        let poles = Poles::new(&face, 1e-9);
+        let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
+        let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let tol = 0.001875;
+        let rules = super::super::size::Rules {
+            tol,
+            max_len: f64::INFINITY,
+            turn: None,
+            focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
+        };
+        let done = refine(&face, &rules, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 5000, seam_periods: [None; 2] });
+        assert!(!done.capped, "{} points", uv.len());
+        let wall = |u: f64| 0.3 * u * (u - 0.5) * (u - 1.0);
+        let (mut worst, mut in_box) = (0.0f64, 0);
+        for t in &tris {
+            let q = t.map(|i| uv[i as usize]);
+            if !rules.finer_than_lines(t.map(|i| done.pos[i as usize])) {
+                continue;
+            }
+            in_box += 1;
+            for (i, j) in (0..=8).flat_map(|i| (0..=8 - i).map(move |j| (i, j))) {
+                let w = [f64::from(i) / 8.0, f64::from(j) / 8.0, f64::from(8 - i - j) / 8.0];
+                let sum = |f: &dyn Fn([f64; 2]) -> f64| w[0] * f(q[0]) + w[1] * f(q[1]) + w[2] * f(q[2]);
+                worst = worst.max((wall(sum(&|q| q[0])) - sum(&|q| wall(q[0]))).abs());
+            }
+        }
+        assert!(in_box > 2, "{in_box} triangles in the box");
+        assert!(worst < 2.0 * tol, "{worst} mm off in the box");
+        assert!(uv.len() < 500, "only the box is divided: {} points", uv.len());
+    }
+
+    /// (#42225 review) The wall (u, y(u), v) with y = 1.2 u (1 - u)^2 (1 - 2u), 100 mm tall in ten rows,
+    /// has its middle on the chord of its section, while its normal turns by 50 degrees from one end
+    /// to the other. In the box of a plan finer by its facet angle alone, 30 degrees, it is divided until
+    /// no side inside the face turns more; asked at the sides' middles alone it kept its one column.
+    #[test]
+    fn an_inflection_that_turns_too_much_is_divided() {
+        let y = [0.0, 0.3, -0.2, 0.0, 0.0];
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..5).map(move |i| [i as f64 / 4.0, y[i], v, 1.0])).collect();
+        let knots = [[[0.0; 5], [1.0; 5]].concat(), vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([4, 1], knots, [5, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.x - 0.25).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
+        let poles = Poles::new(&face, 1e-9);
+        let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
+        let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
+        assert!(side_turn(&face, uv[0], uv[1]).unwrap().to_degrees() > 50.0);
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let turn = super::super::size::Turn { angle: std::f64::consts::PI / 6.0, floor: 0.001 };
+        let rules = super::super::size::Rules {
+            tol: 0.5,
+            max_len: f64::INFINITY,
+            turn: Some(turn),
+            focus: Some(super::super::size::Focus { within, tol: 0.5, turn: None }),
+        };
+        let mut done = refine(&face, &rules, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 5000, seam_periods: [None; 2] });
+        assert!(!done.capped, "{} points", uv.len());
+        done.flip(&face, &rules, &poles, &uv, &mut tris);
+        let wall = |u: f64| 1.2 * u * (1.0 - u) * (1.0 - u) * (1.0 - 2.0 * u);
+        let sides = triangle_sides(&tris);
+        let mut held = 0;
+        for t in &tris {
+            if (&rules).turn_over(t.map(|i| done.pos[i as usize])).is_none() {
+                continue;
+            }
+            for [a, b, _] in (0..3).map(|k| rot3(*t, k)) {
+                if sides[&key(a, b)].pair().is_none() {
+                    continue;
+                }
+                let (qa, qb) = (uv[a as usize], uv[b as usize]);
+                let sag = [0.25, 0.5, 0.75].map(|w| (wall(qa[0] + w * (qb[0] - qa[0])) - wall(qa[0]) - w * (wall(qb[0]) - wall(qa[0]))).abs());
+                if sag.into_iter().fold(0.0, f64::max) < 2.0 * turn.floor {
+                    continue;
+                }
+                held += 1;
+                let angle = side_turn(&face, qa, qb).unwrap();
+                assert!(angle <= turn.angle, "{} degrees from {qa:?} to {qb:?}", angle.to_degrees());
+            }
+        }
+        assert!(held > 4, "{held} sides in the box");
+        assert!(uv.len() > 22 && uv.len() < 200, "only the box is divided: {} points", uv.len());
+    }
+
+    /// (#42225 review) The wall (u, 3 w^3 (w^2 - 1/4), v), w = u - 1/2, is on its section's chord at
+    /// u = 0, 1/2 and 1 and lies flat at the middle. Two triangles about the line u = 1/2 turn 3 degrees from
+    /// it, and flipped to the side from u = 0 to 1 not at all, with the surface on that side's middle. So
+    /// the side is flipped where one tolerance holds for all, and not in a box finer than 0.0088 mm, by
+    /// which the surface leaves the new side at its quarters.
+    #[test]
+    fn a_flip_into_the_box_keeps_the_quarters_of_its_sides() {
+        let y = [0.0, 0.075, -0.1125, 0.1125, -0.075, 0.0];
+        let ctrl = [0.0, 100.0].into_iter().flat_map(|v| (0..6).map(move |i| [i as f64 / 5.0, y[i], v, 1.0])).collect();
+        let knots = [[[0.0; 6], [1.0; 6]].concat(), vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([5, 1], knots, [6, 2], ctrl), 0.0);
+        let at = face.derivs(0.25, 30.0).unwrap().0;
+        assert!((at.y - 0.008_789_062_5).abs() < 1e-12 && (at.z - 30.0).abs() < 1e-12, "the wall is laid out as meant: {at:?}");
+        let poles = Poles::new(&face, 1e-9);
+        let uv = [[0.5, 49.5], [0.5, 50.5], [0.0, 50.0], [1.0, 50.0]];
+        let pos = uv.map(|[u, v]| Vec3::new(u, 0.0, v));
+        let old = [[0, 1, 2], [1, 0, 3]];
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let flipped = |tol: f64| {
+            let rules = super::super::size::Rules {
+                tol,
+                max_len: f64::INFINITY,
+                turn: None,
+                focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
+            };
+            let mut tris = old;
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            tris != old
+        };
+        let mut everywhere = old;
+        flip(&face, 0.005, &poles, &[], &uv, &mut everywhere);
+        assert_ne!(everywhere, old, "one tolerance for all: flipped");
+        assert!(flipped(0.02), "a box the quarters keep to");
+        assert!(!flipped(0.005), "a box they do not");
+    }
+
+    /// (#42225 review) Two triangles on a cylinder of radius 10 about a side that turns 60 degrees, whose
+    /// ends are 30 degrees from the other two corners: flipped to the side along the axis, which does not
+    /// turn at all. Neither reaches the box, and the flipped one on the left does: it brings its sides of
+    /// 30 degrees in, so it is made where the box takes 35 and not where it takes 20.
+    #[test]
+    fn a_flip_into_the_box_keeps_the_turn_of_the_sides_it_leaves() {
+        use solidcore::eval::plan::EvalCurve;
+        let s = EvalSurface::Revolved {
+            profile: EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[10.0, 0.0, -5.0, 1.0], [10.0, 0.0, 5.0, 1.0]] },
+            origin: (Vec3::ZERO).into(),
+            axis: (Vec3::Z).into(),
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            swap: false,
+        };
+        let face = super::super::poles::Face::new(s, 0.0);
+        let poles = Poles::new(&face, 1e-9);
+        let sixth = std::f64::consts::FRAC_PI_6;
+        // The line x = 0, y = 10 of the cylinder stands at a quarter turn.
+        let middle = std::f64::consts::FRAC_PI_2;
+        let uv = [[0.5, middle + sixth], [0.5, middle - sixth], [0.0, middle], [1.0, middle]];
+        let pos = uv.map(|q| point_at(&face, q).unwrap());
+        assert!((pos[0] - Vec3::new(-5.0, 75f64.sqrt(), 0.0)).len() < 1e-9 && (pos[3] - Vec3::new(0.0, 10.0, 5.0)).len() < 1e-9, "{pos:?}");
+        let old = [[0, 1, 2], [1, 0, 3]];
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-8.0, 8.0, -1.0), max: p(-6.0, 11.0, 1.0) };
+        let flipped = |degrees: f64| {
+            let turn = Some(super::super::size::Turn { angle: degrees.to_radians(), floor: 0.001 });
+            let focus = Some(super::super::size::Focus { within, tol: 0.01, turn: None });
+            let rules = super::super::size::Rules { tol: 0.01, max_len: f64::INFINITY, turn, focus };
+            let reaches = |t: [u32; 3]| (&rules).turn_over(t.map(|i| pos[i as usize])).is_some();
+            assert_eq!([old[0], old[1], [0, 3, 2], [3, 1, 2]].map(reaches), [false, false, true, false]);
+            let mut tris = old;
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            tris != old
+        };
+        assert!(flipped(35.0), "a box that takes the sides of 30 degrees");
+        assert!(!flipped(20.0), "a box that does not");
     }
 
     /// Refining and flipping a coarse patch of a cylinder (every sag over the tolerance, so the

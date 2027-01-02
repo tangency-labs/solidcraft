@@ -1,18 +1,19 @@
 //! Quick measurement (#7000): what the selection measures, in the view's bottom right corner above
 //! History, so a simple size needs no Measure tool. One item gives the Measure tool's rows (an
-//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position); two
-//! give their distance and angle, two edges or sketch curves their total length as well (#6560);
-//! several edges or several faces their count and total length or area. A whole circle picked as
-//! the pieces of its rim is one edge.
+//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position, a
+//! body's volume); two give their distance and angle, two edges or sketch curves their total length
+//! as well (#6560); several edges or several faces their count and total length or area. A whole
+//! circle picked as the pieces of its rim is one edge.
 //! Computed off the window thread from a copy of the session ([`Session::measure_items`]) whenever
-//! the selection or the design changes; nothing shows while it computes, or for a selection with
-//! nothing to measure. A click copies the readout; on two items' distance it also opens or closes
-//! their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
-//! Measure tool draws them.
+//! the selection or the design changes, one at a time: the one before is told to stop first. Nothing
+//! shows while it computes, or for a selection with nothing to measure. A click copies the readout;
+//! on two items' distance it also opens or closes their X, Y and Z distances (#24308), the Measure
+//! tool's ΔX, ΔY and ΔZ, drawn in the view as the Measure tool draws them.
 
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::progress::{self, Progress};
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_ui_text::tr_by_id;
 
@@ -26,12 +27,33 @@ const MAX_SUMMED: usize = 200;
 pub struct QuickMeasure {
     /// The selection and design the measurement is for.
     key: Option<Key>,
-    job: Option<std::sync::mpsc::Receiver<Option<Value>>>,
+    job: Option<Job>,
+    /// The measurement before, told to stop and not ended yet: the next one waits for it.
+    ending: Option<Job>,
     result: Option<Value>,
     /// The X, Y and Z distances are open (a click on the readout of a distance opens them).
     details: bool,
     /// Where the open X, Y and Z labels in the view were dragged, as the Measure tool's are.
     pub(crate) labels: crate::canvas::MeasureLabels,
+}
+
+/// A measurement on its thread. Dropped, it is told to stop.
+struct Job {
+    done: std::sync::mpsc::Receiver<Option<Value>>,
+    progress: std::sync::Arc<Progress>,
+}
+
+impl Job {
+    /// Has its thread ended, whatever it measured?
+    fn ended(&self) -> bool {
+        !matches!(self.done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -45,6 +67,15 @@ struct Key {
 }
 
 impl QuickMeasure {
+    /// Forget the measurement, and tell one that still computes to stop.
+    fn clear(&mut self) {
+        let ending = self.job.take().or_else(|| self.ending.take()).filter(|job| !job.ended());
+        if let Some(job) = &ending {
+            job.progress.cancel();
+        }
+        *self = QuickMeasure { ending, ..QuickMeasure::default() };
+    }
+
     /// The readout as shown: each line a label and its value.
     pub(crate) fn lines(&self, app: &SolveApp) -> Vec<(String, String)> {
         let Some(r) = &self.result else { return Vec::new() };
@@ -84,7 +115,8 @@ fn wanted(app: &SolveApp) -> bool {
 
 /// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown, and
 /// so are origin and construction planes, axes and points, which the Measure tool measures too: a
-/// point and a plane give the distance square to the plane.
+/// point and a plane give the distance square to the plane. A whole body, picked in the Browser or
+/// the view, gives its volume alone and its distance to another item.
 fn measurable(sel: &Sel) -> bool {
     matches!(
         sel,
@@ -102,6 +134,7 @@ fn measurable(sel: &Sel) -> bool {
             | Sel::Plane { .. }
             | Sel::Axis { .. }
             | Sel::ConstructionPoint { .. }
+            | Sel::Body { .. }
     )
 }
 
@@ -109,7 +142,7 @@ fn measurable(sel: &Sel) -> bool {
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     let selection: Vec<Sel> = app.session.selection.iter().filter(|s| measurable(s)).cloned().collect();
     if !wanted(app) || selection.is_empty() || selection.len() != app.session.selection.len() {
-        app.quick_measure = QuickMeasure::default();
+        app.quick_measure.clear();
         return;
     }
     let key = Key {
@@ -123,11 +156,17 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         // A cut face is measured once the view has found it ([`crate::cut_face::poll`]): while a
         // preview moves its part, not every frame starts a cut of its own.
         let found = !crate::cut_face::awaited(app, &key.selection);
-        let job = if found { start(app, &key) } else { None };
-        app.quick_measure = QuickMeasure { job, key: found.then_some(key), ..QuickMeasure::default() };
+        app.quick_measure.clear();
+        if app.quick_measure.ending.is_some() {
+            // Asked again next frame, for what is selected then.
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        } else if found {
+            app.quick_measure.job = start(app, &key);
+            app.quick_measure.key = Some(key);
+        }
     }
     if let Some(job) = &app.quick_measure.job {
-        match job.try_recv() {
+        match job.done.try_recv() {
             Ok(result) => {
                 app.quick_measure.result = result;
                 app.quick_measure.job = None;
@@ -139,7 +178,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Measure the selection of `key` on a copy of the session, off the window thread.
-fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
+fn start(app: &SolveApp, key: &Key) -> Option<Job> {
     let mut session = app.session.scratch();
     // A cut face is measured where the section on show cuts, on the parts where they show.
     if key.cuts.is_some() {
@@ -148,17 +187,19 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
         session.drag_preview.clone_from(&app.session.drag_preview);
     }
     let selection = key.selection.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, done) = std::sync::mpsc::channel();
+    let progress = std::sync::Arc::new(Progress::default());
+    let watching = progress.clone();
     let measure = move || {
-        let _ = tx.send(measure(&session, &selection));
+        let _ = tx.send(progress::watch(watching, || measure(&session, &selection)));
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::Builder::new().name("quick measure".into()).spawn(measure).ok()?;
+        solidcraft_engine::kernel::kernel_thread("quick measure").spawn(measure).ok()?;
     }
     #[cfg(target_arch = "wasm32")]
     measure();
-    Some(rx)
+    Some(Job { done, progress })
 }
 
 /// One or two items as the Measure tool measures them; more, their count and total length (edges
@@ -168,8 +209,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths =
-        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths = length_selection(selection);
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -194,8 +234,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         return None;
     }
     if lengths {
-        let edges = distinct_edges(session, selection)?;
-        let mut r = json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()});
+        let mut r = length_total(session, selection)?;
         // Edges that close a flat loop: the area inside too (#37717).
         if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
             r["enclosed"] = enclosed.clone();
@@ -204,10 +243,25 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
     }
     let mut total = 0.0;
     for sel in selection {
+        if progress::cancelled() {
+            return None;
+        }
         let r = session.measure_items(std::slice::from_ref(sel));
         total += r.get("items").and_then(|items| items.get(0))?["area_mm2"].as_f64()?;
     }
     Some(json!({"count": selection.len(), "total_area_mm2": total}))
+}
+
+pub(crate) fn length_selection(selection: &[Sel]) -> bool {
+    selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+}
+
+/// Shared with Measure: a curve (including a spline) need only be measurable on its own.
+/// A missing length invalidates the whole sum.
+pub(crate) fn length_total(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
+    let edges = distinct_edges(session, selection)?;
+    let total = edges.iter().map(|(_, length)| length).sum::<f64>();
+    total.is_finite().then(|| json!({"count": edges.len(), "total_length_mm": total}))
 }
 
 /// The selected edges and sketch curves with their lengths, a whole circle once however many
@@ -219,6 +273,9 @@ fn distinct_edges<'a>(session: &solidcraft_engine::Session, selection: &'a [Sel]
     let mut circles: Vec<(Option<&str>, [f64; 3], [f64; 3], f64)> = Vec::new();
     let mut edges = Vec::new();
     for sel in selection {
+        if progress::cancelled() {
+            return None;
+        }
         let r = session.measure_items(std::slice::from_ref(sel));
         let it = r.get("items").and_then(|items| items.get(0))?;
         let length = it["length_mm"].as_f64().or_else(|| it["circumference"].as_f64()).or_else(|| it["arc_length"].as_f64())?;
@@ -258,7 +315,7 @@ fn triple(v: &Value) -> Option<[f64; 3]> {
 
 /// One measured item's rows, each "label  value": ⌀, R and the length of a round one (its
 /// circumference, or an arc's length and angle), a slot's sizes, a straight edge's length, a face's
-/// area and perimeter, a point's position. The Measure tool lists the same.
+/// area and perimeter, a point's position, a closed body's volume. The Measure tool lists the same.
 pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
     item_lines_with_units(app, it, false)
 }
@@ -322,6 +379,12 @@ pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String
             lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let d = &it["direction"];
             lines.push((format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])), None));
+        }
+        // An open surface has no volume, so nothing to list.
+        Some("body") => {
+            if let Some(volume) = it["volume_mm3"].as_f64() {
+                lines.push((format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, volume, 3, dual)), Some("volume")));
+            }
         }
         _ => {}
     }
@@ -464,4 +527,27 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
         app.set_status(tr!("measure.quick_copied"), false);
     }
     Some(r)
+}
+
+/// Stands a measurement that never ends by itself in for the one that computes: its signal, and
+/// what ends it.
+#[cfg(test)]
+pub(crate) fn hold(app: &mut SolveApp) -> (std::sync::Arc<Progress>, std::sync::mpsc::Sender<Option<Value>>) {
+    let (tx, done) = std::sync::mpsc::channel();
+    let progress = std::sync::Arc::new(Progress::default());
+    app.quick_measure.result = None;
+    app.quick_measure.job = Some(Job { done, progress: progress.clone() });
+    (progress, tx)
+}
+
+/// What `selection` measures on the calling thread, watched by `progress`.
+#[cfg(test)]
+pub(crate) fn measured(app: &SolveApp, selection: &[Sel], progress: std::sync::Arc<Progress>) -> Option<Value> {
+    let session = app.session.scratch();
+    progress::watch(progress, || measure(&session, selection))
+}
+
+#[cfg(test)]
+pub(crate) fn computes(app: &SolveApp) -> bool {
+    app.quick_measure.job.is_some()
 }

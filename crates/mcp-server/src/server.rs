@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 framing and the MCP lifecycle / tools / resources / prompts / completion methods.
 
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Most messages in one JSON-RPC batch.
-const MAX_BATCH: usize = 1000;
+pub(crate) const MAX_BATCH: usize = 1000;
 /// Most suggestions in one `completion/complete` reply (the MCP limit).
 const MAX_COMPLETIONS: usize = 100;
 
@@ -37,7 +37,7 @@ pub struct Cancelled {
     pub reason: Option<String>,
 }
 
-fn cancelled_from_params(params: &Value) -> Option<Cancelled> {
+pub(crate) fn cancelled_from_params(params: &Value) -> Option<Cancelled> {
     let request_id = params.get("requestId").filter(|id| is_token(id))?.clone();
     let reason = params.get("reason").and_then(Value::as_str).map(str::to_owned);
     Some(Cancelled { request_id, reason })
@@ -192,6 +192,12 @@ pub trait Tools {
     /// `reason`). Default does nothing.
     fn cancel(&mut self, request_id: &Value, reason: Option<&str>) {
         let _ = (request_id, reason);
+    }
+    /// The flag of the HTTP request about to be handled, set from another thread when its client
+    /// cancels it, so a long call can watch it and end early; `None` once it has been handled.
+    /// Default does nothing.
+    fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        let _ = flag;
     }
     /// The resources `resources/list` serves (MCP `Resource`: uri, name, description, mimeType).
     fn resources(&self) -> Vec<Value> {

@@ -973,6 +973,7 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
                     base2,
                     surface2.surface.is_periodic(),
                     &base2_domain,
+                    pnt,
                     &sols,
                 )?
                 else {
@@ -1016,6 +1017,7 @@ fn cr_initial_body<S: ConstantRadiusOps + ?Sized>(
                 base2,
                 surface2.surface.is_periodic(),
                 &base2_domain,
+                pnt,
                 &sols,
             )? {
                 srf2_guess_uv.x = s.x;

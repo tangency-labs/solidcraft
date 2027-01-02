@@ -146,9 +146,27 @@ pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool
     matches!((real(a), real(b)), (Some(p), Some(q)) if p == q)
 }
 
+/// Whether the disk may be asked about `file` under the folder limit of the caller, if there is one:
+/// not where that leads to a network share the limit doesn't include.
+pub(super) fn may_be_asked(file: &Path) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !solidcraft_io::vfs::leaves_the_scope_by_a_share(file)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        true
+    }
+}
+
 /// The place `file` really is, every link in its path followed (`None`: it cannot be resolved, as
-/// for a missing file, or on the web, which has no such links).
+/// for a missing file, or on the web, which has no such links; nor is it asked where [`may_be_asked`]
+/// says no).
 pub(super) fn real_file(file: &Path) -> Option<PathBuf> {
+    if !may_be_asked(file) {
+        return None;
+    }
     let real = std::fs::canonicalize(file).ok()?;
     // Windows answers in the verbatim form, which never compares equal to the design's folder or
     // a typed path (#25574). Paths on other systems never start with its prefix.
@@ -228,6 +246,13 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
         whole.to_string_lossy().into_owned()
     });
     put(doc, whole);
+    // The file a point cloud is read from again is one against the design's folder too (#44829).
+    for cloud in &mut doc.point_clouds {
+        if let Some(whole) = whole_cloud(from, &cloud.source) {
+            solidcraft_bookmarks::restore(Path::new(&whole));
+            cloud.source = whole;
+        }
+    }
     // A sketch text's font file is read against the design's folder too (#20502).
     let fonts = {
         let mut seen = Cow::Borrowed(&*doc);
@@ -254,10 +279,47 @@ pub(super) fn located(doc: &mut Document, from: Option<&str>) {
     }
 }
 
+/// Whether the path of a point cloud's file stays as it is spelled: none, or one that is whole on a
+/// system other than this one (a drive's path off Windows, one from the root on it), which names no
+/// file here. In a browser they all do: it can't read a desktop design's files, and its own names
+/// say nothing about anyone's folders.
+fn cloud_path_stays(path: &str) -> bool {
+    let drive = matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+    let elsewhere = !Path::new(path).is_absolute() && (drive || path.starts_with(['/', '\\']));
+    cfg!(target_arch = "wasm32") || path.is_empty() || elsewhere
+}
+
+/// The file of a point cloud as the design keeps it in memory: a path relative to the design's
+/// folder is made whole against it. `None`: it stays as it is.
+fn whole_cloud(design: Option<&str>, source: &str) -> Option<String> {
+    if cloud_path_stays(source) || !Path::new(source).is_relative() {
+        return None;
+    }
+    base_dir(design)?;
+    Some(resolve(design, source).to_string_lossy().into_owned())
+}
+
+/// The file of a point cloud of a design saved at `from` as its file at `to` keeps it: relative to
+/// its folder, as a link's path, where the two share a root. `None`: it stays as it is.
+fn kept_cloud(source: &str, from: Option<&str>, to: &str) -> Option<String> {
+    if cloud_path_stays(source) {
+        return None;
+    }
+    Some(rebase(source, from, to)).filter(|kept| kept != source)
+}
+
 /// `design`'s link paths as its file at `to` keeps them, its paths taken against `from`
 /// ([`map_paths`]).
 pub(super) fn filed(design: &mut Cow<'_, Document>, from: Option<&str>, to: &str) {
     map_paths(design, |path| rebase(path, from, to));
+    let kept: Vec<Option<String>> = design.point_clouds.iter().map(|cloud| kept_cloud(&cloud.source, from, to)).collect();
+    if kept.iter().any(Option::is_some) {
+        for (cloud, kept) in design.to_mut().point_clouds.iter_mut().zip(kept) {
+            if let Some(kept) = kept {
+                cloud.source = kept;
+            }
+        }
+    }
     let base = base_dir(Some(to));
     font_paths_through(design, |font| kept_font(base.as_deref(), font));
     section_paths_through(design, |path| rebase(path, from, to));
@@ -420,11 +482,11 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.to_str(), b.to_str()) {
         (Some(a), Some(b)) => solidcraft_io::vfs::same_file(a, b),
         // A name that is not Unicode: judged on its lossy text, which keeps a network or device
-        // prefix, before the disk is asked.
+        // prefix, before the disk is asked ([`real_file`]).
         _ => {
             let (x, y) = (a.to_string_lossy(), b.to_string_lossy());
             let reachable = |p: &str, other: &str| solidcraft_io::vfs::design_path_refusal(p, Some(other)).is_none();
-            reachable(&x, &y) && reachable(&y, &x) && matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+            reachable(&x, &y) && reachable(&y, &x) && matches!((real_file(a), real_file(b)), (Some(x), Some(y)) if x == y)
         }
     }
 }
@@ -553,6 +615,20 @@ impl CycleWalkCache {
     }
 }
 
+fn canonicalize_with_missing_parents(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(name) = cur.file_name() {
+        if let Ok(real) = cur.canonicalize() {
+            return Some(missing.into_iter().rev().fold(real, |p, seg| p.join(seg)));
+        }
+        missing.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+    cur.canonicalize().ok().map(|real| missing.into_iter().rev().fold(real, |p, seg| p.join(seg)))
+}
+
 fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
     let identity = file.canonicalize().unwrap_or_else(|_| {
         // A missing destination already has a name in its real directory. A dangling
@@ -561,10 +637,7 @@ fn link_location(file: &Path, root: Option<&str>) -> LinkLocation {
             .ok()
             .filter(|target| target != file && solidcraft_io::vfs::check_design_path(&target.to_string_lossy(), root).is_ok())
             .unwrap_or_else(|| file.to_path_buf());
-        std::path::absolute(&target)
-            .ok()
-            .and_then(|target| Some(target.parent()?.canonicalize().ok()?.join(target.file_name()?)))
-            .unwrap_or_else(|| absolute(&target))
+        canonicalize_with_missing_parents(&target).unwrap_or_else(|| absolute(&target))
     });
     (identity, parent_dir(file))
 }
@@ -688,7 +761,14 @@ fn walk_component_cycles_with_limits(
             absolute(&resolve(Some(&from), path))
         };
         let shown = file.to_string_lossy();
-        if solidcraft_io::vfs::check_design_path(&shown, root).is_err() {
+        if let Err(err) = solidcraft_io::vfs::check_design_path(&shown, root) {
+            if err.kind() == std::io::ErrorKind::NotFound && destination.is_some() && solidcraft_io::vfs::design_path_refusal(&shown, root).is_none()
+            {
+                let location = resolve_location(&file);
+                if destination.as_ref() == Some(&location.0) {
+                    return Err(component_cycle_error(stack.iter().map(|frame| frame.file.clone()).chain([file])));
+                }
+            }
             continue;
         }
         let location = resolve_location(&file);
@@ -1158,6 +1238,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A name that is not Unicode is compared like other names.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_not_unicode_is_compared_like_other_names() {
+        use std::os::windows::{ffi::OsStringExt as _, fs::symlink_dir};
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        // Half of a surrogate pair: a name Windows takes and Unicode has no text for.
+        let dir = temp.path().join(std::ffi::OsString::from_wide(&[0x61, 0xD800]));
+        assert!(dir.to_str().is_none());
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let file = dir.join("parts").join("a.sc");
+        std::fs::write(&file, b"{}").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(dir.join("parts"), dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(r"\\files.invalid\cad", dir.join("far")).unwrap();
+        let (near, far) = (dir.join("near").join("a.sc"), dir.join("far").join("a.sc"));
+        assert!(may_be_asked(&far), "no limit");
+        solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([temp.path().to_path_buf()])), || {
+            assert!(may_be_asked(&near) && same_file(&file, &near), "a link that stays on this computer");
+            assert!(!may_be_asked(&far) && real_file(&far).is_none() && !same_file(&file, &far), "a link to a share");
+        });
+    }
+
     /// Two links whose names differ only in case are asked of the disk when the design may reach
     /// them, and compared by their text when it may not.
     #[test]
@@ -1404,5 +1510,25 @@ mod tests {
         assert_eq!(cached_c, expected_c);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_cycle_check_catches_self_link_with_missing_parent_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let existing_sub = allowed.join("sub.sc");
+        let missing_dest = allowed.join("New").join("Sub").join("part.sc");
+        std::fs::create_dir_all(&allowed).unwrap();
+        write_links_design(&existing_sub, &[missing_dest.to_string_lossy().as_ref()]);
+
+        let dest_str = missing_dest.to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([allowed.clone()]);
+        solidcraft_io::vfs::scoped(Some(scope), || {
+            let direct = check_written_component_cycles(&dest_str, vec![dest_str.clone()], None).unwrap_err();
+            assert!(matches!(direct, crate::EngineError::LinkCycle { .. }), "{direct}");
+
+            let indirect = check_written_component_cycles(&dest_str, vec![existing_sub.to_string_lossy().into_owned()], None).unwrap_err();
+            assert!(matches!(indirect, crate::EngineError::LinkCycle { .. }), "{indirect}");
+        });
     }
 }

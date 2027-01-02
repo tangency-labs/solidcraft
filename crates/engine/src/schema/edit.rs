@@ -70,6 +70,15 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.dialog_apply` takes nothing: it runs Apply in the app's open dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogApplyParams {}
+
+/// Never produced: headless calls are refused, and the app runs Apply in its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogApplyResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -119,6 +128,9 @@ pub struct UndoResult {
     /// `edit.redo` puts them all back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -138,6 +150,9 @@ pub struct RedoResult {
     /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -252,10 +267,6 @@ fn require_any(schema: &mut Schema, keys: &[&str]) {
     schema.insert("anyOf".into(), Value::Array(branches));
 }
 
-fn feature_required(schema: &mut Schema) {
-    require(schema, "feature");
-}
-
 fn feature_and_name_required(schema: &mut Schema) {
     require(schema, "feature");
     require(schema, "name");
@@ -268,6 +279,10 @@ fn feature_and_set_required(schema: &mut Schema) {
 
 fn delete_needs_a_target(schema: &mut Schema) {
     require_any(schema, &["feature", "features", "groups"]);
+}
+
+fn dependents_needs_a_target(schema: &mut Schema) {
+    require_any(schema, &["feature", "features"]);
 }
 
 fn suppress_needs_a_target(schema: &mut Schema) {
@@ -621,6 +636,10 @@ pub struct TimelineDeleteParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FolderIds")]
     pub groups: Option<FolderIds>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 /// What `timeline.delete` returns.
@@ -649,6 +668,9 @@ pub struct TimelineDeleteResult {
     /// are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing_joints: Option<Vec<super::joints::JointProblem>>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -800,30 +822,44 @@ pub struct TimelineMarkerResult {
     pub marker: usize,
     /// How many features the timeline holds.
     pub features: usize,
+    /// The features that fail now and did not fail before: one that was after the marker, and so not
+    /// built, counts as one that did not. Never set when the marker moves back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
 
-/// What would go with a feature if it were deleted, and which later features would fail
-/// without it. Nothing is changed.
+/// What would go with a feature, or with several deleted together, and which later features would
+/// fail without them. Nothing is changed. Give `feature`, `features` or both.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = feature_required)]
+#[schemars(deny_unknown_fields, transform = dependents_needs_a_target)]
 pub struct TimelineDependentsParams {
-    // Optional in the type and required in the schema (`feature_required`).
     /// The feature, by id or name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FeatureRef")]
     pub feature: Option<FeatureRef>,
+    /// Features checked as one delete, by name or id: one name, or a list. `null` is read as
+    /// absent.
+    #[serde(default)]
+    pub features: Option<FeatureKeys>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 /// What `timeline.dependents` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineDependentsResult {
-    /// The names of the other features that deleting it would delete too.
+    /// The names of the other features that deleting it, or them, would delete too.
     pub deleted_with_it: Vec<String>,
-    /// The names of the features that work now and would fail without it.
+    /// The names of the features that work now and would fail without it, or them.
     pub would_fail: Vec<String>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The names of the canvases that take their size and place from a sketch that would go. They
     /// stay in the design, at the size and place set by hand. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -964,7 +1000,8 @@ pub struct TimelineEditResult {
     pub failing: Vec<FailingFeature>,
     /// That a loft saved leaning off its guide rails follows them after this edit, or that a
     /// reduced fillet, kept at the radius an older version saved it with, gets the size this
-    /// version builds. Absent otherwise.
+    /// version builds. Also what went from the configuration table with an input the edit took
+    /// away, and the cells that still read one. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Joints and mates that solved before and cannot now (the face, edge or origin they hold went),
@@ -972,6 +1009,10 @@ pub struct TimelineEditResult {
     /// are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_joints: Vec<super::joints::JointProblem>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1025,6 +1066,50 @@ pub struct ConvertBlendResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_joints: Vec<super::joints::JointProblem>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InspectPickParams {
+    pub feature: FeatureRef,
+    /// Zero-based position in the saved edges or faces.
+    pub index: usize,
+    pub checkpoint: CheckpointId,
+    /// Occurrence ids from the root. Required for a repeated component.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>")]
+    pub path: Option<Vec<u64>>,
+    /// Also return display lines for the two input bodies.
+    #[serde(default)]
+    pub outline: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickLine {
+    pub picked: bool,
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PickEvidence {
+    pub checkpoint: u64,
+    pub feature: u64,
+    pub input: String,
+    pub index: usize,
+    pub name: String,
+    pub component: u64,
+    pub path: Vec<u64>,
+    pub body: String,
+    pub source_feature: u64,
+    /// Index on the checkpoint input only, never on today's solid.
+    pub topology_index: usize,
+    pub point_mm: [f64; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<PickLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub now: Vec<PickLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1180,11 +1265,27 @@ pub struct FeatureInfo {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// What the last build of the feature counted, for features that keep a report (Living
     /// Hinge: the fields of its create reply, slots to band_width_mm); absent for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "report_schema")]
     pub report: Option<Value>,
+    /// The bodies the feature made, from the model just before it and just after it. Left out
+    /// when the feature is rolled back, suppressed or fails, so it built nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature whose geometry the feature changed. Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature and gone after it (a Combine's tools). Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_bodies: Option<Vec<String>>,
 }
 
 fn report_schema(_: &mut SchemaGenerator) -> Schema {
@@ -2040,9 +2141,15 @@ pub struct TimelineRedefined {
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
     /// kept at the radius an older version saved it with, gets the size this version builds, or
-    /// which bodies an edit that names its bodies leaves the material and colour of behind.
+    /// which bodies an edit that names its bodies leaves the material and colour of behind. Also
+    /// what went from the configuration table with an input the edit took away, and the cells that
+    /// still read one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// That a join kept pieces that only touch as separate bodies, with the edit that makes them
+    /// one body, as the reply of a new feature says it. Absent when it kept none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<super::features::FeatureNotice>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
@@ -2058,6 +2165,13 @@ pub struct TimelineRedefined {
     /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges
@@ -2194,13 +2308,13 @@ mod tests {
         assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
-        assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
+        assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups", "to_marker"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
         assert_keys(input_schema_for::<super::TimelineUseRebuiltParams>(), &["bodies"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
-        assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature"]);
+        assert_keys(input_schema_for::<TimelineDependentsParams>(), &["feature", "features", "to_marker"]);
         assert_keys(input_schema_for::<TimelineSuppressParams>(), &["feature", "features", "groups", "suppressed"]);
         assert_keys(input_schema_for::<TimelineEditParams>(), &["feature", "set"]);
         assert_keys(input_schema_for::<TimelineInspectParams>(), &["feature", "features", "group"]);
@@ -2635,6 +2749,140 @@ mod tests {
         let both = json!({"feature": 1, "suppressed": true, "warnings": [{"feature": "Wall", "warning": null}, "Plate is kept as it was saved"]});
         matches(suppress(), "timeline.suppress", &both);
         assert!(!conforms(suppress().as_value(), suppress().as_value(), &json!({"feature": 1, "suppressed": true, "warnings": [5]})));
+    }
+
+    /// The part of #30933: a 40 x 30 x 10 plate with a pocket, `Box2`, and a round on its floor, `Fillet1`.
+    fn plate_with_a_rounded_pocket() -> Session {
+        let mut s = Session::default();
+        for (id, p) in [
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})),
+            ("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]})),
+            ("solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+
+    fn floor_round_fails() -> Value {
+        json!([{"feature": "Fillet1", "error": "nothing to blend: `Box2` is suppressed"}])
+    }
+
+    /// #30933, redo.json: what Suppress says it breaks, Redo says again, and so does an Undo that brings the
+    /// failure back. A step that repairs it, or finds it failing already, names nothing.
+    #[test]
+    fn undo_and_redo_name_the_features_they_make_fail() {
+        let mut s = plate_with_a_rounded_pocket();
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails());
+        assert_eq!(run("edit.undo", json!({})), json!({"undone": "Suppress Feature"}));
+        let redone = run("edit.redo", json!({}));
+        assert_eq!(redone, json!({"redone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<RedoResult>(), "edit.redo", &redone);
+
+        run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"}));
+        assert!(run("edit.undo", json!({})).get("failing").is_none(), "it failed before");
+        assert!(run("edit.redo", json!({})).get("failing").is_none(), "it failed before");
+
+        run("timeline.suppress", json!({"feature": "Box2", "suppressed": false}));
+        let undone = run("edit.undo", json!({}));
+        assert_eq!(undone, json!({"undone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<UndoResult>(), "edit.undo", &undone);
+    }
+
+    /// #30933, rollback.json: each command that moves the marker forward names a feature that fails now that it is
+    /// built, whether the change that broke it came before or after the marker went back. Moved back, or where it
+    /// is already, it names nothing.
+    #[test]
+    fn moving_the_marker_forward_names_the_features_that_fail() {
+        for (id, p) in [
+            ("timeline.rollback", json!({"position": "end"})),
+            ("timeline.roll_to", json!({"position": "end"})),
+            ("timeline.roll_to_end", json!({})),
+            ("timeline.step_forward", json!({})),
+        ] {
+            for rolled_back_first in [true, false] {
+                let mut s = plate_with_a_rounded_pocket();
+                let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+                let back = json!({"features": 3, "marker": 2});
+                if rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails(), "{id}");
+                if !rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                let forward = run(id, p.clone());
+                assert_eq!(forward, json!({"features": 3, "marker": 3, "failing": floor_round_fails()}), "{id}, back first: {rolled_back_first}");
+                matches(output_schema_for::<TimelineMarkerResult>(), id, &forward);
+                assert_eq!(run(id, p.clone()), json!({"features": 3, "marker": 3}), "{id} again");
+            }
+        }
+    }
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// The plate as an extrude of the sketch `Outline`, with the pocket `Box1` suppressed, so that `Fillet1` fails.
+    fn plate_from_a_sketch_whose_round_fails() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Plate"}));
+        let pocket = json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.box", pocket);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2}));
+        assert_eq!(run(&mut s, "timeline.suppress", json!({"feature": "Box1"}))["failing"][0]["feature"], "Fillet1");
+        s
+    }
+
+    fn failing_now(s: &Session) -> Vec<&str> {
+        s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect()
+    }
+
+    /// While a sketch is open the features after it are not built. An Undo that closes it builds them again and
+    /// names none that failed when the sketch was opened.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_nothing_that_failed_before() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        assert_eq!(run(&mut s, "edit.undo", json!({})), json!({"undone": "Edit Sketch"}));
+        assert_eq!(failing_now(&s), ["Fillet1"]);
+    }
+
+    /// The round was after the marker when the sketch was opened, so it was not built. An Undo that closes the
+    /// sketch and puts the marker at the end builds it, and names it.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_what_was_after_the_marker() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline", "restore_marker": null}));
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&undone["undone"], &undone["failing"][0]["feature"]), (&json!("Edit Sketch"), &json!("Fillet1")), "{undone}");
+        assert_eq!(undone["failing"].as_array().map(Vec::len), Some(1), "{undone}");
+    }
+
+    /// Closing the view a sketch is edited in finishes it, and the features after it wait for the next
+    /// evaluation. An Undo that comes first names what it breaks, not what failed when the sketch was opened.
+    #[test]
+    fn an_undo_right_after_a_sketchs_view_closed_names_nothing_that_failed_before() {
+        for (step, breaks) in [
+            (("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"})), false),
+            (("timeline.suppress", json!({"feature": "Box1", "suppressed": false})), true),
+        ] {
+            let mut s = plate_from_a_sketch_whose_round_fails();
+            run(&mut s, step.0, step.1);
+            run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+            let view = s.sketching_view.unwrap_or(1) + 99;
+            s.sketching_view = Some(view);
+            assert!(s.prepare_view_close(view).unwrap().is_some() && s.needs_sketch_finish_evaluation());
+            assert!(failing_now(&s).is_empty(), "the round waits");
+            let undone = run(&mut s, "edit.undo", json!({}));
+            assert_eq!(undone.get("failing").is_some(), breaks, "{undone}");
+            assert_eq!(failing_now(&s), ["Fillet1"]);
+        }
     }
 
     #[test]

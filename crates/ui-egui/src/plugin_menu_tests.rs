@@ -3082,6 +3082,51 @@ fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
     assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
 }
 
+/// A declared group's button can be taken off the Model tab and put back from the Plugins menu, as
+/// a command's can (#44261): the group and its commands stay in the menu, the choice is saved, and it
+/// stays with the group when the plugin lists another one before it.
+#[test]
+fn a_declared_ribbon_group_can_be_unpinned_and_keeps_its_menu() {
+    fn pin(app: &SolveApp) -> crate::ui_kit::Item {
+        let menu = ribbon_pin_rows(app);
+        let group = menu.iter().flat_map(|row| &row.children).find(|row| row.label == "Gears").expect("the group stays in the menu");
+        assert_eq!(group.children.len(), 2, "with its commands");
+        assert!(group.children.iter().all(|row| row.secondary.is_none()), "a command in a group has no button to pin");
+        (**group.secondary.as_ref().expect("the group's row has a pin")).clone()
+    }
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![grouped_gears()];
+    let gears = "plugin_group:gears:Gears";
+    let first = pin(&app);
+    assert_eq!((first.id.as_str(), first.checked, first.keep_open), ("plugin_pin:plugin_group:gears:Gears", Some(true), true));
+    assert!(choose_pin(&mut app, &first.id));
+    assert!(!app.toolbar_custom.plugin_pinned(gears));
+    assert!(app.toolbar_custom.plugin_pinned("plugin_entry:gears:inspect"), "the other button stays");
+    assert_eq!(pin(&app).checked, Some(false));
+
+    // Saved with the toolbar, and still this group's after an update puts another before it.
+    let mut restored = crate::toolbar_custom::ToolbarCustom::default();
+    restored.load(&app.toolbar_custom.prefs());
+    app.toolbar_custom = restored;
+    app.plugin_menu.listed[0].ribbon_groups =
+        serde_json::from_value(json!([{"label":"Checks","entries":["inspect"]},{"label":"Gears","entries":["bevel","spur"]}])).unwrap();
+    let shown = |app: &SolveApp| -> Vec<String> {
+        let shown = |b: &RibbonButton| b.pin.as_deref().is_none_or(|pin| app.toolbar_custom.plugin_pinned(pin));
+        ribbon_buttons(app).into_iter().filter(shown).map(|b| b.label).collect()
+    };
+    assert_eq!(shown(&app), ["Checks"]);
+    let again = pin(&app);
+    assert!(choose_pin(&mut app, &again.id));
+    assert_eq!(shown(&app), ["Checks", "Gears"]);
+    assert!(app.toolbar_custom.prefs().get("plugin_unpinned").is_none(), "nothing is left in the settings");
+
+    // The longest label a plugin may give, in a script of four bytes a character.
+    app.plugin_menu.listed[0].ribbon_groups[1].label = "𝔤".repeat(80);
+    let long = ribbon_buttons(&app)[1].pin.clone().unwrap();
+    assert!(choose_pin(&mut app, &format!("plugin_pin:{long}")) && !app.toolbar_custom.plugin_pinned(&long));
+    assert!(choose_pin(&mut app, "plugin_pin:plugin_group:gears:Gone") && app.toolbar_custom.plugin_pinned("plugin_group:gears:Gone"));
+}
+
 #[test]
 fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
@@ -4918,9 +4963,15 @@ mod native {
 
     /// Write the "sample" plugin, whose panel "jobs" lists rows that run its `make` entry, to `folder`.
     fn write_panel_plugin(folder: &std::path::Path) {
+        write_panel_plugin_running(folder, "inspect.measure", json!(["commands@0.2", "ui@0.1"]), json!([]));
+    }
+
+    /// As [`write_panel_plugin`], with an entry `make` that runs `command` and answers what it replied,
+    /// and with these `capabilities` and `listeners`.
+    fn write_panel_plugin_running(folder: &std::path::Path, command: &str, capabilities: Value, listeners: Value) {
         std::fs::create_dir_all(folder).unwrap();
-        let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","ui@0.1"],"runtime":{
-            "module":"plugin.wasm","commands":["inspect.measure"],"entries":[{"name":"make","effect":"read","input_schema":{
+        let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":capabilities,"runtime":{
+            "module":"plugin.wasm","commands":[command],"listeners":listeners,"entries":[{"name":"make","effect":"read","input_schema":{
                 "type":"object","properties":{"panel":{"type":"string"},"event":{"type":"string"},"path":{"type":"string"},"row":{"type":["string","null"]},"value":{"type":["object","string","null"]}}
             }}],"limits":{"fuel":1000000,"memory_mib":2,"deadline_ms":5000},
             "ui":{"ui_version":1,"panels":[{"id":"jobs","title":"Jobs","zones":["bottom"],"layout":{"root":0,"nodes":[{"widget":{"table":{
@@ -4931,12 +4982,150 @@ mod native {
         let source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
             .replace("__PACKAGE__", package)
             .replace("__VERSION__", version)
-            .replace("__COMMAND__", "inspect.measure")
-            .replace("__COMMAND_LEN__", "15")
+            .replace("__COMMAND__", command)
+            .replace("__COMMAND_LEN__", &command.len().to_string())
             .replace("__ARGS__", "{}")
             .replace("__ARGS_LEN__", "2");
         std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
         std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+    }
+
+    /// The plugin of [`write_panel_plugin`], whose row click also asks `craft:plugin/timer` to call
+    /// `make` again in 30 s. That call is no click, so it writes "ready" where the click wrote "posted".
+    fn write_timer_plugin(folder: &std::path::Path) {
+        write_panel_plugin(folder);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("plugin.json")).unwrap()).unwrap();
+        manifest["capabilities"].as_array_mut().unwrap().push(json!("timer@0.1"));
+        std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+        let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
+        let mut source = include_str!("../../craft-plugin-wasm/src/ui_fixture.wat")
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2");
+        let mut edit = |old: &str, new: &str, times: usize| {
+            assert_eq!(source.matches(old).count(), times, "{old}");
+            source = source.replace(old, new);
+        };
+        edit(
+            "  (core module $main (;0;)\n",
+            r#"  (type $timer-import (instance
+    (alias outer 1 $plugin-error (type $error))
+    (export "plugin-error" (type $export-error (eq $error)))
+    (type $done (result (error $export-error)))
+    (type $after (func (param "ms" u64) (param "entry" string) (result $done)))
+    (export "after" (func (type $after)))))
+  (import "craft:plugin/timer@0.2.0" (instance $timer (type $timer-import)))
+  (alias export $timer "after" (func $after))
+  (core module $main (;0;)
+"#,
+            1,
+        );
+        edit(
+            "    (import \"ui\" \"set-data\" (func $set-data (type 0)))\n",
+            "    (import \"ui\" \"set-data\" (func $set-data (type 0)))\n    (import \"timer\" \"after\" (func $after (param i64 i32 i32 i32)))\n",
+            1,
+        );
+        edit(
+            "(result i32)\n      call $box\n",
+            "(result i32)\n      call $box\n      global.get $selected\n      if\n        i64.const 30000 i32.const 4040 i32.const 4 i32.const 5120 call $after\n      end\n",
+            1,
+        );
+        // The shim and its fix-up carry one more function, with the timer's own signature.
+        edit("(table (;0;) 2 2 funcref)", "(table (;0;) 3 3 funcref)", 2);
+        edit(
+            "    (func $shim-set-data (type 0)",
+            r#"    (type $after (func (param i64 i32 i32 i32)))
+    (export "2" (func $shim-after))
+    (func $shim-after (type $after) (param i64 i32 i32 i32)
+      local.get 0 local.get 1 local.get 2 local.get 3 i32.const 2 call_indirect (type $after))
+    (func $shim-set-data (type 0)"#,
+            1,
+        );
+        edit(
+            "    (import \"\" \"$imports\" (table",
+            "    (import \"\" \"2\" (func (;2;) (param i64 i32 i32 i32)))\n    (import \"\" \"$imports\" (table",
+            1,
+        );
+        edit("(i32.const 0) func 0 1)", "(i32.const 0) func 0 1 2)", 1);
+        edit(
+            "  (core instance $main (;2;)",
+            r#"  (alias core export $wit-component-shim-instance "2" (core func $indirect-after))
+  (core instance $timer-shim (export "after" (func $indirect-after)))
+  (core instance $main (;2;)"#,
+            1,
+        );
+        edit(
+            "      (with \"ui\" (instance $ui-shim))\n",
+            "      (with \"ui\" (instance $ui-shim))\n      (with \"timer\" (instance $timer-shim))\n",
+            1,
+        );
+        edit(
+            "  (core instance $fixup-args (;3;)\n",
+            r#"  (core func $lower-after (canon lower (func $after) (memory $memory) (realloc $realloc)))
+  (core instance $fixup-args (;3;)
+    (export "2" (func $lower-after))
+"#,
+            1,
+        );
+        std::fs::write(folder.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+    }
+
+    /// A real plugin sets a timer from a click in its panel, and its callback fills the panel, also
+    /// when the design changes while the callback runs.
+    #[test]
+    fn a_plugin_timer_set_by_a_click_fills_the_panel_later() {
+        use solidcraft_engine::plugin::ui::UiValue;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let folder = h.dir.join("sample");
+        write_timer_plugin(&folder);
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        h.app.preferences.plugin_grants.insert(
+            "sample".into(),
+            solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+        );
+        h.frames(1);
+        let (initial, _) = h.call_queued("engine.execute", json!({"command":"sample.make","params":{"approval":inspected["approval"],"params":{}}}));
+        assert_eq!(initial["ok"], true, "{initial}");
+        h.frames(3);
+        assert!(h.app.session.plugin_state.timers.is_empty(), "only the click sets the timer");
+        let at = crate::scenario::rect_of("plugin-panel:sample:jobs:row:op1").expect("a real shared-host table row").center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(at, pressed));
+        }
+        settle(&mut h);
+        h.frames(2);
+        let state = |h: &crate::scenario::Harness| {
+            let mut data = h.app.session.plugin_panels()[0].data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
+        };
+        assert_eq!(state(&h), Some(UiValue::Text("posted".into())));
+        let timers = &h.app.session.plugin_state.timers;
+        assert_eq!(timers.len(), 1, "{timers:?}");
+        assert_eq!((timers[0].entry.as_str(), timers[0].interval_ms), ("make", None));
+        // Nothing else may wait for its turn when the timer comes due.
+        crate::plugin_events::drain(&mut h.app).unwrap();
+
+        // The design changes while the callback runs, so what it read is out of date.
+        h.app.now += 60.0;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        assert!(h.app.session.plugin_state.timers[0].running);
+        h.app.session.execute("document.metadata.set", &json!({"key":"description","value":"Edited meanwhile"})).unwrap();
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        assert_eq!(state(&h), Some(UiValue::Text("posted".into())), "an outdated answer isn't shown");
+
+        h.app.now += 1.0;
+        crate::plugin_events::tick(&mut h.app, &h.ctx);
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        assert_eq!(state(&h), Some(UiValue::Text("ready".into())), "the callback ran again and filled the panel");
+        assert!(h.app.session.plugin_state.timers.is_empty(), "a one-time timer ends with its answer");
     }
 
     /// Another design comes to the front: it gets the installed plugins' panels at once. The Model
@@ -5083,6 +5272,95 @@ mod native {
             location,
             "a new explicit show request reopens a restored closed instance"
         );
+    }
+
+    /// Draws `frames` frames, waiting after each for the listeners it called, and takes each answer of
+    /// the "sample" plugin's `make` as it comes in: one for each time it was called.
+    fn listener_answers(h: &mut crate::scenario::Harness, frames: usize) -> Vec<Value> {
+        let mut answers = Vec::new();
+        for _ in 0..frames {
+            h.frame();
+            crate::plugin_events::drain(&mut h.app).unwrap();
+            answers.extend(Arc::make_mut(&mut h.app.session.plugin_state.listener_data).remove("sample.make"));
+        }
+        answers
+    }
+
+    /// A plugin panel that is open hears that the view was turned: once, when the view has come to
+    /// rest, and what the plugin then reads is the camera as it was left. With the panel closed,
+    /// turning the view starts no work and the plugin hears nothing.
+    #[test]
+    fn turning_the_view_reaches_an_open_plugin_panel_once_and_a_closed_one_never() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let folder = h.dir.join("sample");
+        let listeners = json!([{"entry":"make","on":["view.changed"]}]);
+        write_panel_plugin_running(&folder, "view.camera", json!(["commands@0.2", "ui@0.1", "view@0.1"]), listeners);
+        h.use_plugins_dir(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        // A listener runs by itself, so the user must have approved this exact package.
+        h.app.preferences.plugin_grants.insert(
+            "sample".into(),
+            solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+        );
+        // The folder is read beside the window, in its own time: the frame starts that, and the panel
+        // is there once it has ended.
+        h.frame();
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+        // Frames are 1/60 s apart, so 90 are 1.5 s: longer than the first fit of the view and the
+        // 0.1 s a listener waits for the view to rest.
+        listener_answers(&mut h, 90);
+        let panel = h.app.session.plugin_panels()[0].clone();
+        let id = crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel).unwrap();
+        let open = |h: &crate::scenario::Harness| {
+            h.app.panel_runtime().unwrap().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open)
+        };
+        assert!(open(&h), "the panel opens by itself");
+        assert!(h.app.cam_anim.is_none() && crate::plugin_events::idle(&h.app), "the view and the listeners are at rest");
+        assert!(listener_answers(&mut h, 30).is_empty(), "a view at rest calls nobody");
+
+        // Three turns of 0.1 rad, a frame apart: 1/60 s is less than the 0.1 s wait, so the view
+        // counts as moving until after the last one.
+        let mut turned = h.app.cam;
+        for _ in 0..3 {
+            h.app.cam.yaw += 0.1;
+            turned.yaw += 0.1;
+            assert!(listener_answers(&mut h, 1).is_empty(), "not while the view still turns");
+        }
+        // The camera a plugin reads carries the field of view the window draws with.
+        turned.fov = h.app.view_fov();
+        // 30 frames are 0.5 s: time for the call, and for a second one if there were any.
+        let answers = listener_answers(&mut h, 30);
+        assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+        assert_eq!(answers.len(), 1, "one call for the whole turn: {answers:?}");
+        let read: solidcraft_viewport::Camera = serde_json::from_value(answers[0]["camera"].clone()).unwrap();
+        assert_eq!(read, turned, "the plugin reads the camera as the turn left it");
+
+        h.app
+            .dispatch_panel_layout(solidcraft_engine::panels::LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![solidcraft_engine::panels::Mutation::Close { instance: id.clone() }],
+            })
+            .unwrap();
+        listener_answers(&mut h, 30);
+        assert!(!open(&h), "the panel is closed");
+        assert!(crate::plugin_events::idle(&h.app), "nothing is left to tell from before");
+        // The first look sees the turn, the second comes after the 0.1 s wait and lets it go.
+        let mut started = 0;
+        h.app.cam.yaw += 0.1;
+        for wait in [0.0, 0.11] {
+            assert_eq!(crate::plugin_events::idle(&h.app), wait == 0.0, "the turn is noticed, and waits");
+            h.app.now += wait;
+            crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |_, _| {
+                started += 1;
+                None
+            });
+        }
+        assert_eq!(started, 0, "no worker for a closed panel");
+        assert!(crate::plugin_events::idle(&h.app), "and the turn is not kept for later");
+        // The same over the window's own frames.
+        h.app.cam.yaw += 0.1;
+        assert!(listener_answers(&mut h, 30).is_empty(), "a closed panel hears nothing");
     }
 
     fn settle(h: &mut crate::scenario::Harness) {

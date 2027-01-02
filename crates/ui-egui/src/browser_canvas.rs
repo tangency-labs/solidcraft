@@ -24,6 +24,8 @@ pub(crate) struct TraceState {
     pub tolerances: Vec<f64>,
     pub active: Option<usize>,
     independent_tolerances: bool,
+    /// Trace into lines, arcs and circles where the outline follows them (`shapes: "simple"`).
+    simple: bool,
     confirmed: Vec<[f64; 2]>,
     picks: Vec<TracePick>,
     next_pick: u64,
@@ -40,6 +42,7 @@ impl Default for TraceState {
             tolerances: Vec::new(),
             active: None,
             independent_tolerances: false,
+            simple: false,
             confirmed: Vec::new(),
             picks: Vec::new(),
             next_pick: 0,
@@ -749,6 +752,14 @@ pub(crate) fn lost_frame(doc: &solidcraft_engine::doc::Document, c: &solidcraft_
     doc.feature(anchor.sketch).is_none().then(|| tr!("browser.canvas_sketch_gone").to_string())
 }
 
+/// "Show the whole picture", for a picture on a face, which is cut to that face without it
+/// (#28785): its new state when clicked. One on a plane always shows whole and has no such row.
+fn whole_row(ui: &mut egui::Ui, c: &Canvas) -> Option<bool> {
+    let clicked =
+        c.on_face() && ui_kit::checkbox_row_with_help(ui, "canvas_whole", tr!("browser.canvas_whole"), c.whole, tr!("browser.canvas_whole_tip"));
+    clicked.then_some(!c.whole)
+}
+
 pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut m) = app.tree.canvas_panel.clone() else { return };
     let Some(c) = app.session.doc.canvases.iter().find(|c| c.id == m.canvas).cloned() else {
@@ -774,6 +785,8 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     // "Follow a frame in the sketch" clicked: Some(true) ties the image to a construction
     // rectangle in a sketch (Frame Sketch), Some(false) sets it free again (#18405).
     let mut follow: Option<bool> = None;
+    // "Show the whole picture" clicked: its new state.
+    let mut whole: Option<bool> = None;
     // Edit Sketch clicked: the sketch whose frame the image follows.
     let mut open_sketch: Option<u64> = None;
     let (units, decimals) = (app.session.doc.units.clone(), app.preferences.length_decimals);
@@ -815,12 +828,15 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     trace_rows(ui, &mut m, trace_height);
                     let wheel_enabled = app.preferences.trace_tolerance_wheel;
                     if ui_kit::checkbox_row(ui, "trace_tolerance_wheel", tr!("browser.trace_tolerance_wheel_option"), wheel_enabled) {
-                        app.preferences.trace_tolerance_wheel = !wheel_enabled;
+                        crate::prefs::remember_send_choice(app, |p| p.trace_tolerance_wheel = !wheel_enabled);
                         reset_wheel(&mut m);
                     }
                     if ui_kit::checkbox_row(ui, "trace_independent", tr!("browser.trace_independent"), m.trace_state.independent_tolerances) {
                         m.trace_state.independent_tolerances = !m.trace_state.independent_tolerances;
                         reset_wheel(&mut m);
+                    }
+                    if ui_kit::checkbox_row(ui, "trace_simple", tr!("browser.trace_simple"), m.trace_state.simple) {
+                        m.trace_state.simple = !m.trace_state.simple;
                     }
                     let label = match m.trace_state.active {
                         Some(i) if m.trace_state.independent_tolerances => {
@@ -885,6 +901,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 if changed {
                     edit = Some(json!({ "canvas": name, "opacity": op, "flip": flip }));
                 }
+                whole = whole_row(ui, &c);
             } else {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
                     follow = Some(true);
@@ -927,8 +944,12 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     edit = Some(p);
                 }
+                whole = whole_row(ui, &c);
             }
         });
+    if let Some(whole) = whole {
+        edit.get_or_insert_with(|| json!({ "canvas": name }))["whole"] = json!(whole);
+    }
     if m.trace && !applying && !closed && action != ui_kit::Action::Cancel && action != ui_kit::Action::Ok {
         update_trace(app, ctx, &mut m, &c);
     }
@@ -1398,7 +1419,13 @@ fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: ObjectId) -> Va
     store_tolerance(panel);
     let regions: Vec<_> =
         panel.points.iter().zip(&panel.trace_state.tolerances).map(|(at, tolerance)| json!({ "at": at, "tolerance": tolerance })).collect();
-    json!({ "canvas": canvas, "regions": regions, "resolution": panel.trace_state.resolution })
+    let mut params = json!({ "canvas": canvas, "regions": regions, "resolution": panel.trace_state.resolution });
+    if panel.trace_state.simple
+        && let Some(params) = params.as_object_mut()
+    {
+        params.insert("shapes".into(), "simple".into());
+    }
+    params
 }
 
 fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
@@ -1516,7 +1543,7 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
                 + t.space_4 * 2.0
         })
         .fold(0.0_f32, f32::max);
-    // Reserve room for both options and the slider.
+    // Reserve room for the three options and the slider.
     let reserved = t.form_header_height
         + t.form_footer_height
         + t.space_24 * 2.0
@@ -1524,8 +1551,8 @@ fn trace_rows(ui: &mut egui::Ui, panel: &mut crate::browser::CanvasPanel, availa
         + status_height
         + performance_height
         + warning.rect.height()
-        + t.control_height * 4.0
-        + t.form_gap_y * 8.0;
+        + t.control_height * 5.0
+        + t.form_gap_y * 9.0;
     let list_height = (available_height.min(ui.ctx().content_rect().height()) - reserved).max(t.control_height);
     let colors = region_colors(panel.points.len(), panel.trace_state.active);
     let mut selected = None;
@@ -2439,6 +2466,57 @@ mod tests {
         assert!(h.app.dialog.is_none() && h.app.session.doc.feature(plain).is_none(), "no question for a sketch no image follows");
     }
 
+    /// A flange and an extrude share a sketch an image follows. Deleting both takes the sketch with
+    /// the last one, so the card names the image though neither feature alone would (#24348). In
+    /// the order that leaves the sketch in the design, nothing is asked.
+    #[test]
+    fn deleting_the_last_users_of_a_sketch_names_the_canvas_that_follows_it() {
+        for (takes_sketch, order) in [(true, ["Copy", "Lip"]), (false, ["Lip", "Copy"])] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.language = "en".into();
+            h.app.home.open = false;
+            let image = canvas(&mut h);
+            let mut run = |id: &str, params: serde_json::Value| h.app.run(id, params).unwrap_or_else(|e| panic!("{id}: {e}"));
+            run("sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+            run("sketch.finish", json!({}));
+            run("sheet.flange", json!({"sketch": "Base"}));
+            run("sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"}));
+            run("solid.extrude", json!({"sketch": "Lip Profile", "distance": 1, "operation": "new_body", "name": "Copy"}));
+            let sketch = h.app.session.doc.find_feature("Lip Profile").unwrap().id;
+            let points: Vec<_> = h.app.session.doc.sketch(sketch).unwrap().points.iter().map(|p| p.id.clone()).collect();
+            let anchor = json!({"sketch": sketch, "bottom_left": points[1], "bottom_right": points[2]});
+            h.app.run("canvas.edit", json!({"canvas": image, "anchor": anchor})).unwrap();
+            let ids = order.map(|name| h.app.session.doc.find_feature(name).unwrap().id).to_vec();
+
+            crate::timeline::delete_features(&mut h.app, ids);
+            h.frames(3);
+            let asked = match h.app.dialog.as_ref().map(|d| &d.kind) {
+                Some(crate::dialogs::Kind::ConfirmDelete { canvases, .. }) => canvases.len(),
+                _ => 0,
+            };
+            assert_eq!(asked, usize::from(takes_sketch), "{order:?}");
+            if takes_sketch {
+                h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+                h.frames(2);
+            }
+            assert!(h.app.session.doc.find_feature("Lip").is_none() && h.app.session.doc.find_feature("Copy").is_none());
+            assert_eq!(h.app.session.doc.feature(sketch).is_none(), takes_sketch, "{order:?}");
+        }
+    }
+
+    /// The card has no scroll bar, so many images, or long names, are cut short in it.
+    #[test]
+    fn the_delete_question_stays_short_with_many_canvases() {
+        crate::i18n::install();
+        let names: Vec<String> = (1..=300).map(|n| format!("Scan {n} {}", "long name ".repeat(30))).collect();
+        let said = crate::delete::lost_canvases(&names);
+        assert!(said.contains("Scan 6 ") && !said.contains("Scan 7 ") && said.contains("294"), "{said}");
+        assert!(said.chars().count() < 400, "{said}");
+        let few = crate::delete::lost_canvases(&["Front".to_string(), "Side".to_string()]);
+        assert!(few.ends_with("Front, Side"), "{few}");
+    }
+
     #[test]
     fn trace_region_asks_for_a_click_then_the_tolerance() {
         let mut h = crate::scenario::Harness::new();
@@ -2533,6 +2611,25 @@ mod tests {
         assert_eq!(panel.points, vec![first]);
         assert_eq!(panel.trace_state.tolerances, vec![7.0]);
         assert_eq!(panel.tolerance, 7.0);
+    }
+
+    /// #18423: the switch for lines, arcs and circles is off at first and asks for them once on.
+    #[test]
+    fn trace_card_asks_for_simple_shapes_when_switched_on() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        let c = colored_canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
+        panel.points = vec![trace_point(&c, 20.0, 20.0)];
+        panel.picked_both = true;
+        h.app.tree.canvas_panel = Some(panel);
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.frames(6);
+        assert!(super::trace_params(h.app.tree.canvas_panel.as_mut().unwrap(), c.id).get("shapes").is_none());
+        h.step(&json!({"click":{"handle":"sketch_palette:toggle:trace_simple"}})).unwrap();
+        h.frames(2);
+        assert_eq!(super::trace_params(h.app.tree.canvas_panel.as_mut().unwrap(), c.id)["shapes"], json!("simple"));
     }
 
     #[test]

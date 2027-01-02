@@ -56,6 +56,9 @@ impl MeshCell {
                 *failure = None;
                 Ok(self.ready.get_or_init(|| Arc::new(mesh)).clone())
             }
+            // Told to stop before it was made: nothing is wrong with the body, and the next read
+            // makes it.
+            Err(error @ kernel::KernelError::Stopped(_)) => Err(error),
             Err(error) => {
                 if failure.as_deref() != Some(&error) {
                     log::warn!("Display tessellation failed: {error}");
@@ -182,7 +185,8 @@ pub(super) struct PlacedMesh {
     body: Body,
     mesh: Arc<MeshCell>,
     /// The box of `mesh`, unmoved ([`ModelBody::reference_bounds`]).
-    bounds: OnceLock<solidcraft_geom::Aabb3>,
+    /// Shared by every placement, as the mesh is: the box goes over all its points.
+    bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
     /// The definition's display plans and their meshes by display quality (its own cells):
     /// each placement draws them moved, so a part is planned once however often it is placed.
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
@@ -240,7 +244,7 @@ impl PlacedMesh {
             Some(original) => Self {
                 body: original.body.clone(),
                 mesh: original.mesh.clone(),
-                bounds: OnceLock::new(),
+                bounds: original.bounds.clone(),
                 plans: original.plans.clone(),
                 plan_meshes: original.plan_meshes.clone(),
                 running_on: original.running_on.clone(),
@@ -251,7 +255,7 @@ impl PlacedMesh {
             None => Self {
                 body: source.body.clone(),
                 mesh: source.mesh.clone(),
-                bounds: OnceLock::new(),
+                bounds: source.bounds.clone(),
                 plans: source.plan.clone(),
                 plan_meshes: source.plan_mesh.clone(),
                 running_on: source.running_on.clone(),
@@ -963,6 +967,21 @@ mod tests {
         }))
     }
 
+    /// Work that was told to stop, such as a measurement nobody waits for, keeps no failure: the
+    /// next display read makes the mesh (#46269). Another error is kept, as before.
+    #[test]
+    fn a_mesh_told_to_stop_is_made_by_the_next_read() {
+        let cell = MeshCell::default();
+        let stopped = kernel::KernelError::Stopped("mesh: cancelled".into());
+        assert_eq!(cell.make(MeshRead::Display, || Err(stopped.clone())).unwrap_err(), stopped);
+        assert!(cell.make(MeshRead::Display, || Ok(Mesh::default())).is_ok());
+
+        let cell = MeshCell::default();
+        let failed = kernel::KernelError::Failed("mesh".into());
+        assert_eq!(cell.make(MeshRead::Display, || Err(failed.clone())).unwrap_err(), failed);
+        assert_eq!(cell.make(MeshRead::Display, || panic!("kept")).unwrap_err(), failed);
+    }
+
     #[test]
     fn a_successfully_empty_reference_is_still_cached() {
         let cell = MeshCell::default();
@@ -1157,6 +1176,9 @@ mod tests {
         for p in &placed {
             let (mesh, m) = p.mesh_in_place();
             assert!(Arc::ptr_eq(&mesh, &own), "the definition's mesh, not a copy");
+            let _ = p.reference_bounds();
+            let box_of = |b: &ModelBody| b.mesh_placement.as_ref().map(|m| m.bounds.clone()).unwrap();
+            assert!(Arc::ptr_eq(&box_of(p), &source.bounds) && source.mesh_bounds_made(), "its box worked out once for all copies");
             assert!(!p.mesh_bounds_made());
             let bounds = p.mesh_bounds();
             assert!(p.mesh_bounds_made() && p.clone().mesh_bounds_made(), "worked out once, shared by its clones");

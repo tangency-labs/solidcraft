@@ -61,6 +61,10 @@ pub struct Canvas {
     /// until it is unlocked. Its opacity, visibility and name can still change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Shown whole although it lies on a face (#28785). Off, a picture on a face shows only on
+    /// that face, as designs saved before always do. One on a plane shows whole either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// The component it belongs to (its plane is in that component's frame, so it moves with
     /// the component's occurrence); 0 = the root.
     #[serde(default, skip_serializing_if = "is_root")]
@@ -382,12 +386,27 @@ impl crate::Document {
         next.canvases.iter().filter(follows_lost).map(|c| c.name.clone()).collect()
     }
 
+    /// [`Self::canvases_losing_sketch`] for deleting `features` one after another, as
+    /// `timeline.delete` does: a sketch that only several of them use goes with the last one, so
+    /// the canvas that follows it shows in none of the checks of one feature.
+    pub fn canvases_lost_by_deleting(&self, features: &[u64]) -> Vec<String> {
+        if self.canvases.iter().all(|c| c.anchor.is_none()) {
+            return Vec::new();
+        }
+        let mut next = self.clone();
+        for id in features {
+            // One an earlier delete took with it is gone already.
+            let _ = next.delete_feature(*id);
+        }
+        self.canvases_losing_sketch(&next)
+    }
+
     /// The face canvas `c` is placed on (its plane is the face, turned over or not), with the
     /// map from that body's own coordinates into `c`'s component frame: the face found as the
     /// plane resolves it, by its exact attachment ([`Document::anchored_face_indices`], every
     /// piece of it) or, on an older design, by its name at the picked point. `None` for a canvas
     /// on any other plane, or when the face is gone.
-    fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
+    pub fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
         if !c.on_face() {
             return None;
         }
@@ -626,6 +645,7 @@ mod tests {
             flip,
             visible: true,
             locked: false,
+            whole: false,
             component: 0,
             anchor: None,
         }

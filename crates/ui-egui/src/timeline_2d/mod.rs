@@ -731,9 +731,9 @@ mod tests {
         };
         // A saved state may have repeated names. A lookup by name still takes its first match.
         Arc::make_mut(&mut s.model.results[0].state).bodies =
-            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)];
+            vec![body(&previous, "Gone", 1), body(&previous, "Moved", 2), body(&previous, "Same", 3)].into();
         Arc::make_mut(&mut s.model.results[1].state).bodies =
-            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)];
+            vec![body(&previous, "Same", 3), body(&current, "Moved", 4), body(&previous, "Moved", 5), body(&previous, "New", 6)].into();
         let f = &s.doc.features[1];
         assert_eq!(canvas::feature_affected_components(&s.doc, Some(&s.model), f), [0, 1, 2, 4, 6]);
         let (rows, _) = canvas::discover_component_tracks(&h.app);
@@ -1476,6 +1476,45 @@ mod tests {
         assert_eq!(state.selected_features, [f1, f2].into_iter().collect(), "a group body click selects its features");
         assert!(h.app.tree.picked_joints.is_empty(), "a group body click drops the joints picked before");
         assert!(state.selected_joints.is_empty());
+
+        // The group's menu suppresses all of it, folded and open (#45179).
+        let off = |h: &Harness| [f1, f2].map(|id| h.app.session.doc.feature(id).unwrap().suppressed);
+        for (folded, handle) in [(true, "group_card:Pair"), (false, "group_pill:Pair")] {
+            let mut state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
+            state.set_group_folded(gid, folded);
+            state.store_scoped(&h.ctx, Some(h.app.session.uid));
+            for (entry, want) in [("Suppress Features", true), ("Unsuppress Features", false)] {
+                h.frames(30);
+                h.step(&json!({"click": {"handle": handle}, "button": "right"})).unwrap();
+                h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"widget": entry})).unwrap();
+                h.frames(3);
+                assert_eq!(off(&h), [want; 2], "{handle}: {entry}");
+            }
+        }
+
+        // Computed off the window thread, its features count as suppressed for themselves too.
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        for (entry, want) in [("Suppress Features", true), ("Unsuppress Features", false)] {
+            h.frames(30);
+            h.step(&json!({"click": {"handle": "group_pill:Pair"}, "button": "right"})).unwrap();
+            h.step(&json!({"move": {"handle": "menu:ui.menu.modify"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"widget": entry})).unwrap();
+            for _ in 0..500 {
+                if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                    break;
+                }
+                h.frames(1);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            h.frames(3);
+            assert_eq!(off(&h), [want; 2], "off the window thread: {entry}");
+            let state = state::Timeline2DState::load_scoped(&h.ctx, Some(h.app.session.uid));
+            let noted = [f1, f2].map(|id| state.separately_suppressed_features.contains(&id));
+            assert_eq!(noted, [want; 2], "off the window thread: {entry}");
+        }
     }
 
     #[test]

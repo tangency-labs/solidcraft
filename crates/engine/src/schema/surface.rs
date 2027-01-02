@@ -7,8 +7,7 @@
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
 //! reads it and fails with the handler's message. Whether a body or a face exists, and whether a
 //! value evaluates and fits the surface, stay the handlers' to check. Where a handler ignores a
-//! key of the wrong type (a `chain` that isn't true or false, an item of `faces` that isn't a
-//! point, which the handlers skip), the contract refuses it.
+//! key of the wrong type (a `chain` that isn't true or false), the contract refuses it.
 
 use std::borrow::Cow;
 
@@ -27,7 +26,7 @@ use super::sizes::{sizes, sizes_schema};
 use super::surface_boundary::message;
 use super::types::{
     AngleExpr, FeatureCommon, IdOrName, LengthExpr, OperationParam, PlaneParam, Point3, ProfilesParam, RailFitParam, SketchRef, TouchingParam,
-    feature_common, guide_rails_problem, present,
+    edge_rails_problem, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -49,8 +48,8 @@ fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 }
 
 /// Points on faces of one body, at most 10 000: the faces Unstitch takes out, Reverse Normal turns
-/// over or Fair Surface fairs. The handlers skip an item that isn't a point, and read `faces`
-/// that isn't a list as none; the contract refuses both.
+/// over or Fair Surface fairs. An item that isn't a point, or `faces` that isn't a list, is
+/// refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacePoints(pub Vec<Value>);
 
@@ -102,6 +101,46 @@ fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 fn bodies_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
+}
+
+/// Thicken's sheets: surface bodies, faces of solids or features that make surfaces.
+fn sheets_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["faces"]}, {"required": ["body_features"]}]));
+}
+
+/// Thicken's `faces`, read by the handler's own reader ([`crate::cmd::face_picks`]), with its message.
+fn picked_faces<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    crate::cmd::face_picks(&v).map_err(|why| D::Error::custom(whole(why)))?;
+    Ok(Some(v))
+}
+
+/// The schema of [`picked_faces`].
+fn picked_faces_schema(generator: &mut SchemaGenerator) -> Schema {
+    let point = point_schema(generator);
+    json_schema!({
+        "description": "Faces of solids: a point [x, y, z] in mm on each, or {face, body} with the name of its body where several meet.",
+        "anyOf": [
+            {"type": "null"},
+            {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": crate::cmd::MAX_FACES,
+                "items": {"anyOf": [
+                    point,
+                    {
+                        "type": "object",
+                        "properties": {"face": point, "body": {"type": ["string", "null"]}},
+                        "required": ["face"],
+                        "additionalProperties": false
+                    }
+                ]}
+            }
+        ]
+    })
 }
 
 /// Sew surface bodies into the first one along the edges they share; a solid when they close,
@@ -194,12 +233,19 @@ pub struct ReverseNormalParams {
 /// Give surface bodies a thickness, making solids, and combine them with other bodies. One undo
 /// step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = bodies_required)]
+#[schemars(deny_unknown_fields, transform = sheets_required)]
 pub struct ThickenParams {
-    // Required in the schema (`bodies_required`), optional in the type, as Stitch's.
+    // One of these three is required in the schema (`sheets_required`), optional in the type, as
+    // Stitch's.
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    // Kept as given: the handler reads its forms.
+    /// Faces of solids to thicken, instead of `bodies` or beside them. The faces of one solid are
+    /// copied as one hidden surface that follows them, and that is thickened.
+    #[serde(default, deserialize_with = "picked_faces", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "picked_faces_schema")]
+    pub faces: Option<Value>,
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
@@ -270,8 +316,6 @@ fn thicken_thickness_schema(generator: &mut SchemaGenerator) -> Schema {
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.
-/// The handler skips an item that isn't a point and refuses the call only when none is left; the
-/// contract refuses any such item.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffsetFaces(pub Vec<Value>);
 
@@ -368,6 +412,9 @@ pub struct UntrimFace(pub Value);
 impl<'de> Deserialize<'de> for UntrimFace {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let face = Value::deserialize(d)?;
+        if face.is_array() {
+            return Err(D::Error::custom(whole(UNTRIM_FACE_LIST)));
+        }
         if !face.get("body").is_some_and(Value::is_string) {
             return Err(D::Error::custom(whole("`face.body` must name a body")));
         }
@@ -391,6 +438,55 @@ impl JsonSchema for UntrimFace {
             "type": "object",
             "required": ["body", "point"],
             "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+        })
+    }
+}
+
+/// The handler's message for a list given as Untrim's `face`.
+pub(crate) const UNTRIM_FACE_LIST: &str = "`face` takes one {body, point}: give several faces as `faces`";
+/// The handler's message for Untrim's `faces` that isn't a list of 1 to [`MAX_UNTRIM_FACES`]
+/// faces, each `{body, point}`.
+pub(crate) const UNTRIM_FACES_FORM: &str = "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face";
+/// The most faces one Untrim takes.
+pub(crate) const MAX_UNTRIM_FACES: usize = 1000;
+
+/// Untrim's `faces` (#34052): 1 to 1000 faces, each `{body, point}`, read as the handler reads
+/// them, with its message. Whether each body exists stays the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimFaces(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for UntrimFaces {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(faces)
+                if (1..=MAX_UNTRIM_FACES).contains(&faces.len())
+                    && faces.iter().all(|f| f.get("body").is_some_and(Value::is_string) && f.get("point").and_then(params::vec3).is_some()) =>
+            {
+                Ok(UntrimFaces(faces))
+            }
+            _ => Err(D::Error::custom(whole(UNTRIM_FACES_FORM))),
+        }
+    }
+}
+
+impl JsonSchema for UntrimFaces {
+    fn schema_name() -> Cow<'static, str> {
+        "UntrimFaces".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The faces to untrim alike in one feature, 1 to 1000, each `body`, by name, and `point`, a point on the face. Not with `face`.",
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_UNTRIM_FACES,
+            "items": {
+                "type": "object",
+                "required": ["body", "point"],
+                "properties": {"body": {"type": "string"}, "point": point_schema(generator)}
+            }
         })
     }
 }
@@ -463,21 +559,26 @@ impl JsonSchema for UntrimOuter {
     }
 }
 
-fn face_required(schema: &mut Schema) {
-    require(schema, "face");
+fn face_or_faces_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
 }
 
 /// Remove a face's holes, or restore its outer boundary, as a surface body; the face keeps its
-/// name. A solid's face is copied out. One undo step.
+/// name. A solid's face is copied out. Several faces (`faces`) are untrimmed alike in the one
+/// feature, each as its own surface body, or each where it is. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = face_required)]
+#[schemars(deny_unknown_fields, transform = face_or_faces_required)]
 pub struct UntrimParams {
-    // Optional in the type, required in the schema: left out, the handler refuses the call with
-    // its own message ("`face` is required: {body, point}"). A `null` goes to `UntrimFace`
-    // (`present`), which refuses it as the handler does.
+    // Optional in the type, one of the two required in the schema: both left out, the handler
+    // refuses the call with its own message ("`face` is required: …"), and both given ("give
+    // `face` or `faces`, not both"). A `null` goes to `UntrimFace` or `UntrimFaces` (`present`),
+    // which refuse it as the handler does.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "UntrimFace")]
     pub face: Option<UntrimFace>,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "UntrimFaces")]
+    pub faces: Option<UntrimFaces>,
     #[serde(default)]
     pub holes: Option<UntrimHoles>,
     #[serde(default)]
@@ -576,7 +677,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out: 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (Angle, mode `law`: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -626,7 +727,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, each picked edge's face back to its surface's own bounds (natural mode only; on a sheet of several faces each is sewn back to the faces it shared edges with; where its bounds no longer meet theirs, or would lie along an edge it was not sewn to, or where a face is held to the others by a corner alone, one face picked alone is left apart from them, with a warning, and several are refused); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two Angle strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not Angle mode, `law`; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural mode, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut; where the extension passes a surface body beside its border, the surfaces of the faces it passes; the warning then names the end that stays open past the body, or says that the end could not be checked for it); or a plane.",
         "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
@@ -636,11 +737,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out. One undo step.
+/// Push boundary edges of a surface body out, or (Angle, mode `law`) build a strip off edges
+/// between two faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name.
+    /// The surface body, by name (Angle, mode `law`, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -648,7 +750,9 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    /// How far the edges move.
+    /// How far the edges move: outward past them, or, negative, back into their face along its
+    /// surface (the face trimmed along each edge's offset across it, its neighbouring edges cut
+    /// there; not in Angle mode, `law`).
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]
@@ -659,6 +763,8 @@ pub struct SurfaceExtendParams {
     /// to. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub face: Option<ExtendFace>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -678,6 +784,36 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Angle (mode `law`) only: a point on the face beside the edges that the strip leaves (#35407). The
+/// handler says when it is given in another mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::vec3(&Value::deserialize(d)?)
+            .map(ExtendFace)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be [x, y, z] on a face beside the edges")))
+    }
+}
+
+impl JsonSchema for ExtendFace {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendFace".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Point3>();
+        schema.insert(
+            "description".into(),
+            "Angle (mode `law`) only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
+        );
+        schema
+    }
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.
@@ -1017,7 +1153,7 @@ pub struct LoftRails(pub Value);
 impl<'de> Deserialize<'de> for LoftRails {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        match guide_rails_problem(&v, None, false) {
+        match edge_rails_problem(&v, None, false) {
             Some(why) => Err(D::Error::custom(why)),
             None => Ok(LoftRails(v)),
         }
@@ -1030,18 +1166,18 @@ impl JsonSchema for LoftRails {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let sketch = generator.subschema_for::<SketchRef>();
-        let curves = super::types::rail_curves_schema();
+        let curves = super::types::rail_pieces_schema();
         json_schema!({
-            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. Both ends g0.",
+            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. A piece on a body is {\"edge\": [x, y, z], \"body\"?: <name>}: the edge comes into a new 3D sketch as a linked curve, so the rail follows it; a rail of edges alone needs no sketch. Both ends g0.",
             "type": "array",
             "minItems": 1,
             "items": {
                 "type": "object",
                 "properties": {
-                    "sketch": sketch,
+                    "sketch": {"anyOf": [sketch, {"type": "null"}]},
                     "curves": curves
                 },
-                "required": ["sketch", "curves"],
+                "required": ["curves"],
                 "additionalProperties": false
             }
         })
@@ -1106,7 +1242,7 @@ fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
         ]
     });
     json_schema!({
-        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails.",
+        "description": "How the loft leaves its first section and arrives at its last: two entries, each null (as without it) or {angle, strength}. Planar sketch sections, both ends g0, no rails; an end of solid.loft above g0 takes a strength and no angle.",
         "type": ["array", "null"],
         "items": end,
         "minItems": 2,
@@ -1151,12 +1287,21 @@ pub struct SurfaceLoftParams {
     /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// Adapt the guide copy at planar G1/G2 ends. Default: false.
+    #[serde(default)]
+    pub adapt_guide: Option<bool>,
+    /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
+    #[serde(default)]
+    pub guide_alignment: Option<[bool; 2]>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
     /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
     /// sections, body edges, connectors, `keep_between` or ends above g0.
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
+    /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
+    #[serde(default)]
+    pub merge_tangent: Option<bool>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned
@@ -1179,8 +1324,9 @@ pub struct SurfaceLoftParams {
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
     /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
     /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
-    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
-    /// points, open or closed, and may round its sections' corners.
+    /// a loft with `connectors`. A loft with a body's edges is blended through sampled points, open
+    /// or closed, and may round its sections' corners, unless it follows guide rails with both
+    /// ends g0.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
@@ -1351,13 +1497,16 @@ fn loft_centerline<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
     let Some(line) = v.as_object() else {
         return Err(D::Error::custom(whole("`centerline` must be one chain of curves: {sketch, curves: [ids]}")));
     };
-    if line.get("sketch").is_none_or(Value::is_null) {
+    let edges = crate::cmd::centerline_of_edges(&v).map_err(|why| D::Error::custom(whole(why)))?;
+    if !edges && line.get("sketch").is_none_or(Value::is_null) {
         return Err(D::Error::custom(whole("the centerline needs the `sketch` its curves are in")));
     }
-    if crate::cmd::sketch_key(line.get("sketch")).is_none() {
+    if line.get("sketch").is_some_and(|v| !v.is_null()) && crate::cmd::sketch_key(line.get("sketch")).is_none() {
         return Err(D::Error::custom(whole("`centerline.sketch` must be a sketch id or name")));
     }
-    crate::cmd::loft_centerline_curves("solid.loft", &v).map_err(|e| D::Error::custom(whole(message(e))))?;
+    if !edges {
+        crate::cmd::loft_centerline_curves("solid.loft", &v).map_err(|e| D::Error::custom(whole(message(e))))?;
+    }
     if let Some(key) = line.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves")) {
         let key = truncate(key, 64);
         return Err(D::Error::custom(whole(format!("unknown key `{key}` in `centerline`"))));
@@ -1367,14 +1516,15 @@ fn loft_centerline<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
 
 fn loft_centerline_schema(generator: &mut SchemaGenerator) -> Schema {
     let sketch = generator.subschema_for::<SketchRef>();
+    let edge = super::types::rail_edge_schema();
     json_schema!({
-        "description": "One chain of lines and tangent arcs meeting the section planes in order. The sections stay square to the chain. Omit for rails, an apex or sections with holes.",
+        "description": "One chain of lines and tangent arcs meeting the section planes in order. The sections stay square to the chain. Its curves are all of one sketch, or all edges of a body, which come into a new 3D sketch as linked curves and need no `sketch`. Omit for rails, an apex or sections with holes.",
         "type": ["object", "null"],
         "properties": {
-            "sketch": sketch,
-            "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+            "sketch": {"anyOf": [sketch, {"type": "null"}]},
+            "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, edge]}, "minItems": 1, "maxItems": 1000}]}
         },
-        "required": ["sketch", "curves"],
+        "required": ["curves"],
         "additionalProperties": false
     })
 }
@@ -1480,6 +1630,9 @@ fn patch_continuity_edges(list: &Value) -> Result<(), String> {
         if e.get("edge").and_then(params::vec3).is_none() {
             return Err(whole("a `continuity` entry's `edge` must be a point [x,y,z]"));
         }
+        if super::surface_mirror::mirror(e, "g", "a `continuity` entry").map_err(whole)? {
+            continue;
+        }
         params::continuity(PATCH, e.get("g"), "a patch's continuity", Construction::Patch).map_err(|e| whole(message(e)))?;
     }
     Ok(())
@@ -1518,12 +1671,16 @@ fn patch_continuity_schema(generator: &mut SchemaGenerator) -> Schema {
     let word = patch_word();
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": word},
+        "properties": {
+            "edge": point_schema(generator),
+            "g": {"type": "string", "pattern": "^\\s*([gG][0-4]|[mM][iI][rR][rR][oO][rR])\\s*$"},
+            "plane": super::surface_mirror::plane_schema(generator)
+        },
         "required": ["edge", "g"],
         "additionalProperties": false
     });
     json_schema!({
-        "description": "How the patch meets the faces beside the loop (a patch on a loop of edges only): one word for every edge — g0 (the default), g1 their tangent planes, g2 also their curvature, g3 also its rate of change, g4 the change of that rate —, a list of {\"edge\": a point on it, \"g\": the word} for those edges (the rest g0), or {\"all\": the word, \"edges\": that list}.",
+        "description": "How the patch meets the faces beside the loop (a patch on a loop of edges only): one word for every edge — g0 (the default), g1 their tangent planes, g2 also their curvature, g3 also its rate of change, g4 the change of that rate —, a list of {\"edge\": a point on it, \"g\": the word} for those edges (the rest g0), where g may also be mirror (the edge lies in a mirror plane, `plane`, which the patch leaves at a right angle, so that its mirror image carries on from it smoothly), or {\"all\": the word, \"edges\": that list}.",
         "anyOf": [
             word,
             {"type": "array", "items": entry.clone(), "maxItems": MAX_PICKS},
@@ -1573,7 +1730,7 @@ fn patch_crown_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A patch's `edges`: points on a closed loop of a body's edges, at most 10 000, with the
+/// A patch's `edges`: points on closed loops of a body's edges, at most 10 000, with the
 /// handler's message for too many. The handler refuses an item that isn't a point and reads an
 /// `edges` that isn't a list as left out; the contract refuses both (`null` reads as left out,
 /// as the handler reads it).
@@ -1588,7 +1745,7 @@ fn patch_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D:
 
 fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface. Up to 10 000. With `edges`, `sketch`, `profiles` and `profiles_3d` do nothing.",
+        "description": "Points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface. Points on several loops apart from each other make a patch, and a body, for each. Up to 10 000. With `edges`, `sketch`, `profiles` and `profiles_3d` do nothing.",
         "anyOf": [
             {"type": "array", "items": point_schema(generator), "maxItems": MAX_PICKS},
             {"type": "null"}
@@ -1669,7 +1826,7 @@ pub struct PatchResult {
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
     /// How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and
-    /// the edges picked with their own `g`; `{}` when every edge is g0.
+    /// the edges picked with their own `g`, or in a `mirror` plane; `{}` when every edge is g0.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
     /// The corners near which the patch is only tangent (g1) although g2 or higher was asked:
@@ -1682,11 +1839,15 @@ pub struct PatchResult {
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
     let entry = json!({
         "type": "object",
-        "properties": {"edge": point_schema(generator), "g": patch_word()},
+        "properties": {
+            "edge": point_schema(generator),
+            "g": patch_word(),
+            "mirror": {"description": "The edge lies in a mirror plane: the plane picked, or {} where it is the one the edge lies in.", "type": "object"}
+        },
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`, or in a `mirror` plane; `{}` when every edge is g0.",
         "type": "object",
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })

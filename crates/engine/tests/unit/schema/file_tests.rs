@@ -21,6 +21,7 @@ fn schemas_and_the_key_check_agree() {
             "ap242_edition",
             "bodies",
             "check_uncertainty",
+            "dry_run",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -30,17 +31,54 @@ fn schemas_and_the_key_check_agree() {
             "sketch_curves",
             "stamp",
             "structure",
+            "units",
             "visible_only",
         ],
     );
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
+    assert_keys(
+        input_schema_for::<ExportMeshParams>(),
+        &[
+            "bodies",
+            "chord",
+            "curved_faces",
+            "face_names",
+            "feature_edges",
+            "flat_faces",
+            "named_selections",
+            "path",
+            "quality",
+            "require_named_faces",
+            "solids",
+            "stamp",
+            "units",
+            "unnamed_solid",
+            "visible_only",
+        ],
+    );
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
+        &[
+            "ascii",
+            "bodies",
+            "chord",
+            "curved_faces",
+            "face_names",
+            "flat_faces",
+            "lay_on_print_faces",
+            "named_selections",
+            "path",
+            "quality",
+            "require_named_faces",
+            "side_by_side",
+            "solids",
+            "units",
+            "unnamed_solid",
+            "visible_only",
+        ],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "side_by_side", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -77,6 +115,8 @@ fn schemas_and_the_key_check_agree() {
             "exact_brep",
             "expand_linked",
             "face_ids",
+            "face_names",
+            "feature_edges",
             "flat_faces",
             "floating_base",
             "follower_margin",
@@ -94,6 +134,7 @@ fn schemas_and_the_key_check_agree() {
             "model_threads",
             "model_uris",
             "name",
+            "named_selections",
             "objects",
             "options",
             "overwrite",
@@ -104,8 +145,11 @@ fn schemas_and_the_key_check_agree() {
             "pose",
             "purpose",
             "quality",
+            "read_back",
             "render_setup",
+            "require_named_faces",
             "self_collision",
+            "side_by_side",
             "simple_collisions",
             "sketch_curves",
             "sketch_curves_only",
@@ -113,6 +157,9 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "tendons",
+            "thread_clearance",
+            "units",
+            "unnamed_solid",
             "velocity",
             "visible_only",
             "writer",
@@ -155,6 +202,7 @@ fn schemas_and_the_key_check_agree() {
             "tab",
             "thickness",
             "units",
+            "unlocked",
             "up",
             "verify",
         ],
@@ -183,6 +231,66 @@ fn the_step_edition_schema_lists_what_the_type_reads() {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
     }
+}
+
+/// The schema lists the STEP length units the type reads, and nothing else.
+#[test]
+fn the_step_unit_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepUnitParam"]["enum"], json!(["mm", "cm", "m", "in", "ft"]));
+    for (units, reads) in [(json!("mm"), true), (json!("ft"), true), (json!(null), true), (json!("inch"), false), (json!(1), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "units": units}));
+        assert_eq!(read.is_ok(), reads, "{units}");
+    }
+}
+
+/// `file.export_step` accepts `named_selections` as either a boolean or a non-empty list of
+/// saved face-only selection names, allowing callers to export one discipline's face set even
+/// when other saved selections overlap the same faces.
+#[cfg(feature = "solidcore")]
+#[test]
+fn export_step_accepts_a_list_of_named_selections_and_skips_unlisted_overlaps() {
+    let d = folder("step-named-list");
+    let at = |name: &str| d.join(name).to_string_lossy().to_string();
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "body_name": "Manifold"})).unwrap();
+        s.execute("named_selection.save", &json!({"name": "cfd_inlet", "items": [{"type": "face", "body": "Manifold", "point": [0, 15, 10]}]}))
+            .unwrap();
+        s.execute("named_selection.save", &json!({"name": "fea_flange_load", "items": [{"type": "face", "body": "Manifold", "point": [0, 15, 10]}]}))
+            .unwrap();
+        s.execute("named_selection.save", &json!({"name": "fea_fixed_base", "items": [{"type": "face", "body": "Manifold", "point": [20, 15, 0]}]}))
+            .unwrap();
+
+        // Exporting all selections (`true`) fails fast on the overlapping -X face.
+        let all_err = s.execute("file.export_step", &json!({"path": at("all.step"), "named_selections": true})).unwrap_err().to_string();
+        assert!(all_err.contains("cfd_inlet") && all_err.contains("fea_flange_load"), "{all_err}");
+        assert!(!d.join("all.step").exists());
+
+        // Selecting the FEA subset exports cleanly with `fea_flange_load` and `fea_fixed_base`,
+        // omitting `cfd_inlet`.
+        let step_path = at(&format!("fea_{level:?}.step"));
+        let reply = s.execute("file.export_step", &json!({"path": step_path, "named_selections": ["fea_flange_load", "fea_fixed_base"]})).unwrap();
+        assert!(reply.get("param_warnings").is_none(), "{reply}");
+        let step_text = std::fs::read_to_string(&step_path).unwrap();
+        assert!(step_text.contains("ADVANCED_FACE('fea_flange_load'"), "{step_text}");
+        assert!(step_text.contains("ADVANCED_FACE('fea_fixed_base'"), "{step_text}");
+        assert!(!step_text.contains("cfd_inlet"), "{step_text}");
+
+        // Invalid lists, unknown selection names, and `structure` combinations fail without writing.
+        for bad_call in [
+            json!({"path": at("bad_empty.step"), "named_selections": []}),
+            json!({"path": at("bad_blank.step"), "named_selections": ["  "]}),
+            json!({"path": at("bad_missing.step"), "named_selections": ["no_such_selection"]}),
+            json!({"path": at("bad_struct.step"), "named_selections": ["fea_flange_load"], "structure": "products"}),
+        ] {
+            assert!(s.execute("file.export_step", &bad_call).is_err(), "{level:?}: {bad_call}");
+        }
+        for name in ["bad_empty.step", "bad_blank.step", "bad_missing.step", "bad_struct.step"] {
+            assert!(!d.join(name).exists(), "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The words the open contract takes are the ones the handler's readers take, and its limits
@@ -573,6 +681,14 @@ fn the_export_type_reads_each_key_only_for_its_format() {
     }
     let e = read(json!({"path": "a.stl", "lay_on_print_faces": "yes"})).expect_err("a string");
     assert!(e.contains("must be true or false"), "{e}");
+    // `side_by_side`: read the same way.
+    assert_eq!(ok(json!({"path": "a.3mf", "side_by_side": true})).side_by_side, Some(true));
+    assert_eq!(ok(json!({"path": "a.step", "side_by_side": false})).side_by_side, Some(false));
+    assert!(ok(json!({"path": "a.urdf", "side_by_side": "yes"})).side_by_side.is_none());
+    for (path, given, why) in [("a.step", json!(true), "STL and 3MF"), ("a.stl", json!(1), "must be true or false")] {
+        let e = read(json!({"path": path, "side_by_side": given})).expect_err(path);
+        assert!(e.contains("side_by_side") && e.contains(why), "{path}: {e}");
+    }
     // `purpose` is one of OpenUSD's two forms, as the type, the schema and the handler read it.
     assert_eq!(ok(json!({"path": "a.usda", "purpose": "distribution"})).purpose, Some(UsdPurpose::Distribution));
     let e = read(json!({"path": "a.usda", "purpose": "viewer"})).expect_err("a purpose OpenUSD does not have");
@@ -709,6 +825,7 @@ fn export_replies_match_the_output_schema() {
         // body is a part of a component's object, so it stays as it lies).
         json!({"path": at("i.stl"), "lay_on_print_faces": true}),
         json!({"path": at("j.3mf"), "objects": "component", "lay_on_print_faces": true}),
+        json!({"path": at("n.3mf"), "side_by_side": true}),
         json!({"path": at("k.step"), "writer": "cadmpeg"}),
         json!({"path": at("l.igs"), "writer": "cadmpeg"}),
         json!({"path": at("m.3dm")}),
@@ -740,6 +857,32 @@ fn export_replies_match_the_output_schema() {
         });
         assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
         assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `file.export_step` answers with the file it wrote, and with `dry_run` without one: each reply is
+/// one the output schema describes, and a dry run's own, without a path, goes through in strict.
+#[test]
+fn step_export_replies_match_the_output_schema_with_and_without_a_file() {
+    let dir = folder("step-replies");
+    let schema = output_schema_for::<super::StepExportResult>();
+    let schema = schema.as_value();
+    let written = json!({"path": dir.join("a.step").to_string_lossy(), "pmi": true, "visible_only": true, "ap242_edition": 4});
+    for level in [ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = two_cubes();
+        s.param_check = level;
+        run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 0]}));
+        for p in [written.clone(), json!({"dry_run": true, "pmi": true, "visible_only": true, "ap242_edition": 4})] {
+            let reply = run(&mut s, "file.export_step", p.clone());
+            assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
+            assert!(conforms(schema, schema, &reply), "{p}: {reply} doesn't match {schema}");
+            assert_eq!((reply["dry_run"].as_bool(), reply["ap242_edition"].as_u64()), (p.get("dry_run").map(|_| true), Some(4)), "{reply}");
+            assert_eq!(reply["pmi"]["not_written"].as_array().map(Vec::len), Some(1), "{reply}");
+        }
+    }
+    for key in ["dry_run", "not_written", "bytes"] {
+        assert!(schema.to_string().contains(&format!("\"{key}\"")), "the reply declares {key}: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

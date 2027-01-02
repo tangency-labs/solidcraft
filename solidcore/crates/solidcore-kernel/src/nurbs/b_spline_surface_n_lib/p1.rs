@@ -113,7 +113,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::are_same;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -901,10 +901,17 @@ pub fn check_trim_boundaries(
 
 // ---- sm_check_zero_surface_derivs -----------------------------------------------------
 
+/// Away from a collapsed iso-line, keep a tangent if either its native speed
+/// or its length over the interval is significant. A short interval can have
+/// a well-resolved tangent even where the displacement rounds away.
+pub(super) fn tangent_repair_scale(domain: &Extent2d) -> Vec2 {
+    Vec2::new(domain.x_length().max(1.0), domain.y_length().max(1.0))
+}
+
 /// Tries to find a direction for zero-length first derivatives (upstream
 /// `sm_check_zero_surface_derivs`, a helper of `Evaluate`).
 ///
-/// A first derivative shorter than `scaled_zero` is replaced by the mixed partial
+/// A first derivative below `scaled_zero` at both scales is replaced by the mixed partial
 /// `suv` (or, when that is zero too, `suu` for `su` / `svv` for `sv`) scaled to
 /// `1.1 * scaled_zero`, negated when the parameter the replacement differentiates by
 /// lies above the middle of `domain`. Returns `false` when the last zero derivative
@@ -922,6 +929,7 @@ pub fn check_zero_surface_derivs(
 ) -> bool {
     let mut ret_val = true;
 
+    let span = tangent_repair_scale(domain);
     let new_length = 1.1 * scaled_zero; // length of output vectors.
 
     // The mixed partial (Suv) is the first derivative of both Su and Sv, with respect
@@ -930,19 +938,19 @@ pub fn check_zero_surface_derivs(
     // zero, so its change is in the opposite direction of its derivative.
     let mut flip = false;
 
-    if su.length() < scaled_zero {
+    if su.length() * span.x < scaled_zero {
         ret_val = false;
 
         // first check how Su is changing with v
         let len = suv.length();
-        if len > scaled_zero {
+        if len * span.x * span.y > scaled_zero {
             *su = suv * (new_length / len);
             flip = uv.y > domain.v_interval().mid(); // v-deriv of Su
             ret_val = true;
         } else {
             // try change w.r.t. u
             let len = suu.length();
-            if len > scaled_zero {
+            if len * span.x * span.x > scaled_zero {
                 *su = suu * (new_length / len);
                 flip = uv.x > domain.u_interval().mid(); // u-deriv of Su
                 ret_val = true;
@@ -954,19 +962,19 @@ pub fn check_zero_surface_derivs(
         }
     }
 
-    if sv.length() < scaled_zero {
+    if sv.length() * span.y < scaled_zero {
         ret_val = false;
 
         // first check how Sv is changing with u
         let len = suv.length();
-        if len > scaled_zero {
+        if len * span.x * span.y > scaled_zero {
             *sv = suv * (new_length / len);
             flip = uv.x > domain.u_interval().mid(); // u-deriv of Sv
             ret_val = true;
         } else {
             // try change w.r.t. v
             let len = svv.length();
-            if len > scaled_zero {
+            if len * span.y * span.y > scaled_zero {
                 *sv = svv * (new_length / len);
                 flip = uv.y > domain.v_interval().mid(); // v-deriv of Sv
                 ret_val = true;

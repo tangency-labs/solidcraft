@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct App {
+    grant_queries: usize,
+    own_grants: Option<Value>,
     user_data: BTreeMap<String, Value>,
     saved_user_data: Option<BTreeMap<String, Value>>,
     cancel_after_set: bool,
@@ -49,6 +51,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn own_grants(&mut self) -> Result<Value> {
+        self.grant_queries += 1;
+        self.own_grants.clone().ok_or_else(|| HostError::PermissionDenied { permission: "grants unavailable".into() })
+    }
     fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
         self.hidden_asked.borrow_mut().push(relative.to_path_buf());
         relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
@@ -328,6 +334,54 @@ fn panel_table_updates_and_actions_share_the_ordinary_entry_transaction() {
     assert_eq!(app.panel_data.get("/jobs/0/state"), Some(&craft_plugin::ui::UiValue::Text("posted".into())));
     assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (2, 2, 2, 0));
 }
+#[test]
+fn panel_host_queries_link_alongside_missing_optional_interfaces() {
+    let mut manifest = panel_manifest();
+    manifest.optional_capabilities = vec!["host@0.1".into(), "formats@0.3".into()];
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let end = source.rfind(')').unwrap();
+    let source = format!(
+        r#"{} (import "craft:plugin/formats-provider@0.2.0" (instance
+          (alias outer 1 $plugin-error (type $error))
+          (export "plugin-error" (type $export-error (eq $error)))
+          (export "probe" (func (result (result (error $export-error))))))) )"#,
+        &source[..end]
+    );
+    let guest = with_capability_query(&source, &["commands@0.1", "ui@0.1", "host@0.1"]);
+    crate::check_component(&manifest, &guest).unwrap();
+    let (_, declarations) = crate::describe_ui(App::default(), &manifest, &guest);
+    assert_eq!(declarations.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let mut app = App::default();
+    run(&mut app, &manifest, &guest, "make", &json!({})).unwrap();
+    assert_eq!(app.commits, 1);
+}
+
+#[test]
+fn unavailable_optional_ui_imports_are_inert_without_panel_approval() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["ui@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.2.0")
+        .replace("craft:plugin/commands@", "craft:plugin/ui@");
+    let code = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                i32.const 4 i32.load i32.const 7 i32.ne if unreachable end \
+                i32.const 0 i32.const 0 i32.store \
+                i32.const 4 i32.const 1024 i32.store \
+                i32.const 8 i32.const 33 i32.store";
+    let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", code)).unwrap();
+    crate::check_component(&manifest, &guest).unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &guest, "make", &json!({})).unwrap();
+    assert_eq!(app.value, 0);
+    manifest.optional_capabilities = vec!["ui@0.1".into()];
+    assert!(crate::check_component(&manifest, &guest).is_err());
+}
+
 // A panel run keeps the command world's user-storage rules: it needs the granted capability and,
 // like any run, stages settings in the entry's transaction.
 fn panel_user_storage_component() -> Vec<u8> {
@@ -641,11 +695,16 @@ fn optional_forms_match_the_capability_query_and_remain_unavailable_to_hooks() {
             let (_, result) = crate::run(App::default(), &manifest, &bytes, "make", &json!({}));
             assert!(matches!(result, Err(HostError::InteractiveRequired { .. })));
         } else {
-            assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+            // A version this host lacks answers `unsupported`, which this guest ignores.
+            assert_eq!(result.unwrap(), json!({}));
             assert!(app.forms.is_empty());
         }
         let (app, result) = crate::dialog_fields(app, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
-        assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+        if supported {
+            assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+        } else {
+            assert_eq!(result.unwrap(), "{}");
+        }
         assert!(app.forms.is_empty(), "a read-only hook cannot enqueue forms");
     }
 }
@@ -1191,7 +1250,8 @@ fn capability_query_and_design_token_import_agree_on_optional_design_support() {
             assert_eq!(result.unwrap(), json!({"document_id":"design-one","revision":"0123456789abcdef0123456789abcdef:7"}));
             assert_eq!((app.commits, app.rollbacks), (1, 0));
         } else {
-            assert!(matches!(result, Err(HostError::PermissionDenied { permission }) if permission.contains("design@0.1")));
+            // The guest passes on the `unsupported` answer as its own error.
+            assert!(matches!(result, Err(HostError::Unsupported { reason }) if reason.contains("design@99.0")));
             assert_eq!((app.commits, app.rollbacks), (0, 1));
         }
     }
@@ -1378,6 +1438,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
         granted_capabilities: Vec::new(),
+        optional_capabilities: Vec::new(),
         effect: Effect::Edit,
         user_storage: false,
         design_tokens: false,
@@ -2517,7 +2578,7 @@ fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
 }
 /// The cached code's compiler, if the cache holds `bytes`.
 fn cached_tier(bytes: &[u8]) -> Option<Tier> {
-    cache().compiled.lock().unwrap().as_ref().filter(|cached| cached.bytes.as_ref() == bytes).map(|cached| cached.tier)
+    cache().compiled.lock().unwrap().iter().rev().find(|cached| cached.bytes.as_ref() == bytes).map(|cached| cached.tier)
 }
 #[test]
 fn imports_never_wait_for_the_cranelift_swap_and_give_the_same_design_before_and_after() {
@@ -2551,18 +2612,28 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     let stack_bytes = 512 * 1024;
     let first: Arc<[u8]> = Arc::from(importer_component());
     let (engine, component) = compile_with(&first, stack_bytes, Tier::Baseline).unwrap();
-    *cache().compiled.lock().unwrap() =
-        Some(Compiled { bytes: first, stack_bytes, engine: engine.clone(), component: component.clone(), tier: Tier::Baseline });
+    cache().compiled.lock().unwrap().clear();
+    cache().compiled.lock().unwrap().push(Compiled {
+        bytes: first,
+        stack_bytes,
+        engine: engine.clone(),
+        component: component.clone(),
+        tier: Tier::Baseline,
+    });
     let gate = cache().gate.lock().unwrap();
     let worker = optimize_in_background().unwrap();
-    // Another component (the same bytes in another allocation stand in for one) takes the cache
-    // while the first one's Cranelift compile waits.
+    // Another component (the same bytes in another allocation stand in for one) replaces the
+    // slot while the first one's Cranelift compile waits.
     let second: Arc<[u8]> = Arc::from(importer_component());
-    *cache().compiled.lock().unwrap() = Some(Compiled { bytes: second.clone(), stack_bytes, engine, component, tier: Tier::Baseline });
+    {
+        let mut compiled = cache().compiled.lock().unwrap();
+        compiled.clear();
+        compiled.push(Compiled { bytes: second.clone(), stack_bytes, engine, component, tier: Tier::Baseline });
+    }
     drop(gate);
     worker.join().unwrap();
     let cached = cache().compiled.lock().unwrap();
-    let cached = cached.as_ref().unwrap();
+    let cached = cached.last().unwrap();
     assert_eq!((cached.tier, Arc::ptr_eq(&cached.bytes, &second)), (Tier::Baseline, true));
 }
 #[test]
@@ -2799,8 +2870,9 @@ fn the_optional_folder_interface_links_and_reads_only_host_approved_roots() {
     assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
     manifest.optional_capabilities = vec!["folders@0.1".into()];
     assert_eq!(run(&mut app, &manifest, &component, "make", &json!({})).unwrap(), json!({}));
+    // A version this host lacks answers `unsupported`, even with the folder approved.
     manifest.optional_capabilities = vec!["folders@0.2".into()];
-    assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::Unsupported { .. })));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3067,9 +3139,14 @@ fn file_aware_hooks_read_optional_user_settings_without_publishing_or_writing() 
     let (app, result) = crate::update_fields(app, &manifest, &storage_importer_dialog_component(USER_SET), "convert", &json!({}), &request);
     assert_eq!(result.unwrap_err(), craft_plugin::read_entry_refusal("user-storage.set"));
     assert_eq!(app.user_data, original);
+    // A version this host lacks answers `unsupported` (variant 7), and the hook carries on.
     manifest.optional_capabilities = vec!["user-storage@0.2".into()];
-    let (_, result) = crate::update_fields(app, &manifest, &component, "convert", &json!({}), &request);
-    assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+    let unsupported = "i32.const 512 i32.const 5 i32.const 128 call $get
+        i32.const 128 i32.load i32.const 1 i32.ne if unreachable end
+        i32.const 132 i32.load i32.const 7 i32.ne if unreachable end";
+    let (app, result) = crate::update_fields(app, &manifest, &storage_importer_dialog_component(unsupported), "convert", &json!({}), &request);
+    assert_eq!(result.unwrap(), json!({"fields":{}}));
+    assert_eq!(app.user_data, original);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3460,7 +3537,7 @@ fn a_cache_miss_starts_on_winch_and_caches_the_cranelift_code_for_the_next_sessi
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
     assert_eq!((disk.cache_misses(), cache_entries(&root).len()), (1, 1));
     // A new session, which starts with nothing in memory, loads that entry: no Winch.
-    *cache().compiled.lock().unwrap() = None;
+    cache().compiled.lock().unwrap().clear();
     let next = import_with(&component, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
     assert_eq!((disk.cache_hits(), disk.cache_misses()), (1, 1));
@@ -3487,7 +3564,7 @@ fn a_cache_hit_loads_cranelift_code_without_compiling_with_winch() {
     for entry in cache_entries(&root) {
         std::fs::remove_file(entry).unwrap();
     }
-    *cache().compiled.lock().unwrap() = None;
+    cache().compiled.lock().unwrap().clear();
     import_with(&component, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
     assert_eq!((cached_tier(&component), disk.cache_misses(), cache_entries(&root).len()), (Some(Tier::Optimized), 2, 1));
     std::fs::remove_dir_all(folder).unwrap();
@@ -3765,6 +3842,289 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
 }
 
 #[test]
+fn own_grants_import_is_linked_only_with_host_capability() {
+    let source = include_str!("../fixture.wat");
+    let query = r#"
+  (import "craft:host/grants@0.1.0" (instance $grants-query
+    (export "get" (func (result string)))))
+  (alias export $grants-query "get" (func $get-grants))
+  (core func $get-grants-lowered (canon lower (func $get-grants)
+    (memory $memory) (realloc __REALLOC__) string-encoding=utf8))
+  (core module $grant-probe
+    (import "query" "get" (func $get (param i32)))
+    (func $check i32.const 128 call $get)
+    (start $check))
+  (core instance $grant-imports (export "get" (func $get-grants-lowered)))
+  (core instance $grant-probe (instantiate $grant-probe
+    (with "query" (instance $grant-imports))))
+"#;
+    let (package, version) = API.split_once('@').unwrap();
+    let source = source.replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let realloc = if source.contains("(core func $cabi_realloc") { "$cabi_realloc" } else { "$realloc" };
+    let end = source.rfind(')').unwrap();
+    let bytes = wat::parse_str(format!("{}{}\n)", &source[..end], query.replace("__REALLOC__", realloc))).unwrap();
+    let mut manifest = manifest();
+    assert!(crate::check_component(&manifest, &bytes).is_err());
+    manifest.capabilities.push("host@0.1".into());
+    crate::check_component(&manifest, &bytes).unwrap();
+    let (_, result) = crate::run(App::default(), &manifest, &bytes, "make", &json!({}));
+    assert!(result.is_err());
+}
+
+#[test]
+fn panel_grants_import_describes_and_runs_with_host_capability() {
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push("host@0.1".into());
+    let query = r#"
+  (import "craft:host/grants@0.1.0" (instance $grants-query
+    (export "get" (func (result string)))))
+  (alias export $grants-query "get" (func $get-grants))
+  (core func $get-grants-lowered (canon lower (func $get-grants)
+    (memory $memory) (realloc __REALLOC__) string-encoding=utf8))
+  (core module $grant-probe
+    (import "query" "get" (func $get (param i32)))
+    (func $check i32.const 128 call $get)
+    (start $check))
+  (core instance $grant-imports (export "get" (func $get-grants-lowered)))
+  (core instance $grant-probe (instantiate $grant-probe
+    (with "query" (instance $grant-imports))))
+"#;
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let end = source.rfind(')').unwrap();
+    let bytes = wat::parse_str(format!("{}{}\n)", &source[..end], query.replace("__REALLOC__", "$realloc"))).unwrap();
+    let host = App { own_grants: Some(json!({"command_groups":[],"folders":[]})), ..App::default() };
+    let (app, result) = crate::describe_ui(host, &manifest, &bytes);
+    result.unwrap();
+    assert_eq!(app.grant_queries, 1);
+    assert_eq!(app.begins, 0);
+    let (app, result) = crate::run(app, &manifest, &bytes, "make", &json!({}));
+    result.unwrap();
+    assert_eq!(app.grant_queries, 2);
+    manifest.capabilities.retain(|c| c != "host@0.1");
+    assert!(crate::check_component(&manifest, &bytes).is_err());
+}
+
+#[test]
+fn missing_optional_interface_instantiates_and_returns_typed_unsupported() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.2.0")
+        .replace("craft:plugin/commands@", "craft:plugin/formats-provider@");
+    // The canonical result starts with the result discriminant, then plugin-error's
+    // discriminant. Inspect both in the guest, proving this is a typed reply, not a trap.
+    let code = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                i32.const 4 i32.load i32.const 7 i32.ne if unreachable end \
+                i32.const 0 i32.const 0 i32.store \
+                i32.const 4 i32.const 1024 i32.store \
+                i32.const 8 i32.const 33 i32.store";
+    let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", code)).unwrap();
+    crate::check_component(&manifest, &guest).unwrap();
+    let mut app = App::default();
+    assert!(run(&mut app, &manifest, &guest, "make", &json!({})).is_ok());
+    assert_eq!(app.value, 0, "the stub has no command authority");
+    manifest.optional_capabilities.clear();
+    assert!(crate::check_component(&manifest, &guest).is_err());
+}
+
+#[test]
+fn supported_optional_interface_keeps_its_real_host_implementation() {
+    let mut manifest = manifest();
+    manifest.capabilities = vec!["commands@0.2".into()];
+    manifest.optional_capabilities = vec!["forms@0.1".into()];
+    let mut app = App { interactive: true, ..Default::default() };
+    assert_eq!(run(&mut app, &manifest, &form_component(), "make", &json!({})).unwrap(), json!({}));
+    assert_eq!(app.forms.len(), 1);
+}
+
+#[test]
+fn differently_named_optional_host_interfaces_are_wired_when_present() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["host@0.1".into()];
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", "craft:plugin").replace("__VERSION__", "0.2.0");
+    let guest = with_capability_query(&source, &["commands@0.1", "host@0.1"]);
+    crate::check_component(&manifest, &guest).unwrap();
+    run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+}
+
+#[test]
+fn missing_optional_capability_command_returns_plain_unsupported() {
+    let mut state = state(App::default());
+    state.optional_capabilities = vec!["formats@0.3".into()];
+    let result = commands::Host::run(&mut state, "formats-provider.export".into(), "{}".into());
+    assert!(matches!(&result, Err(PluginError::Unsupported(reason)) if reason == "formats@0.3 is not supported by this app"), "{result:?}");
+}
+
+#[test]
+fn frozen_optional_interface_without_unsupported_is_refused() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.1.0")
+        .replace("craft:plugin/commands@", "craft:plugin/formats-provider@")
+        .replace(r#" (case "unsupported" string)"#, "");
+    assert!(crate::check_component(&manifest, &wat::parse_str(source).unwrap()).is_err());
+}
+
+#[test]
+fn unavailable_optional_world_bindings_return_unsupported_and_spend_host_calls() {
+    for (capability, interface, function) in [
+        ("forms@0.2", "forms", "open"),
+        ("user-storage@0.2", "user-storage", "get"),
+        ("folders@0.2", "folders", "list"),
+        ("formats@0.3", "formats-provider", "run"),
+    ] {
+        let mut manifest = manifest();
+        manifest.capabilities = vec!["commands@0.2".into()];
+        manifest.optional_capabilities = vec![capability.into()];
+        let source = include_str!("../fixture.wat")
+            .replace("__PACKAGE__", "craft:plugin")
+            .replace("__VERSION__", "0.2.0")
+            .replace("craft:plugin/commands@", &format!("craft:plugin/{interface}@"))
+            .replace("\"run\"", &format!("\"{function}\""));
+        let call = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                    i32.const 4 i32.load i32.const 7 i32.ne if unreachable end ";
+        let reply = "i32.const 0 i32.const 0 i32.store i32.const 4 i32.const 1024 i32.store \
+                     i32.const 8 i32.const 33 i32.store";
+        let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", &format!("{call}{call}{reply}"))).unwrap();
+        crate::check_component(&manifest, &guest).unwrap();
+        run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+        manifest.runtime.as_mut().unwrap().limits.host_calls = 1;
+        let error = run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap_err();
+        assert!(matches!(error, HostError::Exhausted { ref limit, allowed: 1 } if limit == "host_calls"), "{error}");
+    }
+}
+
+#[test]
+fn importer_source_binding_survives_an_unavailable_optional_formats_request() {
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    crate::check_component(&manifest, &importer_component()).unwrap();
+}
+
+/// `design.write` comes with every importer. `design@0.2` asks for another version of what
+/// `design@0.1` grants, the open design's state, so its absence leaves the importer's own alone.
+#[test]
+fn an_importer_with_an_unavailable_optional_design_still_writes_its_design() {
+    let root = import_folder(&[("bracket.smp", b"design bytes")]);
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["design@0.2".into()];
+    crate::check_component(&manifest, &importer_component()).unwrap();
+    let imported = import(&manifest, root.join("bracket.smp"), false).unwrap();
+    assert_eq!(imported.design, b"design bytes");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `component` with a module that calls `evaluate.reset` twice as it starts.
+fn with_two_evaluate_resets(component: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = component.replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!(
+        r#"{}
+  (import "{package}/evaluate@{version}" (instance $evaluate (export "reset" (func))))
+  (alias export $evaluate "reset" (func $reset))
+  (core func $reset-lowered (canon lower (func $reset)))
+  (core module $reset-probe
+    (import "evaluate" "reset" (func $reset))
+    (func $twice call $reset call $reset)
+    (start $twice))
+  (core instance $reset-imports (export "reset" (func $reset-lowered)))
+  (core instance $reset-probe (instantiate $reset-probe (with "evaluate" (instance $reset-imports))))
+)"#,
+        &source[..end]
+    ))
+    .unwrap()
+}
+
+/// `evaluate.reset` returns nothing, so there is no result to answer "unsupported" in: without
+/// the capability it does nothing, and still counts as a host call.
+#[test]
+fn an_unavailable_optional_function_without_a_result_does_nothing_and_counts() {
+    let root = import_folder(&[("bracket.smp", b"design bytes")]);
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["evaluate@0.3".into()];
+    let guest = with_two_evaluate_resets(include_str!("../importer_fixture.wat"));
+    crate::check_component(&manifest, &guest).unwrap();
+    assert_eq!(import_with(&guest, &manifest, root.join("bracket.smp"), false).unwrap().design, b"design bytes");
+    std::fs::remove_dir_all(root).unwrap();
+
+    // An import has no call count, so the limit is tried on a command plugin.
+    let mut manifest = self::manifest();
+    manifest.optional_capabilities = vec!["evaluate@0.3".into()];
+    let guest = with_two_evaluate_resets(include_str!("../fixture.wat"));
+    crate::check_component(&manifest, &guest).unwrap();
+    run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = 1;
+    let error = run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap_err();
+    assert!(matches!(error, HostError::Exhausted { ref limit, allowed: 1 } if limit == "host_calls"), "{error}");
+}
+
+/// A panel may ask while it describes itself which capabilities it was granted, so a description
+/// kept for one set of them isn't used for another.
+#[test]
+fn a_kept_panel_description_belongs_to_the_capabilities_it_was_made_with() {
+    let mut manifest = panel_manifest();
+    let key = description_digest(b"component", &manifest);
+    assert_eq!(description_digest(b"component", &manifest), key);
+    assert_ne!(description_digest(b"another component", &manifest), key);
+    manifest.optional_capabilities = vec!["forms@0.1".into()];
+    let granted = description_digest(b"component", &manifest);
+    assert_ne!(granted, key);
+    manifest.optional_capabilities = vec!["forms@0.2".into()];
+    let missing = description_digest(b"component", &manifest);
+    assert!(missing != key && missing != granted);
+}
+
+#[test]
+fn screens_refuse_even_inert_optional_interfaces() {
+    let mut manifest = screen_manifest(1_000_000);
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../screen_fixture.wat").replace("__TICK__", "");
+    let end = source.rfind(')').unwrap();
+    let guest = wat::parse_str(format!(
+        r#"{} (import "craft:plugin/formats-provider@0.2.0" (instance
+          (alias outer 1 $error (type $e))
+          (export "plugin-error" (type $export-error (eq $e)))
+          (export "probe" (func (result (result (error $export-error))))))) )"#,
+        &source[..end]
+    ))
+    .unwrap();
+    assert!(crate::check_component(&manifest, &guest).is_err());
+    assert!(crate::ScreenSession::start(&manifest, &guest, None, RuntimeOptions::default()).is_err());
+}
+
+#[test]
+fn timer_import_checks_capability_delay_and_host_call_budget() {
+    let mut denied = state(App::default());
+    assert!(matches!(timer::Host::after(&mut denied, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut short = state(App::default());
+    short.granted_capabilities.push("timer@0.1".into());
+    short.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut short, 249, "make".into()), Err(PluginError::InvalidInput(_))));
+    let mut budget = state(App::default());
+    budget.granted_capabilities.push("timer@0.1".into());
+    budget.panels = panel_manifest().runtime.unwrap().ui;
+    budget.max_calls = 0;
+    assert!(matches!(timer::Host::after(&mut budget, 250, "make".into()), Err(PluginError::LimitExceeded(_))));
+    let mut closed = state(App::default());
+    closed.granted_capabilities.push("timer@0.1".into());
+    closed.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut closed, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut undeclared = state(App::default());
+    assert!(matches!(timer::Host::cancel(&mut undeclared, "make".into()), Err(PluginError::PermissionDenied(_))));
+}
+
+#[test]
 fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
     let (package, version) = API.split_once('@').unwrap();
     let base = include_str!("../ui_fixture.wat")
@@ -3844,4 +4204,30 @@ fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
         assert!(matches!(err, Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui"));
         assert_eq!(calls(), before + 2 + step);
     }
+}
+
+#[test]
+fn alternating_two_components_stays_cached_and_evicts_past_capacity() {
+    cache().compiled.lock().unwrap().clear();
+    let bytes = importer_component();
+    let stack_a = 512 * 1024;
+    let stack_b = 512 * 1024 + 4096;
+    let mut preparations = 0usize;
+    for _ in 0..5 {
+        compile_reporting(&bytes, stack_a, || preparations += 1).unwrap();
+        compile_reporting(&bytes, stack_b, || preparations += 1).unwrap();
+    }
+    assert_eq!(preparations, 2, "alternating between two components should compile each only once");
+
+    // Insert enough distinct cache keys to exceed MAX_COMPILED_CACHE and verify LRU eviction.
+    cache().compiled.lock().unwrap().clear();
+    for i in 0..(MAX_COMPILED_CACHE + 1) {
+        let stack = 512 * 1024 + i * 4096;
+        compile_reporting(&bytes, stack, || {}).unwrap();
+    }
+    let compiled = cache().compiled.lock().unwrap();
+    assert_eq!(compiled.len(), MAX_COMPILED_CACHE);
+    assert!(compiled.iter().all(|c| c.stack_bytes != 512 * 1024), "oldest entry should be evicted");
+    drop(compiled);
+    cache().compiled.lock().unwrap().clear();
 }

@@ -22,14 +22,17 @@ pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::Run
     Ok(())
 }
 
-pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
+pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest, optional: &[String]) -> Result<()> {
     if !enabled(runtime) {
         let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-        if component
-            .component_type()
-            .imports(engine)
-            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
-        {
+        if component.component_type().imports(engine).any(|(name, _)| {
+            let ui_import = name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@"));
+            let unavailable_ui = optional.iter().any(|capability| {
+                craft_plugin::check_capabilities(std::slice::from_ref(capability), "the host").is_err()
+                    && craft_plugin::capability_interfaces(capability).iter().any(|interface| name.starts_with(&format!("{package}/{interface}@")))
+            });
+            ui_import && !unavailable_ui
+        }) {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
     }
@@ -171,6 +174,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 zones: panel.zones.into_iter().map(zone).collect(),
                 initially_visible: true,
                 default_height: None,
+                on_show: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -228,6 +232,7 @@ fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManif
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
                 panel.default_height = declared.default_height;
+                panel.on_show.clone_from(&declared.on_show);
             }
         }
     }
@@ -252,6 +257,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     action: Option<&model::UiEvent>,
 ) -> wasmtime::Result<Result<String>> {
     let mut linker = Linker::new(engine);
+    super::link_host_query(&mut linker, &store.data().granted_capabilities)?;
     // A panel plugin may read folder fields as any command plugin does (#25305).
     folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
     panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
@@ -264,6 +270,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     let effect = std::mem::replace(&mut store.data_mut().effect, Effect::Read);
     let mut fuel_before_describe = None;
     let instantiated = (|| -> wasmtime::Result<_> {
+        super::link_optional(&mut linker, engine, component, &store.data().optional_capabilities)?;
         let guest = panel_bindings::PanelPlugin::instantiate(&mut *store, component, &linker)?;
         let parsed = match cached {
             Some(parsed) => parsed,
@@ -369,7 +376,8 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: manifest.granted_capabilities(),
+        optional_capabilities: manifest.optional_capabilities.clone(),
         effect: Effect::Read,
         user_storage: false,
         folders: BTreeMap::new(),
@@ -395,9 +403,11 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         prepare_store(&mut store, limits)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
+            super::link_host_query(&mut linker, &store.data().granted_capabilities)?;
             // The component instantiates with its `folders` import bound; describing grants no folder.
             folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+            super::link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             #[cfg(test)]
             cache().describe_calls.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +425,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         let parsed = declarations(result);
         let validated = validate(parsed.clone(), runtime)?;
-        cache().store_declarations(PANEL_ABI_V2, bytes.len(), component_digest(bytes), parsed);
+        cache().store_declarations(PANEL_ABI_V2, bytes.len(), description_digest(bytes, manifest), parsed);
         Ok(validated)
     })();
     let expired = store.data().deadline.expired(store.data().now());

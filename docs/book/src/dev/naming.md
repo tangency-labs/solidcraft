@@ -42,10 +42,16 @@ curve the profile segment lies on exactly; nothing is sampled.
   faces around them that the others lack: `F2:top#[F2:side:l4,F4:side:l4]` is the piece of the
   block's top bounded by its left wall and the slot's left wall. That survives the slot moving,
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
-  they came from when that differs (the two halves of a circle's wall), else in kernel order and
-  then unverified. A shell's inner wall over a piece of a face that an earlier feature split names
-  that piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall
-  over the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
+  they came from when that differs (the two halves of a circle's wall), else by where they lie,
+  along the axis they spread furthest along, and then unverified. Once a feature refers to such a
+  piece (a picked face or edge, a plane or construction reference, a sketch link, an Align frame),
+  the feature that numbered it keeps that direction (`piece_axes`, with the way three flat faces of
+  the body pointed, so it turns with the body), and the numbers stay when a dimension makes another
+  axis the longest. The axis is chosen anew where the body has no two flat faces that are not
+  parallel, where the numbers follow no single axis, and where all of those faces turned but not
+  together. A shell's inner wall over a piece of a face that an earlier feature split names that
+  piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over
+  the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
   (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
@@ -72,6 +78,14 @@ curve the profile segment lies on exactly; nothing is sampled.
   solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
   the ids and face names of the copied features. A cut or a join pasted without the feature that made
   the body chooses the largest piece anew.
+- **Pieces of an Unstitch.** An Unstitch of a whole body makes a body of every face. Each piece has the
+  name kept for its face (`Feature::pieces_by_face`, #46046), so it stays the same piece when a feature
+  before the Unstitch is switched off, added or moved. The list keeps the pieces whose face is gone: they
+  have their names when it is back, and until then a step on one says that the face it was made from is
+  gone, cut into several or part of another. A face of its own that is not in the list gets a name no
+  piece had. Faces that have only a number are counted among themselves, as every piece was before. The
+  session stores the list with an edit, never when a design opens; a list that does not give the pieces
+  the names stored in `body_names` was saved by a version that counts them, and is dropped.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
@@ -89,6 +103,38 @@ it across Update Links exactly as it would inside the part, and says so when the
 the face. Every linked face still answers to `face:<k>`, so references made before keep finding
 their face by place; Update Links warns about joints that do.
 
+A face the part names otherwise, though it is the same face in the same place (a feature of the
+part deleted and made again as it was names its faces after its new number), is found under its new
+name. For a name the design uses that no face of the body has or answers to any more, Update Links
+looks on the same body for the one face that lies on the same surface, is bounded by the same edges
+and covers a point inside the old face, facing the same way there (a face whose box does not meet
+the old face's, or on another kind of surface, is turned away first); when there is exactly one,
+and the body had no face of its name before, the design's features, named selections, drawings
+and welds that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+only what a copy of it would remap as a face or edge name changes, never a name a person gave a
+feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
+face: what names it still says it is lost. Joints and sketches on a linked
+face are found again by their own picks, on the same surface at the point picked; a sketch's
+projection of the face it sits on takes the name its attachment then has.
+
+A linked STEP file has no such names, so its faces stay `F<import>:face:<k>`. A new version of the
+file may list the same faces in another order, so Update Links matches the faces of the two versions
+by their exact geometry (one plane, cylinder or cone within the same edges; else one surface, and a
+point inside one face lies on the other) and the Import
+feature keeps the number each face goes by (`Feature::link_face_numbers`): `<k>` is the face's place
+in the file only until the order changes. The numbers are saved with the digest of the file and are
+ignored beside any other. A hollow that a surface model lists before the solid round it is named
+`F<import>:within:<k>`; as the next version may list it elsewhere, each face of a body with kept
+numbers answers to both forms. A body the new file renames is known by the faces it shares with the old
+one, or by being the only one left. A face that is new gets a number no face had. A wall that
+moved is found by its place, if the face there is new too, of the same kind and faces the same way,
+or by being the only new face where one old face is not found;
+the reply of Update Links names the features and joints on it. So it does for a face that no longer
+borders one it bordered and that is still there, unless a new face (a round) lies between the two, and
+for a feature on an edge whose two faces are still there but share no edge any more. Where the kernel can't measure the
+faces of a body, they go by their place, and the reply names all that is on them. A face that is gone leaves its
+features without it: they fail, and the reply says so.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
@@ -101,9 +147,22 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+Where the feature's history names its other faces, such a face is named after the faces it lies
+on of the bodies the feature made it from (the body it changes, its targets and tools, also
+those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries, and the
+plates of a Tab Slot), never
+after another body that stands in the same place: a body built the same way as another there
+would take that body's names, and lose the references on them when that body is deleted. Builds
+before named it after any body it lay on, so it also answers to the name it had then while that
+body is there (`FaceInfo::lent`), and so do a blend of one of its edges and a shell's inner wall
+over it, written with that name: a reference a design saved then holds still finds its face.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
-lies on, where it lies on one, as later features' stored names mean.
+lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved
+before #40540 (format 105 or older) is marked `Feature::geometry_face_names` as the design is read
+and names its faces from geometry, preserving the spatial tie order of multi-profile patches and
+positional `F<stitch>:face:<k>` names; Stitches in format 107 and newer stay unmarked and keep
+exact face history.
 
 ## How a reference finds its face again
 
@@ -125,7 +184,13 @@ exactly one edge runs between them it is that edge, even after a split of one of
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
-and the sketch says so. When no edge has the name any more the link is lost and keeps its last
+and the sketch says so. An edge along faces a join merged from two features' coplanar faces is
+named after the first feature's faces. When an edit parts the faces again (a taper on one of
+them), the name finds the first feature's piece of the edge, and the link keeps it. Where the
+link's point lies on the other feature's piece then, the sketch says that the edge is no longer
+where it was picked and names the edge the point lies on. A projected face, and the face a
+sketch or a plane is placed on, do the same.
+When no edge has the name any more the link is lost and keeps its last
 geometry, as it does for a face: it does not take whichever edge is nearest now. The sketch then
 fails, naming every such link by its source and curves (`DocError::LostProjections`), never by
 the persistent name. `Model::failed_sketch_shown` builds it with those links marked lost, for
@@ -157,6 +222,25 @@ face (`naming::named_face_point`: the incentre of the face's roomiest triangle, 
 surface of a plane, cylinder, cone, sphere or torus), which the feature stores like a picked one,
 with the name it then gets as before. Nothing new is stored in the design. `model.faces` lists
 that point for every face.
+
+### Walls made from a projected edge
+
+A sketch curve holds at most 500 points, so a long projected edge (the outline a round leaves on a
+face) is held in pieces, cut where the points run out. When the edge moves, its pieces are laid out
+anew under ids of their own, as many as before or not. The sketch then records which curves took the
+place of which (`Sketch::earlier_curves`; all pieces of an edge carry its exact name in the link's
+`curve_edges`). A side built from a new curve keeps the names it would have had from the ones that
+are gone as earlier names (`FaceInfo::earlier`), and so do the rounds on it and the inside of a shell
+along it. The new ids stay the names, so a reference saved after the move is found as well.
+
+- One side that took the place alone is the face the earlier name named.
+- One of several is a piece of it: an edge saved on such a side is all the edges they have now, and
+  a single one left is reported as found by geometry.
+- A fillet or chamfer without its tangent chain is on the picked piece alone, which no new piece is:
+  it asks for its edge again.
+
+Lofted sides, and pieces of a face told apart by such a side (`F2:top#[F6:side:s1]`), keep no earlier
+names, and one of several edges along such a side (`F6:side:s1|F6:top~1`) is not found by one.
 
 ### Profiles picked by their curves
 

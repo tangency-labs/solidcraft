@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
+use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
     SketchId,
@@ -44,6 +44,8 @@ pub struct NativeDesign {
     pub doc: Document,
     /// What came over only in part (constraints that were left out, for one).
     pub warnings: Vec<String>,
+    /// The sketches (feature ids in `doc`) that FreeCAD does not show.
+    pub hidden_sketches: Vec<u64>,
 }
 
 pub(super) use solidcraft_cadmpeg::DesignHistory as Arenas;
@@ -322,6 +324,9 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
         };
         if let Some(fid) = made {
             b.made.insert(id.to_string(), fid);
+            if arenas.hidden_sketches.contains(id) {
+                b.hidden_sketches.push(fid);
+            }
         }
         if let (Some(fid), true) = (made, suppressed)
             && let Some(f) = b.doc.feature_mut(fid)
@@ -335,13 +340,14 @@ pub(super) fn rebuild(arenas: &Arenas, file: &str) -> Result<NativeDesign, Strin
     if b.bodies.is_empty() {
         return Err("no solid is built by its history".into());
     }
-    Ok(NativeDesign { doc: b.doc, warnings: b.warnings })
+    Ok(NativeDesign { doc: b.doc, warnings: b.warnings, hidden_sketches: b.hidden_sketches })
 }
 
 /// The design's sketches alone, for a file whose history is not rebuilt: each comes in as
 /// [`rebuild`] makes it (on its placed plane, with the constraints that keep its geometry), so
 /// the file's solids can come in with its sketches beside them. A sketch that cannot be made is
-/// left out with a warning saying why. An error when no sketch can be made.
+/// left out with a warning saying why, and one that FreeCAD does not show is named in
+/// [`NativeDesign::hidden_sketches`]. An error when no sketch can be made.
 pub(super) fn sketches(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are read)", arenas.features.len()));
@@ -354,19 +360,26 @@ pub(super) fn sketches(arenas: &Arenas) -> Result<NativeDesign, String> {
         let name = s(feature, "name").map_or_else(|| short(id).to_string(), str::to_string);
         b.frame = arenas.bodies.get(id).and_then(|(_, key)| arenas.placements.get(key)).copied().unwrap_or(IDENTITY);
         match b.sketch(arenas, v.as_str().unwrap_or_default(), &name) {
-            Ok(_) => made += 1,
+            Ok(fid) => {
+                made += 1;
+                if arenas.hidden_sketches.contains(id) {
+                    b.hidden_sketches.push(fid);
+                }
+            }
             Err(e) => b.warnings.push(format!("{e}; the sketch was left out")),
         }
     }
     if made == 0 {
         return Err("no sketch could be read".into());
     }
-    Ok(NativeDesign { doc: b.doc, warnings: b.warnings })
+    Ok(NativeDesign { doc: b.doc, warnings: b.warnings, hidden_sketches: b.hidden_sketches })
 }
 
 struct Builder {
     doc: Document,
     warnings: Vec<String>,
+    /// Our sketch features that FreeCAD does not show.
+    hidden_sketches: Vec<u64>,
     /// cadmpeg sketch id → (our sketch feature, its plane).
     sketches: HashMap<String, (u64, Plane)>,
     /// FreeCAD body name → whether a feature has made it yet.
@@ -395,6 +408,7 @@ impl Builder {
         Builder {
             doc: Document::new("FreeCAD"),
             warnings: Vec::new(),
+            hidden_sketches: Vec::new(),
             sketches: HashMap::new(),
             bodies: HashMap::new(),
             frame: IDENTITY,
@@ -1337,7 +1351,7 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     // Two points made one are kept already; an equality of several members is one constraint a
     // pair.
     let solved = sk.clone();
-    let mut dof = solidcraft_doc::sketch::solve(&mut sk.clone()).dof;
+    let mut held = solidcraft_doc::sketch::solve(&mut sk.clone());
     let ctx = Ctx { pt: &pt, alias: &alias, curve_of: &curve_of, sk: &solved };
     let mut relations: Vec<(&str, Value)> = Vec::new();
     for c in &constraints {
@@ -1376,8 +1390,8 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
             }
         };
         for candidate in ctx.candidates(kind, v, value("value")) {
-            if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
-                dof = d;
+            if let Some(rep) = try_add(&mut sk, doc, candidate, &held, &solved)? {
+                held = rep;
                 kept += 1;
                 break;
             }
@@ -1386,9 +1400,15 @@ fn build_sketch(arenas: &Arenas, values: &HashMap<String, f64>, sid: &str, doc: 
     Ok((sk, kept, total))
 }
 
-/// Add `k` when the sketch still solves, loses a degree of freedom, and keeps every point where
-/// FreeCAD put it.
-fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, geometry: &Sketch) -> Result<Option<usize>, String> {
+/// Add `k` when the sketch still solves, loses a degree of freedom (or gets one held firmly that
+/// `held`, the solve before, holds only by a touch), and keeps every point where FreeCAD put it.
+pub(super) fn try_add(
+    sk: &mut Sketch,
+    doc: &mut Document,
+    k: ConstraintKind,
+    held: &SolveReport,
+    geometry: &Sketch,
+) -> Result<Option<SolveReport>, String> {
     let param = match k.value() {
         Some(v) => {
             let (e, unit) = if k.is_angle() { (format!("{} deg", round(v.to_degrees())), "deg") } else { (format!("{} mm", round(v)), "mm") };
@@ -1408,9 +1428,9 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
     }
     let rep = solidcraft_doc::sketch::solve(&mut trial);
     let moved = trial.points.iter().zip(&geometry.points).any(|(a, b)| a.pos.dist(b.pos) > KEPT);
-    if rep.ok() && rep.dof < dof && !moved {
+    if rep.ok() && (rep.dof < held.dof || rep.unheld() < held.unheld()) && !moved {
         *sk = trial;
-        return Ok(Some(rep.dof));
+        return Ok(Some(rep));
     }
     undo(doc, &param);
     Ok(None)
@@ -1593,10 +1613,18 @@ impl Ctx<'_> {
     }
 }
 
+/// Points inside a solid's faces it is compared at, about; at least one a face.
+const COMPARED_POINTS: usize = 1000;
+/// Points along its edges it is compared at besides, at most: a plate with hundreds of holes has
+/// a hundred thousand.
+const COMPARED_EDGE_POINTS: usize = 250;
+/// How much more than the least a measured distance may be (mm).
+const DISTANCE_SLACK: f64 = 1e-6;
+
 /// Bodies match when each rebuilt body has the volume, extent and centroid of one of the file's
-/// solids.
-/// Returns why they do not.
-pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[solidcraft_doc::kernel::Body]) -> Result<(), String> {
+/// solids and its faces lie where that solid's do ([`farthest_apart`]).
+/// Returns what could not be compared, or why they do not match.
+pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[solidcraft_doc::kernel::Body]) -> Result<Vec<String>, String> {
     if rebuilt.len() != file.len() {
         return Err(format!("it rebuilds {} solids where the file has {}", rebuilt.len(), file.len()));
     }
@@ -1604,21 +1632,94 @@ pub(super) fn check_against(rebuilt: &[solidcraft_doc::kernel::Body], file: &[so
         let m = solidcraft_doc::kernel::measure(b).map_err(|e| e.to_string())?;
         Ok((m.volume, m.bbox.min, m.bbox.max, m.centroid))
     };
-    let mut theirs: Vec<Option<(f64, Vec3, Vec3, Vec3)>> = file.iter().map(|b| key(b).ok()).collect();
+    let mut theirs: Vec<_> = file.iter().map(|b| key(b).ok().map(|k| (k, b))).collect();
+    let mut warnings = Vec::new();
     for b in rebuilt {
         let (v, lo, hi, c) = key(b)?;
-        let size = (hi - lo).len().max(1.0);
-        let close = |a: Vec3, b: Vec3| (a - b).len() < 1e-4 * size;
-        let found = theirs.iter_mut().find(|t| {
-            t.as_ref()
-                .is_some_and(|(tv, tlo, thi, tc)| (v - tv).abs() <= 1e-4 * tv.abs().max(1.0) && close(lo, *tlo) && close(hi, *thi) && close(c, *tc))
-        });
-        match found {
-            Some(slot) => *slot = None,
-            None => return Err(format!("a rebuilt solid (volume {:.3} mm³) matches none of the file's", v)),
+        let near = 1e-4 * (hi - lo).len().max(1.0);
+        let close = |a: Vec3, b: Vec3| (a - b).len() < near;
+        let mut elsewhere = None;
+        let mut found = None;
+        for (i, t) in theirs.iter().enumerate() {
+            let Some(((tv, tlo, thi, tc), their)) = t else { continue };
+            if !((v - tv).abs() <= 1e-4 * tv.abs().max(1.0) && close(lo, *tlo) && close(hi, *thi) && close(c, *tc)) {
+                continue;
+            }
+            let apart = farthest_apart(b, their, (hi - lo).len())?;
+            match apart.farthest {
+                Some((d, at)) if d > near => elsewhere = elsewhere.or(Some((d, at))),
+                _ => {
+                    found = Some((i, apart.unmeasured));
+                    break;
+                }
+            }
+        }
+        match (found, elsewhere) {
+            (Some((i, unmeasured)), _) => {
+                if let Some(slot) = theirs.get_mut(i) {
+                    *slot = None;
+                }
+                if unmeasured > 0 {
+                    warnings.push(format!("the place of {unmeasured} faces of the rebuilt solids could not be compared with the file's"));
+                }
+            }
+            (None, Some((d, at))) => {
+                return Err(format!(
+                    "a rebuilt solid has the volume of the file's (volume {v:.3} mm³), but its faces lie elsewhere: up to {d:.3} mm apart, at ({:.3}, {:.3}, {:.3})",
+                    at.x, at.y, at.z
+                ));
+            }
+            (None, None) => return Err(format!("a rebuilt solid (volume {v:.3} mm³) matches none of the file's")),
         }
     }
-    Ok(())
+    Ok(warnings)
+}
+
+/// How far two solids' faces lie apart ([`farthest_apart`]).
+struct Apart {
+    /// The largest distance found (mm), and the point it is at.
+    farthest: Option<(f64, Vec3)>,
+    /// Faces with no point that could be measured.
+    unmeasured: usize,
+}
+
+/// The largest distance from a point of one solid's faces to the other's faces, both ways, so
+/// that a face only one of them has counts whichever it is. The points are the faces' own, on
+/// their surfaces inside their trims and along their edges, at least one a face; the distances
+/// are to the trimmed faces. So neither how the faces are numbered or split nor where a
+/// cylinder's seam lies matters.
+fn farthest_apart(a: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body, size: f64) -> Result<Apart, String> {
+    use solidcraft_doc::kernel::KernelError;
+    let mut apart = Apart { farthest: None, unmeasured: 0 };
+    for (from, to) in [(a, b), (b, a)] {
+        let faces = from.face_count();
+        let mut measured = vec![false; faces];
+        let read = from.area_samples(size.max(1.0) / 50.0, COMPARED_POINTS, solidcraft_kernel::api::AreaPart::ALL).and_then(|made| {
+            // (a point along an edge stands for no area)
+            let (inside, edges): (Vec<_>, Vec<_>) = made.points.into_iter().partition(|p| p.area > 0.0);
+            let every = edges.len().div_ceil(COMPARED_EDGE_POINTS).max(1);
+            let (faces, points): (Vec<usize>, Vec<Vec3>) =
+                inside.iter().chain(edges.iter().step_by(every)).map(|p| (p.face, Vec3::new(p.point[0], p.point[1], p.point[2]))).unzip();
+            let distances = to.surface_distances(&points, DISTANCE_SLACK)?;
+            for ((p, face), d) in points.iter().zip(faces).zip(distances) {
+                let Some((d, _)) = d else { continue };
+                if let Some(m) = measured.get_mut(face) {
+                    *m = true;
+                }
+                if apart.farthest.is_none_or(|(most, _)| d > most) {
+                    apart.farthest = Some((d, *p));
+                }
+            }
+            Ok(())
+        });
+        match read {
+            Err(e @ KernelError::Stopped(_)) => return Err(e.to_string()),
+            Err(e) => log::warn!("the place of a rebuilt solid's faces: {e}"),
+            Ok(()) => {}
+        }
+        apart.unmeasured += measured.iter().filter(|m| !**m).count();
+    }
+    Ok(apart)
 }
 
 /// Bodies the document builds, by name, in its order.

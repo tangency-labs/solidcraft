@@ -8,6 +8,9 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_egui::scenario::Harness;
 
 fn run(name: &str) {
+    // Every command family, before the first command lookup: this binary doesn't otherwise link
+    // engine-app, so its load-time install (`test-support`) would not run.
+    solidcraft_engine_app::install();
     let path = format!("{}/tests/scenarios/{name}.json", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let steps: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -24,6 +27,7 @@ include!(concat!(env!("OUT_DIR"), "/scenario_tests.rs"));
 #[test]
 #[ignore]
 fn adhoc() {
+    solidcraft_engine_app::install();
     let Ok(path) = solidcraft_engine::geom::env::var("SCENARIO_FILE").ok_or(()) else { return };
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let steps: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -302,18 +306,26 @@ fn sketch_toolbar_imports_use_file_picker() {
 
 /// A drawing's built-in words with the catalogs as the app embeds them (#19884). This binary links
 /// the crate without `cfg(test)`, as the app does: every catalog but English and the right-to-left
-/// ones is a table with no JSON. Each word the pending catalog file gives a language prints as that
-/// text in a drawing in that language: from the table (French, German, Japanese), or from the JSON
-/// the right-to-left catalogs keep (Arabic, Hebrew).
+/// ones is a table with no JSON. Each word a language's catalog has for paper prints as that text in
+/// a drawing in that language: from the table (French, German, Japanese), or from the JSON the
+/// right-to-left catalogs keep (Arabic, Hebrew).
 #[test]
 fn a_drawings_words_print_in_its_language_from_the_catalogs_the_app_embeds() {
     use solidcraft_engine::geom::cell::PaperText;
     use solidcraft_engine::paper_words;
     solidcraft_ui_egui::i18n::install();
-    let pending: serde_json::Value = serde_json::from_str(include_str!("../../../assets/locales/pending/drawing-paper-text.json")).unwrap();
-    for language in ["fr", "de", "ja", "ar", "he"] {
-        let words = pending[language].as_object().unwrap();
-        assert!(!words.is_empty(), "{language} has no words, so this test proves nothing");
+    let catalogs = [
+        ("fr", include_str!("../../../assets/locales/fr.json")),
+        ("de", include_str!("../../../assets/locales/de.json")),
+        ("ja", include_str!("../../../assets/locales/ja.json")),
+        ("ar", include_str!("../../../assets/locales/ar.json")),
+        ("he", include_str!("../../../assets/locales/he.json")),
+    ];
+    for (language, catalog) in catalogs {
+        let catalog: serde_json::Value = serde_json::from_str(catalog).unwrap();
+        let on_paper = |id: &str| id.starts_with("drawing.paper.") || id == "revision.first_issue";
+        let words: Vec<_> = catalog.as_object().unwrap().iter().filter(|(id, _)| on_paper(id)).collect();
+        assert!(words.len() >= 65, "{language} has only {} of the 65 words for paper", words.len());
         for (id, text) in words {
             assert_eq!(paper_words::resolve(language, &PaperText::built_in(id)), text.as_str().unwrap(), "{language}: {id}");
         }

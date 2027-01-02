@@ -7,13 +7,20 @@ use super::types::StringList;
 
 /// The length below which an edge is short when `tiny_mm` is left out, in mm.
 pub const DEFAULT_TINY_MM: f64 = 0.05;
-/// The largest `tiny_mm`, in mm: far past any real part.
-pub const MAX_TINY_MM: f64 = 1.0e6;
+/// How far an edge may lie from its faces when `tolerance_mm` is left out, in mm.
+pub const DEFAULT_TOLERANCE_MM: f64 = 0.01;
+/// The largest `tiny_mm` and `tolerance_mm`, in mm: far past any real part.
+pub const MAX_LIMIT_MM: f64 = 1.0e6;
 /// The most findings listed for one body.
 pub const MAX_FINDINGS: usize = 200;
+/// Why a mesh body is not checked.
+pub const MESH_BODY: &str = "a mesh body: only exact bodies are checked";
+/// Why a check was not done, when the work was cancelled.
+pub const CANCELLED: &str = "the check was cancelled";
 
 /// Check whether bodies are sound: what the kernel's own check refuses, faces that cross, open
-/// edges and very short edges. It repairs nothing and changes nothing.
+/// edges, very short edges, very narrow faces and edges that lie off their faces. It repairs
+/// nothing and changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckBodyParams {
@@ -21,14 +28,19 @@ pub struct CheckBodyParams {
     /// ones too.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// An edge shorter than this is a `short_edge`, in mm: above 0, at most 1000000. Default: 0.05.
+    /// An edge shorter than this is a `short_edge` and a face narrower than this a `narrow_face`,
+    /// in mm: above 0, at most 1000000. Default: 0.05.
     #[serde(default)]
     pub tiny_mm: Option<f64>,
+    /// An edge further than this from one of its faces is a `loose_edge`, in mm: above 0, at most
+    /// 1000000. Default: 0.01.
+    #[serde(default)]
+    pub tolerance_mm: Option<f64>,
 }
 
 /// What a finding is. (No doc on the variants: they would make the schema a `oneOf` of constants
 /// instead of a plain `enum`.)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     Invalid,
@@ -36,10 +48,12 @@ pub enum FindingKind {
     OpenEdge,
     CrowdedEdge,
     ShortEdge,
+    NarrowFace,
+    LooseEdge,
 }
 
 /// How much a finding matters: an `error` makes the body unsound, a `note` is worth knowing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Error,
@@ -57,11 +71,12 @@ pub enum Verdict {
 }
 
 /// One finding on a body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Finding {
     /// What it is: `invalid` (the kernel's check refuses the body), `crossing` (an edge runs
     /// through the inside of a face), `open_edge` (a face on one side only), `crowded_edge` (used
-    /// more than twice) or `short_edge` (shorter than `tiny_mm`).
+    /// more than twice), `short_edge` (shorter than `tiny_mm`), `narrow_face` (narrower than
+    /// `tiny_mm`) or `loose_edge` (further than `tolerance_mm` from one of its faces).
     pub kind: FindingKind,
     /// `error` or `note`. An open edge is an error on a body that should be closed and a note on a
     /// surface body.
@@ -69,14 +84,25 @@ pub struct Finding {
     /// The edge's index in the body, as `model.edges` lists it. Left out where no edge is named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<usize>,
-    /// The face's index in the body, as `model.faces` lists it. Left out where no face is named.
+    /// The face's index in the body, as `model.faces` lists it: for a loose edge the face it lies
+    /// furthest from. Left out where no face is named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face: Option<usize>,
-    /// The edge's exact length in mm, for an open, crowded or short edge.
+    /// In mm: the exact length of an open, crowded or short edge, or how long a narrow face is, its
+    /// exact area over its width.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub length_mm: Option<f64>,
-    /// Where it is, `[x, y, z]` in mm in the world: the middle of the edge, or the point where the
-    /// faces cross. Left out for `invalid`.
+    /// How wide a narrow face is, in mm: the diameter of the largest circle found that fits on it,
+    /// measured straight through space. The search may miss a place up to 5 % wider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    /// How far a loose edge lies from the exact surface of `face`, in mm: the largest of the
+    /// samples along the edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
+    /// Where it is, `[x, y, z]` in mm in the world: the middle of the edge, the point where the
+    /// faces cross, the centre of the largest circle on a narrow face, or the point of a loose edge
+    /// that lies furthest off. Left out for `invalid`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
     /// Why it is listed, in words.
@@ -84,7 +110,7 @@ pub struct Finding {
 }
 
 /// What was found on one body.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CheckedBody {
     /// The body, by name.
     pub body: String,
@@ -102,7 +128,7 @@ pub struct CheckedBody {
 }
 
 /// A body, or a part of its check, that was not done.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct NotChecked {
     /// The body, by name.
     pub body: String,
@@ -120,6 +146,9 @@ pub struct CheckBodyResult {
     pub complete: bool,
     /// Each body looked at, in the design's order or the order asked for.
     pub bodies: Vec<CheckedBody>,
+    /// The kinds that were looked for at samples only (`loose_edge`, at points along each edge):
+    /// what lies between two samples is not seen.
+    pub sampled: Vec<FindingKind>,
     /// What was not checked (left out when `complete`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_checked: Vec<NotChecked>,

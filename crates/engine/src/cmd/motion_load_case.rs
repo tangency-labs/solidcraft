@@ -29,7 +29,7 @@ use solidcraft_dynamics::{Force, Mat3, Model, STANDARD_GRAVITY, Settings};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 
-use super::{MAX_DURATION, Placed, arr, frame_parts, inputs, model_of};
+use super::{MAX_DURATION, Placed, arr, frame_parts, inputs, model_of, run_document};
 use crate::cmd::CommandSpec;
 use crate::cmd::joints::occurrence_id;
 use crate::cmd::mass_properties::{MassBody, assembly};
@@ -45,6 +45,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "motion_load_case_export.rs"]
 mod export;
+pub(super) use export::field;
 #[path = "motion_load_case_math.rs"]
 mod math;
 #[cfg(test)]
@@ -118,7 +119,7 @@ fn finite_positive(field: &str, v: f64) -> Result<f64> {
 }
 
 /// The solver's settings, the duration and the gravity a run asks for (as `motion.simulate` reads them).
-fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
+pub(super) fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
     let duration = finite_positive("duration", sim.duration)?;
     if duration > MAX_DURATION {
         return Err(bad(CMD, format!("`simulation.duration` is at most {MAX_DURATION} s")));
@@ -142,17 +143,6 @@ fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
     }
     settings.validate().map_err(|e| bad(CMD, e.to_string()))?;
     Ok((settings, duration, gravity))
-}
-
-/// The design with its pending moves applied, as `motion.simulate` sees it.
-fn moved_doc(s: &Session) -> Document {
-    let mut doc = s.doc.active_assembly().into_owned();
-    for occurrence in &mut doc.occurrences {
-        if let Some(transform) = s.pending_moves.get(&occurrence.id) {
-            occurrence.transform = *transform;
-        }
-    }
-    doc
 }
 
 fn v3(v: Vec3) -> [f64; 3] {
@@ -609,7 +599,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let target = occurrence_id(s, Some(&Value::String(params.occurrence.0.clone())), CMD)?;
 
     // The design as the simulation sees it.
-    let doc = moved_doc(s);
+    let doc = run_document(s);
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
     let (mut model, map) = model_of(s, gravity).map_err(rebrand)?;

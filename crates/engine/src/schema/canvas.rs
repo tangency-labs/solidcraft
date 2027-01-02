@@ -189,6 +189,10 @@ pub struct CanvasEditParams {
     /// and Delete until it is unlocked; its opacity, visibility and name can still change.
     #[serde(default)]
     pub locked: Option<bool>,
+    /// For an image placed on a face: show all of it (true), also where it reaches past the face,
+    /// or only the part on the face (false, as it starts). An image on a plane always shows whole.
+    #[serde(default)]
+    pub whole: Option<bool>,
     /// The sketch points the image's corners follow, or `null` to let its own centre, width and
     /// angle place it again. An anchored canvas refuses a new centre, width or angle, Calibrate
     /// and Straighten.
@@ -398,6 +402,19 @@ pub struct CanvasToSketchParams {
     /// Keep small contours when tracing explicit regions. Omitted or false keeps existing filtering.
     #[serde(default)]
     pub keep_small_contours: Option<bool>,
+    /// `simple`: the shapes the picture was drawn with, for a light sketch: sharp corners, lines,
+    /// arcs and circles where the outline follows them within about a pixel, and as few splines as
+    /// it takes for the rest. Omitted: straight runs as lines and everything else as splines.
+    #[serde(default)]
+    pub shapes: Option<TraceShapes>,
+}
+
+/// `shapes` of `canvas.to_sketch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceShapes {
+    /// Lines, arcs, circles and few splines.
+    Simple,
 }
 
 fn trace_region_exclusivity(schema: &mut Schema) {

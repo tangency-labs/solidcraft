@@ -13,14 +13,16 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
-//! frame stays shown until then ([`crate::joint_drag::Released`]).
+//! its box, which waits closed for the outcome (#29138), a feature's value changed on the model
+//! ([`crate::feature_dims`], #13480), and a part drag's release, whose last frame stays shown until
+//! then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components or features does the same: its checks of the copy would run here again
+//! ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -32,6 +34,9 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
+/// Sets a parameter or a feature's value.
+const CHANGE: &str = "parameters.change";
+
 /// The web app's worker that evaluates history commands ahead of the page
 /// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
 #[cfg(target_arch = "wasm32")]
@@ -40,6 +45,14 @@ pub trait BrowserAheadHost {
     /// `done` (`None` when it could not answer: the page then evaluates the command itself).
     /// False when it could not be sent.
     fn submit_ahead(&self, request: Vec<u8>, done: std::sync::mpsc::Sender<Option<solidcraft_engine::Evaluated>>) -> bool;
+
+    /// Return the comparison itself. Dropping its panel cancels this job alone.
+    fn submit_pick(
+        &self,
+        request: Vec<u8>,
+        done: std::sync::mpsc::Sender<solidcraft_engine::browser_ahead::PickAnswer>,
+        progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
+    ) -> bool;
 }
 
 /// A command computing off the window thread.
@@ -264,6 +277,10 @@ pub struct DocJobs {
     deferred: Option<Deferred>,
     queue: Vec<(String, Value, u64)>,
     redefine_after_finish: Option<(u64, u64, u64)>,
+    /// What waits in `queue` for a weld's bead, or behind that ([`crate::weld_wait`]).
+    pub(crate) weld_wait: Option<f64>,
+    weld_undone: Vec<crate::weld_wait::Undone>,
+    weld_ahead: crate::weld_drag::Ahead,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
@@ -282,6 +299,21 @@ impl DocJobs {
             && self.delete_check.is_none()
             && !self.chat_jobs.is_busy()
             && !self.chat_jobs.has_chat_work()
+    }
+
+    /// Whether a command, or a save, computes or stands in the queue.
+    pub(crate) fn pending(&self) -> bool {
+        self.weld_wait.is_some() || self.deferred.is_some() || !self.queue.is_empty()
+    }
+
+    /// Whether the first of these can go on now, on `session`, their design: its computation is in, or no weld's bead
+    /// it needs is still being built (started here where none is).
+    pub(crate) fn can_go_on(&mut self, session: &solidcraft_engine::Session) -> bool {
+        if let Some(job) = &mut self.deferred {
+            return job.finished();
+        }
+        let needs = |id: &str| !crate::weld_wait::is_save(id) && crate::weld_wait::needs_beads_in(session, &self.weld_ahead, id);
+        self.weld_wait.is_none() || self.queue.first().is_none_or(|(id, ..)| !needs(id))
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -384,7 +416,7 @@ pub(crate) fn reply_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::ti
 
 /// Commands a later one of the same kind replaces while they wait: where the marker ends is all
 /// that counts.
-fn replaced_by_a_later_one(id: &str) -> bool {
+pub(crate) fn replaced_by_a_later_one(id: &str) -> bool {
     id == "timeline.roll_to"
 }
 
@@ -429,6 +461,9 @@ impl SolveApp {
             deferred: std::mem::replace(&mut self.deferred, incoming.deferred),
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
             redefine_after_finish: std::mem::replace(&mut self.redefine_after_finish, incoming.redefine_after_finish),
+            weld_wait: std::mem::replace(&mut self.weld_wait, incoming.weld_wait),
+            weld_undone: std::mem::replace(&mut self.weld_undone, incoming.weld_undone),
+            weld_ahead: std::mem::replace(&mut self.weld_ahead, incoming.weld_ahead),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
@@ -487,6 +522,11 @@ impl SolveApp {
     /// Undo or Redo (`id`) from its keys or its button. While a command computes off the window
     /// thread it waits its turn, so it takes back that command and not the step before it.
     pub(crate) fn undo_or_redo(&mut self, id: &str) {
+        // A drag on a drawing's sheet moves what it drags on release: going on after this, it would
+        // move it then, and nothing this takes back could be redone.
+        if crate::dim_view::preview().is_some() {
+            crate::dim_view::drag_end();
+        }
         drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
     }
 
@@ -499,6 +539,18 @@ impl SolveApp {
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
     pub(crate) fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+        if id == "edit.redo"
+            && let Some(again) = crate::weld_wait::redo(self)
+        {
+            return again;
+        }
+        // (a new edit ends what could be redone, also where it is computed beside the window or waits)
+        if !self.runs_now && solidcraft_engine::find_command(id).is_some_and(|spec| spec.undoable) {
+            self.weld_undone.clear();
+        }
+        if crate::weld_wait::behind(self, id, &params, serial) {
+            return Ok(Value::Null);
+        }
         crate::sketch_view::sync(self)?;
         crate::workspace::command_receiver(self, id, &params)?;
         if id == "timeline.play" {
@@ -518,13 +570,21 @@ impl SolveApp {
                 .iter()
                 .any(|(queued, _, asked)| computes_whole(queued) && *asked < serial && (self.whole_waits(id) || !self.whole_waits(queued)));
         if self.deferred.is_some() || behind {
-            if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
-                self.deferred_queue.pop();
-            }
-            self.deferred_queue.push((id.to_string(), params, serial));
+            // (before a save that waits: that goes last)
+            crate::weld_wait::enqueue(self, id, params, serial);
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial);
+        // A paste pastes what was copied when it was asked for; what is copied by now stays copied.
+        let copied = crate::paste_job::prepare(self, serial);
+        let r = self.start_heavy(id, params, serial);
+        if let Some(copied) = copied {
+            self.session.replace_copied_features(copied);
+        }
+        r
+    }
+
+    /// Start a command whose turn it is: left computing (`Ok(Null)`), or run at once.
+    fn start_heavy(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {
@@ -636,6 +696,7 @@ impl SolveApp {
     pub fn computing_since(&self) -> Option<f64> {
         let started = [
             self.deferred.as_ref().map(|d| d.started),
+            self.weld_wait,
             self.delete_check.as_ref().map(|c| c.started),
             self.pending_feature_edit.as_ref().map(|edit| edit.started),
             self.sketch_refreshes.get(&self.session.uid).map(|job| job.started),
@@ -656,6 +717,7 @@ impl SolveApp {
     pub fn can_cancel_computing(&self) -> bool {
         self.deferred.is_some()
             || self.drawing_check.is_some()
+            || self.weld_wait.is_some()
             || self.delete_check.is_some()
             || self.start_after_roll.is_some()
             || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
@@ -670,9 +732,16 @@ impl SolveApp {
         crate::sketch_view::cancel_refresh(self);
         crate::drawing_check_job::cancel(self);
         self.deferred = None;
+        let save_waits = crate::weld_wait::save_waits(self);
         self.deferred_queue.clear();
         self.redefine_after_finish = None;
+        self.weld_wait = None;
+        self.weld_undone.clear();
+        self.save_all_waits = false;
         self.delete_check = None;
+        if save_waits {
+            crate::documents::save_dropped(self);
+        }
         if let Some(d) = self.params.as_mut() {
             d.close_after_apply = false;
         }
@@ -696,7 +765,7 @@ impl SolveApp {
             let checks = commands.clone();
             let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
             let watching = progress.clone();
-            let spawned = std::thread::Builder::new().name("delete check".into()).spawn(move || {
+            let spawned = solidcraft_engine::kernel::kernel_thread("delete check").spawn(move || {
                 let replies = solidcraft_engine::doc::progress::watch(watching, || ahead.replies(&checks));
                 let _ = tx.send(replies.into_iter().map(|r| r.map_err(|e| e.to_string())).collect());
             });
@@ -726,6 +795,8 @@ impl SolveApp {
             Ok(replies) => Some(replies),
         };
         let Some(check) = self.delete_check.take() else { return };
+        let stands = |app: &SolveApp| (app.session.revision, app.deferred.is_some(), app.deferred_queue.len());
+        let before = stands(self);
         use crate::operations::{Outcome, ended};
         match replies {
             None => {
@@ -738,10 +809,15 @@ impl SolveApp {
                 check.then.finish(self, replies, Some(check.kept));
             }
         }
+        // (nothing deleted: it was refused, or a question about it is open. No save or close goes on without it)
+        if self.delete_check.is_none() && stands(self) == before {
+            crate::weld_wait::failed(self);
+        }
     }
 
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
+        crate::save_typed::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);
@@ -768,7 +844,11 @@ impl SolveApp {
         let (id, params) = std::mem::take(&mut job.command);
         let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let param_changes = (id == CHANGE).then(|| params.clone());
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        if let Some(params) = param_changes {
+            crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
+        }
         self.heavy_finished(serial, &r);
         let outcome = match r {
             Ok(_) => crate::operations::Outcome::Done,
@@ -777,14 +857,54 @@ impl SolveApp {
         crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
+    /// Whether a changed value is still computing, or waits its turn.
+    fn change_is_on_its_way(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| job.command.0 == CHANGE) || self.deferred_queue.iter().any(|(id, _, _)| id == CHANGE)
+    }
+
+    /// Land the values changed and not in yet, with what was asked for before them, waiting for the
+    /// rest of their evaluation: a save writes the design with them, as it did when they computed
+    /// on the window thread. During a file operation, which refuses commands, they land after it.
+    pub(crate) fn land_changes(&mut self) {
+        while self.change_is_on_its_way() && !self.file_operation_runs() {
+            let ahead = (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len());
+            match self.deferred.as_ref().map(|job| (job.serial, job.whole.is_some())) {
+                Some((_, true)) => return,
+                Some((serial, false)) => self.finish_heavy(serial),
+                None => _ = self.start_next_queued(),
+            }
+            if ahead == (self.deferred.as_ref().map(|job| job.serial), self.deferred_queue.len()) {
+                return;
+            }
+        }
+    }
+
     /// Start the next command waiting its turn, when none computes. True when it was a paste and is in.
     fn start_next_queued(&mut self) -> bool {
         // One computed whole waits in the queue while it could not land; the others go past it.
         let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
         let Some(next) = next.filter(|_| self.deferred.is_none()) else { return false };
+        // (the first one may wait for a weld's bead, and those behind it for their turn)
+        if crate::weld_wait::holds(self) {
+            return false;
+        }
+        // A quick one would be refused during a file operation: it lands after.
+        if self.file_operation_runs() && self.deferred_queue.get(next).is_some_and(|(id, _, _)| id == CHANGE) {
+            return false;
+        }
         let (id, params, serial) = self.deferred_queue.remove(next);
+        if crate::weld_wait::saves(self, &id, &params) {
+            return false;
+        }
         let param_changes = (id == "parameters.change").then(|| params.clone());
         let r = self.run_heavy_as(&id, params, serial);
+        // (one that waited for a bead no longer fits the design: said even where it was refused before it ran)
+        if let Err(e) = &r {
+            if self.weld_wait.is_some() {
+                self.set_status(crate::friendly_error(&id, e), true);
+            }
+            crate::weld_wait::failed(self);
+        }
         if let Some(params) = param_changes
             && self.deferred.is_none()
         {
@@ -799,14 +919,24 @@ impl SolveApp {
 
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
+        let undone = crate::weld_wait::take_undone(self);
+        self.at_once(|app| app.run_deferred(ctx));
+        crate::weld_wait::put_undone(self, undone);
+        crate::weld_wait::settle(self);
+        crate::weld_drag::settle(self);
+    }
+
+    fn run_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
         crate::paste_job::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
         // A drag's release would be refused while a file dialog is open or a file is read or
-        // written, and its part go back: it lands after, or before the save that follows.
-        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+        // written, and its part go back: it lands after, or before the save that follows. So does a
+        // changed value.
+        let waits = |job: &Deferred| job.command.0 == CHANGE || self.released.as_ref().is_some_and(|r| r.is(job.serial));
+        if self.deferred.as_ref().is_some_and(waits) && self.file_operation_runs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -837,8 +967,8 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
-                        if crate::paste_job::runs(&id) {
-                            // A paste selects what it pasted, whatever was picked before.
+                        if crate::paste_job::selects(&id) {
+                            // Such a paste selects what it pasted, whatever was picked before.
                             prepared.whatever_is_selected(&self.session);
                         }
                         // One of the copies computed with it was taken out of the queue.
@@ -852,6 +982,9 @@ impl SolveApp {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let params = crate::joint_drag::params_now(self, job.serial, params);
                     let r = self.run_heavy_as(&id, params, job.serial);
+                    if r.is_err() {
+                        crate::weld_wait::failed(self);
+                    }
                     if !self.heavy_waiting(job.serial) {
                         crate::joint_drag::hide_released(self);
                         self.heavy_finished(job.serial, &r);
@@ -872,6 +1005,9 @@ impl SolveApp {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
                     self.heavy_finished(job.serial, &r);
+                    if r.is_err() {
+                        crate::weld_wait::failed(self);
+                    }
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -893,6 +1029,7 @@ impl SolveApp {
         // before they left the window's thread (#42177 review).
         let since = crate::now_ms();
         let wait = self.apply_off_thread;
+        let waiting = self.deferred_queue.len();
         while self.start_next_queued()
             && self.deferred_queue.first().is_some_and(|(id, _, _)| crate::paste_job::runs(id))
             && let Some(wait) = wait
@@ -903,10 +1040,18 @@ impl SolveApp {
             self.apply_off_thread = Some(left);
         }
         self.apply_off_thread = wait;
+        // (what one that is in already changed is drawn with the next frame, moved mouse or not)
+        if self.deferred_queue.len() != waiting {
+            ctx.request_repaint();
+        }
         // The queue goes on by itself, whether or not anything on screen moves
         // (#42177 review).
         if self.deferred.is_none() && self.deferred_queue.iter().any(|(id, _, _)| !self.whole_waits(id)) {
-            ctx.request_repaint();
+            if crate::weld_wait::holds(self) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            } else {
+                ctx.request_repaint();
+            }
         } else if self.deferred.is_some() || !self.deferred_queue.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             if let Some(job) = &mut self.deferred {
@@ -945,7 +1090,7 @@ impl SolveApp {
         // cannot find the work already in where the command should still be computing.
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let spawned = std::thread::Builder::new().name("history".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let cancelled = watching.clone();
             let evaluated = solidcraft_engine::doc::progress::watch(watching, || ahead.evaluate(&commands).ok());
             #[cfg(test)]
@@ -1015,12 +1160,9 @@ impl SolveApp {
         let window = wake.clone();
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let worker = std::thread::Builder::new().name("history".into());
         // It evaluates and meshes a design as OK's worker does (`dialogs::start_applying`), which
-        // the default Windows stack is too small for.
-        #[cfg(target_os = "windows")]
-        let worker = worker.stack_size(8 * 1024 * 1024);
-        let spawned = worker.spawn(move || {
+        // a thread's default stack is too small for.
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let since = std::time::Instant::now();
             let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 files.run(|| {
