@@ -13545,7 +13545,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // These find their picks on the source where it is shown from this feature's component.
         FeatureKind::SurfaceOffset { body, shown_pick: true, .. } => reads.placed_body(st, body.as_ref().map_or("", |b| b)),
         FeatureKind::SurfaceRuled { body, shown_pick: true, .. } => reads.placed_body(st, body),
-        FeatureKind::SurfaceUntrim { face, shown_pick: true, .. } => reads.placed_body(st, &face.body),
+        FeatureKind::SurfaceUntrim { .. } => {
+            for face in f.kind.untrim_faces().iter().filter(|face| face.shown_pick) {
+                reads.placed_body(st, &face.body);
+            }
+        }
         FeatureKind::Patch { body, shown_pick: true, .. } => {
             reads.placed_body(st, body.as_ref().map_or("", |b| b));
             // The loop may also lie on other surfaces.
@@ -50900,6 +50904,24 @@ pub fn state_in_frame<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Resu
     state_in_frame_at(doc, st, comp, doc.component_transform(comp))
 }
 
+/// How `body`, as it is modelled, is placed to be shown from component `comp`'s frame: what
+/// [`state_in_frame`] moves it by.
+pub fn shown_in_frame(doc: &Document, comp: u64, body: &ModelBody) -> Result<Mat> {
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    Ok(body_frame_in(doc, comp, &frame, &inv, &[], body))
+}
+
+/// The faces of the Untrim `f` ([`FeatureKind::untrim_faces`]), each with the point its evaluation
+/// finds it by in `st`, the model before `f`: where its saved name finds the face now, in the same
+/// frame, or its saved point, where it has no name or a name no longer finds its face.
+pub fn untrim_faces_now(doc: &Document, st: &ModelState, f: &Feature) -> Vec<(crate::UntrimFace, Vec3)> {
+    let saved = f.kind.untrim_faces();
+    let named = with_named_face_points(doc, &BTreeMap::new(), st, f).ok().flatten();
+    let now = named.map_or_else(|| saved.clone(), |(g, _)| g.kind.untrim_faces());
+    saved.into_iter().zip(now).map(|(face, now)| (face, now.point.0)).collect()
+}
+
 /// The extent whose To / From picks are found as an extrude's: a solid extrude's, and a surface
 /// extrude's that starts From Object. A surface extrude without one keeps the lookup it had, so a
 /// design saved before surface extrudes could start From Object builds as before (#36979).
@@ -51144,6 +51166,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         kind,
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
     ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || matches!(kind, FeatureKind::SurfaceUntrim { additional_faces, .. } if !additional_faces.is_empty())
         || kind.sweep_faces().is_some()
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
