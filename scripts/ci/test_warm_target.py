@@ -57,8 +57,11 @@ class WarmTarget(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", "c")
 
-    def run_ci(self, *builds, writer=False, at="HEAD", old=False, limit=None):
+    def run_ci(self, *builds, writer=False, at="HEAD", old=False, limit=None, usage_limit="1"):
         """One CI run of commit `at`; returns [(exit code, the crates it compiled)] and sets self.warm.
+
+        `usage_limit`: 1 by default, so a nearly full disk on the machine that runs the tests never
+        empties the target.
 
         `old`: as with the script from before .warm-times on a disk without its files. It leaves the
         checkout's times, so everything is built, and writes .warm-index."""
@@ -74,7 +77,7 @@ class WarmTarget(unittest.TestCase):
         if old:
             open(os.path.join(self.work, "target", ".warm-index"), "w", encoding="utf-8").close()
         else:
-            subprocess.run([sys.executable, "-I", SCRIPT, "prepare", "--target", "target", *(["--writer"] if writer else []),
+            subprocess.run([sys.executable, "-I", SCRIPT, "prepare", "--target", "target", "--usage-limit", usage_limit, *(["--writer"] if writer else []),
                             *(["--incremental-limit", limit] if limit else [])],
                            cwd=self.work, check=True, capture_output=True, env={**os.environ, "GITHUB_OUTPUT": out})
         with open(out, encoding="utf-8") as f:
@@ -138,6 +141,12 @@ class WarmTarget(unittest.TestCase):
         self.assertTrue(os.listdir(state))
         self.assertEqual(self.run_ci(MAIN, writer=True, limit="0"), [(0, set())])
         self.assertFalse(os.path.isdir(state) and os.listdir(state))
+
+    def test_a_writer_empties_a_disk_over_the_usage_limit(self):
+        self.run_ci(MAIN, writer=True)
+        self.assertEqual(self.run_ci(MAIN, usage_limit="0"), [(0, set())])
+        self.assertEqual(self.run_ci(MAIN, writer=True, usage_limit="0"), [(0, {"base", "other", "user"})])
+        self.assertEqual(self.run_ci(MAIN), [(0, set())])
 
     def test_only_a_main_run_that_passed_leaves_its_commit(self):
         base = os.path.join(self.disk, ".warm-base")
