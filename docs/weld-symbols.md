@@ -1,8 +1,8 @@
 # Welding-symbol records (W30b, #7259)
 
-`solidcraft_geom::weld` provides manual welding requirements, semantic text and original local
-symbol geometry. It needs no weldment, bead, model or active document. This foundation stays
-below the UI: no commands, sheet placement, leaders, view attachment or saved drawing schema.
+`solidcraft_feature_weld::symbol_drawing` provides manual welding requirements, semantic text and
+original local symbol geometry. It needs no weldment, bead, model or active document. This
+foundation stays below the UI: no commands, sheet placement, leaders, view attachment or saved drawing schema.
 It does not implement the model-side weldment work in #4003 or symbol families #7257/#7258.
 
 ## Contract
@@ -35,6 +35,12 @@ must account for standard interpretations of omitted dimensions: for example, a 
 without a penetration dimension normally specifies full penetration unless other information
 governs it; a missing length normally means the joint length. This record does not resolve
 external notes or WPS references.
+
+A groove side with a butt penetration size may also hold `groove_depth_mm`, how deep the groove is
+cut into the plates: the depth of groove, also called depth of bevel. It is accepted on V, bevel, U
+and J grooves (broad root or not), not on square or flare ones, and never without the weld size,
+which may be more or less. It is given with the symbol: one built from a weld's settings has none,
+and a weld replaced with a symbol built again (Edit Weld) keeps it on the same groove.
 
 Dimensions are finite mm in `1e-6..=100000`. Intermittent fillets require element length and
 a centre pitch exceeding it by at least `1e-6 mm`. An optional count is 2 to 65535 and never
@@ -85,7 +91,7 @@ draw; a plug's depth of filling, a surfacing layer's thickness and a fillet's pe
 |---|---|---|---|
 | `Iso2553_2019A` | Continuous line | Dashed identification line, explicitly above or below | Fillet `z` or `a`; paired deep throat `s8 a5`; numeric butt penetration; length or intermittent `n×length (gap)` / `length (gap)` |
 | `Iso2553_2019B` | Below the single line | Above the single line | Same ISO size and spacing meanings |
-| `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or uncounted intermittent `length-pitch` |
+| `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; groove weld size in parentheses, `(16)`, with the groove depth left of it, `10(16)`; length or uncounted intermittent `length-pitch` |
 
 Unequal legs are `z₁6 z₂8` in ISO and `6 × 8` in AWS (ISO 2553:2019 5.5.1; A2.4:2012 8.2.2). A plug gives its
 hole where the parts meet, `d20` or a slot's `c12`, in AWS `Ø 20` and `12`, with the depth of filling inside its
@@ -121,8 +127,10 @@ line moves below. Fillet vertical strokes stay left; text is never mirrored or t
 ISO spacing in parentheses is the **clear gap**, calculated as stored centre pitch minus
 length. For three 50 mm elements at 100 mm centre pitch the label is `3×50 (50)`; without a
 count it is `50 (50)`, applying along the joint length. The AWS label is `50-100`.
-Counted AWS fillet callouts and AWS throat/deep-throat/butt-penetration callouts explicitly
+Counted AWS fillet callouts and AWS throat/deep-throat callouts explicitly
 reject; they are not silently converted. An unsupported rendering still has semantic text.
+Both ISO systems write a groove's penetration alone and leave a groove depth out of the
+drawing; `text()` always names it.
 
 `Drawing` contains `paper::Item` strokes/fills and semantic `Text` runs with measured widths,
 lettering heights and left-aligned baselines. Coordinates are local paper mm, x right/y up.
@@ -186,6 +194,10 @@ edition-specific rules were reviewed for the supported subset:
 - AWS A2.4:2020, 4.1–4.5/Figures 4.1–4.2: basic and supplementary symbols; 6.1: sides;
   6.9–6.13: field/all-round marks, tail and contours; 6.16: drawing symbols; Clause 8: fillet
   dimensions. Annex C supplies the SI reference profile used here.
+- Groove depth left of the groove weld size: Althouse, Turnquist, Bowditch, *Modern Welding*, 12th
+  edition (2020), Figs. 3-21, 3-30 and 3-31, which letter the two S(E). The public Foreword of AWS
+  A2.4:2012 says that edition letters them D(S), with the same meaning, and prefers "depth of
+  groove" to "depth of bevel". The clauses themselves were not checked for this.
 
 AWS Annex C is **informative reference guidance**, not a claim of mandatory fixed dimensions.
 Default AWS geometry follows its reference proportions; explicit height changes preserve

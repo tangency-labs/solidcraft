@@ -202,9 +202,10 @@ for projection and tolerance settings.
 Opening a STEP, IGES, FreeCAD, Rhino or Creo file creates a design with the file's bodies as a base feature, and
 inserting one adds them to the current design. Later features build on them. A FreeCAD file's
 sketches and features are rebuilt as SolidCraft features instead, so its dimensions can be edited;
-when one cannot be, its bodies come in as a base feature with its sketches beside them, and a
-warning says why, naming every feature type that is not rebuilt (Preferences ›
-General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
+when one cannot be, its bodies come in as a base feature with its sketches beside them (those
+hidden in FreeCAD start hidden; in a file saved without a window, only those of them that another
+object was built from), and a warning says why, naming every feature type that is not
+rebuilt (Preferences › General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
 object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
 solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
 left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
@@ -351,6 +352,19 @@ follow each body's size. **Custom** shows two more rows: **Tolerance**, the fart
 lie from a curved face (0.001 mm to 1000 mm, the same for every body), and **Curved faces**, where
 **Compact** uses only as many triangles as the tolerance needs. That makes a smaller file, with long,
 thin triangles. SolidCraft keeps the choices for the next time.
+
+**Threads in the file.** Threads you leave cosmetic keep a design light, but a cosmetic thread
+prints as a plain cylinder. For a design that has cosmetic threads or cosmetic tapped holes, this
+dialog, Send to Slicer and Send to App have a **Threads** row: **As in the design**, or **Modeled in
+the file**, which cuts them in the exported copy only and leaves the design as it is. **Clearance**
+then moves each thread away from its material by that much per side, so that a printed bolt turns in
+a printed nut; what fits depends on your printer and filament, so print a small test first. A taper
+pipe thread, a thread too shallow for the clearance and a tapped hole are cut at their own size. The
+message after the export is about all the threads of the design, also those on bodies you left out
+of the file, and names each one that went in otherwise than you asked. Both choices are
+kept for the next file. Scripts and agents give the same choice as `model_threads` (`"all"`, or a
+list of feature names) and `thread_clearance` (mm per side) to `file.export`, `file.save_mesh`,
+`file.send_to_slicer`, `file.send_to_app` and `file.open_in_easyprint`.
 
 If a body cannot be meshed, STL, OBJ and 3MF exports still write the other bodies. The toast
 names each body that was left out and stays until you dismiss it, and the command's reply lists
@@ -1122,6 +1136,9 @@ choose **Edit Canvas** and drag the **Opacity** slider: 0 is invisible, 1 is sol
 starts at 0.5. The same window flips the image and, unless the canvas follows a sketch frame, sets
 its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
 and choose **Unlock**.
+
+**To see all of an image that is larger than its face**, tick **Show the whole picture** in the same
+window. Without it, an image on a face shows only on that face.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
 open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle

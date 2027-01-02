@@ -2098,7 +2098,9 @@ fn start_building(
         };
         solidcraft_kernel::for_each_on_threads(&turns, solidcraft_doc::weld_follow::weld_workers(), work);
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads")
+        .spawn(solidcraft_kernel::held_kernel::carrying(solidcraft_doc::worker_scope::carrying(all)))
+        .is_ok()
 }
 
 /// Says that [`look_elsewhere`] looks, until it is over, however it ends ([`Session::welds_looked_over`]).
@@ -2134,7 +2136,9 @@ fn mesh_ahead(shared: &Arc<Mutex<WeldBeads>>, beads: Vec<ModelBody>, left_out: L
         drop(done);
         look_elsewhere(&shared, &left_out);
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads")
+        .spawn(solidcraft_kernel::held_kernel::carrying(solidcraft_doc::worker_scope::carrying(all)))
+        .is_ok()
 }
 
 /// Look whether the welds whose beads came from the design's file lie on another part than with the features of
@@ -2991,7 +2995,7 @@ impl Session {
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
         let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
-        let _ = solidcraft_kernel::kernel_thread("weld-reach").spawn(solidcraft_kernel::held_kernel::carrying(move || {
+        let measure = move || {
             let beads = Ok(named("", &settings, beads));
             let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
             if let Ok(mut held) = done.0.lock()
@@ -2999,7 +3003,9 @@ impl Session {
             {
                 held.measured = Some((done.1.clone(), reach));
             }
-        }));
+        };
+        let measure = solidcraft_kernel::held_kernel::carrying(solidcraft_doc::worker_scope::carrying(measure));
+        let _ = solidcraft_kernel::kernel_thread("weld-reach").spawn(measure);
     }
 
     /// Keep the `steps` of the preview just kept ([`Session::keep_weld_preview`]): each of these welds too is placed as it is.

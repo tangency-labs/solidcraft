@@ -1384,6 +1384,9 @@ fn resolve_uncached(
                 }
                 SurfaceDirection::Curve => Some(ss.plane.normal()),
                 SurfaceDirection::FaceNormal => None,
+                SurfaceDirection::X => Some(Vec3::X),
+                SurfaceDirection::Y => Some(Vec3::Y),
+                SurfaceDirection::Z => Some(Vec3::Z),
             };
             let target = st.bodies.get(bi).filter(|b| !b.body.is_mesh());
             if target.is_some() && path.is_empty() {
@@ -1724,21 +1727,21 @@ fn edge_geom(
     })
 }
 
-/// Edge `e` of `body` (its index in the body's edge order) as its exact curve from the body's
-/// record; none for a mesh body or an intersection curve the record holds no curve for.
+/// Edge `e` of `body` (its index in the body's edge order) as its exact curve, asked of the kernel
+/// that holds the body; none for a mesh body or an intersection curve, which has no curve of its own.
 fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
+    use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
     let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Vec::new() };
-    let Ok(record) = crate::kernel::brep_record(&body.body) else { return Vec::new() };
-    let Some(edge) = record.edges.get(e) else { return Vec::new() };
-    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }) {
+    let Some(EdgeExact { curve, form, interval }) = body.body.edge_exact(e) else { return Vec::new() };
+    if matches!(curve, Curve::SurfaceIntersection { .. }) {
         return Vec::new();
     }
-    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
-        && let Some(interval) = solidcraft_kernel::curves::edge_curve_interval(edge)
+    if matches!(curve, Curve::Circle { .. })
+        && let Some(interval) = solidcraft_kernel::curves::curve_interval(&curve, form.as_ref(), interval)
     {
-        return vec![WireCurve { curve: edge.curve.clone(), interval }];
+        return vec![WireCurve { curve, interval }];
     }
-    vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }]
+    vec![WireCurve { curve: form.unwrap_or(curve), interval }]
 }
 
 /// Where a body edge meets a sketch plane.
@@ -2006,24 +2009,33 @@ fn on_face(
     let lies_on = |p: Vec3| -> Result<bool> {
         Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
     };
-    let record = crate::kernel::brep_record(&target.body).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
+    if target.body.is_mesh() {
+        let why = solidcraft_kernel::api::KernelError::Invalid("native B-rep: mesh bodies are source blobs, not B-rep".into());
+        return Err(DocError::Invalid(format!("dropped curve: {why}")));
+    }
+    // An edge that can't be read is refused, never left out: a curve that crosses it would be kept.
+    let unread = || DocError::Invalid("dropped curve: an edge of the face can't be read".into());
+    let loops = target.body.topology().face_edge_loops(face as usize).ok_or_else(unread)?;
+    let edges: std::collections::BTreeSet<u32> = loops.into_iter().flatten().map(|(e, _)| e).collect();
     // Each edge as the curve `crossings` searches: that query takes a curve over its record's own
     // range, which is a line's t in [0, 1] between its two points, so a line edge is given as the
     // line between its own ends (its interval can run past 1, and the part past 1 would go
     // unsearched). A circle's own range is its whole turn and a spline's its whole knot range,
     // which hold the edge: a crossing past the edge only cuts a part in two, which changes no
     // answer.
-    let boundary: Vec<solidcraft_kernel::api::record::brep::Curve> = solidcraft_kernel::face_edge_indices(&target.body, face as usize)
+    let boundary = edges
         .into_iter()
-        .filter_map(|e| record.edges.get(e))
-        .map(|edge| match edge.parameters() {
-            solidcraft_kernel::api::record::brep::Curve::Line { start, end } => {
-                let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
-                solidcraft_kernel::api::record::brep::Curve::Line { start: at(edge.interval[0]), end: at(edge.interval[1]) }
-            }
-            curve => curve.clone(),
+        .map(|e| {
+            let solidcraft_kernel::api::EdgeExact { curve, form, interval } = target.body.edge_exact(e as usize).ok_or_else(unread)?;
+            Ok(match form.unwrap_or(curve) {
+                solidcraft_kernel::api::record::brep::Curve::Line { start, end } => {
+                    let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
+                    solidcraft_kernel::api::record::brep::Curve::Line { start: at(interval[0]), end: at(interval[1]) }
+                }
+                curve => curve,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
@@ -3333,46 +3345,44 @@ fn lost(reference: &str) -> DocError {
     DocError::Unknown(format!("{reference} no longer exists"))
 }
 
-/// The edge a link's stored name finds, and the body it is on: the link's body, or, when no
-/// body has that name any more (it was joined into another), the one body on which the name
-/// finds an edge.
-fn locate_named_edge(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::EdgeHit)> {
-    let locate = |b: &crate::ModelBody| match kind {
-        LinkKind::Project => crate::name_lookup::locate_projected_edge_from(b, body, name, at),
-        _ => crate::naming::locate_edge(b, name, at),
-    };
-    let hit = |b: &crate::ModelBody| locate(b).ok().map(|hit| (b.name.clone(), hit));
-    match st.body(body) {
-        Some(b) => hit(b),
-        None => {
-            let mut found = st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(hit);
-            match (found.next(), found.next()) {
-                (Some(one), None) => Some(one),
-                _ => None,
-            }
-        }
+/// What `locate` finds of a link, and the body it is on: the link's body, or, when no body has that
+/// name any more (it was joined into another), the one body it finds something on. `again` is asked
+/// only when `locate` finds nothing on any body.
+fn on_link_body<H>(
+    st: &ModelState,
+    body: &str,
+    locate: impl Fn(&crate::ModelBody) -> Option<H>,
+    again: impl Fn(&crate::ModelBody) -> Option<H>,
+) -> Option<(String, H)> {
+    if let Some(b) = st.body(body) {
+        return locate(b).or_else(|| again(b)).map(|hit| (b.name.clone(), hit));
     }
+    let solids = || st.bodies.iter().filter(|b| !b.body.is_mesh());
+    let mut found: Vec<_> = solids().filter_map(|b| Some((b.name.clone(), locate(b)?))).take(2).collect();
+    if found.is_empty() {
+        found = solids().filter_map(|b| Some((b.name.clone(), again(b)?))).take(2).collect();
+    }
+    if found.len() == 1 { found.pop() } else { None }
 }
 
-/// The vertex a link's stored name finds, and the body it is on: the link's body, or, when no
-/// body has that name any more (it was joined into another), the one body on which the name
-/// finds a vertex.
-fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::VertexHit)> {
-    let locate = |b: &crate::ModelBody| match kind {
-        LinkKind::Project => crate::name_lookup::locate_projected_vertex(b, name, at),
-        _ => crate::naming::locate_vertex(b, name, at),
+/// The edge a link's stored name finds, and the body it is on ([`on_link_body`]).
+fn locate_named_edge(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::EdgeHit)> {
+    let project = matches!(kind, LinkKind::Project);
+    let locate = |b: &crate::ModelBody| {
+        let found = if project { crate::name_lookup::locate_projected_edge_from(b, body, name, at) } else { crate::naming::locate_edge(b, name, at) };
+        found.ok()
     };
-    let hit = |b: &crate::ModelBody| locate(b).ok().map(|hit| (b.name.clone(), hit));
-    match st.body(body) {
-        Some(b) => hit(b),
-        None => {
-            let mut found = st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(hit);
-            match (found.next(), found.next()) {
-                (Some(one), None) => Some(one),
-                _ => None,
-            }
-        }
-    }
+    on_link_body(st, body, locate, |b| project.then(|| crate::name_lookup::edge_of_face_whole_again(b, name, at)).flatten())
+}
+
+/// The vertex a link's stored name finds, and the body it is on ([`on_link_body`]).
+fn locate_named_vertex(st: &ModelState, kind: LinkKind, body: &str, name: &str, at: Vec3) -> Option<(String, crate::naming::VertexHit)> {
+    let project = matches!(kind, LinkKind::Project);
+    let locate = |b: &crate::ModelBody| {
+        let found = if project { crate::name_lookup::locate_projected_vertex(b, name, at) } else { crate::naming::locate_vertex(b, name, at) };
+        found.ok()
+    };
+    on_link_body(st, body, locate, |b| project.then(|| crate::name_lookup::vertex_of_face_whole_again(b, name, at)).flatten())
 }
 
 /// The point of edge `index` of the solid `body` nearest `near`, on the edge's exact curve. Where
@@ -9637,6 +9647,158 @@ mod projection_cache_tests {
         for Outlined { what, body, plane, .. } in outlined_bodies() {
             let held = hold_giving(&body, Gives { record: false, ..Gives::ALL });
             assert_eq!(outline_of(&held, &plane), None, "{what}");
+        }
+    }
+
+    /// Each edge's curve, its interval on it included, is the one its vertices are the ends of, and a
+    /// body another kernel holds gives the same to the last bit, with no record made of it (#42580). A
+    /// circle stays a circle by its angle. A traced intersection curve and a mesh body give none.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn an_edges_curve_is_read_from_the_kernel_that_holds_its_body() {
+        use crate::midsurface::tests::no_record;
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
+        let named = |body: &crate::kernel::Body| crate::ModelBody::new("Part".into(), body.clone(), 1);
+        let bodies = outlined_bodies();
+        let (mut lines, mut circles, mut splines) = (0, 0, 0);
+        for Outlined { what, body, .. } in &bodies {
+            let own = named(body);
+            let held = hold_giving(body, Gives { record: false, ..Gives::ALL });
+            let read = named(&held);
+            let before = held.held_record_reads();
+            let q = solidcraft_kernel::query::Query::of(body);
+            for e in 0..body.edge_count() {
+                let curves = edge_curves(Some(&own), e);
+                assert_eq!(edge_curves(Some(&read), e), curves, "{what}, edge {e}");
+                let [WireCurve { curve, interval }] = curves.as_slice() else { panic!("{what}, edge {e}: {curves:?}") };
+                match curve {
+                    Curve::Line { .. } => lines += 1,
+                    Curve::Circle { .. } => {
+                        // Every round edge here is a whole circle.
+                        assert!((interval[1] - interval[0] - std::f64::consts::TAU).abs() < 1e-9, "{what}, edge {e}: {interval:?}");
+                        circles += 1;
+                    }
+                    Curve::Spline { .. } | Curve::RationalSpline { .. } => splines += 1,
+                    other => panic!("{what}, edge {e}: {other:?}"),
+                }
+                let ends = body.topology().edge_vertices(e).unwrap().map(|v| body.vertex_point(v as usize).unwrap());
+                for (t, end) in interval.iter().zip(ends) {
+                    let at = solidcraft_kernel::curves::curve_point(curve, *t).unwrap();
+                    assert!(at.dist(end) < 1e-6, "{what}, edge {e} at {t}: {at:?}, not {end:?}");
+                }
+                // Between them it runs along the edge.
+                for part in [0.2, 0.5, 0.7] {
+                    let at = solidcraft_kernel::curves::curve_point(curve, interval[0] + part * (interval[1] - interval[0])).unwrap();
+                    let off = q.edge_distance(e, at, 1e-3);
+                    assert!(off.is_some_and(|d| d < 1e-6), "{what}, edge {e} at {part}: {off:?}");
+                }
+            }
+            assert!(edge_curves(Some(&read), body.edge_count()).is_empty(), "{what}: past the last edge");
+            assert_eq!(held.held_record_reads(), before, "{what}: {:?}", crate::kernel::record_reads().sites);
+        }
+        // The block has 12 edges; each of four shafts a seam and two rims; the bored block 12, a seam and
+        // two rims; the arch six, two of them cubics; the vase two rims and its cubic profile as the seam.
+        // The kernel may hold a straight edge as a spline, but no cubic as a line.
+        assert_eq!((lines + splines, circles), (36, 12), "{lines} lines, {splines} splines");
+        assert!(lines > 0 && splines >= 3, "{lines} lines, {splines} splines");
+        // An edge known only as where two surfaces meet has no curve of its own to give.
+        let block = &bodies[0].body;
+        let side = block.face_exact(0).unwrap().surface;
+        let met = |e: usize| {
+            let EdgeExact { curve, form, interval } = block.edge_exact(e).unwrap();
+            let surfaces = [Box::new(side.clone()), Box::new(side.clone())];
+            EdgeExact { curve: Curve::SurfaceIntersection { surfaces, leader: Box::new(curve), tolerance: 1e-6 }, form, interval }
+        };
+        let traced = named(&no_record::hold_along(block, (0..block.edge_count()).map(met).collect()));
+        assert!((0..block.edge_count()).all(|e| edge_curves(Some(&traced), e).is_empty()));
+        let at = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&at, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert!(edge_curves(Some(&named(&mesh)), 0).is_empty());
+        assert!(edge_curves(None, 0).is_empty());
+    }
+
+    /// Lines dropped onto the top of a 20 mm block with a bore of radius 5 through its middle: one is
+    /// kept, left out or refused by the edges it crosses. A body another kernel holds answers the same
+    /// from its own edges, with no record made of it (#42580), however its kernel measures along them.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_dropped_line_is_checked_against_the_edges_of_a_body_from_any_kernel() {
+        use crate::kernel::{Body, BoolOp, boolean, box_solid, cylinder};
+        use crate::midsurface::tests::no_record;
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Now {
+            Kept,
+            LeftOut,
+            Refused,
+        }
+        let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap();
+        let bored = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+        let top = (0..bored.face_count()).find(|f| matches!(bored.point_lies_on_face(*f, Vec3::new(8.0, 8.0, 20.0), 1e-6), Ok(Some(_)))).unwrap();
+        // Its outline of four lines and the bore's rim.
+        assert_eq!(bored.topology().face_edge_loops(top).unwrap().iter().map(Vec::len).sum::<usize>(), 5);
+        let line = |[x0, x1]: [f64; 2], y: f64| (Curve::Line { start: [x0, y, 20.0], end: [x1, y, 20.0] }, [0.0, 1.0]);
+        let drop = |body: &Body, curve: &(Curve, [f64; 2])| {
+            on_face(&crate::ModelBody::new("Part".into(), body.clone(), 1), top as u32, vec![curve.clone()], 40.0)
+        };
+        let runs = [
+            ([-9.0, 9.0], 8.0, Now::Kept),
+            ([6.0, 9.0], 0.0, Now::Kept),
+            ([-4.0, 4.0], 0.0, Now::LeftOut),
+            ([11.0, 15.0], 0.0, Now::LeftOut),
+            // Across the bore, its middle in the bore; then with both ends and its middle on the face.
+            ([-9.0, 9.0], 0.0, Now::Refused),
+            ([-3.5, 9.9], 4.0, Now::Refused),
+            // Over the side at x = 10, on either half of that edge, its middle off the face.
+            ([9.0, 30.0], 8.0, Now::Refused),
+            ([9.0, 30.0], -8.0, Now::Refused),
+        ];
+        // The outline's lines as another kernel may give them: from the start to the middle, the edge
+        // running on to twice that.
+        let half = |e: EdgeExact| match e {
+            EdgeExact { curve: Curve::Line { start, end }, form: None, interval: [0.0, 1.0] } => {
+                let middle = std::array::from_fn(|i| 0.5 * (start[i] + end[i]));
+                EdgeExact { curve: Curve::Line { start, end: middle }, form: None, interval: [0.0, 2.0] }
+            }
+            other => other,
+        };
+        let given: Vec<EdgeExact> = (0..bored.edge_count()).map(|e| bored.edge_exact(e).unwrap()).collect();
+        let halved: Vec<EdgeExact> = given.iter().cloned().map(half).collect();
+        assert!(halved.iter().filter(|e| e.interval == [0.0, 2.0]).count() >= 4, "{given:?}");
+        let (held, other) = (no_record::hold(&bored), no_record::hold_along(&bored, halved));
+        for (what, body) in [("solidcore's", &bored), ("held", &held), ("held, its lines given to their middles", &other)] {
+            for (span, y, want) in runs {
+                let curve = line(span, y);
+                let found = drop(body, &curve);
+                let now = match &found {
+                    Ok(kept) if kept.is_empty() => Now::LeftOut,
+                    Ok(kept) => {
+                        assert_eq!(kept.as_slice(), std::slice::from_ref(&curve), "{what}");
+                        Now::Kept
+                    }
+                    Err(e) => {
+                        assert!(e.to_string().contains("runs off the face's edge"), "{what}, {span:?} at {y}: {e}");
+                        Now::Refused
+                    }
+                };
+                assert_eq!(now, want, "{what}, {span:?} at {y}: {found:?}");
+            }
+        }
+        for body in [&held, &other] {
+            assert_eq!(body.held_record_reads(), Some((false, 0)), "{:?}", crate::kernel::record_reads().sites);
+        }
+        // A kernel that gives neither an edge's curve nor a record: the line is refused, never kept
+        // unchecked. A mesh body has no exact edges.
+        let across = line([-3.5, 9.9], 4.0);
+        let unread = hold_giving(&bored, Gives { curves: false, record: false, ..Gives::ALL });
+        let at = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = solidcraft_kernel::mesh_body(&at, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        for (body, why) in [(&unread, "can't be read"), (&mesh, "mesh bodies")] {
+            let refused = drop(body, &across).unwrap_err().to_string();
+            assert!(refused.contains("dropped curve: ") && refused.contains(why), "{refused}");
         }
     }
 

@@ -53,6 +53,8 @@ pub(super) use extract::references;
 pub(super) use extract::same_shape;
 pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
+#[path = "component_link_copies.rs"]
+mod copies;
 #[path = "component_link_faces.rs"]
 mod faces;
 #[path = "component_link_tree.rs"]
@@ -157,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     .contract(&SET_LINK_PARAMETERS_CONTRACT)
     .output(output_schema_for::<SetLinkParametersResult>)
     .params(
-        "component: id or name of a component linked to a design; parameters: the design's parameter names to expressions ({\"length\": \"800 mm\"}; null or {} clears them); merge?: bool (default false: the given parameters replace the link's; true: change only these) → component, parameters, updated. Replaces the link's parameters and builds the part again with them on top of its configuration row, as one undo step; a value outside the limits the design declares (a parameter_range or allowed-values configuration rule) is refused naming the rule and nothing changes",
+        "component: id or name of a component linked to a design; parameters: the design's parameter names to expressions ({\"length\": \"800 mm\"}; null or {} clears them); merge?: bool (default false: the given parameters replace the link's; true: change only these) → component, parameters, updated. Replaces the link's parameters and builds the part again with them on top of its configuration row, as one undo step; a value outside the limits the design declares (a parameter_range or allowed-values configuration rule) is refused naming the rule and nothing changes; refused too, with nothing changed, when the design's file changed since the link last read it (component.update_links takes those changes, then set the values)",
     ),
     CommandSpec::new("component.link_mode", "Change Link Mode", crate::checked!("component.link_mode", link_mode))
         .icon("chain")
@@ -9647,7 +9649,8 @@ fn take_design(
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
     let bodies_before = bodies_to_rebind(s, link.feature);
-    // What is on the faces of these bodies, where the link starts or stops keeping components.
+    // What is on the faces of these bodies or reads them by name, where the link starts or stops
+    // keeping components.
     let on_faces = (structure != link.tree.is_some()).then(|| faces::LinkFaces::of(s, comp, link.feature));
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);

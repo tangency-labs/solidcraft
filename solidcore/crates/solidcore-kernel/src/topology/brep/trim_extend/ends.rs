@@ -131,7 +131,7 @@ pub(super) fn out_at(k: &Kernel, u: &Use, at_end: bool, normal: Vec3) -> Result<
 }
 
 /// The B-spline a curve is, or a conic's.
-fn spline_of(c: &Curve) -> Result<&NurbCurve> {
+pub(super) fn spline_of(c: &Curve) -> Result<&NurbCurve> {
     c.b_spline_base()
         .ok_or_else(|| unsupported("an edge that is no line, conic or spline"))?
         .nurb_ref()
@@ -594,12 +594,12 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
     let mut run_on = Vec::new();
     curves.extend(joined(k, &c0, &e0, tol)?);
     if let Some(from) = e0.met.carried_from {
-        run_on.push(curves.len());
+        run_on.push((picked.edge, curves.len()));
         curves.push((segment(w0, from)?, true));
     }
     curves.push((moved, true));
     if let Some(from) = e1.met.carried_from {
-        run_on.push(curves.len());
+        run_on.push((picked.edge, curves.len()));
         curves.push((segment(from, w1)?, true));
     }
     curves.extend(joined(k, &c1, &e1, tol)?);

@@ -981,6 +981,15 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+Where the piece of a curve that closes an intersection loop runs through a vertex of each operand,
+as a circle does past a pocket's corner where the seam of the circle's cone ends, no one edge of
+either operand closes the loop. The two vertices are then one point when they lie within their
+intersection tolerance of each other, and the two short edges beside them on the one operand lie
+along those on the other, proved over their whole lengths (`relate_across_a_corner`). A loop's end
+within reach of the joined vertex is no vertex of its own, and such a cut is still refused
+(`solidcore-ops` `boolean.rs`,
+`a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam`).
+
 On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
 takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
 cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
@@ -1054,7 +1063,13 @@ nothing proves two places: once every face pair's proto vertices are made, each 
 combined (`combine_proto_vertices_not_proved_apart`), and a proto edge between them becomes a
 self-loop that is dropped within its ends' reach or refused (WR-214), or kept where it is a ring
 whose ends both lie on the vertex, within its tolerance and the proto edge's: that is a closed edge on
-one vertex, and only the scraps beside it in the same proto edge are dropped (#39719). A scrap and a
+one vertex, and only the scraps beside it in the same proto edge are dropped (#39719). A ring whose
+ends pass that tolerance by grazing the vertex is one too, where nothing proves them apart from it, and
+the vertex grows to hold them (`ends_graze_one_vertex`): a ring's rounded end and the round cutter
+that touches it along the arc of its seam lie 2e-10 apart, a coordinate's ninth decimal, so the curve
+that the cutter leaves on the ring's outside, radius 4.5, starts and ends √(2 · 4.5 · 2e-10) = 4.3e-5
+to either side of the seam's corner (#20533;
+`a_round_cutter_touching_a_rings_end_along_an_arc_cuts_it`, `solidcore-ops/tests/boolean.rs`). A scrap and a
 ring at one vertex are two proto edges to begin with, where the ring's midpoint is proved farther from
 the vertex than the scrap's hull reaches, by more than the capture distance: the scrap's midpoint lies
 on the ring, but the ring's does not lie on the scrap (`midpoint_leaves_definition`). A box corner 1.58e-5 inside a
@@ -1076,7 +1091,14 @@ splits a self-loop longer than twice its tolerance into two definitions, one at 
 the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
 piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
 as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
-`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). Where one
+of the two edges is a seam, the piece must also lie along the other one, proved on its own curve or,
+where a spline was fitted to it, only if it is a stretch of that edge itself: a groove's end face that
+touches a turned cone along its seam, its lower edge 1e-10 inside, meets the cone twice, 4.6e-5 to
+either side of the seam (#20533; `a_groove_ending_along_a_cones_seam_is_cut`). A stretch of the edge
+itself counts only where no other curve runs from this corner to another of the seam's
+(`curve_runs_beside_seam`): a line along which two faces touch, turned 7e-6 off the seam, would bound
+a sliver with it, and the corner stays split. A
 straight piece crosses an edge once, so its two ends are two crossings and it still splits: two boxes'
 edges that cross askew, 1.09e-5 deep, are refused with one corner there
 (`edges_that_cross_askew_or_near_an_end_still_join`). A stretch whose ends lie apart along both edges

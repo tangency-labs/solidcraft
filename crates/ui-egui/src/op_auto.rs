@@ -448,7 +448,8 @@ fn choose(app: &mut SolveApp, d: &mut Dialog) {
         return;
     }
     // No shown body to join: nothing to check.
-    if solidcraft_engine::shown_scope(&app.session).is_some_and(|shown| shown.is_empty()) {
+    let shown = solidcraft_engine::shown_scope(&app.session);
+    if shown.as_ref().is_some_and(Vec::is_empty) {
         if let Some(slot) = operation(&mut d.kind) {
             *slot = NEW;
         }
@@ -461,7 +462,7 @@ fn choose(app: &mut SolveApp, d: &mut Dialog) {
         return;
     };
     let join_targets = crate::dialogs::targets::join_default_targets(&app.session, d);
-    let (cmds, key) = check_commands(&cmds, app.session.revision, solidcraft_engine::shown_scope(&app.session), &join_targets);
+    let (cmds, key) = check_commands(&cmds, app.session.revision, shown, &join_targets);
     let session = &app.session;
     let found = app.op_check.result(key, || session.ahead(), cmds, session.revision, Check::Choose { inside: rule.cut });
     let chosen = match found {

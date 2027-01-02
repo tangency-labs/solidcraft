@@ -1,1 +1,0 @@
-blend: a chamfer by an angle close to the largest its edge allows, on a shaft's leaning flat, keeps its size; 0.80.0 made it too large (#46379)

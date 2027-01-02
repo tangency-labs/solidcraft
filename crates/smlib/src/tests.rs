@@ -269,6 +269,7 @@ const ANSWERING: &[&str] = &[
     "extend_flat_sheet",
     "extend_pick",
     "extend_distances_at_corners",
+    "shrink_sheet",
     "extend_room_to_a_turn",
     "face_points",
     "face_point",
@@ -500,7 +501,8 @@ fn every_entry_point_answers() {
     says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
     says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
-    says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
+    assert!(sheet.untrim_face(usize::MAX, 0.1, Holes::All, true, false).is_err());
+    says("untrim_face", sheet.untrim_face(0, 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
@@ -510,6 +512,9 @@ fn every_entry_point_answers() {
     says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
+    says("shrink_sheet", sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, 1.0));
+    assert!(sheet.shrink_sheet(&[], 0.1, 1.0).is_err());
+    assert!(sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, -1.0).is_err());
     says("face_points", a.face_points());
     says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));

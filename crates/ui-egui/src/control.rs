@@ -1308,7 +1308,9 @@ pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, 
 
 /// The save command an agent's request runs, when the desktop writes it on the `save` worker:
 /// only where [`SolveApp::run`] would go straight to writing it, so every refusal and wait it has
-/// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
+/// (a file operation under way, a tab showing its saved model view-only, a Form being edited) stays
+/// as it was. A design rebuilt beside the window ([`solidcraft_engine::Session::rechecking`]) is
+/// written there too: the save waits for that rebuild, which the window must not (#45861).
 /// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
 fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
     if !agent_saves_off_thread(app) || !matches!(req.method.as_str(), "engine.execute" | "command") {
@@ -1332,7 +1334,6 @@ fn save_waits(app: &SolveApp) -> bool {
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional
-        || session.rechecking()
 }
 
 /// Whether an agent's `engine.batch` may write the save it ends with on the `save` worker
@@ -2111,6 +2112,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "file_dialog_open": app.file_picker_busy(),
         "build_ms": app.viewport.build_ms,
         "display_lod": app.viewport.lod.lock().map(|l| serde_json::to_value(&l.stats).unwrap_or_default()).unwrap_or_default(),
+        "view_work": crate::view_work::inspect(app),
         "preview": {"active": app.preview.active, "busy": app.preview.busy, "error": app.preview.error, "ms": app.preview.ms, "replaced": app.preview.replaced},
         "home": app.home.open,
         "recent_thumbnails_ready": app.home.ready_recents(),
@@ -3387,6 +3389,8 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     session.view_up_axis = cam.up;
+    // However the tab's camera came to where it is, `view.camera` reads it from here.
+    session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
     crate::library_picks::sync(session, bg.preferences);
@@ -3470,7 +3474,7 @@ fn execute_background(
             to.up = cam.up;
             *cam = to;
         }
-        session.plugin_state.view_camera = Some(*cam);
+        session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     }
     result
 }
@@ -3783,6 +3787,33 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    /// `view.camera` answers with the camera of this moment: a script that turns the view and asks
+    /// before the window has drawn again is not told where the view was.
+    #[test]
+    fn a_camera_query_follows_a_turn_made_since_the_last_frame() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        // `Harness::call` draws frames before it returns, and a frame notes the camera again.
+        let ask = |h: &mut crate::scenario::Harness, method: &str, params: Value| {
+            let (request, _reply) = ControlRequest::new(method, params);
+            let Outcome::Done(answer) = handle(&mut h.app, &h.ctx, &request) else { panic!("{method} answers at once") };
+            answer
+        };
+        for (method, params) in [
+            ("engine.execute", json!({"command":"view.front","params":{}})),
+            ("ui.camera", json!({"target":[1,2,3],"distance":120,"yaw":0.3,"pitch":0.7})),
+        ] {
+            let before = h.app.cam;
+            let turned = ask(&mut h, method, params);
+            assert_eq!(turned["ok"], true, "{turned}");
+            assert_ne!(h.app.cam, before, "{method} turned the view");
+            let query = ask(&mut h, "engine.execute", json!({"command":"view.camera","params":{}}));
+            assert_eq!(query["ok"], true, "{query}");
+            assert_eq!(query["result"]["camera"], json!(super::drawn(&h.app).captured()), "after {method}");
+        }
     }
 
     #[test]
@@ -7144,8 +7175,8 @@ pub(crate) mod tests {
             let (mesh, values) = (&m.mesh, &m.values);
             let _ = writeln!(
                 s,
-                "mesh {mesh:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
-                m.color, m.face_colors, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
+                "mesh {mesh:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
+                m.color, m.face_colors, m.face_opacity, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
             );
         }
         for (kind, lines) in [("line", &scene.lines), ("grid", &scene.grid)] {

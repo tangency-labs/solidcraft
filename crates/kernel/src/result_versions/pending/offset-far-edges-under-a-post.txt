@@ -1,1 +1,0 @@
-offset: a cut with a rounded clearance around a part with bottom edges and a top edge beside a post keeps the bottom ones whole under the post, instead of a lump of the post's shape

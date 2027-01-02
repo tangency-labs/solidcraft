@@ -46,7 +46,7 @@ fn until_applied(h: &mut Harness) {
 }
 
 /// An evaluated result held behind a channel, so widget assertions do not race the worker.
-fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
+pub(crate) fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
     let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let (finish, done) = std::sync::mpsc::channel();
     h.app.applying = Some(crate::dialogs::Applying {
@@ -1066,6 +1066,7 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     h.app.run("solid.fillet", json!({"edges": [[10, 30, 10]], "radius": 1, "body": "Bloco", "name": "Round"})).unwrap();
     h.app.preferences.validation = solidcraft_engine::kernel::Validation::EachFeature;
     h.frames(1);
+    let was = drawn(&h);
     edit_round(&mut h, "1.5");
     let ok = built(&h);
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
@@ -1077,7 +1078,19 @@ fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
     *h.app.session.model.cache.lock().unwrap() = Default::default();
     assert_eq!(result(&h).err(), Some(refused));
     assert!(built(&h) >= 1, "built without the preview");
+    // Nothing of the refused round is drawn: the part is the one before the edit (#46478).
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(drawn(&h), was, "the mesh or plan of the refused round is shown");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The mesh and the display plan of every body the window shows.
+fn drawn(h: &Harness) -> Vec<String> {
+    let normal = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    let state = h.app.session.world_state().unwrap();
+    state.bodies.iter().map(|b| format!("{} {:?} {:?}", b.name, b.mesh(), b.display_plan_at(normal))).collect()
 }
 
 /// Frames until the reply to a request computing off the window thread comes (its worker's
