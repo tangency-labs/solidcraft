@@ -62,10 +62,6 @@ fn rib_curves_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The sketch's open curves, by id: 1 to 1000.", MAX_CURVES)
 }
 
-fn curves_required(schema: &mut Schema) {
-    require(schema, "curves");
-}
-
 /// A wall end can follow Extend ends (auto), stay at its sketch endpoint (sketch),
 /// trim along the path (distance) or stop at the nearest support (support).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -122,7 +118,7 @@ pub(super) fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir
 /// (`solid.rib`) is one wall along a chain of curves, in order; a web (`solid.web`) is one wall
 /// along each curve. It joins the part by default. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = curves_required)]
+#[schemars(deny_unknown_fields)]
 pub struct RibParams {
     #[serde(default, deserialize_with = "present")]
     pub operation: Option<RibOperationParam>,
@@ -130,11 +126,14 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    // Optional in the type, required in the schema: left out, `null` or empty, the handler
-    // refuses the call with its own message.
+    // Optional when `curve_features` is given: if both are left out or empty, the handler refuses.
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
     pub curves: Option<NameList>,
+    /// Upstream sketch features whose eligible drawn curves are followed dynamically on rebuild
+    /// (construction, centerline, infinite, and projected/linked curves are excluded).
+    #[serde(default)]
+    pub curve_features: Option<super::types::FeatureRefList>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,

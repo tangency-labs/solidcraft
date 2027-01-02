@@ -11057,6 +11057,17 @@ impl Feature {
                 | crate::AxisRef::Line { .. } => Some(()),
             }
         };
+        let thin_curve_reads = |thin: Option<&crate::ThinWall>, read: &mut Reads| -> Option<()> {
+            if let Some(thin) = thin {
+                for id in &thin.curve_features {
+                    if !doc.feature(id.0).is_some_and(|x| x.component == self.component) {
+                        return None;
+                    }
+                    read.sketches.push(id.0);
+                }
+            }
+            Some(())
+        };
         match &self.kind {
             // A cylinder or cone placed by reference edges reads the faces they lie on.
             k if numeric_tool(k) && hole_references(self).is_empty() => bodies(operated(self, feature_op(self))?),
@@ -11088,7 +11099,7 @@ impl Feature {
                             }
                             read.bodies.extend(operated(&scope, (op, targets))?);
                         }
-                        FeatureKind::Extrude { sketch: s, extent, targets: src_targets, .. }
+                        FeatureKind::Extrude { sketch: s, extent, targets: src_targets, thin, .. }
                             if src.component == self.component
                                 && by_name(src)
                                 && extent.to.is_none()
@@ -11105,6 +11116,7 @@ impl Feature {
                                 read.bodies.extend(through_all_bodies(src_targets)?);
                             }
                             read.sketches.push(s.0);
+                            thin_curve_reads(thin.as_ref(), &mut read)?;
                         }
                         FeatureKind::Revolve { sketch: s, axis, to: None, .. }
                             if src.component == self.component && by_name(src) && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
@@ -11279,7 +11291,7 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Extrude { sketch: s, extent, targets, .. }
+            FeatureKind::Extrude { sketch: s, extent, targets, thin, .. }
                 // To Next reads every body in its way, which the bodies it operates on don't say. A
                 // taper reads the profiles alone, as a straight extrude does.
                 if extent.to.is_none()
@@ -11298,7 +11310,11 @@ impl Feature {
                         read_bodies.dedup();
                     }
                 }
-                Some(Reads { bodies: read_bodies, ..sketch(s)? })
+                let mut read = Reads { bodies: read_bodies, ..sketch(s)? };
+                thin_curve_reads(thin.as_ref(), &mut read)?;
+                read.sketches.sort_unstable();
+                read.sketches.dedup();
+                Some(read)
             }
             // A loft reads the sketches of its sections, guide rails and centerline, and the bodies
             // it cuts or joins (a new body: none), as an extrude of such sketches does. With an end
@@ -13135,9 +13151,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     } else {
         // Thin extrudes skip `profile_sels` (they follow curves, not profiles) yet still map
         // their sketch through `constructor_profile_in_frame`.
-        let thin_extrude = match &f.kind {
-            FeatureKind::Extrude { sketch, thin: Some(_), .. } => Some(sketch.0),
-            _ => None,
+        let thin_extrude: Vec<u64> = match &f.kind {
+            FeatureKind::Extrude { sketch, thin: Some(thin), .. } => {
+                std::iter::once(sketch.0).chain(thin.curve_features.iter().map(|id| id.0)).collect()
+            }
+            _ => Vec::new(),
         };
         for sketch in f.kind.profile_sels().into_iter().map(|(s, _)| s).chain(thin_extrude) {
             if doc.feature(sketch).is_some_and(|s| s.component != f.component) {
@@ -13938,8 +13956,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.drawn_targets(st, f);
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
-        FeatureKind::Rib { sketch, .. } => {
+        FeatureKind::Rib { sketch, curve_features, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            for id in curve_features {
+                reads.sketch(doc, id.0);
+            }
             reads.drawn_targets(st, f);
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
@@ -28995,6 +29016,218 @@ fn thin_distances(vals: &BTreeMap<String, Value>, thin: &crate::ThinWall) -> Res
     Ok((inside, outside))
 }
 
+/// Resolve dynamic sketch curve sources (`curve_features`) alongside optional static curves.
+///
+/// Missing, suppressed, non-sketch, unevaluated, or empty dynamic sketches produce a warning and
+/// are skipped; a feature that does not precede `f` in the timeline is refused. Duplicate
+/// `(sketch_id, curve_id)` entries are removed while preserving order.
+pub(crate) fn resolve_curve_feature_sketches<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    f: &Feature,
+    primary_sketch: u64,
+    static_curves: &[String],
+    curve_features: &[FeatureId],
+    filter: crate::CurveFilter,
+    warning: Option<&mut Option<String>>,
+) -> Result<Vec<(u64, &'a SolvedSketch, Vec<String>)>> {
+    if curve_features.is_empty() {
+        let ss = st.sketch(primary_sketch).ok_or_else(|| DocError::Unknown(format!("sketch {primary_sketch}")))?;
+        return Ok(vec![(primary_sketch, ss, static_curves.to_vec())]);
+    }
+
+    let mut groups: Vec<(u64, &'a SolvedSketch, Vec<String>)> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(u64, String)> = std::collections::BTreeSet::new();
+    let mut local_warn: Option<String> = None;
+
+    if !static_curves.is_empty() && primary_sketch != 0 {
+        if let Some(ss) = st.sketch(primary_sketch) {
+            let mut ids = Vec::new();
+            for cid in static_curves {
+                if ss.sketch.curve_index(cid).is_some() {
+                    if seen.insert((primary_sketch, cid.clone())) {
+                        ids.push(cid.clone());
+                    }
+                } else {
+                    let target = doc.feature(primary_sketch).map_or_else(|| primary_sketch.to_string(), |g| format!("`{}`", g.name));
+                    append_warning(&mut local_warn, format!("curve `{cid}` of {target} no longer exists and was skipped"));
+                }
+            }
+            if !ids.is_empty() {
+                groups.push((primary_sketch, ss, ids));
+            }
+        } else {
+            let target = doc.feature(primary_sketch).map_or_else(|| primary_sketch.to_string(), |g| format!("`{}`", g.name));
+            append_warning(&mut local_warn, format!("sketch {target} is unavailable and its static curves were skipped"));
+        }
+    }
+
+    let in_doc = doc.features.iter().any(|g| g.id == f.id);
+    for id in curve_features {
+        let Some(src) = doc.feature(id.0) else {
+            append_warning(&mut local_warn, format!("feature `{id}` no longer exists and was skipped"));
+            continue;
+        };
+        let before = !in_doc || doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.id == id.0);
+        if !before {
+            return Err(DocError::Invalid(format!("feature `{}` must come before `{}` in the timeline", src.name, f.name)));
+        }
+        if src.suppressed {
+            append_warning(&mut local_warn, format!("`{}` is left out: the feature is suppressed", src.name));
+            continue;
+        }
+        if !matches!(src.kind, FeatureKind::Sketch { .. }) {
+            append_warning(&mut local_warn, format!("`{}` is not a sketch and was skipped", src.name));
+            continue;
+        }
+        let Some(ss) = st.sketch(src.id) else {
+            append_warning(&mut local_warn, format!("sketch `{}` is not evaluated and was skipped", src.name));
+            continue;
+        };
+        let eligible = crate::sketch_curve_feature_ids(&ss.sketch, filter);
+        if eligible.is_empty() {
+            append_warning(&mut local_warn, format!("`{}` currently has no eligible curves", src.name));
+            continue;
+        }
+        let mut ids = Vec::new();
+        for cid in eligible {
+            if seen.insert((src.id, cid.clone())) {
+                ids.push(cid);
+            }
+        }
+        if !ids.is_empty() {
+            // Coalesce curves from the same sketch so mixed static + dynamic picks stay one chain.
+            if let Some((_, _, existing)) = groups.iter_mut().find(|(sk, _, _)| *sk == src.id) {
+                existing.extend(ids);
+            } else {
+                groups.push((src.id, ss, ids));
+            }
+        }
+    }
+
+    if groups.is_empty() {
+        let detail = local_warn.as_deref().map_or_else(|| "no sketch curves remain".to_string(), |w| format!("no sketch curves remain: {w}"));
+        return Err(DocError::Invalid(detail));
+    }
+    if let (Some(out), Some(w)) = (warning, local_warn) {
+        append_warning(out, w);
+    }
+    Ok(groups)
+}
+
+/// Map a 2D segment from `src` plane into `dst` plane coordinates (assumes coplanar planes).
+fn map_seg_to_plane(seg: cad_values::Seg2, src: &Plane, dst: &Plane) -> cad_values::Seg2 {
+    let mp = |p: Vec2| dst.to_local(src.to_world(p));
+    match seg {
+        cad_values::Seg2::Line { a, b } => cad_values::Seg2::Line { a: mp(a), b: mp(b) },
+        cad_values::Seg2::Cubic { p0, p1, p2, p3 } => cad_values::Seg2::Cubic { p0: mp(p0), p1: mp(p1), p2: mp(p2), p3: mp(p3) },
+        cad_values::Seg2::Conic { a, apex, b, w } => cad_values::Seg2::Conic { a: mp(a), apex: mp(apex), b: mp(b), w },
+        cad_values::Seg2::Bezier { n, mut p } => {
+            for pt in p.iter_mut().take(usize::from(n) + 1) {
+                *pt = mp(*pt);
+            }
+            cad_values::Seg2::Bezier { n, p }
+        }
+        cad_values::Seg2::Arc { center, radius, start, sweep } => {
+            let (s, c) = cad_geom::det::sin_cos(start);
+            let dir_world = src.dir_to_world(Vec2::new(c, s));
+            let dir_dst = dst.dir_to_local(dir_world);
+            let new_start = cad_geom::det::atan2(dir_dst.y, dir_dst.x);
+            let new_sweep = if cad_geom::facing::opposed(src.normal(), dst.normal()) { -sweep } else { sweep };
+            cad_values::Seg2::Arc { center: mp(center), radius, start: new_start, sweep: new_sweep }
+        }
+    }
+}
+
+/// Resolve curves for a thin extrude, including any upstream sketches in `thin.curve_features`.
+/// Returns `(segments_per_curve, role_names, secondary_curves)` in matching order.
+fn thin_curves_resolved(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    primary_sketch: u64,
+    ss: &SolvedSketch,
+    thin: &crate::ThinWall,
+    warning: Option<&mut Option<String>>,
+) -> Result<(Vec<Vec<cad_values::Seg2>>, Vec<String>, Vec<(String, Vec<cad_values::Seg2>)>)> {
+    if thin.curve_features.is_empty() {
+        return Ok((thin_curves(ss, thin)?, thin.curves.clone(), Vec::new()));
+    }
+    let groups = resolve_curve_feature_sketches(doc, st, f, primary_sketch, &thin.curves, &thin.curve_features, crate::CurveFilter::DRAWN, warning)?;
+    let mut all_segs = Vec::new();
+    let mut all_names = Vec::new();
+    let mut secondary = Vec::new();
+    for (sk_id, raw_ss, ids) in groups {
+        let same_plane = sk_id == primary_sketch;
+        let src_cow: std::borrow::Cow<'_, SolvedSketch> = if same_plane {
+            std::borrow::Cow::Borrowed(ss)
+        } else {
+            let framed = constructor_profile_in_frame(doc, raw_ss, f)?;
+            if !cad_geom::affine::directions_parallel(framed.plane.normal().into(), ss.plane.normal().into(), cad_geom::affine::PARALLEL_ANGLE) {
+                return Err(DocError::Invalid(format!(
+                    "all sketches in a thin extrude must lie on the same plane: `{}` has a different normal",
+                    framed.name
+                )));
+            }
+            if ss.plane.height(framed.plane.origin).abs() > 1e-4 {
+                return Err(DocError::Invalid(format!("all sketches in a thin extrude must be coplanar: `{}` is offset", framed.name)));
+            }
+            std::borrow::Cow::Owned(framed)
+        };
+        for id in ids {
+            let ci = src_cow.sketch.curve_index(&id).ok_or_else(|| DocError::Unknown(format!("curve `{id}` of {}", src_cow.name)))?;
+            let segs = src_cow.sketch.exact_segs(ci).unwrap_or_else(|| src_cow.sketch.segs(ci));
+            let mapped = if same_plane { segs } else { segs.into_iter().map(|seg| map_seg_to_plane(seg, &src_cow.plane, &ss.plane)).collect() };
+            let role = if same_plane {
+                id
+            } else {
+                // Disjoint prefix from typical curve ids so secondary walls do not collide with primary names.
+                let r = format!("cf:{sk_id}:{id}");
+                secondary.push((r.clone(), mapped.clone()));
+                r
+            };
+            all_segs.push(mapped);
+            all_names.push(role);
+        }
+    }
+    Ok((all_segs, all_names, secondary))
+}
+
+/// Resolve the plane and regions of a thin extrude with `curve_features` for engine auto-operation probes.
+pub fn thin_wall_probe(st: &ModelState, sketch: u64, thin: &crate::ThinWall, inside: f64, outside: f64) -> Result<(Plane, Vec<Region2>)> {
+    let (ref_id, ss) = if let Some(s) = st.sketch(sketch) {
+        (sketch, s)
+    } else {
+        thin.curve_features.iter().find_map(|id| st.sketch(id.0).map(|s| (id.0, s))).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?
+    };
+    let mut all_segs = Vec::new();
+    if !thin.curves.is_empty() && ref_id == sketch {
+        for id in &thin.curves {
+            if let Some(ci) = ss.sketch.curve_index(id) {
+                all_segs.push(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)));
+            }
+        }
+    }
+    let mut seen: std::collections::BTreeSet<(u64, String)> = thin.curves.iter().map(|c| (sketch, c.clone())).collect();
+    for id in &thin.curve_features {
+        let Some(src_ss) = st.sketch(id.0) else { continue };
+        let same_plane = id.0 == ref_id;
+        for cid in crate::sketch_curve_feature_ids(&src_ss.sketch, crate::CurveFilter::DRAWN) {
+            if !seen.insert((id.0, cid.clone())) {
+                continue;
+            }
+            if let Some(ci) = src_ss.sketch.curve_index(&cid) {
+                let segs = src_ss.sketch.exact_segs(ci).unwrap_or_else(|| src_ss.sketch.segs(ci));
+                let mapped = if same_plane { segs } else { segs.into_iter().map(|seg| map_seg_to_plane(seg, &src_ss.plane, &ss.plane)).collect() };
+                all_segs.push(mapped);
+            }
+        }
+    }
+    let regions =
+        solidcraft_sketch::thin_wall_regions_closed(&all_segs, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))?;
+    Ok((ss.plane, regions.into_iter().map(|(r, _)| r).collect()))
+}
+
 /// Each curve of a thin wall as its exact segments, in the order the wall lists them.
 fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_values::Seg2>>> {
     thin.curves
@@ -29597,13 +29830,46 @@ fn feature_tools_with_constructor(
     match &f.kind {
         FeatureKind::Form { operation, .. } => Ok(vec![form_tool(doc, vals, f, st, *operation == Operation::NewBody)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, target_features, thin } => {
-            let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+            let (ref_sketch_id, ss) = if let Some(s) = st.sketch(sketch.0) {
+                (sketch.0, constructor_profile_in_frame(doc, s, f)?)
+            } else if let Some(thin) = thin.as_ref().filter(|t| !t.outline && !t.curve_features.is_empty()) {
+                let in_doc = doc.features.iter().any(|g| g.id == f.id);
+                let fallback = thin.curve_features.iter().find_map(|id| {
+                    let src = doc.feature(id.0)?;
+                    let before = !in_doc || doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.id == id.0);
+                    if !before || src.suppressed || !matches!(src.kind, FeatureKind::Sketch { .. }) {
+                        return None;
+                    }
+                    let s = st.sketch(id.0)?;
+                    if crate::sketch_curve_feature_ids(&s.sketch, crate::CurveFilter::DRAWN).is_empty() {
+                        return None;
+                    }
+                    Some((id.0, s))
+                });
+                match fallback {
+                    Some((id, s)) => (id, constructor_profile_in_frame(doc, s, f)?),
+                    None => (sketch.0, constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?),
+                }
+            } else {
+                (sketch.0, constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?)
+            };
             // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
             // without a thin wall.
             let mut closed_walls: Vec<bool> = Vec::new();
+            let mut thin_resolved: Option<(Vec<Vec<cad_values::Seg2>>, Vec<String>, Vec<(String, Vec<cad_values::Seg2>)>)> = None;
             let regions = match thin {
                 Some(thin) => {
-                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin, profiles)?.into_iter().unzip();
+                    let (inside, outside) = thin_distances(vals, thin)?;
+                    let list = if !thin.outline && !thin.curve_features.is_empty() {
+                        let (curves, names, secondary) = thin_curves_resolved(doc, st, f, ref_sketch_id, &ss, thin, Some(warning))?;
+                        let res = solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside)
+                            .map_err(|e| DocError::Invalid(format!("thin wall: {e}")))?;
+                        thin_resolved = Some((curves, names, secondary));
+                        res
+                    } else {
+                        thin_regions_closed(vals, &ss, thin, profiles)?
+                    };
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = list.into_iter().unzip();
                     closed_walls = closed;
                     regions
                 }
@@ -29640,8 +29906,15 @@ fn feature_tools_with_constructor(
                     let (inside, outside) = thin_distances(vals, thin)?;
                     // With whole curves, the offset pieces of one spline or ellipse on one side
                     // are one wall, named by the curve and the side.
+                    let (curves_for_owners, role_names, secondary) = match thin_resolved {
+                        Some((c, n, sec)) => (Some(c), n, sec),
+                        None => (None, thin.curves.clone(), Vec::new()),
+                    };
                     let owners = if thin.whole_curves {
-                        let curves = thin_curves(&ss, thin)?;
+                        let curves = match curves_for_owners {
+                            Some(c) => c,
+                            None => thin_curves(&ss, thin)?,
+                        };
                         regions
                             .iter()
                             .flat_map(|r| solidcraft_sketch::offset_owners(&curves, r, inside, outside))
@@ -29650,7 +29923,7 @@ fn feature_tools_with_constructor(
                     } else {
                         Vec::new()
                     };
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners, moved: None })
+                    Some(crate::lineage::ThinWallRoles { curves: role_names, distances: [inside, outside], owners, secondary, moved: None })
                 }
                 None => moved_roles,
             };
@@ -34674,10 +34947,10 @@ pub fn pattern_marker_info_within(
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
-        } else if let FeatureKind::Rib { new_body: false, curves, web, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body: false, .. } = &src.kind {
             // Walls have no individual marker identity. As in source_keys, count them
             // without resolving a reference that the join may have consumed.
-            let count = copies.len().saturating_mul(if *web { curves.len() } else { 1 });
+            let count = copies.len().saturating_mul(more::rib_wall_count(doc, st, src)?);
             unavailable_members = unavailable_members.saturating_add(count);
             budget(markers.len().checked_add(unavailable_members))?;
         } else {
@@ -40663,7 +40936,7 @@ fn replay_planned(
                 let m = transform(placement)?;
                 // A separate rib's or web's copy with nothing left to make is left out; its
                 // slot stays its own, so the other copies keep their names.
-                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction)? {
+                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction, None)? {
                     Ok(walls) => walls,
                     Err(why) => {
                         buried.push((placement.slot.number, copies.len()));
@@ -40879,7 +41152,7 @@ fn replay_planned(
             }
         }
         if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
-            more::round_rib_roots(vals, st, src, inputs.named_from)?;
+            more::round_rib_roots(doc, vals, st, src, inputs.named_from)?;
         }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself

@@ -269,7 +269,7 @@ pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
-const THIN_ACCEPT: Accept = PROFILES | CURVES;
+const THIN_ACCEPT: Accept = PROFILES | CURVES | selection::FEATURES;
 /// What Project picks: model geometry, planes, axes, the origin, the curves and points of other
 /// sketches, and named construction points (#12075).
 const PROJECT_GEOMETRY: Accept = EDGES
@@ -2072,7 +2072,7 @@ impl Dialog {
                     symmetric: false,
                     thickness_side: 0,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![SelInput::new("Curves", selection::CURVE_OR_FEATURE, true)],
             ),
             "solid.replace_face" => Dialog::new(Kind::ReplaceFace, vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::plane("Target")]),
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true).chains()]),
@@ -2702,6 +2702,10 @@ impl Dialog {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
+            let feature_curve_ok = match sel {
+                Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })),
+                _ => true,
+            };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
@@ -2712,6 +2716,7 @@ impl Dialog {
                     && takes_as_plane_or_cylinder(s, i, sel)
                     && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
+                    && (feature_curve_ok || i.accept & CURVES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
@@ -4187,6 +4192,28 @@ impl Dialog {
                 return;
             };
             *point = source;
+        }
+        // A curve-or-feature input only takes sketch features, and while editing a feature it
+        // cannot reference itself or a later timeline feature.
+        if let Sel::Feature { id } = sel
+            && self.active_input().is_some_and(|i| i.accept & CURVES != 0 && i.accept & selection::FEATURES != 0)
+        {
+            if let Some(f) = s.doc.feature(id)
+                && !matches!(f.kind, FeatureKind::Sketch { .. })
+            {
+                self.error = Some(format!("`{}` produces no sketch curves", f.name));
+                return;
+            }
+            if let Some((eid, _)) = self.editing
+                && let (Some(pick_pos), Some(edit_pos)) =
+                    (s.doc.features.iter().position(|f| f.id == id), s.doc.features.iter().position(|f| f.id == eid))
+                && pick_pos >= edit_pos
+            {
+                let pick_name = s.doc.feature(id).map_or("This feature", |f| f.name.as_str());
+                let edit_name = s.doc.feature(eid).map_or("this feature", |f| f.name.as_str());
+                self.error = Some(format!("`{pick_name}` must come before `{edit_name}` in the timeline"));
+                return;
+            }
         }
         // A body-or-feature input only takes features that can supply bodies, and while editing a
         // feature it cannot reference itself or a later timeline feature.
@@ -8187,7 +8214,7 @@ fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
 /// edited feature in the timeline: guidance, not a failure of the design.
 fn feature_pick_refusal(error: &str) -> bool {
-    error.ends_with(" produces no bodies") || error.ends_with(" in the timeline")
+    error.ends_with(" produces no bodies") || error.ends_with(" produces no sketch curves") || error.ends_with(" in the timeline")
 }
 
 /// Project's or Intersect's refusal of a pick the sketch already holds ("already intersected into
@@ -14108,9 +14135,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 return Ok(vec![("solid.extrude".to_string(), with(wall_params))]);
             }
             if *thin {
-                // The picked curves, and the outlines (outer and holes) of picked profiles.
+                // The picked curves, upstream sketch features, and the outlines (outer and holes) of picked profiles.
                 let st = crate::open_meshing::session_world(s);
                 let mut curves = sels(d, 0).curve_ids();
+                let curve_features = sel_feature_ids(sels(d, 0));
                 let mut sketch = None;
                 for x in sels(d, 0) {
                     if let Sel::Profile { sketch: id, index } = x
@@ -14128,11 +14156,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     _ => None,
                 });
                 let has_all = |id: u64| curves.iter().all(|c| st.sketch(id).is_some_and(|ss| ss.sketch.curve_index(c).is_some()));
-                let sketch = match sketch.or(edited.map(u64::from)) {
-                    Some(id) if has_all(id) => id,
-                    _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
+                let sketch = if curves.is_empty() && !curve_features.is_empty() {
+                    edited.map(u64::from).unwrap_or(curve_features[0])
+                } else {
+                    match sketch.or(edited.map(u64::from)) {
+                        Some(id) if has_all(id) => id,
+                        _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
+                    }
                 };
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
+                if !curves.is_empty() {
+                    wall_params["curves"] = json!(curves);
+                }
+                if !curve_features.is_empty() {
+                    wall_params["curve_features"] = json!(curve_features);
+                }
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -14961,8 +14999,23 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
-            let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
-            let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": *direction == 0 && *extend});
+            let curve_features = sel_feature_ids(sels(d, 0));
+            let edited_sketch = d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| match f.kind {
+                FeatureKind::Rib { sketch, .. } => Some(sketch.0),
+                _ => None,
+            });
+            let sketch = if curves.is_empty() && !curve_features.is_empty() {
+                edited_sketch.unwrap_or(curve_features[0])
+            } else {
+                picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?
+            };
+            let mut p = json!({"sketch": sketch, "thickness": thickness, "flip": flip, "extend": *direction == 0 && *extend});
+            if !curves.is_empty() {
+                p["curves"] = json!(curves);
+            }
+            if !curve_features.is_empty() {
+                p["curve_features"] = json!(curve_features);
+            }
             match direction {
                 1 => p["direction"] = json!("normal"),
                 2 => {
@@ -16151,13 +16204,13 @@ fn box_corner(s: &Session, fields: &[(&'static str, String)], p: Vec3, normal: O
 
 /// Switch an extrude's first input between profiles and faces, and (thin) profiles and curves;
 /// picks the other kind doesn't take are dropped.
-fn set_thin(inputs: &mut [SelInput], thin: bool) {
+pub(crate) fn set_thin(inputs: &mut [SelInput], thin: bool) {
     if let Some(input) = inputs.first_mut() {
         input.accept = if thin { THIN_ACCEPT } else { EXTRUDE_ACCEPT };
         input.label = if thin { "Profiles/Curves" } else { "Profiles" };
         input.items.retain(|x| match x {
             Sel::Profile { .. } => true,
-            Sel::SketchCurve { .. } => thin,
+            Sel::SketchCurve { .. } | Sel::Feature { .. } => thin,
             Sel::Face { .. } => !thin,
             _ => false,
         });
@@ -18279,7 +18332,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(thin) = thin.as_ref().filter(|thin| !thin.outline) {
                 set_thin(&mut d.inputs, true);
                 if let Some(inp) = d.inputs.first_mut() {
-                    inp.items = thin.curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+                    let mut items: Vec<Sel> = thin.curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+                    items.extend(thin.curve_features.iter().map(|id| Sel::Feature { id: id.0 }));
+                    inp.items = items;
                 }
             } else {
                 // A wall along areas' outline reopens with the areas picked (#29484).
@@ -20252,6 +20307,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             thickness_at,
             sketch,
             curves,
+            curve_features,
             thickness,
             depth,
             fillet,
@@ -20314,7 +20370,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 },
             };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+                let mut items: Vec<Sel> = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+                items.extend(curve_features.iter().map(|id| Sel::Feature { id: id.0 }));
+                inp.items = items;
             }
             d
         }

@@ -8978,6 +8978,436 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// `solid.web`, `solid.rib`, and thin `solid.extrude` `curve_features` dynamically follow upstream
+/// sketch curves (ignoring construction lines), tolerate partial suppression with warnings, refuse
+/// non-sketch features / non-coplanar thin sketches / zero remaining curves, and survive save/reload.
+#[test]
+fn feature_curve_selection_rib_web_and_thin_extrude() {
+    // 1. `solid.web` with two upstream sketches (multi-sketch `curve_features`).
+    {
+        let mut s = crate::session();
+        // U-channel base: bottom plate + two side walls forming a cavity where webs attach.
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        s.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 55, 5], "operation": "join"})).unwrap();
+        let base_vol = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+
+        // Sketch 1 at Z = 15: one regular web line + one construction line (must be ignored).
+        let sk1 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WebSk1"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[25, 5], [25, 55]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[35, 5], [35, 55]], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Sketch 2 at Z = 15: one regular web line.
+        let sk2 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WebSk2"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[75, 5], [75, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Non-sketch feature is refused.
+        let box_id = s.doc.features[0].id;
+        assert!(s.execute("solid.web", &json!({"curve_features": [box_id], "thickness": 4})).is_err());
+
+        let web_id =
+            s.execute("solid.web", &json!({"curve_features": [sk1, sk2], "thickness": 4, "depth": 10, "name": "DynWeb"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let one_web = 50.0 * 4.0 * 10.0;
+        let vol2 = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol2 - (base_vol + 2.0 * one_web)).abs() < 1e-1, "expected 2 webs ({} vs {vol2})", base_vol + 2.0 * one_web);
+
+        // Suppress sk2: warns and keeps sk1's web.
+        s.execute("timeline.suppress", &json!({"feature": sk2, "suppressed": true})).unwrap();
+        let vol1 = solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol1 - (base_vol + one_web)).abs() < 1e-1, "expected 1 web after suppressing sk2 ({} vs {vol1})", base_vol + one_web);
+        assert!(
+            s.model.result(web_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("suppressed")),
+            "expected suppression warning: {:?}",
+            s.model.result(web_id).unwrap().warning
+        );
+
+        // Suppress sk1 too: fails cleanly when 0 curves remain.
+        s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": true})).unwrap();
+        assert!(s.model.result(web_id).unwrap().error.is_some(), "expected error when all curve_features are suppressed");
+
+        // Unsuppress and check save/reload round-trip preserves `curve_features`.
+        s.execute("timeline.suppress", &json!({"feature": sk1, "suppressed": false})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": sk2, "suppressed": false})).unwrap();
+        let saved = serde_json::to_string(&*s.doc).unwrap();
+        let loaded = solidcraft_doc::format::read(&saved).unwrap();
+        assert_eq!(loaded.feature(web_id).unwrap().kind.feature_curve_ids(), &[solidcraft_doc::FeatureId(sk1), solidcraft_doc::FeatureId(sk2)]);
+    }
+
+    // 2. Thin `solid.extrude` with `curve_features` (tracks curves, ignores construction,
+    //    refuses non-coplanar secondary sketch, survives save/reload).
+    {
+        let mut s = crate::session();
+        let sk1 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "ThinSk1"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 20], [40, 20]], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let sk2 = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "ThinSk2"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 30], [40, 30]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let sk_offset = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "OffsetSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 50], [40, 50]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let ext_id = s
+            .execute("solid.extrude", &json!({"thin": true, "curve_features": [sk1, sk2], "thickness": 2, "distance": 10, "name": "DynThin"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let total_vol: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+        let expected = 2.0 * (40.0 * 2.0 * 10.0);
+        assert!((total_vol - expected).abs() < 1e-1, "expected 2 thin walls ({expected} vs {total_vol})");
+
+        // Non-coplanar secondary sketch fails cleanly.
+        let bad_err = s
+            .execute("solid.extrude", &json!({"thin": true, "curve_features": [sk1, sk_offset], "thickness": 2, "distance": 10}))
+            .unwrap_err()
+            .to_string();
+        assert!(bad_err.contains("coplanar"), "expected coplanar refusal: {bad_err}");
+
+        let saved = serde_json::to_string(&*s.doc).unwrap();
+        let loaded = solidcraft_doc::format::read(&saved).unwrap();
+        assert_eq!(loaded.feature(ext_id).unwrap().kind.feature_curve_ids(), &[solidcraft_doc::FeatureId(sk1), solidcraft_doc::FeatureId(sk2)]);
+    }
+
+    // 3. `solid.rib` with `curve_features` builds a rib cleanly.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 20, "height": 25, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        let plate_vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        let sk = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[5, 25], [25, 5]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.rib", &json!({"curve_features": [sk], "thickness": 4})).unwrap();
+        let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((vol - (plate_vol + 800.0)).abs() < 1e-1, "expected triangular rib +800 mm³ ({} vs {vol})", plate_vol + 800.0);
+    }
+
+    // 4. Cross-component `solid.web` places the secondary sketch's wall where its component is
+    //    shown, and rebuilds it when that component moves afterward.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 120, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 120, "width": 5, "height": 20, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        s.execute("solid.box", &json!({"length": 120, "width": 5, "height": 20, "corner": [0, 55, 5], "operation": "join"})).unwrap();
+        let sk_a = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RootWeb"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[20, 5], [20, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        s.execute("component.create", &json!({"name": "CompB", "activate": true})).unwrap();
+        let sk_b = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "SubWeb"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[20, 5], [20, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.ground", &json!({"occurrence": "CompB:1", "grounded": false})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [30, 0, 0]})).unwrap();
+
+        let web_id =
+            s.execute("solid.web", &json!({"curve_features": [sk_a, sk_b], "thickness": 4, "depth": 10, "direction": "normal"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        let has_mat = |s: &solidcraft_engine::Session, x: f64| {
+            let st = s.model.state();
+            let b = &st.body("Base").unwrap().body;
+            matches!(b.classify_point(Vec3::new(x, 30.0, 10.0)), Ok(solidcraft_kernel::PointClass::Inside))
+        };
+        assert!(has_mat(&s, 20.0), "root web wall must be at x = 20; result={:?}", s.model.result(web_id));
+        assert!(has_mat(&s, 50.0), "CompB web wall must be at x = 50 (20 + 30)");
+        assert!(!has_mat(&s, 80.0), "x = 80 must be empty before second move");
+
+        // Move CompB again after the web was created: wall must follow to x = 80.
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [30, 0, 0]})).unwrap();
+        assert!(has_mat(&s, 20.0), "root web wall must stay at x = 20");
+        assert!(!has_mat(&s, 50.0), "old CompB wall position x = 50 must now be empty");
+        assert!(has_mat(&s, 80.0), "CompB web wall must move to x = 80");
+    }
+
+    // 5. Missing picked static curve warns and names the curve when `curve_features` is also set.
+    {
+        let mut s = crate::session();
+        let sk = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "WarnSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [30, 0]]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 20], [30, 20]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let gone_id = s.model.state().sketch(sk).unwrap().sketch.curves[1].id.clone();
+        let ext_id = s
+            .execute(
+                "solid.extrude",
+                &json!({"sketch": sk, "curves": [gone_id], "thin": true, "curve_features": [sk], "thickness": 2, "distance": 10}),
+            )
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        // Delete `gone_id` from WarnSk: feature must warn and name it, keeping the other line.
+        let mut doc = (*s.doc).clone();
+        if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(sk).unwrap().kind {
+            sketch.curves.retain(|c| c.id != gone_id);
+        }
+        s.doc = std::sync::Arc::new(doc);
+        s.model.evaluate(&s.doc);
+        assert!(
+            s.model.result(ext_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(&gone_id)),
+            "expected warning naming missing curve `{gone_id}`: {:?}",
+            s.model.result(ext_id).unwrap().warning
+        );
+    }
+
+    // 6. Component paste into another design: refuses when a web follows an external root sketch,
+    //    and succeeds when both followed sketches belong to the pasted component.
+    {
+        let mut src = crate::session();
+        let root_sk = src
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RootSk"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        src.execute("sketch.line", &json!({"points": [[25, 5], [25, 55]]})).unwrap();
+        src.execute("sketch.finish", &json!({})).unwrap();
+
+        let comp = src.execute("component.create", &json!({"name": "Tray", "activate": true})).unwrap()["component"].as_u64().unwrap();
+        src.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "TrayBase"})).unwrap();
+        src.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 0, 5], "operation": "join"})).unwrap();
+        src.execute("solid.box", &json!({"length": 100, "width": 5, "height": 20, "corner": [0, 55, 5], "operation": "join"})).unwrap();
+        let own_sk1 = src
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "OwnSk1"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        src.execute("sketch.line", &json!({"points": [[50, 5], [50, 55]]})).unwrap();
+        src.execute("sketch.finish", &json!({})).unwrap();
+        let own_sk2 = src
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "OwnSk2"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        src.execute("sketch.line", &json!({"points": [[75, 5], [75, 55]]})).unwrap();
+        src.execute("sketch.finish", &json!({})).unwrap();
+        let web_ext = src
+            .execute("solid.web", &json!({"curve_features": [own_sk1, root_sk], "thickness": 4, "depth": 10, "name": "ExtWeb"}))
+            .unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        let occ = src.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+
+        // Pasting into another design must refuse because ExtWeb follows root_sk outside Tray.
+        let mut dst = crate::session();
+        dst.foreign_copy = Some(std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&src, Vec::new(), vec![vec![occ]]).unwrap()));
+        let err = dst.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("ExtWeb uses feature reference"), "expected external-reference refusal on paste: {err}");
+
+        // Replace ExtWeb with a web following only internal sketches (own_sk1, own_sk2): paste succeeds
+        // and the pasted web follows the newly pasted sketches.
+        src.execute("timeline.delete", &json!({"feature": web_ext})).unwrap();
+        src.execute("solid.web", &json!({"curve_features": [own_sk1, own_sk2], "thickness": 4, "depth": 10, "name": "OwnWeb"})).unwrap();
+        let mut dst2 = crate::session();
+        dst2.foreign_copy = Some(std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&src, Vec::new(), vec![vec![occ]]).unwrap()));
+        dst2.execute("component.paste_from_design", &json!({})).unwrap();
+        let pasted_web = dst2.doc.features.iter().find(|f| f.name == "OwnWeb").expect("pasted OwnWeb");
+        assert!(dst2.model.result(pasted_web.id).unwrap().error.is_none());
+        let pasted_curve_ids = pasted_web.kind.feature_curve_ids();
+        assert_eq!(pasted_curve_ids.len(), 2);
+        assert!(pasted_curve_ids.iter().all(|id| dst2.doc.feature(id.0).is_some()));
+    }
+
+    // 7. Joined thin extrude & pattern cache invalidation when the secondary sketch changes.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, -5], "body_name": "Base"})).unwrap();
+        let sk_a = s.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 5], [10, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk_b = s.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.line", &json!({"points": [[40, 5], [40, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"thin": true, "curve_features": [sk_a, sk_b], "thickness": 2, "distance": 10, "operation": "join"}))
+            .unwrap();
+        let vol = |s: &solidcraft_engine::Session| solidcraft_kernel::measure(&s.model.state().body("Base").unwrap().body).unwrap().volume;
+        assert!((vol(&s) - 32_000.0).abs() < 1e-1, "initial joined thin extrude volume: {}", vol(&s));
+
+        // Suppress B -> 31,000 mm³.
+        s.execute("timeline.suppress", &json!({"feature": sk_b, "suppressed": true})).unwrap();
+        assert!((vol(&s) - 31_000.0).abs() < 1e-1, "after suppressing B: {}", vol(&s));
+
+        // Unsuppress B -> back to 32,000 mm³.
+        s.execute("timeline.suppress", &json!({"feature": sk_b, "suppressed": false})).unwrap();
+        assert!((vol(&s) - 32_000.0).abs() < 1e-1, "after unsuppressing B: {}", vol(&s));
+
+        // Add a line to B -> 33,000 mm³.
+        s.execute("sketch.edit", &json!({"sketch": sk_b})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[70, 5], [70, 55]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        assert!((vol(&s) - 33_000.0).abs() < 1e-1, "after adding line to B: {}", vol(&s));
+
+        // Pattern of a joined thin extrude also updates when the secondary sketch changes.
+        let mut sp = crate::session();
+        sp.execute("solid.box", &json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, -5], "body_name": "Base"})).unwrap();
+        let sk_a = sp.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap()["sketch"].as_u64().unwrap();
+        sp.execute("sketch.line", &json!({"points": [[10, 5], [10, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        let sk_b = sp.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap()["sketch"].as_u64().unwrap();
+        sp.execute("sketch.line", &json!({"points": [[40, 5], [40, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        sp.execute(
+            "solid.extrude",
+            &json!({"thin": true, "curve_features": [sk_a, sk_b], "thickness": 2, "distance": 10, "operation": "join", "name": "ThinExt"}),
+        )
+        .unwrap();
+        sp.execute("solid.pattern.rectangular", &json!({"features": ["ThinExt"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10})).unwrap();
+        let v_before = vol(&sp);
+        sp.execute("sketch.edit", &json!({"sketch": sk_b})).unwrap();
+        sp.execute("sketch.line", &json!({"points": [[70, 5], [70, 55]]})).unwrap();
+        sp.execute("sketch.finish", &json!({})).unwrap();
+        let v_after = vol(&sp);
+        assert!(v_after > v_before + 1500.0, "expected pattern of thin extrude to follow B edit: before={v_before}, after={v_after}");
+    }
+}
+
+/// Ribs and webs along a chosen direction, from followed sketches and from the same curves picked by
+/// hand. A wall is a 20 x 2 strip moved along (0, 3, -4) / 5 from Z=10 to the plate's top at Z=0, so
+/// 12.5 mm far: 20 * 2 * 12.5 = 500 mm3 each, and as much with a depth that ends inside the plate.
+#[test]
+fn followed_sketches_and_picked_curves_make_the_same_walls_along_a_direction() {
+    // One line at Y=10 in `A` and one at Y=22 in `B`, which also has a construction line at Y=15.
+    let plate = |moved: bool| {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"corner": [0, 0, -5], "length": 40, "width": 60, "height": 5, "body_name": "Base"})).unwrap();
+        s.execute("construct.axis.two_points", &json!({"name": "Lean", "a": {"point": [0, 0, 10]}, "b": {"point": [0, 3, 6]}})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 10, "name": "A"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 10], [30, 10]], "ids": ["a"]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        if moved {
+            s.execute("component.create", &json!({"name": "Side", "activate": true})).unwrap();
+        }
+        s.execute("sketch.create", &json!({"plane": "XY", "offset": 10, "name": "B"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 22], [30, 22]], "ids": ["b"]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 15], [30, 15]], "ids": ["help"], "construction": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        if moved {
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+            s.execute("occurrence.ground", &json!({"occurrence": "Side:1", "grounded": false})).unwrap();
+            s.execute("occurrence.move", &json!({"occurrence": "Side:1", "translate": [8, 0, 0]})).unwrap();
+        }
+        s
+    };
+    let check = |s: &Session, walls: f64, what: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{what}: {:?}", s.model.results);
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{what}");
+        let body = &st.body("Base").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        let (got, want) = (solidcraft_kernel::measure(body).unwrap().volume, 12_000.0 + 500.0 * walls);
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, expected {want}");
+        body.face_count()
+    };
+    let inside = |s: &Session, x: f64, y: f64| {
+        let st = s.model.state();
+        // Halfway down, a wall from Y = `y` has moved 3.75 mm along Y.
+        st.body("Base").unwrap().body.classify_point(Vec3::new(x, y + 3.75, 5.0)).unwrap() == solidcraft_kernel::PointClass::Inside
+    };
+    let one = [("solid.rib", json!({"sketch": "A", "curves": ["a"]}))];
+    let two = [("solid.web", json!({"sketch": "A", "curves": ["a"]})), ("solid.web", json!({"sketch": "B", "curves": ["b"]}))];
+    for (command, picked, followed, walls) in [("solid.rib", &one[..], json!(["A"]), 1.0), ("solid.web", &two[..], json!(["A", "B"]), 2.0)] {
+        for growth in [json!([0, 3, -4]), json!({"axis": "Lean"})] {
+            for depth in [None, Some(14)] {
+                let run = |features: &[(&str, Value)]| {
+                    let mut s = plate(false);
+                    let mut names = Vec::new();
+                    for (i, (command, params)) in features.iter().enumerate() {
+                        let mut p = params.clone();
+                        p["name"] = json!(format!("Wall{i}"));
+                        p["thickness"] = json!(2);
+                        p["direction"] = json!("custom");
+                        p["growth"] = growth.clone();
+                        if let Some(depth) = depth {
+                            p["depth"] = json!(depth);
+                        }
+                        s.execute(command, &p).unwrap();
+                        names.push(format!("Wall{i}"));
+                    }
+                    let what = format!("{features:?} along {growth}, depth {depth:?}");
+                    let faces = check(&s, walls, &what);
+                    assert!(inside(&s, 20.0, 10.0) && inside(&s, 20.0, 22.0) == (walls > 1.0) && !inside(&s, 20.0, 15.0), "{what}");
+                    s.execute("solid.pattern.rectangular", &json!({"features": names, "dir1": [0, 1, 0], "count1": 2, "spacing1": 25})).unwrap();
+                    let copied = check(&s, 2.0 * walls, &format!("{what}, copied"));
+                    let reopened = Session::new(solidcraft_doc::format::read(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+                    check(&reopened, 2.0 * walls, &format!("{what}, reopened"));
+                    (faces, copied)
+                };
+                assert_eq!(run(picked), run(&[(command, json!({"curve_features": followed}))]), "{command} along {growth}, depth {depth:?}");
+            }
+        }
+    }
+
+    // A line drawn later in a followed sketch gets its wall in a web. A rib takes one line only.
+    let along = |curves: Value| json!({"curve_features": curves, "thickness": 2, "direction": "custom", "growth": [0, 3, -4]});
+    for (command, walls) in [("solid.web", Some(3.0)), ("solid.rib", None)] {
+        let mut s = plate(false);
+        let id = s.execute(command, &along(if walls.is_some() { json!(["A", "B"]) } else { json!(["A"]) })).unwrap()["feature"].as_u64().unwrap();
+        s.execute("sketch.edit", &json!({"sketch": "A"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[10, 34], [30, 34]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        match walls {
+            Some(walls) => {
+                check(&s, walls, "a line added");
+                assert!(inside(&s, 20.0, 34.0));
+            }
+            None => {
+                let error = s.model.result(id).unwrap().error.clone();
+                assert!(error.as_deref().is_some_and(|e| e.contains("one straight line")), "{error:?}");
+            }
+        }
+    }
+
+    // A followed sketch in a moved component: its wall stands where that sketch is shown, 8 mm along X.
+    let mut s = plate(true);
+    s.execute("solid.web", &along(json!(["A", "B"]))).unwrap();
+    check(&s, 2.0, "a moved component");
+    assert!(inside(&s, 11.0, 10.0) && !inside(&s, 37.0, 10.0));
+    assert!(!inside(&s, 11.0, 22.0) && inside(&s, 37.0, 22.0));
+}
+
 /// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
 /// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
 /// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two

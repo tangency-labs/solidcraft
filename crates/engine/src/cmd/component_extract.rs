@@ -1368,7 +1368,10 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     if let Some(f) = source.features.iter().find(|f| inside.contains(&f.id) && s.model.result(f.id).is_some_and(|r| r.error.is_some())) {
         return Err(bad(cmd, format!("{} fails; fix it first", f.name)));
     }
-    if let Some(f) = source.features.iter().find(|f| !inside.contains(&f.id) && f.kind.input_sketches().iter().any(|id| inside.contains(id))) {
+    if let Some(f) = source.features.iter().find(|f| {
+        !inside.contains(&f.id)
+            && (f.kind.input_sketches().iter().any(|id| inside.contains(id)) || f.kind.feature_curve_ids().iter().any(|id| inside.contains(&id.0)))
+    }) {
         return Err(bad(cmd, format!("{} uses a sketch of {name}", f.name)));
     }
     // What the component reads from outside does not go with it: a sketch on a face of a body

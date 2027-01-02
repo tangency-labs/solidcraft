@@ -551,7 +551,18 @@ impl<'a> ExactSketchCurves<'a> {
     }
 }
 
-impl ExactSketchCurves<'_> {
+impl<'a> ExactSketchCurves<'a> {
+    /// Include mapped secondary curves from `curve_features` in exact face-role lookup.
+    pub(crate) fn extend_secondary(&mut self, extra: &'a [(String, Vec<Seg2>)]) {
+        for (id, segs) in extra {
+            if segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
+                self.segments.push((id.as_str(), false, segs.clone()));
+            } else {
+                self.free_form.push((id.as_str(), segs.clone()));
+            }
+        }
+    }
+
     /// For each chain, for each of its segments, whether it is a span of the same spline of
     /// `sketch` as the segment before it, the last coming before the first (the `one_curve` of
     /// the kernel's sketch split tool). An ellipse's pieces are each their own: the one wall a

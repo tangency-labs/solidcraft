@@ -109,6 +109,12 @@ impl DependencyGraph {
                     prereqs.insert(feat_id.0);
                 }
             }
+            // Upstream sketch features referenced dynamically as curve inputs.
+            for feat_id in f.kind.feature_curve_ids() {
+                if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
+                    prereqs.insert(feat_id.0);
+                }
+            }
 
             // 2. Persistent face and edge references (e.g. F<id>:face)
             for name in &f.face_names {

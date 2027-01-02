@@ -330,13 +330,35 @@ fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
 }
 
 fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
-    let sketch = feature_sketch(s, p, cmd)?;
-    let curves = curves_param(p, cmd)?;
+    let curve_features = super::features::curve_feature_refs(s, p, cmd)?;
+    let sketch = if p.get("sketch").is_none_or(Value::is_null)
+        && let Some(first) = curve_features.first()
+    {
+        first.0
+    } else {
+        feature_sketch(s, p, cmd)?
+    };
+    let curves = if curve_features.is_empty() { curves_param(p, cmd)? } else { string_list(cmd, p, "curves")? };
     {
         let st = s.model.state();
         let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
         if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
             return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
+        }
+        let mut unique_curves = std::collections::BTreeSet::new();
+        for cid in &curves {
+            unique_curves.insert((sketch, cid.clone()));
+        }
+        for id in &curve_features {
+            if let Some(sk) = st.sketch(id.0) {
+                for cid in solidcraft_doc::sketch_curve_feature_ids(&sk.sketch, solidcraft_doc::CurveFilter::DRAWN) {
+                    unique_curves.insert((id.0, cid));
+                }
+            }
+        }
+        let total = unique_curves.len();
+        if total == 0 || total > 1000 {
+            return Err(bad(cmd, "`curves` or `curve_features` must resolve to 1…1000 sketch curves"));
         }
     }
     let thickness = req_expr(cmd, p, "thickness")?;
@@ -472,6 +494,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             symmetric,
             thickness_side,
             copies_keep_side,
+            curve_features,
         },
     )?;
     // Said here, not by the feature: designs saved from the window can hold `extend` on a rib along

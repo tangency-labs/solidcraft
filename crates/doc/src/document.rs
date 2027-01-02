@@ -1136,6 +1136,9 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// Upstream sketch features whose eligible drawn curves are followed dynamically on rebuild.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curve_features: Vec<FeatureId>,
     /// Which ends of the space inside a closed wall are closed by a plate as thick as the wall
     /// (#8649). None, as walls saved before, leaves both open.
     #[serde(default, skip_serializing_if = "ThinEnds::is_none")]
@@ -3481,6 +3484,9 @@ pub enum FeatureKind {
         /// decide again at each copy (#37240).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         copies_keep_side: bool,
+        /// Upstream sketch features whose eligible drawn curves are followed dynamically on rebuild.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        curve_features: Vec<FeatureId>,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {
@@ -7301,6 +7307,30 @@ mod opt_point_expr {
     }
 }
 
+/// Policy controlling which curves of a sketch feature are collected by dynamic curve selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveFilter {
+    /// Include projected/linked curves (`curve.link.is_some()`).
+    pub include_linked: bool,
+}
+
+impl CurveFilter {
+    /// Drawn sketch curves only (excludes construction, centerlines, infinite lines, and linked curves).
+    pub const DRAWN: Self = Self { include_linked: false };
+    /// All non-construction curves including linked/projected curves.
+    pub const WITH_LINKED: Self = Self { include_linked: true };
+}
+
+/// Eligible curve IDs of `sketch` under `filter`, in sketch order.
+pub fn sketch_curve_feature_ids(sketch: &solidcraft_sketch::Sketch, filter: CurveFilter) -> Vec<String> {
+    sketch
+        .curves
+        .iter()
+        .filter(|c| !c.construction && !c.centerline && !c.infinite && (filter.include_linked || c.link.is_none()))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
 impl FeatureKind {
     /// Whether this is a Pattern or Mirror of features, as bodies of their own or as changes to
     /// others: only an evaluation tells which body each new body is a copy of
@@ -8000,6 +8030,15 @@ impl FeatureKind {
             | FeatureKind::CellGrid { target_features, .. }
             | FeatureKind::LivingHinge { target_features, .. } => target_features.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Upstream sketch features referenced dynamically for their curves (`curve_features`).
+    pub fn feature_curve_ids(&self) -> &[FeatureId] {
+        match self {
+            FeatureKind::Extrude { thin: Some(thin), .. } => &thin.curve_features,
+            FeatureKind::Rib { curve_features, .. } => curve_features,
+            _ => &[],
         }
     }
 
