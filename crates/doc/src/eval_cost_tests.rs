@@ -11579,17 +11579,21 @@ fn check_immediate_eviction(owed: usize, with_stock: bool) {
     }
     let display = state.display_units();
     assert!(!reference.put_with_display(10, whole, total, 1.0, &display));
-    let cache = std::sync::Mutex::new(cache);
+    let mut store = std::sync::Mutex::new(cache);
     let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
-    let (_, clones) = body_clones(|| entry.put(&cache, &kept));
+    let (_, clones) = body_clones(|| entry.put(&store, &kept));
     assert_eq!(clones, 0);
     assert_eq!(kept.0.as_ref().unwrap().len(), 1);
     assert_eq!(kept.0.as_ref().unwrap().bytes(), 7);
-    let mut cache = cache.lock().unwrap();
+    let cache = store.get_mut().unwrap();
     assert!(cache.change(3).is_some());
     assert!(Arc::ptr_eq(&cache.copies.of(&state.bodies, 1).unwrap(), &prior));
-    assert_eq!(super::take_owed(&mut cache.owed, &Arc::downgrade(&state)), 100);
-    assert!(cache.owed.is_empty());
+    let check_debt = |cache: &EvalCache, from: &Arc<ModelState>| {
+        let mut debts = cache.owed.clone();
+        assert_eq!(super::take_owed(&mut debts, &Arc::downgrade(from)), 100);
+        assert!(debts.is_empty());
+    };
+    check_debt(cache, &state);
     let got = &cache.states;
     assert!(!got.map.contains_key(&10) && got.map.contains_key(&20));
     assert_eq!(got.by_worth, reference.by_worth);
@@ -11604,6 +11608,36 @@ fn check_immediate_eviction(owed: usize, with_stock: bool) {
     }
     assert!(state.bodies[0].names.retains_ancestors());
     assert!(state.bodies[0].names.cached_names().is_some());
+
+    // Refresh the incumbent at the new floor. With no new bodies, the second
+    // transfer ties only through the unpaid 100 bytes and loses on its smaller key.
+    let incumbent = cache.states.get(20).unwrap();
+    let transfer = |key, from: &Arc<ModelState>| CacheEntry {
+        key,
+        feature: key,
+        whole: incumbent.with(Arc::new((**from).clone())),
+        bytes: 0,
+        charged_from: Arc::downgrade(from),
+        kept_bytes: 0,
+        cache_whole: true,
+        change: None,
+    };
+    let second = transfer(11, &state);
+    let next = second.whole.state.clone();
+    let (_, clones) = body_clones(|| second.put(&store, &KeptSlot::default()));
+    assert_eq!(clones, 0);
+    let cache = store.get_mut().unwrap();
+    check_debt(cache, &next);
+    assert_eq!(cache.states.map.len(), 1);
+    assert_eq!(cache.states.floor.to_bits(), cache.states.map[&20].worth.to_bits());
+
+    // The third transfer fits exactly and pays the debt once, plus its own pinned stock.
+    cache.set_budget(2 * total);
+    transfer(12, &next).put(&store, &KeptSlot::default());
+    let cache = store.into_inner().unwrap();
+    assert_eq!(cache.states.map[&12].bytes, total);
+    assert_eq!(cache.states.bytes, 2 * total);
+    assert!(cache.owed.is_empty());
 }
 
 #[test]
