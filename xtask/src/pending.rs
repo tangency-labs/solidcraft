@@ -72,6 +72,17 @@ pub fn locale_messages(root: &Path, locale: &str) -> Result<BTreeMap<String, Str
     Ok(out)
 }
 
+/// All pending locale messages grouped by locale, read once from disk.
+pub fn all_locale_messages(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (_, map) in read_locale_pending(root)? {
+        for (locale, messages) in map {
+            out.entry(locale).or_default().extend(messages);
+        }
+    }
+    Ok(out)
+}
+
 /// Fails on a pending file the fold could not apply: a locale without a catalog, an id the catalog
 /// already has, or an id two pending files both add. Returns nothing else.
 pub fn check_locales(root: &Path) -> Result<(), String> {
@@ -96,20 +107,27 @@ pub fn shared_messages(root: &Path, locale: &str) -> Result<Map<String, Value>, 
 /// Fails on a shared catalog with no app catalog for its language, or an id the app catalog
 /// already has: the app's build merges the two, so an id may live in one of them only.
 fn check_shared(root: &Path) -> Result<(), String> {
-    let mut problems = Vec::new();
-    for path in files_with(&root.join(SHARED_LOCALES), "json")? {
-        let name = show(root, &path);
-        let Some(locale) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+    let files = files_with(&root.join(SHARED_LOCALES), "json")?;
+    let checked = crate::parallel::map(&files, |path| {
+        let name = show(root, path);
+        let Some(locale) = path.file_stem().and_then(|s| s.to_str()) else {
+            return Ok::<_, String>(Vec::new());
+        };
         if !root.join(LOCALES).join(format!("{locale}.json")).is_file() {
-            problems.push(format!("{name}: `{locale}` has no catalog assets/locales/{locale}.json"));
-            continue;
+            return Ok(vec![format!("{name}: `{locale}` has no catalog assets/locales/{locale}.json")]);
         }
         let app = read_catalog(root, locale)?;
+        let mut probs = Vec::new();
         for id in shared_messages(root, locale)?.keys() {
             if app.contains_key(id) {
-                problems.push(format!("{name}: `{id}` is also in assets/locales/{locale}.json (one catalog holds each id)"));
+                probs.push(format!("{name}: `{id}` is also in assets/locales/{locale}.json (one catalog holds each id)"));
             }
         }
+        Ok(probs)
+    })?;
+    let mut problems = Vec::new();
+    for item in checked {
+        problems.extend(item?);
     }
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
 }

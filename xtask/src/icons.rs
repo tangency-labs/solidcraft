@@ -36,13 +36,41 @@ pub(crate) fn python() -> Result<&'static [&'static str], String> {
 
 pub fn run(root: &Path) -> Result<(), String> {
     let python = python().map_err(|e| format!("UI icon standards: {e}"))?;
-    let checks = [
-        vec!["-B", "crates/look/icons/design/tools/lint_icons.py"],
-        vec!["-B", "crates/look/icons/design/tools/icon_status.py", "--check"],
-        vec!["-B", "-m", "unittest", "discover", "-s", "tests/tools", "-p", "test_icon*.py"],
+    let mut icon_tests: Vec<String> = std::fs::read_dir(root.join("tests/tools"))
+        .map_err(|e| format!("tests/tools: {e}"))?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            (name.starts_with("test_icon") && name.ends_with(".py")).then(|| format!("tests/tools/{name}"))
+        })
+        .collect();
+    icon_tests.sort();
+    // Run the slowest icon test file(s) alongside the linters so one serial `unittest discover`
+    // does not leave the other cores idle.
+    let mut checks: Vec<Vec<String>> = vec![
+        vec!["-B".into(), "crates/look/icons/design/tools/lint_icons.py".into()],
+        vec!["-B".into(), "crates/look/icons/design/tools/icon_status.py".into(), "--check".into()],
     ];
+    if icon_tests.is_empty() {
+        checks.push(vec![
+            "-B".into(),
+            "-m".into(),
+            "unittest".into(),
+            "discover".into(),
+            "-s".into(),
+            "tests/tools".into(),
+            "-p".into(),
+            "test_icon*.py".into(),
+        ]);
+    } else {
+        // Put the largest test file first so LPT scheduling starts it immediately.
+        icon_tests.sort_by_key(|rel| std::cmp::Reverse(std::fs::metadata(root.join(rel)).map_or(0, |m| m.len())));
+        for rel in icon_tests {
+            checks.push(vec!["-B".into(), "-m".into(), "unittest".into(), rel]);
+        }
+    }
     let (program, prefix) = python.split_first().ok_or("no Python command")?;
-    // The three only read the tree (the tests write to temporary folders of their own), so they
+    // Each check only reads the tree (tests write to temporary folders of their own), so they
     // run side by side; each one's output is printed, in this order, once all have ended.
     let outputs = crate::parallel::map(&checks, |args| {
         let mut command = Command::new(program);

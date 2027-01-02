@@ -50,7 +50,8 @@ impl Allowed {
 /// Each prints a line when it ends; a failure prints its whole output and does not cancel work.
 pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>) -> Result<(), String> {
     let limit = job_limit(std::env::var_os("SOLIDCRAFT_TEST_JOBS").as_deref())?;
-    let split = thread_split(limit, std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mem_gib = host_memory_gib();
     let allowed = Allowed::read(&root())?;
     let mut bins = build(cargo_args)?;
     if std::env::var_os("SOLIDCRAFT_PROPERTY_TESTS").is_none() && bins.iter().any(|b| b.id == PROPERTY_TESTS) {
@@ -59,6 +60,16 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
     }
     let start = Instant::now();
     let side_count = side.len();
+    let total_batches = bins.len() + usize::from(!side.is_empty());
+    let jobs = match limit {
+        Some(n) => n.min(total_batches.max(1)),
+        None => default_binary_jobs(total_batches, cpus, mem_gib),
+    };
+    let thread_budget = match limit {
+        Some(_) => cpus,
+        None => memory_capped_test_threads(cpus, mem_gib),
+    };
+    let split = thread_split(Some(jobs), thread_budget);
     let mut batches: Vec<Vec<(String, Command, Option<String>)>> = Vec::with_capacity(bins.len() + 1);
     if !side.is_empty() {
         batches.push(side.into_iter().map(|(label, c)| (label, c, None)).collect());
@@ -78,7 +89,7 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
     if !one_at_a_time.is_empty() {
         batches.push(one_at_a_time);
     }
-    let jobs = limit.unwrap_or(batches.len()).min(batches.len());
+    let jobs = jobs.min(batches.len().max(1));
     let split_note = split.map_or(String::new(), |t| format!("; {t} test threads and matrix workers per binary unless overridden"));
     eprintln!("test: {} binaries, {side_count} side jobs; at most {jobs} concurrent top-level commands{split_note}", bins.len());
     let mut failed = Vec::new();
@@ -165,6 +176,60 @@ fn job_limit(value: Option<&OsStr>) -> Result<Option<usize>, String> {
 /// so each binary keeps the thread count it would have chosen on its own.
 fn thread_split(limit: Option<usize>, cpus: usize) -> Option<usize> {
     limit.map(|jobs| (cpus.max(1) / jobs.max(1)).max(1))
+}
+
+/// Parse `MemTotal` (in KiB) from `/proc/meminfo`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo_total_kib(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| line.strip_prefix("MemTotal:")).and_then(|rest| rest.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok())
+}
+
+/// Host memory ceiling in GiB (respecting Linux cgroup limits when lower), or `None` when
+/// unreadable. Used to bound default test concurrency on 16–32 GiB laptops without ever failing
+/// when the host does not expose memory metadata (#14100).
+pub(crate) fn host_memory_gib() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut bytes = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| parse_meminfo_total_kib(&t)).map(|kib| kib.saturating_mul(1024));
+        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(limit) = raw.trim().parse::<u64>() {
+                    // Ignore sentinel values near u64::MAX (~unbounded cgroup v1).
+                    if limit > 0 && limit < (1u64 << 60) {
+                        bytes = Some(bytes.map_or(limit, |b| b.min(limit)));
+                    }
+                }
+                break;
+            }
+        }
+        bytes.map(|b| (b / (1024 * 1024 * 1024)) as usize).filter(|&g| g > 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+        let bytes = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()?;
+        let gib = (bytes / (1024 * 1024 * 1024)) as usize;
+        (gib > 0).then_some(gib)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Memory-aware default test-thread budget (~2 GiB per concurrent test process): keeps 16 GiB
+/// high-core laptops from swap-thrashing while leaving 32+ GiB machines at full CPU concurrency.
+pub(crate) fn memory_capped_test_threads(cpus: usize, mem_gib: Option<usize>) -> usize {
+    let cpus = cpus.max(1);
+    mem_gib.map_or(cpus, |gib| (gib / 2).max(1)).min(cpus)
+}
+
+/// Default concurrent libtest binaries when `SOLIDCRAFT_TEST_JOBS` is unset: bounded to ~4 GiB
+/// per binary and `cpus`, instead of spawning every workspace test binary simultaneously (#14100).
+fn default_binary_jobs(batches: usize, cpus: usize, mem_gib: Option<usize>) -> usize {
+    let cpus = cpus.max(1);
+    let cap = mem_gib.map_or(cpus, |gib| (gib / 4).max(1)).min(cpus);
+    cap.clamp(1, batches.max(1))
 }
 
 /// The thread stack for the test binaries: 8 MiB, as a Linux main thread has, against the 2 MiB
@@ -390,8 +455,9 @@ pub fn doc_tests(cargo_args: &[&str], test_args: &[&str]) -> (String, Command) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Allowed, GPU_PATH, TEST_STACK, TestBin, binary_command, binary_id, budget_env, failed_count, failures, gpu_path_split, grade, graded_args,
-        job_limit, package_name, passes, run_bounded, stack_env, thread_split,
+        Allowed, GPU_PATH, TEST_STACK, TestBin, binary_command, binary_id, budget_env, default_binary_jobs, failed_count, failures, gpu_path_split,
+        grade, graded_args, job_limit, memory_capped_test_threads, package_name, parse_meminfo_total_kib, passes, run_bounded, stack_env,
+        thread_split,
     };
     use std::ffi::OsStr;
     use std::path::Path;
@@ -678,6 +744,22 @@ mod tests {
             grade("pkg", true, &pretty(&[("a::ok", true)]), &allowed()).unwrap(),
             "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
         );
+    }
+
+    #[test]
+    fn memory_aware_concurrency_bounds_low_ram_hosts_without_starving_large_ones() {
+        assert_eq!(parse_meminfo_total_kib("MemTotal:       16384000 kB\nMemFree: 100 kB\n"), Some(16_384_000));
+        assert_eq!(parse_meminfo_total_kib("MemFree: 100 kB\n"), None);
+        assert_eq!(memory_capped_test_threads(16, Some(16)), 8);
+        assert_eq!(memory_capped_test_threads(16, Some(32)), 16);
+        assert_eq!(memory_capped_test_threads(4, Some(16)), 4);
+        assert_eq!(memory_capped_test_threads(8, Some(1)), 1);
+        assert_eq!(memory_capped_test_threads(16, None), 16);
+        assert_eq!(default_binary_jobs(60, 16, Some(16)), 4);
+        assert_eq!(default_binary_jobs(60, 16, Some(32)), 8);
+        assert_eq!(default_binary_jobs(60, 4, Some(16)), 4);
+        assert_eq!(default_binary_jobs(2, 16, Some(32)), 2);
+        assert_eq!(default_binary_jobs(60, 8, None), 8);
     }
 
     #[test]

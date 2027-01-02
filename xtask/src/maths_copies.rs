@@ -17,7 +17,7 @@ use std::path::Path;
 use syn::visit::{self, Visit};
 
 use crate::app_geometry::{AppCrate, app_crates};
-use crate::mesh_decisions::{module_files, relative, test_only};
+use crate::mesh_decisions::{module_files_many, relative, test_only};
 
 pub const NAMES: &str = "xtask/maths-names.txt";
 pub const ALLOW: &str = "xtask/maths-copies.txt";
@@ -95,22 +95,26 @@ fn defined(source: &str) -> Result<Vec<(String, usize)>, String> {
 
 /// Every definition in the app crates whose name `names` holds: `<file>:<name>` with its line.
 fn copies(root: &Path, crates: &[AppCrate], names: &BTreeSet<&str>) -> Result<BTreeMap<String, usize>, String> {
+    let roots: Vec<(std::path::PathBuf, bool)> = crates.iter().flat_map(|c| c.roots.iter().map(|r| (root.join(r), true))).collect();
     let mut files = Vec::new();
-    for c in crates {
-        for r in &c.roots {
-            module_files(&root.join(r), true, &mut files)?;
-        }
-    }
+    module_files_many(&roots, &mut files)?;
     files.sort();
     files.dedup();
-    let mut out = BTreeMap::new();
-    for path in files {
-        let rel = relative(root, &path);
-        let source = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
+    let scanned = crate::parallel::map(&files, |path| {
+        let rel = relative(root, path);
+        let source = std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}"))?;
+        let mut hits = Vec::new();
         for (name, line) in defined(&source).map_err(|e| format!("{rel}: {e}"))? {
             if names.contains(name.as_str()) {
-                out.entry(format!("{rel}:{name}")).or_insert(line);
+                hits.push((format!("{rel}:{name}"), line));
             }
+        }
+        Ok::<_, String>(hits)
+    })?;
+    let mut out = BTreeMap::new();
+    for hits in scanned {
+        for (key, line) in hits? {
+            out.entry(key).or_insert(line);
         }
     }
     Ok(out)
@@ -244,6 +248,13 @@ mod tests {
         assert!(e.contains("does not exist"), "{e}");
         assert!(!defines("fn triple_products()", "triple_product"));
         assert!(parse_names("Ivl\n").is_err());
+    }
+
+    #[test]
+    fn a_string_containing_block_comment_start_does_not_hide_a_later_copy() {
+        let d = defined("const G: &str = \"assets/*.json\";\nfn angle_between() {}\n").unwrap();
+        let names: Vec<&str> = d.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["angle_between"]);
     }
 
     #[test]

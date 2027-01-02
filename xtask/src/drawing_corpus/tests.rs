@@ -294,7 +294,7 @@ fn smoke_three_synthetic_files() {
         md_out: md_out.clone(),
         variants: vec![RecipeVariant::AsmeB3rdAngle, RecipeVariant::IsoA31stAngle],
         timeout: Duration::from_secs(60),
-        jobs: 1,
+        jobs: crate::parallel::threads().min(3),
         only: vec!["cr_mix_0076".into(), "cr_plate_0012".into(), "cr_shaft_0000".into()],
         limit: Some(3),
         cli: vec![cli_bin.display().to_string()],

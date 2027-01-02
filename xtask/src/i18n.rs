@@ -88,11 +88,18 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 
 /// Resolve the command registry before reporting success or writing any catalog.
 fn run_with_registry(root: &Path, args: &[&str], registry: impl FnOnce() -> Result<Vec<Value>, String>) -> Result<(), String> {
-    let english = read(root, "en")?;
-    let mut catalogs: Vec<(String, Map<String, Value>)> = Vec::new();
-    for id in locales(root)? {
-        let messages = read(root, &id)?;
-        catalogs.push((id, messages));
+    let all_pending = crate::pending::all_locale_messages(root)?;
+    let mut all_ids = vec!["en".to_string()];
+    all_ids.extend(locales(root)?);
+    let loaded = crate::parallel::map(&all_ids, |id| {
+        let pending = all_pending.get(id).cloned().unwrap_or_default();
+        read_with_pending(root, id, pending).map(|m| (id.clone(), m))
+    })?;
+    let mut loaded_iter = loaded.into_iter();
+    let (_, english) = loaded_iter.next().ok_or("missing en catalog")??;
+    let mut catalogs: Vec<(String, Map<String, Value>)> = Vec::with_capacity(all_ids.len() - 1);
+    for item in loaded_iter {
+        catalogs.push(item?);
     }
 
     let mut report = Report::default();
@@ -178,11 +185,15 @@ fn locales(root: &Path) -> Result<Vec<String>, String> {
 }
 
 fn read(root: &Path, locale: &str) -> Result<Map<String, Value>, String> {
+    let pending = crate::pending::locale_messages(root, locale)?;
+    read_with_pending(root, locale, pending)
+}
+
+fn read_with_pending(root: &Path, locale: &str, pending: BTreeMap<String, String>) -> Result<Map<String, Value>, String> {
     let path = root.join(DIR).join(format!("{locale}.json"));
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     // Messages still in assets/locales/pending/ count: they are folded on main. So do the shared
     // crates' messages, which the app's build merges into the same catalog.
-    let pending = crate::pending::locale_messages(root, locale)?;
     let shared = crate::pending::shared_messages(root, locale)?;
     match serde_json::from_str(&text) {
         Ok(Value::Object(mut map)) => {

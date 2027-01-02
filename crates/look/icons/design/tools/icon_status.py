@@ -46,22 +46,41 @@ def art_rev():
     return h.hexdigest()[:16]
 
 
+_RE_PAINT = re.compile(r'icons::paint[a-z_]*\((.*?);', re.S)
+_RE_STR_ID = re.compile(r'"([a-z][a-z0-9_]*)"')
+_RE_PATTERN_TOGGLE = re.compile(r'\bpattern_toggle\([^;]*?\);', re.S)
+_RE_PATTERN_ICON = re.compile(r'pattern_toggle\(\s*\w+\s*,\s*(?:"[^"]*"|\w+)\s*,\s*"[^"]*"\s*,\s*"([a-z][a-z0-9_]*)"')
+_RE_TABLE = re.compile(r'for\s*\(i,\s*\(label,\s*icon,\s*tip\)\)\s*in\s*\[(.*?)\]\s*\.iter\(', re.S)
+_RE_TABLE_ICON = re.compile(r'\("[^"]*",\s*"([a-z][a-z0-9_]*)",\s*"[^"]*"\)')
+_RE_WINDOW_NEW = re.compile(r'\b(?:Window|Confirm)::new\([^;]*?,\s*"([a-z][a-z0-9_]*)"\s*,', re.S)
+_RE_WINDOW_PAGE = re.compile(r'\bWindowPage\s*\{[^}]*?\bicon:\s*"([a-z][a-z0-9_]*)"', re.S)
+_RE_CMD_SPEC = re.compile(r'(?:CommandSpec::new|planned!)\(\s*"([^"]+)"\s*,\s*"([^"]*)"')
+_RE_CMD_ICON = re.compile(r'\.icon\(\s*"([^"]+)"')
+_RE_CMD_AT = re.compile(r'\.at\(\s*"([^"]+)"\s*,\s*"([^"]+)"')
+
+
 def ui_icon_names(source):
     """Literal icon arguments, including the pattern and line-type UI wrappers."""
     names = set()
-    for call in re.finditer(r'icons::paint[a-z_]*\((.*?);', source, re.S):
-        names.update(re.findall(r'"([a-z][a-z0-9_]*)"', call.group(1)))
-    for call in re.finditer(r'\bpattern_toggle\([^;]*?\);', source, re.S):
-        # The icon is the fourth argument; the first strings are accessible labels.
-        icon = re.match(r'pattern_toggle\(\s*\w+\s*,\s*(?:"[^"]*"|\w+)\s*,\s*"[^"]*"\s*,\s*"([a-z][a-z0-9_]*)"', call.group())
-        if icon: names.add(icon.group(1))
-    for table in re.finditer(r'for\s*\(i,\s*\(label,\s*icon,\s*tip\)\)\s*in\s*\[(.*?)\]\s*\.iter\(', source, re.S):
-        names.update(re.findall(r'\("[^"]*",\s*"([a-z][a-z0-9_]*)",\s*"[^"]*"\)', table.group(1)))
+    if 'icons::paint' in source:
+        for call in _RE_PAINT.finditer(source):
+            names.update(_RE_STR_ID.findall(call.group(1)))
+    if 'pattern_toggle' in source:
+        for call in _RE_PATTERN_TOGGLE.finditer(source):
+            # The icon is the fourth argument; the first strings are accessible labels.
+            icon = _RE_PATTERN_ICON.match(call.group())
+            if icon: names.add(icon.group(1))
+    if '(label,' in source or 'label, icon' in source or '.iter(' in source:
+        if 'icon' in source and 'tip' in source:
+            for table in _RE_TABLE.finditer(source):
+                names.update(_RE_TABLE_ICON.findall(table.group(1)))
     # System-window wrappers and declarative page lists own their icon arguments.
-    for call in re.finditer(r'\b(?:Window|Confirm)::new\([^;]*?,\s*"([a-z][a-z0-9_]*)"\s*,', source, re.S):
-        names.add(call.group(1))
-    for page in re.finditer(r'\bWindowPage\s*\{[^}]*?\bicon:\s*"([a-z][a-z0-9_]*)"', source, re.S):
-        names.add(page.group(1))
+    if 'Window::new(' in source or 'Confirm::new(' in source:
+        for call in _RE_WINDOW_NEW.finditer(source):
+            names.add(call.group(1))
+    if 'WindowPage' in source:
+        for page in _RE_WINDOW_PAGE.finditer(source):
+            names.add(page.group(1))
     return names
 
 def requested_icons():
@@ -96,14 +115,16 @@ def scan():
     where = collections.defaultdict(list)  # id -> [(tab, panel, command)]
     for f in glob.glob(ROOT + '/crates/engine/src/**/*.rs', recursive=True):
         t = open(f, encoding='utf-8').read()
-        ms = list(re.finditer(r'(?:CommandSpec::new|planned!)\(\s*"([^"]+)"\s*,\s*"([^"]*)"', t))
+        if 'CommandSpec::new' not in t and 'planned!' not in t:
+            continue
+        ms = list(_RE_CMD_SPEC.finditer(t))
         for i, m in enumerate(ms):
             end = ms[i + 1].start() if i + 1 < len(ms) else len(t)
             chunk = t[m.end():end]
-            ic = re.search(r'\.icon\(\s*"([^"]+)"', chunk)
+            ic = _RE_CMD_ICON.search(chunk)
             if ic:
                 uses[ic.group(1)].append(m.group(1))
-                at = re.search(r'\.at\(\s*"([^"]+)"\s*,\s*"([^"]+)"', chunk)
+                at = _RE_CMD_AT.search(chunk)
                 if at: where[ic.group(1)].append((at.group(1), at.group(2), m.group(1)))
             else: unassigned.append(m.group(1))
     for f in glob.glob(ROOT + '/crates/ui-egui/src/**/*.rs', recursive=True):
@@ -324,7 +345,15 @@ if '--serve' in args:
                 self._send(200, json.dumps(res), 'application/json')
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'error': str(e)}), 'application/json')
-    srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)
+    import socketserver
+    class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            # Skip HTTPServer.server_bind's socket.getfqdn('127.0.0.1') reverse-DNS lookup,
+            # which can stall ~30 s per server start on macOS when mDNS/hosts lookup blocks.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = '127.0.0.1'
+            self.server_port = self.server_address[1]
+    srv = LoopbackHTTPServer(('127.0.0.1', port), H)
     # The bound port (PORT 0 picks a free one), flushed so a script reading a pipe can wait for it.
     print('review page: http://127.0.0.1:%d  (saves %s; Ctrl-C to stop)' % (srv.server_address[1], os.path.relpath(REVIEW, ROOT)), flush=True)
     try: srv.serve_forever()

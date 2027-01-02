@@ -168,7 +168,7 @@ pub(super) fn scan(package: &Path, file: &Path, source: &str) -> Result<Vec<Stri
     Ok(scanner.errors)
 }
 
-fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<(), String> {
+fn collect_files(dir: &Path, package: Option<&Path>, files: &mut Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
     let manifest = dir.join("Cargo.toml");
     let package = if manifest.exists() {
         let text = std::fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
@@ -194,15 +194,28 @@ fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<
                 && !["target", "vendor", "solidcore", "tests", "examples", "benches"].contains(&name.as_ref())
                 && !name.starts_with("target-")
             {
-                walk(&path, package, errors)?;
+                collect_files(&path, package, files)?;
             }
         } else if path.extension().is_some_and(|e| e == "rs")
             && name != "tests.rs"
             && !name.ends_with("_tests.rs")
             && let Some(package) = package
         {
-            errors.extend(scan(package, &path, &std::fs::read_to_string(&path).map_err(|e| e.to_string())?)?);
+            files.push((package.to_path_buf(), path));
         }
+    }
+    Ok(())
+}
+
+fn walk(dir: &Path, package: Option<&Path>, errors: &mut Vec<String>) -> Result<(), String> {
+    let mut files = Vec::new();
+    collect_files(dir, package, &mut files)?;
+    let scanned = crate::parallel::map(&files, |(pkg, path)| {
+        let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        scan(pkg, path, &source)
+    })?;
+    for errs in scanned {
+        errors.extend(errs?);
     }
     Ok(())
 }

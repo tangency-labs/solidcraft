@@ -36,11 +36,14 @@ const SCREENSHOTS: &[&str] = &[
 pub fn run(root: &Path, build: bool) -> Result<(), String> {
     let book = root.join("docs/book");
     std::fs::copy(root.join("assets/branding/web/source/og.png"), book.join("src/og.png")).map_err(|e| format!("book preview card: {e}"))?;
+    // `ci` profile skips release thin-LTO while keeping opt-level 1/2: much faster to build for a
+    // documentation-only tool that is not shipped.
     let mut c = cargo();
-    c.args(["build", "-q", "--release", "-p", "solidcraft-cli"]);
-    crate::run(c, "cargo build -p solidcraft-cli")?;
+    c.args(["build", "-q", "--profile", "ci", "-p", "solidcraft-cli"]);
+    crate::run(c, "cargo build --profile ci -p solidcraft-cli")?;
+    let cli_bin = cli_binary(root);
 
-    let out = cli().arg("commands").output().map_err(|e| format!("solidcraft-cli: {e}"))?;
+    let out = std::process::Command::new(&cli_bin).arg("commands").output().map_err(|e| format!("solidcraft-cli: {e}"))?;
     if !out.status.success() {
         return Err(format!("solidcraft-cli commands failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
@@ -52,15 +55,45 @@ pub fn run(root: &Path, build: bool) -> Result<(), String> {
 
     let gen_dir = book.join("src/generated");
     std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
-    for s in &snapshot_scripts(root)? {
-        let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        let png = gen_dir.join(format!("{stem}.png"));
-        let mut c = cli();
-        c.arg("snapshot").arg(s).arg("--out").arg(&png).args(["--width", SNAPSHOT_SIZE.0, "--height", SNAPSHOT_SIZE.1]);
-        let o = c.output().map_err(|e| format!("solidcraft-cli snapshot: {e}"))?;
-        if !o.status.success() {
-            return Err(format!("snapshot of {} failed:\n{}", s.display(), String::from_utf8_lossy(&o.stderr)));
+    let scripts = snapshot_scripts(root)?;
+    // Render independent book snapshots in parallel (bounded to 4 to keep lavapipe RAM modest).
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(scripts.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<(usize, Result<std::path::PathBuf, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    while let Some(idx) = {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (i < scripts.len()).then_some(i)
+                    } {
+                        let s = &scripts[idx];
+                        let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                        let png = gen_dir.join(format!("{stem}.png"));
+                        let mut c = std::process::Command::new(&cli_bin);
+                        c.arg("snapshot").arg(s).arg("--out").arg(&png).args(["--width", SNAPSHOT_SIZE.0, "--height", SNAPSHOT_SIZE.1]);
+                        let res = match c.output() {
+                            Ok(o) if o.status.success() => Ok(png),
+                            Ok(o) => Err(format!("snapshot of {} failed:\n{}", s.display(), String::from_utf8_lossy(&o.stderr))),
+                            Err(e) => Err(format!("solidcraft-cli snapshot: {e}")),
+                        };
+                        local.push((idx, res));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(scripts.len());
+        for h in handles {
+            all.extend(h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
         }
+        all
+    });
+    let mut ordered = results;
+    ordered.sort_by_key(|(idx, _)| *idx);
+    for (_, res) in ordered {
+        let png = res?;
         println!("book: {}", png.strip_prefix(root).unwrap_or(&png).display());
     }
     for shot in SCREENSHOTS {
@@ -76,11 +109,17 @@ pub fn run(root: &Path, build: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The release solidcraft-cli just built.
-fn cli() -> std::process::Command {
-    let mut c = cargo();
-    c.args(["run", "-q", "--release", "-p", "solidcraft-cli", "--"]);
-    c
+/// Path to the `solidcraft-cli` binary built with `--profile ci`.
+fn cli_binary(root: &Path) -> std::path::PathBuf {
+    let target = match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => {
+            let p = std::path::PathBuf::from(dir);
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        None => root.join("target"),
+    };
+    let exe = if cfg!(windows) { "solidcraft-cli.exe" } else { "solidcraft-cli" };
+    target.join("ci").join(exe)
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {

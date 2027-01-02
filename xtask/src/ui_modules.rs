@@ -92,15 +92,26 @@ fn toolkit_free(source: &str) -> Result<(), String> {
 }
 
 fn check_modules(dir: &Path) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            check_modules(&path)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            toolkit_free(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+    fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                collect(&path, out)?;
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
         }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files)?;
+    files.sort();
+    for res in crate::parallel::map(&files, |path| {
+        let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        toolkit_free(&source).map_err(|e| format!("{}: {e}", path.display()))
+    })? {
+        res?;
     }
     Ok(())
 }
@@ -200,16 +211,20 @@ fn check_owners(root: &Path, entries: &BTreeSet<&str>) -> Result<(), String> {
         let (file, name) = entry.split_once("::").ok_or_else(|| format!("{INVENTORY}: expected file.rs::function, got {entry}"))?;
         files.entry(file).or_default().push(name);
     }
-    for (file, owners) in files {
+    let work: Vec<(&str, Vec<&str>)> = files.into_iter().collect();
+    for res in crate::parallel::map(&work, |(file, owners)| {
         let source = fs::read_to_string(root.join(file)).map_err(|e| format!("{INVENTORY}: {file}: {e}"))?;
-        let parsed = syn::parse_file(&source).map_err(|e| format!("{file}: {e}"))?;
+        let parsed = crate::mesh_decisions::parse_non_test_file(&source).map_err(|e| format!("{file}: {e}"))?;
         let mut names = BTreeSet::new();
         functions(&parsed.items, &mut names);
         for owner in owners {
-            if !names.contains(owner) {
+            if !names.contains(*owner) {
                 return Err(format!("{INVENTORY}: remove retired surface {file}::{owner}"));
             }
         }
+        Ok(())
+    })? {
+        res?;
     }
     Ok(())
 }

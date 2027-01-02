@@ -329,6 +329,67 @@ pub fn manifest_deps(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// Reads a set of paths at `rev` in a single `git cat-file --batch` call instead of spawning one
+/// `git show` subprocess per file. Missing paths are omitted from the returned map.
+fn read_at_base_batch(root: &std::path::Path, rev: &str, paths: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut out_map = std::collections::HashMap::new();
+    if paths.is_empty() {
+        return Ok(out_map);
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("git cat-file: {e}"))?;
+    let stdin = child.stdin.take();
+    let out = std::thread::scope(|s| {
+        let writer = s.spawn(|| -> Result<(), String> {
+            if let Some(mut stdin) = stdin {
+                for p in paths {
+                    writeln!(stdin, "{rev}:{p}").map_err(|e| format!("git cat-file write: {e}"))?;
+                }
+            }
+            Ok(())
+        });
+        let out = child.wait_with_output().map_err(|e| format!("git cat-file: {e}"))?;
+        writer.join().map_err(|_| "git cat-file writer panicked".to_string())??;
+        Ok::<_, String>(out)
+    })?;
+    if !out.status.success() {
+        return Err(format!("git cat-file --batch failed for {rev}"));
+    }
+    let buf = out.stdout;
+    let mut pos = 0usize;
+    for p in paths {
+        let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = std::str::from_utf8(&buf[pos..pos + nl]).map_err(|e| format!("git cat-file: {e}"))?;
+        pos += nl + 1;
+        if header.ends_with(" missing") {
+            continue;
+        }
+        let Some(size) = header.split_whitespace().nth(2).and_then(|s| s.parse::<usize>().ok()) else {
+            return Err(format!("git cat-file: bad header `{header}`"));
+        };
+        if pos + size > buf.len() {
+            return Err(format!("git cat-file: truncated body for {p}"));
+        }
+        out_map.insert(p.clone(), String::from_utf8_lossy(&buf[pos..pos + size]).into_owned());
+        pos += size;
+        if buf.get(pos) == Some(&b'\n') {
+            pos += 1;
+        }
+    }
+    Ok(out_map)
+}
+
 /// What differs between `rev` and the working tree at `root` (commits since `rev`, uncommitted and
 /// untracked files): its Rust files, with their solidcore paths then (read from git) and now (from
 /// `all`, today's scan by crate), and its manifests.
@@ -338,7 +399,7 @@ pub fn touched(
     idents: &[String],
     all: &BTreeMap<String, Vec<crate::solidcore_paths::Site>>,
 ) -> Result<(Vec<Touched>, Vec<TouchedManifest>), String> {
-    use crate::solidcore_paths::{file_paths, is_scanned, owning_crate};
+    use crate::solidcore_paths::{file_paths, is_scanned, may_contain_ident_path, owning_crate};
     let diff = git(root, &["diff", "-M", "--name-status", "-z", "--no-ext-diff", rev, "--"]).ok_or_else(|| format!("git diff {rev} failed"))?;
     let untracked = git(root, &["ls-files", "-z", "--others", "--exclude-standard"]).unwrap_or_default();
     // (old path, new path) pairs.
@@ -356,47 +417,78 @@ pub fn touched(
     }
     pairs.extend(untracked.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| (None, Some(String::from_utf8_lossy(w).into_owned()))));
 
-    let mut head_by_file: BTreeMap<&str, Vec<crate::solidcore_paths::Site>> = BTreeMap::new();
-    for s in all.values().flatten() {
-        head_by_file.entry(s.file.as_str()).or_default().push(s.clone());
-    }
-    let at_base = |path: &str| git(root, &["show", &format!("{rev}:{path}")]).map(|b| String::from_utf8_lossy(&b).into_owned());
-    let mut files = Vec::new();
-    let mut manifests = Vec::new();
+    let is_manifest = |p: &Option<String>| p.as_deref().is_some_and(|p| p == "Cargo.toml" || p.ends_with("/Cargo.toml"));
+    let mut manifest_pairs: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut rs_pairs: Vec<(Option<String>, Option<String>, String)> = Vec::new();
+    let mut need_from_base: Vec<String> = Vec::new();
+    let mut seen_base = std::collections::HashSet::new();
     for (old, new) in pairs {
-        let is_manifest = |p: &Option<String>| p.as_deref().is_some_and(|p| p == "Cargo.toml" || p.ends_with("/Cargo.toml"));
         if is_manifest(&new) || is_manifest(&old) {
-            let at = new.as_deref().or(old.as_deref()).unwrap_or_default();
-            let krate = at.strip_suffix("Cargo.toml").unwrap_or(at).trim_end_matches('/');
-            let base = old.as_deref().filter(|_| is_manifest(&old)).and_then(at_base).map(|t| manifest_deps(&t)).unwrap_or_default();
-            let head = new
-                .as_deref()
-                .filter(|_| is_manifest(&new))
-                .and_then(|p| std::fs::read_to_string(root.join(p)).ok())
-                .map(|t| manifest_deps(&t))
-                .unwrap_or_default();
-            if base != head {
-                manifests.push(TouchedManifest { krate: if krate.is_empty() { ".".into() } else { krate.into() }, base, head });
+            if let Some(p) = old.as_ref().filter(|_| is_manifest(&old))
+                && seen_base.insert(p.clone())
+            {
+                need_from_base.push(p.clone());
             }
+            manifest_pairs.push((old, new));
             continue;
         }
         let old = old.filter(|p| is_scanned(p));
         let new = new.filter(|p| is_scanned(p));
         let Some(file) = new.clone().or_else(|| old.clone()) else { continue };
-        let base: Vec<String> = match old.as_deref().and_then(at_base) {
-            Some(text) if text.contains("solidcore") => {
-                file_paths(&text, idents, &[]).map_err(|e| format!("{file} at {rev}: {e}"))?.into_iter().map(|(_, p)| p).collect()
+        if let Some(p) = &old
+            && seen_base.insert(p.clone())
+        {
+            need_from_base.push(p.clone());
+        }
+        rs_pairs.push((old, new, file));
+    }
+
+    let base_texts = read_at_base_batch(root, rev, &need_from_base)?;
+    let mut manifests = Vec::new();
+    for (old, new) in manifest_pairs {
+        let at = new.as_deref().or(old.as_deref()).unwrap_or_default();
+        let krate = at.strip_suffix("Cargo.toml").unwrap_or(at).trim_end_matches('/');
+        let base = old.as_deref().filter(|_| is_manifest(&old)).and_then(|p| base_texts.get(p)).map(|t| manifest_deps(t)).unwrap_or_default();
+        let head = new
+            .as_deref()
+            .filter(|_| is_manifest(&new))
+            .and_then(|p| std::fs::read_to_string(root.join(p)).ok())
+            .map(|t| manifest_deps(&t))
+            .unwrap_or_default();
+        if base != head {
+            manifests.push(TouchedManifest { krate: if krate.is_empty() { ".".into() } else { krate.into() }, base, head });
+        }
+    }
+
+    let mut head_by_file: BTreeMap<&str, Vec<crate::solidcore_paths::Site>> = BTreeMap::new();
+    for s in all.values().flatten() {
+        head_by_file.entry(s.file.as_str()).or_default().push(s.clone());
+    }
+    let ident_bytes: std::collections::HashSet<&[u8]> = idents.iter().map(|s| s.as_bytes()).collect();
+    let scanned = crate::parallel::map(&rs_pairs, |(old, new, file)| {
+        let base: Vec<String> = match old.as_deref().and_then(|p| base_texts.get(p)) {
+            Some(text) if may_contain_ident_path(text, &ident_bytes) => {
+                file_paths(text, idents, &[]).map_err(|e| format!("{file} at {rev}: {e}"))?.into_iter().map(|(_, p)| p).collect()
             }
             _ => Vec::new(),
         };
         let head: Vec<crate::solidcore_paths::Site> = new.as_deref().and_then(|p| head_by_file.get(p)).cloned().unwrap_or_default();
-        let krate = owning_crate(root, &root.join(&file));
+        if base.is_empty() && head.is_empty() {
+            return Ok::<_, String>(None);
+        }
+        let krate = owning_crate(root, &root.join(file));
         let base: Vec<String> = base.into_iter().filter(|p| !is_boundary_path(&krate, p)).collect();
         let head: Vec<_> = head.into_iter().filter(|s| !is_boundary_path(&krate, &s.path)).collect();
         if base.is_empty() && head.is_empty() {
-            continue;
+            return Ok(None);
         }
-        files.push(Touched { krate, file, base, head });
+        Ok(Some(Touched { krate, file: file.clone(), base, head }))
+    })?;
+    let mut files = Vec::new();
+    for item in scanned {
+        if let Some(t) = item? {
+            files.push(t);
+        }
     }
     Ok((files, manifests))
 }

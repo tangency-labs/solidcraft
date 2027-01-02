@@ -82,14 +82,16 @@ pub struct Prepared {
     pub binaries_metadata: PathBuf,
 }
 
+/// Default nextest concurrency for this host: one test per CPU, capped by host RAM (~2 GiB per
+/// concurrent test process) so 16 GiB high-core laptops do not swap-thrash (#14100).
+pub(crate) fn default_threads() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    crate::test::memory_capped_test_threads(cpus, crate::test::host_memory_gib())
+}
+
 impl Prepared {
     pub fn command(&self) -> Command {
-        self.command_with_options(
-            std::env::var_os("NEXTEST_TEST_THREADS"),
-            std::env::var_os("ACTION_MATRIX_JOBS"),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-            heavy(),
-        )
+        self.command_with_options(std::env::var_os("NEXTEST_TEST_THREADS"), std::env::var_os("ACTION_MATRIX_JOBS"), default_threads(), heavy())
     }
 
     fn command_with_options(&self, threads: Option<OsString>, matrix_jobs: Option<OsString>, cpus: usize, heavy: bool) -> Command {
