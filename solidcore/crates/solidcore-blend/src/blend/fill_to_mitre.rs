@@ -28,6 +28,10 @@
 //! it runs square to the edge or away from the part, the ends of a block and of an overhanging one
 //! on it, the round ends on one of them alone, extended.
 //!
+//! An opening in a wall or a flat of the corner, where the round runs down onto the flats, can
+//! keep it from its end on both: [`openings_at_ends`] lays out where that is, for the application
+//! to tell a round that failed there.
+//!
 //! Everything is read from the planes and the edges' ends; no earlier feature is looked up.
 
 use crate::blend::fill_past_flat::{across, meet, normal_on, of_face_first, others_at, Flat};
@@ -274,14 +278,93 @@ pub fn plan(
     each: &[f64],
 ) -> Result<Vec<FillToMitre>> {
     let mut found = Vec::new();
+    for_each_end(k, b, edges, each, |k, b, i, end, tol| {
+        let [w0, w1] = end.walls;
+        for (own, other) in [(w1, w0), (w0, w1)] {
+            if let Some(p) = piece(end.section, own, other, tol) {
+                found.push(FillToMitre {
+                    edge: i,
+                    rims: rims(k, b, end.e, end.feet)?,
+                    ..p
+                });
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Where the round of one of the edges at an end on two flats runs down onto them, and the
+/// openings in the corner's walls and flats there ([`openings_at_ends`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpeningsAtEnd {
+    /// Which of the edges the round is of, by its place among them.
+    pub edge: usize,
+    /// The round's section at the end, swept along the edge over the heights at which the two
+    /// flats lie under it.
+    pub zone: Prism,
+    /// The rims of the openings in the corner's walls and flats, as [`FillToMitre::rims`].
+    pub rims: Vec<Vec<Point3>>,
+}
+
+/// The ends of the rounds of `edges`, of the radii `each`, on two flats whose corner has openings
+/// in its walls or flats: where each round runs down onto the flats, and those openings' rims.
+/// Asked of a round that failed, where it may have run into one of them; empty where there is
+/// none.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and evaluations; a cancel.
+pub fn openings_at_ends(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Vec<OpeningsAtEnd>> {
+    let mut found = Vec::new();
+    for_each_end(k, b, edges, each, |k, b, i, end, tol| {
+        let rims = rims(k, b, end.e, end.feet)?;
+        if let (false, Some(zone)) = (rims.is_empty(), zone(end.section, end.walls, tol)) {
+            found.push(OpeningsAtEnd {
+                edge: i,
+                zone,
+                rims,
+            });
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// A round's end on two flats.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    /// The edge the round is of.
+    e: EdgeId,
+    /// The round's section there.
+    section: Section,
+    /// The corner's walls with the flats their feet run onto, in the order of the wedge's faces.
+    walls: [Wall; 2],
+    /// Their feet, in the same order.
+    feet: [Foot; 2],
+}
+
+/// `f` of each end on two flats of the rounds of `edges`, of the radii `each`, in their order:
+/// with the place of its edge among them and the part's tolerance.
+fn for_each_end(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    mut f: impl FnMut(&mut Kernel, &mut Brep, usize, End, f64) -> Result<()>,
+) -> Result<()> {
     if edges.len() != each.len() || !may_apply(b, edges)? {
-        return Ok(found);
+        return Ok(());
     }
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
         .length();
     if !(size > 0.0 && size.is_finite()) {
-        return Ok(found);
+        return Ok(());
     }
     let tol = (size * 1e-9).max(1e-9);
     for (i, (&e, &radius)) in edges.iter().zip(each).enumerate() {
@@ -300,14 +383,12 @@ pub fn plan(
             let Some(w) = flat_wedge(k, b, e, tol)?.filter(|w| w.concave) else {
                 continue;
             };
-            let before = found.len();
-            pieces(k, b, &w, v, feet, e, radius, tol, &mut found)?;
-            for fill in found.iter_mut().skip(before) {
-                fill.edge = i;
+            if let Some(found) = end_on(k, b, &w, v, feet, radius, tol)? {
+                f(k, b, i, found, tol)?;
             }
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 /// How far along `out` from the plane square to it through the edge's end the flat `f` lies
@@ -316,19 +397,17 @@ fn reach(f: Flat, out: Vec3, p: Point3) -> f64 {
     f.normal.dot(f.at - p) / f.normal.dot(out)
 }
 
-/// The pieces at the end `v` of `w`'s edge, whose corner is `feet`, added to `found`.
-#[allow(clippy::too_many_arguments)]
-fn pieces(
+/// The round's end at `v`, an end of `w`'s edge, whose corner is `feet`. `None` where the round
+/// does not leave each wall within its foot's edge, or a flat does not face away along the edge.
+fn end_on(
     k: &mut Kernel,
     b: &mut Brep,
     w: &StraightWedge,
     v: VertexId,
     feet: [Foot; 2],
-    e: EdgeId,
     radius: f64,
     tol: f64,
-    found: &mut Vec<FillToMitre>,
-) -> Result<()> {
+) -> Result<Option<End>> {
     let [start, _] = w.vertices;
     let (at, out) = if v == start {
         (w.start, -w.along)
@@ -351,24 +430,24 @@ fn pieces(
     if !(leaves > tol && leaves.is_finite())
         || (centre - at - i1 * leaves - n1 * radius).length() > tol
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut flats = Vec::new();
     let mut ends = Vec::new();
     for (foot, into) in feet.iter().zip(w.into) {
         let Some(on) = flat_wedge(k, b, foot.edge, tol)? else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(normal) = normal_on(&on, foot.flat) else {
-            return Ok(());
+            return Ok(None);
         };
         if normal.dot(out) <= CORNER {
-            return Ok(());
+            return Ok(None);
         }
         // the round leaves the wall within that edge
         let [from, to] = [on.start, on.end].map(|p| (p - at).dot(into));
         if leaves <= from.min(to) + tol || leaves >= from.max(to) - tol {
-            return Ok(());
+            return Ok(None);
         }
         ends.push(from.max(to) - tol);
         flats.push(Flat {
@@ -377,7 +456,7 @@ fn pieces(
         });
     }
     let ([e0, e1], [end0, end1]) = (&*flats, &*ends) else {
-        return Ok(());
+        return Ok(None);
     };
     let walls = [
         Wall {
@@ -393,7 +472,6 @@ fn pieces(
             end: *end1,
         },
     ];
-    let [w0, w1] = walls;
     let section = Section {
         at,
         out,
@@ -401,15 +479,62 @@ fn pieces(
         radius,
         leaves,
     };
-    for (own, other) in [(w1, w0), (w0, w1)] {
-        if let Some(p) = piece(section, own, other, tol) {
-            found.push(FillToMitre {
-                rims: rims(k, b, e, feet)?,
-                ..p
-            });
-        }
+    Ok(Some(End {
+        e: w.edge,
+        section,
+        walls,
+        feet,
+    }))
+}
+
+/// The round's section at an end, swept along the edge over the heights at which the flats of
+/// `walls` lie under it: where it runs down onto them. The section lies within the triangle of
+/// the edge's end and the two points where the round leaves the walls, so each flat, a plane,
+/// lies under it between its heights over those three points. `None` where all those heights
+/// are one.
+fn zone(section: Section, walls: [Wall; 2], tol: f64) -> Option<Prism> {
+    let Section {
+        at,
+        out,
+        centre,
+        radius,
+        leaves,
+    } = section;
+    let [w0, w1] = walls;
+    let [at0, at1] = [w0, w1].map(|w| at + w.into * leaves);
+    let levels = [at, at0, at1].map(|p| [reach(w0.flat, out, p), reach(w1.flat, out, p)]);
+    let (low, high) = levels
+        .iter()
+        .flatten()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &x| {
+            (l.min(x), h.max(x))
+        });
+    let height = high - low;
+    let (from, to) = (at0 - centre, at1 - centre);
+    let turn = from.cross(to);
+    let length = turn.length();
+    if !(height > tol && height.is_finite() && length > 0.0 && length.is_finite()) {
+        return None;
     }
-    Ok(())
+    let lift = out * low;
+    let mut profile = vec![Stroke::Arc {
+        centre: centre + lift,
+        axis: turn * (1.0 / length),
+        reference: from * (1.0 / radius),
+        radius,
+        angle: det::atan2(length, from.dot(to)),
+    }];
+    for (p, q) in [(at1, at), (at, at0)] {
+        profile.push(Stroke::Line {
+            start: p + lift,
+            end: q + lift,
+        });
+    }
+    Some(Prism {
+        profile,
+        direction: out,
+        distance: height,
+    })
 }
 
 /// The round's section at the edge's end `at`, seen along `out`, the edge's direction there.
