@@ -199,52 +199,58 @@ fn plate_with_leaning_block(length: f64, height: f64, wall: f64) -> Body {
             })
             .collect();
         let away = extrude(&sides, along, 2.0 * far, 0.0, DraftCorner::default(), true).unwrap();
-        part = boolean(part, away, BooleanOp::Difference).unwrap().unwrap();
+        part = boolean(part, away, BooleanOp::Subtract).unwrap().unwrap();
     }
     boolean(plate, part, BooleanOp::Union).unwrap().unwrap()
 }
 
-/// What a round of 6 takes off the plate's lower edge, `length` long: its section, less what of it
+/// What a blend of 6 takes off the plate's lower edge, `length` long: its section, less what of it
 /// lies over the `wall` where the block stands out, from x = 0 on.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn lower_round(length: f64, wall: f64) -> f64 {
+fn lower_band(kind: Blend, length: f64, wall: f64) -> f64 {
     let r = 6.0_f64;
-    let section = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
-    // over the wall the round stands h below its top: the strip between the face and the arc
+    // over the wall the blend stands h up: the strip between the face and the blend there
     let h = (r - wall).max(0.0);
-    let strip = r * h - 0.5 * (h * (r * r - h * h).sqrt() + r * r * det::asin(h / r));
+    let (section, strip) = match kind {
+        Blend::Chamfer => (r * r / 2.0, h * h / 2.0),
+        _ => (
+            r * r * (1.0 - std::f64::consts::FRAC_PI_4),
+            r * h - 0.5 * (h * (r * r - h * h).sqrt() + r * r * det::asin(h / r)),
+        ),
+    };
     length * section - (length - 60.0) * strip
 }
 
-/// One round on a plate's upper edge, which ends at a block with a leaning end, and on its lower
-/// edge, which runs on under the block (#46312): the block's material stays out of the lower round.
-/// It is carried on three sizes deep, so a plate of 20 had it in the lower round and one of 30 not.
+/// One round or chamfer on a plate's upper edge, which ends at a block with a leaning end, and on its
+/// lower edge, which runs on under the block (#46312): the block's material stays out of the lower
+/// one. It is carried on three sizes deep, so a plate of 20 had it there and one of 30 not.
 #[test]
 fn a_leaning_block_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
     all_fixes();
     let mut wrong = Vec::new();
-    for (length, height, wall) in [
-        (120.0, 20.0, 5.0),
-        (120.0, 20.0, 3.0),
-        (200.0, 20.0, 5.0),
-        (120.0, 30.0, 5.0),
-    ] {
-        let what = format!("length {length}, height {height}, wall {wall}");
-        let part = || plate_with_leaning_block(length, height, wall);
-        let off = |at: &[[f64; 3]]| {
-            let part = part();
-            let before = volume(&part);
-            let picks: Vec<usize> = at.iter().map(|&p| edge_at(&part, p)).collect();
-            blend(&part, Blend::Round, &picks, &[6.0], &[], Corners::Filled)
-                .map(|_| before - volume(&part))
-        };
-        let (upper, lower) = ([-55.0, 0.0, 0.0], [-55.0, 0.0, -height]);
-        // the upper round ends on the leaning walls: no closed form, so what it takes alone
-        let want = off(&[upper]).unwrap() + lower_round(length, wall);
-        for picks in [[upper, lower], [lower, upper]] {
-            match off(&picks) {
-                Ok(off) if (off - want).abs() < 1e-3 => {}
-                other => wrong.push(format!("{what}: {other:?}, not {want}")),
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (length, height, wall) in [
+            (120.0, 20.0, 5.0),
+            (120.0, 20.0, 3.0),
+            (200.0, 20.0, 5.0),
+            (120.0, 30.0, 5.0),
+        ] {
+            let what = format!("{kind:?}, length {length}, height {height}, wall {wall}");
+            let off = |at: &[[f64; 3]]| {
+                let part = plate_with_leaning_block(length, height, wall);
+                let before = volume(&part);
+                let picks: Vec<usize> = at.iter().map(|&p| edge_at(&part, p)).collect();
+                blend(&part, kind, &picks, &[6.0], &[], Corners::Filled)
+                    .map(|_| before - volume(&part))
+            };
+            let (upper, lower) = ([-55.0, 0.0, 0.0], [-55.0, 0.0, -height]);
+            // the upper one ends on the leaning walls: no closed form, so what it takes alone
+            let want = off(&[upper]).unwrap() + lower_band(kind, length, wall);
+            for picks in [[upper, lower], [lower, upper]] {
+                match off(&picks) {
+                    Ok(off) if (off - want).abs() < 1e-3 => {}
+                    other => wrong.push(format!("{what}: {other:?}, not {want}")),
+                }
             }
         }
     }
