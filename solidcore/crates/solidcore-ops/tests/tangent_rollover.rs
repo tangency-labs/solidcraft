@@ -7288,10 +7288,12 @@ fn a_low_round_boss_on_a_revolved_disc_rolls_on_its_rim() {
 /// Integrate its squared radius minus (10-t/4)^2 over [0,1].
 #[test]
 fn a_low_conical_boss_rolls_on_its_sharp_rim() {
+    use solidcore_ops::make_cone;
+
     fixes();
     let body = boolean(
         make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap(),
-        solidcore_ops::make_cone([30.0, 20.0, 20.0], 10.0, 9.75, 1.0).unwrap(),
+        make_cone([30.0, 20.0, 20.0], 10.0, 9.75, 1.0).unwrap(),
         BooleanOp::Union,
     )
     .unwrap()
