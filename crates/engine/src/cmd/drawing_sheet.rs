@@ -3,19 +3,19 @@
 //! its name.
 //!
 //! A new sheet takes the paper, border, title block, resolution and scale of the sheet it follows, so a
-//! drawing's sheets match unless told otherwise. Changing a sheet's paper regrows its border and zones,
+//! drawing's sheets match unless told otherwise, and the general tolerances and document type typed over
+//! that block. Changing a sheet's paper regrows its border and zones,
 //! which nothing on it is saved against, and moves nothing (S5): the answer lists the sheet's views
 //! whose boundary the new paper leaves outside its drawing space. Changing its scale redraws the views
 //! that follow it, each about its place, and lists the same; taking the scale away leaves each view the
 //! size it was, with the scale as its own. A sheet with anything on it is
 //! deleted only with what is on it, when asked, in the same undo step.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Deserialize as _;
 use serde_json::Value;
-use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent};
+use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent, template};
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::PaperText;
 use solidcraft_geom::drawing_sheet::{Margins, Orientation, SheetSize};
@@ -44,7 +44,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
              orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; line_weights?: {layer: width or null}, its own over the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
-             component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
+             component: id (0 the design)}; excluded?: {count?, print?} (neither unless given); title_block_overrides?: {cell: text} (unless given, only the general tolerances and document type typed over the sheet it follows) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
     CommandSpec::new("drawing.sheet.set", "Sheet Settings", crate::checked!("drawing.sheet.set", set)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -261,7 +261,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             name: free,
             documents: None,
             excluded: Excluded::default(),
-            title_block_overrides: BTreeMap::new(),
+            title_block_overrides: template::texts_for_every_sheet(model),
             saved_zones: false,
             ..(**model).clone()
         };

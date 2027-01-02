@@ -241,7 +241,8 @@ pub struct SheetSettings {
     /// `identification_number`, `document_status`, `revision` and `department`):
     /// `{cell: text}`, merged into the ones it has, a text also as the `{"message": id}` `drawing.inspect` gives for a built-in template's
     /// words; `null` for a cell drops its override, `null` for all of them drops them all. The values
-    /// are still worked out, and `drawing.inspect` shows them beside.
+    /// are still worked out, and `drawing.inspect` shows them beside. A new sheet starts with the general
+    /// tolerances and document type given over the block of the sheet it follows.
     #[serde(default, deserialize_with = "overrides", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block_overrides: Option<Value>,

@@ -72,6 +72,14 @@ pub const PART_TYPE: &str = "drawing.paper.template.part_type";
 pub const ASSEMBLY_TYPE: &str = "drawing.paper.template.assembly_type";
 const TYPE_CELL: &str = "document_type";
 
+/// The texts given over `sheet`'s title block that hold for the whole drawing, which a sheet added
+/// after it takes too: the general tolerances and the document type (#46689). The others, such as
+/// its title, are the sheet's own.
+pub fn texts_for_every_sheet(sheet: &super::Sheet) -> BTreeMap<String, PaperText> {
+    let given = |cell: &str| Some((cell.to_string(), sheet.title_block_overrides.get(cell)?.clone()));
+    [TOLERANCES_CELL, TYPE_CELL].into_iter().filter_map(given).collect()
+}
+
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for
 /// an assembly.
 pub fn default_for(assembly: bool) -> &'static str {
