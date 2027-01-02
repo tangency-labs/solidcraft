@@ -7837,6 +7837,87 @@ fn a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it() 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// As [`a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it`], of the inside
+/// corner between two walls at the angle `phi`, whose top rises beside one of them: the chamfer or
+/// round fills on up to that face too. What it adds is what the same blend adds before the top is
+/// sloped, and the closed form.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+#[test]
+fn a_blend_of_an_inside_corner_fills_on_up_a_face_that_rises_within_it() {
+    all_fixes();
+    let corner = |phi: f64| {
+        let far = (12.0 * det::cos(phi), 12.0 * det::sin(phi));
+        let round_it = [(-12.0, 12.0), (-12.0, -12.0), (12.0, -12.0), (12.0, 0.0)];
+        prism(&[[(0.0, 0.0), far].as_slice(), &round_it].concat(), 60.0)
+    };
+    let mut wrong = Vec::new();
+    for (kind, degrees, leg, low, high, off) in [
+        (
+            Blend::Round,
+            55.6,
+            2.165,
+            [-0.354, 0.825],
+            [0.587, -0.251],
+            0.055,
+        ),
+        (
+            Blend::Round,
+            90.0,
+            2.962,
+            [-0.563, 0.204],
+            [0.109, 0.134],
+            0.036,
+        ),
+        (
+            Blend::Chamfer,
+            90.0,
+            1.899,
+            [-0.792, 0.72],
+            [0.01, 0.039],
+            0.579,
+        ),
+        // level at the corner
+        (
+            Blend::Chamfer,
+            61.9,
+            2.825,
+            [0.07, -0.219],
+            [0.0, 0.0],
+            0.042,
+        ),
+    ] {
+        let phi = f64::to_radians(degrees);
+        let size = if kind == Blend::Round {
+            leg * det::tan(phi / 2.0)
+        } else {
+            leg
+        };
+        let case = format!("{kind:?} {size}, {degrees} degrees, {low:?} {high:?} {off}");
+        let first = corner(phi);
+        let e = edge_at(&first, [0.0, 0.0, 30.0]);
+        blend(&first, kind, &[e], &[size], &[], Corners::Filled).unwrap();
+        let first = sloped(first, low, high, off).volume(1e-11).unwrap();
+        let b = sloped(corner(phi), low, high, off);
+        let before = b.volume(1e-11).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 20.0]);
+        if let Err(e) = blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
+            wrong.push(format!("{case}: refused, {e:?}"));
+            continue;
+        }
+        let valid = b.check(CheckLevel::All).unwrap().is_valid();
+        let after = b.volume(1e-11).unwrap();
+        let want = taken_off(phi, leg, kind == Blend::Chamfer, low, high, off);
+        if !valid || (after - first).abs() > 1e-6 || (after - before - want).abs() > 1e-6 {
+            wrong.push(format!(
+                "{case}: added {}, made first {}, closed form {want}, valid {valid}",
+                after - before,
+                first - before,
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A hole through the arm's side under the slope, within the round's width (#41953): the fill
 /// would close it, so the round ends on the level top as before.
 #[test]

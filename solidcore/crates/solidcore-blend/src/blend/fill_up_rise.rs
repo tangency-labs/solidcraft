@@ -120,6 +120,36 @@ pub struct FillUpRise {
     pub on_blend: Point3,
 }
 
+/// The share of a piece's volume under which what a body holds of it is nothing but the joins'
+/// tolerance.
+const LEFTOVER: f64 = 1e-7;
+
+/// Whether `left`, the volume a body still holds of a piece of volume `whole`, is more than the
+/// joins' tolerance leaves.
+pub fn anything_left(left: f64, whole: f64) -> bool {
+    left > LEFTOVER * whole
+}
+
+impl FillUpRise {
+    /// The section of a block that a round between flat faces is made on to have the piece's own:
+    /// the corner and, round it, one and a half times as far as each contact.
+    pub fn block(&self) -> [Point3; 4] {
+        let [corner, one, two] = self.section;
+        let (a, b) = ((one - corner) * 1.5, (two - corner) * 1.5);
+        [corner, corner + a, corner + a + b, corner + b]
+    }
+
+    /// The ends of that block's edge at the corner, and how near to them an edge of it ends that is
+    /// that one.
+    pub fn block_edge(&self) -> ([Point3; 2], f64) {
+        let [corner, ..] = self.section;
+        (
+            [corner, corner + self.along * self.length],
+            1e-6 * self.length,
+        )
+    }
+}
+
 /// How a section runs between its contacts.
 #[derive(Debug, Clone, Copy)]
 enum Shape {

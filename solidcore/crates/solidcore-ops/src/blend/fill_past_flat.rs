@@ -65,10 +65,6 @@ impl Lack {
     }
 }
 
-/// The share of a piece's volume under which what a body holds of it is nothing but the joins'
-/// tolerance.
-const LEFTOVER: f64 = 1e-7;
-
 fn a3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
@@ -90,16 +86,14 @@ fn under_rise(f: &FillUpRise, wedge: [Vec3; 3]) -> Result<Option<Body>> {
     };
     let blend = match f.curve {
         SectionCurve::Smooth(size) => {
-            // what the round takes off a block as wide as its contacts are far, and half as much on
-            let (a, b) = ((one - corner) * 1.5, (two - corner) * 1.5);
-            let sides = [corner, corner + a, corner + a + b, corner + b];
+            // what the round takes off a block wider than its contacts are far
+            let sides = f.block();
             let next = sides.iter().cycle().skip(1);
             let sides: Vec<Curve> = sides.iter().zip(next).map(|(&p, &q)| line(p, q)).collect();
             let block = prism(&sides, f.along, f.length)?;
             let rounded = block.copy()?;
             let edge = read_body("blend_fill_past_flat", &rounded, |_, b| {
-                let ends = [corner, corner + f.along * f.length];
-                let near = 1e-6 * f.length;
+                let (ends, near) = f.block_edge();
                 let edge = edge_between(b, ends, near)?;
                 Ok(edge.and_then(|e| b.edge_list().iter().position(|&o| o == e)))
             })?;
@@ -390,7 +384,7 @@ fn cut_below(
     };
     let left = crate::boolean::boolean(cut.copy()?, under_end.copy()?, BooleanOp::Intersect)?;
     match left {
-        Some(left) if left.volume(1e-6)? > LEFTOVER * under_end.volume(1e-6)? => {
+        Some(left) if up_rise::anything_left(left.volume(1e-6)?, under_end.volume(1e-6)?) => {
             with_piece(&cut, fill, under_end, BooleanOp::Subtract, options)
         }
         _ => Ok(Some(cut)),
