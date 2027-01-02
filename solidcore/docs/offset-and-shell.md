@@ -1532,12 +1532,11 @@ test still handles individual rounds at r ≤ t.
 
 Where a face around the rounds does not extend exactly (a curved top over an upright round), all
 of them stay on the cavity's source. So does a round that turns further than that bound (at an
-acute corner), and a closed shell takes none off (`corners_left`). The offset then makes the
-inside round or drops it: near r − t = 2 tolerances its ends merge and the corner is sharp, at 5 it
-is built. So the finished body decides what is said. `InsideCorners::sharp_in` reads the cylinders
-and tori among its faces and names each such round whose inside surface (the same axis or circle,
-radius r − t) is none of them (`same_surface`). It changes no body and refuses none: a surface that
-cannot be read is not named
+acute corner), and a closed shell takes none off. The offset then makes the inside round, or drops
+it where its ends merge. So the finished body decides what is said (`InsideCorners`): such a round
+is named where the two faces beside it, moved in by t, meet in an edge near it. An inside round that
+was built lies between them, and where the wall fills the corner neither is there. This changes no
+body and refuses none: a corner whose faces cannot be read is not named
 (`a_shell_names_a_round_the_offset_drops_under_a_curved_top`,
 `a_closed_shell_names_a_round_the_offset_drops`, `solidcore-ops/src/offset/tests.rs`).
 

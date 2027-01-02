@@ -2261,7 +2261,7 @@ impl OffsetExecutive {
                 {
                     shell = again;
                     // that cavity is made without taking a round off
-                    corners = InsideCorners::default();
+                    corners = InsideCorners::left_on(kernel, source, faces, radius, &[])?;
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -7462,6 +7462,8 @@ fn run_shell_offset_closing(
         } else {
             attributes::write_back_attributes(&mut attributed, key_of, notifications.attributes)?;
         }
+        // those of the cavities made first here, which take no round off
+        corners = InsideCorners::left_on(kernel, &attributed, faces, t, &[])?;
         // (not upstream, solidcore#3454) an edge whose inset passes the opening's plane:
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
