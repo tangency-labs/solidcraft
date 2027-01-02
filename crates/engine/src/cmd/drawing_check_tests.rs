@@ -2066,11 +2066,16 @@ fn threaded_rod() -> (Session, [Value; 2], Value) {
         run(&mut s, "config.row", json!({"name": name, "values": {"l": length}}));
     }
     run(&mut s, "config.row", json!({"name": "Blank", "values": {"suppress:Thread1": true}}));
+    drawn_twice(s, "Same")
+}
+
+/// A drawing of `s`, open, with `Default` active, a parts list and two views of `shows`. The two views and the sheet.
+fn drawn_twice(mut s: Session, shows: &str) -> (Session, [Value; 2], Value) {
     run(&mut s, "config.activate", json!({"row": "Default"}));
     let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
     run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
     let views = [100.0, 200.0].map(|x| {
-        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "Same"});
+        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": shows});
         run(&mut s, "drawing.view.base", base)["view"].clone()
     });
     (s, views, sheet)
@@ -2177,26 +2182,52 @@ fn a_thread_only_another_configuration_has_is_told_of_with_thread_symbols() {
     assert_eq!(copies, 1);
 }
 
-/// A parts list that picks its rows by their mass has others with the threads uncut, so it isn't
-/// compared with a configuration shown only with thread symbols (#43638): `Same` has the same row, whether
-/// the filter is for the mass with the threads cut or for the one without. Beside a view with them cut it is.
+/// A parts list that picks its rows by their mass is told of a quantity that is different in another configuration
+/// shown only with thread symbols (#43638): of two threaded bolts `One` has one, and the filter lets the bolt
+/// through with its thread cut and without.
 #[test]
-fn a_list_filtered_by_mass_is_not_compared_with_another_configuration_with_thread_symbols() {
-    let (mut s, views, sheet) = threaded_rod();
+fn a_quantity_in_a_list_filtered_by_mass_is_told_of_another_configuration_with_thread_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [100, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "config.configure", json!({"occurrences": [second]}));
+    let suppressed = format!("suppress_occurrence:{second}");
+    run(&mut s, "config.row", json!({"name": "One", "values": {&suppressed: true}}));
+    let (mut s, views, sheet) = drawn_twice(s, "One");
+    show(&mut s, &views, "One", [true, true]);
+    filter_by_mass(&mut s, "0.");
+    let ([_, list], _) = others_on(&s, &sheet);
+    let list = list.unwrap();
+    assert!(list.starts_with("its quantity in row 1 is \"2\", ") && list.contains("where it is \"1\""), "{list}");
+}
+
+/// The rows of the drawing's parts list, only those whose mass has `mass` in its text.
+fn filter_by_mass(s: &mut Session, mass: &str) {
     let list = ids::encode(s.drawing("test").unwrap().tables.iter().next().unwrap().id);
-    let filter = |s: &mut Session, mass: &str| {
-        let filter = json!({"text": [{"column": "mass", "contains": mass}]});
-        run(s, "drawing.table.edit", json!({"table": list, "set": {"filter": filter}}));
-    };
+    let filter = json!({"text": [{"column": "mass", "contains": mass}]});
+    run(s, "drawing.table.edit", json!({"table": list, "set": {"filter": filter}}));
+}
+
+/// A parts list that picks its rows by their mass would have others with the threads uncut, so beside a
+/// configuration shown only with thread symbols it isn't told to lack a row, or to have one that configuration
+/// hasn't (#43638): `Same` has the same row, whether the filter is for the mass with the threads cut or for the
+/// one without. A mass is told to be different as in any list. Beside a view with them cut the rows are compared.
+#[test]
+fn a_list_filtered_by_mass_lacks_no_row_of_another_configuration_with_thread_symbols() {
+    let (mut s, views, sheet) = threaded_rod();
     show(&mut s, &views, "Same", [true, true]);
     for mass in ["0.54", "0.61"] {
-        filter(&mut s, mass);
+        filter_by_mass(&mut s, mass);
         assert_eq!(others_on(&s, &sheet).0, [None, None], "the rows of {mass} kg");
     }
-    filter(&mut s, "0.54");
+    filter_by_mass(&mut s, "0.54");
     show(&mut s, &views, "Long", [true, true]);
-    let ([block, list], _) = others_on(&s, &sheet);
-    assert!(block.is_some_and(|why| why.contains("where it is different")) && list.is_none(), "{list:?}");
+    let (told, _) = others_on(&s, &sheet);
+    assert!(told.iter().all(|why| why.as_ref().is_some_and(|why| why.contains("where it is different"))), "{told:?}");
     show(&mut s, &views, "Long", [true, false]);
     let ([_, list], _) = others_on(&s, &sheet);
     assert!(list.as_ref().is_some_and(|why| why.contains("where the list has no such row")), "{list:?}");
