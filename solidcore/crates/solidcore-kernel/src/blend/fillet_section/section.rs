@@ -1403,8 +1403,9 @@ impl NetForm {
 }
 
 /// What [`GnSectionFsg::certify`] gives: the stations, the largest bound, the number of spans, the
-/// span certifications made and spans halved, and whether every span was proved with room.
-type CertifiedSpans = (Vec<GnStation>, f64, usize, [usize; 2], bool);
+/// span certifications made and spans halved, and each span's bound where it was proved with room
+/// ([`with_room`]).
+type CertifiedSpans = (Vec<GnStation>, f64, usize, [usize; 2], Vec<Option<f64>>);
 
 impl GnSectionFsg {
     /// `SmGnSectionFSG(lOrder, dThumbweight)`.
@@ -2126,7 +2127,7 @@ impl GnSectionFsg {
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
-        self.proved_with_room = with_room;
+        self.proved_with_room = with_room.iter().all(Option::is_some);
         self.halvings = halvings;
         let ss: Vec<f64> = stations.iter().map(|st| st.s).collect();
 
@@ -2388,6 +2389,10 @@ impl GnSectionFsg {
             blend.mark_uncertified();
         }
         blend.def.proved_with_room = self.proved_with_room && !blend.is_uncertified();
+        // so a reader whose net is a rounding off this one proves only the others again (#11848)
+        if !blend.is_uncertified() {
+            super::recertify::remember_spans(k, &blend, &ss, &with_room);
+        }
         Ok(Some((Surface::from(blend), new_center)))
     }
 
@@ -2825,8 +2830,8 @@ impl GnSectionFsg {
         let coarse_first = any_defs && bounds.len() <= GN_COARSE_SPANS;
         // (the first of them may be a coarse one, which does not count)
         let most_stalled = MAX_STALLED_HALVINGS + u32::from(coarse_first);
-        // whether every span certified so far was with room ([`with_room`]): no sample is
-        let mut room = !uncertified;
+        // whether each span was certified with room ([`with_room`]): no sample is
+        let mut room: Vec<bool> = vec![false; bounds.len()];
         let budget = bounds
             .len()
             .saturating_mul(GN_HALVINGS_PER_SPAN)
@@ -3021,7 +3026,9 @@ impl GnSectionFsg {
                     }
                     let within = *bj <= target;
                     if within {
-                        room &= with_room(reads, reuse.kept.as_ref());
+                        if let Some(room) = room.get_mut(j) {
+                            *room = with_room(reads, reuse.kept.as_ref());
+                        }
                     }
                     *lj = if within {
                         None
@@ -3078,8 +3085,11 @@ impl GnSectionFsg {
             let mut next_levels: Vec<Option<Arc<CertifiedLevel>>> = Vec::new();
             let mut next_parents: Vec<Option<f64>> = Vec::new();
             let mut next_stalled: Vec<u32> = Vec::new();
-            for (((pair, &bj), lj), &uj) in
-                stations.windows(2).zip(&bounds).zip(&levels).zip(&stalled)
+            let mut next_room: Vec<bool> = Vec::new();
+            for ((((pair, &bj), lj), &uj), &room) in (stations.windows(2).zip(&bounds))
+                .zip(&levels)
+                .zip(&stalled)
+                .zip(&room)
             {
                 k.check_cancelled(OP_CERTIFY)?;
                 let [a, b] = pair else { continue };
@@ -3089,6 +3099,7 @@ impl GnSectionFsg {
                     next_levels.push(None);
                     next_parents.push(None);
                     next_stalled.push(0);
+                    next_room.push(room);
                     continue;
                 }
                 let mid = 0.5 * (a.s + b.s);
@@ -3119,6 +3130,7 @@ impl GnSectionFsg {
                 next_parents.push(Some(bj));
                 next_stalled.push(uj);
                 next_stalled.push(uj);
+                next_room.extend([false; 2]);
             }
             if let Some(last) = stations.last() {
                 next.push(*last);
@@ -3128,6 +3140,7 @@ impl GnSectionFsg {
             levels = next_levels;
             parents = next_parents;
             stalled = next_stalled;
+            room = next_room;
             rounds = rounds.saturating_add(1);
         }
         let mut bound = 0.0_f64;
@@ -3138,16 +3151,18 @@ impl GnSectionFsg {
         let spans = bounds.len();
         // a crossing the search left beside its line is inside a span, which a reader's proof can
         // refuse: that is not proved with room, so the reader of its record proves it itself
-        let crossed = stations
-            .iter()
-            .zip(stations.iter().skip(1))
-            .any(|(a, b)| super::recertify::crosses_a_knot_line(face_n, a, b));
+        let with_room = (stations.iter().zip(stations.iter().skip(1)))
+            .zip(bounds.iter().zip(&room))
+            .map(|((a, b), (&bound, &room))| {
+                (room && !super::recertify::crosses_a_knot_line(face_n, a, b)).then_some(bound)
+            })
+            .collect();
         Ok((
             stations,
             bound,
             spans,
             [certifications, halvings],
-            room && !crossed,
+            with_room,
         ))
     }
 

@@ -188,7 +188,7 @@ impl PartsList {
             // In one of the row it is listed under, as a list reads; `count` has them all.
             let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
-                Quantity::Pieces(n) => Some(n.to_string()),
+                Quantity::Pieces(n) => Some(pieces_text(n)),
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
                 Quantity::Unknown(_) => None,
             };
@@ -205,6 +205,12 @@ impl PartsList {
         }
         rows
     }
+}
+
+/// A number of pieces as a list prints it: to twelve significant digits, which leave out the
+/// rounding noise of an expression such as `0.1 + 0.2` and keep a small quantity apart from 0 (#46072).
+fn pieces_text(n: f64) -> String {
+    format!("{n:.11e}").parse().unwrap_or(n).to_string()
 }
 
 /// The row of one kind of press-in hardware, called `shown` and its sizes with `marker`: its key is

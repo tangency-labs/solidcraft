@@ -699,16 +699,17 @@ pub(super) fn copy_text(text: &str, work: &mut usize) -> Result<String> {
     Ok(copied)
 }
 /// MTEXT's formatting codes (`{\fArial;Hi}`) are read as the text they format, not put into
-/// the sketch text literally.
+/// the sketch text literally. TEXT's character codes (`%%d`, `\U+00F6`) are read as the characters.
 fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     visit(work, text.len())?;
-    if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
-        return Ok(decoded);
+    let decoded = if mtext { super::text_value::mtext_or_raw(text) } else { super::text_value::text_or_raw(text) };
+    match decoded {
+        Some(decoded) => Ok(decoded),
+        None => sketch_text(text, !mtext),
     }
-    sketch_text(text, !mtext)
 }
 
-// Sketch TEXT preserves other formatting codes. Consume a literal percent escape in full so its
+// A TEXT that can't be decoded preserves its other codes. Consume a literal percent escape in full so its
 // tail cannot start %%c. A malformed MTEXT keeps its previous paragraph-only fallback.
 fn sketch_text(text: &str, diameter_codes: bool) -> Result<String> {
     let mut out = String::new();

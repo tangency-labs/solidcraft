@@ -989,6 +989,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     let server = Server::start(v2.clone())?;
     let browser = Chrome::launch(&chrome, &work.0.join("profile"))?;
+    println!("web-offline-test: {} ({})", browser.version()?, chrome.display());
     let mut cdp = browser.connect()?;
     // Every file any build keeps, by name (the state counts a cache's entries among them).
     let mut files = std::collections::BTreeSet::new();
@@ -1550,7 +1551,7 @@ fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String>
             let answer;
             await navigator.locks.request(name, async () => {{
                 await cache.delete(last);
-                answer = fetch(at).then(async (r) => r.ok && (await r.arrayBuffer()).byteLength, () => false);
+                answer = fetch(at).then(async (r) => (r.ok ? (await r.arrayBuffer()).byteLength : `HTTP ${{r.status}}`)).catch(String);
                 await Promise.race([answer, new Promise((done) => setTimeout(done, 500))]);
                 await cache.put(last, kept);
             }});
@@ -1559,7 +1560,7 @@ fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String>
     ))?;
     let expected = json!(large_wasm(build).len());
     if result != expected {
-        return Err(format!("app-{build}.wasm while its build's lock was held: {result} bytes, not {expected}"));
+        return Err(format!("app-{build}.wasm while its build's lock was held: {result}, not {expected} bytes"));
     }
     Ok(())
 }
@@ -1929,7 +1930,10 @@ impl Chrome {
         let mut c = Command::new(exe);
         c.arg("--headless=new")
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"])
+            // Extensions installed for every profile of the machine (by policy, or by another program) would
+            // arrive in this new profile while the test runs, and Chrome can stop the page's service worker
+            // as one starts: the request it was answering then fails (#45642).
+            .args(["--disable-extensions", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // Linux CI runners don't allow Chrome's sandbox; the browser only opens this test's pages.
@@ -1946,6 +1950,12 @@ impl Chrome {
         let list: Value = serde_json::from_slice(&http(port, "GET", "/json/list")?).map_err(|e| format!("/json/list: {e}"))?;
         let page = list.as_array().and_then(|l| l.iter().find(|t| t["type"] == "page")).ok_or("Chrome has no page to drive")?;
         Cdp::to_target(port, page)
+    }
+
+    /// Which browser this is, as `Chrome/159.0.8154.112`.
+    fn version(&self) -> Result<String, String> {
+        let about: Value = serde_json::from_slice(&http(self.port()?, "GET", "/json/version")?).map_err(|e| format!("/json/version: {e}"))?;
+        Ok(about["Browser"].as_str().unwrap_or("unknown browser").to_string())
     }
 
     /// The DevTools connection to a new tab.

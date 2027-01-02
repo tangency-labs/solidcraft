@@ -1246,8 +1246,9 @@ fn mark_unstitch_names(d: &mut Document, version: u32, applied: Option<&[String]
 }
 
 /// The newest change that gives welds saved before it other beads. A later one that does so too takes this
-/// one's place: a design from before either is told.
-const WELD_BEADS_CHANGED: &str = "weld-plugs-on-tilted-floors";
+/// one's place: a design from before either is told. This one: a weld picked over a hole in its joint is read
+/// beside the hole.
+const WELD_BEADS_CHANGED: &str = "weld-joint-read-beside-holes";
 
 /// Say of `d`, just read from a design from before then, that its welds can differ in size, length, number or place:
 /// their beads are built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
@@ -2851,6 +2852,7 @@ mod tests {
             flip: false,
             visible: true,
             locked: false,
+            whole: false,
             component: 0,
             anchor: None,
         });
@@ -3070,6 +3072,7 @@ mod tests {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            setback_from: Vec::new(),
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.
@@ -4900,12 +4903,15 @@ mod tests {
         let before = || Some((107, &[][..]));
         let shown = || serde_json::json!([weld(1, false)]);
         assert_eq!(told(shown(), None, before()), 1, "saved by the last release");
+        assert_eq!(told(shown(), None, Some((108, &[][..]))), 1, "saved by 0.78.0");
+        assert_eq!(told(shown(), None, Some((109, &["axis-through-face-middle"][..]))), 1, "saved by a build before the change");
         assert_eq!(told(shown(), None, Some((108, &["closed-corner-picks"][..]))), 1, "saved by a build before the change");
-        // (releases that had only the changes before the newest: beads that stop at holes, rows past notches)
-        let earlier = ["weld-beads-stop-at-holes", "weld-rows-run-on-past-notches", super::WELD_BEADS_CHANGED];
+        // (releases that had only the changes before the newest: beads that stop at holes, rows past notches, plugs on tilted floors)
+        let earlier = ["weld-beads-stop-at-holes", "weld-rows-run-on-past-notches", "weld-plugs-on-tilted-floors"];
         assert_eq!(told(shown(), None, Some((108, &earlier[..1]))), 1, "saved by the first version");
-        assert_eq!(told(shown(), None, Some((108, &earlier[..2]))), 1, "saved by the version before");
-        assert_eq!(told(shown(), None, Some((108, &earlier[..]))), 0, "saved by this version");
+        assert_eq!(told(shown(), None, Some((108, &earlier[..2]))), 1, "saved by the second version");
+        assert_eq!(told(shown(), None, Some((108, &earlier[..]))), 1, "saved by the version before");
+        assert_eq!(told(shown(), None, Some((111, &[super::WELD_BEADS_CHANGED][..]))), 0, "saved by this version");
         assert_eq!(told(shown(), None, None), 0, "saved by this build");
         assert_eq!(told(serde_json::json!([]), None, before()), 0, "no weld");
         assert_eq!(told(serde_json::json!([weld(1, true)]), None, before()), 0, "a suppressed weld");

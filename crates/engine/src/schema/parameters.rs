@@ -657,6 +657,10 @@ pub enum ParamChangedBody {
         restored: usize,
         /// The features that failed to rebuild.
         errors: Vec<FailedFeature>,
+        /// Sketches whose corners of lines the new values turned the other way: the sketch, the
+        /// dimensions and where. A value can do it on purpose; check that it is intended.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sketch_notes: Vec<String>,
         /// The features whose warning the change gave, changed or ended, when there are any.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<WarnedFeature>,
@@ -699,6 +703,10 @@ pub struct ParamChangedOne {
     pub restored: usize,
     /// The features that failed to rebuild.
     pub errors: Vec<FailedFeature>,
+    /// Sketches whose corners of lines the new value turned the other way: the sketch, the
+    /// dimension and where. A value can do it on purpose; check that it is intended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sketch_notes: Vec<String>,
     /// The features whose warning the change gave, changed or ended, when there are any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<WarnedFeature>,
