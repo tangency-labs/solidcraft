@@ -17465,6 +17465,53 @@ fn a_straight_beads_lengths_are_the_ones_cut_out_of_it_w203lengths() {
     }
 }
 
+/// A tube of radius `r`, its wall 4, leaning `degrees` through the top of a plate at the origin, its foot cut off there: the parts,
+/// and the pick of its outer edge at the plate's top on the side y = r.
+fn lean_tube_w211(degrees: f64, r: f64) -> ([Body; 2], WeldPick) {
+    let a = degrees.to_radians();
+    let (d, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+    let round = |r: f64| solidcraft_kernel::cylinder(from.into(), d.into(), r, 260.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&round(r), &round(r - 4.0), BoolOp::Cut).unwrap().unwrap();
+    let tube = solidcraft_kernel::boolean(&tube, &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]), BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+    let rim = [0.0, r, 8.0];
+    let edge = tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0;
+    ([plate, tube], edge_pick("T", edge, rim))
+}
+
+/// A flat fillet with a throat of 2.5 on `pick`, all round, in the lengths `spans`.
+fn lengths_w211(pick: &WeldPick, spans: WeldSpans) -> WeldSettings {
+    saved("fillet", &[("a", 2.5)], vec![("line", vec![pick.clone()])], move |s| {
+        (s.face, s.all_around) = ("flat".into(), true);
+        s.spans = Some(spans);
+    })
+}
+
+/// W211: four lengths on a tube leaning 45 degrees are cut from their bead with all the knives that come near no other at once. They
+/// are the beads the cuts one by one gave (the volumes below, built before the change), and in their order, because they are numbered
+/// by it: with room between them, 1 mm apart, and 0.05 mm apart, where the kernel refuses the knives together and the cuts are made
+/// one by one, from the whole bead. How often the kernel asks whether to stop counts its work (not a time, which a loaded machine
+/// stretches): over 760 000 times for each of them one by one.
+#[test]
+fn lengths_on_a_leaning_tube_are_cut_together_and_keep_their_order_w211() {
+    let (parts, pick) = lean_tube_w211(45.0, 30.0);
+    let parts = [("Plate", &parts[0]), ("T", &parts[1])];
+    for (length_mm, pitch_mm, most, wanted) in [
+        (30.0, 51.8, Some(100_000), [157.775858, 183.766214, 139.616805, 187.045048]),
+        (50.8, 51.8, Some(300_000), [285.319780, 292.649520, 255.065593, 310.688973]),
+        (30.0, 30.05, None, [177.331899, 157.775858, 185.526150, 142.756897]),
+    ] {
+        let s = lengths_w211(&pick, WeldSpans { count: 4, length_mm, pitch_mm });
+        let (got, stopped) = solidcraft_kernel::within_polls(most.unwrap_or(u64::MAX), || build_weld(&s, &parts));
+        assert!(!stopped, "{length_mm} at {pitch_mm}: more than {most:?} polls");
+        let volumes: Vec<f64> = got.unwrap().bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert_eq!(volumes.len(), 4, "{length_mm} at {pitch_mm}: {volumes:?}");
+        for (v, want) in volumes.iter().zip(wanted) {
+            assert!((v - want).abs() < 1e-5 * want, "{length_mm} at {pitch_mm}: {volumes:?}, one by one {wanted:?}");
+        }
+    }
+}
+
 /// W203: the least and the farthest distance between two parts, found from the points that decide,
 /// are the ones over every point: two blocks 2 apart, the far one 60 long, 2 and 62; as many points
 /// as make it search (each block's edges' ends many times over).
@@ -19746,6 +19793,70 @@ fn shaped(name: &str) -> (Vec<(&'static str, f64)>, impl Fn(&mut WeldSettings) +
         s.overlap = blended.then_some(2.0);
     };
     (size, edit)
+}
+
+/// A square tube `wide` across with walls `wall` thick that leans `degrees` about Y, its foot cut off at the plate's top (z 0): plate, tube.
+fn leaning_box(degrees: f64, wide: f64, wall: f64) -> [Body; 2] {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let (half, hollow) = (0.5 * wide, 0.5 * wide - wall);
+    let tube = cut(&block([-half, -half, -150.0], [half, half, 220.0]), &block([-hollow, -hollow, -151.0], [hollow, hollow, 221.0]));
+    let tube = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), degrees.to_radians()).unwrap();
+    [block([-180.0, -180.0, -8.0], [180.0, 180.0, 0.0]), cut(&tube, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 0.0]))]
+}
+
+/// W243: a fillet all around inside a square tube that leans lies inside alone, whichever wall is picked. The outer side of the wall picked
+/// got a bead too, which nobody asked for: where the ring does not build as one, its sides are laid one by one, and the other side of the
+/// wall with them, as round a web. Picked outside it lies outside alone.
+#[test]
+fn a_fillet_inside_a_leaning_square_tube_stays_inside_w243() {
+    for (degrees, wide, wall) in [(0.0, 60.0, 4.0), (1.0, 60.0, 4.0), (20.0, 60.0, 4.0), (45.0, 60.0, 4.0), (20.0, 90.0, 8.0)] {
+        let [plate, tube] = leaning_box(degrees, wide, wall);
+        let parts = [("plate", &plate), ("tube", &tube)];
+        let (half, hollow) = (0.5 * wide, 0.5 * wide - wall);
+        let along = degrees.to_radians().det_cos();
+        let laid = |at: [f64; 3]| {
+            let edge = tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
+            let s =
+                saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| (s.face, s.all_around) = ("flat".into(), true));
+            build_weld(&s, &parts).unwrap_or_else(|e| panic!("{degrees} degrees, {wide} x {wall}, {at:?}: {e}")).bodies
+        };
+        let inside: Vec<f64> = [[0.0, -hollow, 0.0], [0.0, hollow, 0.0], [-hollow / along, 0.0, 0.0], [hollow / along, 0.0, 0.0]]
+            .map(|at| {
+                let beads = laid(at);
+                for b in &beads {
+                    let b = b.exact_bounds().unwrap();
+                    let out = b.min.y.abs().max(b.max.y.abs());
+                    assert!(out < hollow + 0.01, "{degrees} degrees, {wide} x {wall}, {at:?}: a bead reaches {out} off the middle");
+                }
+                volume_of(&beads)
+            })
+            .into();
+        assert!(inside.iter().all(|v| (v - inside[0]).abs() < 1e-3 * inside[0]), "{degrees} degrees, {wide} x {wall}: {inside:?}");
+        let outside = laid([0.0, -half, 0.0]);
+        assert!(volume_of(&outside) > inside[0] && outside.iter().all(|b| b.exact_bounds().unwrap().max.y > half), "{degrees} degrees, outside");
+    }
+}
+
+/// W243: a web under a roof that covers its one side alone keeps the bead behind it, in lengths too. The room beside it is shut in by the part
+/// it stands on, not by a hollow of its own. Three lengths of 30 with legs of 2.5 √2 on each side: 2 x 3 x 30 x 6.25 = 1125.
+#[test]
+fn a_web_under_a_roof_keeps_the_bead_behind_it_w243() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    // a floor, a wall at y -50 and a roof from it to y -8
+    let hall = cut(&block([-100.0, -50.0, 0.0], [100.0, 50.0, 100.0]), &block([-110.0, -45.0, 5.0], [110.0, 60.0, 95.0]));
+    let hall = cut(&hall, &block([-110.0, -8.0, 5.0], [110.0, 60.0, 110.0]));
+    let web = block([-100.0, -4.0, 5.0], [100.0, 4.0, 65.0]);
+    for y in [-4.0, 4.0] {
+        let edge = web.nearest_edge([0.0, y, 5.0].into(), 1e-3).unwrap().unwrap().0;
+        let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("web", edge, [0.0, y, 5.0])])], |s| {
+            (s.face, s.all_around) = ("flat".into(), true);
+            s.spans = Some(WeldSpans { count: 3, length_mm: 30.0, pitch_mm: 60.0 });
+        });
+        let beads = build_weld(&s, &[("hall", &hall), ("web", &web)]).unwrap().bodies;
+        let near = |b: &Body| b.exact_bounds().unwrap().max.y < 0.0;
+        assert_eq!((beads.len(), beads.iter().filter(|b| near(b)).count()), (2, 1), "picked at {y}: one weld body on each side");
+        assert!((volume_of(&beads) - 1125.0).abs() < 1e-3, "picked at {y}: {}", volume_of(&beads));
+    }
 }
 
 /// W143 (AlexanderMech, 21 Dec: "needs corners obviously"), FT09: a brace on a flat square tube, leaning

@@ -369,9 +369,13 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
-For one planar face moved inward, if the grid finds no interior sample, the kernel classifies
-isoparameter lines across the certified trim box on a copy. A split can leave a small cap on
-a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
+For one planar face moved inward, if the climbs from the grid show no room, the kernel searches
+again from the middles of the intervals in which isoparameter lines across the certified trim box
+cross the face, classified on a copy. A split can leave a small cap on a plane with a much larger
+UV domain, of which the grid finds no point, or one beside an edge from which no climb gets away.
+Line intervals can also reach the narrow arms of a cap. The second search is skipped where no
+sampled edge point lies deeper behind the plane than the move and its margin (`reaches_past`):
+a body that ends before the move does has no room, and refusing it stays as fast.
 The first ball of the climb can also be halved down to the room test's resolution. A plate
 can be too thin for the usual ball across its thickness and still have room along its length.
 In a curved wall, such as a cut across an annulus, the inward normal can lead out through

@@ -981,6 +981,15 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+Where the piece of a curve that closes an intersection loop runs through a vertex of each operand,
+as a circle does past a pocket's corner where the seam of the circle's cone ends, no one edge of
+either operand closes the loop. The two vertices are then one point when they lie within their
+intersection tolerance of each other, and the two short edges beside them on the one operand lie
+along those on the other, proved over their whole lengths (`relate_across_a_corner`). A loop's end
+within reach of the joined vertex is no vertex of its own, and such a cut is still refused
+(`solidcore-ops` `boolean.rs`,
+`a_cone_cut_meets_a_pocket_whose_corner_is_a_hair_off_the_end_of_its_seam`).
+
 On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
 takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
 cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,

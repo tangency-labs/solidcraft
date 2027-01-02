@@ -46,6 +46,11 @@ impl Document {
         self.resolved_material_entry(body, &BodyCreators::search(self)).map(|(source, _)| source)
     }
 
+    /// The material `body` has, or would have, with none of its own, and where that comes from.
+    pub fn followed_material(&self, body: &str) -> Option<(MaterialSource<'_>, &str)> {
+        self.followed_material_entry(body, &BodyCreators::search(self))
+    }
+
     /// Whether `body` is a copy or comes from a frame or connector: without a material of its own it
     /// follows theirs, so one that is to weigh as the default needs an entry that says so.
     pub fn follows_a_material(&self, body: &str) -> bool {

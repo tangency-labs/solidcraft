@@ -526,6 +526,11 @@ impl SolveApp {
         if let Some(markup) = crate::agent_chat::markup::open_mut(self) {
             return markup.step(id == "edit.undo");
         }
+        // A drag on a drawing's sheet moves what it drags on release: going on after this, it would
+        // move it then, and nothing this takes back could be redone.
+        if crate::dim_view::preview().is_some() {
+            crate::dim_view::drag_end();
+        }
         drop(if self.deferred.is_some() { self.run_heavy(id, serde_json::json!({})) } else { self.run(id, serde_json::json!({})) });
     }
 

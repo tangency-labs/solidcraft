@@ -668,6 +668,9 @@ struct DirtyAnswer {
     differs: bool,
 }
 
+/// The most changes of only what is written on the model remembered ([`Session::callout_edits`]).
+const MAX_CALLOUT_EDITS: usize = 64;
+
 /// A body rename between two designs (see `Session::body_renames`).
 #[derive(Clone)]
 struct BodyRename {
@@ -2462,6 +2465,10 @@ pub struct Session {
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
+    /// The last edits that changed only what is written on the model
+    /// ([`Document::differs_only_in_callouts`]): the design before and after each, held weakly, so
+    /// that no other design takes its address ([`Session::only_callouts_changed_since`]).
+    callout_edits: std::collections::VecDeque<(std::sync::Weak<Document>, std::sync::Weak<Document>)>,
     body_name_change: Option<BodyNameChange>,
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
@@ -3890,6 +3897,7 @@ impl Session {
             mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
+            callout_edits: Default::default(),
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
@@ -7028,8 +7036,8 @@ impl Session {
         }
     }
 
-    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings
-    /// sketches' own colours or cable routes changed. Never evaluate or clear a stale model here.
+    /// Only persistent render intent, part properties, appearances, the browser's groups, drawings,
+    /// sketches' own colours, the notes and annotations or cable routes changed. Never evaluate or clear a stale model here.
     fn render_only_change(&self, before: &Snapshot) -> bool {
         self.active_sketch == before.active_sketch
             && self.sketching_view == before.sketching_view
@@ -7043,6 +7051,7 @@ impl Session {
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.doc.differs_only_in_callouts(&before.doc)
                 || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
     }
@@ -7087,6 +7096,28 @@ impl Session {
         {
             cache.doc = self.doc.clone();
         }
+        if self.doc.differs_only_in_callouts(previous) {
+            if self.callout_edits.len() >= MAX_CALLOUT_EDITS {
+                self.callout_edits.pop_front();
+            }
+            self.callout_edits.push_back((Arc::downgrade(previous), Arc::downgrade(&self.doc)));
+        }
+    }
+
+    /// Whether the design is `was`, or differs from it only in what is written on the model (its
+    /// notes and annotations): what a view made of the bodies of `was` still holds. No after more
+    /// than [`MAX_CALLOUT_EDITS`] such edits, or any other.
+    pub fn only_callouts_changed_since(&self, was: &std::sync::Weak<Document>) -> bool {
+        let mut at = Arc::downgrade(&self.doc);
+        for (before, after) in self.callout_edits.iter().rev() {
+            if at.ptr_eq(was) {
+                return true;
+            }
+            if after.ptr_eq(&at) {
+                at = before.clone();
+            }
+        }
+        at.ptr_eq(was)
     }
 
     /// Only what is shown changed (hidden or shown items, a section or analysis, the selection):
@@ -7405,6 +7436,60 @@ impl Session {
         Ok(())
     }
 
+    /// An offset an older design saved too near to its source keeps that shape until its distance is
+    /// edited (#36504): the free-form offsets whose distance this edit changed are looked at now.
+    fn keep_edited_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<()> {
+        let vals = self.doc.evaluation_values();
+        let mut edited = Vec::new();
+        for f in &self.doc.features {
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+            let Some(before) = solved_before.get(&f.id).filter(|_| sketch.has_freeform_offsets()) else { continue };
+            let mut trial = sketch.clone();
+            // A value it cannot take is refused by the solve that follows.
+            if self.doc.apply_dimension_values(&vals, &mut trial).is_err() {
+                continue;
+            }
+            let mut kept = sketch.clone();
+            keep_changed_offsets_clear(&mut kept, before, &trial);
+            if kept.clear_offsets != sketch.clear_offsets {
+                edited.push((f.id, kept));
+            }
+        }
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(())
+    }
+
+    /// [`Self::keep_edited_offsets_clear`] for a distance that reads a driven dimension: its new
+    /// value is known once the sketch it measures is solved. Says whether that marked an offset,
+    /// which the next refresh then trims; one that would need other curves refuses the edit.
+    fn keep_driven_offsets_clear(&mut self, solved_before: &SketchValues) -> Result<bool> {
+        let mut edited = Vec::new();
+        for r in &self.model.results {
+            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
+            let Some(sketch) = self.doc.sketch(r.id).ok().filter(|sk| sk.has_freeform_offsets()) else { continue };
+            let mut trial = k.sketch.clone();
+            keep_changed_offsets_clear(&mut trial, before, &k.sketch);
+            if trial.clear_offsets == k.sketch.clear_offsets {
+                continue;
+            }
+            if let Err(e) = trial.refresh_offsets() {
+                return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+            }
+            let mut kept = sketch.clone();
+            kept.clear_offsets = trial.clear_offsets;
+            edited.push((r.id, kept));
+        }
+        let any = !edited.is_empty();
+        for (id, sketch) in edited {
+            // design-only: a parameter edit marks the design's offsets it drives.
+            *self.doc_mut().sketch_mut(id)? = sketch;
+        }
+        Ok(any)
+    }
+
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
     /// sketch whose constraints the new values make conflict.
     pub(crate) fn settle_value_edit_as(
@@ -7459,12 +7544,16 @@ impl Session {
             }
         }
         if unsolvable == Unsolvable::Refuse {
+            self.keep_edited_offsets_clear(solved_before)?;
             self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
         self.hold_sheet_sketches();
-        let solved = self.refresh_with_joint_report(true);
+        let mut solved = self.refresh_with_joint_report(true);
+        if unsolvable == Unsolvable::Refuse && self.keep_driven_offsets_clear(solved_before)? {
+            solved = self.refresh_with_joint_report(true);
+        }
         if token_current {
             self.follow_design_token();
         }
@@ -8163,10 +8252,13 @@ impl Session {
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
         // in during that write.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        // Check Body answers with what it found until then and says that it was cancelled.
+        let found_so_far = spec.id == "inspect.check_body" && r.is_ok();
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+        let kept = mesh_written || found_so_far || parts_written;
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !kept {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -9248,6 +9340,7 @@ impl Session {
             mesh_checks: self.mesh_checks.clone(),
             measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
+            callout_edits: self.callout_edits.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             contact_clear: self.contact_clear.clone(),
@@ -9573,6 +9666,7 @@ impl Session {
             mesh_checks: Default::default(),
             measured_cache: Default::default(),
             body_renames: Vec::new(),
+            callout_edits: Default::default(),
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
@@ -10562,6 +10656,7 @@ impl Session {
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
         merge_hidden(&mut self.visibility.hidden_joint_origins, &start.hidden_joint_origins, &computed.visibility.hidden_joint_origins);
         self.body_renames = computed.body_renames;
+        self.callout_edits = computed.callout_edits;
         self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
         // replace a disk observation made since this evaluation began; changed source bytes
@@ -11352,6 +11447,22 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)
+}
+
+/// Keep the free-form offsets of `sketch` clear whose distance in `now` is not the one `before` has.
+fn keep_changed_offsets_clear(
+    sketch: &mut solidcraft_sketch::Sketch,
+    before: &std::collections::BTreeMap<String, f64>,
+    now: &solidcraft_sketch::Sketch,
+) {
+    let values = own_values(now);
+    for c in &now.constraints {
+        if let solidcraft_sketch::ConstraintKind::OffsetDistance { output, .. } = &c.kind
+            && values.get(&c.id) != before.get(&c.id)
+        {
+            sketch.keep_offset_clear(output);
+        }
+    }
 }
 
 /// Where the points placed by parameters are (`SPoint::exprs`), by id.

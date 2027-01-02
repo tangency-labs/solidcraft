@@ -126,6 +126,7 @@ pub const DOCUMENTED: &[&str] = &[
     "generator.insert",
     "inspect.accessibility",
     "inspect.center_of_mass",
+    "inspect.check_body",
     "inspect.colored_components",
     "inspect.compare",
     "inspect.continuity",
