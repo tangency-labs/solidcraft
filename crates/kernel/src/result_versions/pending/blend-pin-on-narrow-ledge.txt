@@ -1,0 +1,1 @@
+blend: a chamfer or round wider than the ledge beside its edge keeps the material under what stands on that ledge

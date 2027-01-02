@@ -88,7 +88,8 @@
 //! first: they are accounted for where each of their chains closes into a loop or is a
 //! cylinder's foot carried on, and the loops and cylinders are then planned beside the runs of
 //! the planes off square. Where they are not (a chain left open that is no such cylinder's,
-//! or feet that run in no chains), no loop and no cylinder of that face is planned, and the
+//! or feet that run in no chains), no cylinder of that face is planned, its loops only where no
+//! plane off square stands on it and the square runs are not asked for, and the
 //! planes square to the face join the other open runs; only a run with a wall leaning over the
 //! face or round along it is planned. So the foot left open of a cylinder square to the face is
 //! planned as a column swept along the normal, as a loop is, and never as a half-space; a planar
@@ -1783,6 +1784,31 @@ fn half_space_column(
     }))
 }
 
+/// Whether the rectangle `corners` holds no part of the edges `feet`, all in its plane: none of their
+/// points at [`SAMPLES`] places lies in it, and none crosses a side, which would be nearer one of as
+/// many points of that side than half the way to the next.
+fn clear_of(k: &Kernel, b: &mut Brep, corners: &[Point3; 4], feet: &[EdgeId]) -> Result<bool> {
+    let n = f64::from(SAMPLES);
+    for &g in feet {
+        for i in 0..=SAMPLES {
+            if within(corners, edge_point(k, b, g, f64::from(i) / n)?, 0.0) {
+                return Ok(false);
+            }
+        }
+        for (&from, &to) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            let step = (to - from) * (1.0 / n);
+            for i in 0..SAMPLES {
+                let p = from + step * f64::from(i);
+                let near = edge_closest_point(k, b, g, p)?.closest.distance;
+                if near <= 0.5 * step.length() {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// How near the loop `chain` of feet on a face comes to `on_face`, the picked edges of that face,
 /// at [`SAMPLES`] points along each foot.
 fn nearest(k: &Kernel, b: &mut Brep, chain: &[(EdgeId, bool)], on_face: &[EdgeId]) -> Result<f64> {
@@ -2265,9 +2291,12 @@ pub fn plan(
             // their chains closes into a loop or (SolidCraft #18424) is a foot left open that
             // is carried on as its wall's cylinder, ending on the picked edges: the loops with
             // those cylinders. `None` where they run in no chains or another foot is left
-            // open: no loop and no cylinder of the face is planned then
+            // open: no cylinder of the face is planned then, and its loops only as said below
+            let (mut loops, mut left_open) = (Vec::new(), Vec::new());
             let mut found = match chains(b, &feet)? {
                 Some((closed, loose)) => {
+                    loops.clone_from(&closed);
+                    left_open.extend(loose.iter().flatten().map(|&(g, _)| g));
                     let mut carried = Vec::new();
                     for chain in &loose {
                         match carried_on(k, b, f, chain, &walls, picked, up)? {
@@ -2320,6 +2349,15 @@ pub fn plan(
                         }
                     }
                 }
+            }
+            // (tangency-labs/solidcraft#46323) a foot left open that no cylinder carries on, such as a
+            // step's over the whole width of a plate: a pin beside it is no less in the way. The
+            // loops alone then, the step staying on the part the blend is made on, which builds
+            // beside it or refuses there. Not for the last answer, which carries the step on
+            let mut stay = Vec::new();
+            if found.is_none() && slanted.is_empty() && !square_runs && !loops.is_empty() {
+                found = Some((loops, Vec::new()));
+                stay = left_open;
             }
             // (T-7242) the walls whose feet are not accounted for above, carried on as
             // half-spaces (open runs): the planes off square to the face, the cylinders about
@@ -2408,6 +2446,10 @@ pub fn plan(
                     }
                     outside |= encloses(k, b, &chain, &points, at, up)?;
                 }
+                // a box over the whole body would cut the walls that stay
+                if outside && !stay.is_empty() {
+                    continue;
+                }
                 let around = if outside {
                     // the box below over the whole body
                     corners
@@ -2417,7 +2459,16 @@ pub fn plan(
                 } else {
                     pieces.clone()
                 };
-                let Some(box_corners) = box_around(&[(&around, size)], at, up) else {
+                // drawn in where it would cut a wall that stays: none of it may go with the loop's
+                let mut box_corners = None;
+                for by in [size, BESIDE * size, 0.1 * BESIDE * size] {
+                    box_corners = box_around(&[(&around, by)], at, up);
+                    match &box_corners {
+                        Some(c) if !clear_of(k, b, c, &stay)? => box_corners = None,
+                        _ => break,
+                    }
+                }
+                let Some(box_corners) = box_corners else {
                     continue;
                 };
                 columns.push(WallColumn {
