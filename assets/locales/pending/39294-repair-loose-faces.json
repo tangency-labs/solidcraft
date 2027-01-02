@@ -14,12 +14,12 @@
   "ar": {
     "diagnostic.repair_loose_edge_many": "الأوجه السائبة المستبعدة: {count}. وهي تبعد {distance} عن الجزء، لكن لا توجد فيها حافة تقع على امتداد حافة مفتوحة في الجزء.",
     "diagnostic.repair_loose_edge_nearest": "الأوجه السائبة المستبعدة: {count}. أقربها يبعد {distance} عن الجزء، لكن لا توجد فيه حافة تقع على امتداد حافة مفتوحة في الجزء.",
-    "diagnostic.repair_loose_edge_one": "استُبعد 1 وجه سائب. وهو يبعد {distance} عن الجزء، لكن لا توجد فيه حافة تقع على امتداد حافة مفتوحة في الجزء.",
+    "diagnostic.repair_loose_edge_one": "استُبعد وجه سائب واحد. وهو يبعد {distance} عن الجزء، لكن لا توجد فيه حافة تقع على امتداد حافة مفتوحة في الجزء.",
     "diagnostic.repair_loose_gap_many": "الأوجه السائبة المستبعدة: {count}. وهي تبعد {distance} عن الجزء، أي أكثر من الفجوة البالغة {gap}.",
     "diagnostic.repair_loose_gap_nearest": "الأوجه السائبة المستبعدة: {count}. أقربها يبعد {distance} عن الجزء، أي أكثر من الفجوة البالغة {gap}.",
-    "diagnostic.repair_loose_gap_one": "استُبعد 1 وجه سائب. وهو يبعد {distance} عن الجزء، أي أكثر من الفجوة البالغة {gap}.",
+    "diagnostic.repair_loose_gap_one": "استُبعد وجه سائب واحد. وهو يبعد {distance} عن الجزء، أي أكثر من الفجوة البالغة {gap}.",
     "diagnostic.repair_made_void_many": "الأجسام الصلبة داخل الجزء التي حُوّلت إلى تجاويف: {count}. كانت أوجهها تشير إلى الخارج.",
-    "diagnostic.repair_made_void_one": "حُوّل 1 جسم صلب داخل الجزء إلى تجويف. كانت أوجهه تشير إلى الخارج.",
+    "diagnostic.repair_made_void_one": "حُوّل جسم صلب واحد داخل الجزء إلى تجويف. كانت أوجهه تشير إلى الخارج.",
     "diagnostic.repair_maybe_void_many": "تعذّر تحديد ما إذا كانت القشور المغلقة داخل الجزء ({count}) تجاويف. تحقق من حجمه.",
     "diagnostic.repair_maybe_void_one": "تعذّر تحديد ما إذا كانت قشرة مغلقة داخل الجزء تجويفًا. تحقق من حجمه."
   },
