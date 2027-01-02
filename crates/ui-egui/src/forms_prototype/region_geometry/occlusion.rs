@@ -326,6 +326,15 @@ struct Source {
     index: Arc<MeshIndex>,
     own: bool,
 }
+impl Source {
+    fn visible_depth(&self, section: &[solidcraft_engine::SectionPlane], o: Vec3, d: Vec3, budget: &mut usize) -> Result<Option<f64>, String> {
+        let Some(ray) = crate::view_pick::section_ray(section, o, d).and_then(|(span, _)| solidcraft_kernel::form_maths::SectionRay::new(o, d, span))
+        else {
+            return Ok(None);
+        };
+        Ok(self.index.raycast_bounded(&self.mesh, ray.origin(), d, budget).map_err(str::to_owned)?.and_then(|(hit, _)| ray.depth(hit)))
+    }
+}
 #[derive(Clone, Copy)]
 struct Item {
     bounds: Bounds,
@@ -492,7 +501,7 @@ impl Snapshot {
             sources,
             fit: controls::tolerance(app).unwrap_or(0.01),
             tree: None,
-            section: crate::viewport::section_planes(app),
+            section: super::super::surface::section(app).into_owned(),
             own_rays: Default::default(),
             #[cfg(test)]
             memo_bypass: Default::default(),
@@ -513,6 +522,11 @@ impl Snapshot {
         for (source, s) in self.sources.iter().enumerate() {
             for triangle in 0..s.mesh.triangle_count() {
                 let Some((_, world)) = world_triangle(&s.mesh, triangle) else { continue };
+                // Only a whole, retained triangle can certify continuous
+                // occlusion. Point rays also test surviving partial triangles.
+                if !world.iter().all(|p| crate::view_pick::section_keeps(&self.section, *p)) {
+                    continue;
+                }
                 let mut bounds = Bounds::empty();
                 let mut usable = true;
                 for p in world {
@@ -545,17 +559,9 @@ impl Snapshot {
             return Err("invalid own Form occlusion ray".into());
         }
         let source = self.sources.first().ok_or("missing own Form occlusion source")?;
-        if !self.section.is_empty() {
-            let hit = super::super::surface::kept_hit(&self.section, &source.index, &source.mesh, origin, direction);
-            return Ok(hit.map(|(distance, _)| distance));
-        }
         #[cfg(test)]
         if self.memo_bypass.load(std::sync::atomic::Ordering::Relaxed) {
-            return source
-                .index
-                .raycast_bounded(&source.mesh, origin, direction, budget)
-                .map(|hit| hit.map(|(distance, _)| distance))
-                .map_err(str::to_owned);
+            return source.visible_depth(&self.section, origin, direction, budget);
         }
         let key = [screen.x.to_bits(), screen.y.to_bits()];
         {
@@ -576,14 +582,14 @@ impl Snapshot {
                 memo.raycasts += 1;
             }
         }
-        let hit = match source.index.raycast_bounded(&source.mesh, origin, direction, budget) {
-            Ok(hit) => hit.map(|(distance, _)| distance),
+        let hit = match source.visible_depth(&self.section, origin, direction, budget) {
+            Ok(hit) => hit,
             Err(error) => {
                 #[cfg(test)]
                 if let Ok(mut memo) = self.own_rays.lock() {
                     memo.errors += 1;
                 }
-                return Err(error.to_owned());
+                return Err(error);
             }
         };
         let mut memo = self.own_rays.lock().map_err(|_| "own Form ray memo is unavailable")?;
@@ -635,8 +641,19 @@ impl Snapshot {
     /// retained screen ray. Context rays depend on the exact world point.
     pub(super) fn box_visible(&self, world: [[f64; 2]; 3], budget: &mut usize) -> Result<bool, String> {
         charge(budget, 128)?;
-        if self.sources.len() != 1 || self.chart.perspective || !self.section.is_empty() {
+        if self.sources.len() != 1 || self.chart.perspective {
             return Ok(false);
+        }
+        // Each section half-space is monotone in each Cartesian coordinate.
+        // If every box corner is kept, so is the complete crossing enclosure.
+        if !self.section.is_empty() {
+            charge(budget, 8 * self.section.len())?;
+            for i in 0..8 {
+                let p = Vec3::new(world[0][i & 1], world[1][(i >> 1) & 1], world[2][(i >> 2) & 1]);
+                if !crate::view_pick::section_keeps(&self.section, p) {
+                    return Ok(false);
+                }
+            }
         }
         let world = world.map(|[lo, hi]| I { lo, hi });
         let Some([[x, xmax], [y, ymax]]) = self.screen_keys(world) else { return Ok(false) };
@@ -674,6 +691,7 @@ impl Snapshot {
         let (origin, direction, depth) = visibility.context_ray();
         for source in self.sources.iter().skip(1) {
             charge(budget, 1)?;
+            // Drawn with cut faces, as [`super::super::surface::kept_hit`] reads them.
             let hit = if self.section.is_empty() {
                 source.index.raycast_bounded(&source.mesh, origin, direction, budget).map_err(str::to_owned)?.map(|(hit, _)| hit)
             } else {
@@ -922,9 +940,18 @@ impl Snapshot {
         if self.tree.is_none() {
             return Err("prepare Form occlusion on the region worker before querying it".into());
         }
-        // No hull certificate under a section: what would hide the hull may be cut away.
-        if !self.section.is_empty() {
-            return Ok(false);
+        if !self.section.is_empty() && !controls.is_empty() && controls.len() <= MAX_CONTROLS {
+            for plane in &self.section {
+                charge(budget, controls.len())?;
+                if solidcraft_kernel::form_maths::section_excludes_enclosed_hull(
+                    plane.origin,
+                    plane.normal,
+                    crate::view_pick::SECTION_EPS,
+                    controls.iter().map(|p| p.homogeneous()),
+                ) {
+                    return Ok(true);
+                }
+            }
         }
         let Some(hull) = self.hull(controls, budget)? else {
             #[cfg(test)]
@@ -1934,6 +1961,23 @@ mod tests {
             .enumerate()
             .map(|(i, (x, z))| HPoint::weighted(Vec3::new(x, y, z), [1.0, 2.0, 0.5, 1.5][i]))
             .collect()
+    }
+
+    #[test]
+    fn a_section_discards_the_front_skin_for_region_pick_rays_and_hulls() {
+        let mut scene = snapshot(projection(false), vec![quad(-2.0, -2.0, 2.0)]);
+        assert!(!scene.visible(Vec3::ZERO, &mut 10_000).unwrap());
+        scene.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: -Vec3::Y, normal: -Vec3::Y }];
+        scene.tree = None;
+        scene.clear_own_ray_cache_for_test().unwrap();
+        scene.prepare(&mut 10_000).unwrap();
+        assert!(scene.visible(Vec3::ZERO, &mut 10_000).unwrap());
+        assert!(!scene.visible(-Vec3::Y * 2.0, &mut 10_000).unwrap());
+        assert!(scene.box_visible([[0.; 2]; 3], &mut 10_000).unwrap());
+        assert!(!scene.box_visible([[0.; 2], [-2.; 2], [0.; 2]], &mut 10_000).unwrap());
+        assert!(!scene.box_visible([[0.; 2], [-2., 0.], [0.; 2]], &mut 10_000).unwrap());
+        assert!(scene.occludes_hull(&hull(-2.0), &mut 10_000).unwrap());
+        assert!(!scene.occludes_hull(&hull(0.0), &mut 10_000).unwrap());
     }
     fn tilted_hull(perspective: bool, gap: f64) -> (Snapshot, Vec<HPoint>) {
         let mut proj = projection(perspective);

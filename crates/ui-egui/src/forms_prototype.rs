@@ -140,6 +140,10 @@ pub struct State {
     combination: combine_preview::State,
     show_combination: bool,
     context: context::State,
+    /// The section cut the view shows, taken once a frame ([`view_pre`]): picks stay on its kept side.
+    section: Vec<solidcraft_engine::SectionPlane>,
+    /// The last frame a dialog was open over the Form in ([`dialog_had_keys`]).
+    dialog_frame: Option<u64>,
     curves: curves::State,
     diagnostics: diagnostics::State,
     extrusion: extrusion::State,
@@ -208,6 +212,8 @@ impl Default for State {
             combination: Default::default(),
             show_combination: true,
             context: Default::default(),
+            section: Vec::new(),
+            dialog_frame: None,
             curves: Default::default(),
             diagnostics: Default::default(),
             extrusion: Default::default(),
@@ -318,9 +324,11 @@ pub(crate) fn waits_for_form(app: &mut SolveApp, id: &str) -> bool {
 }
 
 /// Whether command `id`, started from the ribbon, a key or command search, changes the design:
-/// one outside the Form family that makes an undo step or begins an edit.
+/// one outside the Form family that makes an undo step or begins an edit. A Section Analysis is an
+/// undo step, but only cuts what the view shows.
 fn changes_the_design(id: &str) -> bool {
     !id.starts_with("form.")
+        && id != "inspect.section"
         && solidcraft_engine::find_command(id).is_some_and(|spec| {
             (spec.undoable || !matches!(spec.edit_start, solidcraft_engine::EditStart::Preserve)) && spec.effect == craft_plugin::Effect::Edit
         })
@@ -732,6 +740,7 @@ fn repair_entry_error(app: &mut SolveApp, feature: u64, error: String) {
 /// Form mode's work for the frame before the main view draws: the jobs and previews the Form
 /// runs, and Finish or Check pressed in the header. `false` when no Form is open.
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    note_dialog(app, ctx);
     if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
         finish::start(app, ctx);
     }
@@ -756,9 +765,25 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     live_cad::restore_fixed_profile_handles(app);
     app.session.forms_prototype.is_some()
 }
-/// Whether a Form is open, so the main view draws its cage and its picks are the cage's.
+/// Whether a Form is open, so the main view draws its cage.
 pub(crate) fn open(app: &SolveApp) -> bool {
     app.session.forms_prototype.is_some()
+}
+/// Whether the view's pointer and keys are the open Form's: a dialog opened over it (Section
+/// Analysis, Measure) picks and is cancelled as it is without a Form.
+fn takes_input(app: &SolveApp) -> bool {
+    open(app) && app.dialog.is_none()
+}
+/// Notes that this frame's keys are the open dialog's.
+fn note_dialog(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.dialog.is_some() {
+        app.forms_prototype.dialog_frame = Some(ctx.cumulative_frame_nr());
+    }
+}
+/// Whether a dialog had this frame's keys, though it may be closed by now: the shortcuts run first,
+/// and the Escape that closes the dialog there is still in the frame's input when the view reads it.
+fn dialog_had_keys(app: &SolveApp, ctx: &egui::Context) -> bool {
+    app.forms_prototype.dialog_frame == Some(ctx.cumulative_frame_nr())
 }
 /// What Form mode found before the main view reads the pointer: the transform gizmo takes its
 /// drag first, as it did in the Form's own view.
@@ -781,11 +806,16 @@ fn busy(app: &SolveApp) -> bool {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
 }
-/// The Form's part of the main view before its camera input (`viewport::show_view`).
-pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> ViewPre {
+/// The Form's part of the main view before its camera input (`viewport::show_view`). `None` while
+/// a dialog has the pointer: the view then picks for it, and [`view_behind_dialog`] draws the cage.
+pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> Option<ViewPre> {
+    app.forms_prototype.section = crate::viewport::section_planes(app);
+    if !takes_input(app) {
+        return None;
+    }
     let busy = busy(app);
     face_press::before_input(app, ui);
-    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let escape = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !dialog_had_keys(app, ui.ctx());
     let drag_id = transform_drag_id(app, ui);
     cage::follow_choice(app, ui.ctx(), drag_id);
     if escape {
@@ -842,7 +872,7 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
         }
         taken
     });
-    ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo, gizmo }
+    Some(ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo, gizmo })
 }
 /// The Form's part of the main view after its camera input: picking the cage, dragging, regions,
 /// tools and the overlays drawn over the view (`viewport::show_view`). The main view's own
@@ -953,8 +983,33 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
         || extrusion::active(app)
         || transform_job::active(app);
     app.forms_prototype.hover = input.hover.filter(|_| input.inside && !hover_blocked).and_then(|p| surface::nearest(app, &proj, p));
+    paint_view(app, ui, &proj, gizmo);
+    selection::paint_region(app, ui);
+    tool_panel::pointer(app, ui, &proj, input);
+    if insertion_active && !busy {
+        tools::pointer(app, ui, &proj, input);
+    }
+}
+/// The cage in the main view while a dialog has the pointer: drawn as it is, with nothing hovered
+/// and no gizmo. A drag or region the dialog interrupted is given up, as Escape gives it up.
+pub(crate) fn view_behind_dialog(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
+    if app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some() || face_press::pending(app) {
+        cancel_transform_gesture(app, ui.ctx(), transform_drag_id(app, ui));
+        face_press::cancel(app);
+    }
+    if selection::region_can_cancel(app) {
+        selection::cancel_region_work(app);
+    }
+    transform_job::tick(app, ui.ctx());
+    live_cad::restore_fixed_profile_handles(app);
+    app.forms_prototype.hover = None;
+    paint_view(app, ui, proj, Vec::new());
+}
+/// The cage's surface where no graphics card draws it, the gizmo's shapes ([`ViewPre::gizmo`]) and
+/// the cage's own overlays over the main view.
+fn paint_view(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, gizmo: Vec<egui::epaint::ClippedShape>) {
     if app.viewport.gpu.is_none() {
-        render_cpu(app, ui, &proj);
+        render_cpu(app, ui, proj);
     }
     // The gizmo over the view's background and model (on the GPU or above), under the cage's
     // overlays as in the Form's own view, and on the view's layer under the cards.
@@ -966,15 +1021,10 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
             list.mutate_shape(at, |s| *s = shape);
         }
     });
-    surface::overlay(app, ui, &proj);
-    soft_selection::paint(app, ui, &proj);
-    point_snap::paint(app, ui, &proj);
-    transform_feedback::paint(app, ui, &proj);
-    selection::paint_region(app, ui);
-    tool_panel::pointer(app, ui, &proj, input);
-    if insertion_active && !busy {
-        tools::pointer(app, ui, &proj, input);
-    }
+    surface::overlay(app, ui, proj);
+    soft_selection::paint(app, ui, proj);
+    point_snap::paint(app, ui, proj);
+    transform_feedback::paint(app, ui, proj);
 }
 /// The Form feature open in Form mode, if an existing one is.
 pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
@@ -1051,7 +1101,8 @@ fn select_all(app: &mut SolveApp) {
 }
 /// Remove a transient Insert Point or Add face pick for Backspace or the configured Undo binding.
 pub(crate) fn take_back_pick_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers) -> bool {
-    (can_undo_insert_point(app) || tool_panel::can_take_back_point(app))
+    app.dialog.is_none()
+        && (can_undo_insert_point(app) || tool_panel::can_take_back_point(app))
         && ((mods.is_none() && key == egui::Key::Backspace)
             || crate::keymap::commands_for(app, &crate::keymap::key_name(key, mods)).contains(&"edit.undo"))
         && (undo_insert_point(app) || tool_panel::take_back_point(app))
@@ -1072,12 +1123,17 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     if app.session.forms_prototype.is_none() {
         return false;
     }
-    if mods.is_none() && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
+    note_dialog(app, ctx);
+    if mods.is_none() && !dialog_had_keys(app, ctx) && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
         return true;
     }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
         && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && matches!(key, egui::Key::A | egui::Key::Z | egui::Key::Y)))
     {
+        return true;
+    }
+    // A dialog over the Form (Section Analysis) has these keys: they leave the cage as it is.
+    if app.dialog.is_some() && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && key == egui::Key::A)) {
         return true;
     }
     if mods.command && !mods.alt && !mods.shift && key == egui::Key::A {
@@ -1283,7 +1339,7 @@ fn oriented_triad(app: &SolveApp) -> Option<crate::gizmo::Triad> {
     Some(crate::gizmo::Triad { frame: basis(app).ok()?, ..triad(app)? })
 }
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
-    app.session.forms_prototype.is_some()
+    takes_input(app)
         && (face_press::owns_pointer(app)
             || tool_panel::owns_pointer(app, proj, pos)
             || surface::nearest(app, proj, pos).is_some()
@@ -1291,7 +1347,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
 }
 pub(crate) fn owns_key(app: &SolveApp, key: egui::Key) -> bool {
     let tool_active = tools::active(app) || tool_panel::active(app);
-    app.session.forms_prototype.is_some()
+    takes_input(app)
         && match key {
             egui::Key::Escape => {
                 tool_active
@@ -1718,6 +1774,9 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     let combined = combine_preview::ready(app);
     let combining = combined.is_some();
     let replaced = replaced_bodies(app);
+    // Cut open by a section, the cage shows its inside, which is what a click there picks: no cut
+    // face covers it, as one covers a solid's.
+    let cut = !app.forms_prototype.section.is_empty();
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     "solidcraft-form-in-main-view".hash(&mut hash);
     app.forms_prototype.scene_serial.hash(&mut hash);
@@ -1726,6 +1785,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     context::key(app).hash(&mut hash);
     controls::operation(app).hash(&mut hash);
     combining.hash(&mut hash);
+    cut.hash(&mut hash);
     form.revision.hash(&mut hash);
     extrusion::preview_revision(app).hash(&mut hash);
     live_cad::mesh(app).is_some().hash(&mut hash);
@@ -1821,7 +1881,11 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     let c = tint(root).unwrap_or(color);
                     for &i in triangle {
                         if let (Some(p), Some(n)) = (mesh.positions.get(i as usize), mesh.normals.get(i as usize)) {
-                            scene.tri(p.to_f32(), n.to_f32(), c);
+                            if cut {
+                                scene.open_tri(p.to_f32(), n.to_f32(), c);
+                            } else {
+                                scene.tri(p.to_f32(), n.to_f32(), c);
+                            }
                             bounds.add(*p);
                         }
                     }
@@ -6097,6 +6161,197 @@ mod tests {
             } else {
                 assert_eq!(a, b);
             }
+        }
+    }
+    /// A 20 mm box Form at the origin, open in Form mode with its workers done.
+    fn box_form(h: &mut crate::scenario::Harness) {
+        h.app.home.open = false;
+        h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+        opened(&mut h.app);
+        settle(h);
+    }
+    /// Look along an axis at `target`: from +X with a quarter turn back, from -Y with none.
+    fn look(h: &mut crate::scenario::Harness, yaw: f64, target: Vec3) -> Proj {
+        h.app.cam_anim = None;
+        (h.app.cam.yaw, h.app.cam.pitch, h.app.cam.roll, h.app.cam.fov) = (yaw, 0.0, 0.0, 0.0);
+        (h.app.cam.target, h.app.cam.distance) = (target, 150.0);
+        settle(h);
+        crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap())
+    }
+    /// The mean X of the control points of the cage face a click at `at` picks.
+    fn picked_face_x(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<f64> {
+        let Element::Face(face) = surface::nearest(app, proj, at)? else { panic!("a face is picked") };
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        Some(form.logical.faces[face].iter().map(|&p| form.world_point(form.logical.points[p]).x).sum::<f64>() / 4.0)
+    }
+    /// Whether the cage's surface is sent as a closed body's, whose cut a section fills, or as an
+    /// open one's, whose inside it shows.
+    fn cage_is_filled(app: &mut SolveApp, proj: &Proj) -> bool {
+        let gpu = app.viewport.gpu.replace(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        view_scene(app, proj);
+        app.viewport.gpu = gpu;
+        let scene = app.preview.slot.lock().unwrap().clone().unwrap();
+        assert_ne!(scene.tris.is_empty(), scene.open_tris.is_empty());
+        !scene.tris.is_empty()
+    }
+    fn view_click(h: &mut crate::scenario::Harness, at: Pos2) {
+        assert!(!crate::shell::covered(&h.app, at), "the click is on the view");
+        h.frame_with(crate::test_support::pointer(at, true));
+        h.frame_with(crate::test_support::pointer(at, false));
+        settle(h);
+    }
+
+    /// Section Analysis starts while a Form is open. Its dialog takes the view's clicks (a point of
+    /// the design and an origin axis) and Escape, and the cage and its selection stay as they were.
+    #[test]
+    fn section_analysis_opens_over_a_form_and_its_dialog_has_the_pointer_and_escape() {
+        use solidcraft_engine::Sel;
+
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("solid.box", json!({"corner":[30,-10,-10],"length":20,"width":20,"height":20,"body_name":"Reference"})).unwrap();
+        box_form(&mut h);
+        let proj = look(&mut h, 0.0, Vec3::new(25.0, 0.0, 0.0));
+        h.app.forms_prototype.pick = Pick::Face;
+        h.app.forms_prototype.elements = BTreeSet::from([Element::Face(0)]);
+        selection::sync(&mut h.app);
+        let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        let section = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+
+        h.app.start("inspect.section");
+        h.frames(3);
+        assert!(section(&h.app), "Section Analysis opens over the Form: {:?}", h.app.status);
+        assert!(open(&h.app));
+        let [form, reference] = [Vec3::new(0.0, -10.0, 0.0), Vec3::new(40.0, -10.0, 0.0)].map(|p| proj.to_screen(p).unwrap());
+        // The point first: once the picks give a plane, Section Analysis takes no more of them (#44065).
+        view_click(&mut h, reference);
+        view_click(&mut h, form);
+        assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]), "the click was the dialog's, not the cage's");
+        let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        // The point in the middle of the design's face, then the X axis, which runs through the Form at
+        // the second click: together they give the plane Z = 0.
+        assert!(matches!(items.as_slice(), [Sel::Vertex { body, .. }, Sel::Axis { name, .. }] if name == "X" && body == "Reference"), "{items:?}");
+        assert!(!cage_is_filled(&mut h.app, &proj), "the dialog's cut opens the cage");
+        h.frame_with(crate::test_support::key(egui::Key::Delete));
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && open(&h.app), "Escape closes the dialog alone");
+        assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]));
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), source);
+
+        // Nor do the insert tool's own keys reach it while the dialog has them.
+        tools::toggle_insert(&mut h.app, true);
+        h.frames(2);
+        assert!(tools::active(&h.app));
+        h.app.start("inspect.section");
+        h.frames(3);
+        assert!(section(&h.app));
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && tools::active(&h.app), "Escape closes the dialog alone, not the tool under it");
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(!tools::active(&h.app));
+
+        // Off its middle, clear of the points a click takes first, the design's face gives the plane.
+        h.app.start("inspect.section");
+        h.frames(3);
+        view_click(&mut h, proj.to_screen(Vec3::new(35.0, -10.0, -2.0)).unwrap());
+        let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Reference"), "{items:?}");
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && open(&h.app));
+        assert_eq!(h.app.session.section.len(), 1);
+        // A tool that changes the design still waits, and the Form finishes with the section on show.
+        h.app.start("solid.extrude");
+        assert!(h.app.dialog.is_none());
+        h.app.run("form.prototype.commit", json!({})).unwrap();
+        assert!(!open(&h.app));
+        assert_eq!(h.app.session.section.len(), 1);
+    }
+
+    /// Picks stay on the side of a section that is drawn. Looking from +X, the plate hides the box
+    /// Form; a YZ cut at the origin takes away the plate and the Form's near half, so the far
+    /// half's inside is what the pointer is on. Hiding the cut brings the plate back.
+    #[test]
+    fn a_form_is_picked_only_where_a_section_keeps_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("solid.box", json!({"corner":[20,-15,-15],"length":5,"width":30,"height":30,"body_name":"Plate"})).unwrap();
+        box_form(&mut h);
+        let proj = look(&mut h, -std::f64::consts::FRAC_PI_2, Vec3::ZERO);
+        let at = proj.to_screen(Vec3::ZERO).unwrap();
+        assert!(proj.ray(at).1.x < -0.99, "the view looks along -X");
+        h.app.forms_prototype.pick = Pick::Face;
+        assert_eq!(picked_face_x(&h.app, &proj, at), None, "the plate is in front");
+        assert!(cage_is_filled(&mut h.app, &proj));
+
+        h.app.run("inspect.section", json!({"plane":"YZ","at":0})).unwrap();
+        settle(&mut h);
+        assert_eq!(picked_face_x(&h.app, &proj, at), Some(-10.0));
+        assert!(!cage_is_filled(&mut h.app, &proj), "the inside that is picked is what the view shows");
+        view_click(&mut h, at);
+        let picked: Vec<_> = h.app.forms_prototype.elements.iter().copied().collect();
+        assert!(matches!(picked.as_slice(), [Element::Face(_)]), "a click picks it too: {picked:?}");
+        h.app.forms_prototype.pick = Pick::Vertex;
+        settle(&mut h);
+        let shown = &h.app.forms_prototype.projected;
+        assert!(!shown.is_empty() && shown.iter().all(|(_, point, _)| point.x < 0.0), "no point of the cut-away half: {shown:?}");
+
+        let id = h.app.session.section[0].id;
+        h.app.run("inspect.section", json!({"hide":id})).unwrap();
+        h.app.forms_prototype.pick = Pick::Face;
+        settle(&mut h);
+        assert_eq!(picked_face_x(&h.app, &proj, at), None);
+    }
+
+    /// A mesh body around an open Form is drawn hollow: its feature edges alone, or see-through
+    /// when it has none (a smooth scan). It hides no part of the cage from a pick, and exact face
+    /// picks, which need exact bodies, work with it shown. It is solid again without the Form.
+    #[test]
+    fn a_mesh_around_a_form_is_hollow_and_leaves_its_picks_alone() {
+        for (command, params, edges) in [
+            ("solid.box", json!({"corner":[-30,-30,-30],"length":60,"width":60,"height":60}), true),
+            ("solid.sphere", json!({"center":[0,0,0],"radius":30}), false),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            let path = h.dir.join("scan.stl");
+            h.app.run(command, params).unwrap();
+            h.app.run("file.save_mesh", json!({"path":path})).unwrap();
+            h.app.run("file.new", json!({})).unwrap();
+            h.app.run("file.insert_mesh", json!({"path":path})).unwrap();
+            let scene = |app: &SolveApp| crate::viewport::build_scene(app).merged();
+            let wire = |app: &SolveApp| {
+                let world = crate::open_meshing::shown_world(app);
+                let [body] = world.bodies.as_slice() else { panic!("one mesh body") };
+                assert!(body.body.is_mesh());
+                crate::viewport::wire_ghost(app, body)
+            };
+            assert!(!wire(&h.app) && !scene(&h.app).tris.is_empty(), "{command}: solid without a Form");
+
+            box_form(&mut h);
+            let hollow = scene(&h.app);
+            assert_eq!(wire(&h.app), edges, "{command}");
+            assert!(hollow.tris.is_empty(), "{command}: no opaque face");
+            assert_eq!((hollow.lines.is_empty(), hollow.trans.is_empty()), (!edges, edges), "{command}");
+            let proj = look(&mut h, -std::f64::consts::FRAC_PI_2, Vec3::ZERO);
+            h.app.forms_prototype.pick = Pick::Face;
+            let at = proj.to_screen(Vec3::ZERO).unwrap();
+            assert_eq!(picked_face_x(&h.app, &proj, at), Some(10.0), "{command}: the cage is picked through the mesh");
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(face_press::query_for_test(&mut h.app).is_ok(), "{command}: exact picks work");
+
+            h.app.run("form.prototype.close", json!({})).unwrap();
+            h.frames(1);
+            assert!(!wire(&h.app) && !scene(&h.app).tris.is_empty(), "{command}: solid again");
         }
     }
 

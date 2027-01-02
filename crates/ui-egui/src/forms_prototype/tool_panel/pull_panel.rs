@@ -186,13 +186,7 @@ pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate:
                 .filter_map(|(i, entry)| {
                     let name = entry.name.as_ref()?;
                     let source = supports.iter().position(|(body, _)| body == name)?;
-                    let (depth, Some(face)) = super::super::surface::kept_hit(
-                        &crate::viewport::section_planes(app),
-                        entry.index.as_ref()?,
-                        &entry.mesh,
-                        origin,
-                        direction,
-                    )?
+                    let (depth, Some(face)) = surface::kept_hit(&surface::section(app), entry.index.as_ref()?, &entry.mesh, origin, direction)?
                     else {
                         return None;
                     };

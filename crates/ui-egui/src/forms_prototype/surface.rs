@@ -18,6 +18,26 @@ impl Element {
         }
     }
 }
+/// The section the view shows. The one of the frame while a dialog is open, whose preview runs its
+/// command: too much to ask at each point.
+pub(super) fn section(app: &SolveApp) -> std::borrow::Cow<'_, [solidcraft_engine::SectionPlane]> {
+    if app.dialog.is_some() { app.forms_prototype.section.as_slice().into() } else { crate::viewport::section_planes(app).into() }
+}
+/// What the ray meets first of the Form's own `mesh` under the section. A cut Form is drawn open, so
+/// the ray reaches its inside. The bodies around it are drawn with cut faces: [`kept_hit`].
+pub(super) fn visible_hit(
+    section: &[solidcraft_engine::SectionPlane],
+    index: &solidcraft_engine::geom::MeshIndex,
+    mesh: &Mesh,
+    o: Vec3,
+    d: Vec3,
+) -> Option<(f64, Option<u32>)> {
+    let (span, _) = crate::view_pick::section_ray(section, o, d)?;
+    let ray = solidcraft_kernel::form_maths::SectionRay::new(o, d, span)?;
+    let (t, face) = index.face_hit(mesh, ray.origin(), d)?;
+    ray.depth(t).map(|depth| (depth, face))
+}
+
 pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let Some(form) = &app.session.forms_prototype else { return false };
     let (mesh, index) = live_cad::occlusion(app).unwrap_or((&form.surface.mesh, &form.surface.index));
@@ -26,7 +46,7 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
 /// [`visible`] in front of `mesh`, the Form as drawn.
 pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
     // What a section view cuts away is neither seen nor picked (#43453).
-    let section = crate::viewport::section_planes(app);
+    let section = section(app);
     if !crate::view_pick::section_keeps(&section, point) {
         return false;
     }
@@ -39,13 +59,13 @@ pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, 
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = kept_hit(&section, index, mesh, o, d);
+    let hit = visible_hit(&section, index, mesh, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
     visibility.own_surface_visible(hit.map(|(depth, _)| depth)) && !context::occludes(app, context_origin, context_direction, context_depth)
 }
-/// What the ray meets first of `mesh` under the section: the ray comes in where the section
+/// What the ray meets first of `mesh`, a body around the Form, under the section: the ray comes in where the section
 /// begins to keep material. Where it comes in inside a closed mesh it meets the cut face there,
 /// which is no face to pick (`None` for its owner) and hides what lies behind it.
 pub(super) fn kept_hit(
@@ -150,7 +170,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
         } else {
             (&form.surface.mesh, &form.surface.index)
         };
-        let (depth, owner) = kept_hit(&crate::viewport::section_planes(app), index, mesh, o, d)?;
+        let (depth, owner) = visible_hit(&section(app), index, mesh, o, d)?;
         if context::occludes(app, o, d, depth) {
             return None;
         }
