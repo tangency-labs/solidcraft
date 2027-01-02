@@ -21,15 +21,22 @@
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_executive::{FitKind, NoRoomReason};
 use solidcore::boolean::api_brep::boolean_union;
+use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::Point3;
+use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
+use solidcore::sweep::api_brep::create_rotational_sweep;
 use solidcore::topology::brep::mirror::transform_matrix;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
+use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::face::p2 as face;
 use solidcore::topology::EdgeId;
 use solidcore::{Brep, Kernel};
 
@@ -78,6 +85,17 @@ fn round(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64) -> Result<(), Refusal
     })
 }
 
+/// The same round on several edges at once; the refusal's words where there is one.
+fn round_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], r: f64) -> Result<(), String> {
+    let mut session = FilletSession::new(k, b).unwrap();
+    session
+        .prepare_constant_radius_edges(k, edges, r, 1, 2, 0.0)
+        .unwrap();
+    session
+        .do_fillet(k)
+        .map_err(|_| session.error_info().comment.clone())
+}
+
 /// A round wider than the rim it rounds: a ball of r2 inside a pin of radius R < 2 (the
 /// fork's capi test of 4ebf04e/a3d6d81). The side curves toward the ball by 1 / R, so the
 /// ball fits while 1 - r / R > 0: refused naming R, and the largest radius that builds is R
@@ -118,6 +136,217 @@ fn volume(k: &Kernel, b: &mut Brep) -> f64 {
         key_of: &|_| ObjectKey(0),
     };
     brep_volume(k, b, 1e-8, &attrs).unwrap()
+}
+
+/// The cone rises 12 for a radius of 5: theta = atan(5/12), sin(theta) = 5/13,
+/// cos(theta) = 12/13 and tan(theta/2) = 1/5. For round radius r, its meridian
+/// centre is (c,z0) = (a-r,h-r/5), cylinder foot (a,z0), cone foot (a-r/13,z0+5r/13).
+/// Integrate disks, with t = 5r/13, a = 5s and h = 10s:
+///
+/// ```text
+/// V/pi = a^2 z0 + integral_0^t (c + sqrt(r^2-u^2))^2 du + (a-r/13)^2 (h+12s-z0-t)/3
+/// integral = (c^2+r^2) t - t^3/3 + c (t sqrt(r^2-t^2) + r^2 theta)
+/// ```
+///
+/// At s = 1, r = 20 this is `pi (105650/39 - 6000 atan(5/12))`, about 1068.86 mm^3, independently
+/// of a kernel result.
+fn conical_pin_volume(scale: f64, r: f64) -> f64 {
+    let a = 5.0 * scale;
+    let h = 10.0 * scale;
+    let c = a - r;
+    let z0 = h - r / 5.0;
+    let t = 5.0 * r / 13.0;
+    let foot = a - r / 13.0;
+    let arc = (c * c + r * r) * t - t * t * t / 3.0
+        + c * (t * 12.0 * r / 13.0 + r * r * det::atan2(5.0, 12.0));
+    std::f64::consts::PI * (a * a * z0 + arc + foot * foot * (22.0 * scale - z0 - t) / 3.0)
+}
+
+/// A ball may pass beyond the cylinder's axis while its short contact arc stays
+/// entirely on one side. The whole spindle torus intersects itself, but this
+/// trimmed arc's revolution is a simple surface tangent to both straight meridians.
+#[test]
+fn conical_pin_rounds_wider_than_the_cylinder_keep_the_correct_torus_sheet() {
+    for (scale, radius, turned) in [
+        (1.0, 20.0, false),
+        (1.2, 28.5, false),
+        (1.0, 20.0, true),
+        // The nearest formerly supported size: centre on the axis, unchanged.
+        (1.0, 5.0, false),
+    ] {
+        let mut k = kernel();
+        let pts = [
+            Point3::ZERO,
+            Point3::new(5.0 * scale, 0.0, 0.0),
+            Point3::new(5.0 * scale, 0.0, 10.0 * scale),
+            Point3::new(0.0, 0.0, 22.0 * scale),
+        ];
+        let curves: Vec<Curve> = (0..4)
+            .map(|i| {
+                Curve::from(BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % 4]).unwrap())
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut b =
+            create_rotational_sweep(&mut k, &refs, Point3::ZERO, Point3::Z, 360.0, false).unwrap();
+        // halfway round the rim from the seam, which passes the rim at +x
+        let mut at = Point3::new(-5.0 * scale, 0.0, 10.0 * scale);
+        if turned {
+            // rows: where x, y and z go, then the move
+            let m = [
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [31.0, -17.0, 9.0, 1.0],
+            ];
+            transform_matrix(&mut k, &mut b, &m, true).unwrap();
+            at = Point3::new(at.z + 31.0, at.y - 17.0, -at.x + 9.0);
+        }
+        let before = volume(&k, &mut b);
+        let unrounded = 350.0 * std::f64::consts::PI * scale * scale * scale;
+        assert!((before - unrounded).abs() <= 1e-8 * unrounded);
+        round(&mut k, &mut b, at, radius)
+            .map_err(|r| r.comment)
+            .unwrap();
+        assert!(is_manifold_solid(&b).unwrap());
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(
+            check.is_valid(),
+            "r{radius}, turned {turned}: {:?}",
+            check.lines()
+        );
+        assert_eq!(b.faces().ids().count(), 4);
+        let want = conical_pin_volume(scale, radius);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "r{radius}, turned {turned}: {got} vs {want}"
+        );
+        assert!(got < before);
+        assert_pin_round_rebuilds(&k, &b);
+    }
+}
+
+/// The same pin joined from a cylinder and a cone: their seams meet the rim apart, so the rim is two
+/// edges and the round two pieces, which share a section at each seam.
+#[test]
+fn a_pin_joined_from_a_cylinder_and_a_cone_takes_the_round_of_a_turned_one() {
+    for radius in [20.0, 7.5] {
+        for turn in [0.6, -0.6, 2.5] {
+            for other_first in [false, true] {
+                let mut k = kernel();
+                let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+                let pts = [
+                    Point3::new(0.0, 0.0, 10.0),
+                    Point3::new(5.0, 0.0, 10.0),
+                    Point3::new(0.0, 0.0, 22.0),
+                ];
+                let curves: Vec<Curve> = (0..3)
+                    .map(|i| {
+                        Curve::from(
+                            BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % 3]).unwrap(),
+                        )
+                    })
+                    .collect();
+                let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+                let mut tip =
+                    create_rotational_sweep(&mut k, &refs, Point3::ZERO, Point3::Z, 360.0, false)
+                        .unwrap();
+                let (s, c) = (det::sin(turn), det::cos(turn));
+                let m = [
+                    [c, s, 0.0, 0.0],
+                    [-s, c, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                transform_matrix(&mut k, &mut tip, &m, true).unwrap();
+                let mut b = boolean_union(&mut k, pin, tip).unwrap();
+                let mut rim: Vec<EdgeId> = Vec::new();
+                for i in 0..12 {
+                    let a = 0.1 + f64::from(i) * std::f64::consts::PI / 6.0;
+                    let at = Point3::new(5.0 * det::cos(a), 5.0 * det::sin(a), 10.0);
+                    let e = pick(&k, &b, at);
+                    if !rim.contains(&e) {
+                        rim.push(e);
+                    }
+                }
+                assert_eq!(rim.len(), 2, "turn {turn}");
+                if other_first {
+                    rim.reverse();
+                }
+                round_edges(&mut k, &mut b, &rim, radius)
+                    .map_err(|why| format!("r{radius}, turn {turn}: {why}"))
+                    .unwrap();
+                assert!(is_manifold_solid(&b).unwrap());
+                let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "r{radius}, turn {turn}: {:?}",
+                    check.lines()
+                );
+                let want = conical_pin_volume(1.0, radius);
+                let got = volume(&k, &mut b);
+                assert!(
+                    (got - want).abs() <= 1e-8 * want,
+                    "r{radius}, turn {turn}: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+/// A drilled hole of radius 5 in a block of radius 12 and height 30, 10 deep to its cone and 22 to
+/// its tip: the pin above, upside down, taken out. The round between its wall and its cone adds what
+/// the pin's takes off, so the hole left is [`conical_pin_volume`]: 144 pi 30 less that.
+#[test]
+fn a_drilled_hole_takes_a_round_wider_than_itself_at_its_cone() {
+    for radius in [20.0, 6.5] {
+        let mut k = kernel();
+        let pts = [
+            Point3::ZERO,
+            Point3::new(12.0, 0.0, 0.0),
+            Point3::new(12.0, 0.0, 30.0),
+            Point3::new(5.0, 0.0, 30.0),
+            Point3::new(5.0, 0.0, 20.0),
+            Point3::new(0.0, 0.0, 8.0),
+        ];
+        let curves: Vec<Curve> = (0..6)
+            .map(|i| {
+                Curve::from(BSplineCurve::create_line_segment(3, pts[i], pts[(i + 1) % 6]).unwrap())
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut b =
+            create_rotational_sweep(&mut k, &refs, Point3::ZERO, Point3::Z, 360.0, false).unwrap();
+        round(&mut k, &mut b, Point3::new(-5.0, 0.0, 20.0), radius)
+            .map_err(|r| r.comment)
+            .unwrap();
+        assert!(is_manifold_solid(&b).unwrap());
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "r{radius}: {:?}", check.lines());
+        assert_eq!(b.faces().ids().count(), 6);
+        let want = 4320.0 * std::f64::consts::PI - conical_pin_volume(1.0, radius);
+        let got = volume(&k, &mut b);
+        assert!(
+            (got - want).abs() <= 1e-8 * want,
+            "r{radius}: {got} vs {want}"
+        );
+        assert_pin_round_rebuilds(&k, &b);
+    }
+}
+
+fn assert_pin_round_rebuilds(k: &Kernel, b: &Brep) {
+    let mut definitions = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(b, f).unwrap().unwrap();
+        if s.procedural_blend().is_some() {
+            let record = exact_to_record(k, s).unwrap();
+            let rebuilt = exact_rebuild(k, &record).unwrap();
+            assert_eq!(exact_to_record(k, &rebuilt).unwrap(), record);
+            definitions += 1;
+        }
+    }
+    assert_eq!(definitions, 1);
 }
 
 /// A pin of radius 2 standing on a plate whose top is the plane z = x tan 60 degrees, its

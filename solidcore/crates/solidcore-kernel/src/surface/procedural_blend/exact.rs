@@ -178,10 +178,19 @@ fn own_torus(net: &Surface) -> Result<Option<Implicit>> {
             );
             let along = (centre - o).dot(axis);
             let across = (centre - o) - axis * along;
+            // The generator may lie opposite its circle's centre across the axis.
+            // Keep that sign: (rho + R)^2 + z^2 = r^2 is the inner spindle sheet,
+            // whereas a positive major radius names (rho - R)^2 + z^2 = r^2.
+            let radial = *p0 - o - axis * (*p0 - o).dot(axis);
+            let major = if across.dot(radial) < 0.0 {
+                -across.length()
+            } else {
+                across.length()
+            };
             Ok(Some(Implicit::Torus {
                 centre: o + axis * along,
                 axis,
-                major: across.length(),
+                major,
                 minor: (*p0 - centre).length(),
             }))
         }
@@ -771,8 +780,10 @@ impl ExactRound {
         // centre, and the change of its radii. The net's own points may move by far less
         // ([`tori_apart_over`]): over a short arc the centre and the radius are off together
         let turn = det::atan2(d.cross(axis).length(), d.dot(axis).abs());
-        let whole =
-            turn * (big_r + r) + (c - centre).length() + (big_r - major).abs() + (r - minor).abs();
+        let whole = turn * (big_r.abs() + r)
+            + (c - centre).length()
+            + (big_r - major).abs()
+            + (r - minor).abs();
         let distance = hull(&form)
             .and_then(|net| tori_apart_over(&net, (c, d, big_r, r), (centre, axis, major, minor)))
             .map_or(whole, |over_net| over_net.min(whole));
