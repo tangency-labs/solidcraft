@@ -997,7 +997,6 @@ crates/feature-holes/src/hole_stacks.rs:extent dot=2
 crates/feature-holes/src/hole_stacks.rs:feet_of dot=1
 crates/feature-holes/src/hole_stacks.rs:foot dot=1
 crates/feature-holes/src/hole_stacks.rs:frame_axis cross=1,normalized=1
-crates/feature-holes/src/hole_stacks.rs:offset dot=2
 crates/feature-holes/src/hole_stacks.rs:one_cylinder dot=3
 crates/feature-holes/src/hole_stacks.rs:pair_walls dot=1
 crates/feature-holes/src/hole_stacks.rs:parallel dot=1

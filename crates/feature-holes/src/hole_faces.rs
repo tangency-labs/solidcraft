@@ -2,19 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::about_line::slope;
 use cad_values::Vec3;
 use solidcraft_kernel::query::Query;
 use solidcraft_kernel::{Body, face_edge_indices};
 
-use crate::hole_stacks::{Bore, in_line, offset};
+use crate::hole_stacks::{Bore, in_line, offset, way_out};
 
 /// Faces that turn by no more than this across an edge, in radians (1°), meet smoothly there.
 const SMOOTH: f64 = std::f64::consts::PI / 180.0;
-/// A face looks to a hole's middle when a step out of it gets nearer by more than this share of the
-/// step (a wall by all of it, a floor by nothing), and by the same to within it all round.
+/// A face looks to a hole's middle when the cosine of the angle between its normal and the way there is
+/// more than this (a wall's is 1, a floor's 0), and the same to within it all round.
 const LOOKS_IN: f64 = 0.1;
-/// The length of that step, as a share of the hole's diameter.
-const STEP: f64 = 1e-3;
 
 /// The faces of each hole of `body`, ascending, from its bores
 /// ([`crate::hole_stacks_route::hole_bores`]). From their walls a hole goes on with
@@ -121,13 +120,12 @@ impl Walk<'_> {
     /// face or the wall of another bore, which a hole can start on, looks there more in one place of
     /// the edge than in another.
     fn looks_in(&self, bore: &Bore, face: usize, edge: usize) -> bool {
-        let step = bore.d * STEP;
-        let nearer = |i: u32| {
+        let inward = |i: u32| {
             let p = self.at(edge, (f64::from(i) + 0.1) / 8.0)?;
             let normal = self.query.face_normal(face, self.query.face_uv(face, p, self.accept)?)?;
-            Some((offset(p, bore.axis, bore) - offset(p + normal * step, bore.axis, bore)) / step)
+            slope(way_out(p, bore.axis, bore), normal).map(|outward| -outward)
         };
-        let Some(all) = (0..8).map(nearer).collect::<Option<Vec<f64>>>() else { return false };
+        let Some(all) = (0..8).map(inward).collect::<Option<Vec<f64>>>() else { return false };
         let (least, most) = all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
         least > LOOKS_IN && most - least < LOOKS_IN
     }

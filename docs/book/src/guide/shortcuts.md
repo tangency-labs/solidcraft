@@ -105,7 +105,7 @@ Mouse and touch:
 | Click again on the same spot | select the next thing under the cursor (click cycling) |
 | Hold the left button still (long-press on touch), or right-click › Select Other… | list everything under the cursor to pick from |
 | Double-click a sketch curve or edge | select its chain or tangent loop |
-| Right-click the wall of a hole › Select › Select Hole Faces | select the whole hole or slot: its walls, counterbore, countersink, floor and the rounds at its ends. Select All Hole Faces does this for every hole of the body |
+| Right-click the round wall of a hole, or a round end of a slot › Select › Select Hole Faces | select the whole hole or slot: its walls, counterbore, countersink, floor and the rounds at its ends. Select All Hole Faces does this for every hole of the body |
 | Double-click an origin plane in an empty design | start the first sketch on it |
 | Right-click in the view with a dialog open | go on to the dialog's next empty selection box; once every box has something, OK. An empty box the feature needs stays, and the status line says what to pick (off by default; turn it on in Preferences › General › Dialogs › Right-click confirms dialog inputs) |
 | Double-click the middle button | go Home: the home view, framing everything shown (Preferences › Navigation › Middle double-click: Home, Fit or Off) |
