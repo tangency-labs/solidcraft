@@ -551,6 +551,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_instructions;
 mod step_pmi_preview;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
@@ -3750,6 +3751,7 @@ impl SolveApp {
                     // Commands can replace the document inside this tab without switching
                     // tabs. Its feature ids must not inherit views from the old design.
                     documents::forget_sketch_views(self);
+                    self.docs.step_instructions.clear();
                     documents::release_panels(self);
                     documents::reset_chat(self);
                     // The design in the tab now reads its links by itself within the folders of
@@ -3800,6 +3802,9 @@ impl SolveApp {
                     {
                         documents::design_opened(self, &path);
                     }
+                }
+                if matches!(id, "doc.open" | "file.insert_step") {
+                    self.docs.step_instructions.extend(step_instructions::Import::read(v));
                 }
                 if matches!(id, "file.save" | "file.save_as") {
                     history_folds::remember(self);
@@ -6291,6 +6296,7 @@ impl SolveApp {
             print_face_ui::say_left_out(self, text, true);
         }
         toolbar::say_pmi_read(self, &r, said);
+        step_instructions::announce(self, &r, said || r["pmi"].is_object());
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
@@ -6444,6 +6450,7 @@ impl SolveApp {
             self.set_status(summary, false);
         }
         toolbar::say_pmi_read(self, &r, said);
+        step_instructions::announce(self, &r, said || r["pmi"].is_object());
         Ok(())
     }
 
