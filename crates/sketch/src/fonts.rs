@@ -139,11 +139,22 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
 /// a file without an extension whose font is in the resource fork, so that it reads as empty
 /// (#44163). One of those is installed, only not readable here, and the message says so.
 fn unknown_font(dirs: &[PathBuf], name: &str) -> SketchError {
+    unknown_font_checked(dirs, name, check_font_file)
+}
+
+/// [`unknown_font`] looking only where `check` lets the search for fonts look.
+fn unknown_font_checked(dirs: &[PathBuf], name: &str, check: impl Fn(&Path) -> std::result::Result<(), String>) -> SketchError {
     let wanted = normalize(name);
     let mut folders: Vec<(PathBuf, u8)> = dirs.iter().map(|dir| (dir.clone(), 0)).collect();
     while let Some((folder, depth)) = folders.pop() {
+        if check(&folder).is_err() {
+            continue;
+        }
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = entry.path();
+            if check(&path).is_err() {
+                continue;
+            }
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() && depth < 2 {
                 folders.push((path, depth + 1));
@@ -1737,6 +1748,18 @@ mod tests {
         assert!(said.contains("font suitcase") && said.contains("Century Gothic"), "{said}");
         for name in ["Other", "Garamond"] {
             let said = unknown_font(&dirs, name).to_string();
+            assert!(said.contains("not an installed font family"), "{said}");
+        }
+        // A folder or a file the search for fonts may not look at stays unread here too.
+        for refused in ["Microsoft", "Century Gothic"] {
+            let check = |p: &Path| if p.ends_with(refused) { Err("no".to_string()) } else { Ok(()) };
+            let said = unknown_font_checked(&dirs, "century gothic", check).to_string();
+            assert!(said.contains("not an installed font family"), "{said}");
+        }
+        // Neither a folder nor a file that the search may not look at is looked at.
+        for refused in [root.join("Microsoft"), root.join("Microsoft").join("Century Gothic")] {
+            let check = |p: &Path| if p == refused { Err("refused".to_string()) } else { Ok(()) };
+            let said = unknown_font_checked(&dirs, "century gothic", check).to_string();
             assert!(said.contains("not an installed font family"), "{said}");
         }
         std::fs::remove_dir_all(root).unwrap();
