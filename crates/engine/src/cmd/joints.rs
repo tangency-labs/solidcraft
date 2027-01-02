@@ -772,6 +772,15 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
     );
 }
 
+/// A drive that places its design at the start again writes the solve it kept from the first
+/// placement there: every test checks it is the solve of the session's design, to the last bit.
+#[cfg(test)]
+pub(super) fn same_as_a_drive_solution(s: &Session, held: &joints::Held, kept: &joints::Solution) {
+    let own = joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, joints::Analysis::Placement).grounded_placements();
+    same_solve(kept, &own);
+    assert_eq!(kept.jointed_copies, own.jointed_copies, "copies placed by a joint");
+}
+
 /// Refresh coupled links from the last recorded cam baseline when only joint values and
 /// occurrence poses changed, or fall back to a full [`recouple`].
 fn recouple_from_settled(s: &mut Session) {

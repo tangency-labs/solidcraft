@@ -446,6 +446,31 @@ fn a_follower_taken_along_stops_the_bearing_at_a_contact() {
     assert!(d["stopped_by_contact"].is_null() && close(shown(&mut s, "Tappet"), 2.0, 1e-3), "{d}");
 }
 
+/// With contact on, drives of the bearing that keep the solve of their start give what drives that solve it
+/// each time give, the cam's table worked out again on the way.
+#[test]
+fn a_drive_of_a_cam_s_bearing_that_keeps_its_start_is_as_without() {
+    let (mut kept, mut again) = (cam_on_a_bearing(), cam_on_a_bearing());
+    for s in [&mut kept, &mut again] {
+        part(s, "Stop", [E + R + 25.0, -1.0, 1.0]);
+        let stop = occ(s, "Stop");
+        run(s, "occurrence.ground", json!({"occurrence": stop, "grounded": true}));
+        run(s, "contact.create", json!({"occurrences": ["Tappet", "Stop"]}));
+    }
+    let drive = |s: &mut Session, joint: &str, value: i32, keeps: bool| {
+        crate::cmd::motion::KEEPS_START.with(|k| k.set(keeps));
+        crate::cmd::joints::solve_counts::take();
+        let reply = run(s, "joint.drive", json!({"joint": joint, "value": value})).to_string();
+        crate::cmd::motion::KEEPS_START.with(|k| k.set(true));
+        (crate::cmd::joints::solve_counts::take().0, reply, s.doc.to_json())
+    };
+    for (joint, value) in [("Adjust", 12), ("Adjust", 2), ("Cam", 90), ("Adjust", -5)] {
+        let (kept, again) = (drive(&mut kept, joint, value, true), drive(&mut again, joint, value, false));
+        assert_eq!((&kept.1, &kept.2), (&again.1, &again.2), "{joint} to {value}");
+        assert!(kept.0 < again.0, "{joint} to {value}: {} solves, {} without", kept.0, again.0);
+    }
+}
+
 /// #41448: where the bearing stays, a drive is solved as often as before, and the cam's table is
 /// the one it had, to the last bit.
 #[test]

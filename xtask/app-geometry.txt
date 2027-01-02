@@ -514,7 +514,6 @@ crates/engine/src/cmd/component_align.rs:align dot=1
 crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
 crates/engine/src/cmd/component_matrix.rs:axis_angle dot=1,normalized=1
 crates/engine/src/cmd/component_properties.rs:proper_rotation cross=1,dot=5
-crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::samples_within components=6
 crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=2
 crates/engine/src/cmd/drawing_dimension.rs:diameter_by_default dot=2
 crates/engine/src/cmd/drawing_dimension.rs:short_edge_warning components=6,dot=2,normalized=2
