@@ -1746,7 +1746,8 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
 /// wall or a floor in it, or one that leaves a curved face beside the gap, is not healed here and
 /// goes on as it did (a wall under a chamfer has the outline of a chamfer, and would be taken off
 /// as one instead of with its pocket). `None` for those, where no corner goes elsewhere than to
-/// the nearest, or where the heal or its check refuses; a stop is passed on.
+/// the nearest, or where the heal or its check refuses, the check against the rest of the part
+/// ([`clear_of_the_rest`]) among them, so that the first refusal stands; a stop is passed on.
 fn heal_to_flanks(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64) -> Result<Option<Body>> {
     let healed = guard("delete face", || {
         if !all_rounds(body, rec, del)? {
@@ -1756,7 +1757,7 @@ fn heal_to_flanks(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64) -> 
         if !gap.off_nearest || !gap.neighbours.iter().all(|f| gap.planes.contains_key(f)) {
             return Ok(None);
         }
-        heal(gap, rec, del, &BTreeSet::new(), size, body)?.map(Some)
+        clear_of_the_rest(body, heal(gap, rec, del, &BTreeSet::new(), size, body)??).map(Some)
     });
     match healed {
         Err(e) if !stopped() => {
@@ -3299,13 +3300,32 @@ fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> b
 
 /// Per vertex of a deleted face, the faces that stay beside its gap: the deleted faces of `del`
 /// that hang together at their corners make one gap, and every other face at one of those corners
-/// is beside it. The corners of one gap share its set. `vfaces` are the faces at each vertex, `n`
-/// the number of faces.
+/// is beside it. Gaps with a face between them that has no corner but theirs are one gap too: the
+/// chamfer strips between a boss's walls and its top, all of those picked, would close over the top
+/// to a roof and run down to the plate beside it, each gap on its own (#38568). The corners of one
+/// gap share its set. `vfaces` are the faces at each vertex, `n` the number of faces.
 fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, std::rc::Rc<BTreeSet<usize>>> {
     let mut gaps: Vec<usize> = (0..n).collect();
     let deleted = |fs: &[usize]| fs.iter().copied().filter(|f| del.contains(f)).collect::<Vec<_>>();
     for fs in vfaces.values() {
         for pair in deleted(fs).windows(2) {
+            let [a, b] = pair[..] else { continue };
+            let (a, b) = (crate::heal::find(&mut gaps, a), crate::heal::find(&mut gaps, b));
+            if let Some(root) = gaps.get_mut(a) {
+                *root = b;
+            }
+        }
+    }
+    // Per face that stays, a deleted face at each of its corners; `None` at a corner off the gaps.
+    let mut corners: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    for fs in vfaces.values() {
+        let at = deleted(fs).first().copied();
+        for f in fs.iter().filter(|f| !del.contains(f)) {
+            corners.entry(*f).or_default().push(at);
+        }
+    }
+    for between in corners.into_values().filter_map(|at| at.into_iter().collect::<Option<Vec<usize>>>()) {
+        for pair in between.windows(2) {
             let [a, b] = pair[..] else { continue };
             let (a, b) = (crate::heal::find(&mut gaps, a), crate::heal::find(&mut gaps, b));
             if let Some(root) = gaps.get_mut(a) {
