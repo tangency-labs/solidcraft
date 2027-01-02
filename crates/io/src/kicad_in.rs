@@ -6195,6 +6195,9 @@ fn parse_footprint(
     let mut texts = Vec::new();
     for child in children(expr) {
         match head(child) {
+            // A model switched off in the footprint is not shown, so it stays out (as in KiCad's own
+            // STEP export): it can be another version of the part that is shown.
+            Some("model") if is_hidden(child) => {}
             Some("model") => {
                 *model_count = model_count.saturating_add(1);
                 if *model_count > MAX_MODELS {
@@ -6363,7 +6366,7 @@ fn numeric_atoms(expr: &Expr<'_>) -> Option<Vec<f64>> {
     (!values.is_empty()).then_some(values)
 }
 
-/// Is this text or effects container hidden (`hide`, or `(hide yes)`)? `(hide no)` is not.
+/// Is this text, effects container or 3D model hidden (`hide`, or `(hide yes)`)? `(hide no)` is not.
 fn is_hidden(expr: &Expr<'_>) -> bool {
     children(expr).iter().any(|child| match child {
         Expr::Atom(value) => value == "hide",
