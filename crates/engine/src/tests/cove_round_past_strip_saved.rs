@@ -9,6 +9,32 @@ fn part(s: &mut Session) -> (f64, u64) {
     (b["volume_mm3"].as_f64().unwrap(), b["kernel"]["faces"].as_u64().unwrap())
 }
 
+/// #44820: `round-past-low-wall-0.79.0.sc`, saved by SolidCraft 0.79.0: a bar 4 wide whose low wall at x = 0 runs at
+/// z = 1.5 into a cove of radius 3.5 under a ledge, on a floor that is a sphere of radius 41 about (1, 0). The edge of
+/// the wall and the floor has a round of 5, more than the wall is high.
+///
+/// The ball rests on the cove, but 0.79.0 carried the wall on past its top and took off 24.89, with a notch above the
+/// wall. The space under the rolling ball, integrated over the floor below it between the contact lines on the sphere
+/// and on the cove, is 13.2067. The round may miss that by a thousandth or so, as it is fitted.
+///
+/// The design opens as saved and the note says A came out differently. After Undo the round takes off that volume.
+#[test]
+fn a_round_0_79_0_cut_into_the_bar_past_a_low_wall_rolls_on_to_the_cove() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-past-low-wall-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (saved, _) = part(&mut s);
+    assert!((saved - 563.4830452).abs() < 1e-5, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    let (kept, _) = part(&mut s);
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (rebuilt, _) = part(&mut s);
+    assert!((588.3738434 - rebuilt - 13.2067).abs() < 0.03, "rebuilt: {rebuilt}");
+}
+
 /// #24318: `cove-round-past-strip-0.69.0.sc`, saved by SolidCraft 0.69.0, is a block whose front leans in,
 /// turns through a narrow cove of radius 6.5 about (y 14, z 32.5) and goes on upright at y = 20.5. The edge
 /// of its flat side x = 15 with the leaning front and the cove has a round of 2, which ends on the bevel

@@ -120,6 +120,51 @@ impl Implicit {
             }
         }
     }
+
+    /// The unit direction in which [`Self::signed_distance`] grows fastest at `x` (its
+    /// gradient): the surface's normal at the point of it nearest `x`, towards the side the
+    /// distance is positive on. `None` where `x` has no single nearest point: on a cone's,
+    /// cylinder's or torus's axis, on a torus's circle, at a sphere's centre.
+    #[must_use]
+    pub fn away(&self, x: Vec3) -> Option<Vec3> {
+        // the axial part of `x` about an axis through `o`, and the unit radial direction with
+        // its length
+        let about = |o: Vec3, axis: Vec3| {
+            let v = x - o;
+            let h = v.dot(axis);
+            let w = v - axis * h;
+            let rho = w.length();
+            (rho > crate::math::EFF_ZERO).then(|| (h, w * (1.0 / rho), rho))
+        };
+        match *self {
+            Self::Plane { normal, .. } => Some(normal),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                ..
+            } => {
+                let (_, out, _) = about(origin, axis)?;
+                Some((out - axis * tan_angle) * (1.0 / (1.0 + tan_angle * tan_angle).sqrt()))
+            }
+            Self::Sphere { centre, .. } => {
+                let v = x - centre;
+                let length = v.length();
+                (length > crate::math::EFF_ZERO).then(|| v * (1.0 / length))
+            }
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                ..
+            } => {
+                let (h, out, rho) = about(centre, axis)?;
+                let v = out * (rho - major) + axis * h;
+                let length = v.length();
+                (length > crate::math::EFF_ZERO).then(|| v * (1.0 / length))
+            }
+        }
+    }
 }
 
 /// A polynomial in Bernstein form over a patch, degrees `(p, q)`, `c[i (q + 1) + j]`.
@@ -6168,6 +6213,51 @@ mod tests {
             form.into_owned(),
             AnalyticSupport::of(s).unwrap().implicit(),
         )
+    }
+
+    /// [`Implicit::away`] is the gradient of [`Implicit::signed_distance`]: a unit vector, its
+    /// parts the distance's central differences, on both sides of each kind of surface; and there
+    /// is none on an axis, on a torus's circle or at a sphere's centre.
+    #[test]
+    fn away_is_the_signed_distance_s_gradient() {
+        let origin = Vec3::new(1.0, -2.0, 0.5);
+        let axis = Vec3::new(2.0, -1.0, 2.0) * (1.0 / 3.0);
+        let round = |radius: f64, tan_angle: f64| Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        };
+        let torus = Implicit::Torus {
+            centre: origin,
+            axis,
+            major: 4.0,
+            minor: 1.5,
+        };
+        let ball = Implicit::Sphere {
+            centre: origin,
+            radius: 3.0,
+        };
+        let flat = Implicit::Plane {
+            origin,
+            normal: axis,
+        };
+        for face in [flat, round(3.0, 0.0), round(3.0, 0.4), ball, torus] {
+            for x in [Vec3::new(2.0, -1.0, 1.5), Vec3::new(-6.0, 3.0, 5.0)] {
+                let away = face.away(x).unwrap();
+                assert!((away.length() - 1.0).abs() < 1e-12, "{face:?} at {x:?}");
+                let h = 1e-5;
+                for along in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    let slope = (face.signed_distance(x + along * h)
+                        - face.signed_distance(x - along * h))
+                        / (2.0 * h);
+                    assert!((slope - away.dot(along)).abs() < 1e-8, "{face:?} at {x:?}");
+                }
+            }
+        }
+        for face in [round(3.0, 0.0), ball, torus] {
+            assert!(face.away(origin).is_none(), "{face:?}");
+        }
     }
 
     /// The recognised repair must restore both representations even with symmetric

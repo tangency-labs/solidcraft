@@ -19,6 +19,7 @@
 //! |------------------------------------------|----------|
 //! | `FilletSession::roll_over_tangent_edges`, `round_apart`, `rounds_ends`, `face_vertices` (private) | none |
 //! | `rails_wholly_past`, `sides_wholly_off`, `rail_starts_at_a_joint`, `carried` (private) | none (the tangent case `ProcessFullRollOver` refuses as "Unimplemented Tangent Rollover Case") |
+//! | `rolls_between_leaning_ends`, `off_only_at_the_ends` (private) | none (SolidCraft #44820) |
 //! | `is_ball_at`, `contact_at`, `offset_proved_regular`, `offset_proved_on_meridian`, `nurb_offset_unfolded` (private) | none |
 //! | `SessionObjects::rolled_rails_on_their_faces`, `rail_within_face`, `rail_clear_of` (private) | none |
 //!
@@ -38,7 +39,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use super::ball_regular::{ball_section_at, ball_section_from, ops_of, set_ball_radius};
+use super::ball_regular::{ball_section_from, ball_section_on_a_sphere, ops_of, set_ball_radius};
 use super::fit_size::{circle_of, support_of, Support};
 use super::trim_at_creases::curve_plane_crossings;
 use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
@@ -67,6 +68,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::ANG_TOL_RAD;
+use crate::intersect::api_intersectors::curve_plane_parameters;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
@@ -1279,6 +1281,32 @@ fn sections(
     Ok(Some(out))
 }
 
+/// The ball's section of `solver` at `t` along `curve`. On the trace's domain
+/// ([`SeamDomain::Extended`]), on a sphere beside another analytic face, it is found from the
+/// surfaces' equations ([`ball_section_on_a_sphere`], SolidCraft #44820): one station of the
+/// edge without a section is read as "no roll-over", and at the sphere's pole the solve for the
+/// contacts' parameters has none to give. Elsewhere, and where that finds no ball, solved with
+/// `guess` to fall back on (`ball_regular`'s function of this name).
+///
+/// # Errors
+/// Those of the two.
+fn ball_section_at(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    curve: &Curve,
+    t: f64,
+    guess: Option<&TsectPnt>,
+    seam: SeamDomain,
+) -> Result<Option<TsectPnt>> {
+    if matches!(seam, SeamDomain::Extended) {
+        if let Some(section) = ball_section_on_a_sphere(k, solver, curve, t)? {
+            return Ok(Some(section));
+        }
+    }
+    super::ball_regular::ball_section_at(k, target, solver, curve, t, guess, seam)
+}
+
 /// Halvings of the step from one section to the next where the ball's centre leaves the
 /// previous one's neighbourhood ([`section_walked`]).
 const WALK_HALVINGS: u32 = 4;
@@ -2104,6 +2132,17 @@ fn rails_wholly_past(
             }
         }
     }
+    // no face beyond carries the ball at every section, which are square to the edge: between
+    // ends that lean, its contacts next to them may lie beside that face, which the end faces cut
+    // off there
+    if alone && out.iter().all(Option::is_none) {
+        if let Some(rolled) =
+            rolls_between_leaning_ends(k, target, solver, inputs, &mut sides, tangency)?
+        {
+            // as a roll past a wall: where the blend then fails, it is built or refused as without
+            return Ok((rolled, true));
+        }
+    }
     // Neither sharp edge need carry the ball while the other contact stays on its face:
     // both contacts can lie past their faces until the ball rests on both edges together.
     // Try those pairs before leaving both sides unrolled. The same fan and section checks
@@ -2229,6 +2268,131 @@ fn rails_wholly_past(
     }
     let past_a_wall = sides.past_a_wall && out.iter().any(Option::is_some);
     Ok((out, past_a_wall))
+}
+
+/// Not the fork's (SolidCraft #44820): the roll of a convex round over a smooth edge between ends
+/// that lean, where no face beyond carries its ball at every section ([`rails_wholly_past`]).
+///
+/// The sections are square to the round's edge. Where the end faces are not, and draw together
+/// away from the edge, the face beyond is shorter than the edge: next to an end the ball's contact
+/// lies beside that face, though the round ends on the end face before it gets there. Such a roll is
+/// taken where the contact lies on the face beyond at one unbroken run of sections and is off it
+/// only from there to the edge's ends ([`off_only_at_the_ends`]), and there past the smooth edge
+/// still ([`past_the_smooth_edge`]). It is a proposal, as every roll
+/// from sections: the rail as traced and trimmed by the end faces is proved on the face beyond
+/// after the trace ([`rail_within_face`]), or the blend is refused.
+///
+/// One side only, the other's contact not wholly off its face: with both rolling, neither's
+/// sections speak for the other's. Not for a concave round, whose other constructions stay, nor
+/// for a piece of an edge split at a tangent seam, which has its own test of its ends
+/// ([`end_contact_beside`]). `sides` is as before after.
+///
+/// # Errors
+/// Those of [`carried`] and of the concavity test.
+fn rolls_between_leaning_ends(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &mut Sides,
+    tangency: &mut Tangency,
+) -> Result<Option<[Option<Rollover>; 2]>> {
+    let rail = match sides.wholly_off {
+        [true, false] => 0,
+        [false, true] => 1,
+        _ => return Ok(None),
+    };
+    let found: Vec<Rollover> = sides
+        .candidates
+        .get(rail)
+        .into_iter()
+        .flatten()
+        .filter(|r| !r.onto_edge)
+        .copied()
+        .collect();
+    if inputs.seam_split || inputs.not_circular || found.is_empty() {
+        return Ok(None);
+    }
+    // on the pass's copy: the test builds edge uses' UV trims
+    let copy = tangency.concavity_copy(k, target)?;
+    if !edge_bounds_material(copy, inputs.edge)? || is_concave_edge(k, copy, inputs.edge)? {
+        return Ok(None);
+    }
+    sides.beside_ends = true;
+    let rolled = (|| -> Result<Option<[Option<Rollover>; 2]>> {
+        for rollover in found {
+            k.check_cancelled(OP)?;
+            let mut trial = [None, None];
+            if let Some(side) = trial.get_mut(rail) {
+                *side = Some(rollover);
+            }
+            if carried(k, target, solver, inputs, sides, trial, true)? {
+                return Ok(Some(trial));
+            }
+        }
+        Ok(None)
+    })();
+    sides.beside_ends = false;
+    rolled
+}
+
+/// Whether `contact`, the ball's in the plane square to the filleted edge `curve` at `t`, lies past
+/// the smooth edge `over` of the face beside the round, on the side of the face beyond it. There an
+/// end face that leans can have cut the round off already. Short of that edge the ball is back on
+/// the face beside the round: it rests on two faces in turn along the edge, which is no roll onto
+/// one of them (SolidCraft #44820).
+///
+/// Read in that plane, from the filleted edge's point to the smooth edge's. `false` where the
+/// smooth edge does not cross the plane: a straight one is carried on for it, as an end face may
+/// cut it off before.
+///
+/// # Errors
+/// Those of the evaluations and of the crossing.
+fn past_the_smooth_edge(
+    k: &Kernel,
+    target: &Brep,
+    curve: &Curve,
+    t: f64,
+    over: EdgeId,
+    contact: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(smooth) = edge::evaluation_curve(target, over)? else {
+        return Ok(false);
+    };
+    let pv = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&from), Some(&along)) = (pv.first(), pv.get(1)) else {
+        return Ok(false);
+    };
+    let crossing = if let Some((origin, direction)) = smooth.is_line(k, 3, tolerance)? {
+        let run = direction.dot(along);
+        if run.abs() <= EFF_ZERO * direction.length() * along.length() {
+            return Ok(false);
+        }
+        Some(origin + direction * ((from - origin).dot(along) / run))
+    } else {
+        let whole = smooth.natural_interval();
+        let mut nearest: Option<(f64, Point3)> = None;
+        for s in curve_plane_parameters(k, &smooth, &whole, from, along)? {
+            let at = smooth.evaluate_point(k, s)?;
+            let far = at.distance(contact);
+            if nearest.is_none_or(|(least, _)| far < least) {
+                nearest = Some((far, at));
+            }
+        }
+        nearest.map(|(_, at)| at)
+    };
+    Ok(crossing.is_some_and(|at| {
+        let across = at - from;
+        (contact - at).dot(across) >= -tolerance * across.length()
+    }))
+}
+
+/// Whether `on`, a contact on its face or not at each section along an edge, is on it at one
+/// unbroken run of sections and off it only before and after that run.
+fn off_only_at_the_ends(on: &[bool]) -> bool {
+    let from_the_run = on.iter().skip_while(|&&on| !on);
+    on.contains(&true) && from_the_run.skip_while(|&&on| on).all(|&on| !on)
 }
 
 /// The vertices of the edge of round `i` that another round's edge has too, `ends` being each
@@ -2380,6 +2544,9 @@ struct Sides {
     /// A section is the ball only past a face's end: on a domain made to reach the rails, or
     /// with a contact read past the face's box.
     past_a_wall: bool,
+    /// Whether a rolled side's contact may lie beside the face beyond at the sections next to
+    /// the edge's ends (SolidCraft #44820, [`rolls_between_leaning_ends`]).
+    beside_ends: bool,
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -3121,6 +3288,7 @@ fn sides_wholly_off(
         onto,
         has_split,
         past_a_wall,
+        beside_ends: false,
     }))
 }
 
@@ -3785,7 +3953,15 @@ fn carried_rolled(
             *past = r.onto_edge || inputs.seam_split;
         }
     }
-    let past_domain = read_past(solver, inputs, past_domain)?;
+    let mut past_domain = read_past(solver, inputs, past_domain)?;
+    // beside the face beyond at an end, the contact is a point of that face's surface past its box
+    if sides.beside_ends {
+        for (rail, (past, rollover)) in past_domain.iter_mut().zip(&rollovers).enumerate() {
+            if let (Some(_), Some(s)) = (rollover, solver.base().surface(rail)?) {
+                *past = *past || extends_as_itself(s.surface.base_surface());
+            }
+        }
+    }
     let Some(rolled) = sections(
         k,
         target,
@@ -3855,6 +4031,8 @@ fn carried_rolled(
     // the section stands across the edge there, and the end face that trims the rail need not (a
     // slot cut through a round post beside its middle)
     let beside_at_ends = inputs.seam_split || edge_is_curved(k, target, inputs.edge)?;
+    // whether each section's contact lies on the face beyond, for a side rolled over a smooth edge
+    let mut on_beyond: [Vec<bool>; 2] = [Vec::new(), Vec::new()];
     let mut jumps_sharp_all = [true; 2];
     let mut checked_jump = [false; 2];
     for (index, section) in rolled.iter().enumerate() {
@@ -3996,13 +4174,36 @@ fn carried_rolled(
                 }
                 continue;
             }
-            if off(classify(k, target, rollover.face, uv, tolerance)?)
+            let off_beyond = off(classify(k, target, rollover.face, uv, tolerance)?);
+            let beside = off_beyond
                 && !(beside_at_ends && (index == 0 || index == last))
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
-                    .unwrap_or(false)
-            {
+                    .unwrap_or(false);
+            if beside && !sides.beside_ends {
                 return Ok(false);
+            }
+            // between ends that lean, an end's contact just past the face beyond too: near enough to
+            // that face to be let through above, it may have come back over the smooth edge
+            if off_beyond && sides.beside_ends {
+                let (Some(t), Some(slot)) = (t, solver.base().surface(rail)?) else {
+                    return Ok(false);
+                };
+                let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                if !past_the_smooth_edge(
+                    k,
+                    target,
+                    &sides.curve,
+                    t,
+                    rollover.edge,
+                    contact,
+                    tolerance,
+                )? {
+                    return Ok(false);
+                }
+            }
+            if let Some(on) = on_beyond.get_mut(rail) {
+                on.push(!beside);
             }
             if onto_one_edge
                 && sides.onto.get(rail) == Some(&true)
@@ -4030,6 +4231,11 @@ fn carried_rolled(
             }
         }
     }
+    for (on, rollover) in on_beyond.iter().zip(&rollovers) {
+        if rollover.is_some_and(|r| !r.onto_edge) && !off_only_at_the_ends(on) {
+            return Ok(false);
+        }
+    }
     if checked_jump
         .iter()
         .zip(&jumps_sharp_all)
@@ -4038,9 +4244,6 @@ fn carried_rolled(
         return Ok(false);
     }
     // the face beyond's offset by the ball, proved not to fold over the whole face
-    let Some(first) = rolled.first() else {
-        return Ok(false);
-    };
     for (rail, rollover) in rollovers.iter().enumerate() {
         let (Some(rollover), Some(&offset)) = (rollover, inputs.offsets.get(rail)) else {
             continue;
@@ -4053,6 +4256,15 @@ fn carried_rolled(
         if rollover.onto_edge {
             continue;
         }
+        // read at the first section whose contact is a point of the face
+        let on = on_beyond.get(rail).map_or(&[][..], Vec::as_slice);
+        let Some(first) = on
+            .iter()
+            .position(|&on| on)
+            .and_then(|index| rolled.get(index))
+        else {
+            return Ok(false);
+        };
         let uv = first.uv_pos(side_of(rail));
         if !offset_proved_regular(k, target, rollover.face, offset_beyond, uv)? {
             return Ok(false);
@@ -6492,6 +6704,29 @@ fn clear_of_seam(
 mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
+
+    /// Between leaning ends (#44820) the contacts may lie beside the face beyond only next to the
+    /// ends: at one end, at both or at neither, never all along, and never with a gap between two
+    /// runs on the face.
+    #[test]
+    fn a_contact_may_be_beside_the_face_beyond_only_next_to_the_ends() {
+        for on in [
+            &[true, true, true][..],
+            &[false, true, true],
+            &[true, true, false],
+            &[false, true, false],
+        ] {
+            assert!(off_only_at_the_ends(on), "{on:?}");
+        }
+        for on in [
+            &[][..],
+            &[false, false],
+            &[true, false, true],
+            &[false, true, false, true, false],
+        ] {
+            assert!(!off_only_at_the_ends(on), "{on:?}");
+        }
+    }
 
     /// A cylinder's offset toward its axis folds past its radius, and away from it never: the
     /// bound proves the offset regular at 4.5 toward the axis of a radius 5 cylinder and away
