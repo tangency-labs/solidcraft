@@ -135,12 +135,13 @@ pub enum JoinedArcs {
     },
 }
 
-/// The arc, or the whole circle, that `pieces`, arcs of one circle in any order, make together, on
-/// the first one's centre and radius. It is a whole circle only where they cover the full turn: that
-/// every end lies on another's start does not say so, as pieces shorter than the gap they are
-/// compared within lie on each other's ends whichever way they run.
-#[must_use]
-pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
+/// Result of [`join_circle_arcs`]: the combined span, and whether any two pieces overlapped.
+struct ArcSpan {
+    joined: JoinedArcs,
+    overlapped: bool,
+}
+
+fn join_circle_arcs(pieces: &[ArcPiece]) -> Option<ArcSpan> {
     let &ArcPiece { centre, from, .. } = pieces.first()?;
     let radius = from.dist(centre);
     let on_circle = |p: &ArcPiece| {
@@ -174,15 +175,19 @@ pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
         let mut spans = spans.into_iter();
         let (low, mut high, start) = spans.next()?;
         let mut end = start;
+        let mut overlapped = false;
         for (from, to, piece) in spans {
             if from > high + gap {
                 return None;
+            }
+            if from < high - gap.min(0.5 * (to - from)) {
+                overlapped = true;
             }
             if to > high {
                 (high, end) = (to, piece);
             }
         }
-        Some(if high - low >= TAU - gap {
+        let joined = if high - low >= TAU - gap {
             JoinedArcs::Circle { centre, radius }
         } else {
             JoinedArcs::Arc(ArcPiece {
@@ -190,8 +195,42 @@ pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
                 from: start.from,
                 to: end.to,
             })
-        })
+        };
+        Some(ArcSpan { joined, overlapped })
     })
+}
+
+/// The arc, or the whole circle, that `pieces`, arcs of one circle in any order, make together, on
+/// the first one's centre and radius. It is a whole circle only where they cover the full turn: that
+/// every end lies on another's start does not say so, as pieces shorter than the gap they are
+/// compared within lie on each other's ends whichever way they run.
+#[must_use]
+pub fn joined_arcs(pieces: &[ArcPiece]) -> Option<JoinedArcs> {
+    join_circle_arcs(pieces).map(|span| span.joined)
+}
+
+/// The one open arc that overlapping arcs of one circle cover together, with its end placed on the
+/// circle of its centre and start. Used for the two rims of a partial round wall seen along its
+/// axis, including when a seam splits each rim into pieces. `None` when the pieces do not overlap
+/// (distinct pieces of an open chain), cover the whole circle, leave a gap, or lie on different
+/// circles.
+#[must_use]
+pub fn overlapping_open_arc(pieces: &[ArcPiece]) -> Option<ArcPiece> {
+    if pieces.len() < 2 || pieces.len() > 256 {
+        return None;
+    }
+    let ArcSpan {
+        joined: JoinedArcs::Arc(ArcPiece { centre, from, to }),
+        overlapped: true,
+    } = join_circle_arcs(pieces)?
+    else {
+        return None;
+    };
+    let radius = from.dist(centre);
+    let to = (to - centre)
+        .normalized()
+        .map_or(to, |u| centre + u * radius);
+    (!meet(from, to)).then_some(ArcPiece { centre, from, to })
 }
 
 /// Whether a spline with the control points `before` runs on, where it ends, into the one with the
@@ -271,5 +310,84 @@ mod tests {
         // the same start, on a circle of radius 3 round (0, 2)
         let other = arc(at(0.0, 2.0), at(0.0, 5.0), at(-3.0, 2.0));
         assert_eq!(joined_arcs(&[first, other]), None);
+    }
+
+    /// Overlapping arcs on one circle collapse to their combined open arc only when they overlap
+    /// and leave part of the circle open; distinct consecutive arcs, full circles, and disjoint
+    /// arcs return none.
+    #[test]
+    fn overlapping_open_arc_joins_only_overlapping_partial_turns() {
+        let on = |deg: f64| {
+            let rad = deg.to_radians();
+            at(10.0 * det::cos(rad), 10.0 * det::sin(rad))
+        };
+        let arc = |from: f64, to: f64| ArcPiece {
+            centre: at(0.0, 0.0),
+            from: on(from),
+            to: on(to),
+        };
+        let same_arc = |got: Option<ArcPiece>, from: f64, to: f64| {
+            let Some(ArcPiece {
+                centre,
+                from: a,
+                to: b,
+            }) = got
+            else {
+                return false;
+            };
+            centre.dist(at(0.0, 0.0)) < 1e-9 && a.dist(on(from)) < 1e-9 && b.dist(on(to)) < 1e-9
+        };
+        // Two identical half-turns (top and bottom rims of a half-cylinder).
+        assert!(same_arc(
+            overlapping_open_arc(&[arc(0.0, 180.0), arc(0.0, 180.0)]),
+            0.0,
+            180.0
+        ));
+        // Seam-split half-turn: both rims split at 35°.
+        assert!(same_arc(
+            overlapping_open_arc(&[
+                arc(35.0, 180.0),
+                arc(35.0, 180.0),
+                arc(0.0, 35.0),
+                arc(0.0, 35.0),
+            ]),
+            0.0,
+            180.0
+        ));
+        // One rim split, the other whole.
+        assert!(same_arc(
+            overlapping_open_arc(&[arc(0.0, 35.0), arc(35.0, 180.0), arc(0.0, 180.0)]),
+            0.0,
+            180.0
+        ));
+        // Non-overlapping distinct pieces (e.g. a face link with omitted edges) stay separate.
+        assert_eq!(
+            overlapping_open_arc(&[arc(0.0, 90.0), arc(90.0, 180.0)]),
+            None
+        );
+        // A full circle (once or twice) is not an open arc.
+        assert_eq!(
+            overlapping_open_arc(&[arc(0.0, 180.0), arc(180.0, 360.0)]),
+            None
+        );
+        assert_eq!(
+            overlapping_open_arc(&[
+                arc(0.0, 180.0),
+                arc(180.0, 360.0),
+                arc(0.0, 180.0),
+                arc(180.0, 360.0),
+            ]),
+            None
+        );
+        // Disjoint arcs with a gap do not join.
+        assert_eq!(
+            overlapping_open_arc(&[
+                arc(0.0, 60.0),
+                arc(0.0, 60.0),
+                arc(120.0, 180.0),
+                arc(120.0, 180.0),
+            ]),
+            None
+        );
     }
 }

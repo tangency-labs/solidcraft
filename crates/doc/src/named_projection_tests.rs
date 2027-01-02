@@ -3257,3 +3257,104 @@ fn a_rounded_corner_projected_along_its_axis_is_its_arc() {
         }
     }
 }
+
+/// A cylinder cut in half, seen along its axis, projects its half-round wall as its half arc, not
+/// a full circle, whether or not the cylinder's seam lies on the kept half. A link saved with the
+/// whole circle takes the half arc, an extruded semicircular wall does the same, and a full
+/// cylinder's wall still encloses its circle.
+#[test]
+fn a_half_cylinder_wall_projected_along_its_axis_is_its_half_arc() {
+    use serde_json::json;
+    let cyl = |r: f64| json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": r.to_string(), "height": "12"});
+    let is_the_half = |g: &LinkGeom, r: f64, positive_y: bool| {
+        let LinkGeom::Arc { c, a, b } = g else { return false };
+        let at = |p: &Vec2, x: f64, y: f64| p.dist(Vec2::new(x, y)) < 1e-9;
+        let (ax, bx) = if positive_y { (r, -r) } else { (-r, r) };
+        at(c, 0.0, 0.0) && at(a, ax, 0.0) && at(b, bx, 0.0)
+    };
+    for keep_positive_y in [false, true] {
+        let mut doc = Document::default();
+        let pin = doc.add_feature(serde_json::from_value(cyl(10.0)).unwrap(), None).unwrap();
+        let cut_y = if keep_positive_y { -20.0 } else { 0.0 };
+        let cut = json!({"type": "box", "corner": [-20, cut_y, -1], "length": "40", "width": "20", "height": "14", "operation": "cut"});
+        doc.add_feature(serde_json::from_value(cut).unwrap(), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let pick_y = if keep_positive_y { 10.0 } else { -10.0 };
+        let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(0.0, pick_y, 6.0) };
+        let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+        // No arc may lie on the cut-away half.
+        let arcs: Vec<&LinkGeom> = read.geom.iter().filter(|g| !matches!(g, LinkGeom::Point(_))).collect();
+        assert!(!arcs.is_empty(), "keep_positive_y={keep_positive_y}: {:?}", read.geom);
+        for g in &arcs {
+            let LinkGeom::Arc { c, a, b } = **g else { panic!("keep_positive_y={keep_positive_y}: expected arc, got {g:?}") };
+            let mid = solidcraft_sketch::arc_middle(c, a, b).unwrap();
+            assert!(
+                if keep_positive_y { mid.y > 0.0 } else { mid.y < 0.0 },
+                "keep_positive_y={keep_positive_y}: arc midpoint {mid:?} lies on the wrong half: {:?}",
+                read.geom
+            );
+        }
+        let name = crate::naming::face_names(&state.bodies[0]).get(read.face_index.unwrap()).cloned();
+        let (a, b) = if keep_positive_y { (Vec2::new(10.0, 0.0), Vec2::new(-10.0, 0.0)) } else { (Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)) };
+        let whole = vec![LinkGeom::Arc { c: Vec2::ZERO, a, b }, LinkGeom::Arc { c: Vec2::ZERO, a: b, b: a }, LinkGeom::Point(b), LinkGeom::Point(a)];
+        for saved in [read.geom.clone(), whole] {
+            doc.feature_mut(pin).unwrap().kind = serde_json::from_value(cyl(10.0)).unwrap();
+            let mut sketch = Sketch::default();
+            let link = sketch.add_link(LinkKind::Project, read.source.clone(), &saved).unwrap();
+            sketch.links[0].face_name = name.clone();
+            let sketch = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Custom { plane: Plane::XY }, sketch }, None).unwrap();
+            for r in [10.0, 12.0] {
+                doc.feature_mut(pin).unwrap().kind = serde_json::from_value(cyl(r)).unwrap();
+                model.evaluate(&doc);
+                let result = model.result(sketch).unwrap();
+                assert!(result.error.is_none(), "keep_positive_y={keep_positive_y} r={r}: {result:?}");
+                assert!(result.warning.is_none(), "keep_positive_y={keep_positive_y} r={r}: {result:?}");
+                let state = model.state();
+                let shown = &state.sketch(sketch).unwrap().sketch;
+                assert!(!shown.link(&link).unwrap().lost, "keep_positive_y={keep_positive_y} r={r}: {result:?}");
+                assert!(solidcraft_sketch::find_profiles(shown).is_empty(), "keep_positive_y={keep_positive_y} r={r}, saved {saved:?}");
+                let curves = shown.link_curves(&link);
+                assert_eq!(curves.len(), 1, "keep_positive_y={keep_positive_y} r={r}: expected one half arc, got {curves:?}");
+                let geom = shown.curve_link_geom(curves[0]).unwrap();
+                assert!(is_the_half(&geom, r, keep_positive_y), "keep_positive_y={keep_positive_y} r={r}: {geom:?}");
+            }
+        }
+    }
+
+    // An extruded semicircular profile also projects its half-round wall as one half arc.
+    let mut doc = Document::default();
+    let mut base = Sketch::default();
+    let ai = base.add_arc(Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(-8.0, 0.0), [None; 3], None).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { a, b, .. } = base.curves[ai].kind else { panic!("expected arc") };
+    let li = base.add_line(Vec2::new(-8.0, 0.0), Vec2::new(8.0, 0.0), Some(b), Some(a), None).unwrap();
+    let loop_ids = vec![base.curves[ai].id.clone(), base.curves[li].id.clone()];
+    let base_id = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: base }, None).unwrap();
+    let extrude = json!({"type": "extrude", "sketch": base_id, "profiles": {"type": "curves", "loops": [loop_ids]}, "extent": {"distance": "10"}});
+    let extrude_id = doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(extrude_id).unwrap().error.is_none(), "{:?}", model.result(extrude_id));
+    let state = model.state();
+    let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(0.0, 8.0, 5.0) };
+    let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+    let mut sketch = Sketch::default();
+    let link = sketch.add_link(LinkKind::Project, read.source.clone(), &read.geom).unwrap();
+    assert!(solidcraft_sketch::find_profiles(&sketch).is_empty(), "extruded half-round wall must not enclose a profile");
+    let curves = sketch.link_curves(&link);
+    assert_eq!(curves.len(), 1);
+    assert!(is_the_half(&sketch.curve_link_geom(curves[0]).unwrap(), 8.0, true));
+
+    // A full cylinder's wall still projects as a full circle with one closed profile.
+    let mut doc = Document::default();
+    doc.add_feature(serde_json::from_value(cyl(10.0)).unwrap(), None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let source = LinkSource::Face { body: state.bodies[0].name.clone(), at: Vec3::new(10.0, 0.0, 6.0) };
+    let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &source).unwrap();
+    let mut sketch = Sketch::default();
+    sketch.add_link(LinkKind::Project, read.source.clone(), &read.geom).unwrap();
+    assert_eq!(solidcraft_sketch::find_profiles(&sketch).len(), 1, "full cylinder wall must keep its closed circle profile");
+}

@@ -1061,16 +1061,20 @@ fn layout(geom: &[LinkGeom], kind: LinkKind) -> Result<Layout> {
     }
     let mut l = Layout { pts: points.pts, lone, curves };
     // A round wall that goes only part of the way round, seen along its axis: both its rims fall
-    // on one arc, which stands for them.
-    if kind != LinkKind::Intersect && l.lone.is_empty() && one_arc(&l.curves) {
-        l.curves.truncate(1);
-    }
-    // A face seen edge-on: every edge falls on one line, and one line end to end stands for
-    // them all (its vertices can be projected one by one). A section is not a projection: pieces
-    // on one line with a gap between them (a ring cut through its hole) stay apart (#14282).
-    if kind != LinkKind::Intersect && l.lone.is_empty() && l.curves.len() > 1 && flat(&l.curves, &l.pts) {
-        let (a, b) = extent(&l.pts);
-        l = Layout { pts: vec![a, b], lone: Vec::new(), curves: vec![LCurve::Line(0, 1)] };
+    // on one open arc, which stands for them (even where a seam splits each rim into pieces).
+    if kind != LinkKind::Intersect && l.lone.is_empty() && l.curves.len() > 1 {
+        if one_arc(&l.curves) {
+            l.curves.truncate(1);
+        } else if let Some(arc) = overlapping_open_arc(&l.curves, &l.pts) {
+            l = Layout { pts: vec![arc.centre, arc.from, arc.to], lone: Vec::new(), curves: vec![LCurve::Arc(0, 1, 2)] };
+        } else if flat(&l.curves, &l.pts) {
+            // A face seen edge-on: every edge falls on one line, and one line end to end stands for
+            // them all (its vertices can be projected one by one). A section is not a projection:
+            // pieces on one line with a gap between them (a ring cut through its hole) stay apart
+            // (#14282).
+            let (a, b) = extent(&l.pts);
+            l = Layout { pts: vec![a, b], lone: Vec::new(), curves: vec![LCurve::Line(0, 1)] };
+        }
     }
     Ok(l)
 }
@@ -1098,9 +1102,26 @@ fn one_arc(curves: &[LCurve]) -> bool {
     }
 }
 
+/// The one open arc that overlapping arcs of one circle cover together (the two rims of a partial
+/// round wall whose seam split them into pieces). `None` for a full circle, a gap, or non-overlapping
+/// pieces.
+fn overlapping_open_arc(curves: &[LCurve], pts: &[Vec2]) -> Option<cad_geom::split_curve::ArcPiece> {
+    if curves.len() < 2 || !curves.iter().all(|c| matches!(c, LCurve::Arc(..))) {
+        return None;
+    }
+    let pieces: Vec<cad_geom::split_curve::ArcPiece> = curves
+        .iter()
+        .map(|curve| match *curve {
+            LCurve::Arc(c, a, b) => Some(cad_geom::split_curve::ArcPiece { centre: *pts.get(c)?, from: *pts.get(a)?, to: *pts.get(b)? }),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    cad_geom::split_curve::overlapping_open_arc(&pieces)
+}
+
 /// Straight pieces along one line, or one arc: a face seen edge-on, whose silhouette encloses nothing.
 fn flat(curves: &[LCurve], pts: &[Vec2]) -> bool {
-    if one_arc(curves) {
+    if one_arc(curves) || overlapping_open_arc(curves, pts).is_some() {
         return true;
     }
     if !curves.iter().all(|c| matches!(c, LCurve::Line(..))) {
@@ -4056,9 +4077,15 @@ mod layout_tests {
         };
         let curves = l.curves.clone();
         l.lone.retain(|i| !used(*i, &curves));
-        if kind != LinkKind::Intersect && l.lone.is_empty() && l.curves.len() > 1 && flat(&l.curves, &l.pts) {
-            let (a, b) = extent(&l.pts);
-            l = Layout { pts: vec![a, b], lone: Vec::new(), curves: vec![LCurve::Line(0, 1)] };
+        if kind != LinkKind::Intersect && l.lone.is_empty() && l.curves.len() > 1 {
+            if one_arc(&l.curves) {
+                l.curves.truncate(1);
+            } else if let Some(arc) = overlapping_open_arc(&l.curves, &l.pts) {
+                l = Layout { pts: vec![arc.centre, arc.from, arc.to], lone: Vec::new(), curves: vec![LCurve::Arc(0, 1, 2)] };
+            } else if flat(&l.curves, &l.pts) {
+                let (a, b) = extent(&l.pts);
+                l = Layout { pts: vec![a, b], lone: Vec::new(), curves: vec![LCurve::Line(0, 1)] };
+            }
         }
         Ok(l)
     }
@@ -4331,5 +4358,32 @@ mod layout_tests {
             last.curves.len(),
             last.lone.len(),
         );
+    }
+
+    #[test]
+    fn layout_collapses_seam_split_partial_round_wall_but_keeps_distinct_or_full_arcs() {
+        let c = Vec2::ZERO;
+        let on = |deg: f64| {
+            let rad = deg.to_radians();
+            Vec2::new(10.0 * rad.det_cos(), 10.0 * rad.det_sin())
+        };
+        let arc = |from: f64, to: f64| LinkGeom::Arc { c, a: on(from), b: on(to) };
+        // Both rims of a half-cylinder split at a seam collapse to one 180° arc.
+        let seam_split =
+            vec![LinkGeom::Point(on(180.0)), arc(35.0, 180.0), arc(35.0, 180.0), arc(0.0, 35.0), arc(0.0, 35.0), LinkGeom::Point(on(0.0))];
+        let lay = layout(&seam_split, LinkKind::Project).unwrap();
+        let ref_lay = layout_reference(&seam_split, LinkKind::Project).unwrap();
+        assert_layout_bit_identical(&lay, &ref_lay);
+        assert_eq!(lay.curves, vec![LCurve::Arc(0, 1, 2)]);
+        assert!(lay.lone.is_empty());
+        assert!(lay.pts[0].dist(c) < 1e-9 && lay.pts[1].dist(on(0.0)) < 1e-9 && lay.pts[2].dist(on(180.0)) < 1e-9);
+        // Two non-overlapping consecutive arcs (no duplicate rim) stay two arcs.
+        let distinct = vec![arc(0.0, 90.0), arc(90.0, 180.0)];
+        let lay = layout(&distinct, LinkKind::Project).unwrap();
+        assert_eq!(lay.curves.len(), 2);
+        // Two complementary half-turns remain a full circle (two arcs).
+        let circle = vec![arc(0.0, 180.0), arc(180.0, 360.0)];
+        let lay = layout(&circle, LinkKind::Project).unwrap();
+        assert_eq!(lay.curves.len(), 2);
     }
 }

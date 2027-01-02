@@ -1106,6 +1106,7 @@ fn resolve_uncached(
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut section_mesh_faces = 0;
+    let mut from_mesh = false;
     let mut used_scan_fit = false;
     let mut used_closed_control_spline = false;
     let mut moved = false;
@@ -1129,6 +1130,7 @@ fn resolve_uncached(
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
             // The mesh found the edge; a solid's own curve has the point the link keeps (#41339).
             let solid = st.bodies.get(bi).filter(|b| !b.body.is_mesh());
+            from_mesh = solid.is_none();
             let at = solid.map(|b| point_on_edge(b, e, *at)).transpose()?.flatten().unwrap_or(q);
             source = LinkSource::Edge { body: name, at };
             edge_index = Some(e);
@@ -1163,6 +1165,7 @@ fn resolve_uncached(
                     Some(exact) => exact,
                     None => {
                         section_mesh_faces = usize::from(st.bodies.get(bi).is_some_and(|b| !b.body.is_mesh()));
+                        from_mesh = true;
                         let flat = st.bodies.get(bi).is_some_and(shaded_flat);
                         used_scan_fit = flat && scan_fit;
                         section(plane, &mesh, Some(f), flat, scan_fit)
@@ -1173,6 +1176,7 @@ fn resolve_uncached(
                     // A mesh body is one face with no edges: the flat patch of triangles picked,
                     // traced (#13464).
                     if target.body.is_mesh() {
+                        from_mesh = true;
                         let outlines = crate::project3d::flat_outline(&mesh, q);
                         if kind == LinkKind::Include && (in_space || outlines.iter().any(|outline| outline.len() >= 2 && off_plane(plane, outline))) {
                             for outline in outlines.into_iter().filter(|outline| outline.len() >= 2) {
@@ -1210,6 +1214,7 @@ fn resolve_uncached(
                 LinkKind::Intersect => {
                     let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
                     section_mesh_faces = fallback_faces;
+                    from_mesh = fallback_faces > 0 || b.body.is_mesh();
                     used_scan_fit = scan_fit && shaded_flat(b);
                     geometry
                 }
@@ -1217,7 +1222,10 @@ fn resolve_uncached(
                     let mesh = b.mesh();
                     match exact_silhouette(b, plane) {
                         Some(g) if !g.is_empty() => g,
-                        _ => silhouette(plane, &mesh, Some(&b.body)),
+                        _ => {
+                            from_mesh = true;
+                            silhouette(plane, &mesh, Some(&b.body))
+                        }
                     }
                 }
             }
@@ -1238,6 +1246,7 @@ fn resolve_uncached(
                     LinkKind::Intersect => {
                         let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
                         section_mesh_faces += fallback_faces;
+                        from_mesh |= fallback_faces > 0 || b.body.is_mesh();
                         used_scan_fit |= scan_fit && shaded_flat(b);
                         all_geom.extend(geometry);
                     }
@@ -1245,7 +1254,10 @@ fn resolve_uncached(
                         let mesh = b.mesh();
                         let g = match exact_silhouette(b, plane) {
                             Some(g) if !g.is_empty() => g,
-                            _ => silhouette(plane, &mesh, Some(&b.body)),
+                            _ => {
+                                from_mesh = true;
+                                silhouette(plane, &mesh, Some(&b.body))
+                            }
                         };
                         all_geom.extend(g);
                     }
@@ -1569,7 +1581,7 @@ fn resolve_uncached(
     };
     Ok(Resolved {
         section_mesh_faces,
-        geom: merge_split_circles(geom),
+        geom: if from_mesh { merge_split_circles(geom) } else { geom },
         wires,
         exact,
         source,
@@ -3436,7 +3448,8 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
         return Err(DocError::Invalid("named edge projects to nothing on this sketch plane".into()));
     }
     let source = LinkSource::Edge { body: body.into(), at };
-    let resolved = Resolved { geom: merge_split_circles(geom), wires, exact, source, edge_index: Some(index), ..Default::default() };
+    let geom = if target.body.is_mesh() { merge_split_circles(geom) } else { geom };
+    let resolved = Resolved { geom, wires, exact, source, edge_index: Some(index), ..Default::default() };
     cache_insert(&lookup, resolved.clone());
     Ok(resolved)
 }
@@ -3617,7 +3630,7 @@ fn resolve_named_face(
             let (geom, names) = projected_edges_named(target, &mesh, plane, &edges)?;
             let (geom, names) = closed_by_silhouettes(target, plane, index as usize, geom, names);
             let before = geom.len();
-            let geom = merge_split_circles(geom);
+            let geom = if target.body.is_mesh() { merge_split_circles(geom) } else { geom };
             let geom = if certified_planar_construction(target, index as usize) { merge_family_lines(geom)? } else { geom };
             edge_names = names_kept(names, before, &geom);
             geom
@@ -3848,7 +3861,8 @@ pub fn resolve_face_indices(
                         EdgePieces { exact: !name.is_empty() && faces_exact, name, geom: Vec::new() }
                     })
                     .collect();
-                for (k, g) in owner.into_iter().zip(merge_split_circles(flat)) {
+                let flat = if body.body.is_mesh() { merge_split_circles(flat) } else { flat };
+                for (k, g) in owner.into_iter().zip(flat) {
                     if let Some(edge) = out.get_mut(k) {
                         edge.geom.push(g);
                     }
@@ -3883,9 +3897,10 @@ pub fn resolve_face_indices(
     if geometry.is_empty() && wires.is_empty() {
         return Err(lost("anchored projection boundaries"));
     }
+    let geom = if body.body.is_mesh() || section_mesh_faces > 0 { merge_split_circles(geometry) } else { geometry };
     let resolved = Resolved {
         section_mesh_faces,
-        geom: merge_split_circles(geometry),
+        geom,
         wires,
         exact,
         source: LinkSource::Face { body: body.name.clone(), at: point },
@@ -5622,10 +5637,12 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
 
 /// A full circle split by a seam comes out as two arcs between the same two points, but some
 /// meshes give the same half twice. That is a circle too: turn the duplicate into the other half
-/// so re-reading an unchanged face always gives the same two complementary arcs.
+/// so re-reading an unchanged mesh face always gives the same two complementary arcs.
 ///
-/// Only a half turn can be read as either half. Any other arc given twice is two edges on the same
-/// arc, such as both rims of a rounded corner seen along its axis, and stays as it is.
+/// Only called for mesh-fitted geometry: exact B-rep projections already know which half each edge
+/// covers, so two equal half-turn arcs from exact edges are two rims of a half-round wall seen
+/// along its axis and must stay as they are (#43421). Only a half turn can be read as either half
+/// of a mesh circle, so any other arc stays as it is too.
 fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
     const TOL: f64 = 1e-6;
     /// How far off its centre a half turn's chord may pass, as a share of the chord: a half fitted
