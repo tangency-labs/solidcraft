@@ -706,6 +706,51 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::surfaces::offset_faces_as_stitched(Self::own(body)?, &Self::indices(faces)?, distance, tolerance))
     }
 
+    fn offset_surface_joined(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[(u64, f64)],
+        tolerance: f64,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcraft_kernel_api::HeldKeptApart>), BackendError>> {
+        // solidcore joins faces moved by one distance.
+        let (ids, distances): (Vec<u64>, Vec<f64>) = faces.iter().copied().unzip();
+        let distance = distances.first().copied().filter(|one| distances.iter().all(|d| d == one))?;
+        let (body, notes) = match crate::surfaces::offset_faces_joined(Self::own(body)?, &Self::indices(&ids)?, distance, tolerance) {
+            Ok(made) => made,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let id = |i: usize| u64::try_from(i).ok();
+        let notes = notes.into_iter().map(|note| note.renamed(id, id)).collect::<Option<_>>()?;
+        Some(Ok((Self::hold_made(body), notes)))
+    }
+
+    fn fair_faces(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        opts: &crate::FairOptions,
+    ) -> Option<Result<(Arc<dyn HeldBody>, crate::FairReport), BackendError>> {
+        let own = Self::own(body)?;
+        let made = crate::fair::faired(own, &Self::indices(faces)?, opts).and_then(|(made, report)| {
+            // A body left as it is still has its history over `[body]`: everything kept.
+            let unmoved = || own.clone().with_history(<crate::history::History as crate::history::BodyHistory>::identity(own), &[own]);
+            Ok((made.map_or_else(unmoved, Ok)?, report))
+        });
+        Some(made.map(|(body, report)| (Self::hold_made(body), report)).map_err(BackendError::from))
+    }
+
+    fn match_surface(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[solidcore_record::Vec3],
+        target: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        seam: solidcraft_kernel_api::op_values::MatchSeam,
+    ) -> Option<Result<(Arc<dyn HeldBody>, Option<String>), BackendError>> {
+        let made = crate::match_surface_with_warning(Self::own(body)?, faces, Self::own(target)?, edges, seam, true, true);
+        Some(made.map(|(body, warning)| (Self::hold_made(body), warning)).map_err(BackendError::from))
+    }
+
     fn mutual_trim(
         &self,
         a: &dyn HeldBody,
