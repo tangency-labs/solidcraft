@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
+use super::types::{AngleExpr, FeatureCommon, FilletTurnParam, LengthExpr, Point3, feature_common};
 
 /// One of the two faces to round between: a surface body (of any number of faces) or a solid
 /// body, and a point on the face. At most one of the two may be a solid.
@@ -43,7 +43,8 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// `radius`. A surface may have several faces: the seam runs across them, one round face for each
 /// stretch of the seam between one face of each surface, and a surface's own edges (where two of
 /// its faces meet) are not rounded. Where the seam turns at a sharp edge of one surface, the two
-/// rounds run on and meet in a mitre that carries that edge on through them; at a smooth
+/// rounds run on and meet in a mitre that carries that edge on through them, or the corner is swept
+/// about that edge (see `turn`); at a smooth
 /// (tangent) edge they run on into each other smoothly. With a solid (`a` or `b`, not both) the solid is left
 /// as it was: the round is built where the ball touches the surface and the solid's picked face
 /// (where the seam runs on past that face's edges, every face of the solid it cuts through that
@@ -101,6 +102,15 @@ pub struct SurfaceFilletParams {
     /// would and matching their curvature there.
     #[serde(default, rename = "type")]
     pub kind: Option<SurfaceFilletTypeParam>,
+    /// How two rounds turn where the seam turns at a sharp edge of one surface, as Fillet's
+    /// `turn`. `auto` (the default) mitres them, and sweeps a corner only where the mitre does not
+    /// build. `mitre` runs them on to meet in a mitre. `swept` ends the rounds at the sharp edge
+    /// and fills the corner with their section revolved about it, a torus, at each corner where
+    /// that builds: the outside of a corner whose sharp edge is straight and square to both rounds
+    /// on a flat face. Any other corner is mitred, and the reply's `warning` says where and why.
+    /// `swept` takes `type: constant` and no `hold`.
+    #[serde(default)]
+    pub turn: Option<FilletTurnParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

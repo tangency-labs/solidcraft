@@ -3969,6 +3969,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
     let resized = !sets_path(set, "saved_radii") && keep_saved_radii_for_the_same_round(s, &f, &mut nf);
+    if !sets_path(set, "swept_sheets") {
+        keep_sheet_corners(&f.kind, &mut nf.kind, sets_path(set, "turn"));
+    }
     let note = resized.then(|| saved_radii_dropped_note(&f.name));
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
@@ -4240,6 +4243,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             corner,
             setbacks,
             turn,
+            swept_sheets: _,
             tangent_chain,
             edge_radii,
             overflow: _,
@@ -4329,6 +4333,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     corner: FilletCorner::Rolling,
                     setbacks: Vec::new(),
                     turn: FilletTurn::Auto,
+                    swept_sheets: false,
                     tangent_chain: *tangent_chain,
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
@@ -6661,6 +6666,19 @@ fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
     }
 }
 
+/// A swept fillet saved before the corners of a surface body were swept (`swept_sheets`, #46634) goes
+/// on mitring them whatever else an edit changes: the steps after it were made on that sheet. One
+/// whose turn is chosen anew sweeps them: changed to swept, or `named` by the edit itself.
+fn keep_sheet_corners(before: &FeatureKind, after: &mut FeatureKind, named: bool) {
+    use solidcraft_doc::FilletTurn;
+    let FeatureKind::Fillet { turn, swept_sheets, .. } = after else { return };
+    *swept_sheets = *turn == FilletTurn::Swept
+        && match before {
+            FeatureKind::Fillet { turn: FilletTurn::Swept, swept_sheets: was, .. } if !named => *was,
+            _ => true,
+        };
+}
+
 /// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
 /// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
 /// feature, so it keeps the default, which leaves construction curves out.
@@ -8421,6 +8439,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_match_side(&old.kind, &mut new.kind);
+    keep_sheet_corners(&old.kind, &mut new.kind, false);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);

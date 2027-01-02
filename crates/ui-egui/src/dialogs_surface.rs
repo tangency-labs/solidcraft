@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, FilletTurn, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
     SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
@@ -124,13 +124,18 @@ crate::dialog_descriptor::dialog_descriptors! {
         // point on each, which also says which side of the other surface stays. An optional hold
         // line (#30367), sketch curves on the first surface, takes the radius's place.
         Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false), ("ui.surface_fillet_hold_line", CURVES, true)],
-            FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
+            FeatureKind::SurfaceFillet { radius, trim, extend, section, turn, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
             ftype: usize = 0 => SURFACE_FILLET_TYPES.iter().position(|(_, t)| t == section).unwrap_or(0),
+            turn: FilletTurn = FilletTurn::Auto => *turn,
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
+            // No row shows it: a fillet edited here keeps the turn it was made with.
+            if *ftype == 0 && *turn != FilletTurn::Auto {
+                p["turn"] = json!(turn);
+            }
             if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
                 p["type"] = json!(surface_fillet_type_word(*t));
             }
@@ -970,7 +975,7 @@ pub(crate) fn rows(
             crate::mirror_edges::row(host, "match_order", order, mirror, &Construction::Match.offered(), None);
             crate::mirror_edges::sync_input(inputs, active, drafts, mirror.is_some());
         }
-        Surf::Fillet { radius, trim, extend, ftype } => {
+        Surf::Fillet { radius, trim, extend, ftype, .. } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
             if items(inputs, FILLET_HOLD).is_empty() {
                 let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);

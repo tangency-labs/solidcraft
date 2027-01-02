@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use solidcraft_doc::{
-    BlendSide, ChamferReference, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel,
-    RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
+    BlendSide, ChamferReference, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, FilletTurn, PatchContinuity, PlaneRef,
+    ProfileSel, RuledCorners, RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -174,7 +174,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, crosses the seam, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which, and so is one with more than a slight corner; one that runs past an end is cut there; the round keeps within 1/100,000 of the line's length of it, or where no round comes out that close, within 6/100,000); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would; with a hold line only constant); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on, or as `turn` says), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, crosses the seam, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which, and so is one with more than a slight corner; one that runs past an end is cut there; the round keeps within 1/100,000 of the line's length of it, or where no round comes out that close, within 6/100,000); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would; with a hold line only constant); turn?: auto|mitre|swept (how two rounds turn where the seam turns at a sharp edge of one surface, as solid.fillet's turn: auto, the default, mitres them and sweeps a corner only where the mitre does not build; swept fills each corner it can with the rounds' section revolved about the sharp edge, a torus, mitres the others and says in `warning` where and why; swept takes type constant and no hold); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -1570,10 +1570,29 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     if hold.is_some() && section != SurfaceFilletType::Constant {
         return Err(bad(cmd, "with a `hold` line the round is circular: leave `type` out, or give constant"));
     }
+    // A chord, curvature-continuous or held round is always mitred, and saves no turn.
+    let turns = hold.is_none() && section == SurfaceFilletType::Constant;
+    let turn = match str_(p, "turn").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto") if turns => FilletTurn::Auto,
+        None | Some("auto" | "mitre") => FilletTurn::Mitre,
+        Some("swept") if turns => FilletTurn::Swept,
+        Some("swept") => return Err(bad(cmd, "`turn` swept takes a round of `type` constant and no `hold` line: leave `turn` out")),
+        Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
+    };
     add_feature(
         s,
         p,
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, hold, section, picks_on_bodies: true },
+        FeatureKind::SurfaceFillet {
+            a,
+            b,
+            radius,
+            trim,
+            extend: optional_flag(p, "extend", false, cmd)?,
+            hold,
+            section,
+            turn,
+            picks_on_bodies: true,
+        },
     )
 }
 
@@ -3702,6 +3721,114 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         one_surface(&s, "L", 2, 400.0, "undone");
         one_surface(&s, "Floor", 1, 750.0, "undone");
+    }
+
+    /// The L of [`surface_fillet_rounds_an_l_on_a_floor`] rounded (radius 2) outside its corner with
+    /// `turn: swept` (#32435): each round ends at the L's sharp edge, a quarter cylinder 20 long
+    /// (20 pi), and the corner is their quarter circle turned a right angle about that edge:
+    /// pi/2 r^2 (pi/2 - 1) = pi^2 - 2 pi. The floor keeps 750 - 400 less two strips of 40 and a
+    /// quarter disc, pi; the walls 320. Six faces in all. With `first` the floor is whole, with
+    /// `none` both are and the three rounds are one new body; on a solid's face only the L is cut
+    /// back. Auto and no `turn` are the mitre. Saved and opened again it is swept still; a fillet
+    /// saved without a turn is mitred.
+    #[test]
+    fn surface_fillet_sweeps_an_outside_corner_and_mitres_an_inside_one() {
+        let pi = std::f64::consts::PI;
+        let rounds = 40.0 * pi + pi * pi - 2.0 * pi;
+        let mitred = 320.0 + 266.0 + 44.0 * pi - 8.0;
+        let made = |turn: Option<&str>, trim: &str, floor: [i32; 3]| {
+            let mut s = l_on_a_floor();
+            let mut p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": floor}, "radius": 2, "trim": trim});
+            if let Some(turn) = turn {
+                p["turn"] = json!(turn);
+            }
+            let reply = run(&mut s, "surface.fillet", p);
+            (s, reply["warning"].as_str().unwrap_or_default().to_owned())
+        };
+        let outside = [25, -3, 0];
+        let (s, said) = made(Some("swept"), "both", outside);
+        assert_eq!(said, "");
+        one_surface(&s, "L", 6, 320.0 + 270.0 - pi + rounds, "swept");
+        let saved = s.doc.to_json();
+        let cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        one_surface(&cold, "L", 6, 320.0 + 270.0 - pi + rounds, "reopened");
+        let older = saved.replace("\"turn\": \"swept\"", "\"extend\": false");
+        assert_ne!(older, saved);
+        one_surface(&Session::new(solidcraft_doc::Document::from_json(&older).unwrap()), "L", 5, mitred, "saved without a turn");
+        let (s, _) = made(Some("swept"), "first", outside);
+        one_surface(&s, "L", 5, 320.0 + rounds, "first");
+        one_surface(&s, "Floor", 1, 750.0, "first");
+        let (s, _) = made(Some("swept"), "none", outside);
+        one_surface(&s, "L", 2, 400.0, "none");
+        let alone = made_beside(&s, &["L", "Floor"]);
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        one_surface(&s, &alone[0], 3, rounds, "none");
+        for (turn, kept) in [(None, Some("auto")), (Some("auto"), Some("auto")), (Some("mitre"), None)] {
+            let (s, said) = made(turn, "both", outside);
+            assert_eq!(said, "");
+            one_surface(&s, "L", 5, mitred, "mitred");
+            assert_eq!(s.doc.to_json().contains("\"turn\""), kept.is_some(), "{turn:?}");
+        }
+        // Inside the corner no ball passes the L's edge: mitred, as without a turn, and said.
+        let (s, said) = made(Some("swept"), "both", [10, 10, 0]);
+        one_surface(&s, "L", 5, 644.0 + 2.0 * (18.0 * pi + 4.0), "inside");
+        assert!(said.contains("one that is not is mitred") && said.contains("(20.000, 0.000, 0.000)"), "{said}");
+        // On a solid's top face, which is left as it is.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 25, "height": 10, "corner": [0, -5, -10], "body_name": "Box"}));
+        polyline_wall(&mut s, "L", &[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]], -5.0, 15.0);
+        let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Box", "point": [25, -3, 0]}, "radius": 2, "turn": "swept"});
+        run(&mut s, "surface.fillet", p);
+        one_surface(&s, "L", 5, 320.0 + rounds, "on a solid");
+        assert!((volume(&s, "Box") - 7500.0).abs() < 1e-9);
+    }
+
+    /// `surface-fillet-mitred-corner-0.80.0.sc` was saved by SolidCraft 0.80.0 (`solidcraft-cli run
+    /// --save`): the L on a floor above, rounded outside its corner at radius 2, before a Surface
+    /// Fillet had a turn. It opens mitred, and built again it is the same, with nothing said.
+    #[test]
+    fn a_surface_fillet_saved_by_0_80_0_without_a_turn_stays_mitred() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-mitred-corner-0.80.0.sc");
+        let want = 320.0 + 266.0 + 44.0 * std::f64::consts::PI - 8.0;
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        one_surface(&s, "L", 5, want, "opened");
+        assert!(s.settle_recheck(true).is_empty(), "came out the same");
+        one_surface(&s, "L", 5, want, "rebuilt");
+        assert!(!s.doc.to_json().contains("\"turn\""));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        one_surface(&cold, "L", 5, want, "built from nothing");
+        // Edited to radius 1 by either way of editing, and undone; at r the walls keep 400 - 40r, the
+        // floor 350 - 40r - r^2, and the rounds are pi r (20 + r) - 2r^2.
+        let feature = s.doc.features.last().unwrap().name.clone();
+        let edited = 360.0 + 309.0 + 21.0 * std::f64::consts::PI - 2.0;
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"radius": "1 mm"}}));
+        one_surface(&s, "L", 5, edited, "edited");
+        run(&mut s, "edit.undo", json!({}));
+        let again = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [25, -3, 0]}, "radius": 1});
+        run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.fillet", "params": again}));
+        one_surface(&s, "L", 5, edited, "sent again");
+        run(&mut s, "edit.undo", json!({}));
+        one_surface(&s, "L", 5, want, "undone");
+        run(&mut s, "surface.thicken", json!({"bodies": ["L"], "thickness": 1}));
+    }
+
+    /// Only a constant round sweeps its corners (#32435): with a chord or curvature-continuous
+    /// round `swept` is refused, and the other two are taken and save no turn.
+    #[test]
+    fn surface_fillet_refuses_a_swept_turn_of_another_type() {
+        for kind in ["chord", "curvature"] {
+            let p = |turn: &str| json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [25, -3, 0]}, "radius": 2, "type": kind, "turn": turn});
+            let e = l_on_a_floor().execute("surface.fillet", &p("swept")).unwrap_err().to_string();
+            assert!(e.contains("`turn` swept takes a round of `type` constant"), "{kind}: {e}");
+            for turn in ["auto", "mitre"] {
+                let mut s = l_on_a_floor();
+                run(&mut s, "surface.fillet", p(turn));
+                assert!(!s.doc.to_json().contains("\"turn\""), "{kind} {turn}");
+            }
+        }
+        let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [25, -3, 0]}, "radius": 2, "turn": "round"});
+        assert!(l_on_a_floor().execute("surface.fillet", &p).is_err());
     }
 
     /// Cuts a hole of radius 1 at `at` in the sheet `Floor` (z = 0), which is kept at `keep`.

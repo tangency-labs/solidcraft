@@ -978,6 +978,7 @@ impl Builder {
                     corner: Default::default(),
                     setbacks: Vec::new(),
                     turn: Default::default(),
+                    swept_sheets: false,
                     // As the commands pick an edge: round its whole tangent chain.
                     tangent_chain: true,
                     // As a new fillet: keep the edges past a face the round is bigger than.
