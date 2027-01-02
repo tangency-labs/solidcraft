@@ -1218,7 +1218,7 @@ fn studio_uv(d: vec3<f32>) -> vec2<f32> {
 /// fan out from the pole (#40301). There it goes on across the pole, into the same row at the
 /// opposite longitude: half of each at the pole, none of it from half a texel on. The classic look
 /// keeps its light as it was.
-fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
+fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec4<f32> {
     let at = studio_uv(d);
     // The two mips the sampler mixes have texels of their own size, so each has a blend of its own:
     // how far the nearer pole is in half texels of each, and what each takes from across it.
@@ -1227,9 +1227,9 @@ fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
     let off = min(at.y, 1.0 - at.y) * 2.0 * f32(textureDimensions(map).y) * exp2(-mip) * vec2<f32>(1.0, 0.5);
     let far = share * 0.5 * max(1.0 - off, vec2<f32>(0.0));
     let across = far.x + far.y;
-    if (across <= 0.0 || classic()) { return textureSampleLevel(map, studio_s, at, lod).rgb; }
-    let here = textureSampleLevel(map, studio_s, at, mip + (share.y - far.y) / (1.0 - across)).rgb;
-    let opposite = textureSampleLevel(map, studio_s, at + vec2<f32>(0.5, 0.0), mip + far.y / across).rgb;
+    if (across <= 0.0 || classic()) { return textureSampleLevel(map, studio_s, at, lod); }
+    let here = textureSampleLevel(map, studio_s, at, mip + (share.y - far.y) / (1.0 - across));
+    let opposite = textureSampleLevel(map, studio_s, at + vec2<f32>(0.5, 0.0), mip + far.y / across);
     return mix(here, opposite, across);
 }
 
@@ -1458,12 +1458,16 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = studio_light(studio_specular, rl, lod) * specular_ao;
+    let reflected = studio_light(studio_specular, rl, lod);
+    let specular = reflected.rgb * specular_ao;
+    // The metal of a face with a material of its own reflects a brighter room (`metal_room` in
+    // environment.rs, the map's alpha); any other face keeps the studio's.
+    let metal_specular = (reflected.rgb + select(0.0, reflected.a, pbr)) * specular_ao;
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
-    let diffuse = studio_light(studio_diffuse, nl, 0.0) * albedo * visibility;
+    let diffuse = studio_light(studio_diffuse, nl, 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
-    let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
+    let metal = metal_specular * ibl_ggx_fresnel(nv, roughness, albedo);
     let mapped = pbr_neutral(select(STUDIO_EXPOSURE, 1.0, old) * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
