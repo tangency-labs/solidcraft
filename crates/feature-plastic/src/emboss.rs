@@ -807,12 +807,21 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
     Ok(current)
 }
 
+/// [`apply_pieces`], with the body it makes checked.
+fn applied(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
+    let result = apply_pieces(body, pieces, depth)?;
+    if !result.validity().is_empty() {
+        return Err(fail("the embossed body is not a closed manifold"));
+    }
+    Ok(result)
+}
+
 /// Wrap sketch arc length around a cylindrical wall (outside, or a bore), retaining exact radial depth.
 /// Profiles of any segments must lie inside one uninterrupted wall face, up to its ends; on a
 /// complete cylinder or sleeve, across its seam as well (the body is turned about its axis to
 /// clear it).
 pub fn emboss_cylinder(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    emboss_impl(body, None, plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_impl(body, None, plane, regions, depth, false)?.body(body, depth)
 }
 
 /// As [`emboss_cylinder`], requiring the saved selected point to identify that wall.
@@ -820,19 +829,42 @@ pub fn emboss_cylinder_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Regio
     if !at.is_finite() || at.len() > 1e9 {
         return Err(fail("invalid selected face point"));
     }
-    emboss_impl(body, Some(at), plane, regions, depth, false).and_then(EmbossOutcome::body)
+    emboss_impl(body, Some(at), plane, regions, depth, false)?.body(body, depth)
 }
 
+/// What an emboss on a cylindrical wall makes: the body, or for a sunk profile on a wall with a cut in
+/// it the cavities to cut from the body, so that whoever cuts them keeps the names of its faces.
 #[allow(clippy::large_enum_variant)] // Body holds a whole body; an emboss returns one once per build
+pub enum CylinderEmboss {
+    Body(Body),
+    Cavities(Vec<Body>),
+}
+
+/// As [`emboss_cylinder_at`], with the cavities a sunk profile takes from a wall with a cut in it
+/// left to the caller to cut.
+pub fn emboss_cylinder_parts_at(body: &Body, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<CylinderEmboss> {
+    if !at.is_finite() || at.len() > 1e9 {
+        return Err(fail("invalid selected face point"));
+    }
+    match emboss_impl(body, Some(at), plane, regions, depth, false)? {
+        EmbossOutcome::Cavities(cavities) => Ok(CylinderEmboss::Cavities(cavities)),
+        made => made.body(body, depth).map(CylinderEmboss::Body),
+    }
+}
+
+#[allow(clippy::large_enum_variant)] // as `CylinderEmboss`
 enum EmbossOutcome {
     Body(Body),
+    Cavities(Vec<Body>),
     Anchor(usize, Vec3),
     NoMatch,
 }
 impl EmbossOutcome {
-    fn body(self) -> Result<Body> {
+    /// The body made of `from` by an emboss of `depth`.
+    fn body(self, from: &Body, depth: f64) -> Result<Body> {
         match self {
             Self::Body(body) => Ok(body),
+            Self::Cavities(cavities) => applied(from, cavities, depth),
             Self::Anchor(..) | Self::NoMatch => Err(fail("unexpected qualification result")),
         }
     }
@@ -903,7 +935,7 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
         match emboss_impl(body, None, plane, regions, depth, true)? {
             EmbossOutcome::Anchor(index, at) => Ok(Some((index, at))),
             EmbossOutcome::NoMatch => Ok(None),
-            EmbossOutcome::Body(_) => Err(fail("unexpected construction result")),
+            EmbossOutcome::Body(_) | EmbossOutcome::Cavities(_) => Err(fail("unexpected construction result")),
         }
     })
 }
@@ -1822,10 +1854,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     if meets(body, &slab(out, true)?, true)? {
                         return Err(fail(UNDER_A_BOSS));
                     }
-                    // Under the wall's own surface, not only deeper: the cavity of a profile wholly in a
-                    // pocket can still reach the pocket's floor.
+                    // On the wall's own surface, not only under it: a profile wholly in a pocket can still
+                    // reach the pocket's floor, which may lie a hair under the wall.
                     let under = slab(into, false)?;
-                    if solidcraft_kernel::boolean(&under, body, solidcraft_kernel::BoolOp::Intersect)?.is_none() {
+                    let kept = solidcraft_kernel::boolean(&under, body, solidcraft_kernel::BoolOp::Intersect)?;
+                    let on_wall = |part: &Body| {
+                        (0..part.face_count()).any(|f| matches!(face_surf(part, f), Some(Surf::Cylinder { r: on, .. }) if (on - r).abs() <= tol))
+                    };
+                    if !kept.as_ref().is_some_and(on_wall) {
                         return Err(fail(NOT_ON_FACE));
                     }
                     // Like one that runs past the face's ends, a profile open to the cut may go
@@ -1846,11 +1882,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 }
                 cavities.push(cavity);
             }
-            let result = apply_pieces(body, cavities, depth)?;
-            if !result.validity().is_empty() {
-                return Err(fail("the embossed body is not a closed manifold"));
+            if outline.is_some() && !raised {
+                return Ok(EmbossOutcome::Cavities(cavities));
             }
-            return Ok(EmbossOutcome::Body(result));
+            return Ok(EmbossOutcome::Body(applied(body, cavities, depth)?));
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
         // or sunk, must not (so text either side of a post, clear of it, is kept).
@@ -2285,7 +2320,7 @@ fn turned_form(
     if xhi - xlo >= (ahi - alo) * r - 2.0 * tol {
         return Ok(None);
     }
-    let by = 0.5 * (xlo + xhi) / r - 0.5 * (alo + ahi);
+    let by = cad_geom::cylinder::turn_to_middle([xlo, xhi], r, [alo, ahi]);
     let sense = cad_geom::vector::triple_product(arr(axis), arr(radial), arr(tangent));
     let turned = solidcraft_kernel::transform(body, Vec3::ZERO, o, axis, by.copysign(by * sense))?;
     let same = brep_face_count(&turned)? == brep_face_count(body)?
@@ -2849,9 +2884,10 @@ fn point_on_wall(loops: &[WallLoop], segs: impl Iterator<Item = Seg2>, (lo, hi):
 /// Whether wall point `p` stands off every edge of a cut in the wall, by [`OFF_A_CUT`]: a point on
 /// such an edge is on the cut's face as well, and would name that one as readily as the wall.
 fn clear_of_cuts(loops: &[WallLoop], p: Vec2, (lo, hi): (f64, f64), tol: f64) -> bool {
-    let round = Vec2::new(OFF_A_CUT, 0.0);
-    let along = Vec2::new(0.0, OFF_A_CUT);
-    let cross = [Seg2::Line { a: p - round, b: p + round }, Seg2::Line { a: p - along, b: p + along }];
+    let cross = cad_geom::cylinder::cross_at([p.x, p.y], OFF_A_CUT).map(|ends| {
+        let [a, b] = ends.map(|[x, y]| Vec2::new(x, y));
+        Seg2::Line { a, b }
+    });
     !loops.iter().flat_map(|l| &l.edges).filter(|edge| !edge.is_end(lo, hi, tol)).any(|edge| cross.iter().any(|s| edge.meets(*s, tol, &mut 256)))
 }
 
@@ -6052,6 +6088,19 @@ mod tests {
             let labels = [rect(15., 30., 32., 45.), rect(-2., 2., 22., 30.)];
             let e = emboss_cylinder(&pocket, &sketch, &labels, depth).map(|_| ()).unwrap_err().to_string();
             assert!(e.contains(NOT_ON_FACE), "in a pocket, {depth}: {e}");
+        }
+        // So does one in a pocket whose floor lies only 0.005 or 0.02 under the wall, while one that
+        // is partly on the wall runs over that pocket and takes its floor with it.
+        for deep in [0.005, 0.02] {
+            let shallow = without(Vec3::new(-1., -60., 20.), Vec3::new(1., deep - r, 30.));
+            let beside = rect(15., 30., 32., 45.);
+            let e = emboss_cylinder(&shallow, &sketch, &[beside.clone(), rect(-0.1, 0.1, 22., 30.)], -0.5).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(NOT_ON_FACE), "in a pocket {deep} deep: {e}");
+            let result = emboss_cylinder(&shallow, &sketch, &[beside, rect(-0.1, 0.1, 22., 31.)], -0.5).unwrap();
+            let whole = taken([15., 30., 32., 45.], r, (r - 0.5, r), &|_| None) + taken([-0.1, 0.1, 22., 31.], r, (r - 0.5, r), &|_| None);
+            let change = volume(&shallow) - volume(&result);
+            // the pocket had taken at most 0.02 of the 0.2 by 8 under its rim
+            assert!(change < whole && change > whole - 0.2 * 8. * 0.021, "over a pocket {deep} deep: {change} of {whole}");
         }
     }
 

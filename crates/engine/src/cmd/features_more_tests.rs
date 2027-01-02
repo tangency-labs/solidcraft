@@ -5493,6 +5493,40 @@ fn emboss_ends_on_the_end_face_of_a_cylinder_wall_with_a_hole_in_it() {
     }
 }
 
+/// A label sunk over a hole keeps the names of the body's faces, as one beside it does: no warning is
+/// given, and a second label on the same wall, over a notch, stays there when the first one's depth, the
+/// tube's radius and the hole's are changed. Undo of the last change gives the volume before it back.
+#[test]
+fn a_deboss_over_a_cut_keeps_the_faces_later_features_are_on() {
+    let mut s = Session::default();
+    for (name, value) in [("R", "30 mm"), ("Hole", "4 mm"), ("Sink", "1.2 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.cylinder", json!({"radius": "R", "height": 64, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "R - 4 mm", "height": 66, "base": [0, 0, -1], "operation": "cut", "targets": ["Tube"]}));
+    let across = json!({"base": [0, 0, 32], "axis": [1, 0, 0], "radius": "Hole", "height": 50, "operation": "cut", "targets": ["Tube"]});
+    run(&mut s, "solid.cylinder", across);
+    run(&mut s, "solid.box", json!({"corner": [10, 5, 52], "length": 40, "width": 8, "height": 20, "operation": "cut", "targets": ["Tube"]}));
+    for (name, [x0, x1, z0, z1], depth) in [("Low", [-12.0, 12.0, 30.0, 40.0], "Sink"), ("High", [-15.0, 15.0, 50.0, 60.0], "Sink / 2")] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": ["R", 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, z0], "p1": [x1, z1]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.emboss", json!({"sketch": name, "depth": depth, "mode": "deboss", "targets": ["Tube"], "face": [30, 0, 3]}));
+        assert!(reply["warning"].is_null(), "{name}: {reply}");
+    }
+    let mut last = body_volume(&s, "Tube");
+    for (name, value) in [("Sink", "2.4 mm"), ("R", "33 mm"), ("Hole", "5.25 mm")] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": value}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{name}: {:?}", s.model.results);
+        let now = body_volume(&s, "Tube");
+        assert!((now - last).abs() > 1.0, "{name}: {last} to {now}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((body_volume(&s, "Tube") - last).abs() < 1e-6, "{name}");
+        run(&mut s, "edit.redo", json!({}));
+        last = now;
+    }
+}
+
 /// A window wider than the label leaves only the
 /// lowest 1 of it on the wall. With no face picked Deboss still finds the wall from the sketch, and
 /// takes the strip: 8 round the wall by 1 by 1 deep, less the curvature, 8 * (1 - 1 / 2R). Undo gives
