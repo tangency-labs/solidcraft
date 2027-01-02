@@ -32,7 +32,6 @@ trust-unknown-source = []
 cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-feature-holes = { workspace = true }
-solidcraft-feature-weld = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
@@ -107,6 +106,7 @@ trash = { workspace = true }
 winapi-util = { workspace = true }
 
 [dev-dependencies]
+solidcraft-feature-weld = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }
 # Provenance tests sign with a software OpenPGP key, so they need no GnuPG or smartcard.
