@@ -1580,7 +1580,7 @@ mod tests {
         let net = |s: &Seg2| OpsCurve::Sketch(vec![(crate::freeform::segment(pl, s).unwrap().0, crate::freeform::INTERVAL)]);
         let (nu, nv): (Vec<OpsCurve>, Vec<OpsCurve>) = (u.iter().map(net).collect(), v.iter().map(net).collect());
         let record = ops_net::boundary_surface(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).unwrap();
-        face_of(&nurbs_of(&record).unwrap(), &[], &[], None).unwrap().0
+        face_of(&nurbs_of(&record).unwrap(), &[], &[], Closed::Open).unwrap().0
     }
 
     /// The flat patch of a network of one sketch's curves through `u` and `v`, which the kernel's
