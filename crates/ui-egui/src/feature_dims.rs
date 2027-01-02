@@ -117,6 +117,8 @@ struct Drawn {
 
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+    /// The design as the held arrowhead was taken.
+    static HELD: RefCell<Option<std::sync::Arc<solidcraft_engine::doc::Document>>> = const { RefCell::new(None) };
     static EDIT: RefCell<Option<Edit>> = const { RefCell::new(None) };
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
     /// A click on a face or edge whose body's face names are not worked out yet, with the
@@ -411,6 +413,7 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     let Some(t) = along(o, d, line.base + line.off, line.dir) else { return false };
     EDIT.with(|e| *e.borrow_mut() = None);
     let start = s.input.value;
+    HELD.with(|d| *d.borrow_mut() = Some(app.session.doc.clone()));
     DRAG.with(|d| {
         *d.borrow_mut() =
             Some(Drag { feature, name: s.input.name, line, start, press: t, step: app.preferences.dimension_step_mm, live: start, free: false })
@@ -447,8 +450,18 @@ pub(crate) fn change(app: &mut SolveApp, name: &str, text: String) {
     }
 }
 
-/// The drag is over: the feature takes the dragged value, as one undo step.
+/// Did the design change under the held arrowhead (an Undo, say, or a script)?
+fn changed_under_drag(app: &SolveApp) -> bool {
+    HELD.with(|d| d.borrow().as_ref().is_some_and(|doc| !std::sync::Arc::ptr_eq(doc, &app.session.doc)))
+}
+
+/// The drag is over: the feature takes the dragged value, as one undo step. A design changed
+/// since the drag began keeps that change, and Redo keeps what an Undo put there.
 pub(crate) fn drag_end(app: &mut SolveApp) {
+    if changed_under_drag(app) {
+        cancel();
+        return;
+    }
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     if d.live != d.start {
         // A snapped value is written to the step's decimals; a free (Ctrl/Cmd) one in full, so letting
@@ -465,6 +478,7 @@ pub(crate) fn drag_end(app: &mut SolveApp) {
 /// A drag given up: the value stays as it was.
 pub(crate) fn cancel() {
     DRAG.with(|d| *d.borrow_mut() = None);
+    HELD.with(|d| *d.borrow_mut() = None);
     EDIT.with(|e| *e.borrow_mut() = None);
 }
 
@@ -652,6 +666,10 @@ pub(crate) fn set_text(text: &str) {
 
 /// The feature's values, their dimension lines and arrowheads, and the box a click opened.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
+    // A design changed under the held arrowhead (an Undo, say) ends the drag where it can be seen.
+    if changed_under_drag(app) {
+        cancel();
+    }
     let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
     let Some((feature, shown)) = layout(app, painter, proj) else {
         cancel();

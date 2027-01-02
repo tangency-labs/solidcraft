@@ -7175,3 +7175,37 @@ fn enter_on_a_saved_millimetre_value_keeps_its_size_in_an_inch_design() {
         crate::dim_view::cancel();
     }
 }
+
+/// An Undo while the Distance's arrowhead is held takes its step back for good: the release does
+/// not set the dragged value over it, and Redo still has the step.
+#[test]
+fn undo_gives_up_a_held_feature_value_drag() {
+    let (mut h, distance) = plate_values_shown();
+    let shown = h.app.viewport.edit_feature;
+    h.app.run("parameters.change", json!({"name": distance, "expression": "7 mm"})).unwrap();
+    h.app.viewport.edit_feature = shown;
+    h.settle();
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+    h.frame_with(vec![button(grip, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 10.0 * k as f32))]);
+    }
+    assert!(crate::feature_dims::dragging(), "the arrowhead is held");
+    let undo = h.app.session.undo.len();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert!(!crate::feature_dims::dragging(), "the Undo ends the drag");
+    h.frame_with(vec![egui::Event::PointerMoved(grip - egui::vec2(0.0, 60.0))]);
+    h.frame_with(vec![button(grip - egui::vec2(0.0, 60.0), false)]);
+    h.settle();
+    assert_eq!(plate_height(&h), 5.0, "the undone height stays undone");
+    assert_eq!(h.app.session.undo.len(), undo - 1);
+    assert_eq!(h.app.session.redo.len(), 1, "Redo still has it");
+}
