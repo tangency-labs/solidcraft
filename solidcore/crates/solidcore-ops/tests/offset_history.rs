@@ -80,7 +80,7 @@ fn a_shelled_box_s_inner_walls_are_its_faces_offsets() {
 /// A 60 x 40 x 10 block with a pocket of radius 3 down to z = 2 and a hole of radius 1.5 through the
 /// floor left, shelled 3 inward and open at its bottom (solidcraft#44084): the shell is made without
 /// the hole, which is cut out again, and still every face is kept as itself, the hole's too. The
-/// bottom is kept in two pieces, the block's rim and the ring of radius 6 under the pocket. The
+/// bottom is split in two pieces, the block's rim and the ring of radius 6 under the pocket. The
 /// hollow's walls are the offsets of the block's sides, its top and the pocket's side; the pocket's
 /// floor and the hole have none.
 #[test]
@@ -98,9 +98,16 @@ fn a_hole_through_a_floor_that_stays_solid_keeps_its_history_in_a_shell() {
     let without = [bottom, at([12.0, 2.0, 2.0]), at([12.0, 1.5, 1.0])];
     let h = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[bottom], -3.0)).unwrap();
     assert_eq!(h.faces.len(), 16);
-    let mut kept: Vec<FaceOrigin> = (0..9).chain([bottom]).map(FaceOrigin::Face).collect();
-    kept.sort_unstable();
+    let kept: Vec<FaceOrigin> = (0..9)
+        .filter(|f| *f != bottom)
+        .map(FaceOrigin::Face)
+        .collect();
     assert_eq!(origins(&h, Change::Kept), kept, "{h:?}");
+    assert_eq!(
+        origins(&h, Change::Split),
+        [FaceOrigin::Face(bottom); 2],
+        "{h:?}"
+    );
     let offsets: Vec<FaceOrigin> = (0..9)
         .filter(|f| !without.contains(f))
         .map(FaceOrigin::OffsetOf)
