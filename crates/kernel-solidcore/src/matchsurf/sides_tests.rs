@@ -19,7 +19,7 @@ const FLAT: Graph = Graph { up: 0.0, bowl: 0.0, twist: 0.0 };
 
 impl Graph {
     fn z(self, x: f64, y: f64) -> f64 {
-        self.up - self.bowl * ((x - 15.0).powi(2) + (y - 15.0).powi(2)) + self.twist * x * y
+        self.up - self.bowl * ((x - 15.0).det_powi(2) + (y - 15.0).det_powi(2)) + self.twist * x * y
     }
 
     /// The part of it over a rectangle as one biquadratic patch, exactly: a control point is the
@@ -153,6 +153,26 @@ fn targets_that_twist_apart_are_built_with_a_warning() {
     assert!(said.contains("curve differently at the corner") && said.contains("not smooth with the target"), "{said}");
 }
 
+/// A side held in position only ends on the edge of a wall square to the face, which no side that is to
+/// be smooth with it could: the wall stands in x = 0 under z = 0, and its edge lies on the flat
+/// neighbour the other side goes on from.
+#[test]
+fn a_side_in_position_only_ends_on_a_wall_square_to_it() {
+    let at = Vec3::new;
+    let wall = sheet([1, 1], &[at(0.0, 0.0, -20.0), at(0.0, 30.0, -20.0), at(0.0, 0.0, 0.0), at(0.0, 30.0, 0.0)]);
+    let (front, edge) = beside(FLAT, 2);
+    let sides = |order: Continuity| {
+        let left = SideTarget { target: &wall, pick: &[at(0.0, 15.0, 0.0)], order };
+        let front = SideTarget { target: &front, pick: &edge, order: Continuity::G1 };
+        match_sides_with_warning(&face(), &[MIDDLE], &[left, front])
+    };
+    let (made, warning) = sides(Continuity::G0).unwrap();
+    assert_eq!(warning, None);
+    assert!(off(&made, FLAT, 0) < 1e-9 && off(&made, FLAT, 2) < 1e-9);
+    let why = sides(Continuity::G1).unwrap_err().to_string();
+    assert!(why.contains("side 1: no face of the target holds the picked edges"), "{why}");
+}
+
 /// Two entries for one side are refused by their numbers, and a fifth side is one too many.
 #[test]
 fn one_side_twice_is_refused() {
@@ -181,6 +201,6 @@ fn a_hole_stays() {
         let (p, _) = ExactCurve::read(e.parameters()).unwrap().at(e.interval, 0.3).unwrap();
         // The four neighbours are z = 0, which the face meets, 0.1 mm lower, flat; the cut drops the
         // hole square onto it.
-        assert!(((p.x - 15.0).hypot(p.y - 15.0) - 3.0).abs() < 1e-4 && p.z.abs() < 1e-6, "{p}");
+        assert!(((p.x - 15.0).det_hypot(p.y - 15.0) - 3.0).abs() < 1e-4 && p.z.abs() < 1e-6, "{p}");
     }
 }

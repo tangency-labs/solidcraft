@@ -259,6 +259,12 @@ const SIDES: [Boundary; 4] = [
 /// (to 20 percent, for the terms after that one), unless it is under `floor`. That is read from the
 /// finished surface and the neighbour's equation alone.
 fn assert_contact(made: &SidesMatched, n: &[Neighbour], floor: f64) {
+    assert_contact_to(0.04, made, n, floor);
+}
+
+/// The same read at `deep` and half of it. The terms after the first count for more the larger a
+/// part of the first span `deep` is, so a net of many spans is read nearer the side.
+fn assert_contact_to(deep: f64, made: &SidesMatched, n: &[Neighbour], floor: f64) {
     for (i, n) in n.iter().enumerate() {
         for f in [0.0, 0.07, 0.33, 0.5, 0.81, 1.0] {
             let off = |depth: f64| {
@@ -271,7 +277,7 @@ fn assert_contact(made: &SidesMatched, n: &[Neighbour], floor: f64) {
                 (n.shape.off)(point(&made.surface, u, v)).abs()
             };
             assert!(off(0.0) < LIMITS.gap, "side {i} at {f}: {} off", off(0.0));
-            let (far, near) = (off(0.04), off(0.02));
+            let (far, near) = (off(deep), off(deep / 2.0));
             let fall = f64::from(2u32.pow(n.order as u32 + 1)) * 0.8;
             assert!(
                 far < floor || far > fall * near,
@@ -566,8 +572,11 @@ fn four_sides_on_a_cylinder_and_on_a_sphere_hold() {
 }
 
 /// The miss on a round neighbour goes on falling as the spans are halved: limits 10 000 times
-/// tighter are reached too, a gap of 1e-9 and an angle of 8.7e-8 on a patch 30 wide. The surface then
-/// leaves the neighbour by what that angle makes over the depth the contact is read at, under 1e-6.
+/// tighter are reached too, a gap of g = 1e-9 and an angle of 8.7e-8 on a patch 30 wide. The sphere
+/// takes 16 spans each way, so the contact is read at 0.01, a sixth of a span, 0.3 in: there the
+/// angle alone makes up to l = 2.6e-8. Of a deviation l + q, q growing with the square of the depth,
+/// half the depth leaves l/2 + q/4: the fall is 3.2 (4 less 20 percent) from q = 3l on, with a gap
+/// beside it from 3l + 21g = 1e-7 on. Less than that is what the limits allow.
 #[test]
 fn round_neighbours_are_met_as_closely_as_asked() {
     let patch = net(1, 1, [-15.0, 15.0, -15.0, 15.0], |x, y| {
@@ -592,7 +601,7 @@ fn round_neighbours_are_met_as_closely_as_asked() {
             for s in &made.seams {
                 assert_eq!(s.held(order, &tight), Some(order), "{name} {order}: {s:?}");
             }
-            assert_contact(&made, &n, 1e-6);
+            assert_contact_to(0.01, &made, &n, 1e-7);
         }
     }
 }

@@ -47,6 +47,8 @@ struct Seam<'a> {
     /// The target's face the side goes on from, its surface, and whether its boundary runs the
     /// chain's way ([`TargetSide::runs_along`]).
     face: usize,
+    /// Whether another face at the edges was passed over ([`FROM_ONE_FACE`]).
+    one_face: bool,
     surface: ExactSurface,
     runs_along: Option<bool>,
     /// The widest tolerance of the picked edges.
@@ -72,7 +74,7 @@ pub fn match_sides_with_warning(body: &Body, faces: &[Vec3], sides: &[SideTarget
         return Err(KernelError::Invalid(format!("a match takes 1 to {MAX_SIDES} sides of a face")));
     }
     if let [one] = sides {
-        return match_surface_with_warning(body, faces, one.target, one.pick, one.order, true, true);
+        return match_surface_with_warning(body, faces, one.target, one.pick, one.order, true, true, true);
     }
     body.require_brep("match")?;
     for s in sides {
@@ -213,12 +215,33 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
         .normalized()
         .filter(|l| l.is_finite())
         .ok_or_else(|| KernelError::Invalid("the side opposite sits on the picked edges: there is nothing to match".into()))?;
-    let candidates = support_faces(s.target, &chain, &line, leave)?;
-    let supply = supply_order(s.target, &candidates, &chain, leave)?;
-    if s.order.conditions() > supply.conditions() {
-        return Err(parts_company(supply, s.order));
-    }
-    let &(face, _) = candidates.first().ok_or_else(|| KernelError::Invalid("no face of the target holds the picked edges".into()))?;
+    // As one side alone: where the faces at the edge cannot hold the seam, its chords may find one of
+    // them alone, which then says so.
+    let found = |at: Middle| -> Result<(Vec<(usize, f64)>, Continuity)> {
+        let candidates = support_faces(s.target, &chain, &line, leave, at)?;
+        let supply = supply_order(s.target, &candidates, &chain, leave)?;
+        Ok((candidates, supply))
+    };
+    let holds = |supply: Continuity| s.order.conditions() <= supply.conditions();
+    let mut one_face = false;
+    let face = match found(Middle::Edge) {
+        Err(e) if stops(&e) => return Err(e),
+        Ok((candidates, supply)) if holds(supply) => candidates.first().map(|(f, _)| *f),
+        // A side that only ends on the edges leaves them as it likes: any face there will do.
+        at_edge if s.order == Continuity::G0 => match bounding(target, &chain) {
+            Some(face) => Some(face),
+            None => at_edge?.0.first().map(|(f, _)| *f),
+        },
+        at_edge => match found(Middle::Chord) {
+            Err(e) if stops(&e) => return Err(e),
+            Ok((candidates, supply)) if holds(supply) => {
+                one_face = at_edge.is_ok();
+                candidates.first().map(|(f, _)| *f)
+            }
+            _ => return Err(parts_company(at_edge?.1, s.order)),
+        },
+    };
+    let face = face.ok_or_else(|| KernelError::Invalid("no face of the target holds the picked edges".into()))?;
     let edges: Vec<(&b::Edge, bool)> = chain.iter().filter_map(|(e, forward)| target.edges.get(*e).map(|x| (x, *forward))).collect();
     // The way the face's boundary runs is one thing for the whole chain, and matters only where no
     // other face shares it ([`bridge::frames`]).
@@ -234,11 +257,18 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
         order: s.order,
         mid,
         face,
+        one_face,
         surface: Patch::of(target, face)?.surface,
         runs_along,
         tolerance: edges.iter().fold(0.0, |t, (e, _)| t.max(e.tolerance)),
         chain,
     })
+}
+
+/// A face of `r` that every edge of `chain` bounds.
+fn bounding(r: &b::Brep, chain: &Chain) -> Option<usize> {
+    let bounds = |f: usize, e: usize| r.edges.get(e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == f));
+    (0..r.faces.len()).find(|f| chain.iter().all(|(e, _)| bounds(*f, *e)))
 }
 
 /// What counts as held by a match of `body` to `seams`: the gap the modelling tolerance or the
@@ -314,12 +344,17 @@ fn refused(e: solidcore_ops::Error) -> KernelError {
 /// holds less than it was asked, by how much, and why where two targets disagree at a corner.
 fn findings(seams: &[Seam<'_>], matched: &ops::SidesMatched, limits: &SidesLimits) -> Vec<String> {
     let mut notes = Vec::new();
+    let mut missed = false;
     for (i, (s, seam)) in seams.iter().zip(&matched.seams).enumerate() {
+        let number = i + 1;
+        if s.one_face {
+            notes.push(format!("side {number}: {FROM_ONE_FACE}"));
+        }
         let held = seam.held(s.order.order(), limits);
         if held == Some(s.order.order()) {
             continue;
         }
-        let number = i + 1;
+        missed = true;
         notes.push(match held {
             None => format!("side {number} is up to {:.2e} mm from its edges", seam.gap),
             Some(0) => format!("side {number} meets its edges but is not smooth with the target: up to {:.3} degrees off", seam.angle.to_degrees()),
@@ -335,7 +370,7 @@ fn findings(seams: &[Seam<'_>], matched: &ops::SidesMatched, limits: &SidesLimit
             ),
         });
     }
-    if !notes.is_empty() {
+    if missed {
         for c in &matched.conflicts {
             let [a, z] = c.sides;
             let at = Vec3::new(c.at.x, c.at.y, c.at.z);

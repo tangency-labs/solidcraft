@@ -1809,6 +1809,65 @@ fn a_match_between_a_wall_and_a_flat_top_still_builds_and_says_so() {
     assert!(stations().into_iter().all(|t| seam_at(&made, t).1.z.abs() < 1e-6), "it leaves in the top");
 }
 
+/// The same as one of two sides: the uneven edge of wall and top, and a flat upright sheet that ends on
+/// the line above the edge's start, in the wall's own tangent plane there, which the edge leaves along
+/// (20, 20, 0). Both sides hold G1: under the sheet the match stands on the wall, square to the edge's
+/// own normal and rising, and beside it it goes on in the plane x = y.
+#[test]
+fn one_of_several_sides_goes_on_from_the_wall_beside_a_flat_top() {
+    let (sheet, pick) = leaning_sheet(10.0);
+    let (inner, on, direction) = UNEVEN_TOP;
+    let wall = wall_under_a_flat_top(inner);
+    let corner = |k: f64, z: f64| Vec3::new(-10.0 * k, -10.0 * k, z);
+    let upright = flat_on([corner(1.0, 0.0), corner(1.0, 30.0), corner(0.0, 0.0), corner(0.0, 30.0)]);
+    let sides = [
+        sides::SideTarget { target: &wall, pick: &[on], order: Continuity::G1 },
+        sides::SideTarget { target: &upright, pick: &[Vec3::new(0.0, 0.0, 15.0)], order: Continuity::G1 },
+    ];
+    let (made, warning) = sides::match_sides_with_warning(&sheet, &pick, &sides).unwrap();
+    assert_eq!(warning, None);
+    let patch = Patch::of(made.record(), 0).unwrap();
+    let side_by = |off: fn(Vec3) -> f64| {
+        let far = |s: &Side| off(patch.at(*s, 0.5).unwrap());
+        Side::ALL.into_iter().min_by(|a, b| far(a).total_cmp(&far(b))).unwrap()
+    };
+    let (under, beside) = (side_by(|p| p.z.abs()), side_by(|p| p.x.det_hypot(p.y)));
+    // The sine of the 0.05 degrees within which a seam holds G1.
+    let held = 8.8e-4;
+    for t in stations() {
+        let (p, leave, _, _) = patch.seam_shape(under, t).unwrap();
+        let along = direction(p.x).normalized().unwrap();
+        assert!(p.z.abs() < 1e-4 && leave.dot(Vec3::new(along.y, -along.x, 0.0)).abs() < held, "{t}: {leave:?} at {p:?}, off the wall");
+        assert!(leave.z > 0.5, "{t}: leaves along {leave:?}");
+        let (p, leave, _, _) = patch.seam_shape(beside, t).unwrap();
+        assert!(p.x.det_hypot(p.y) < 1e-4 && (leave.x - leave.y).abs() / 2.0f64.sqrt() < held, "{t}: {leave:?} at {p:?}, off the sheet");
+    }
+}
+
+/// A flat sheet on four corners, two along u first.
+fn flat_on(corners: [Vec3; 4]) -> Body {
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let surface = solidcraft_geom::bspline::NurbsSurface::new([1, 1], [knots(), knots()], &corners, &[1.0; 4]).unwrap();
+    crate::surfaces::tensor_sheet(&surface).unwrap()
+}
+
+/// Where the sheet leans as near the top as the wall, one of two sides is built from the top and says
+/// so, as it is alone; the other, held in place only by a sheet that goes straight on, needs nothing.
+#[test]
+fn one_of_several_sides_between_a_wall_and_a_flat_top_says_so() {
+    let (sheet, pick) = leaning_sheet(20.0);
+    let (inner, on, _) = UNEVEN_TOP;
+    let wall = wall_under_a_flat_top(inner);
+    let corner = |x: f64, k: f64| Vec3::new(x, 3.0 + 20.0 * k, 1.0 + 30.0 * k);
+    let beyond = flat_on([corner(0.0, 1.0), corner(30.0, 1.0), corner(0.0, 2.0), corner(30.0, 2.0)]);
+    let sides = [
+        sides::SideTarget { target: &wall, pick: &[on], order: Continuity::G1 },
+        sides::SideTarget { target: &beyond, pick: &[corner(15.0, 1.0)], order: Continuity::G0 },
+    ];
+    let (_, warning) = sides::match_sides_with_warning(&sheet, &pick, &sides).unwrap();
+    assert_eq!(warning, Some(format!("side 1: {FROM_ONE_FACE}")));
+}
+
 /// The closed uniform cubic spline of seven control points, as its seven Bézier pieces from piece
 /// `start` on: a loop with no symmetry, so its halves differ in length wherever it starts.
 fn uneven_loop(start: usize) -> Vec<Seg2> {
