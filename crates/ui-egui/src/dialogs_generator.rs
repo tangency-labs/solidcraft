@@ -79,6 +79,22 @@ fn options(kind: &FieldKind) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `error` is OK's refusal while no generator is installed (#45612): guidance, not a
+/// failure of the design.
+pub(crate) fn none_installed(app: &SolveApp, error: &str) -> bool {
+    error == tr!(app, "ui.generator.none_installed")
+}
+
+/// What the dialog shows while no generator is installed: how to get one, or in the `browser`,
+/// which has no folder to keep one in, that they need the desktop app.
+fn where_from(app: &SolveApp, browser: bool) -> String {
+    if browser {
+        return tr!(app, "ui.generator.desktop_only").to_string();
+    }
+    let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
+    tr!(app, "ui.generator.parts_library", folder = &folder)
+}
+
 /// How often an open dialog looks for libraries installed, updated or removed meanwhile.
 const FINGERPRINT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -97,8 +113,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
     }
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
-        let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.parts_library", folder = &folder))]);
+        host.show([Field::hint("generator_none", &where_from(app, cfg!(target_arch = "wasm32")))]);
         return false;
     }
     let trimmed = k.code.trim().to_string();
@@ -214,7 +229,10 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
 }
 
 pub fn commands(app: &SolveApp, k: &Gen) -> Result<Vec<(String, Json)>, String> {
-    let Some(packages) = k.packages.as_ref().filter(|l| !l.is_empty()) else { return Err(tr!(app, "ui.generator.pick").into()) };
+    let Some(packages) = k.packages.as_ref() else { return Err(tr!(app, "ui.generator.pick").into()) };
+    if packages.is_empty() {
+        return Err(tr!(app, "ui.generator.none_installed").into());
+    }
     let code = k.code.trim();
     if code.is_empty() {
         return Err(tr!(app, "ui.generator.type_a_code").into());

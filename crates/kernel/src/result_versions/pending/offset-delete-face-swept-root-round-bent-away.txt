@@ -1,0 +1,1 @@
+offset: Delete Face takes the round off the root of a bar swept without turning whose path bends a few degrees away from the round, where it was refused
