@@ -2358,12 +2358,66 @@ fn a_list_filtered_by_mass_lacks_no_row_of_another_configuration_with_thread_sym
         assert_eq!(others_on(&s, &sheet).0, [None, None], "the rows of {mass} kg");
     }
     filter_by_mass(&mut s, "0.54");
-    show(&mut s, &views, "Long", [true, true]);
-    let (told, _) = others_on(&s, &sheet);
-    assert!(told.iter().all(|why| why.as_ref().is_some_and(|why| why.contains("where it is different"))), "{told:?}");
-    show(&mut s, &views, "Long", [true, false]);
-    let ([_, list], _) = others_on(&s, &sheet);
-    assert!(list.as_ref().is_some_and(|why| why.contains("where the list has no such row")), "{list:?}");
+    for (symbols, copies) in [([true, true], 3), ([true, false], 1)] {
+        show(&mut s, &views, "Long", symbols);
+        let (told, made) = others_on(&s, &sheet);
+        let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+        assert!(block.contains(&format!("where it is \"{}\":", rod_by_hand(36.0))), "{block}");
+        assert!(list.contains("where the list has no such row"), "{list}");
+        assert_eq!(made, copies, "{symbols:?}");
+    }
+}
+
+/// A parts list that picks its rows by their mass is told of a part that only another configuration has, shown with
+/// thread symbols (#43638): beside a threaded Bolt of 0.54 kg, or 0.61 kg uncut, `More` has a Plate of 0.30 kg, which
+/// `Less` leaves out. In `Thick` the Plate has 0.61 kg, and a list of the rows with 0.3 in their mass has none, also one
+/// that doesn't print the masses. The sheet has no other mass.
+#[test]
+fn a_list_filtered_by_mass_lacks_a_part_of_another_configuration_with_thread_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": "h", "base": [100, 0, 0], "operation": "new", "body_name": "Disc"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod", "Disc"], "material": "Steel"}));
+    run(&mut s, "config.configure", json!({"params": ["h"], "occurrences": [plate]}));
+    let plate = format!("suppress_occurrence:{plate}");
+    for (name, values) in [("Less", json!({&plate: true})), ("More", json!({&plate: false})), ("Thick", json!({"h": "24 mm"}))] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Less"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({"name": "List"}))["sheet"].clone();
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    let views = [100.0, 200.0].map(|x| {
+        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "More"});
+        run(&mut s, "drawing.view.base", base)["view"].clone()
+    });
+    for mass in ["0.3", "0."] {
+        filter_by_mass(&mut s, mass);
+        for symbols in [[false, false], [true, true]] {
+            show(&mut s, &views, "More", symbols);
+            let (told, _) = others_on(&s, &sheet);
+            let [None, Some(why)] = &told else { panic!("the rows of {mass} kg, {symbols:?}: {told:?}") };
+            assert!(why.starts_with("it has no row for `Plate`, which is in the views"), "{why}");
+        }
+    }
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "More"})));
+    filter_by_mass(&mut s, "0.3");
+    let mut columns = json!(s.drawing("test").unwrap().tables.iter().next().unwrap().table.columns);
+    let mass = columns.as_array_mut().unwrap().iter_mut().find(|column| column["name"] == "mass").unwrap();
+    mass["printed"] = json!(false);
+    run(&mut s, "drawing.table.edit", json!({"table": list, "set": {"columns": columns}}));
+    for symbols in [[false, false], [true, true]] {
+        show(&mut s, &views, "Thick", symbols);
+        let (told, _) = others_on(&s, &sheet);
+        let [None, Some(why)] = &told else { panic!("the masses not printed, {symbols:?}: {told:?}") };
+        assert!(why.starts_with("its quantity in row ") && why.contains("where the list has no such row"), "{why}");
+    }
 }
 
 /// Two configurations shown, one of them only with thread symbols: each has what can be said of it (#43638).

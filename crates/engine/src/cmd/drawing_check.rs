@@ -650,6 +650,8 @@ struct Printed {
     /// A row's item and its name.
     item: Option<String>,
     name: String,
+    /// A row's mass, also where no printed column has it: a filter reads every column.
+    mass: String,
     /// Each field with its text, and whether text typed over it hides that.
     values: Vec<(&'static str, String, bool)>,
 }
@@ -689,6 +691,7 @@ fn printed(from: &Session, d: &Drawing, at: usize, uncut: bool) -> Vec<Printed> 
                 part: None,
                 item: None,
                 name: String::new(),
+                mass: String::new(),
                 values,
             });
         }
@@ -726,6 +729,7 @@ fn printed(from: &Session, d: &Drawing, at: usize, uncut: bool) -> Vec<Printed> 
                 part: parts.get(row.key.as_str()).cloned(),
                 item: row.fields.get("item").cloned(),
                 name: text("name"),
+                mass: text("mass"),
                 values: printed.map(|(field, columns)| (*field, text(field), hidden(columns))).collect(),
             });
         }
@@ -737,8 +741,8 @@ fn printed(from: &Session, d: &Drawing, at: usize, uncut: bool) -> Vec<Printed> 
 /// writes: as `drawing.check` lists it, in page order, then by the record each names. Only a sheet
 /// whose every view shows another configuration makes copies of the design to compare with, one for
 /// each and, where views show one only with thread symbols, one of the design itself, and one with the
-/// threads cut where no other mass tells of other threads; a sheet of the active configuration evaluates
-/// nothing here.
+/// threads cut where only that says what it prints; a sheet of the active configuration evaluates nothing
+/// here.
 pub(super) fn other_configuration_on(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut found = other_configuration(s, &mut ViewSessions::new(s), d, sheets);
     in_order(&mut found, sheets);
@@ -819,6 +823,15 @@ fn same_masses(a: &[Printed], b: &[Printed]) -> bool {
     masses(a).iter().any(|(object, masses)| b.get(object) == Some(masses))
 }
 
+/// What each row of the parts list `list` in `printed` gathers its parts by, with its mass: what a filter for the
+/// mass picks its rows from.
+fn rows_of<'a>(printed: &'a [Printed], list: &str) -> Vec<(&'a str, &'a str)> {
+    let rows = printed.iter().filter(|row| row.object.id == list);
+    let mut rows: Vec<(&str, &str)> = rows.map(|row| (row.part.as_deref().unwrap_or(&row.place), row.mass.as_str())).collect();
+    rows.sort_unstable();
+    rows
+}
+
 /// What the title blocks and parts lists on `sheets` print of the design as it is while every view on
 /// the sheet shows another configuration (#43638), where the number is none of those the views show:
 /// each cell, and each list once, by its first such row. A sheet with no view, or with one of the active
@@ -827,10 +840,10 @@ fn same_masses(a: &[Printed], b: &[Printed]) -> bool {
 /// A configuration whose views all draw its modelled threads as symbols is read as they draw it, with no
 /// thread cut: cutting them can take a hundred times as long as the sheet does. Its masses are those of
 /// uncut threads, so they are compared with the design's own read the same way, and are told to be
-/// different, not given. Threads change no quantity and no material, but a list that picks its rows by
-/// their mass isn't told to lack one. A configuration that suppresses every modelled thread has nothing
-/// uncut: its masses are the ones it prints, and are given. One with other threads than the design's that
-/// has the same masses while they are uncut is read with them cut.
+/// different, not given. Threads change no quantity and no material. A configuration that suppresses every
+/// modelled thread has nothing uncut: its masses are the ones it prints, and are given. One with other threads
+/// than the design's that has the same masses while they are uncut is read with them cut. So is one with other
+/// threads, parts or masses where a list picks its rows by their mass, as only the cut ones say which it has.
 fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
     let mut out = Vec::new();
     for (at, sheet) in d.sheets.iter().enumerate().filter(|(_, sheet)| sheets.contains(&sheet.id)) {
@@ -869,31 +882,32 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
         if there.len() < rows.len() {
             continue;
         }
+        // The lists that pick their rows by their mass.
+        let by_mass = |table: &Table| table.filter.text.iter().any(|filter| is_of_mass(table, filter));
+        let tables = d.tables.iter().filter(|table| table.sheet == sheet.id && by_mass(&table.table));
+        let picked: HashSet<String> = tables.map(|table| ids::encode(table.id)).collect();
         // The design's own with no thread cut either, for the masses read so.
         let weighs = now.iter().any(|place| place.values.iter().any(|(field, _, typed)| *field == "mass" && !typed));
         let mut uncut: Vec<Printed> = Vec::new();
-        if weighs
+        if (weighs || !picked.is_empty())
             && there.iter().any(|(_, symbols)| *symbols)
             && let Ok((own, _)) = sessions.drawing(&Choice::placed(None, true))
         {
             uncut = printed(own, d, at, true);
             let threads = threads_of(own);
             // With one of two threads suppressed, or a shorter one, a configuration has the design's masses while
-            // they are uncut. Only there it is read with them cut, which takes as long as cutting them does.
+            // they are uncut. Only there it is read with them cut, which takes as long as cutting them does, and
+            // where a list picks its rows by their mass and the configuration has other parts, masses or threads.
             for (row, read) in rows.iter().zip(&mut there).filter(|(_, (_, symbols))| *symbols) {
                 let others = sessions.drawing(&Choice::placed(Some(*row), true)).is_ok_and(|(from, _)| threads_of(from) != threads);
-                if others
-                    && same_masses(&read.0, &uncut)
+                let picks = !picked.is_empty() && (others || picked.iter().any(|list| rows_of(&read.0, list) != rows_of(&uncut, list)));
+                if (picks || (others && same_masses(&read.0, &uncut)))
                     && let Ok((from, _)) = sessions.drawing(&Choice::placed(Some(*row), false))
                 {
                     *read = (printed(from, d, at, false), false);
                 }
             }
         }
-        // The lists that pick their rows by their mass.
-        let by_mass = |table: &Table| table.filter.text.iter().any(|filter| is_of_mass(table, filter));
-        let tables = d.tables.iter().filter(|table| table.sheet == sheet.id && by_mass(&table.table));
-        let picked: HashSet<String> = tables.map(|table| ids::encode(table.id)).collect();
         let found: Vec<Vec<Option<usize>>> = there.iter().map(|(there, _)| found_in(&now, there)).collect();
         let found_uncut = found_in(&now, &uncut);
         let names: Vec<String> =
@@ -952,8 +966,8 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
             }
         }
         // A row every configuration shown has, and the list doesn't: the active one leaves its part
-        // out. Its place is after the row before it there. One read with its threads uncut has every row of a
-        // list picked by mass, also those the list leaves out for it.
+        // out. Its place is after the row before it there. One still read with its threads uncut has every row of a
+        // list picked by mass, also those the list leaves out for it, in the design as there.
         let mut missing = there.iter().zip(&found).map(|((there, symbols), found)| {
             let at: HashMap<usize, usize> = found.iter().enumerate().filter_map(|(n, i)| Some(((*i)?, n))).collect();
             let mut before: Option<usize> = None;
