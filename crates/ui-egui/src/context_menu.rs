@@ -2370,6 +2370,16 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
     if ink {
         items.splice(0..0, stroke_edit_items(app).into_iter().chain([Item::sep()]));
     }
+    // With bodies or components picked beside a selected sketch, Delete takes the whole pick, as
+    // the Del key and the other rows' menus do.
+    let features = crate::timeline::selected_feature_ids(app);
+    let mixed = app.session.all_bodies_selected() || features.len() < app.session.selection.len() + app.tree.picked_components.len();
+    if features.contains(&id) && mixed {
+        delete_selected(app, &mut items);
+        if let Some(item) = items.iter_mut().find(|i| i.id == "ui.delete") {
+            item.label = solidcraft_ui_text::tr_label("Delete").to_string();
+        }
+    }
     items
 }
 
