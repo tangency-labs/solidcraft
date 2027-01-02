@@ -11724,6 +11724,68 @@ fn net_sheet_reports_are_counted_in_the_cache_budget() {
     assert!(reported.added_bytes(&reported.clone()) >= at_least, "each state's copy of the map is its own");
 }
 
+/// #46643: the first time the timeline asks what built each body, each step looks only at the bodies
+/// its two states do not share. What it finds is what comparing every body finds, also where many
+/// bodies changed, where nothing is shared, and where two bodies have one name.
+#[test]
+fn a_body_step_looks_up_only_the_bodies_two_states_do_not_share() {
+    use super::state_steps::{INDEXED, Step};
+    fn compared(before: &super::ModelState, after: &super::ModelState) -> (std::collections::BTreeSet<String>, Vec<usize>) {
+        let passed = |b: &super::ModelBody| before.bodies.iter().any(|o| o.name == b.name && o.feature == b.feature && o.body.same(&b.body));
+        let gone = before.bodies.iter().filter(|o| after.bodies.iter().all(|b| b.name != o.name)).map(|o| o.name.clone()).collect();
+        (gone, (0..after.bodies.len()).filter(|&i| !passed(&after.bodies[i])).collect())
+    }
+    let n = 30;
+    let mut doc = Document::new("blocks");
+    for k in 0..n {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(20.0 * k as f64, 0.0, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    INDEXED.with(|i| i.set(0));
+    assert_eq!(model.body_steps().len(), n);
+    assert_eq!(INDEXED.with(std::cell::Cell::get), 1, "only the first step, before which there is nothing");
+
+    let last = model.state();
+    let apart = |change: &dyn Fn(&mut super::ModelState)| {
+        let mut st = (*last).clone();
+        change(&mut st);
+        st
+    };
+    let states = [
+        (*last).clone(),
+        (*model.results[n / 2].state).clone(),
+        super::ModelState::default(),
+        apart(&|st| st.bodies = st.bodies.to_vec().into_iter().collect()),
+        apart(&|st| drop(st.bodies.remove(3))),
+        apart(&|st| st.bodies.get_mut(4).unwrap().name = "New".into()),
+        apart(&|st| st.bodies.get_mut(4).unwrap().feature = 9999),
+        apart(&|st| st.bodies.get_mut(1).unwrap().name = last.bodies[7].name.clone()),
+        apart(&|st| {
+            st.bodies.get_mut(7).unwrap().name = last.bodies[1].name.clone();
+            drop(st.bodies.remove(1));
+        }),
+        apart(&|st| st.bodies.iter_mut().skip(2).for_each(|b| b.feature += 1000)),
+        apart(&|st| st.bodies.swap(2, 20)),
+        apart(&|st| st.bodies.push(last.bodies[0].clone())),
+    ];
+    for (i, before) in states.iter().enumerate() {
+        for (j, after) in states.iter().enumerate() {
+            let step = super::BodyStep::between(Some(before), after);
+            assert_eq!((step.gone.into_iter().collect(), step.changed), compared(before, after), "state {i} to {j}");
+        }
+    }
+}
+
 /// #24011: what undo steps keep in memory is counted after every command, and with a component
 /// active the timeline asks what built each body. Neither may go over every body of the state after
 /// every feature again, features x bodies: only over what is new. What they find is the same as

@@ -120,8 +120,29 @@ pub struct BodyStep {
     pub changed: Vec<usize>,
 }
 
+/// The most bodies two states may not share for [`BodyStep`] to look up each of them in the whole
+/// state rather than make an index of it.
+const FEW_APART: usize = 16;
+
 impl Step for BodyStep {
     fn between(before: Option<&ModelState>, after: &ModelState) -> Self {
+        // A body both states share passed, and so the few others say what the feature did.
+        if let Some(before) = before {
+            let was: Vec<&ModelBody> = before.bodies.apart_from(&after.bodies).map(|(_, b)| b).collect();
+            let now: Vec<(usize, &ModelBody)> = after.bodies.apart_from(&before.bodies).collect();
+            if was.len() + now.len() <= FEW_APART {
+                let same = |o: &ModelBody, b: &ModelBody| o.feature == b.feature && o.name == b.name && o.body.same(&b.body);
+                let passed = |b: &ModelBody| was.iter().any(|o| same(o, b)) || before.bodies.iter().any(|o| same(o, b));
+                let stays = |o: &ModelBody| now.iter().any(|(_, b)| b.name == o.name) || after.bodies.iter().any(|b| b.name == o.name);
+                let gone: HashSet<&str> = was.iter().filter(|o| !stays(o)).map(|o| o.name.as_str()).collect();
+                return Self {
+                    gone: gone.into_iter().map(str::to_string).collect(),
+                    changed: now.iter().filter(|(_, b)| !passed(b)).map(|(i, _)| *i).collect(),
+                };
+            }
+        }
+        #[cfg(test)]
+        INDEXED.with(|n| n.set(n.get() + 1));
         let mut old: HashMap<&str, Vec<&ModelBody>> = HashMap::new();
         for b in before.iter().flat_map(|s| &s.bodies) {
             old.entry(&b.name).or_default().push(b);
@@ -133,6 +154,12 @@ impl Step for BodyStep {
         }
         Self { gone: old.into_keys().map(str::to_string).collect(), changed }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many steps made an index of every body of the state before them.
+    pub(super) static INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Model {

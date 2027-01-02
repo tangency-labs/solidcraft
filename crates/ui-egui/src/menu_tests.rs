@@ -5622,3 +5622,154 @@ fn show_hide_of_a_component_and_a_body_is_one_undo_step() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(hidden(&app), (false, false), "one Undo shows both again");
 }
+
+/// Three parts made from bodies of the design, and the first placed once more inside the second.
+fn parts_from_bodies() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (k, name) in ["A", "B", "C"].into_iter().enumerate() {
+        h.app
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20 * k, 0, 0], "operation": "new", "body_name": name}))
+            .unwrap();
+    }
+    h.app.run("component.from_bodies", json!({"bodies": ["A", "B", "C"]})).unwrap();
+    h.frames(3);
+    h
+}
+
+/// An open component menu is built again in every frame. Whether the component can be extracted
+/// is asked once, and starting Move on a placement asks nothing (#46639).
+#[test]
+fn an_open_component_menu_asks_once_whether_it_can_be_extracted() {
+    let asked = || context_menu::EXTRACT_CHECKS.with(|n| n.replace(0));
+    let mut h = parts_from_bodies();
+    let (component, occurrence) = h.app.session.doc.occurrences.iter().find(|o| !o.grounded).map(|o| (o.component, o.id)).unwrap();
+    for target in [Target::Occurrence { path: vec![occurrence] }, Target::Component { id: component }, Target::Component { id: 0 }] {
+        // Changed, so nothing is known.
+        h.app.run("component.rename", json!({"component": component, "name": format!("{target:?}")})).unwrap();
+        h.frames(1);
+        asked();
+        let opened = h.call("ui.menu", json!({"x": 300, "y": 300, "target": target}));
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.frames(8);
+        assert!(h.app.viewport.context_menu.is_some(), "the menu stays open");
+        assert_eq!(asked(), 1, "{target:?}");
+        context_menu::close(&mut h.app);
+        h.frames(1);
+    }
+    h.app.session.selection = vec![solidcraft_engine::Sel::Occurrence { path: vec![occurrence] }];
+    asked();
+    h.app.start("solid.move");
+    assert_eq!(crate::dialogs_move::moving(&h.app), Some(vec![occurrence]));
+    assert_eq!(asked(), 0, "Move needs no answer");
+}
+
+/// The kept answers are those the check gives now, after everything that can change them.
+#[test]
+fn kept_extract_answers_follow_the_design() {
+    let mut h = parts_from_bodies();
+    let parts: Vec<(u64, u64)> = h.app.session.doc.occurrences.iter().map(|o| (o.component, o.id)).collect();
+    let (a, b) = (parts[0], parts[1]);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut check = |app: &SolveApp, what: &str| {
+        for (c, _) in &parts {
+            let tip = |id: &str| {
+                let item = context_menu::entries(app, &Target::Component { id: *c }).into_iter().find(|i| i.id == id);
+                item.map(|i| (i.enabled, i.tip))
+            };
+            if !app.session.doc.components.iter().any(|x| x.id == *c) || app.session.doc.links.contains_key(c) {
+                continue;
+            }
+            let why = app.session.extract_refusal(*c);
+            assert_eq!(tip("ui.extractComponent"), Some((why.is_none(), why.clone())), "{what}");
+            seen.extend(why);
+        }
+        let split = context_menu::entries(app, &Target::Component { id: 0 }).into_iter().find(|i| i.id == "ui.splitPartFiles").unwrap();
+        let why = crate::linked_source::split_refusal(app);
+        assert_eq!((split.enabled, split.tip), (why.is_none(), why), "{what}");
+    };
+    check(&h.app, "made");
+    let feature = h.app.session.doc.features[0].id;
+    let steps = [
+        ("component.rename", json!({"component": a.0, "name": "Lid"})),
+        // A cut of two parts at once: neither can go, for a reason that names the feature.
+        (
+            "solid.box",
+            json!({"length": 40, "width": 2, "height": 2, "corner": [-5, 4, 4], "operation": "cut", "targets": ["A", "B"], "name": "Slot"}),
+        ),
+        ("timeline.group", json!({"features": [feature], "name": "First"})),
+        ("edit.undo", json!({})),
+        ("edit.undo", json!({})),
+        ("edit.redo", json!({})),
+        ("body.rename", json!({"body": "A", "name": "Shell"})),
+        ("timeline.rollback", json!({"position": 2})),
+        ("timeline.rollback", json!({"position": 99})),
+        ("occurrence.move", json!({"occurrence": b.1, "translate": [0, 30, 0], "capture": false})),
+        ("component.capture_position", json!({})),
+        ("solid.fillet", json!({"body": "B", "edges": [[20, 30, 5]], "radius": 500})),
+        ("edit.undo", json!({})),
+        ("component.delete", json!({"component": a.0})),
+        ("edit.undo", json!({})),
+    ];
+    let mut refused = Vec::new();
+    for (id, p) in steps {
+        let ran = h.app.run(id, p);
+        refused.extend(ran.err());
+        check(&h.app, id);
+    }
+    // Changed in place, as some commands do.
+    let was = h.app.session.extract_refusal(b.0);
+    h.app.session.doc_mut().marker = Some(2);
+    assert_ne!(h.app.session.extract_refusal(b.0), was);
+    check(&h.app, "in place");
+    h.app.session.doc_mut().marker = None;
+    check(&h.app, "back in place");
+    // A check beside the window that finds a feature failing.
+    h.app.session.model.results[1].error = Some("no longer valid".into());
+    check(&h.app, "failing later");
+    h.app.session.model.results[1].error = None;
+    check(&h.app, "sound again");
+    // Another design in the window, with the same ids.
+    h.app.session.doc_mut().marker = Some(2);
+    check(&h.app, "not to be extracted");
+    let mut other = parts_from_bodies();
+    std::mem::swap(&mut h.app.session, &mut other.app.session);
+    check(&h.app, "another design");
+    // A design with a file can be split.
+    h.app.session.path = Some("parts.sc".into());
+    check(&h.app, "with a file");
+    assert!(seen.len() >= 3, "{seen:?}, {refused:?}");
+}
+
+/// Move finds its entry without building the menu: the same entry, for every placement.
+#[test]
+fn move_starts_from_the_entry_the_menu_shows() {
+    let mut h = parts_from_bodies();
+    let at: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.id).collect();
+    let parts: Vec<u64> = h.app.session.doc.occurrences.iter().map(|o| o.component).collect();
+    h.app.run("component.activate", json!({"component": parts[1]})).unwrap();
+    h.app.run("component.create", json!({"name": "Inner"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.copy", json!({"occurrence": at[1], "translate": [0, 50, 0]})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": at[0], "grounded": true})).unwrap();
+    h.app.run("joint.rigid_group", json!({"occurrences": [at[1], at[2]]})).unwrap();
+    let doc = h.app.session.doc.clone();
+    let mut paths: Vec<Vec<u64>> = doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| vec![o.id]).collect();
+    for top in paths.clone() {
+        let inside = doc.occurrences.iter().find(|o| Some(&o.id) == top.last()).unwrap().component;
+        paths.extend(doc.occurrences.iter().filter(|o| o.parent == inside).map(|o| vec![top[0], o.id]));
+    }
+    assert!(paths.iter().any(|p| p.len() == 2), "{paths:?}");
+    let mut offered = [0, 0];
+    for picked in [vec![], vec![paths[0].clone()], paths.clone()] {
+        h.app.session.selection = picked.iter().map(|path| solidcraft_engine::Sel::Occurrence { path: path.clone() }).collect();
+        for path in paths.iter().chain([&vec![9999]]) {
+            let menu = context_menu::items(&h.app, &Target::Occurrence { path: path.clone() }).into_iter().find(|i| i.id == "ui.moveOccurrence");
+            let alone = context_menu::move_occurrence_item(&h.app, path);
+            let of = |i: Option<&Item>| i.map(|i| (i.id.clone(), i.params.clone(), i.enabled));
+            assert_eq!(of(alone.as_ref()), of(menu.as_ref()), "{path:?} of {picked:?}");
+            offered[usize::from(alone.is_some_and(|i| i.enabled))] += 1;
+        }
+    }
+    assert!(offered.iter().all(|n| *n > 1), "on and off: {offered:?}");
+}

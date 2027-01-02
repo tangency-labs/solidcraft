@@ -4135,3 +4135,168 @@ fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
         }
     }
 }
+
+/// Everything a copy keeps of the model. A body is told by its address: two copies of one design
+/// share its bodies, so the same address is the same body in everything.
+fn kept(m: &crate::CopiedModel) -> String {
+    let bodies = |s: &Option<std::sync::Arc<solidcraft_doc::ModelState>>| {
+        s.as_ref().map(|s| s.bodies.iter().map(|b| format!("{} {:p}", b.name, std::ptr::from_ref(b))).collect::<Vec<_>>())
+    };
+    let mut out = format!("{} {:?}\n", m.source_body_count, bodies(&m.state));
+    for (id, r) in &m.results {
+        out += &format!(
+            "{id}: {} {} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+            r.skipped,
+            r.has_error,
+            r.created_bodies,
+            r.kept_bodies,
+            r.split_bodies,
+            r.edited_body,
+            bodies(&r.external_before),
+            bodies(&r.external_after)
+        );
+    }
+    out
+}
+
+/// The copy of the placement `path`, and the one made by reading every body after every feature.
+fn copied_both_ways(s: &Session, path: &[u64]) -> [crate::ForeignCopy; 2] {
+    [false, true].map(|every| {
+        crate::bodies_apart::EVERY_BODY.with(|e| e.set(every));
+        let copy = crate::ForeignCopy::of(s, Vec::new(), vec![path.to_vec()]).unwrap();
+        crate::bodies_apart::EVERY_BODY.with(|e| e.set(false));
+        copy
+    })
+}
+
+/// An assembly with everything a copy has to take along: a threaded plate, a pin on a hinge, a linked
+/// design, a body built outside and moved in, one built inside and moved out, and a cut, a join and a
+/// combine made outside on its bodies, which uses one up. Beside it stand parts with nothing to do
+/// with it.
+fn machine(dir: &std::path::Path) -> (Session, u64, u64) {
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length":6,"width":6,"height":30,"body_name":"Bought"}));
+    run(&mut source, "file.save", json!({"path": dir.join("bought.sc")}));
+    let mut s = Session::default();
+    for k in 0..4 {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner":[200 + 20 * k, 0, 0],"length":10,"width":10,"height":10,"operation":"new","body_name":format!("Other {k}")}),
+        );
+    }
+    run(&mut s, "solid.box", json!({"corner":[0,60,0],"length":20,"width":20,"height":5,"operation":"new","body_name":"Foot"}));
+    let unit = component(&mut s, "Unit");
+    let plate = component(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":12,"base":[50,30,10],"operation":"new","body_name":"Stud"}));
+    run(&mut s, "solid.thread", json!({"face":[54,30,16],"designation":"M8","modeled":true}));
+    run(&mut s, "solid.box", json!({"corner":[0,20,5],"length":10,"width":10,"height":10,"operation":"new","body_name":"Key"}));
+    run(&mut s, "component.activate", json!({"component":unit}));
+    let pin = component(&mut s, "Pin");
+    run(&mut s, "solid.cylinder", json!({"radius":3,"height":20,"base":[10,10,10],"body_name":"Pin"}));
+    run(&mut s, "solid.thread", json!({"face":[13,10,20],"designation":"M6"}));
+    run(&mut s, "solid.box", json!({"corner":[-40,0,0],"length":8,"width":8,"height":8,"operation":"new","body_name":"Lent"}));
+    run(&mut s, "component.activate", json!({"component":unit}));
+    let at = |s: &Session, c: u64| json!({"occurrence": s.doc.occurrence_of(c).unwrap().id, "point": [10, 10, 10], "z": [0, 0, 1]});
+    let (a, b) = (at(&s, plate), at(&s, pin));
+    run(&mut s, "joint.create", json!({"type":"revolute","a":a,"b":b,"flip":true,"name":"Hinge"}));
+    run(&mut s, "component.insert_design", json!({"path": dir.join("bought.sc"), "translate":[30,0,10]}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.move_bodies", json!({"bodies":["Foot"],"component":plate}));
+    run(&mut s, "component.move_bodies", json!({"bodies":["Lent"],"component":0}));
+    run(&mut s, "solid.hole", json!({"position":[30,30,10],"diameter":5}));
+    run(&mut s, "solid.box", json!({"corner":[-5,0,0],"length":10,"width":5,"height":10,"operation":"join","targets":["Plate"]}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut"}));
+    let occurrence = s.doc.occurrence_of(unit).unwrap().id;
+    (s, unit, occurrence)
+}
+
+/// Copying a component keeps what it kept when every body was read after every feature, and pastes
+/// the same: into an empty design, into another with parts of the same names, and into its own, with
+/// the linked design's body, the joint and the threads (#46643).
+#[test]
+fn a_component_is_copied_and_pasted_as_when_every_body_was_read() {
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-copy-steps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (s, _, unit) = machine(&dir);
+    let tops: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| o.id).collect();
+    assert!(tops.contains(&unit) && s.doc.links.len() == 1);
+    for path in s.doc.occurrences.iter().map(|o| s.doc.first_path(o.component)) {
+        let [now, then] = copied_both_ways(&s, &path);
+        assert_eq!(kept(&now.model), kept(&then.model), "{path:?}");
+    }
+    // What the features outside made of the copied bodies: each feature, and the bodies kept from
+    // before it and after it.
+    let [copy, _] = copied_both_ways(&s, &[unit]);
+    let names = |st: &Option<std::sync::Arc<solidcraft_doc::ModelState>>| {
+        st.iter().flat_map(|st| st.bodies.iter().map(|b| b.name.clone())).collect::<Vec<_>>().join(" ")
+    };
+    let outside: Vec<String> = copy
+        .model
+        .results
+        .iter()
+        .filter_map(|(id, r)| Some((s.doc.feature(*id)?, r)))
+        .skip_while(|(f, _)| f.name != "BodyTransfer1")
+        .map(|(f, r)| format!("{}: {} > {}", f.name, names(&r.external_before), names(&r.external_after)))
+        .collect();
+    let expected = [
+        "BodyTransfer1: Foot Plate Key Lent > Foot Plate Key Lent",
+        "BodyTransfer2: Lent > Lent",
+        "Hole1: Plate > Plate",
+        "Box9: Plate > Plate",
+        "Combine1: Plate Key > Plate",
+    ];
+    assert_eq!(outside, expected);
+
+    let (own, _, _) = machine(&dir);
+    for (what, into) in [
+        ("empty", Session::default()),
+        ("the same parts", own),
+        ("its own", Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())),
+    ] {
+        let held = |s: &Session| {
+            (s.world_state().unwrap().bodies.len(), s.doc.assembly.joints.len(), s.model.state().modelled_threads.len(), s.doc.links.len())
+        };
+        let (bodies, joints, threads, links) = held(&into);
+        let before = into.doc.to_json();
+        let pasted = copied_both_ways(&s, &[unit]).map(|copy| {
+            let mut target = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+            target.foreign_copy = Some(std::sync::Arc::new(copy));
+            let reply = run(&mut target, "component.paste_from_design", json!({"translate":[0,200,0]}));
+            let sizes: Vec<(String, String)> = target
+                .world_state()
+                .unwrap()
+                .bodies
+                .iter()
+                .map(|b| (b.name.clone(), format!("{} {} {:?}", b.body.face_count(), b.mesh().triangles.len(), b.mesh().bounds())))
+                .collect();
+            let failed: Vec<String> = target.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            (reply, target.doc.to_json(), sizes, failed, held(&target))
+        });
+        assert_eq!(pasted[0], pasted[1], "{what}");
+        let (reply, _, _, failed, now) = &pasted[0];
+        // The body of the linked design comes along, its link does not.
+        assert_eq!((now, failed.len()), (&(bodies + 5, joints + 1, threads + 1, links), 0), "{what}: {reply} {failed:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Copying one part reads the bodies each feature made, not every body for every feature.
+#[test]
+fn copying_a_part_reads_only_the_bodies_each_feature_changed() {
+    for n in [10, 40] {
+        let mut s = Session::default();
+        for k in 0..n {
+            run(&mut s, "component.activate", json!({"component":0}));
+            component(&mut s, &format!("Part {k}"));
+            run(&mut s, "solid.box", json!({"corner":[20 * k, 0, 0],"length":10,"width":10,"height":10}));
+        }
+        let read = &crate::bodies_apart::BODIES_GIVEN;
+        read.with(|r| r.set(0));
+        let path = s.doc.first_path(s.doc.components.iter().map(|c| c.id).max().unwrap());
+        crate::ForeignCopy::of(&s, Vec::new(), vec![path]).unwrap();
+        let read = read.with(std::cell::Cell::get);
+        assert!((n..=3 * n).contains(&read), "{read} bodies read for {n} parts");
+    }
+}
