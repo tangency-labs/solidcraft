@@ -693,7 +693,7 @@ fn one_pass(
     pieces: &mut Vec<(Tri, Tri)>,
     stop: &dyn Fn() -> Result<(), RepairError>,
 ) -> Result<(), RepairError> {
-    let doubled = drop_doubles(tris);
+    let doubled = drop_doubles(tris) + drop_coplanar_doubles(points, tris, work, stop)?;
     report.facets_doubled += doubled;
     report.triangles_removed += doubled;
     if tris.is_empty() {
@@ -1356,6 +1356,302 @@ fn drop_doubles(tris: &mut Vec<Tri>) -> usize {
         _ => false,
     });
     before - tris.len()
+}
+
+/// Most rounds [`drop_coplanar_doubles`] runs: one pass cancels every current doubled flat face,
+/// and later passes catch faces whose shared boundary became uncrowded once perpendicular walls
+/// went.
+const MOST_COPLANAR_DOUBLE_ROUNDS: usize = 8;
+
+/// Coplanar doubled patches taken out after [`drop_doubles`] (#46588): two solids touching along a
+/// flat face whose shared polygon was triangulated differently on the two sides (for example, two
+/// cubes meeting on a square cut along opposite diagonals) leave two flat patches on the same plane
+/// with the exact reverse directed boundary. They cancel like a pair of opposite triangles in
+/// [`drop_doubles`]; two same-winding copies of one flat face keep one copy. Only patches touching
+/// at least one crowded edge (`> 2` facets) are considered, so isolated flat sheets are left for
+/// [`flat_pieces`].
+fn drop_coplanar_doubles(
+    points: &[V3],
+    tris: &mut Vec<Tri>,
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<usize, RepairError> {
+    struct Patch {
+        members: Vec<usize>,
+        origin: V3,
+        normal: V3,
+        area_vec: V3,
+        forward: bool,
+    }
+    let mut total_dropped = 0usize;
+    for _ in 0..MOST_COPLANAR_DOUBLE_ROUNDS {
+        if tris.is_empty() {
+            break;
+        }
+        stop()?;
+        let mut on: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (index, t) in tris.iter().enumerate() {
+            for (a, b) in sides(*t) {
+                on.entry(key(a, b)).or_default().push(index);
+            }
+        }
+        if on.values().all(|f| f.len() <= 2) {
+            break;
+        }
+        *work = work.saturating_add(tris.len() as u64);
+        if *work > MOST_FILL_WORK {
+            return Err(RepairError::Limit);
+        }
+        let at = |i: u32| points.get(i as usize).copied();
+        let flat = |t: Tri, origin: V3, n: V3| {
+            t.iter()
+                .all(|c| at(*c).is_some_and(|p| dot(sub(p, origin), n).abs() <= SLIVER))
+        };
+        let area_vecs: Vec<V3> = tris
+            .iter()
+            .map(|t| area_vector(points, t[0], t[1], t[2]))
+            .collect();
+        let normals: Vec<Option<V3>> = area_vecs.iter().map(|&av| unit(av)).collect();
+        let mut parent: Vec<usize> = (0..tris.len()).collect();
+        for (&(u, v), facets) in &on {
+            let &[f, g] = facets.as_slice() else {
+                continue;
+            };
+            let (Some(&tf), Some(&tg)) = (tris.get(f), tris.get(g)) else {
+                continue;
+            };
+            if sides(tf).contains(&(u, v)) == sides(tg).contains(&(u, v)) {
+                continue;
+            }
+            let (Some(nf), Some(ng)) = (
+                normals.get(f).copied().flatten(),
+                normals.get(g).copied().flatten(),
+            ) else {
+                continue;
+            };
+            let (Some(of), Some(og)) = (at(tf[0]), at(tg[0])) else {
+                continue;
+            };
+            if dot(nf, ng) > 0.0 && flat(tg, of, nf) && flat(tf, og, ng) {
+                let rf = root(&mut parent, f);
+                let rg = root(&mut parent, g);
+                if rf != rg {
+                    if let Some(slot) = parent.get_mut(rg) {
+                        *slot = rf;
+                    }
+                }
+            }
+        }
+        let mut patches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..tris.len() {
+            let r = root(&mut parent, i);
+            patches.entry(r).or_default().push(i);
+        }
+        let mut groups: BTreeMap<Vec<(u32, u32)>, Vec<Patch>> = BTreeMap::new();
+        for (r, members) in patches {
+            // Reference plane from the patch's largest triangle.
+            let mut best: Option<(f64, V3, V3)> = None;
+            let mut total_area = [0.0; 3];
+            for &f in &members {
+                let (Some(&t), Some(&av), Some(n)) = (
+                    tris.get(f),
+                    area_vecs.get(f),
+                    normals.get(f).copied().flatten(),
+                ) else {
+                    best = None;
+                    break;
+                };
+                let Some(origin) = at(t[0]) else {
+                    best = None;
+                    break;
+                };
+                total_area[0] += av[0];
+                total_area[1] += av[1];
+                total_area[2] += av[2];
+                let a2 = dot(av, av);
+                if best.is_none_or(|(b, _, _)| a2 > b) {
+                    best = Some((a2, origin, n));
+                }
+            }
+            let Some((_, origin, normal)) = best else {
+                continue;
+            };
+            // Every triangle of the patch must lie on one plane and face the same way.
+            let all_coplanar = members.iter().all(|&f| {
+                tris.get(f).is_some_and(|&t| flat(t, origin, normal))
+                    && normals
+                        .get(f)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|n| dot(n, normal) > 0.0)
+            });
+            if !all_coplanar {
+                continue;
+            }
+            let mut fwd: Vec<(u32, u32)> = Vec::new();
+            let mut touches_crowded = false;
+            for &f in &members {
+                let Some(&t) = tris.get(f) else {
+                    continue;
+                };
+                for (a, b) in sides(t) {
+                    let Some(inc) = on.get(&key(a, b)) else {
+                        continue;
+                    };
+                    if inc.len() > 2 {
+                        touches_crowded = true;
+                        fwd.push((a, b));
+                    } else if let &[f1, f2] = inc.as_slice() {
+                        let same_patch = root(&mut parent, f1) == r && root(&mut parent, f2) == r;
+                        let opposite = tris.get(f1).is_some_and(|t1| sides(*t1).contains(&(a, b)))
+                            != tris.get(f2).is_some_and(|t2| sides(*t2).contains(&(a, b)));
+                        if !(same_patch && opposite) {
+                            fwd.push((a, b));
+                        }
+                    } else {
+                        fwd.push((a, b));
+                    }
+                }
+            }
+            if fwd.is_empty() || !touches_crowded {
+                continue;
+            }
+            fwd.sort_unstable();
+            let mut rev: Vec<(u32, u32)> = fwd.iter().map(|&(a, b)| (b, a)).collect();
+            rev.sort_unstable();
+            if fwd == rev {
+                continue;
+            }
+            let (canon, forward) = if fwd < rev { (fwd, true) } else { (rev, false) };
+            groups.entry(canon).or_default().push(Patch {
+                members,
+                origin,
+                normal,
+                area_vec: total_area,
+                forward,
+            });
+        }
+        let mut gone = vec![false; tris.len()];
+        let mut dropped_round = 0usize;
+        for group in groups.into_values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let same_plane = |a: &Patch, b: &Patch| -> bool {
+                let a_in_b = a
+                    .members
+                    .iter()
+                    .all(|&f| tris.get(f).is_some_and(|&t| flat(t, b.origin, b.normal)));
+                let b_in_a = b
+                    .members
+                    .iter()
+                    .all(|&f| tris.get(f).is_some_and(|&t| flat(t, a.origin, a.normal)));
+                if !a_in_b || !b_in_a {
+                    return false;
+                }
+                let a2 = dot(a.area_vec, a.area_vec);
+                if a2 <= 0.0 {
+                    return false;
+                }
+                if a.forward == b.forward {
+                    let diff = sub(a.area_vec, b.area_vec);
+                    dot(a.normal, b.normal) > 0.0 && dot(diff, diff) <= 1e-6 * a2
+                } else {
+                    let sum = [
+                        a.area_vec[0] + b.area_vec[0],
+                        a.area_vec[1] + b.area_vec[1],
+                        a.area_vec[2] + b.area_vec[2],
+                    ];
+                    dot(a.normal, b.normal) < 0.0 && dot(sum, sum) <= 1e-6 * a2
+                }
+            };
+            let mut used = vec![false; group.len()];
+            let mut weighed = 0usize;
+            for i in 0..group.len() {
+                if used.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                let Some(seed) = group.get(i) else {
+                    continue;
+                };
+                if let Some(slot) = used.get_mut(i) {
+                    *slot = true;
+                }
+                let mut fwd_idxs = Vec::new();
+                let mut bwd_idxs = Vec::new();
+                if seed.forward {
+                    fwd_idxs.push(i);
+                } else {
+                    bwd_idxs.push(i);
+                }
+                for j in (i + 1)..group.len() {
+                    if used.get(j).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    weighed += 1;
+                    *work = work.saturating_add(1);
+                    if *work > MOST_FILL_WORK {
+                        return Err(RepairError::Limit);
+                    }
+                    if weighed & (POLL_PAIRS - 1) == 0 {
+                        stop()?;
+                    }
+                    let Some(other) = group.get(j) else {
+                        continue;
+                    };
+                    if same_plane(seed, other) {
+                        if let Some(slot) = used.get_mut(j) {
+                            *slot = true;
+                        }
+                        if other.forward {
+                            fwd_idxs.push(j);
+                        } else {
+                            bwd_idxs.push(j);
+                        }
+                    }
+                }
+                let pairs = fwd_idxs.len().min(bwd_idxs.len());
+                let drop_patch = |idx: usize, gone: &mut [bool], dropped: &mut usize| {
+                    if let Some(p) = group.get(idx) {
+                        for &f in &p.members {
+                            if let Some(slot) = gone.get_mut(f) {
+                                if !*slot {
+                                    *slot = true;
+                                    *dropped += 1;
+                                }
+                            }
+                        }
+                    }
+                };
+                for &idx in fwd_idxs
+                    .iter()
+                    .take(pairs)
+                    .chain(bwd_idxs.iter().take(pairs))
+                {
+                    drop_patch(idx, &mut gone, &mut dropped_round);
+                }
+                // Duplicate same-winding copies on the unmatched side keep the first one.
+                for &idx in fwd_idxs
+                    .iter()
+                    .skip(pairs + 1)
+                    .chain(bwd_idxs.iter().skip(pairs + 1))
+                {
+                    drop_patch(idx, &mut gone, &mut dropped_round);
+                }
+            }
+        }
+        if dropped_round == 0 {
+            break;
+        }
+        let mut index = 0usize;
+        tris.retain(|_| {
+            let keep = !gone.get(index).copied().unwrap_or(false);
+            index += 1;
+            keep
+        });
+        total_dropped += dropped_round;
+    }
+    Ok(total_dropped)
 }
 
 /// The holes of a mesh whose sheets run one way, each filled. One list of new triangles per hole.

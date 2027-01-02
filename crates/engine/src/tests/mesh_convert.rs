@@ -3903,3 +3903,58 @@ fn reconstruct_keeps_a_shafts_straight_foot_under_a_ball() {
         assert!((got - exact).abs() < 0.1, "{name}: got {got} vs exact {exact}");
     }
 }
+
+/// #46588: five closed 10 mm cubes touching face to face (`five.obj`) with two shared interior
+/// squares triangulated along opposite diagonals. Converting with "Repair mesh first" drops all
+/// 20 interior facets cleanly (0 unhooked, 0 holes filled) and builds the exact 5,000 mm³, 9-face
+/// solid instead of cutting out a 166.667 mm³ corner tetrahedron (4,833.333 mm³, 11 faces).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn five_cubes_touching_face_to_face_convert_with_repair_to_full_volume() {
+    let positions: Vec<f64> = vec![
+        10., 10., 10., 20., 10., 10., 20., 20., 10., 10., 20., 10., 10., 10., 20., 20., 10., 20., 20., 20., 20., 10., 20., 20., 10., 20., 10., 20.,
+        20., 10., 20., 30., 10., 10., 30., 10., 10., 20., 20., 20., 20., 20., 20., 30., 20., 10., 30., 20., 20., 10., 10., 30., 10., 10., 30., 20.,
+        10., 20., 20., 10., 20., 10., 20., 30., 10., 20., 30., 20., 20., 20., 20., 20., 10., 20., 0., 20., 20., 0., 20., 30., 0., 10., 30., 0., 10.,
+        20., 10., 20., 20., 10., 20., 30., 10., 10., 30., 10., 10., 10., 0., 20., 10., 0., 20., 20., 0., 10., 20., 0., 10., 10., 10., 20., 10., 10.,
+        20., 20., 10., 10., 20., 10.,
+    ];
+    let triangles: Vec<u32> = vec![
+        0, 3, 2, 0, 2, 1, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 5, 2, 6, 5, 2, 3, 6, 3, 7, 6, 3, 0, 7, 0, 4, 7, 8, 11, 10, 8, 10, 9, 12, 13, 14,
+        12, 14, 15, 8, 9, 12, 9, 13, 12, 9, 10, 14, 9, 14, 13, 10, 11, 15, 10, 15, 14, 11, 8, 15, 8, 12, 15, 16, 19, 17, 19, 18, 17, 20, 21, 23, 21,
+        22, 23, 16, 17, 21, 16, 21, 20, 17, 18, 22, 17, 22, 21, 18, 19, 22, 19, 23, 22, 19, 16, 23, 16, 20, 23, 24, 27, 25, 27, 26, 25, 28, 29, 30,
+        28, 30, 31, 24, 25, 28, 25, 29, 28, 25, 26, 29, 26, 30, 29, 26, 27, 30, 27, 31, 30, 27, 24, 31, 24, 28, 31, 32, 35, 34, 32, 34, 33, 36, 37,
+        38, 36, 38, 39, 32, 33, 37, 32, 37, 36, 33, 34, 37, 34, 38, 37, 34, 35, 39, 34, 39, 38, 35, 32, 36, 35, 36, 39,
+    ];
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "five-cubes.obj".into(),
+            meshes: vec![MeshData {
+                name: "m".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut s = Session::new(doc);
+
+    let check = run(&mut s, "mesh.check", json!({"body": "m"}));
+    assert_eq!(check["repair"]["closed"], true, "{check}");
+    assert_eq!(check["repair"]["facets_doubled"], 20, "{check}");
+    assert_eq!(check["repair"]["facets_unhooked"], 0, "{check}");
+    assert_eq!(check["repair"]["holes_filled"], 0, "{check}");
+
+    run(&mut s, "mesh.convert", json!({"body": "m", "repair": true}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1, "{measured}");
+    let body = &measured["bodies"][0];
+    let vol = body["volume_mm3"].as_f64().unwrap();
+    assert!((vol - 5000.0).abs() < 1e-6, "volume {vol}: {measured}");
+    assert_eq!(body["faces"], 9, "{measured}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+}

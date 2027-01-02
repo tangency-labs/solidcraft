@@ -5583,3 +5583,256 @@ fn zz_real_file() {
         Err(e) => eprintln!("  error {e:?} took {took:.2?}"),
     }
 }
+
+#[test]
+fn five_cubes_touching_face_to_face_keep_full_volume_under_every_shared_diagonal() {
+    // solidcraft#46588: the exact five 10 mm cubes from `five.obj` touching face to face.
+    // Two of the five shared interior faces were triangulated on opposite diagonals, so
+    // `drop_doubles` dropped only the other three (12 facets) and left the two crossed-diagonal
+    // interior walls for `untangle`, which kept an interior triangle coplanar with an exterior
+    // neighbour and cut out a 166.667 mm³ corner tetrahedron (leaving 4,833.333 mm³).
+    let points: Vec<V3> = vec![
+        // Cube 1: [10,20] x [10,20] x [10,20]
+        [10., 10., 10.],
+        [20., 10., 10.],
+        [20., 20., 10.],
+        [10., 20., 10.],
+        [10., 10., 20.],
+        [20., 10., 20.],
+        [20., 20., 20.],
+        [10., 20., 20.],
+        // Cube 2: [10,20] x [20,30] x [10,20]
+        [10., 20., 10.],
+        [20., 20., 10.],
+        [20., 30., 10.],
+        [10., 30., 10.],
+        [10., 20., 20.],
+        [20., 20., 20.],
+        [20., 30., 20.],
+        [10., 30., 20.],
+        // Cube 3: [20,30] x [10,20] x [10,20]
+        [20., 10., 10.],
+        [30., 10., 10.],
+        [30., 20., 10.],
+        [20., 20., 10.],
+        [20., 10., 20.],
+        [30., 10., 20.],
+        [30., 20., 20.],
+        [20., 20., 20.],
+        // Cube 4: [10,20] x [20,30] x [0,10]
+        [10., 20., 0.],
+        [20., 20., 0.],
+        [20., 30., 0.],
+        [10., 30., 0.],
+        [10., 20., 10.],
+        [20., 20., 10.],
+        [20., 30., 10.],
+        [10., 30., 10.],
+        // Cube 5: [10,20] x [10,20] x [0,10]
+        [10., 10., 0.],
+        [20., 10., 0.],
+        [20., 20., 0.],
+        [10., 20., 0.],
+        [10., 10., 10.],
+        [20., 10., 10.],
+        [20., 20., 10.],
+        [10., 20., 10.],
+    ];
+    let tris: Vec<Tri> = vec![
+        [0, 3, 2],
+        [0, 2, 1],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 5],
+        [2, 6, 5],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 0, 7],
+        [0, 4, 7],
+        [8, 11, 10],
+        [8, 10, 9],
+        [12, 13, 14],
+        [12, 14, 15],
+        [8, 9, 12],
+        [9, 13, 12],
+        [9, 10, 14],
+        [9, 14, 13],
+        [10, 11, 15],
+        [10, 15, 14],
+        [11, 8, 15],
+        [8, 12, 15],
+        [16, 19, 17],
+        [19, 18, 17],
+        [20, 21, 23],
+        [21, 22, 23],
+        [16, 17, 21],
+        [16, 21, 20],
+        [17, 18, 22],
+        [17, 22, 21],
+        [18, 19, 22],
+        [19, 23, 22],
+        [19, 16, 23],
+        [16, 20, 23],
+        [24, 27, 25],
+        [27, 26, 25],
+        [28, 29, 30],
+        [28, 30, 31],
+        [24, 25, 28],
+        [25, 29, 28],
+        [25, 26, 29],
+        [26, 30, 29],
+        [26, 27, 30],
+        [27, 31, 30],
+        [27, 24, 31],
+        [24, 28, 31],
+        [32, 35, 34],
+        [32, 34, 33],
+        [36, 37, 38],
+        [36, 38, 39],
+        [32, 33, 37],
+        [32, 37, 36],
+        [33, 34, 37],
+        [34, 38, 37],
+        [34, 35, 39],
+        [34, 39, 38],
+        [35, 32, 36],
+        [35, 36, 39],
+    ];
+    let answer = repair(&points, &tris, NEVER).unwrap();
+    assert!(answer.report.closed(), "{:?}", answer.report);
+    assert_eq!(answer.report.facets_doubled, 20, "{:?}", answer.report);
+    assert_eq!(answer.report.facets_unhooked, 0, "{:?}", answer.report);
+    assert_eq!(answer.report.holes_filled, 0, "{:?}", answer.report);
+    assert_solid(&answer, 5000.0, 1e-6);
+
+    // Exhaustively flip every combination of the 5 shared interior face diagonals on the same
+    // 5-cube arrangement: all 32 combinations must yield the exact 5,000 mm³ closed solid.
+    let cells = [[1, 1, 1], [1, 2, 1], [2, 1, 1], [1, 2, 0], [1, 1, 0]];
+    for mask in 0u32..32 {
+        let mut pts = Vec::new();
+        let mut faces = Vec::new();
+        let mut shared_index = 0u32;
+        for (ci, c) in cells.iter().enumerate() {
+            for axis in 0..3 {
+                for side in [0i32, 1] {
+                    let mut beyond = *c;
+                    beyond[axis] += if side == 1 { 1 } else { -1 };
+                    let flip = if let Some(other) = cells.iter().position(|x| *x == beyond) {
+                        if ci < other {
+                            let bit = (mask >> shared_index) & 1 == 1;
+                            shared_index += 1;
+                            bit
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+                    if side == 0 {
+                        corners.reverse();
+                    }
+                    let first = u32::try_from(pts.len()).unwrap();
+                    for [du, dv] in corners {
+                        let mut p = *c;
+                        p[axis] += side;
+                        p[u] += du;
+                        p[v] += dv;
+                        pts.push(p.map(|k| f64::from(k) * 10.0));
+                    }
+                    if flip {
+                        faces.extend([
+                            [first, first + 1, first + 3],
+                            [first + 1, first + 2, first + 3],
+                        ]);
+                    } else {
+                        faces
+                            .extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+                    }
+                }
+            }
+        }
+        assert_eq!(shared_index, 5);
+        let out = repair(&pts, &faces, NEVER).unwrap();
+        assert!(out.report.closed(), "mask {mask}: {:?}", out.report);
+        assert_eq!(
+            out.report.facets_doubled, 20,
+            "mask {mask}: {:?}",
+            out.report
+        );
+        assert_eq!(
+            out.report.facets_unhooked, 0,
+            "mask {mask}: {:?}",
+            out.report
+        );
+        assert_eq!(out.report.holes_filled, 0, "mask {mask}: {:?}", out.report);
+        assert_solid(&out, 5000.0, 1e-6);
+    }
+
+    // Stacked octagonal prisms touching end-to-end with differently fanned 8-gon shared caps:
+    // both caps cancel as a coplanar opposite-winding patch, leaving one clean closed prism.
+    let n = 8usize;
+    let r = 10.0_f64;
+    let ring = |z: f64| -> Vec<V3> {
+        (0..n)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * (i as f64) / (n as f64);
+                [r * det::cos(a), r * det::sin(a), z]
+            })
+            .collect()
+    };
+    let mut pts = Vec::new();
+    pts.extend(ring(0.0)); // 0..8
+    pts.extend(ring(10.0)); // 8..16
+    pts.extend(ring(10.0)); // 16..24 (separate copy, welded to 8..16)
+    pts.extend(ring(20.0)); // 24..32
+    let mut faces = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (b0, b1, t0, t1) = (i as u32, j as u32, (8 + i) as u32, (8 + j) as u32);
+        faces.extend([[b0, b1, t1], [b0, t1, t0]]);
+        let (b0, b1, t0, t1) = (
+            (16 + i) as u32,
+            (16 + j) as u32,
+            (24 + i) as u32,
+            (24 + j) as u32,
+        );
+        faces.extend([[b0, b1, t1], [b0, t1, t0]]);
+    }
+    // Bottom cap z=0 (facing -Z), top cap z=20 (facing +Z).
+    for i in 1..(n - 1) {
+        faces.push([0, (i + 1) as u32, i as u32]);
+        faces.push([24, (24 + i) as u32, (24 + i + 1) as u32]);
+    }
+    // Shared cap at z=10: lower prism fanned from corner 0 (+Z), upper prism fanned from corner 3 (-Z).
+    for i in 1..(n - 1) {
+        faces.push([8, (8 + i) as u32, (8 + i + 1) as u32]);
+    }
+    for step in 1..(n - 1) {
+        let a = (3 + step) % n;
+        let b = (3 + step + 1) % n;
+        faces.push([16 + 3, (16 + b) as u32, (16 + a) as u32]);
+    }
+    let want_area = 0.5 * (n as f64) * r * r * det::sin(2.0 * std::f64::consts::PI / (n as f64));
+    let out = repair(&pts, &faces, NEVER).unwrap();
+    assert!(out.report.closed(), "stacked prisms: {:?}", out.report);
+    assert_eq!(
+        out.report.facets_doubled, 12,
+        "stacked prisms: {:?}",
+        out.report
+    );
+    assert_eq!(
+        out.report.facets_unhooked, 0,
+        "stacked prisms: {:?}",
+        out.report
+    );
+    assert_eq!(
+        out.report.holes_filled, 0,
+        "stacked prisms: {:?}",
+        out.report
+    );
+    assert_solid(&out, want_area * 20.0, 1e-6);
+}
