@@ -2318,7 +2318,7 @@ fn blend_piece(name: &str) -> Option<(String, Vec<&str>)> {
 /// edge `here` shared with face `face`: a fillet or chamfer sits between the two, so they no longer
 /// touch, and the blend's name — the edge it replaced, `F4:blend:<here>|<face>` — is what tells them
 /// apart now.
-fn rounds_the_edge(bound: &str, here: &str, face: &str) -> bool {
+pub(crate) fn rounds_the_edge(bound: &str, here: &str, face: &str) -> bool {
     let here = crate::naming::strip_piece(here);
     let face = crate::naming::strip_piece(face);
     let sides = |n: &str| crate::naming::strip_piece(n).to_string();
