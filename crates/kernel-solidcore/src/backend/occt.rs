@@ -305,7 +305,8 @@ impl Modelling for Occt {
         self.fillet(body, edges, radius, turn).map(|s| (s, Vec::new()))
     }
 
-    fn fillet_each(&self, body: &Shape, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Shape, BackendError> {
+    fn fillet_each(&self, body: &Shape, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<(Shape, Vec<Vec3>), BackendError> {
+        // Every pick rounded, none removed, as in `fillet_removing`.
         if edges.is_empty()
             || edges.len() != radii.len()
             || radii.iter().any(|r| !(*r > 0.0) || !r.is_finite())
@@ -315,7 +316,7 @@ impl Modelling for Occt {
         }
         let points: Vec<[f64; 3]> = edges.iter().map(|p| xyz(*p)).collect();
         mitred_turns(body, &points, turn)?;
-        body.fillet_each(&points, radii).map_err(failed)
+        body.fillet_each(&points, radii).map(|s| (s, Vec::new())).map_err(failed)
     }
 
     fn fillet_setback(&self, _body: &Shape, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Shape, BackendError> {
@@ -1075,7 +1076,7 @@ mod tests {
         let off = |r: f64| 10.0 * r * r * (1.0 - PI / 4.0);
         // Two edges apart (top front, bottom back), r 1 and r 2: each its own section along 10.
         same_solid("two edges apart, r 1 and r 2", 1000.0 - off(1.0) - off(2.0), || {
-            routed!(fillet_each, &cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], &[1.0, 2.0], FilletTurn::Mitre)
+            routed!(fillet_each_removing, &cube()?, &[v(5.0, 0.0, 10.0), v(5.0, 10.0, 0.0)], &[1.0, 2.0], FilletTurn::Mitre).map(|(b, _)| b)
         });
     }
 
