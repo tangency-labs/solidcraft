@@ -128,7 +128,7 @@ impl Direction {
 
 /// Orthonormalize `vecs` (each of length `dim`) via twice-iterated modified Gram–Schmidt,
 /// dropping vectors whose remaining norm is below `1e-10`.
-fn orthonormalize(vecs: &[Vec<f64>], dim: usize) -> Vec<Vec<f64>> {
+pub fn orthonormalize(vecs: &[Vec<f64>], dim: usize) -> Vec<Vec<f64>> {
     let mut out: Vec<Vec<f64>> = Vec::new();
     for v in vecs {
         if v.len() != dim || v.iter().any(|x| !x.is_finite()) {
@@ -751,33 +751,39 @@ type LeftNull = (Vec<(usize, f64)>, usize, f64);
 
 /// A square matrix, row by row.
 #[derive(Clone, Debug)]
-struct Square {
+pub struct Square {
     n: usize,
     data: Vec<f64>,
 }
 
 impl Square {
-    fn zeros(n: usize) -> Self {
+    /// An `n × n` matrix of zeros.
+    pub fn zeros(n: usize) -> Self {
         Self {
             n,
             data: vec![0.0; n * n],
         }
     }
-    fn get(&self, r: usize, c: usize) -> f64 {
+    /// The entry in row `r`, column `c`; 0 past the end.
+    pub fn get(&self, r: usize, c: usize) -> f64 {
         self.data.get(r * self.n + c).copied().unwrap_or(0.0)
     }
-    fn set(&mut self, r: usize, c: usize, v: f64) {
+    /// Set the entry in row `r`, column `c`; past the end nothing.
+    pub fn set(&mut self, r: usize, c: usize, v: f64) {
         if let Some(slot) = self.data.get_mut(r * self.n + c) {
             *slot = v;
         }
     }
 }
 
-/// Eigenvalues and eigenvectors of a small symmetric matrix (`n <= 32`) by cyclic Jacobi rotations,
+/// The largest matrix [`symmetric_eigen`] takes.
+pub const MAX_EIGEN: usize = 32;
+
+/// Eigenvalues and eigenvectors of a small symmetric matrix (`n <= MAX_EIGEN`) by cyclic Jacobi rotations,
 /// column `j` of the vectors matching value `j`; `None` for a larger or non-finite one.
-fn symmetric_eigen(a: &Square) -> Option<(Vec<f64>, Square)> {
+pub fn symmetric_eigen(a: &Square) -> Option<(Vec<f64>, Square)> {
     let n = a.n;
-    if n > 32 || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
+    if n > MAX_EIGEN || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mut m = a.clone();

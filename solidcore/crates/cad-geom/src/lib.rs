@@ -241,6 +241,7 @@ pub mod track;
 pub mod trial_counts;
 pub mod tube_collar;
 pub mod turned_wall;
+pub mod turning_point;
 #[cfg(test)]
 mod unit_vec3_tests;
 pub mod values;
