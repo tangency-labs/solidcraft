@@ -684,6 +684,12 @@ pub enum ConstraintKind {
         inside: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         far: bool,
+        /// The side of the line the dimension was placed on (#45442): `true` along the line's
+        /// left normal. The distance to the centre is then signed, so it stays on that side and
+        /// stays smooth when the centre crosses the line. `None` in older designs, whose
+        /// dimensions measure from the centre's distance whichever side it is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<bool>,
     },
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how

@@ -956,7 +956,7 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centre lies radius ± the gap from the line, on its side in the reference.
-            LineCircleDistance { l, c, value, inside, far } if line(l).is_some() => {
+            LineCircleDistance { l, c, value, inside, far, .. } if line(l).is_some() => {
                 if let (Some(rd), Some(r)) = (round(c), r_of(c))
                     && let Some(d) = dim(if far {
                         value - r
