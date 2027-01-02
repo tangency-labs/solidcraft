@@ -30,6 +30,7 @@ fn kept(text: &str) -> ImportRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         })
         .collect();
     let tree = vec![StepNode {
@@ -577,6 +578,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     let nan_raw = ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
     let nan_a = SharedRecords::new(nan_raw.clone());
@@ -625,6 +627,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     records.bodies.push(copy);
     records.bodies.push(mesh);
@@ -876,6 +879,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
             copy_of: Some(orig_index),
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         });
         indices.push(copy_index);
     }
@@ -961,6 +965,7 @@ fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<Reco
             copy_of: None,
             sheet,
             unchecked_faces: unchecked,
+            own_form: None,
         });
         made.push(body);
     }
@@ -1190,4 +1195,115 @@ fn native_records_from_bodies_preserve_body_issues_across_json_reload_without_fl
     assert_eq!(reloaded_noted.report.issues.len(), 4);
     assert_eq!(reloaded_noted.report.issues[3].kind, super::IssueKind::File);
     assert_eq!(reloaded_noted.report.issues[3].detail, file_note);
+}
+
+/// A box record whose first edge is a polyline of `points` points, an item each. `at` places point
+/// `i` of the edge that runs from `a` to `b`.
+fn box_with_dense_edge(points: usize, at: impl Fn(usize, [f64; 3], [f64; 3]) -> [f64; 3]) -> ImportRecords {
+    use solidcore_record::Vec3;
+    let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let input = super::NativeRecordBody { name: "Dense".into(), body: &bx, issues: Vec::new() };
+    let (records, _) = super::records_from_bodies("Dense", &[input]).unwrap();
+    let mut records: ImportRecords = (*records).clone();
+    let brep = records.bodies[0].brep.as_mut().unwrap();
+    let [a, b] = brep.edges[0].vertices.map(|v| brep.vertices[v as usize].point);
+    let [old0, old1] = brep.edges[0].interval;
+    // A polyline's parameter counts its segments, and each pcurve runs on its edge's interval.
+    let last = (points - 1) as f64;
+    for u in brep.edges[0].uses.clone() {
+        let brep::Loop::Edges { edges } = &mut brep.faces[u.face as usize].loops[u.r#loop as usize] else { panic!("an edge loop") };
+        let (brep::Curve2::Spline { knots, .. } | brep::Curve2::RationalSpline { knots, .. }) = &mut *edges[u.position as usize].pcurve;
+        knots.iter_mut().for_each(|k| *k = (*k - old0) / (old1 - old0) * last);
+    }
+    brep.edges[0].curve = brep::Curve::Polyline { points: (0..points).map(|i| at(i, a, b)).collect() };
+    brep.edges[0].interval = [0.0, last];
+    records
+}
+
+#[test]
+fn a_record_past_the_fixed_item_cap_reads_when_its_size_pays_for_it() {
+    // A body the kernel built can hold more items than the fixed cap on a record from outside it.
+    // SolidCraft writes its record, so it should read it back: the cap rises with the length of
+    // the records as SolidCraft writes them.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, a, b| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * (i as f64 / (n - 1) as f64)));
+    assert!(records.bodies[0].brep.as_ref().unwrap().validate().is_err(), "past the fixed cap");
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert!(brep::item_limit(bytes) > n + 1000, "{bytes} bytes pay for the record");
+    let imp = records_import(&records).unwrap();
+    assert_eq!(imp.warnings, Vec::<String>::new());
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(imp.bodies[0].body.record().faces.len(), 6);
+    assert!((measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
+}
+
+#[test]
+fn a_record_with_more_items_than_its_size_pays_for_is_refused() {
+    // Points as short as SolidCraft writes them, 14 bytes an item where the cap charges 16: the
+    // records as written again do not pay for a raised cap, and the body is refused before
+    // anything is built.
+    let n = brep::MAX_ITEMS;
+    let records = box_with_dense_edge(n, |i, _, _| [if i % 2 == 0 { 0.0 } else { 1.0 }, 0.0, 0.0]);
+    let bytes = records_digest(&records).unwrap().bytes as u64;
+    assert_eq!(brep::item_limit(bytes), brep::MAX_ITEMS, "{bytes} bytes keep the floor");
+    let imp = records_import(&records).unwrap();
+    assert!(imp.bodies.is_empty());
+    assert!(imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
+}
+
+/// A body of a kernel that has a record to give, and whose own form can't be written: writing it
+/// panics, or is cancelled.
+#[derive(Debug)]
+struct Unwritable {
+    record: Brep,
+    cancelled: bool,
+}
+
+impl solidcraft_kernel_api::HeldBody for Unwritable {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+    fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+        Ok(solidcraft_kernel_api::Exported { record: self.record.clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn write_form(&self) -> Option<Result<solidcraft_kernel_api::KernelForm, solidcraft_kernel_api::BackendError>> {
+        assert!(self.cancelled, "this form can't be written");
+        Some(Err(solidcraft_kernel_api::BackendError::Cancelled("the form".into())))
+    }
+}
+
+#[derive(Debug)]
+struct UnwritableKernel;
+
+impl solidcraft_kernel_api::HeldKernel for UnwritableKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+}
+
+/// A body is kept in its kernel's own form only in work held to that kernel. On the program's route,
+/// and in work held to solidcore, it is kept as its record and its form is never asked for. A kernel
+/// that panics writing its form is an error naming the body; a Cancel stays a Cancel.
+#[test]
+fn a_body_is_kept_in_its_kernels_form_only_in_that_kernels_work() {
+    use solidcraft_kernel_api::asked::WorkKernel;
+    let block = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let held = |cancelled| crate::Body::held(std::sync::Arc::new(Unwritable { record: block.record().clone(), cancelled }));
+    let kept_as =
+        |body: &crate::Body| super::records_from_bodies("Part", &[super::NativeRecordBody { name: "Block".into(), body, issues: Vec::new() }]);
+    let (body, stopped) = (held(false), held(true));
+    let keep = || kept_as(&body);
+    for (what, kept) in [("the program's route", keep()), ("solidcore's work", WorkKernel::solidcore().run(keep))] {
+        let (records, _) = kept.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let kept = &records.bodies[0];
+        assert_eq!((kept.brep.as_ref().map(|brep| brep.faces.len()), kept.own_form.is_some()), (Some(6), false), "{what}");
+    }
+    let its = WorkKernel::only(std::sync::Arc::new(UnwritableKernel));
+    let cancelled = its.run(|| kept_as(&stopped)).err();
+    assert!(matches!(cancelled, Some(crate::KernelError::Stopped(_))), "{cancelled:?}");
+    let refused = its.run(keep).err().map(|e| e.to_string());
+    assert!(refused.as_ref().is_some_and(|why| why.contains("Block") && why.contains("keep a body")), "{refused:?}");
 }

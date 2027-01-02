@@ -5,7 +5,7 @@
 use solidcraft_derive::json;
 use solidcraft_kernel::PointClass;
 
-use super::run;
+use super::{run, run_as_saved};
 use crate::*;
 
 fn min_x(s: &Session, body: &str) -> f64 {
@@ -242,6 +242,65 @@ fn a_copy_of_a_hole_on_a_plain_face_still_starts_on_a_pockets_floor() {
     let want = 24000.0 - 400.0 - 2.0 * std::f64::consts::PI * 4.0 * 6.0;
     let got = total_volume(&mut s);
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// A hole with `from_position` starts at its position, here 10 above the block, and counts its
+/// depths from there. So do its copies: they were drilled from the face with the same depths, 10
+/// deeper than the hole itself. A copy whose position lies on a face starts on that face.
+#[test]
+fn a_copy_of_a_hole_from_a_position_above_the_part_is_as_deep_as_the_hole() {
+    let pi = std::f64::consts::PI;
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    // Each hole's fields beside its position, and what it takes from the block: a bore r 2, 16 less
+    // 10 deep; a counterbore r 4, 14 less 10 deep, round a bore 18 less 10 deep; and the same
+    // counterbore leaning 30 degrees, whose slanted face adds nothing on balance.
+    let head = json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 14, "depth": 18});
+    let cases = [
+        ("blind", [0.0, 1.0], json!({"depth": 16}), pi * 4.0 * 6.0),
+        ("counterbore", [0.0, 1.0], head.clone(), pi * (16.0 * 4.0 + 4.0 * 4.0)),
+        ("slanted counterbore", [sin, cos], head, pi * (16.0 * 4.0 + 4.0 * 4.0)),
+    ];
+    let copiers = [
+        ("solid.mirror", json!({"features": ["Hole"], "plane": "YZ"})),
+        ("solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30})),
+    ];
+    for (what, [x, z], fields, hole) in cases {
+        for (command, copier) in &copiers {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+            let mut p = json!({"position": [-15.0 - 10.0 * x, 0, 20.0 + 10.0 * z], "direction": [x, 0, -z], "diameter": 4, "from_position": true, "name": "Hole"});
+            p.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            run(&mut s, "solid.hole", p);
+            assert_removed(&mut s, hole, &format!("{what}: the hole"));
+            run(&mut s, command, copier.clone());
+            assert_removed(&mut s, 2.0 * hole, &format!("{what}: {command}"));
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 20], "length": 30, "width": 60, "height": 10, "operation": "join"}));
+    let before = total_volume(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [-15, 0, 30], "direction": [0, 0, -1], "diameter": 4, "depth": 16, "from_position": true, "name": "Hole"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": "YZ"}));
+    let removed = before - total_volume(&mut s);
+    assert!((removed - pi * 4.0 * (6.0 + 16.0)).abs() < 1e-6, "a copy on a face: {removed}");
+    // Another part's face at the copy's position is no face to start on: the hole doesn't cut it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [10, -5, 30], "length": 10, "width": 10, "height": 5, "operation": "new", "body_name": "Other"}));
+    let before = total_volume(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [-15, 0, 30], "direction": [0, 0, -1], "diameter": 4, "depth": 16, "from_position": true, "targets": ["P"], "name": "Hole"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": "YZ", "participants": ["P"]}));
+    let removed = before - total_volume(&mut s);
+    assert!((removed - pi * 4.0 * 12.0).abs() < 1e-6, "a copy under another part: {removed}");
 }
 
 /// `mirrored-hole-in-bore-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the block of
@@ -805,7 +864,7 @@ fn a_mirror_of_a_moved_copy_is_not_carried_by_a_later_move_twice() {
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy], "translate": [10, 0, 0]}));
     let before = s.model.state().bodies.len();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let st = s.model.state();
     assert_eq!(st.bodies.len(), before + 1);
     let mirrored = st.bodies.last().map(|b| b.name.clone()).unwrap();
@@ -855,7 +914,7 @@ fn a_feature_mirrored_after_a_move_that_lists_the_body_twice_follows_both_motion
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10}));
     run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6.6, "depth": 10}));
-    run(&mut s, "solid.move", json!({"bodies": ["Body1", "Body1"], "translate": [-25, 0, 0]}));
+    run_as_saved(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [-25, 0, 0]}), &["Body1", "Body1"]);
     run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
     assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [30.0, 20.0]]);
 }
@@ -909,7 +968,7 @@ fn a_mirror_of_a_mirrored_moved_copy_is_the_image_of_where_the_copy_is() {
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     assert!((min_x(&s, &image) + 25.0).abs() < 1e-6, "{}", min_x(&s, &image));
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy, image], "translate": [10, 0, 0]}));
@@ -1015,7 +1074,7 @@ fn a_nested_mirror_in_a_turned_component_is_the_image_of_where_the_copy_is() {
     run(&mut s, "solid.box", json!({"corner": [-5, -5, 0], "length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "translate": [20, 0, 0], "copy": true}));
     let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
-    run(&mut s, "solid.mirror", json!({"features": ["Move1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Copy/Move1"], "plane": "YZ"}));
     let image = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
     run(&mut s, "solid.move", json!({"bodies": ["Body1", copy, image], "translate": [10, 0, 0]}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -1305,6 +1364,37 @@ fn removing_a_mirrored_piece_never_removes_the_body_it_merged_into() {
     run(&mut s, "solid.remove", json!({"bodies": ["Block (2)"], "name": "Gone"}));
     merge_the_pieces(&mut s);
     assert!(s.model.state().body("Block").is_some());
+}
+
+/// The Combine of #19104: a cut whose tool is a joined mirror's piece. Once the piece has merged with
+/// its source, and an earlier Combine joined that to the target, the refusal says where the piece
+/// went; with the pieces apart again the cut builds.
+#[test]
+fn a_cut_by_a_mirrored_piece_says_what_the_piece_merged_into() {
+    let refusal = |s: &Session| s.model.result(s.doc.find_feature("Hole").unwrap().id).unwrap().error.clone().unwrap_or_default();
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // 20 x 4 x 1 mm from z = -0.5: the block and its image each stand 0.5 mm deep in it.
+    run(&mut s, "solid.box", json!({"corner": [-10, 0, -0.5], "length": 20, "width": 4, "height": 1, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block"], "operation": "join", "name": "Peg"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Block (2)"], "operation": "cut", "name": "Hole"}));
+    // 80 for the plate, 2 x 4 x 2.5 more for the peg, 2 x 4 x 0.5 less for the hole.
+    assert_builds(&s, "Plate", 80.0 + 20.0 - 4.0);
+    merge_the_pieces(&mut s);
+    let said = refusal(&s);
+    for part in ["`Block (2)`", "it touches `Block`", "is part of `Plate` now", "can't be combined with a part of itself"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [2, 0, 0], "length": "2"}}));
+    assert_builds(&s, "Plate", 96.0);
+
+    // The piece's own source as the target: it went nowhere further.
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "cut", "name": "Hole"}));
+    merge_the_pieces(&mut s);
+    let said = refusal(&s);
+    assert!(said.contains("it touches `Block`") && !said.contains("is part of"), "{said}");
 }
 
 /// The order of steps in #19104: a joined mirror, Offset Face on the piece, a sketch on a cap

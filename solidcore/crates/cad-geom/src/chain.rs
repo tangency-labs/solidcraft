@@ -1,6 +1,7 @@
 //! Curves joined end to end where they run on tangentially, read from their ends alone: each end's
 //! point and the curve's tangent there, as `[x, y, z]`.
 
+use crate::disjoint::{join_least, root};
 use crate::vector::{add, dot, max_dimension, scaled, sub};
 
 /// A point and a unit direction there.
@@ -133,15 +134,6 @@ pub fn tangent_chain_order_with(
 /// one stretch (a ring of arcs, or an edge split by a vertex, is one), and the sum of `lengths`,
 /// their lengths: a run of curves in more than one stretch stops at a gap and restarts past it.
 pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize, f64) {
-    fn root(up: &[usize], mut i: usize) -> usize {
-        while let Some(&next) = up.get(i) {
-            if next == i {
-                break;
-            }
-            i = next;
-        }
-        i
-    }
     let near = |p: [f64; 3], q: [f64; 3]| {
         let d = sub(p, q);
         dot(d, d) <= reach * reach
@@ -151,14 +143,11 @@ pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize,
     for (i, a) in ends.iter().enumerate() {
         for (j, b) in ends.iter().enumerate().skip(i + 1) {
             if a.iter().any(|&p| b.iter().any(|&q| near(p, q))) {
-                let (ri, rj) = (root(&up, i), root(&up, j));
-                if let Some(slot) = up.get_mut(ri.max(rj)) {
-                    *slot = ri.min(rj);
-                }
+                join_least(&mut up, i, j);
             }
         }
     }
-    let count = (0..ends.len()).filter(|&i| root(&up, i) == i).count();
+    let count = (0..ends.len()).filter(|&i| root(&mut up, i) == i).count();
     (count, lengths.iter().sum())
 }
 

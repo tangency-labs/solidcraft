@@ -84,7 +84,12 @@ pub trait App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
-    /// Called once when the main window closes, before the loop ends.
+    /// Called once when the main window closes for good, while it is still shown. A program that
+    /// has to come to the front after this one starts here: Windows only lets it while this app
+    /// is in front.
+    fn closing(&mut self) {}
+
+    /// Called once when the main window closes, before the loop ends. The windows are hidden.
     fn on_exit(&mut self) {}
 
     /// The device was lost and, as asked ([`Created::reset`]), a new one was made for the same
@@ -144,6 +149,9 @@ pub struct RunOptions {
     /// The main window's size and place from the last run, restored when it opens (clamped to
     /// the monitors there are now), as eframe's `persist_window` does.
     pub window_settings: Option<egui_winit::WindowSettings>,
+    /// The scale of the monitor `window_settings` were saved on, which they hold but don't give
+    /// out. With it, a window that still fits where it was is left there (#19251).
+    pub saved_scale: Option<f32>,
     /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
     pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
     /// egui's memory from the last run, in the context before the main window opens: its zoom
@@ -218,8 +226,10 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
         began: Instant::now(),
         painter,
         viewports,
+        waiting_textures: WaitingTextures::default(),
         by_window: HashMap::new(),
         restore: options.window_settings,
+        saved_scale: options.saved_scale,
         normal_geometry: None,
         shown_settings: None,
         proxy: accesskit_proxy,
@@ -232,8 +242,9 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
             None => run_without_window(ctx, immediate),
         }
     });
-    let mut runner =
-        Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default() };
+    // The painter's, so that the app hears from it as well (`DeviceReset::take_unusable`).
+    let reset = shared.borrow().painter.reset.clone();
+    let mut runner = Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset };
     event_loop.run_app(&mut runner)?;
     match runner.error.take() {
         Some(error) => Err(error),
@@ -254,7 +265,6 @@ struct Viewport {
     ui_cb: Option<Arc<DeferredViewportUiCallback>>,
     window: Option<Arc<Window>>,
     state: Option<egui_winit::State>,
-    pending_delta: egui::epaint::textures::TexturesDelta,
     /// When the window asked to be painted next, if it did.
     repaint_at: Option<Instant>,
     /// The window opens hidden and is shown after its first frame is painted, as eframe does, so
@@ -264,12 +274,26 @@ struct Viewport {
     pointer: Pointer,
 }
 
-impl Drop for Viewport {
-    /// The app is quitting, or the window handed them on ([`Viewport::hand_textures_to`]): texture
-    /// changes still waiting for a paint are dropped on purpose (egui's development check stops
-    /// the app over unhandled ones).
+/// The texture changes of every window's passes, in order, until the next window paints them.
+///
+/// All windows draw from the same textures, letters among them, and egui sends each change only
+/// once, with whichever window's pass ends next: a second window's pass, run inside the main
+/// window's, takes along the letters the main window has laid out so far. Kept with the second
+/// window until its own paint, they came too late for the main window, which drew blanks (#28325).
+#[derive(Default)]
+struct WaitingTextures(egui::TexturesDelta);
+
+impl WaitingTextures {
+    fn add(&mut self, changes: egui::TexturesDelta) {
+        self.0.append(changes);
+    }
+}
+
+impl Drop for WaitingTextures {
+    /// The app is quitting: texture changes still waiting for a paint are dropped on purpose
+    /// (egui's development check stops the app over unhandled ones).
     fn drop(&mut self) {
-        self.pending_delta.clear();
+        self.0.clear();
     }
 }
 
@@ -299,14 +323,6 @@ fn keep_pointer(mut output: egui::PlatformOutput, pointer: &Pointer) -> egui::Pl
 }
 
 impl Viewport {
-    /// A window that closes before its next paint passes the texture changes waiting for it to
-    /// `other`: all windows share their textures, and egui sends each change only once. They are
-    /// older than what `other` waits to paint, so they go first.
-    fn hand_textures_to(&mut self, other: &mut Viewport) {
-        let newer = std::mem::replace(&mut other.pending_delta, std::mem::take(&mut self.pending_delta));
-        other.pending_delta.append(newer);
-    }
-
     fn new(ids: ViewportIdPair, class: ViewportClass, builder: ViewportBuilder, ui_cb: Option<Arc<DeferredViewportUiCallback>>) -> Self {
         Self {
             ids,
@@ -318,7 +334,6 @@ impl Viewport {
             ui_cb,
             window: None,
             state: None,
-            pending_delta: Default::default(),
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
             pointer: Pointer::default(),
@@ -356,9 +371,12 @@ struct Shared {
     began: Instant,
     painter: Painter,
     viewports: ViewportIdMap<Viewport>,
+    waiting_textures: WaitingTextures,
     by_window: HashMap<WindowId, ViewportId>,
     /// The main window's settings to restore when it opens.
     restore: Option<egui_winit::WindowSettings>,
+    /// [`RunOptions::saved_scale`].
+    saved_scale: Option<f32>,
     /// The main window's last size and place while neither maximized nor fullscreen.
     normal_geometry: Option<egui_winit::WindowGeometry>,
     /// The restored settings of the main window until it first shows (macOS enters fullscreen
@@ -382,7 +400,10 @@ impl Shared {
             if let Some(mut settings) = restore {
                 let zoom = self.ctx.zoom_factor();
                 settings.clamp_size_to_sane_values(largest_monitor_points(zoom, event_loop));
-                settings.clamp_position_to_monitors(zoom, event_loop);
+                let covered = self.saved_scale.and_then(|scale| saved_area(&settings, zoom, scale));
+                if !(cfg!(windows) && covered.is_some_and(|area| stands_on_a_monitor(area, &monitor_areas(event_loop)))) {
+                    settings.clamp_position_to_monitors(zoom, event_loop);
+                }
                 viewport.builder = settings.initialize_viewport_builder(zoom, viewport.builder.clone());
                 self.restore = Some(settings);
             } else if id == ViewportId::ROOT
@@ -551,9 +572,9 @@ impl Shared {
     /// Paints `id`'s pass output and applies what it asked of the windows.
     fn finish(&mut self, id: ViewportId, output: egui::FullOutput, clear: [f32; 4], event_loop: Option<&ActiveEventLoop>) {
         let egui::FullOutput { platform_output, textures_delta, shapes, pixels_per_point, viewport_output } = output;
+        self.waiting_textures.add(textures_delta);
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
-            viewport.pending_delta.append(textures_delta);
             viewport.pointer = Pointer::of(&platform_output);
             if let (Some(window), Some(state)) = (viewport.window.clone(), viewport.state.as_mut()) {
                 match event_loop {
@@ -569,7 +590,7 @@ impl Shared {
                     }
                     _ => true,
                 });
-                self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut self.waiting_textures.0, screenshots, &window);
                 if std::mem::take(&mut viewport.show_after_paint) {
                     let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
                     if let Some(settings) = &settings {
@@ -615,9 +636,6 @@ impl Shared {
         let gone: Vec<ViewportId> = self.viewports.keys().copied().filter(|id| *id != ViewportId::ROOT && !shown.contains(id)).collect();
         for id in gone {
             let Some(mut closed) = self.viewports.remove(&id) else { continue };
-            if let Some(root) = self.viewports.get_mut(&ViewportId::ROOT) {
-                closed.hand_textures_to(root);
-            }
             if let Some(window) = closed.window.take() {
                 self.by_window.remove(&window.id());
             }
@@ -675,25 +693,52 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
     if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
 }
 
+/// The pixels the main window covered when its settings were saved, on a monitor of scale
+/// `scale`. `None` without a saved place or with numbers that make no sense.
+fn saved_area(settings: &egui_winit::WindowSettings, zoom: f32, scale: f32) -> Option<egui::Rect> {
+    // The settings give their place out only through a builder, in points.
+    let place = settings.initialize_viewport_builder(zoom, ViewportBuilder::default()).position?;
+    let pixels = zoom * scale;
+    let area = egui::Rect::from_min_size((place.to_vec2() * pixels).to_pos2(), settings.inner_size_points() * pixels);
+    (area.is_finite() && area.is_positive()).then_some(area)
+}
+
+/// The monitors' areas in pixels.
+fn monitor_areas(event_loop: &ActiveEventLoop) -> Vec<egui::Rect> {
+    let area = |monitor: winit::monitor::MonitorHandle| {
+        let (place, size) = (monitor.position(), monitor.size());
+        egui::Rect::from_min_size(egui::pos2(place.x as f32, place.y as f32), egui::vec2(size.width as f32, size.height as f32))
+    };
+    event_loop.available_monitors().map(area).collect()
+}
+
+/// Whether a window that covered `window` stands on one of `monitors`, with the middle of its title
+/// bar there too: it can open there again. Otherwise egui-winit's clamp chooses a monitor and moves
+/// the window into it. The clamp measures the window anew with each monitor's own scale, so beside
+/// a small monitor a large one of a higher scale wins although the window never touched it (#19251).
+fn stands_on_a_monitor(window: egui::Rect, monitors: &[egui::Rect]) -> bool {
+    monitors.iter().any(|monitor| monitor.contains(window.center()) && monitor.contains(window.center_top()))
+}
+
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
 /// without one yet, run once with no input and painted nothing, and its window opened when the
 /// loop next waits.
 fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'_>) {
     let ImmediateViewport { ids, builder, mut viewport_ui_cb } = immediate;
-    let (ctx, input) = {
+    let (ctx, input, side) = {
         let Ok(mut shared) = shared.try_borrow_mut() else {
             log::warn!("An immediate viewport was shown while the windows were busy; it runs without a window this pass");
             return run_without_window(&egui::Context::default(), ImmediateViewport { ids, builder, viewport_ui_cb });
         };
         shared.viewport_for(ids, ViewportClass::Immediate, builder, None);
-        (shared.ctx.clone(), shared.take_input(ids.this))
+        (shared.ctx.clone(), shared.take_input(ids.this), shared.painter.max_texture_side())
     };
     let Some((input, _window)) = input else {
-        // Nothing to paint into yet: only the output's texture changes are kept, for the
-        // window's first paint.
-        let output = ctx.run_ui(at_running_pass(&ctx, windowless_input(ids.this)), |ui| viewport_ui_cb(ui));
+        // Nothing to paint into yet: only the output's texture changes are kept, for the next
+        // window that paints.
+        let output = ctx.run_ui(at_running_pass(&ctx, with_texture_side(windowless_input(ids.this), side)), |ui| viewport_ui_cb(ui));
         match shared.try_borrow_mut() {
-            Ok(mut shared) => set_aside(output, shared.viewports.get_mut(&ids.this).map(|v| &mut v.pending_delta)),
+            Ok(mut shared) => set_aside(output, Some(&mut shared.waiting_textures)),
             Err(_) => set_aside(output, None),
         }
         return;
@@ -711,12 +756,12 @@ fn run_without_window(ctx: &egui::Context, immediate: ImmediateViewport<'_>) {
     set_aside(ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui)), None);
 }
 
-/// The output of a pass that paints nothing: its texture changes go to `pending`, the
-/// viewport's changes for its next paint, else are dropped on purpose (dropping them unhandled
+/// The output of a pass that paints nothing: its texture changes go to `waiting`, for the next
+/// window that paints, else are dropped on purpose (dropping them unhandled
 /// is a bug egui checks for).
-fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDelta>) {
-    match pending {
-        Some(pending) => pending.append(std::mem::take(&mut output.textures_delta)),
+fn set_aside(mut output: egui::FullOutput, waiting: Option<&mut WaitingTextures>) {
+    match waiting {
+        Some(waiting) => waiting.add(std::mem::take(&mut output.textures_delta)),
         None => output.textures_delta.clear(),
     }
 }
@@ -754,6 +799,15 @@ fn windowless_input(id: ViewportId) -> egui::RawInput {
     let mut raw = egui::RawInput { viewport_id: id, ..Default::default() };
     raw.viewports.insert(id, ViewportInfo::default());
     raw
+}
+
+/// `input` with the largest texture side the graphics device takes, as `egui_winit` gives it for
+/// a pass with a window. Without it egui takes 2048 for the viewport, and since all windows share
+/// one texture of letters, it threw away the main window's letters in the middle of its frame to
+/// start over with a narrower one (#28325).
+fn with_texture_side(mut input: egui::RawInput, side: Option<usize>) -> egui::RawInput {
+    input.max_texture_side = side;
+    input
 }
 
 /// The app's logic alone, for the main window with `viewports`' info. egui's logic pass reads no
@@ -1096,16 +1150,23 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let settings = self.capture_window_settings();
-        self.hide_windows();
-        if let Some(app) = self.app.as_mut() {
-            if let Some(settings) = settings {
-                app.window_settings(settings);
-            }
-            app.save();
-            app.on_exit();
-        }
+        let mut app = self.app.take();
+        close_down(app.as_deref_mut(), settings, || self.hide_windows());
+        self.app = app;
         self.shared.borrow_mut().painter.destroy();
     }
+}
+
+/// The app's last calls, in order. `hide` takes its windows off the screen.
+fn close_down(app: Option<&mut (dyn App + '_)>, settings: Option<egui_winit::WindowSettings>, hide: impl FnOnce()) {
+    let Some(app) = app else { return hide() };
+    app.closing();
+    hide();
+    if let Some(settings) = settings {
+        app.window_settings(settings);
+    }
+    app.save();
+    app.on_exit();
 }
 
 /// Whether a repaint asked for during pass `asked_in` still needs a pass, now that `current`
@@ -1267,43 +1328,92 @@ mod tests {
         let output = ctx.run_ui(raw, |_| ran = true);
         assert!(ran, "the viewport's UI ran");
         // The first pass makes the font texture: kept for the window's first paint.
-        let mut pending = egui::TexturesDelta::default();
-        super::set_aside(output, Some(&mut pending));
-        assert!(!pending.is_empty(), "the pass's texture changes wait for the window");
-        pending.clear();
+        let mut waiting = super::WaitingTextures::default();
+        super::set_aside(output, Some(&mut waiting));
+        assert!(!waiting.0.is_empty(), "the pass's texture changes wait for the window");
         let again = ctx.run_ui(super::windowless_input(id), |_| {});
         super::set_aside(again, None);
     }
 
-    /// A window closed before its next paint (quitting, or closing a pop-out) still holds the
-    /// texture changes set aside for that paint. Dropping it must not trip egui's development
-    /// check for texture changes nobody handled, which ended the app with a crash report.
+    /// Quitting before the next paint leaves the texture changes set aside for it. Dropping them
+    /// must not trip egui's development check for texture changes nobody handled, which ended the
+    /// app with a crash report.
     #[test]
-    fn a_window_closes_with_texture_changes_it_never_painted() {
-        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
-        let mut viewport = super::Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, ViewportBuilder::default(), None);
-        let output = egui::Context::default().run_ui(super::windowless_input(ViewportId::ROOT), |_| {});
-        super::set_aside(output, Some(&mut viewport.pending_delta));
-        assert!(!viewport.pending_delta.is_empty(), "the first pass makes the font texture");
-        drop(viewport);
+    fn the_app_quits_with_texture_changes_no_window_painted() {
+        let mut waiting = super::WaitingTextures::default();
+        let output = egui::Context::default().run_ui(super::windowless_input(egui::ViewportId::ROOT), |_| {});
+        super::set_aside(output, Some(&mut waiting));
+        assert!(!waiting.0.is_empty(), "the first pass makes the font texture");
+        drop(waiting);
     }
 
-    /// A pop-out closed before its next paint passes its texture changes to the main window, which
-    /// draws from the same textures; egui does not send them again.
+    /// How many letters of `output` have no ink in `letters`, and how many it has.
+    fn blank_letters(letters: &egui::ColorImage, output: &egui::FullOutput) -> (usize, usize) {
+        let (mut blank, mut all) = (0, 0);
+        for shape in &output.shapes {
+            let egui::Shape::Text(text) = &shape.shape else { continue };
+            for glyph in text.galley.rows.iter().flat_map(|row| &row.glyphs).filter(|glyph| !glyph.uv_rect.is_nothing()) {
+                let [left, top] = glyph.uv_rect.min.map(usize::from);
+                let [right, bottom] = glyph.uv_rect.max.map(usize::from);
+                let inked = (top..bottom.min(letters.height())).any(|y| (left..right.min(letters.width())).any(|x| letters[(x, y)].a() > 0));
+                blank += usize::from(!inked);
+                all += 1;
+            }
+        }
+        (blank, all)
+    }
+
+    /// What the painter does with the waiting changes, for the texture of letters alone.
+    fn paint_letters(letters: &mut egui::ColorImage, waiting: &mut super::WaitingTextures) {
+        let mut changes = std::mem::take(&mut waiting.0);
+        for change in changes.set.remove(&egui::TextureId::default()).into_iter().flatten() {
+            let egui::ImageData::Color(image) = &change.image;
+            let Some([left, top]) = change.pos else {
+                *letters = image.as_ref().clone();
+                continue;
+            };
+            assert!(left + image.width() <= letters.width() && top + image.height() <= letters.height(), "the change lies in the texture");
+            for y in 0..image.height() {
+                for x in 0..image.width() {
+                    letters[(left + x, top + y)] = image[(x, y)];
+                }
+            }
+        }
+        changes.clear();
+    }
+
+    /// #28325, #32040: the Assistant opens in its own window, whose first pass runs inside the main
+    /// window's before the window exists. The main window, which paints first, has all the letters
+    /// it laid out, before and after that pass, and still does when the second window goes away
+    /// without a paint.
     #[test]
-    fn a_closed_pop_out_hands_its_unpainted_textures_to_the_main_window() {
-        use egui::{ViewportBuilder, ViewportClass, ViewportId, ViewportIdPair};
-        let id = ViewportId::from_hash_of("pop-out view");
-        let ids = ViewportIdPair { this: id, parent: ViewportId::ROOT };
-        let mut root = super::Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, ViewportBuilder::default(), None);
-        let mut pop_out = super::Viewport::new(ids, ViewportClass::Immediate, ViewportBuilder::default(), None);
-        let output = egui::Context::default().run_ui(super::windowless_input(id), |_| {});
-        super::set_aside(output, Some(&mut pop_out.pending_delta));
-        let made: Vec<_> = pop_out.pending_delta.set.keys().copied().collect();
-        assert!(!made.is_empty(), "the first pass makes the font texture");
-        pop_out.hand_textures_to(&mut root);
-        assert!(pop_out.pending_delta.is_empty());
-        assert!(made.iter().all(|id| root.pending_delta.set.contains_key(id)), "the main window uploads them at its next paint");
+    fn a_second_window_leaves_the_main_window_its_letters() {
+        const SIDE: Option<usize> = Some(16384);
+        let ctx = egui::Context::default();
+        let second = egui::ViewportId::from_hash_of("the Assistant's window");
+        let mut waiting = super::WaitingTextures::default();
+        let mut letters = egui::ColorImage::default();
+        for frame in 0..6 {
+            // The main window's: `egui_winit` gives the texture side with a window's first input only.
+            let mut input = super::windowless_input(egui::ViewportId::ROOT);
+            input.max_texture_side = SIDE.filter(|_| frame == 0);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.label(format!("before {}", ["abc", "def", "ghi", "jkl", "mno", "pqr"][frame]));
+                if frame == 2 {
+                    let inner = super::with_texture_side(super::windowless_input(second), SIDE);
+                    let output = ui.ctx().run_ui(super::at_running_pass(ui.ctx(), inner), |ui| {
+                        ui.label("ASSISTANT");
+                    });
+                    super::set_aside(output, Some(&mut waiting));
+                }
+                ui.label(format!("after {}", ["ABC", "DEF", "GHI", "JKL", "MNO", "PQR"][frame]));
+            });
+            waiting.add(std::mem::take(&mut output.textures_delta));
+            paint_letters(&mut letters, &mut waiting);
+            let (blank, all) = blank_letters(&letters, &output);
+            assert!(all > 10, "the main window shows its text");
+            assert_eq!(blank, 0, "frame {frame}: {blank} of {all} letters are blank");
+        }
     }
 
     /// #25444: exercise the runner callback, not just the input constructor. Before #24651's
@@ -1575,6 +1685,56 @@ mod tests {
             let zoom = super::new_context(Some(memory)).zoom_factor();
             assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
         }
+    }
+
+    /// #19251: a 960 x 600 window on the main monitor (1920 x 1080, scale 1) opens there again,
+    /// although a 3840 x 2160 monitor of scale 3 stands to its right.
+    #[test]
+    fn a_window_opens_on_the_monitor_it_was_closed_on() {
+        use egui::{Rect, pos2, vec2};
+        let main = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let second = Rect::from_min_size(pos2(1920.0, 0.0), vec2(3840.0, 2160.0));
+        let window = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(960.0, 600.0));
+        let both = [main, second];
+        assert!(super::stands_on_a_monitor(window(0.0, 27.0), &both), "the reporter's window");
+        assert!(super::stands_on_a_monitor(window(1920.0, 27.0), &both), "on the second monitor");
+        assert!(super::stands_on_a_monitor(window(1500.0, 27.0), &both), "over both, its middle on the second");
+        assert!(super::stands_on_a_monitor(window(-7.0, 0.0), &both), "a few pixels past the edge");
+
+        assert!(!super::stands_on_a_monitor(window(1920.0, 27.0), &[main]), "the second monitor is gone");
+        assert!(!super::stands_on_a_monitor(window(1500.0, 27.0), &[main]), "its middle was on the one that is gone");
+        assert!(
+            !super::stands_on_a_monitor(window(100.0, -200.0), &both),
+            "its title bar is above the screen, also once a maximized window is restored"
+        );
+        assert!(!super::stands_on_a_monitor(window(-32000.0, -32000.0), &both), "parked by Windows");
+        assert!(!super::stands_on_a_monitor(window(0.0, 27.0), &[]), "no monitors");
+    }
+
+    /// `closing` runs while the windows still show; the save and `on_exit` run once they are
+    /// hidden (#25422). Without an app the windows are still hidden.
+    #[test]
+    fn closing_runs_before_the_windows_are_hidden() {
+        use std::cell::RefCell;
+        struct Noting<'a>(&'a RefCell<Vec<&'static str>>);
+        impl super::App for Noting<'_> {
+            fn ui(&mut self, _ui: &mut egui::Ui, _frame: &super::Frame<'_>) {}
+            fn closing(&mut self) {
+                self.0.borrow_mut().push("closing");
+            }
+            fn save(&mut self) {
+                self.0.borrow_mut().push("save");
+            }
+            fn on_exit(&mut self) {
+                self.0.borrow_mut().push("on_exit");
+            }
+        }
+        let calls = RefCell::new(Vec::new());
+        super::close_down(Some(&mut Noting(&calls)), None, || calls.borrow_mut().push("hide"));
+        assert_eq!(*calls.borrow(), ["closing", "hide", "save", "on_exit"]);
+        calls.borrow_mut().clear();
+        super::close_down(None, None, || calls.borrow_mut().push("hide"));
+        assert_eq!(*calls.borrow(), ["hide"]);
     }
 
     /// An app that closes as SolidCraft's does: once it may quit it asks the main window to

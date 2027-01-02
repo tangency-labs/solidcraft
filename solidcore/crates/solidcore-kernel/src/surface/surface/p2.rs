@@ -1188,13 +1188,26 @@ impl Surface {
     /// depth bound applies. Surfaces held by curves (a curve-bounded surface's trim
     /// curves, generator curves) are not reached.
     pub(crate) fn detach_nurb_cells(&mut self) {
-        let mut stack: Vec<&mut Surface> = vec![self];
-        while let Some(s) = stack.pop() {
-            // (a kept made kind moves into the surface, on a cell of its own)
-            s.take_made_kind_for_edit();
+        self.visit_surfaces_mut(Self::detach_own_nurb);
+    }
+
+    fn detach_own_nurb(&mut self) {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Plane(p) => p.detach_nurb(),
+            SurfaceKind::SurfOfExtrusion(e) => e.detach_nurb(),
+            _ => {}
+        }
+    }
+
+    /// Visit the face surface and its bases. An offset's owned base can reach
+    /// the face through its owner chain, so its slot must follow the same rule.
+    fn visit_surfaces_mut(&mut self, visit: fn(&mut Self)) {
+        let mut stack = Vec::new();
+        let mut next = Some(self);
+        while let Some(s) = next {
+            visit(s);
             match &mut s.kind {
-                SurfaceKind::Plane(p) => p.detach_nurb(),
-                SurfaceKind::SurfOfExtrusion(e) => e.detach_nurb(),
                 SurfaceKind::ProceduralBlend(p) => stack.extend(p.supports_mut()),
                 SurfaceKind::Step(st) => stack.extend(st.nested_surfaces_mut()),
                 SurfaceKind::CurveBounded(c) => stack.extend(c.nested_surfaces_mut()),
@@ -1202,6 +1215,7 @@ impl Surface {
                 SurfaceKind::OffsetSurface(o) => stack.extend(o.nested_surfaces_mut()),
                 _ => {}
             }
+            next = stack.pop();
         }
     }
 
@@ -1210,8 +1224,10 @@ impl Surface {
     /// ([`Surface::detach_nurb_cells`]), so that nothing it caches after its edits reaches
     /// the surface it was copied from.
     pub(crate) fn detach_for_edit(&mut self) {
-        self.cache_slot = CacheSlot::default();
-        self.detach_nurb_cells();
+        self.visit_surfaces_mut(|s| {
+            s.cache_slot = CacheSlot::default();
+            s.detach_own_nurb();
+        });
     }
 
     /// This surface as a B-rep's [`Snapshot`](crate::topology::Snapshot) keeps it: an
@@ -1237,9 +1253,9 @@ impl Surface {
         copy
     }
 
-    /// Gives this surface an empty cache slot, as a snapshot's surfaces have.
+    /// Gives this surface and its bases empty cache slots, as a snapshot's surfaces have.
     pub(crate) fn start_cache_again(&mut self) {
-        self.cache_slot = CacheSlot::default();
+        self.visit_surfaces_mut(|s| s.cache_slot = CacheSlot::default());
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.
@@ -2086,12 +2102,7 @@ impl Surface {
     /// cell) is detached from the evaluation copies sharing it, so an edit applies to
     /// the made object and stays with this surface.
     pub fn kind_mut(&mut self) -> &mut SurfaceKind {
-        self.take_made_kind_for_edit();
-        match &mut self.kind {
-            SurfaceKind::Plane(s) => s.detach_nurb(),
-            SurfaceKind::SurfOfExtrusion(s) => s.detach_nurb(),
-            _ => {}
-        }
+        self.detach_own_nurb();
         // an edit makes another surface value: start an empty boundary memo
         self.boundary_memo = BoundaryMemo::new();
         self.singularities_memo = SingularitiesMemo::new();
@@ -11124,6 +11135,78 @@ mod tests {
             );
         }
     }
+
+    /// #42607: two flat bilinear splines, z = x tan a and z = 0 over [-40, 40]^2, cross in the
+    /// line x = 0, z = 0 from y = -40 to 40 at every angle, including below 5 degrees.
+    #[test]
+    fn flat_splines_crossing_at_a_shallow_angle_return_their_line() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        let tol = 1e-5;
+        for deg in [0.3_f64, 0.6, 1.0, 1.9, 2.0, 2.1, 2.5, 3.0, 4.0, 5.0, 10.0] {
+            let a = deg.to_radians();
+            let t = 40.0 * det::tan(a);
+            let sa = Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::new(-40.0, -40.0, -t),
+                    Point3::new(40.0, -40.0, t),
+                    Point3::new(-40.0, 40.0, -t),
+                    Point3::new(40.0, 40.0, t),
+                )
+                .unwrap(),
+            );
+            let dom = Extent2d::from_bounds(-40.0, -40.0, 40.0, 40.0);
+            let spline_b = Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::new(-40.0, -40.0, 0.0),
+                    Point3::new(40.0, -40.0, 0.0),
+                    Point3::new(-40.0, 40.0, 0.0),
+                    Point3::new(40.0, 40.0, 0.0),
+                )
+                .unwrap(),
+            );
+            let plane_b = Surface::from(Plane::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+                crate::geom::vector2d::Vec2::new(1.0, 1.0),
+                &dom,
+            ));
+            let da = sa.natural_uv_domain_with_nurb(&k).unwrap();
+            for (what, sb) in [("spline", spline_b), ("plane", plane_b)] {
+                let db = sb.natural_uv_domain_with_nurb(&k).unwrap();
+                let out = sa
+                    .global_surface_intersect(&k, &da, &sb, &db, [false, false], Some(tol), None)
+                    .unwrap();
+                assert_eq!(
+                    out.curves_3d.len(),
+                    1,
+                    "{deg} degrees, {what}: {:?}",
+                    out.curve_types
+                );
+                let curve = &out.curves_3d[0];
+                let ivl = curve.natural_interval();
+                let mut ys = [f64::INFINITY, f64::NEG_INFINITY];
+                for i in 0..=32 {
+                    let p = curve
+                        .evaluate_point(
+                            &k,
+                            ivl.min() + (ivl.max() - ivl.min()) * f64::from(i) / 32.0,
+                        )
+                        .unwrap();
+                    assert!(
+                        p.x.abs() < tol && p.z.abs() < tol,
+                        "{deg} degrees, {what}: {p:?}"
+                    );
+                    ys = [ys[0].min(p.y), ys[1].max(p.y)];
+                }
+                assert!(
+                    (ys[0] + 40.0).abs() < tol && (ys[1] - 40.0).abs() < tol,
+                    "{deg} degrees, {what}: y runs {ys:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11327,6 +11410,32 @@ mod owner_zone_tol_tests {
         assert_eq!(base(&off), Some(0.125));
         off.set_owner(None);
         assert_eq!(base(&off), None);
+    }
+
+    #[test]
+    fn a_working_body_detaches_the_offset_base_that_reaches_its_face() {
+        fn base(s: &Surface) -> &Surface {
+            match s.kind() {
+                SurfaceKind::OffsetSurface(o) => o.base_surface(),
+                _ => panic!("expected an offset"),
+            }
+        }
+
+        let k = Kernel::default();
+        let mut offset = Surface::from(OffsetSurface::new(&k, 1.0, plane(), true, 0).unwrap());
+        offset.set_owner(Some(face_ref(1)));
+        let (b, f) = brep_with(offset, 0.25);
+        let original = base(surface_of(&b, f));
+        assert_eq!(original.owner_zone_tol_3d(), Some(0.25));
+        for copy in [
+            b.clone_standing_for_self_keeping_definitions().unwrap(),
+            b.clone_for_trial().unwrap(),
+            b.clone_for_query(),
+        ] {
+            let copied = base(surface_of(&copy, f));
+            assert_eq!(copied.owner_zone_tol_3d(), Some(0.25));
+            assert!(!copied.shares_cache_slot_with(original));
+        }
     }
 
     /// The offset paths #307 rewires through the exact snapshot helpers: an owned base

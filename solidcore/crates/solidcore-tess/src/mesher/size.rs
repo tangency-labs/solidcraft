@@ -63,19 +63,97 @@ impl Turn {
     }
 }
 
+/// The turns a chord or a facet in the box of a finer plan is held to: the finer rules' own, and the one that
+/// holds outside, which may ask for more where one of the two has the smaller angle and the other lets
+/// a facet sag less.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turns {
+    pub own: Turn,
+    pub outside: Option<Turn>,
+}
+
+impl Turns {
+    /// Whether either must have a facet that turns `angle` and sags `sag` divided.
+    pub(crate) fn exceeds(&self, angle: f64, sag: f64) -> bool {
+        self.own.exceeds(angle, sag) || self.outside.is_some_and(|t| t.exceeds(angle, sag))
+    }
+}
+
 /// The chord tolerance, the longest side and the facet angle of one body.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rules {
     pub tol: f64,
     pub max_len: f64,
     pub turn: Option<Turn>,
+    /// The box these rules hold in, when they are the finer ones of a plan made for a view close
+    /// up on a part of the body ([`crate::plan_finer_in`]), and the rules outside it.
+    pub focus: Option<Focus>,
+}
+
+/// A box, and the chord tolerance and facet angle that hold outside it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Focus {
+    pub within: cad_geom::Aabb3,
+    pub tol: f64,
+    pub turn: Option<Turn>,
+}
+
+impl Focus {
+    /// Whether the ball of radius `r` about `p` reaches into the box.
+    fn meets(&self, p: Vec3, r: f64) -> bool {
+        let gap = |x: f64, lo: f64, hi: f64| (lo - x).max(x - hi).max(0.0);
+        let (lo, hi) = (self.within.min, self.within.max);
+        let (x, y, z) = (gap(p.x, lo.x, hi.x), gap(p.y, lo.y, hi.y), gap(p.z, lo.z, hi.z));
+        x * x + y * y + z * z <= r * r
+    }
 }
 
 impl Rules {
+    /// The rules for what the ball of radius `r` about `p` holds, a segment or a triangle. What
+    /// only touches the box is held to the finer rules, so nothing coarse reaches into it. The curve
+    /// or the surface over it may leave the ball, but not by more than the outside tolerance where
+    /// the outside rules take it ([`super::edges::BETWEEN`] for what they do not measure): so the
+    /// ball is taken that much larger, and one that runs into the box is held to the finer rules.
+    pub(crate) fn at(&self, p: Vec3, r: f64) -> Rules {
+        match self.focus {
+            Some(f) if !f.meets(p, r + super::edges::BETWEEN * f.tol) => self.outside(),
+            _ => *self,
+        }
+    }
+
+    /// The rules for the segment or the side from `a` to `b`.
+    pub(crate) fn along(&self, a: Vec3, b: Vec3) -> Rules {
+        if self.focus.is_none() {
+            return *self;
+        }
+        self.at((a + b) * 0.5, 0.5 * a.dist(b))
+    }
+
+    /// The rules for the triangle `t`.
+    pub(crate) fn over(&self, t: [Vec3; 3]) -> Rules {
+        if self.focus.is_none() {
+            return *self;
+        }
+        let [a, b, c] = t;
+        let m = (a + b + c) * (1.0 / 3.0);
+        self.at(m, m.dist(a).max(m.dist(b)).max(m.dist(c)))
+    }
+
+    /// The facet angles these rules hold a chord to: their own, and the one outside the box as well
+    /// where they are the finer ones.
+    pub(crate) fn turns(&self) -> Option<Turns> {
+        self.turn.map(|own| Turns { own, outside: self.focus.and_then(|f| f.turn) })
+    }
+
+    /// The rules outside the box: those of the body's own plan.
+    pub(crate) fn outside(&self) -> Rules {
+        self.focus.map_or(*self, |f| Rules { tol: f.tol, max_len: self.max_len.max(f.tol), turn: f.turn, focus: None })
+    }
+
     /// Rules for a body of extent `extent` (see [`extent`]).
     pub(crate) fn new(tol: f64, extent: f64, turn: Option<Turn>) -> Rules {
         let max_len = if extent.is_finite() && extent > 0.0 { extent * MAX_LEN_FRACTION } else { f64::INFINITY };
-        Rules { tol, max_len: max_len.max(tol), turn }
+        Rules { tol, max_len: max_len.max(tol), turn, focus: None }
     }
 
     /// The side length for a curvature `k` (1/mm): the chord sags at most the tolerance across
@@ -93,6 +171,77 @@ impl Rules {
         }
         let aspect = ASPECT * across;
         self.max_len.min(aspect.max(self.max_len * MIN_LEN_FRACTION)).max(self.tol)
+    }
+}
+
+/// A chord tolerance: one number for the whole body, or [`Rules`], whose tolerance may depend on the
+/// place.
+pub(crate) trait ChordAt: Copy {
+    /// The finest anywhere.
+    fn finest(self) -> f64;
+    /// Whether it depends on the place.
+    fn varies(self) -> bool;
+    /// The one for what the ball of radius `r` about `p` holds.
+    fn near(self, p: Vec3, r: f64) -> f64;
+    /// The one for the triangle `t`.
+    fn over(self, t: [Vec3; 3]) -> f64;
+    /// The facet angle the finished triangle `t` is held to, `None` where the lines and points it is
+    /// made of hold it already: all but what reaches into the box of a plan with a finer angle there,
+    /// whose lines may be those of the rest of the face.
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turns>;
+    /// Whether the triangle `t` is held to a finer tolerance than the lines it is made from may be:
+    /// it reaches into the box of a plan finer there. Those lines were then not checked for a bend
+    /// that crosses its own chord, which the middle of a side does not show.
+    fn finer_than_lines(self, t: [Vec3; 3]) -> bool;
+}
+
+impl ChordAt for f64 {
+    fn finest(self) -> f64 {
+        self
+    }
+    fn varies(self) -> bool {
+        false
+    }
+    fn near(self, _: Vec3, _: f64) -> f64 {
+        self
+    }
+    fn over(self, _: [Vec3; 3]) -> f64 {
+        self
+    }
+    fn turn_over(self, _: [Vec3; 3]) -> Option<Turns> {
+        None
+    }
+    fn finer_than_lines(self, _: [Vec3; 3]) -> bool {
+        false
+    }
+}
+
+impl ChordAt for &Rules {
+    fn finest(self) -> f64 {
+        self.tol
+    }
+    fn varies(self) -> bool {
+        self.focus.is_some()
+    }
+    fn near(self, p: Vec3, r: f64) -> f64 {
+        self.at(p, r).tol
+    }
+    fn over(self, t: [Vec3; 3]) -> f64 {
+        Rules::over(self, t).tol
+    }
+    fn finer_than_lines(self, t: [Vec3; 3]) -> bool {
+        Rules::over(self, t).focus.is_some_and(|outside| self.tol < outside.tol)
+    }
+    fn turn_over(self, t: [Vec3; 3]) -> Option<Turns> {
+        let own = Rules::over(self, t);
+        let (focus, turns) = (own.focus?, own.turns()?);
+        let turn = turns.own;
+        // The same angle divides more facets where it lets them sag less. (Asked for the same angle
+        // and sag everywhere, the plan is the one without a box, to the bit.)
+        focus
+            .turn
+            .is_none_or(|outside| turn.angle < outside.angle || turn.floor < outside.floor)
+            .then_some(turns)
     }
 }
 
@@ -200,6 +349,46 @@ mod tests {
     use solidcore::eval::plan::EvalCurve;
 
     const THIRTY: Option<Turn> = Some(Turn { angle: std::f64::consts::PI / 6.0, floor: 0.0 });
+
+    /// Near the view a facet is divided by the finer rules' turn: for a smaller angle, and for the
+    /// same angle where it may sag less (#37864 review). The same rules everywhere ask for nothing
+    /// more there, and neither do those that hold outside the box.
+    #[test]
+    fn the_turn_near_the_view_counts_its_sag_as_well_as_its_angle() {
+        let at = |x: f64| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 0.1, 0.0, 0.0), Vec3::new(x, 0.1, 0.0)];
+        let within = cad_geom::Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0).into(), max: Vec3::new(1.0, 1.0, 1.0).into() };
+        for (near, outside, divides) in [((0.2, 0.01), (0.4, 0.01), true), ((0.4, 0.01), (0.4, 0.1), true), ((0.4, 0.1), (0.4, 0.1), false)] {
+            let turn = |(angle, floor)| Some(Turn { angle, floor });
+            let rules = Rules { tol: 0.01, max_len: 10.0, turn: turn(near), focus: Some(Focus { within, tol: 0.1, turn: turn(outside) }) };
+            let got = (&rules).turn_over(at(0.0)).map(|t| (t.own.angle, t.own.floor));
+            assert_eq!(got, divides.then_some(near), "{near:?} in {outside:?}");
+            assert!((&rules).turn_over(at(50.0)).is_none(), "outside the box");
+        }
+    }
+
+    /// With the smaller angle on one side of the box and the smaller sag on the other, a facet in the
+    /// box is divided where either rule says so (#42225 review): the finer rules alone would let one
+    /// stand that is divided without a box. Facets of 45 and 15 degrees that sag 0.05 mm.
+    #[test]
+    fn crossed_turns_both_hold_near_the_view() {
+        let t = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.0)];
+        let within = cad_geom::Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0).into(), max: Vec3::new(1.0, 1.0, 1.0).into() };
+        let (forty_five, fifteen) = (45f64.to_radians(), 15f64.to_radians());
+        let (wide, narrow) = (30f64.to_radians(), 10f64.to_radians());
+        for (near, outside, divided) in [
+            // Fine: 30 degrees from 0.01 mm. Outside: 10 degrees from 0.1 mm.
+            ((wide, 0.01), (narrow, 0.1), [true, false]),
+            // Fine: 10 degrees from 0.1 mm. Outside: 30 degrees from 0.01 mm.
+            ((narrow, 0.1), (wide, 0.01), [true, false]),
+            // Fine: 30 degrees from 0.01 mm. Outside: 10 degrees from 0.04 mm.
+            ((wide, 0.01), (narrow, 0.04), [true, true]),
+        ] {
+            let turn = |(angle, floor)| Some(Turn { angle, floor });
+            let rules = Rules { tol: 0.01, max_len: 10.0, turn: turn(near), focus: Some(Focus { within, tol: 0.1, turn: turn(outside) }) };
+            let turns = (&rules).turn_over(t).expect("held to a turn");
+            assert_eq!([forty_five, fifteen].map(|a| turns.exceeds(a, 0.05)), divided, "{near:?} in {outside:?}");
+        }
+    }
 
     #[test]
     fn a_cylinder_is_sized_by_its_radius() {

@@ -55,6 +55,26 @@ fn face_normal_of(st: &solidcraft_doc::ModelState, hit: &FaceHit) -> Option<Vec3
     exact_plane_normal(st, &hit.body, hit.face).flatten()
 }
 
+/// The outward normal of the planar face at `p`, for a command that takes only the face's plane. Where
+/// faces of several bodies meet at `p` (bodies touching, a hidden one too), those in one plane give
+/// it, `first`'s face before the others', and a curved one is passed over; planar faces in
+/// different planes are refused with the bodies' names.
+pub(super) fn target_face_normal(s: &Session, p: Vec3, first: Option<&str>) -> std::result::Result<Vec3, String> {
+    let not_planar = || "the target face must be planar".to_string();
+    let Err(mut bodies) = face_at_in(s, p, None) else { return face_normal(s, p).ok_or_else(not_planar) };
+    // Stable: the others stay in model order.
+    bodies.sort_by_key(|b| Some(b.as_str()) != first);
+    let mut planar = bodies.iter().filter_map(|b| Some((b, face_normal_in(s, p, Some(b))?)));
+    let (body, normal) = planar.next().ok_or_else(not_planar)?;
+    match planar.find(|(_, n)| n.dist(normal) > 1e-9 && n.dist(-normal) > 1e-9) {
+        None => Ok(normal),
+        Some((other, _)) => {
+            let at = [p.x, p.y, p.z].map(short_number).join(", ");
+            Err(format!("the target point [{at}] is on faces of {body} and {other} in different planes: pick a point on one face only"))
+        }
+    }
+}
+
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
 /// kernel gives it: `Some(None)` for a face that is not a plane ([`flat_normal`]). A blend or a
 /// revolution the kernel finds flat (a disc a record keeps as a revolution) is a plane, as New
@@ -196,29 +216,99 @@ fn not_planar_faces(b: &solidcraft_doc::ModelBody) -> String {
 /// in mesh) both hold a point on that line, whichever tessellation comes out nearer.
 pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]) -> FacesBody {
     if let Some(n) = str_(p, "body") {
-        return FacesBody { body: Some(n.to_string()), tie: None };
+        return FacesBody { body: Some(n.to_string()), tie: None, hidden: None };
     }
-    let none = FacesBody { body: None, tie: None };
+    let none = FacesBody { body: None, tie: None, hidden: None };
     let st = s.model.state();
     if st.bodies.len() < 2 || refs.iter().any(Value::is_string) {
         return none;
     }
     let mut found: Option<String> = None;
-    for &pt in points {
-        let mut on = bodies_on_boundary(&st, pt);
+    for (k, &pt) in points.iter().enumerate() {
+        let mut on = bodies_on_boundary_nth(&st, pt, seen_before(points, k));
         let name = match on.len() {
             0 => return none,
             1 => on.remove(0),
             // Evaluation still decides, as it always has; the result says the pick was shared.
-            _ => return FacesBody { body: None, tie: Some((pt, on)) },
+            _ => return FacesBody { body: None, tie: Some((pt, on)), hidden: None },
         };
         match &found {
-            Some(f) if *f != name => return none,
+            Some(f) if *f != name => {
+                // Where no body has a face at every pick, the evaluation refuses by itself.
+                let on: Vec<_> = points.iter().map(|&p| bodies_holding(&st, p)).collect();
+                let one = st.bodies.iter().any(|b| on.iter().all(|held| held.contains(&b.name)));
+                return FacesBody { hidden: one.then(|| [f.clone(), name]), ..none };
+            }
             Some(_) => {}
             None => found = Some(name),
         }
     }
-    FacesBody { body: found, tie: None }
+    FacesBody { body: found, tie: None, hidden: None }
+}
+
+/// How many of `points` before the one at `k` are the same point: picks on parts placed apart can
+/// be one point in their own frames, and are told apart by their order.
+fn seen_before(points: &[Vec3], k: usize) -> usize {
+    points.get(k).map_or(0, |p| points.iter().take(k).filter(|q| *q == p).count())
+}
+
+/// Keeps the saved name of a face pick whose point an edit sends as it was saved, where that name is
+/// still the face there on another body than the one the point alone finds: the picks of two parts
+/// built at one place are one point, and the saved names tell them apart.
+pub(super) fn keep_names_sent_again(st: &solidcraft_doc::ModelState, saved: &solidcraft_doc::Feature, now: &mut solidcraft_doc::Feature) {
+    if now.kind.face_point_fields() != ["faces"] || now.kind.face_body().is_some() || saved.kind.face_point_fields() != ["faces"] {
+        return;
+    }
+    let (points, before) = (now.kind.face_points(), saved.kind.face_points());
+    let on = |name: &str, pt: Vec3| solidcraft_doc::naming::locate_face_on_body(st, None, name, pt).filter(|hit| hit.on_point).map(|hit| hit.body);
+    for (k, (&pt, name)) in points.iter().zip(&mut now.face_names).enumerate() {
+        let same = before.iter().zip(&saved.face_names).filter(|(p, _)| **p == pt).nth(seen_before(&points, k));
+        let Some((_, old)) = same.filter(|(_, old)| !old.is_empty() && *old != name) else { continue };
+        if on(old, pt).is_some_and(|body| on(name, pt) != Some(body)) {
+            name.clone_from(old);
+        }
+    }
+}
+
+/// Gives each face pick of a feature on several bodies the name of the face it has on the body it
+/// was picked on. `names` are those found by the points alone, on the first body with a face there:
+/// two parts built at one place in their own components, and placed apart, both have one there.
+/// Picks on one body keep `names`. `given` is the command's own list of faces: a face it gives by
+/// name is on the body with that name, and is no pick.
+pub(super) fn name_on_picked_bodies(
+    st: &solidcraft_doc::ModelState,
+    kind: &solidcraft_doc::FeatureKind,
+    given: Option<&Value>,
+    names: &mut [String],
+) {
+    let points = kind.face_points();
+    if kind.face_point_fields() != ["faces"] || kind.face_body().is_some() || names.len() != points.len() {
+        return;
+    }
+    let given = given.and_then(Value::as_array).filter(|refs| refs.len() == points.len());
+    let mut picks: Vec<Vec3> = Vec::new();
+    let mut bodies: Vec<Option<String>> = Vec::new();
+    for (k, &pt) in points.iter().enumerate() {
+        if let Some(name) = given.and_then(|refs| refs.get(k)).and_then(Value::as_str) {
+            let hit = solidcraft_doc::naming::locate_one(st, None, name).ok();
+            bodies.push(hit.and_then(|hit| st.bodies.get(hit.body)).map(|b| b.name.clone()));
+            continue;
+        }
+        picks.push(pt);
+        let on = crate::frames::picked_nth(pt, seen_before(&picks, picks.len() - 1)).map(|on| model_names(st, &on));
+        bodies.push(on.and_then(|on| if let [body] = on.as_slice() { Some(body.clone()) } else { None }));
+    }
+    let mut picked = bodies.iter().flatten();
+    let first = picked.next();
+    if picked.all(|b| Some(b) == first) {
+        return;
+    }
+    for ((&pt, body), name) in points.iter().zip(&bodies).zip(names) {
+        let Some(b) = body.as_deref().and_then(|b| st.body(b)) else { continue };
+        if let Some(own) = b.body.face_at_point(pt).ok().flatten().and_then(|face| b.picked_face_name(face, pt)) {
+            *name = own;
+        }
+    }
 }
 
 /// The bodies whose exact boundary holds `p`, in model order. A pick of the running command
@@ -264,9 +354,31 @@ pub(super) struct FacesBody {
     pub body: Option<String>,
     /// A pick on coincident faces of several bodies (bodies touching flush), and those bodies.
     tie: Option<(Vec3, Vec<String>)>,
+    /// The first pick's body and another picked one, where one body has a face at every pick, each
+    /// in its own frame: parts built at one place and placed apart. A feature that works on one body
+    /// and looks its faces up by their points alone takes all the picks for that body's.
+    hidden: Option<[String; 2]>,
 }
 
 impl FacesBody {
+    /// The refusal of a feature on one body whose picks lie on two that their points do not tell
+    /// apart ([`Self::hidden`]): it would change the first and say nothing of the other. In the
+    /// words Shell's own evaluation has for picks it can tell apart (#29460).
+    pub(super) fn refuse_hidden(&self, kind: &solidcraft_doc::FeatureKind) -> Result<()> {
+        let (cmd, one) = match kind {
+            solidcraft_doc::FeatureKind::Shell { .. } => ("solid.shell", "shell one body at a time"),
+            solidcraft_doc::FeatureKind::OffsetFace { .. } => ("solid.offset_face", "offset the faces of one body at a time"),
+            solidcraft_doc::FeatureKind::Draft { .. } => ("solid.draft", "draft the faces of one body at a time"),
+            solidcraft_doc::FeatureKind::DeleteFace { .. } => ("face.delete", "delete the faces of one body at a time"),
+            solidcraft_doc::FeatureKind::ReplaceFace { .. } => ("solid.replace_face", "replace the faces of one body at a time"),
+            _ => return Ok(()),
+        };
+        match &self.hidden {
+            Some([a, b]) => Err(bad(cmd, format!("the picked faces are on more than one body ({a} and {b}): {one}"))),
+            None => Ok(()),
+        }
+    }
+
     /// The body a face of the picks is looked up on: the feature's, or for a shared pick the
     /// first body it lies on, as the faces are the same there.
     pub fn lookup(&self) -> Option<&str> {
@@ -317,6 +429,16 @@ impl FacesBody {
             and_list(tied)
         ))
     }
+}
+
+/// What an extrude says of its `key` point on faces of the bodies `held`, one of which, `taken`,
+/// it went by.
+pub(super) fn shared_point_note(key: &str, point: Vec3, held: &[String], taken: &str) -> String {
+    let at = [point.x, point.y, point.z].map(short_number).join(", ");
+    format!(
+        "the `{key}` point [{at}] is on {}, and the extrude took the face of {taken}; to choose, pick a point that only one of them holds",
+        and_list(held)
+    )
 }
 
 /// A coordinate for a message: at most three decimals, without trailing zeros.
@@ -506,7 +628,8 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut picked = Vec::new();
+    // Each face: its index, a point inside it and where it was picked.
+    let mut picked: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
@@ -529,11 +652,11 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         } else {
             common = Some((name.clone(), plane));
         }
-        if picked.iter().any(|(face, _)| *face == index as usize) {
+        if picked.iter().any(|(face, ..)| *face == index as usize) {
             continue;
         }
         let inside = point_inside(body, index).unwrap_or(point);
-        picked.push((index as usize, inside));
+        picked.push((index as usize, inside, point));
     }
     let (id, first_inside, _) = sketch_of_face(s, first, cmd, face_body, fixed)?;
     let (body, _) = common.ok_or_else(|| bad(cmd, "no faces selected"))?;
@@ -556,12 +679,12 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     let inverse = mat_inverse(&author).ok_or_else(|| bad(cmd, "invalid face profile author frame"))?;
     let into_author = mat_mul(&inverse, &placement);
     drop(doc);
-    let indices: Vec<_> = picked.iter().skip(1).map(|(index, _)| *index).collect();
-    super::sketch_project::project_internal_faces(s, id, &body, &indices)?;
+    let others: Vec<_> = picked.iter().skip(1).map(|(index, _, point)| (*index, *point)).collect();
+    super::sketch_project::project_internal_faces(s, id, &body, &others)?;
     s.refresh();
     let plane = s.model.state().sketch(id).map(|sketch| sketch.plane).ok_or_else(|| bad(cmd, "face profile sketch disappeared"))?;
     let mut selected = vec![first_inside];
-    selected.extend(picked.iter().skip(1).map(|(_, point)| plane.to_local(apply_point(&into_author, *point))));
+    selected.extend(picked.iter().skip(1).map(|(_, point, _)| plane.to_local(apply_point(&into_author, *point))));
     Ok((id, selected, body))
 }
 
@@ -680,6 +803,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         &json!({"plane": {"face": [world_inside.x, world_inside.y, world_inside.z], "body": world_body, "index": f, "path":path, "fixed": fixed}, "project_edges": true}),
         &body,
         f as usize,
+        point,
     );
     s.project_construction = construction;
     let r = r?;

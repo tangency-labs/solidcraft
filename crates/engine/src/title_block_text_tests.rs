@@ -934,8 +934,7 @@ impl WordField {
     }
 }
 
-/// The languages of the paper words' pending catalog (`assets/locales/pending/drawing-paper-text.json`),
-/// as a drawing's `language` names them.
+/// Languages whose catalogs (`assets/locales/`) have the paper words, as a drawing's `language` names them.
 const PAPER_LANGUAGES: [&str; 11] = ["en", "ar", "de", "fr", "he", "ja", "ko", "ru", "vi", "zh", "zh-TW"];
 
 /// Every word of `d`'s first sheet, its tables and its views, as saved.
@@ -1258,6 +1257,19 @@ fn mass_cell_formats_old_default_kg_g_and_auto_for_small_part() {
         assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected, "unit={unit}");
         assert_eq!(paper_cell_runs_on(&s, 0, "mass"), expected, "unit={unit}");
         assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA", "unit={unit}");
+    }
+}
+
+/// A part too light for the cell's decimals prints two significant digits, never zero: an 8 mm steel cube is 4.0 g.
+#[test]
+fn mass_cell_never_prints_a_small_part_as_zero() {
+    let (mut s, _sheet) = mass_drawing(8.0, 8.0, 8.0, Some("Steel"));
+    assert_eq!(inspect_cell_on(&mut s, 0, "mass"), "0.0040 kg");
+    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "0.0040 kg");
+    let (mut s, _sheet) = mass_drawing(1.2, 1.2, 1.2, Some("Steel"));
+    for (unit, expected) in [("kg", "0.000014 kg"), ("g", "0.014 g"), ("auto", "0.014 g"), ("both", "0.014 g (0.000014 kg)")] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some(unit))}));
+        assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected, "unit={unit}");
     }
 }
 

@@ -59,6 +59,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::MAX_DEGREE;
+use crate::nurbs::math::CPoint;
 use crate::nurbs::nurbs_srf::split_srf;
 use crate::nurbs::srf_basic::Direction;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
@@ -209,12 +210,15 @@ pub fn create_skin_primitive(
 /// weight that is not a number above 0, and an end whose neighbouring profile's centre lies in
 /// its plane (no side to leave to).
 ///
-/// `starts` says where each closed profile starts ([`SkinStarts`]). With `starts.matched` the
+/// `starts` says where each closed profile starts ([`SkinStarts`]), and `starts.matched` which
 /// profiles come matched and started alike
-/// ([`crate::sweep::loft_sections::match_loft_section_runs`]): the skin then keeps each closed
-/// profile's start as given where its plane turns from the one before (it only winds it the way
-/// the one before winds), where it otherwise moves the start to the one nearest the profile
-/// before it. With `align_circle_seams` false a full circle keeps the start it was drawn from.
+/// ([`crate::sweep::loft_sections::match_loft_section_runs`]). With `SectionMatch::All` every
+/// closed profile keeps its start and winding as given, full circles included, whatever
+/// `align_circle_seams` says. With `SectionMatch::Turns` one keeps them where its plane turns
+/// from the one before without facing back, unless either of the two is a full circle.
+/// Everything else, and every profile with `SectionMatch::Unmatched`, has its start aligned with
+/// the profile planes superposed by their least rotation, as closed-section matching does; there
+/// a full circle keeps its drawn start when `align_circle_seams` is false.
 /// With [`SkinStarts::default`] and both ends free the skin is `create_skin_primitive`'s.
 pub fn create_skin_primitive_with_ends(
     k: &mut Kernel,
@@ -238,11 +242,13 @@ pub fn create_skin_primitive_with_ends(
 }
 
 /// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
-/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+/// between them reverses, or whose whole outline shrinks to a point between two sections and
+/// opens again turned about it. General skin constructors retain their geometry and acceptance
+/// rules.
 ///
 /// # Errors
-/// Those of [`create_skin_primitive_with_ends`], `InvalidInput` when walls cross, or those of
-/// [`refuse_folded_wall`].
+/// Those of [`create_skin_primitive_with_ends`], `InvalidInput` when walls cross or meet in one
+/// point, or those of [`refuse_folded_wall`].
 pub fn create_loft_primitive(
     k: &mut Kernel,
     curves_in_each_profile: &[usize],
@@ -277,15 +283,22 @@ pub fn create_loft_primitive(
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
     }
+    // (a wall that is no spline says nothing about its outline)
+    if nets.len() == skin.side_faces.len() {
+        refuse_outline_through_a_point(k, &nets, near)?;
+    }
     refuse_folded_wall(k, &skin, curves_3d)?;
     Ok(skin)
 }
 
-/// Refuse a Loft's skin whose only side wall is proved to fold or cross itself (#33629). A wall
-/// with others beside it is left to [`refuse_crossing_walls`]: a step whose corner moves past the
-/// wall below it turns its edge round, so that wall folds, though the outline never crosses
-/// itself. A loft whose own section curve was drawn crossing itself (e.g. a looped spline) is
-/// also left alone so released behaviour on self-crossing curves stays intact. As with the
+/// Refuse a Loft's skin with a side wall proved to fold or cross itself (#33629). A wall that
+/// stands alone is asked in full. One with others beside it is refused only where it is flat and
+/// the two profiles it lies between cross each other on it (solidcraft#41818): every ruling
+/// through that point has no length, so the wall is two pieces that touch there, one of them the
+/// other way up. Its other folds are left to [`refuse_crossing_walls`]: a step whose corner moves
+/// past the wall below it turns its edge round, so that wall folds, though the outline never
+/// crosses itself. A loft whose own section curve was drawn crossing itself (e.g. a looped spline)
+/// is also left alone so released behaviour on self-crossing curves stays intact. As with the
 /// crossing walls, this is the Loft's to ask: the general skin constructors keep what they accept.
 ///
 /// # Errors
@@ -295,19 +308,20 @@ pub fn refuse_folded_wall(
     skin: &SkinPrimitive,
     curves_3d: &[Option<&Curve>],
 ) -> Result<()> {
-    match skin.side_faces.as_slice() {
-        &[face] => {
-            if crate::sweep::skin_flat_walls::any_section_crosses_itself(
-                k,
-                curves_3d,
-                skin.brep.tolerance(),
-            )? {
-                return Ok(());
-            }
-            crate::sweep::skin_flat_walls::check_skin_face_unfolded(k, &skin.brep, face)
+    use crate::sweep::skin_flat_walls::{
+        any_section_crosses_itself, check_skin_face_unfolded, refuse_crossed_sections,
+    };
+    let near = skin.brep.tolerance();
+    if let &[face] = skin.side_faces.as_slice() {
+        if any_section_crosses_itself(k, curves_3d, near)? {
+            return Ok(());
         }
-        _ => Ok(()),
+        return check_skin_face_unfolded(k, &skin.brep, face);
     }
+    for &face in &skin.side_faces {
+        refuse_crossed_sections(k, &skin.brep, face, curves_3d)?;
+    }
+    Ok(())
 }
 
 /// The stations between the first and the last section at which a straight wall is measured.
@@ -797,6 +811,160 @@ fn refuse_crossing_walls(
         }
     }
     Ok(())
+}
+
+/// Refuse the skin when its whole outline passes through one point between two sections: circles
+/// about one axis whose radius the interpolation takes below zero, a section turned half round
+/// against the one before.
+///
+/// Where every control row of every wall is the first row's shape, moved and scaled by one signed
+/// number for the whole outline ([`outline_scales`]), so is the outline at every parameter u
+/// across the sections, with a scale that is a mean of the rows' scales and continuous in u. The
+/// first section's scale is 1. A place where the outline is turned about its centre, its scale
+/// below zero and its size clear of `near` ([`turns_about_a_point`]), therefore has a place before
+/// it where the scale is zero: there all walls meet in one point, and the solid is pinched in two.
+/// One wall shows it for all, as they share their scales. Rows that are not one shape prove
+/// nothing, and their skin is kept.
+fn refuse_outline_through_a_point(k: &Kernel, nets: &[BSplineSurface], near: f64) -> Result<()> {
+    let mut outline: Option<Vec<f64>> = None;
+    for net in nets {
+        let Some((scales, size)) = outline_scales(net, near) else {
+            return Ok(());
+        };
+        match &outline {
+            None => outline = Some(scales),
+            Some(first) => {
+                let same = first.len() == scales.len()
+                    && first
+                        .iter()
+                        .zip(&scales)
+                        .all(|(a, b)| (a - b).abs() * size <= near);
+                if !same {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // (a mean of positive scales is positive)
+    if outline.is_none_or(|scales| scales.iter().all(|&r| r > 0.0)) {
+        return Ok(());
+    }
+    for net in nets {
+        if turns_about_a_point(k, net, near)? {
+            return Err(SolidError::invalid_input(
+                OP_SKIN_PRIMITIVE,
+                "loft walls pass through one point between sections: lower the continuity at the ends, space the sections more evenly or add an intermediate section",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The offsets of a control row from its first point.
+fn row_shape(row: &[Vec3]) -> Option<Vec<Vec3>> {
+    let &first = row.first()?;
+    Some(row.iter().map(|&p| p - first).collect())
+}
+
+/// The scale that takes the offsets `shape` nearest to `row`, by least squares, and the root of
+/// the sum of `shape`'s squares. `None` for a shape of no size.
+fn scale_of(shape: &[Vec3], row: &[Vec3]) -> Option<(f64, f64)> {
+    let size2: f64 = shape.iter().map(|d| d.dot(*d)).sum();
+    if size2.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    let along: f64 = shape.iter().zip(row).map(|(d, e)| d.dot(*e)).sum();
+    Some((along / size2, size2.sqrt()))
+}
+
+/// The signed scale of each control row of `s` (a row runs along the profile) against the first
+/// row, and the first row's size. `None` unless each row is the first moved and scaled, every
+/// point within `near`, and its weights are the first row's times one number, within what moves
+/// no point of the row by more than `near`: the row's curve is then the first section's, moved
+/// and scaled.
+fn outline_scales(s: &BSplineSurface, near: f64) -> Option<(Vec<f64>, f64)> {
+    let rational = s.is_rational();
+    let net = s.gw_nurb()?;
+    let mut rows = net.rows();
+    let first = rows.next()?;
+    let points = |row: &[CPoint]| row_shape(&row.iter().map(|p| p.to_euclid()).collect::<Vec<_>>());
+    let shape = points(first)?;
+    let (_, size) = scale_of(&shape, &shape)?;
+    let lead = first.first()?.w;
+    let mut scales = vec![1.0];
+    for row in rows {
+        let offsets = points(row)?;
+        if offsets.len() != shape.len() {
+            return None;
+        }
+        let (scale, _) = scale_of(&shape, &offsets)?;
+        let one_shape = shape
+            .iter()
+            .zip(&offsets)
+            .all(|(d, e)| (*e - *d * scale).length() <= near);
+        if !one_shape {
+            return None;
+        }
+        if rational {
+            let own = row.first()?.w;
+            let reach = offsets.iter().map(|o| o.length()).fold(0.0, f64::max);
+            let one_ratio = row
+                .iter()
+                .zip(first)
+                .all(|(p, q)| ((p.w * lead) / (own * q.w) - 1.0).abs() * reach <= near);
+            if !one_ratio {
+                return None;
+            }
+        }
+        scales.push(scale);
+    }
+    Some((scales, size))
+}
+
+/// The most pieces [`turns_about_a_point`] looks at before it proves nothing.
+const TURN_PIECES: usize = 1 << 12;
+
+/// Whether a profile curve of `s` is the first section's turned about a point: its scale against
+/// that section below zero, its size clear of `near` and of the rounding.
+///
+/// The curve at each parameter of a piece of `s` across the sections is a mean of the piece's
+/// control rows, so a piece none of whose rows is turned has no turned curve. Any other piece is
+/// halved, and its first row, a curve of `s` itself, is looked at. No dip is too narrow to be
+/// found. A dip that only just reaches the limit may use up [`TURN_PIECES`]: it proves nothing.
+fn turns_about_a_point(k: &Kernel, s: &BSplineSurface, near: f64) -> Result<bool> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min(), domain.max());
+    let rows_over = |a: f64, b: f64| s.piece_points(&Extent2d::from_bounds(a, lo.y, b, hi.y));
+    let Some(first) = rows_over(lo.x, hi.x).and_then(|(rows, _)| row_shape(rows.first()?)) else {
+        return Ok(false);
+    };
+    let mut open = vec![(lo.x, hi.x)];
+    let mut looked = 0;
+    while let Some((a, b)) = open.pop() {
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        looked += 1;
+        if looked > TURN_PIECES {
+            return Ok(false);
+        }
+        let Some((rows, slack)) = rows_over(a, b) else {
+            return Ok(false);
+        };
+        let turned = |row: &Vec<Vec3>| {
+            row_shape(row)
+                .filter(|shape| shape.len() == first.len())
+                .and_then(|shape| scale_of(&first, &shape))
+                .is_some_and(|(scale, size)| scale * size < -4.0 * near.max(slack))
+        };
+        if rows.first().is_some_and(turned) {
+            return Ok(true);
+        }
+        let middle = 0.5 * (a + b);
+        if a < middle && middle < b && rows.iter().any(turned) {
+            open.push((middle, b));
+            open.push((a, middle));
+        }
+    }
+    Ok(false)
 }
 
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was

@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Midtdrag roterer, Shift+midtdrag panorerer, Ctrl+midtdrag vertikalt zoomer (ned for å zoome inn); rulling med hjulet zoomer",
-  "nav.free_orbit.snap_help": "Mus og 3D-mus roterer gjennom begge polene og bevarer rull. Hold Shift mens du drar for å rotere, så låses visningsretningen og rullen til faste trinn.",
+  "nav.free_orbit.snap_help": "Musen roterer gjennom begge polene og bevarer rull. 3D-musen følger denne innstillingen, med mindre du velger en annen rotasjonsstil på dens egen side. Hold Shift mens du drar for å rotere, så låses visningsretningen og rullen til faste trinn.",
   "nav.free_orbit_upright.help": "Sidelengs musedrag dreier modellen rundt verdens vertikale akse; drag opp og ned vipper den over toppen uten begrensning.",
   "nav.free_orbit_upright.label": "Drei rundt den vertikale aksen",
   "nav.right_drag_orbits.label": "Høyredrag roterer",

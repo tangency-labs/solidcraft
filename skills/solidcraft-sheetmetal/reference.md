@@ -34,6 +34,7 @@ Without `profiles`, nested loops alternate material and holes, as for Extrude: a
 an outline is a hole, and a loop inside that hole is material again. Explicit `profiles: "all"`
 includes every profile and fills those holes; explicit profile picks select only those regions.
 Contour: `sketch`, `curves` (an open chain of lines and tangent arcs), `distance`, `rule?`, `flip?`, `reverse?`.
+A line shorter than the bends at its ends need is refused: ``the contour line `l2` is 5 mm long, but the bends at its ends need 6.5 mm``.
 Edge: `edges`, `height`, `angle?` (default 90°), `radius?` (default: the rule's), `height_from?`
 (`outer`|`inner`|`tangent`), `position?` (`inside`|`outside`|`middle`|`material_outside`|
 `tangent`), `offset?` (a length: the bend moves that far out past its position, in where negative),
@@ -62,6 +63,11 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.hem`: `edges` (1…1000 points), `length` (to the outer face), `gap?`, `flip?`, `body?`.
 - `sheet.fold`: `line` (sketch + curve) or `points` (`[[x,y,z],[x,y,z]]`), `angle?`, `radius?`,
   `position?` (`centerline`|`start`|`end`|`mould`), `fixed?`, `flip?`, `body?`.
+
+Without `body`, a feature goes on the one sheet its pick lies on, or lies nearest to: the active
+component's own first, then a sheet of a component inside it. Where two of those fit, it is refused
+and names them: give `body`. A fold or a jog whose line lies on two sheets goes on the one `fixed`
+is on, else on the one that alone holds more than half of the line.
 
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
@@ -124,7 +130,7 @@ describes the body. In a note, `drawing.note.inspect` shows that field with `sta
 note's `fields`; `drawing.check` reports `empty_field` for title block cells only.
 
 ### Inspection
-- `inspect.measure`: `bodies?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
+- `inspect.measure`: `bodies?` or `body?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
   volumes, diameters, distances, centre distances and angles between two faces or edges.
 - `inspect.interference {"bodies":[...]}`: pairs that overlap, with volume, area and bbox.
 - `inspect.clearance {"bodies":[...],"against":[...],"clearance":...}`: gaps and overlaps on exact

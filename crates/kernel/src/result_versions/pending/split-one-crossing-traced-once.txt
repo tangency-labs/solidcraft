@@ -1,0 +1,1 @@
+split: two round walls whose axes are askew and that cross in one small loop have it traced once and all the way round, where a second trace of it, a hair beside the first or closed across the loop, was kept too (#38726)

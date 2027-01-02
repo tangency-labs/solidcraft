@@ -35,9 +35,10 @@ fn body(s: &mut Session, name: &str) -> (f64, u64) {
 /// Opened, that is shown at once with the refusal on `Delete 2`. The rebuild beside the window caps
 /// the dome's rim flat now (the offset family's `offset-delete-face-flat-cap.txt`), as the plain
 /// pick heals before any growth: both bodies become the flat-topped pin, 6000 + π5²·10, with the
-/// plate's six faces, the wall and the cap. It says each came out differently and keeps the saved
-/// ones (`Grown Saved Model`, `Kept Saved Model`); Undo shows the flat pins, and before the
-/// Delete Faces each body is the domed pin 0.69.0 built.
+/// plate's six faces, the wall and the cap. `Grown` came out differently for another reason and is
+/// kept as saved (`Grown Saved Model`); `Kept` lacked `Delete 2`, which builds now, so it is shown
+/// as rebuilt. Undo shows both as saved (`Kept Saved Model` too), Undo again the flat pins, and
+/// before the Delete Faces each body is the domed pin 0.69.0 built.
 #[test]
 fn a_dome_delete_0_69_0_grew_or_refused_caps_the_pin_flat_when_opened() {
     use std::f64::consts::PI;
@@ -57,12 +58,15 @@ fn a_dome_delete_0_69_0_grew_or_refused_caps_the_pin_flat_when_opened() {
     };
     as_saved(&mut s, "shown as 0.69.0 saved it");
     let said = s.settle_recheck(true).join(" ");
-    for name in ["Grown", "Kept"] {
-        assert!(said.contains(&format!("{name} came out differently")), "{name}: {said}");
-        assert!(s.doc.find_feature(&format!("{name} Saved Model")).is_some(), "{name}: {said}");
-    }
+    assert!(said.contains("Grown came out differently") && s.doc.find_feature("Grown Saved Model").is_some(), "{said}");
+    assert!(said.contains("Delete 2 failed when this design was saved") && said.contains("Kept is shown as rebuilt"), "{said}");
     assert_eq!((error_of(&s, "Delete"), error_of(&s, "Delete 2")), (None, None), "both build now");
-    as_saved(&mut s, "kept as saved");
+    let (grown, kept) = (body(&mut s, "Grown"), body(&mut s, "Kept"));
+    assert!(rel(grown.0, 6000.0) < 1e-9 && grown.1 == 6, "Grown kept as saved: {grown:?}");
+    assert!(rel(kept.0, flat) < 1e-6 && kept.1 == 8, "Kept shown as rebuilt: {kept:?} against {flat}");
+    run(&mut s, "edit.undo", json!({}));
+    as_saved(&mut s, "Undo: both as saved");
+    assert!(s.doc.find_feature("Kept Saved Model").is_some(), "{said}");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((error_of(&s, "Delete"), error_of(&s, "Delete 2")), (None, None));
     for name in ["Grown", "Kept"] {

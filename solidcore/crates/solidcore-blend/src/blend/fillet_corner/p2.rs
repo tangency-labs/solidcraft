@@ -83,11 +83,12 @@
 //!
 //! Every loop runs over a given list once; there is no recursion.
 
+use crate::blend::edge_support::CURVE_TOL;
 use crate::blend::fillet_corner::p1::{
     check_face_complimentary_corner_concavity, test_g1_continuity,
 };
 use crate::blend::fillet_corner::p1::{
-    create_planar_surface, create_srf_of_revolution, fillet_radius,
+    create_cone_over_curve, create_planar_surface, create_srf_of_revolution, fillet_radius,
 };
 use crate::blend::fillet_corner::p3::{
     move_vertexuse, primary_eu, set_vertex_point, CornerEnv, CornerPatchEnv, FilletCorner,
@@ -103,6 +104,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_geom::p1::{FilletErrorType, SplitHints};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
+use crate::blend::fillet_geom::p5::FilletEdgeContext;
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
 use crate::blend::fillet_solver::p1::{
     FilletExecutiveRef, FilletSolver, FilletSolverType, FilletSurfaceGenerator,
@@ -123,6 +125,8 @@ use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2;
@@ -299,7 +303,8 @@ impl FilletCorner {
         for &v in &self.vertices {
             pseudo.update_split_face_apart_from(k, v, target, orig_face, split_face, split)?;
         }
-        for &e in &self.edges {
+        // (the rib's pieces past the end face's corner lie on the side face too)
+        for &e in self.edges.iter().chain(&self.foot_ribs) {
             pseudo.update_edge_split_face_apart_from(
                 k,
                 e,
@@ -613,6 +618,132 @@ impl FilletCorner {
 
         Ok(())
     }
+
+    /// Not upstream (tangency-labs/solidcraft#39736): the side face of a mitre's gap
+    /// ([`FilletCorner::bevel_gap_patch`]) continued straight along its end tangents
+    /// ([`Continuity::Ruled`](crate::surface::extend::Continuity::Ruled)), and that face, for
+    /// the side cut `cut`, where the gap lies on it and not on the surface `context` holds.
+    ///
+    /// The rounds are traced on offsets of the faces, and an offset surface carries a
+    /// free-form base on straight ([`crate::surface::offset_surface`]). The mitre's end, where
+    /// the smaller round's rail meets the larger round past the side edge, lies on that
+    /// continuation. [`FilletCorner::adjust_concave_corner_topology`] mirrors the face instead
+    /// (`Continuity::Tangent`), which leaves the straight one with the square of the distance:
+    /// at the foot of a curved, leaning blade the end stood 1.6e-4 off it at a radius of 0.3,
+    /// and the cut had no curve through its ends.
+    ///
+    /// The rule is where the mitre's end lies: the straight surface is taken when the end is
+    /// farther than the corner's tolerance from the held one and within it of the straight one.
+    /// `None`, and the held surface stays, otherwise, for any other edge or corner, for an end
+    /// not placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
+    /// revolved circle, as itself), and for one that cannot be continued straight.
+    ///
+    /// Rounds only: chamfers that meet on one face can get one offset for the whole edge, so one
+    /// let through here could come out the wrong size (tangency-labs/solidcraft#41144). Chamfers
+    /// that need this surface stay refused; those that build without it are not touched.
+    ///
+    /// # Errors
+    /// Those of the topology reads, of the drops and of the extension.
+    pub(crate) fn straight_gap_side(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        pseudo: &FilletBrep,
+        cut: EdgeId,
+        context: &impl FilletEdgeContext,
+    ) -> Result<Option<(FaceId, Surface)>> {
+        if !self.bevel_gap_patch
+            || pseudo.fillet_edge(cut)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
+            || !cuts_a_round(pseudo, cut, context)?
+        {
+            return Ok(None);
+        }
+        let Some(face) = pseudo.fillet_edge(cut)?.original_face() else {
+            return Ok(None);
+        };
+        let (Some(mirrored), Some(own)) = (
+            context.extended_surface(self, face)?,
+            target.face(face)?.surface.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        // the mitre's end, and the gap along the side edge between the two rails
+        let mut mitre_end = None;
+        for v in edge_ends(pseudo, cut)?.into_iter().flatten() {
+            let record = pseudo.fillet_vertex(v)?;
+            if record.fillet_vertex_type() == FilletVertexType::FilletXFillet
+                && record.is_processed()
+            {
+                mitre_end = Some(pseudo.vertex_point(v)?);
+            }
+        }
+        let mut gap = None;
+        for &e in &self.edges {
+            if pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::OnEdge {
+                if let [Some(a), Some(b)] = edge_ends(pseudo, e)? {
+                    gap = Some(pseudo.vertex_point(a)?.distance(pseudo.vertex_point(b)?));
+                }
+            }
+        }
+        let (Some(end), Some(gap)) = (mitre_end, gap) else {
+            return Ok(None);
+        };
+        let holds_end = |surface: &Surface| -> Result<bool> {
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let foot =
+                surface.drop_point::<NoObject>(k, end, &domain, &DropPointOptions::default())?;
+            Ok(foot.success
+                && surface.evaluate_point(k, foot.result_uv)?.distance(end) <= self.approx_tol_3d)
+        };
+        let own = own.copy_and_add_analytics(k)?;
+        if crate::surface::offset_surface::closed_turn(k, &own)?.is_some() || holds_end(mirrored)? {
+            return Ok(None);
+        }
+        let straight = match own.extended_sides(
+            k,
+            &crate::surface::side::BoxSide::ALL,
+            crate::surface::extend::Continuity::Ruled,
+            GAP_SIDE_REACH * gap,
+        ) {
+            Err(SolidError::ExtendRefused { .. }) => return Ok(None),
+            extended => extended?.surface,
+        };
+        Ok(holds_end(&straight)?.then_some((face, straight)))
+    }
+}
+
+/// How far [`FilletCorner::straight_gap_side`] extends the side face past its sides, in lengths
+/// of the gap between the two rails on the side edge: as far as
+/// [`FilletCorner::adjust_concave_corner_topology`] does.
+const GAP_SIDE_REACH: f64 = 10.0;
+
+/// Whether every blend that fillet edge `e` bounds is a round: not a chamfer, nor any other
+/// blend sized by a chamfer's setbacks.
+fn cuts_a_round(pseudo: &FilletBrep, e: EdgeId, context: &impl FilletEdgeContext) -> Result<bool> {
+    let mut round = false;
+    for eu in edge::edgeuses(pseudo.brep(), e, None, None)? {
+        let Some(geom) = pseudo.fillet_edgeuse(eu)?.fillet_geom() else {
+            continue;
+        };
+        let Some(solver) = pseudo.geom(geom)?.fillet_solver() else {
+            continue;
+        };
+        let solver = context.solver(solver)?;
+        let linear = solver.fillet_surface_generator().is_none_or(|g| {
+            g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Linear
+        });
+        if linear || solver.chamfer.is_some() {
+            return Ok(false);
+        }
+        round = true;
+    }
+    Ok(round)
+}
+
+/// The start and end vertices of fillet edge `e`.
+fn edge_ends(pseudo: &FilletBrep, e: EdgeId) -> Result<[Option<VertexId>; 2]> {
+    let (start, end) = edge::start_end_vertices(pseudo.brep(), e)?;
+    Ok([start, end])
 }
 
 /// Extends a concave corner's side surface past every side of its natural domain by
@@ -1110,18 +1241,75 @@ impl FilletCorner {
         &mut self,
         env: &mut CornerPatchEnv<'_, '_>,
     ) -> Result<bool> {
+        // Not upstream (SolidCraft #42911): a corner closed by the cone over its sharp edge
+        // has no other patch that is that cone, so every failure of its surface is passed on
+        let cone_corner = matches!(self.cone_over_sharp_edge(env), Ok(Some(_)));
         match self.analytic_corner_surface(env) {
             Ok(made) => Ok(made),
             // `return sErr` / `return SM_ERR_NULL_POINTER` as an SmBoolean: no surface
             // was added, so they read as FALSE (upstream reads TRUE; WR-254). A
             // certificate past its work budget carries a status but is work given up.
-            Err(e) if e.upstream_status().is_some() && !e.is_not_certified() => Ok(false),
+            Err(e) if !cone_corner && e.upstream_status().is_some() && !e.is_not_certified() => {
+                Ok(false)
+            }
             // `Unported`, `Cancelled`, `InvalidInput`, `PortInvariant`, and every error
             // whose `upstream_status()` is `None` (`NotFound`, `Degenerate`, ...): no
             // surface was added either, and none of them is an upstream FALSE to patch
             // over, so they are passed on.
             Err(e) => Err(e),
         }
+    }
+
+    /// Not upstream (SolidCraft #42911): for the corner of two chamfers of opposite convexity
+    /// whose edge left sharp is no line, the fillet edge along that edge (on its continuation,
+    /// joined to it by the 3x2 patch), the corner's vertex off it (the rails' crossing, the
+    /// cone's apex) and its curve, the cone's directrix: no plane through the corner's points
+    /// holds that edge. `None` for any other corner.
+    ///
+    /// # Errors
+    /// Those of the topology reads and of the line test; `InvalidInput` for a corner whose
+    /// other edges have no vertex off that edge.
+    fn cone_over_sharp_edge(
+        &self,
+        env: &CornerPatchEnv<'_, '_>,
+    ) -> Result<Option<(EdgeId, Point3, Curve)>> {
+        const OP: &str = OP_ANALYTIC;
+        if !self.chamfer
+            || self.kind != crate::blend::fillet_corner::p3::FilletCornerKind::ThreeByTwoMixed
+            || self.edges.len() != 3
+        {
+            return Ok(None);
+        }
+        let b = env.pseudo.brep();
+        let ends = |e: EdgeId| -> Result<[Option<VertexId>; 2]> {
+            let start = edge::start_vertex(b, e)?;
+            Ok([start, edge::other_vertex(b, e, start)?])
+        };
+        for &sharp in &self.edges {
+            if env.pseudo.fillet_edge(sharp)?.fillet_edge_type() != FilletEdgeType::OnExtendEdge {
+                continue;
+            }
+            let curve = b
+                .edge(sharp)?
+                .curve
+                .as_ref()
+                .ok_or_else(|| no_curve(OP, sharp, SM_ERR))?;
+            if sharp_edge_takes_the_plane(env.k, curve)? {
+                return Ok(None);
+            }
+            let on_sharp = ends(sharp)?;
+            let mut apex = None;
+            for &other in self.edges.iter().filter(|&&e| e != sharp) {
+                for v in ends(other)?.into_iter().flatten() {
+                    if !on_sharp.contains(&Some(v)) {
+                        apex = Some(env.pseudo.vertex_point(v)?);
+                    }
+                }
+            }
+            let apex = apex.ok_or_else(|| invalid(OP, "cone corner without its apex"))?;
+            return Ok(Some((sharp, apex, curve.clone())));
+        }
+        Ok(None)
     }
 
     /// [`FilletCorner::make_analytic_corner_surface`] with its `SER` / `NER` exits as
@@ -1154,6 +1342,8 @@ impl FilletCorner {
         let mut curves: Vec<Curve> = Vec::new();
         let mut plane_pnts: Vec<Point3> = Vec::new();
         let mut major_arc_index = 0usize;
+
+        let cone_over = self.cone_over_sharp_edge(env)?;
 
         // for every FilletEdge connected to this FilletVertex: check the FilletEdge
         // types, and gather the start points (chamfer), the major arc (rail-rail
@@ -1216,12 +1406,23 @@ impl FilletCorner {
         let surface = if self.chamfer {
             // Create a 'planar' surface - SmPlane for 3pts, SmBSpline BilinearSurface
             // for 4 pts
-            let Some(surface) = soft(create_planar_surface(
-                env.k,
-                &plane_pnts,
-                self.approx_tol_3d,
-            ))?
-            else {
+            // (not upstream, #42911: the cone over a sharp edge that is no line)
+            // (its failure is passed on, by `make_analytic_corner_surface_with` too: no other
+            // patch is that cone)
+            let made = match &cone_over {
+                Some((_, apex, directrix)) => Some(create_cone_over_curve(
+                    env.k,
+                    *apex,
+                    directrix,
+                    &plane_pnts,
+                )?),
+                None => soft(create_planar_surface(
+                    env.k,
+                    &plane_pnts,
+                    self.approx_tol_3d,
+                ))?,
+            };
+            let Some(surface) = made else {
                 return Ok(false);
             };
 
@@ -1231,10 +1432,12 @@ impl FilletCorner {
             for (&fillet_edge, curve) in self.edges.iter().zip(&curves) {
                 let prim_eu = primary_eu(env.pseudo, fillet_edge, OP)?;
 
-                // skip FilletEdges which are linear
-                if ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
-                    .flatten()
-                    .is_some()
+                // skip FilletEdges which are linear (not upstream, #42911: and the sharp edge
+                // a cone is made over, which lies on it)
+                if cone_over.as_ref().is_some_and(|c| c.0 == fillet_edge)
+                    || ignored(curve.is_line(env.k, 10, self.approx_tol_3d))?
+                        .flatten()
+                        .is_some()
                 {
                     continue; // No need to recompute the edge
                 }
@@ -2051,6 +2254,20 @@ impl FilletCorner {
 /// A miss of the corner's surface step at `op` ([`BlendFailure::CornerPatchNotMade`]), with
 /// the miss's status.
 #[track_caller]
+/// Not upstream (SolidCraft #23136, #35737, #42911): whether the edge left sharp at a corner of
+/// two chamfers of opposite convexity is a line, so that the plane through the corner's points
+/// holds it; else the corner takes the cone over it. The whole curve is tested
+/// ([`Curve::is_linear`], its control points too), not its samples alone, which a narrow bend
+/// between them passes: such a bend would lie off the plane. The tolerance is the blend's
+/// [`CURVE_TOL`], the one the condition this replaces tested the sharp edge with, so every corner
+/// that took the plane before takes it still.
+///
+/// # Errors
+/// Those of the line test.
+fn sharp_edge_takes_the_plane(k: &Kernel, curve: &Curve) -> Result<bool> {
+    Ok(curve.is_linear(k, CURVE_TOL, false)?.linear)
+}
+
 pub(super) fn patch_miss(op: &'static str, miss: CornerPatchMiss) -> SolidError {
     SolidError::blend(op, BlendFailure::CornerPatchNotMade(miss))
 }
@@ -2534,6 +2751,69 @@ mod tests {
         fe.set_fillet_edge_type(FilletEdgeType::RailRailInterpolation);
         fe.set_original_face(original_face);
         (pseudo, c)
+    }
+
+    /// A degree-1 spline along x from 0 to 1 with a narrow bend, up 0.2 at x = 0.5, between the
+    /// samples of the sampled line test (at ninths of its parameter): those find a line.
+    fn a_line_with_a_narrow_bend() -> Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        let net = [[0.0, 0.0], [0.47, 0.0], [0.5, 0.2], [0.53, 0.0], [1.0, 0.0]]
+            .map(|[x, y]| CPoint::from_point(Point3::new(x, y, 0.0)));
+        let knots = [0.0, 0.0, 0.47, 0.5, 0.53, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &net, &knots).unwrap())
+    }
+
+    /// #42911: a sharp edge with a narrow bend between the samples takes the cone, not the plane
+    /// the samples alone would give it.
+    #[test]
+    fn a_sharp_edge_bent_between_the_samples_takes_the_cone() {
+        let k = Kernel::default();
+        let bent = a_line_with_a_narrow_bend();
+        assert!(ignored(bent.is_line(&k, 10, 1e-6))
+            .unwrap()
+            .flatten()
+            .is_some());
+        assert!(!sharp_edge_takes_the_plane(&k, &bent).unwrap());
+
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        c.chamfer = true;
+        let sharp = c.edges[0];
+        pseudo.brep_mut().edge_mut(sharp).unwrap().curve = Some(bent);
+        let fe = pseudo.fillet_edge_mut(sharp).unwrap();
+        fe.set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+        let apex = pseudo.vertex_point(c.vertices[2]).unwrap();
+        let cone = with_env(&mut pseudo, |env| {
+            env.with_patch_env(|env| c.cone_over_sharp_edge(env))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((cone.0, cone.1), (sharp, apex));
+    }
+
+    /// #42911: where a cone corner's surface fails with an upstream status, the failure is
+    /// passed on, not read as `FALSE`: that would build the Coons patch, which is not the cone.
+    /// The corner's other edges have no curve (`SM_ERR`).
+    #[test]
+    fn a_cone_corner_s_failure_with_a_status_is_passed_on() {
+        let k = Kernel::default();
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        c.chamfer = true;
+        let sharp = c.edges[0];
+        let circle = Curve::from(create_analytic_circle(&k, Point3::ZERO, 1.0).unwrap());
+        pseudo.brep_mut().edge_mut(sharp).unwrap().curve = Some(circle);
+        pseudo
+            .fillet_edge_mut(sharp)
+            .unwrap()
+            .set_fillet_edge_type(FilletEdgeType::OnExtendEdge);
+        let e = with_env(&mut pseudo, |env| c.make_analytic_corner_surface(env)).unwrap_err();
+        assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
+        assert!(c.surfaces.is_empty());
+
+        // the same corner as a round's is read as FALSE, as before
+        let (mut pseudo, mut c) = loop_corner(FilletCornerKind::ThreeByTwoMixed, 3);
+        let r = with_env(&mut pseudo, |env| c.make_analytic_corner_surface(env));
+        assert!(!r.unwrap());
     }
 
     #[test]

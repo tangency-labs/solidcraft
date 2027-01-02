@@ -4,10 +4,10 @@ use cad_geom::det::DetMath;
 use cad_geom::helix_mesh::sweep_helix_mesh;
 use std::f64::consts::PI;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 
-use crate::{BoolOp, cylinder, faceted_boolean};
+use crate::{Body, BoolOp, cylinder, faceted_boolean};
 
 /// A trapezoid groove screwed into a shaft: the result is closed, and the volume removed is
 /// the section's 2π∫r dA per turn over the turns inside the shaft.
@@ -48,6 +48,56 @@ fn faceted_cut_into_a_bore() {
     // Four turns of the section's part outside the bore (r 1.23…1.5, 0.2 tall).
     let want = 4.0 * PI * 0.2 * (1.5f64.det_powi(2) - 1.23f64.det_powi(2));
     assert!((removed - want).abs() < 0.03 * want, "{removed} vs {want}");
+}
+
+/// #8916: an M10 thread's crest or its root moved by the 0.15 mm a 3D printed part needs, in and
+/// out. It was refused at most distances: where the thread runs out through the rod's ends a
+/// corner's tolerance was up to twice too small for the edges ending there.
+///
+/// The rod is four whole turns long, so moving a land from r to r + d adds four turns of the
+/// strip between them, 2π∫r w(r) dr with w the width of the material (the crest) or of the
+/// groove (the root) at r.
+#[test]
+fn a_modelled_threads_faces_move_for_a_printed_fit() {
+    let (crest, root, p, turns) = (5.0, 4.08, 1.5, 4.0);
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    // The groove: p/6 wide at the root, its walls 30 degrees to the plane across the axis.
+    let slope = (PI / 6.0).det_tan();
+    let half = |r: f64| p / 12.0 + (r - root) * slope;
+    let shaft = cylinder(Vec3::ZERO, k, crest, turns * p).unwrap();
+    let base = Vec3::new(0.0, 0.0, -p);
+    let plane = Plane { origin: base, x: Vec3::new(1.0, 0.0, 0.0), y: k };
+    let mouth = crest + 0.05 * p;
+    let section = [Vec2::new(root, -half(root)), Vec2::new(mouth, -half(mouth)), Vec2::new(mouth, half(mouth)), Vec2::new(root, half(root))];
+    let region = Region2 { outer: Loop2::polygon(&section), holes: Vec::new() };
+    let groove = crate::sweep_helix_radial(&plane, &region, base, k, p, turns + 2.0, &[], true).unwrap();
+    let thread = crate::boolean(&shaft, &groove, BoolOp::Cut).unwrap().unwrap();
+    let volume = |b: &Body| crate::measure(b).unwrap().volume;
+    let lands = |b: &Body, r: f64| -> Vec<usize> {
+        (0..b.face_count()).filter(|&f| crate::cylinder_face(b, f).is_some_and(|c| (c.radius - r).abs() < 1e-6)).collect()
+    };
+    let moved = |b: &Body, faces: &[usize], d: f64| {
+        let r = crate::offset_faces_numbered(b, faces, d).unwrap_or_else(|e| panic!("{d}: {e}")).unwrap();
+        assert!(r.validity().is_empty(), "{d}: {:?}", r.validity());
+        r
+    };
+    // turns * 2 pi * the integral of r (a + b r) from `r` to `r + d`
+    let strip = |r: f64, d: f64, a: f64, b: f64| {
+        let part = |x: f64| a * x * x / 2.0 + b * x * x * x / 3.0;
+        turns * 2.0 * PI * (part(r + d) - part(r))
+    };
+    let (wide, widens) = (p / 6.0 - 2.0 * root * slope, 2.0 * slope);
+    let was = volume(&thread);
+    for d in [-0.15, 0.15] {
+        let r = moved(&thread, &lands(&thread, crest), d);
+        assert!(!lands(&r, crest + d).is_empty() && lands(&r, crest).is_empty());
+        let want = strip(crest, d, p - wide, -widens);
+        assert!((volume(&r) - was - want).abs() < 1e-4 * want.abs(), "crest {d}: {} vs {want}", volume(&r) - was);
+        let r = moved(&thread, &lands(&thread, root), d);
+        assert!(!lands(&r, root + d).is_empty() && lands(&r, root).is_empty());
+        let want = strip(root, d, wide, widens);
+        assert!((volume(&r) - was - want).abs() < 1e-4 * want.abs(), "root {d}: {} vs {want}", volume(&r) - was);
+    }
 }
 
 /// A thread of many turns of an M8 groove: the groove's facets come in sweep order, thousands of
@@ -120,8 +170,62 @@ fn material_past_the_ends_of_a_shaft_face() {
     let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
     assert!(crate::material_in_ring(&part, &c, 4.19, 5.0, below).unwrap(), "the collar is past the shaft's bottom end");
     assert!(!crate::material_in_ring(&part, &c, 4.19, 5.0, above).unwrap(), "nothing is past its top end");
+    let run = solidcraft_smlib::trace::Run::new();
+    let probe = |along| run.within(|| crate::material_in_ring(&part, &c, 4.19, 5.0, along));
+    let extruded = || run.take().iter().any(|e| matches!(e, solidcraft_smlib::trace::Event::Call { op: "extrude", .. }));
+    assert!(!probe(above).unwrap(), "nothing is past its top end");
+    assert!(!extruded(), "no probe solid needed beyond the bounding box");
+    assert!(probe((above.0, above.0 + 1e-8)).is_err(), "still validate the probe distance");
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| probe(above)).is_err(), "a cancelled clearance check cannot report a free end");
+    assert!(probe(below).unwrap(), "the collar is past the shaft's bottom end");
+    assert!(extruded(), "the shoulder needs an exact intersection");
+    let cap = at(35.0);
+    let touching = if c.axis.z > 0.0 { (cap, cap + 1.0) } else { (cap - 1.0, cap) };
+    assert!(!probe(touching).unwrap());
+    assert!(extruded(), "touching boxes need an exact intersection");
     // Along the face itself the ring is the shaft's own material.
     assert!(crate::material_in_ring(&part, &c, 4.19, 4.99, (lo + 5.0, lo + 6.0)).unwrap());
+}
+
+/// A stopped ring probe stops before it measures the body: a placed copy's first measure
+/// imports its source, which no stop interrupts, so the stop is checked before the bounds.
+#[test]
+fn a_stopped_ring_probe_measures_nothing_of_the_body() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let fresh = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    assert!(!fresh.has_cached_exact_bounds(), "a body just made has measured nothing");
+    let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| crate::material_in_ring(&fresh, &c, 4.19, 5.0, above)).is_err());
+    assert!(!fresh.has_cached_exact_bounds(), "the stopped probe measured the body");
+    // Not stopped, the probe measures the body and answers from its box.
+    assert!(!crate::material_in_ring(&fresh, &c, 4.19, 5.0, above).unwrap());
+    assert!(fresh.has_cached_exact_bounds());
+}
+
+/// A ring the sweep refuses (its radius past the sweep's largest coordinate) is refused alike
+/// wherever it lies: past the shaft's free end, where the box would show it misses the shaft,
+/// as along the shaft, where it meets it.
+#[test]
+fn a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let above = if c.axis.z > 0.0 { (c.end + 3.0, c.end + 4.0) } else { (c.start - 4.0, c.start - 3.0) };
+    let along = (c.start + 5.0, c.start + 6.0);
+    let huge = 2e9;
+    assert!(huge > solidcore_ops::sweep::MAX_COORD);
+    let past = crate::material_in_ring(&shaft, &c, 0.0, huge, above).map_err(|e| e.to_string());
+    let over = crate::material_in_ring(&shaft, &c, 0.0, huge, along).map_err(|e| e.to_string());
+    assert!(over.is_err(), "{over:?}");
+    assert_eq!(past, over, "refused alike past the free end");
+    // Within the limits the free end is still answered from the box.
+    assert!(!crate::material_in_ring(&shaft, &c, 0.0, 1e3, above).unwrap());
 }
 
 /// Picking and measuring a thread face must not request any display tessellation.

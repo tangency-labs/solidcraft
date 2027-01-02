@@ -17,8 +17,10 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "bridge_root_fillets",
             "carry_holes",
             "exclude",
+            "faces_one_way",
             "include_review_pairs",
             "keep_original",
             "max_thickness",
@@ -516,6 +518,37 @@ fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
     assert!(!warning.contains("a joint"), "{warning}");
 }
 
+/// #38412: a plate 100 x 100 x 4 with two walls 4 thick crossing on it, from z = 2 inside it to
+/// z = 24. The plate's sheet lies at z = 2 in four quarters, each two of them ending on one seam
+/// with the wall's sheet between them, and every quarter faces the same way: offset by 1 all four
+/// lie at z = 3, 4 x 50 x 50 = 10000 in area (some were at z = 1). The midsurface itself is the
+/// plate and each wall's 100 x 22: 10000 + 2 x 2200 = 14400.
+#[test]
+fn a_plate_under_crossing_walls_faces_one_way_in_all_four_quarters() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 4, "body_name": "Part"})),
+        ("sketch.create", json!({"name": "SRX", "plane": {"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.rectangle.two_point", json!({"p0": [-2, 2], "p1": [2, 24]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRX", "distance": 100, "operation": "new", "body_name": "RX"})),
+        ("sketch.create", json!({"name": "SRY", "plane": {"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}})),
+        ("sketch.rectangle.two_point", json!({"p0": [2, -2], "p1": [24, 2]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRY", "distance": 100, "operation": "new", "body_name": "RY"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["RX", "RY"], "operation": "join"})),
+    ]);
+    let (area, _) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 14400.0).abs() < 1e-6, "{area}");
+    let quarters = json!([[-25, -25, 2], [25, -25, 2], [-25, 25, 2], [25, 25, 2]]);
+    let p = json!({"body": "Mid", "faces": quarters, "distance": 1, "body_name": "Up"});
+    s.execute("surface.offset", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let up = state.body("Up").unwrap_or_else(|| panic!("no offset"));
+    let up = solidcraft_kernel::measure(&up.body).unwrap_or_else(|e| panic!("{e}"));
+    assert!((up.area - 10000.0).abs() < 1e-6, "{}", up.area);
+    assert!((up.bbox.min.z - 3.0).abs() < 1e-9 && (up.bbox.max.z - 3.0).abs() < 1e-9, "{:?}", up.bbox);
+}
+
 /// A plate 100 x 60 x 4 with `ribs` on top, each (x, y, length along x, length along y), 20 tall.
 fn ribbed_plate(ribs: &[[f64; 4]]) -> Session {
     let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"}))];
@@ -597,12 +630,10 @@ fn a_plates_side_extends_whole_past_the_rib_that_starts_on_it() {
 }
 
 /// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
-/// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
-/// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
-/// the floor's pair and the rib's, with why, never left out nor said `not_joined`. The reply fits
-/// its schema.
+/// tall from x = -20 to 20 standing on its middle: one T on the floor's halfway plane, along the
+/// rib, as on a floor with square corners. The reply fits its schema.
 #[test]
-fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
+fn a_rib_on_a_floor_with_rounded_corners_is_listed_a_tee() {
     let mut s = design(&[
         ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [0, 0, 2], "body_name": "Part"})),
         ("solid.fillet", json!({"edges": [[50, 50, 2], [-50, 50, 2], [-50, -50, 2], [50, -50, 2]], "radius": 5})),
@@ -611,12 +642,50 @@ fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread() {
     let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
     let schema = output_schema_for::<MidsurfaceAnalysis>().as_value().clone();
     assert!(conforms(&schema, &schema, &analysis), "{analysis}");
-    let unread = joints_of(&analysis, "unread");
-    assert_eq!(unread.len(), 1, "{analysis}");
-    let pairs = unread[0].get("pairs").and_then(Value::as_array).map_or(0, Vec::len);
-    let why = unread[0].get("why").and_then(Value::as_str).unwrap_or_default();
-    assert!(pairs == 2 && why.contains("has curved edges in its outline"), "{analysis}");
-    assert!(joints_of(&analysis, "not_joined").is_empty() && joints_of(&analysis, "t").is_empty(), "{analysis}");
+    let tees = joints_of(&analysis, "t");
+    assert_eq!(tees.len(), 1, "{analysis}");
+    assert_eq!(tees[0].get("pairs").and_then(Value::as_array).map(Vec::len), Some(2), "{analysis}");
+    let ends = tees[0].get("ends").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut at: Vec<f64> = ends.iter().filter_map(|e| e.get(0).and_then(Value::as_f64)).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && (at[0] + 20.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{analysis}");
+    assert!(joints_of(&analysis, "unread").is_empty() && joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+}
+
+/// #38546: a plate 100 x 60 x 4 with a rib 3 thick and 30 tall across it, square: 6000 + 100 x 32 =
+/// 9200. Rounding two corners by r takes 2 (r^2 - pi r^2 / 4) off, and changes no joint: the rib's
+/// far corners, by 5 and by 0.5, or the plate's, by 8. Nothing is left to warn of.
+#[test]
+fn a_wall_or_plate_with_rounded_corners_is_joined_to_the_others() {
+    let rib = [[0, 30, 34], [100, 30, 34]];
+    let plate = [[0, 0, 2], [100, 0, 2]];
+    for (edges, r) in [(rib, 5.0), (rib, 0.5), (plate, 8.0)] {
+        let mut s = design(&[
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+            ("solid.box", json!({"corner": [0, 28.5, 4], "length": 100, "width": 3, "height": 30, "operation": "join", "targets": ["Part"]})),
+            ("solid.fillet", json!({"edges": edges, "radius": r, "body": "Part"})),
+        ]);
+        let want = 9200.0 - 2.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        assert!((area - want).abs() < want * 1e-6, "{edges:?} by {r}: {area} against {want}; {warning}");
+        assert_eq!(warning, "", "{edges:?} by {r}");
+    }
+}
+
+/// #38546 with a rib that starts at the rounded plate's edge and stops short: both sides of its foot
+/// go to its halfway plane, a slit beside the rounds. The plate's sheet is whole under it, 6000 less
+/// the two rounds, and the rib's is 40 x 22.
+#[test]
+fn a_short_rib_on_a_plate_with_rounded_corners_builds() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [48.5, 0, 4], "length": 3, "width": 40, "height": 20, "operation": "join", "targets": ["Part"]})),
+        ("solid.fillet", json!({"edges": [[0, 0, 2], [100, 0, 2]], "radius": 8, "body": "Part"})),
+    ]);
+    let want = 6000.0 - 128.0 * (1.0 - std::f64::consts::FRAC_PI_4) + 880.0;
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - want).abs() < want * 1e-6, "{area} against {want}; {warning}");
+    assert!(warning.contains("stops inside it: the two lie together there, but are not sewn"), "{warning}");
 }
 
 #[test]
@@ -1271,6 +1340,62 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
     }
 }
 
+/// The same with root fillets along the wall's feet (#34068): the floor steps with the wall behind
+/// them as it does beside a sharp corner. A floor 100 x 60 x 3 (sheet at z = 1.5) and a wall 2 thick
+/// and 20 high, 4 thick from y = 19.97 to 47.88: the floor's 6000 mm² once and 60 x 21.5 = 1290 of
+/// wall. Before, its two sides lay over each other by the 1 mm the halfway plane steps, 32.09 mm².
+///
+/// On a floor 100 x 60 x 4 (z = 2) a wall 3 thick and 12 high is 6 thick from y = 45.2 on, where its
+/// span needs a decision and is not built. There the floor ends at x = 47 on one side and on the thin
+/// length's halfway plane, x = 51.5, on the other: 6000 - 14.8 x 4.5 mm², and 45.2 x 14 of wall. It
+/// thickens as the sharp one does: 0.4 of the area, less the 0.4 x 0.4 the two share along 45.2.
+#[test]
+fn a_floor_beside_a_wall_that_thickens_is_covered_once_behind_root_fillets() {
+    let box_at = |corner: Value, width: f64, thick: i32, height: i32| json!({"corner": corner, "length": thick, "width": width, "height": height, "operation": "join", "targets": ["P"]});
+    let first = (
+        3,
+        [box_at(json!([50, 0, 3]), 60.0, 2, 20), box_at(json!([48, 19.97, 3]), 27.91, 2, 20)],
+        json!([[50, 10, 3], [52, 10, 3], [48, 34, 3], [52, 34, 3], [50, 54, 3], [52, 54, 3]]),
+        0.5,
+        7_290.0,
+        None,
+    );
+    let second = (
+        4,
+        [box_at(json!([50, 0, 4]), 60.0, 3, 12), box_at(json!([47, 45.2, 4]), 14.8, 3, 12)],
+        json!([[50, 22.6, 4], [53, 22.6, 4], [47, 52.6, 4], [53, 52.6, 4]]),
+        2.0,
+        6_566.2,
+        Some(0.4 * 6_566.2 - 0.16 * 45.2),
+    );
+    for (floor, walls, edges, radius, area, thickened) in [first, second] {
+        for filleted in [false, true] {
+            let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": floor, "body_name": "P"}))];
+            commands.extend(walls.iter().map(|wall| ("solid.box", wall.clone())));
+            if filleted {
+                commands.push(("solid.fillet", json!({"body": "P", "radius": radius, "edges": edges})));
+            }
+            let mut s = design(&commands);
+            let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 9});
+            let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+            let measured = |s: &Session, name: &str| {
+                let state = s.model.state();
+                let body = &state.body(name).unwrap_or_else(|| panic!("no {name}: {reply}")).body;
+                assert_eq!(solidcraft_kernel::failing_check(body), Ok(solidcraft_kernel::Checked::Passed), "{name}, filleted {filleted}");
+                solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let made = measured(&s, "Mid").area;
+            assert!((made - area).abs() < 1e-6, "filleted {filleted}: {made} against {area}, {reply}");
+            if let Some(volume) = thickened {
+                let p = json!({"bodies": ["Mid"], "thickness": 0.4, "body_name": "Thick"});
+                s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("filleted {filleted}: {e}"));
+                let made = measured(&s, "Thick").volume;
+                assert!((made - volume).abs() < 1e-6, "filleted {filleted}: {made} against {volume}");
+            }
+        }
+    }
+}
+
 /// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
 /// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
 /// ones together, and the reply's warning. Every body passes the kernel's check.
@@ -1909,6 +2034,88 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     assert!((limit - 6.0).abs() < 1e-9, "{a}");
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
+}
+
+/// #38546: `midsurface-rounded-rib-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI from
+/// the issue's script: a plate 100 x 60 x 4 and a rib 3 thick and 30 tall across it, the rib's two
+/// far corners rounded by 5. 0.72.0 left the rib's sheet 2 mm short of the plate's: 6000 + 100 x 30
+/// less the two rounds. It opens so; the rebuild says that the midsurface came out differently and
+/// keeps it, and Undo shows the two joined, 100 x 2 more.
+#[test]
+fn a_rib_with_rounded_corners_saved_by_0_72_0_says_its_midsurface_came_out_differently() {
+    let want = 9200.0 - 50.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let mut opened = open_saved("midsurface-rounded-rib-0.72.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6 && warning.contains("curved outlines"), "shown as saved: {area}, {warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - (want - 200.0)).abs() < 1e-6, "kept as saved: {area}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - want).abs() < 1e-6 && warning.is_empty(), "rebuilt: {area}, {warning}");
+}
+
+/// Issue #34068: a 100 x 100 x 4 floor with two 3 x 20 ribs and R2 root fillets along all four
+/// rib-floor roots bridges the fillets to sharp T-joints, matching the sharp panel's 14,400 mm²
+/// in 1 joined shell of 5 faces, recognising both end faces as covered rims, reporting the four
+/// bridged fillet faces in `completeness.bridged` and the build warning, and keeping stored face
+/// picks valid across rebuild.
+#[test]
+fn root_fillets_between_ribs_and_floor_bridge_to_sharp_t_joints() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "center": [50, 50, 2], "body_name": "Panel"})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [30, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.box", json!({"length": 3, "width": 100, "height": 20, "center": [70, 50, 14], "operation": "join", "targets": ["Panel"]})),
+        ("solid.fillet", json!({"body": "Panel", "radius": "2 mm", "edges": [[28.5, 50, 4], [31.5, 50, 4], [68.5, 50, 4], [71.5, 50, 4]]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Panel", json!({}));
+    assert_eq!(pairs.len(), 5, "{a}");
+    assert!(pairs.iter().all(|p| p.get("confidence").and_then(Value::as_str) == Some("high")), "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 4, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), Some(4), "{a}");
+    assert_eq!(a.pointer("/completeness/uncovered").and_then(Value::as_array).map(Vec::len), Some(0), "{a}");
+    let tees = joints_of(&a, "t");
+    assert_eq!(tees.len(), 2, "{a}");
+
+    let (area, warning) = midsurface_area(&mut s, "Panel", json!({}));
+    assert!((area - 14400.0).abs() < 1e-3, "{area} against 14400.0");
+    assert!(warning.contains("4 root fillet faces") && warning.contains("bridged"), "{warning}");
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Mid"]})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.pointer("/bodies/0/kernel/faces").and_then(Value::as_u64), Some(5), "{m}");
+    assert_eq!(m.pointer("/bodies/0/kernel/shells").and_then(Value::as_u64), Some(1), "{m}");
+
+    // Stored pair picks must lie on real B-rep faces so a full rebuild succeeds identically.
+    let rebuilt = s.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(rebuilt.get("errors").and_then(Value::as_u64), Some(0), "{rebuilt}");
+    s.refresh();
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no Mid after refresh"));
+    let rebuilt_area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    assert!((rebuilt_area - 14400.0).abs() < 1e-3, "{rebuilt_area}");
+}
+
+/// A semicircular notch at the far end of the horizontal leg gives its sheet a curved outline. Its
+/// edge at the root lies between two straight ones and moves to the joint, so the two sheets meet:
+/// 38 x 20 and 28 x 20 less half a disc of radius 3, and the root fillet counts as bridged in
+/// `surface.midsurface_analyze` and in the build warning.
+#[test]
+fn root_fillet_is_bridged_when_a_leg_is_notched_at_its_far_end() {
+    let mut s = design(&[
+        ("solid.box", json!({"length": 40, "width": 4, "height": 20, "center": [20, 2, 10], "body_name": "Bracket"})),
+        ("solid.box", json!({"length": 4, "width": 30, "height": 20, "center": [2, 15, 10], "operation": "join", "targets": ["Bracket"]})),
+        ("solid.fillet", json!({"body": "Bracket", "radius": "2 mm", "edges": [[4, 4, 10]]})),
+        ("solid.cylinder", json!({"radius": 3, "height": 6, "base": [40, -1, 10], "axis": [0, 1, 0], "operation": "cut", "targets": ["Bracket"]})),
+    ]);
+    let (pairs, a) = analysed(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    assert_eq!(pairs.len(), 2, "{a}");
+    assert_eq!(leftovers_with(&a, "root_fillet"), 1, "{a}");
+    assert_eq!(a.pointer("/completeness/bridged").and_then(Value::as_u64), Some(1), "{a}");
+    let (area, warning) = midsurface_area(&mut s, "Bracket", json!({"max_thickness": "6 mm"}));
+    let want = 66.0 * 20.0 - 4.5 * std::f64::consts::PI;
+    assert!((area - want).abs() < 1e-6, "{area} against {want}");
+    assert!(warning.contains("were bridged to sharp wall joints"), "{warning}");
+    assert!(!warning.contains("did not meet at a sharp joint"), "{warning}");
 }
 
 /// #38813: a 120 x 60 x 2 floor (y = -30 to 30) with a wall on it that is `t` thick in some lengths
