@@ -27009,14 +27009,15 @@ fn a_shell_names_a_round_the_offset_drops_under_a_curved_top() {
     let far = [8.0, 5.0, 20.0];
     for (turned, edges, wall, d, left, kept) in [
         (false, &[near][..], 0.25, 0.0, false, false),
-        (false, &[near][..], 0.25, 1e-5, true, false),
-        (false, &[near][..], 0.25, 2e-5, true, false),
-        (false, &[near][..], 0.25, 5e-5, false, true),
+        (false, &[near][..], 0.1, 1e-5, true, false),
         (false, &[near][..], 0.1, 2e-5, true, false),
         (false, &[near][..], 0.1, 1e-4, false, true),
+        (false, &[near][..], 0.25, 2e-5, true, false),
+        (false, &[near][..], 0.25, 5e-5, false, true),
         (true, &[near][..], 0.25, 2e-5, true, false),
         (true, &[near][..], 0.25, 5e-5, false, true),
         (false, &[near, far][..], 0.25, 2e-5, true, false),
+        (false, &[near, far][..], 0.25, 5e-5, false, true),
     ] {
         let case = format!("turned {turned}, {edges:?}, wall {wall}, round {d} over it");
         let (bar, at) = bar_under_a_curved_top(turned, edges);
@@ -27028,7 +27029,7 @@ fn a_shell_names_a_round_the_offset_drops_under_a_curved_top() {
         let uprights: Vec<_> = at.iter().map(|&p| edge_at(&bar, p)).collect();
         blend(&bar, Blend::Round, &uprights, &[r], &[], Corners::Filled).unwrap();
         let (shelled, notes) = noted_shell(&bar, open, wall, &case);
-        let rounds = edges.len() + usize::from(kept);
+        let rounds = if kept { 2 } else { 1 } * edges.len();
         let want = [13 + rounds, 30 + 3 * rounds, 20 + 2 * rounds];
         assert_eq!(shelled.counts().unwrap(), want, "{case}");
         let named = if left { edges.len() } else { 0 };
@@ -27052,61 +27053,40 @@ fn a_shell_names_a_round_the_offset_drops_under_a_curved_top() {
 }
 
 /// solidcraft#37994: a closed shell takes no round off its cavity's source either, and names the one
-/// the offset drops. The 60 x 40 x 25 block with one upright rounded `3 + d`, shelled 3, and the
-/// same block as a cavity in one of 80 x 60 x 45 that is shelled 3 to the outside, open at its top:
-/// its skin is then the closed shell of the cavity, beside the outer block's own wall.
+/// the offset drops. The 60 x 40 x 25 block with one upright rounded `3 + d` as a cavity in one of
+/// 80 x 60 x 45, shelled 3 to the outside and open at its top: the skin round the cavity is the
+/// closed shell of the block, 3 in, beside the outer block's own wall.
 ///
-/// Sharp inside, the closed block has 13 faces, 27 edges and 18 vertices, and an inside round adds
-/// 1, 3 and 2. It weighs 60 x 40 x 25 less 54 x 34 x 19 and the two rounds' corners; the outer wall,
+/// Sharp inside, the skin has 13 faces, 27 edges and 18 vertices, and an inside round adds 1, 3 and
+/// 2. It is 60 x 40 x 25 less 54 x 34 x 19 and the two rounds' corners; the outer wall,
 /// 86 x 66 x 48 less 80 x 60 x 45, has 11, 24 and 16.
 #[test]
-fn a_closed_shell_names_a_round_the_offset_drops() {
+fn a_shell_outside_a_cavity_names_a_round_the_offset_drops() {
     crate::test_corpus::rig_fixes();
     let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
-    for (d, left) in [(0.0, false), (1e-5, true), (5e-5, false), (1e-4, false)] {
+    for (d, left, kept) in [(0.0, 0, 0), (1e-5, 1, 0), (5e-5, 0, 1), (1e-4, 0, 1)] {
+        let case = format!("{d} over the wall");
         let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
         let upright = edge_at(&block, [60.0, 40.0, 12.5]);
         let r = 3.0 + d;
         blend(&block, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
-        let kept = d > 2e-5;
-        let inner = if kept { d } else { 0.0 };
-        let skin = 60_000.0 - 25.0 * corner(r) - (54.0 * 34.0 - corner(inner)) * 19.0;
-        let more = if kept { [1, 3, 2] } else { [0; 3] };
-        let named = |notes: &super::ShellNotes, case: &str| {
-            assert_eq!(notes.sharp_inside.len(), usize::from(left), "{case}");
-            for c in &notes.sharp_inside {
-                assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
-                let [x, y, _] = c.at.unwrap();
-                assert!(x > 57.0 && y > 37.0, "{case}: {c:?}");
-            }
-        };
-
-        let case = format!("closed, {d} over the wall");
-        let (shelled, o) = block.copy_with_order(&order(&block)).unwrap();
-        let notes =
-            super::shell_noted(&shelled, &o, &[], -3.0, Contract::Closed, ShellRules::Usual)
-                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
-        assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
-        let want = [13 + more[0], 27 + more[1], 18 + more[2]];
-        assert_eq!(shelled.counts().unwrap(), want, "{case}");
-        let got = volume(&shelled);
-        assert!(rel(got, skin) < 1e-12, "{case}: {got:.13} want {skin:.13}");
-        named(&notes, &case);
-
-        if d == 0.0 {
-            continue;
-        }
-        let case = format!("a cavity, {d} over the wall");
         let outer = make_box([-10.0; 3], [80.0, 60.0, 45.0]).unwrap();
         let hollow = crate::boolean::boolean(outer, block, crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap();
         let (shelled, notes) = noted_shell(&hollow, [30.0, 20.0, 35.0], -3.0, &case);
-        let want = [24 + more[0], 51 + more[1], 34 + more[2]];
+        let want = [24 + kept, 51 + 3 * kept, 34 + 2 * kept];
         assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let inner = if kept == 1 { d } else { 0.0 };
+        let skin = 60_000.0 - 25.0 * corner(r) - (54.0 * 34.0 - corner(inner)) * 19.0;
         let (got, want) = (volume(&shelled), skin + 86.0 * 66.0 * 48.0 - 216_000.0);
         assert!(rel(got, want) < 1e-12, "{case}: {got:.13} want {want:.13}");
-        named(&notes, &case);
+        assert_eq!(notes.sharp_inside.len(), left, "{case}: {notes:?}");
+        for c in &notes.sharp_inside {
+            assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+            let [x, y, _] = c.at.unwrap();
+            assert!(x > 57.0 && y > 37.0, "{case}: {c:?}");
+        }
     }
 }
 

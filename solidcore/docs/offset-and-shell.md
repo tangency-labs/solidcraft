@@ -1540,7 +1540,7 @@ edge near it. An inside round that was built lies between them, and where the wa
 corner neither is there. This changes no body and refuses none: a corner whose faces cannot be
 read is not named
 (`a_shell_names_a_round_the_offset_drops_under_a_curved_top`,
-`a_closed_shell_names_a_round_the_offset_drops`,
+`a_shell_outside_a_cavity_names_a_round_the_offset_drops`,
 `a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck`, `solidcore-ops/src/offset/tests.rs`).
 
 **An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
