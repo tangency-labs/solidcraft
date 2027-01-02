@@ -1103,9 +1103,9 @@ for the final checks. If the operation is refused with a corner opened by 0.01 m
 line, it is run again with such corners left on their lines, as at any other kept tangent edge
 (`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees and both
 halves are flat, the strip above is less than 0.0004 mm high then. Corners that open wider open in
-that run too. Whether an edge is too short depends on Certify Geometry: off, as in a new design, the
-checks refuse moves that pass with it on, and the other way round. So the tests of this run are the
-application's (`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
+that run too. Which of these moves the checks refuse depends on Certify Geometry. It is off in a new
+design and on in the tests of `solidcore-ops`, so the tests of this run are the application's
+(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
 `a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`).
 
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
