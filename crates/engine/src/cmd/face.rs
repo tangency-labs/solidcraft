@@ -603,11 +603,10 @@ fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
     b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
-/// Most edges a face used as a profile may have: what a sketch takes as projected geometry, where
-/// each edge needs a point of its own beside the sketch's origin (#18061).
-fn max_profile_edges() -> usize {
-    solidcraft_sketch::MAX_LINK_ENTITIES.min(solidcraft_sketch::limits::max_points().saturating_sub(1))
-}
+/// Most edges a face used as a profile may have (#18061): an extrusion takes at most 16,384 curves
+/// (`solidcore_ops::sweep::MAX_CURVES`), and an edge that runs over a seam gives two. A sketch's own
+/// limit, 20,000 points, lies above.
+const MAX_PROFILE_EDGES: usize = 16_000;
 
 /// Whether a face with `edges` edges (seams left out) can be a profile. A face with too many is
 /// refused with its count and the limit, so the user knows what is wrong (#18061).
@@ -615,9 +614,8 @@ fn profile_edge_count(cmd: &str, edges: usize) -> Result<()> {
     if edges == 0 {
         return Err(bad(cmd, "the face has no usable boundary"));
     }
-    let most = max_profile_edges();
-    if edges > most {
-        return Err(bad(cmd, format!("the face has {edges} edges; a face used as a profile can have at most {most}")));
+    if edges > MAX_PROFILE_EDGES {
+        return Err(bad(cmd, format!("the face has {edges} edges; a face used as a profile can have at most {MAX_PROFILE_EDGES}")));
     }
     Ok(())
 }
