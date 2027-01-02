@@ -24,6 +24,9 @@
 //! This check is local to manual sketch projection. A thread alone also finds a round side
 //! again that 0.30.1 saved as a numbered piece (`F2:side#2`) or under a later index
 //! (`F4:bore:side:1`): see [`locate_thread_face_on_body`] (#16602).
+//!
+//! `docs/book/src/dev/naming.md`, "How a reference finds its face again", describes these rules. A
+//! change to what a lookup finds or refuses updates that section in the same pull request.
 
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;

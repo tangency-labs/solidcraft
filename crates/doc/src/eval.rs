@@ -24489,6 +24489,9 @@ pub(crate) struct ResolvedBlendEdges {
 /// `placed`: an earlier feature can have moved the body whole ([`bodies_placed_before`]).
 /// `collect_lost`: such a name is listed in `lost` instead, and the lookup goes on, so the editor
 /// can show every pick that is gone at once (#26245).
+///
+/// A change to which edges a blend takes or refuses updates `docs/book/src/dev/naming.md`, "How a
+/// reference finds its face again", in the same pull request.
 pub(crate) fn blend_edges_on(
     doc: &Document,
     mb: &ModelBody,

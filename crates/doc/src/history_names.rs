@@ -25,6 +25,9 @@
 //! A piece that is split again keeps the face's stem and the bounds that told the piece it
 //! came from apart: its name lists the faces around it, not the qualifiers of the pieces
 //! before it, so a name does not grow with every split.
+//!
+//! `docs/book/src/dev/naming.md`, "How a body's faces are named", describes these names. A change to
+//! how a face is named or its pieces are told apart updates that section in the same pull request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
