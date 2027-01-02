@@ -185,7 +185,7 @@ fn a_wrap_follows_a_wall_that_changes() {
         run(&mut s, "sketch.finish", json!({}));
         let first = along(&s, &w, 20);
         close(ends(&s, &w)[0], Vec3::new(40.0, 40.0, height[0]), 4e-4);
-        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"distance": "50"}}));
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"extent.distance": "50"}}));
         assert_eq!(why(&s), None);
         close(ends(&s, &w)[0], Vec3::new(40.0, 40.0, height[1]), 4e-4);
 
@@ -201,7 +201,7 @@ fn a_wrap_follows_a_wall_that_changes() {
         close(now[0], Vec3::new(36.0, 30.0, height[1]), 4e-4);
         assert!((length(&now) - 34_f64.sqrt()).abs() < 1e-3, "{}", length(&now));
         pull(&mut s, [36.0, 30.0], [40.0, 40.0]);
-        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"distance": "30"}}));
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"extent.distance": "30"}}));
         let back = along(&s, &w, 20);
         assert_eq!(back.len(), first.len());
         assert!(back.iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-6), "the sketch wandered");
