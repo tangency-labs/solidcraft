@@ -153,3 +153,31 @@ fn script_types_answers_for_named_commands_and_refuses_unknown_ones() {
     let e = s.execute("engine.script_types", &json!({"commands": ["solid.bxo"]})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("solid.bxo"), "{e}");
 }
+
+#[test]
+fn compact_script_types_is_valid_typescript_and_smaller_than_full() {
+    let mut s = crate::Session::default();
+    let cmds = json!(["solid.box", "solid.loft", "solid.sweep", "solid.combine", "sketch.line", "document.inspect"]);
+    let full = s.execute("engine.script_types", &json!({"commands": cmds})).unwrap_or_else(|e| panic!("{e}"));
+    let compact = s.execute("engine.script_types", &json!({"commands": cmds, "compact": true})).unwrap_or_else(|e| panic!("{e}"));
+    let full_decl = full["declarations"].as_str().unwrap_or_default();
+    let compact_decl = compact["declarations"].as_str().unwrap_or_default();
+    if let Err(e) = strip(compact_decl) {
+        let line = compact_decl.lines().nth(e.line.saturating_sub(1)).unwrap_or_default();
+        panic!("compact .d.ts does not parse at {}:{}: {}\n{line}", e.line, e.column, e.message);
+    }
+    assert_eq!(full["commands"], compact["commands"]);
+    assert!(!compact_decl.contains("/**"), "compact declarations omit JSDoc comments");
+    assert!(compact_decl.contains("length?: Length") || compact_decl.contains("length: Length"), "{compact_decl}");
+    assert!(compact_decl.len() * 3 < full_decl.len(), "compact ({}) should be < 1/3 of full ({})", compact_decl.len(), full_decl.len());
+}
+
+#[test]
+fn document_inspect_accepts_sketches_false() {
+    let mut s = crate::Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let with_sketches = s.execute("document.inspect", &json!({"measure": false})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(with_sketches["sketches"].as_array().is_some_and(|a| a.len() == 1), "{with_sketches}");
+    let without_sketches = s.execute("document.inspect", &json!({"measure": false, "sketches": false})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(without_sketches.get("sketches").is_none(), "sketches: false omits sketches: {without_sketches}");
+}

@@ -148,7 +148,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DOCUMENT_INSPECT_CONTRACT)
         .output(output_schema_for::<DocumentInspectResult>)
         .params(
-            "measure?: bool (include body measurements); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
+            "measure?: bool (include body measurements); sketches?: bool (default true; false leaves sketches out); sketch_counts?: bool (each sketch also gives its plane and its number of points and constraints); \
              history?: bool (also undo_history and redo_history: the labels of the steps edit.undo and edit.redo would take, next first, with how many commands each takes back; nothing is undone); \
              timeline?: true (default) | \"summary\" (each feature as id, name, type, with error, warning, suppressed and rolled_back only when set) | false (left out); \
              bodies?: true (default; each body with visible, false when it is hidden itself, by a placement above it, by its Browser folder or by an Isolate) | \
@@ -310,7 +310,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&SCRIPT_TYPES_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::inspect::ScriptTypesResult>)
-        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]. Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
+        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]; compact?: bool (default false; true omits JSDoc comments and verbose return-object shapes, keeping only parameter names, types and required flags). Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -1167,32 +1167,34 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let any_list = timeline.is_some() || bodies.is_some();
     let page_offset = (paged && any_list).then_some(req_offset);
     let truncated = (paged && any_list).then_some(timeline_truncated == Some(true) || bodies_truncated == Some(true));
-    let sketches: Vec<DocumentSketch> = st
-        .sketches
-        .iter()
-        .map(|ss| {
-            let mut v = DocumentSketch {
-                id: ss.feature,
-                name: ss.name.clone(),
-                dof: ss.report.shown_dof(),
-                status: ss.report.status.into(),
-                wires_ok: ss.report.wires_ok(),
-                curves: ss.sketch.curves.len(),
-                profiles: ss.profiles.len(),
-                visible: crate::view::sketch_shown(s, ss.feature),
-                plane: None,
-                points: None,
-                constraints: None,
-            };
-            // A summary that stands in for the sketch's contents (the compact MCP inspect_design).
-            if with_counts {
-                v.plane = Some(serde_json::to_value(ss.plane).unwrap_or_default());
-                v.points = Some(ss.sketch.points.len());
-                v.constraints = Some(ss.sketch.constraints.len());
-            }
-            v
-        })
-        .collect();
+    let with_sketches = bool_(p, "sketches").unwrap_or(true);
+    let sketches: Option<Vec<DocumentSketch>> = with_sketches.then(|| {
+        st.sketches
+            .iter()
+            .map(|ss| {
+                let mut v = DocumentSketch {
+                    id: ss.feature,
+                    name: ss.name.clone(),
+                    dof: ss.report.shown_dof(),
+                    status: ss.report.status.into(),
+                    wires_ok: ss.report.wires_ok(),
+                    curves: ss.sketch.curves.len(),
+                    profiles: ss.profiles.len(),
+                    visible: crate::view::sketch_shown(s, ss.feature),
+                    plane: None,
+                    points: None,
+                    constraints: None,
+                };
+                // A summary that stands in for the sketch's contents (the compact MCP inspect_design).
+                if with_counts {
+                    v.plane = Some(serde_json::to_value(ss.plane).unwrap_or_default());
+                    v.points = Some(ss.sketch.points.len());
+                    v.constraints = Some(ss.sketch.constraints.len());
+                }
+                v
+            })
+            .collect()
+    });
     typed_reply(
         "document.inspect",
         DocumentInspectResult {
@@ -1615,7 +1617,7 @@ fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let only: Vec<&str> = only.iter().map(String::as_str).collect();
-    let declarations = crate::script_api::declarations(&only);
+    let declarations = crate::script_api::declarations_with(&only, p.compact.unwrap_or(false));
     let commands = crate::script_api::selected(&only).len();
     typed_reply("engine.script_types", crate::schema::inspect::ScriptTypesResult { declarations, commands })
 }

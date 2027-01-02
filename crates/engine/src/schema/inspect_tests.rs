@@ -404,7 +404,10 @@ fn describe_returns_both_schemas() {
 
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
+    assert_keys(
+        input_schema_for::<DocumentInspectParams>(),
+        &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "sketches", "timeline"],
+    );
     assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm"]);
     assert_keys(
         input_schema_for::<MeasureParams>(),
