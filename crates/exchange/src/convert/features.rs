@@ -183,10 +183,11 @@ pub(crate) fn features(doc: &Document, state: &ModelState, bodies: &[Body]) -> V
                         targets: names(&plain(targets)),
                     }
                 }
-                DocKind::Revolve { sketch: id, profiles, operation: op, targets, .. } => FeatureKind::Revolve {
+                DocKind::Revolve { sketch: id, profiles, operation: op, targets, length, .. } => FeatureKind::Revolve {
                     operation: operation(*op),
                     sketch: solved(*id).map(|ss| sketch(ss, profiles)),
-                    angle: angle("Angle"),
+                    // One by length has no angle of its own.
+                    angle: if length.is_none() { angle("Angle") } else { None },
                     targets: names(&plain(targets)),
                 },
                 DocKind::Sweep { sketch: id, profiles, operation: op, targets, .. } => FeatureKind::Sweep {

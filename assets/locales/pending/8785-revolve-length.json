@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.revolve_length_point": "Length at Point",
+    "ui.revolve_length_point_needed": "Select the point whose arc has this length: a sketch point or a construction point away from the axis."
+  },
+  "ar": {
+    "ui.revolve_length_point": "الطول عند نقطة",
+    "ui.revolve_length_point_needed": "حدد النقطة التي يكون لقوسها هذا الطول: نقطة رسم تخطيطي أو نقطة إنشاء بعيدة عن المحور."
+  },
+  "de": {
+    "ui.revolve_length_point": "Länge am Punkt",
+    "ui.revolve_length_point_needed": "Wählen Sie den Punkt, dessen Bogen diese Länge hat: einen Skizzenpunkt oder einen Konstruktionspunkt abseits der Achse."
+  },
+  "fr": {
+    "ui.revolve_length_point": "Longueur au point",
+    "ui.revolve_length_point_needed": "Sélectionnez le point dont l'arc a cette longueur : un point d'esquisse ou un point de construction hors de l'axe."
+  },
+  "he": {
+    "ui.revolve_length_point": "אורך בנקודה",
+    "ui.revolve_length_point_needed": "בחר את הנקודה שאורך הקשת שלה הוא האורך הזה: נקודת סקיצה או נקודת בנייה שאינה על הציר."
+  },
+  "ja": {
+    "ui.revolve_length_point": "長さの基準点",
+    "ui.revolve_length_point_needed": "円弧がこの長さになる点を選択します。軸から離れたスケッチ点または作図点です。"
+  },
+  "ko": {
+    "ui.revolve_length_point": "길이 기준점",
+    "ui.revolve_length_point_needed": "호가 이 길이가 되는 점을 선택하세요. 축에서 떨어진 스케치 점 또는 구성 점입니다."
+  },
+  "vi": {
+    "ui.revolve_length_point": "Chiều dài tại điểm",
+    "ui.revolve_length_point_needed": "Chọn điểm có cung dài bằng giá trị này: một điểm phác thảo hoặc điểm dựng không nằm trên trục."
+  },
+  "zh": {
+    "ui.revolve_length_point": "测量长度的点",
+    "ui.revolve_length_point_needed": "选择弧长等于该长度的点：不在轴上的草图点或构造点。"
+  }
+}

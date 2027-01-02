@@ -4878,6 +4878,9 @@ fn draw_revolve(
     let mut box_at = bs + vec2(16.0, -30.0);
     let mut handles = Vec::new();
     let angle_before = if let Kind::Revolve { angle, .. } = &d.kind { angle.clone() } else { String::new() };
+    let by_length = crate::dialogs::object_on(&d.inputs, crate::dialogs::REVOLVE_LENGTH_POINT);
+    // By length, the handle writes the angle it is dragged to here.
+    let mut dragged_to = String::new();
     if !extent.curved_to && extent.sweep.is_finite() {
         let (origin, direction) = axis;
         let centre = origin + direction * (base - origin).dot(direction);
@@ -4905,6 +4908,7 @@ fn draw_revolve(
                     .unwrap_or(0.0);
                 let range = if extent.sweep < 0.0 { (-std::f64::consts::TAU, 0.0) } else { (0.0, std::f64::consts::TAU) };
                 if let Kind::Revolve { angle, .. } = &mut d.kind {
+                    let angle = if by_length { &mut dragged_to } else { angle };
                     let boundary = extent.display_start + extent.sweep;
                     if let Some(end) = rotation_handle(
                         ui,
@@ -5003,6 +5007,23 @@ fn draw_revolve(
                     .backing_on_hover_text(solidcraft_ui_text::tr_label("Determined by To Object. Choose Angle to edit the angular extent."));
             });
         });
+    } else if by_length {
+        // The handle turns the profile: the length is what the point moves in that turn.
+        let turned = crate::length_input::eval_optional(&app.session.doc, &dragged_to, ValueKind::Angle).and_then(Result::ok);
+        let moved = turned.zip(revolve_length_place(app, d)).map(|(angle, point)| {
+            dragged_arc_length(
+                &app.session.doc,
+                angle,
+                cad_geom::vec_geom::line_point_distance(axis.0, axis.1, point),
+                app.preferences.length_decimals,
+            )
+        });
+        let Kind::Revolve { length, .. } = &mut d.kind else { return };
+        if let Some(moved) = &moved {
+            length.clone_from(moved);
+        }
+        let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
+        value_box(ui, solidcraft_ui_text::tr_label("Length"), length, box_at, focus || moved.is_some(), place);
     } else if let Kind::Revolve { angle, .. } = &mut d.kind {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
@@ -5413,6 +5434,27 @@ fn revolve_convention(d: &Dialog) -> solidcraft_engine::doc::RevolveConvention {
         .unwrap_or(solidcraft_engine::doc::RevolveConvention::SketchNormal)
 }
 
+/// The length a Revolve's handle writes for a turn of `angle` at `radius` from the axis: rounded
+/// like other dragged lengths, except where that would pass the whole circle, which no revolve
+/// takes (12.57 mm for a circle of 12.566 mm). There it is written in full.
+fn dragged_arc_length(doc: &solidcraft_engine::doc::Document, angle: f64, radius: f64, decimals: u8) -> String {
+    let moved = angle * radius;
+    let text = crate::length_input::model_drag(doc, moved, 0.01, decimals);
+    let circle = std::f64::consts::TAU * radius;
+    match crate::length_input::eval(doc, &text, ValueKind::Length) {
+        Ok(written) if written.abs() > circle => crate::length_input::precise(doc, moved),
+        _ => text,
+    }
+}
+
+/// Where the point a revolve by length is measured at stands (#8785).
+fn revolve_length_place(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    match crate::dialogs::object_place(&app.session, &d.inputs, crate::dialogs::REVOLVE_LENGTH_POINT)? {
+        crate::dialogs::ObjectPlace::Point(point) => Some(point),
+        crate::dialogs::ObjectPlace::Plane(_) => None,
+    }
+}
+
 fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Option<solidcraft_engine::doc::RevolveExtent> {
     let Sel::Profile { sketch, .. } = d.inputs.first()?.items.first()? else { return None };
     let state = crate::open_meshing::session_world(&app.session);
@@ -5439,9 +5481,13 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
     } else {
         None
     };
-    let Kind::Revolve { angle, .. } = &d.kind else { return None };
+    let Kind::Revolve { angle, length, .. } = &d.kind else { return None };
     let angles = if to_mode {
         (0.0, None)
+    } else if crate::dialogs::object_on(&d.inputs, crate::dialogs::REVOLVE_LENGTH_POINT) {
+        let length = crate::length_input::eval(&app.session.doc, length, ValueKind::Length).ok()?;
+        let point = revolve_length_place(app, d)?;
+        (solidcraft_engine::doc::revolve_angle_of_length(&app.session.doc, axis, length, point).ok()?, None)
     } else {
         let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok()?;
         let other = d

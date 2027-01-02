@@ -4606,6 +4606,8 @@ fn errors_are_reported_not_fatal() {
             join_profile_curves: false,
             to: None,
             to_ref: None,
+            length: None,
+            length_at: None,
         },
         None,
     )
@@ -7271,6 +7273,8 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     join_profile_curves,
                     to: None,
                     to_ref: None,
+                    length: None,
+                    length_at: None,
                 },
                 None,
             )
@@ -7351,6 +7355,8 @@ fn a_spline_end_a_hair_past_the_axis_revolves_as_one_named_face() {
                     join_profile_curves: true,
                     to: None,
                     to_ref: None,
+                    length: None,
+                    length_at: None,
                 },
                 None,
             )
