@@ -265,6 +265,16 @@ swapped opens as it was saved. Test:
 `numbered_pieces_keep_their_numbers_when_a_dimension_changes`
 (`crates/engine/tests/unit/naming_history_tests.rs`).
 
+Blends on a numbered piece when an earlier cut leaves one more or less (#45115): builds before kept the
+saved number alone, so the next size change moved the Fillet or Chamfer to another piece or failed it.
+It now keeps how many pieces there are, and the piece's number among the numbers of pieces where it
+has another than the saved one (`edge_numbers` in the file). A design saved before has none: where the saved name finds the
+edge at its pick as the design opens (and no earlier step places the body whole), the count is read then. Where it finds another edge, the design
+opens as it was saved and the blend keeps its warning, until its edge is picked again. Tests:
+`a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go`,
+`a_blend_whose_name_finds_another_edge_than_its_pick_says_so`
+(`crates/engine/tests/unit/naming_history_tests.rs`).
+
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the
 same two faces (`F2:side:c1|F2:side:l1~2`), 0.30.1 wrote an edge of that round in the older form,
 with the round's edge number at the end (`F2:top|F3:blend:F2:side:c1|F2:side:l1~2`). That form

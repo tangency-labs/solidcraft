@@ -8367,6 +8367,12 @@ pub struct Feature {
     /// furthest along ([`crate::PieceAxis`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub piece_axes: Vec<crate::PieceAxis>,
+    /// Of a Fillet or Chamfer: how many pieces the faces of an edge whose name holds a number are in,
+    /// and its names among the numbers of pieces where it has another (#45115). `edge_names` and the picks
+    /// stay as they were saved. Kept by the command that pins body names, from the edge the pick lies
+    /// on, so storing them moves nothing ([`crate::EdgeNumbers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_numbers: Vec<crate::EdgeNumbers>,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -12551,6 +12557,7 @@ impl Document {
             guessed_side_names: false,
             numbered_piece_order: false,
             piece_axes: Vec::new(),
+            edge_numbers: Vec::new(),
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,

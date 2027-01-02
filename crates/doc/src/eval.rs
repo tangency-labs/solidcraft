@@ -8103,6 +8103,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         guessed_side_names,
         numbered_piece_order,
         piece_axes,
+        edge_numbers: _, // Only of a Fillet or Chamfer.
         name_kept_by,
         section_face_order,
         section_whole_sides,
@@ -18669,6 +18670,18 @@ impl Model {
             .unwrap_or(before)
     }
 
+    /// Take the warnings of the blends `ids` off that don't hold any more since `doc` keeps the
+    /// numbers of their edges ([`crate::edge_numbers_to_keep`]): nothing is evaluated for it.
+    pub fn settle_edge_numbers(&mut self, doc: &Document, ids: &[u64]) {
+        for id in ids {
+            let Some(f) = doc.feature(*id) else { continue };
+            let before = self.state_before(*id);
+            let Some(r) = self.results.iter_mut().find(|r| r.id == *id) else { continue };
+            r.warning = with_names_as_kept(doc, &before, f, r.warning.take());
+            r.unsettled_warning = with_names_as_kept(doc, &before, f, r.unsettled_warning.take());
+        }
+    }
+
     /// How many leading results keep their fingerprints when `doc` has the body names of the
     /// features `renamed` pinned, and nothing else changed (see [`Model::refingerprint_shared`]).
     /// Every command pins, and fingerprinting the whole timeline again for it cost as much as
@@ -24491,6 +24504,14 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) by_proximity: Vec<usize>,
 }
 
+/// Whether body `mb` fills the box it had when edge `i` of blend `f` was picked; `None` where no box
+/// was saved with the pick.
+pub(crate) fn as_picked_on(mb: &ModelBody, f: &Feature, i: usize) -> Option<bool> {
+    let r = f.edge_refs.get(i)?;
+    let tight = (mb.body.size() * 2e-3).max(1e-3);
+    Some(mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight))
+}
+
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
 /// A name whose direct upstream maker is suppressed is skipped with a note rather than failing;
 /// a name that otherwise no longer finds its edge fails the blend, asking for the edge to be picked
@@ -24570,10 +24591,7 @@ pub(crate) fn blend_edges_on(
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
         // box was saved with the pick. The box now is the exact one, as [`edge_refs`] saves it; a
         // body whose box cannot be measured counts as moved.
-        let moved_since = f.edge_refs.get(i).map(|r| {
-            let tight = (mb.body.size() * 2e-3).max(1e-3);
-            !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
-        });
+        let moved_since = as_picked_on(mb, f, i).map(|same| !same);
         let named = trusted_edge_name(f, i, p);
         // Without its tangent chain the blend is on the picked piece of a projected rim alone. The
         // rim's pieces laid out anew are others, and none says which part was picked (#26530).
@@ -24736,6 +24754,23 @@ fn only_by_place_note(kind: &FeatureKind, picks: usize) -> String {
     }
 }
 
+/// `warning` of blend `f` without what it says of edges its names don't find where they were picked,
+/// unless it still says so on the bodies in `st`, the model before it.
+fn with_names_as_kept(doc: &Document, st: &ModelState, f: &Feature, warning: Option<String>) -> Option<String> {
+    let (edges, body) = match &f.kind {
+        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
+        _ => return warning,
+    };
+    let Ok(SavedPicks { said, .. }) = resolve_saved_picks(doc, st, f, edges, body) else { return warning };
+    let mut left = warning?;
+    for note in [other_edge_by_name_note(&f.kind, edges.len()), only_by_place_note(&f.kind, edges.len())] {
+        if !said.iter().any(|w| w.contains(&note)) {
+            left = without_notes(left, &note, &note);
+        }
+    }
+    (!left.is_empty()).then_some(left)
+}
+
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
 /// bodies in `st`, the model as it was before `f`: those whose name finds none, and those saved
 /// without a name whose point is on no edge. A pick whose edge's maker is suppressed is not lost:
@@ -24746,7 +24781,7 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
         _ => return Ok(Vec::new()),
     };
-    Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
+    Ok(resolve_saved_picks(doc, st, f, edges, body)?.lost)
 }
 
 /// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
@@ -24759,7 +24794,7 @@ pub fn followed_setbacks(doc: &Document, st: &ModelState, f: &Feature) -> Result
     if setbacks.is_empty() {
         return Ok(out);
     }
-    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body)?.1 {
+    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body)?.found {
         let Some(mb) = st.bodies.get(ti) else { continue };
         for (slot, at) in out.iter_mut().zip(setback_corners(&mb.body, f, &points)) {
             *slot = slot.or(at);
@@ -24768,9 +24803,14 @@ pub fn followed_setbacks(doc: &Document, st: &ModelState, f: &Feature) -> Result
     Ok(out)
 }
 
-/// The saved picks of blend `f` on the bodies in `st`: those lost, and per body those found, each
-/// (index into `edges`, the point on its edge now).
-type SavedPicks = (Vec<usize>, Vec<(usize, Vec<(usize, Vec3)>)>);
+/// The saved picks of blend `f` on the bodies in `st`.
+struct SavedPicks {
+    lost: Vec<usize>,
+    /// Per body those found, each (index into `edges`, the point on its edge now).
+    found: Vec<(usize, Vec<(usize, Vec3)>)>,
+    /// What the blend says of them, per body.
+    said: Vec<String>,
+}
 
 fn resolve_saved_picks(
     doc: &Document,
@@ -24779,9 +24819,10 @@ fn resolve_saved_picks(
     edges: &[crate::Position],
     body: &Option<crate::BodyName>,
 ) -> Result<SavedPicks> {
+    let named_now = crate::edge_numbers::named_now(st, f);
+    let f = named_now.as_ref().unwrap_or(f);
     let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
-    let mut lost = Vec::new();
-    let mut found = Vec::new();
+    let (mut lost, mut found, mut said) = (Vec::new(), Vec::new(), Vec::new());
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, target) in targets.into_iter().enumerate() {
         match target {
@@ -24799,11 +24840,12 @@ fn resolve_saved_picks(
         let placed = bodies_placed_before(doc, f, mb);
         let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?;
         lost.extend(res.lost);
+        said.extend(res.warning);
         found.push((*ti, res.points));
     }
     lost.sort_unstable();
     lost.dedup();
-    Ok((lost, found))
+    Ok(SavedPicks { lost, found, said })
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -48487,6 +48529,9 @@ fn eval_feature_kind(
         FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
             let r = val(vals, radius, Kind::Length)?;
+            // With the numbers its edges have among the pieces there are now (#45115).
+            let named_now = crate::edge_numbers::named_now(st, f);
+            let f = named_now.as_ref().unwrap_or(f);
             // A G2 corner is built by the corner construction alone, for a constant radius: any
             // other style (or a fitted radius) has no corner patch to repeat.
             if let FeatureKind::Fillet { corner: crate::FilletCorner::G2, style, fit, .. } = &f.kind

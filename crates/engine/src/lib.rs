@@ -6842,8 +6842,9 @@ impl Session {
             }
         }
         let axis_pins = self.piece_axes_to_keep();
+        let number_pins = self.edge_numbers_to_keep();
         self.made_bodies = made_bodies;
-        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty() && axis_pins.is_empty();
+        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty() && axis_pins.is_empty() && number_pins.is_empty();
         if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
@@ -6856,6 +6857,7 @@ impl Session {
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
             .chain(axis_pins.iter().map(|(id, _)| *id))
+            .chain(number_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
@@ -6898,6 +6900,12 @@ impl Session {
                 f.piece_axes.push(axis);
             }
         }
+        let numbered: Vec<u64> = number_pins.iter().map(|(id, _)| *id).collect();
+        for (id, numbers) in number_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.edge_numbers = numbers;
+            }
+        }
         for (id, walls) in sheet_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.sheet_walls.extend(walls);
@@ -6905,6 +6913,7 @@ impl Session {
         }
         doc.reserved_body_names.extend(reserve);
         // The pinned names are the ones the bodies have: no result changes, so none is evaluated.
+        self.model.settle_edge_numbers(&self.doc, &numbered);
         self.model.refingerprint_shared(&self.doc, keep);
     }
 

@@ -18201,6 +18201,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
+    if let Some(names) = solidcraft_engine::doc::blend_names_now(&s.model.state_before(id), &f) {
+        f.edge_names = names;
+    }
     pattern_to_world(s, &mut f);
     // Restore the underlying construction method before refilling its independent local frame.
     let attached = if let FeatureKind::ConstructionPlane { plane } = &mut f.kind
