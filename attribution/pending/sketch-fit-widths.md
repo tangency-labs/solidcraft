@@ -1,0 +1,1 @@
+| crates/sketch/src/fit.rs | SolidCraft contributors | Standard tolerance widths for H holes and h shafts, grades IT6 to IT11 through 500 mm (ISO 286-1, https://www.iso.org/standard/45975.html). The implementation calculates widths by size step and uses 20 tabulated widths where the rounded formula differs. | MIT OR Apache-2.0 |
