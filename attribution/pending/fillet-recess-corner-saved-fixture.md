@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/recess-corner-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a square recess, and a fillet as large as the recess is deep on the three edges at its corner, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
