@@ -1834,26 +1834,75 @@ const VARYING_AT: [f64; 15] = [
     0.875, 0.9375,
 ];
 
+/// A reading that fails tells nothing; only a cancel stops the operation.
+fn told<T>(read: Result<Option<T>>) -> Result<Option<T>> {
+    match read {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        read => read,
+    }
+}
+
 /// Whether the wall `surface` has the same section across an edge all along it, where the edge
-/// lies in a plane of unit normal `up` and runs along the unit `along` at its middle: a surface of
-/// revolution about a line along `up`, which that plane cuts in circles about the line, or a
-/// surface of extrusion along `along`, whose line the edge then is; and the offset of either.
-/// Both by the surface's kind, which holds the generator: a B-spline surface of the same shape
-/// keeps no such record and is not taken.
-fn one_section_along(surface: &Surface, along: Vec3, up: Vec3, sine: f64) -> bool {
+/// lies in a plane of unit normal `up` and has the points and unit directions `at`.
+///
+/// A wall extruded along the edge, which is then one of its lines: a surface of extrusion, or a
+/// B-spline surface that is one (`SurfOfExtrusion::is_nurb_surface_surf_of_extrusion`; a body
+/// read from its record holds an extruded spline so), along every direction of `at`.
+///
+/// A wall turned about a line along `up`, which the plane cuts in circles about that line: a
+/// surface of revolution, or a B-spline surface read as one ([`net::Net::turned_about`]; a body
+/// read from its record holds a turned spline so). The points of `at` are then as far from the
+/// line as each other, within `tolerance`: the edge is one of those circles, and the line is not
+/// merely parallel to the one it is a circle about.
+///
+/// The offset of either too. A plane, a cylinder, a cone, a sphere and a torus are never asked:
+/// they are no nets, and the check of a groove is made of nets only.
+///
+/// # Errors
+///
+/// A cancel.
+fn one_section_along(
+    k: &Kernel,
+    surface: &Surface,
+    at: &[(Vec3, Vec3)],
+    up: Vec3,
+    sine: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::surface::surf_of_extrusion::SurfOfExtrusion;
     let mut carrier = surface;
     while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
         carrier = o.base_surface();
     }
-    let parallel = |line: Vec3, to: Vec3| {
-        line.unitize()
-            .is_ok_and(|line| line.cross(to).length() <= sine)
+    let extruded = match carrier.kind() {
+        SurfaceKind::SurfOfExtrusion(extruded) => Some(extruded.extrusion_vector()),
+        SurfaceKind::BSpline(form) => {
+            let read = SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, form, 1.0);
+            told(read)?.map(|extruded| extruded.extrusion_vector())
+        }
+        _ => None,
     };
-    match carrier.kind() {
-        SurfaceKind::SurfOfRevolution(turned) => parallel(turned.position.z_axis(), up),
-        SurfaceKind::SurfOfExtrusion(extruded) => parallel(extruded.extrusion_vector(), along),
-        _ => false,
+    if let Some(vector) = extruded {
+        let Ok(vector) = vector.unitize() else {
+            return Ok(false);
+        };
+        return Ok(at
+            .iter()
+            .all(|&(_, along)| vector.cross(along).length() <= sine));
     }
+    let turned = match told(net::Net::of(k, surface, tolerance))? {
+        Some(read) => told(read.turned_about(k))?,
+        None => None,
+    };
+    let (Some((origin, axis)), Some(&(first, _))) = (turned, at.first()) else {
+        return Ok(false);
+    };
+    let from_line = |p: Vec3| (p - origin).cross(axis).length();
+    let radius = from_line(first);
+    Ok(axis.cross(up).length() <= sine
+        && at
+            .iter()
+            .all(|&(p, _)| (from_line(p) - radius).abs() <= tolerance))
 }
 
 /// [`edge_runs_out`] for the wall `surface` over its parameters `used`, beside `plane` along the
@@ -1904,8 +1953,14 @@ fn sections_run_out(
             .image(start)?
             .map(|moved| [start, along, moved - start, plane.normal]))
     };
-    let constant = on_edge(0.5)?
-        .is_some_and(|(_, along)| one_section_along(surface, along, plane.normal, sine));
+    let mut middle = Vec::with_capacity(SMOOTH_AT.len());
+    for t in SMOOTH_AT {
+        let Some(found) = on_edge(t)? else {
+            return Ok(None);
+        };
+        middle.push(found);
+    }
+    let constant = one_section_along(k, surface, &middle, plane.normal, sine, tolerance)?;
     let stations: &[f64] = if constant { &SMOOTH_AT } else { &VARYING_AT };
     let mut least: Option<RunsOut> = None;
     for (i, &t) in stations.iter().enumerate() {
@@ -13622,11 +13677,78 @@ mod tests {
         Surface::from(wall)
     }
 
-    /// [`sections_run_out`] for `wall` moved out by `d` beside the plane z = 0, along their edge
-    /// from (0, 8, 0) to (20, 8, 0).
-    fn groove_run_out(k: &Kernel, wall: &Surface, d: f64) -> Option<RunsOut> {
+    /// The wall of [`grooved_wall`] with `a` all along it, as a B-spline surface of two rows, at
+    /// x = 0 and x = 20: what a body read from its record holds for an extruded spline.
+    fn two_row_grooved_wall(a: f64) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        let rows = [0.0, 20.0]
+            .iter()
+            .map(|&x| {
+                grooved_profile(a)
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let along = vec![0.0, 0.0, 1.0, 1.0];
+        let across = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let patch = Patch::new(rows, 1, 3, along, across).unwrap();
+        Surface::from(BSplineSurface::from_gw_nurb(&patch))
+    }
+
+    /// [`grooved_profile`] in the plane y = 0, its first coordinate along x, turned a whole turn
+    /// about the z axis: a surface of revolution.
+    fn turned_grooved_wall(k: &Kernel, a: f64) -> Surface {
         use crate::curve::curve::Curve;
         use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let points = grooved_profile(a)
+            .iter()
+            .map(|&[r, z]| CPoint::new(r, 0.0, z, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let profile = Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(points, 3, knots).unwrap(),
+            3,
+            false,
+        ));
+        let turned =
+            SurfOfRevolution::create_canonical(k, profile, Point3::ZERO, Vec3::Z, false).unwrap();
+        Surface::from(turned)
+    }
+
+    /// The straight edge of the walls along x, from (0, 8, 0) to (20, 8, 0).
+    fn straight_edge() -> crate::curve::curve::Curve {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let (from, to) = (Point3::new(0.0, 8.0, 0.0), Point3::new(20.0, 8.0, 0.0));
+        crate::curve::curve::Curve::from(BSplineCurve::create_line_segment(3, from, to).unwrap())
+    }
+
+    /// The edge of the turned walls: the circle of radius 8 about the z axis in the plane z = 0.
+    fn round_edge() -> crate::curve::curve::Curve {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let frame = Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y);
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            8.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        );
+        crate::curve::curve::Curve::from(circle.unwrap())
+    }
+
+    /// [`sections_run_out`] for `wall` moved out by `d` beside the plane z = 0, along their `edge`,
+    /// `closed` or not.
+    fn groove_run_out(
+        k: &Kernel,
+        wall: &Surface,
+        (edge, closed): (&crate::curve::curve::Curve, bool),
+        d: f64,
+    ) -> Option<RunsOut> {
         use crate::surface::offset_surface::OffsetSurface;
         let tolerance = 1e-6;
         let used = wall.natural_uv_domain_with_nurb(k).unwrap();
@@ -13639,15 +13761,44 @@ mod tests {
         let out = if su.cross(sv).z > 0.0 { d } else { -d };
         let moved = Surface::from(OffsetSurface::new(k, out, wall.clone(), true, 0).unwrap());
         let net = net::Net::of(k, &moved, tolerance).unwrap().unwrap();
-        let (from, to) = (Point3::new(0.0, 8.0, 0.0), Point3::new(20.0, 8.0, 0.0));
-        let edge = Curve::from(BSplineCurve::create_line_segment(3, from, to).unwrap());
         let end = Tangent {
             point: Vec3::ZERO,
             normal: Vec3::Z,
             raw: Vec3::Z,
         };
-        let along = (&edge, edge.natural_interval(), false);
+        let along = (edge, edge.natural_interval(), closed);
         sections_run_out(k, (wall, &used), along, end, &net, 1e-3, tolerance).unwrap()
+    }
+
+    /// What `cases` (a wall's name, the wall, its edge and whether that is closed, the move, and
+    /// the depth found and whether it is named, `None` for a move that is not refused) give
+    /// otherwise, every one of them.
+    #[allow(clippy::type_complexity)] // one row per case
+    fn grooves_read_otherwise(
+        k: &Kernel,
+        cases: &[(
+            &str,
+            &Surface,
+            (&crate::curve::curve::Curve, bool),
+            f64,
+            Option<(f64, bool)>,
+        )],
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for &(name, wall, edge, d, want) in cases {
+            let found = groove_run_out(k, wall, edge, d).map(|out| (out.depth, out.reached));
+            let same = match (found, want) {
+                (None, None) => true,
+                (Some((depth, named)), Some((least, name_it))) => {
+                    (depth - least).abs() < 1e-5 && named == name_it
+                }
+                _ => false,
+            };
+            if !same {
+                wrong.push(format!("{name} by {d}: {found:?} against {want:?}"));
+            }
+        }
+        wrong
     }
 
     /// A groove beside a flat face whose depth changes along their straight edge is refused from
@@ -13672,33 +13823,126 @@ mod tests {
         let k = Kernel::default();
         let (shallow, deep) = (0.090_339, 0.187_897);
         let changing = grooved_wall([1.0, 1.0, 1.0, 1.5, 1.5, 1.5]);
-        // the same section all along, but not by the surface's kind
-        let net_alone = grooved_wall([1.5; 6]);
+        // the same section all along, but as six rows, which nothing reads as an extrusion
+        let six_rows = grooved_wall([1.5; 6]);
+        let two_rows = two_row_grooved_wall(1.5);
         let extruded = extruded_grooved_wall(&k, 1.5);
-        // the wall, the move, and the depth found and whether it is named; `None`: not refused
+        let line = straight_edge();
+        let edge = (&line, false);
+        let wrong = grooves_read_otherwise(
+            &k,
+            &[
+                ("changing", &changing, edge, 0.08, None),
+                ("changing", &changing, edge, 0.12, Some((shallow, false))),
+                ("changing", &changing, edge, 0.19, Some((shallow, false))),
+                ("changing", &changing, edge, 0.3, Some((shallow, false))),
+                ("six rows", &six_rows, edge, 0.18, None),
+                ("six rows", &six_rows, edge, 0.19, Some((deep, false))),
+                ("two rows", &two_rows, edge, 0.18, None),
+                ("two rows", &two_rows, edge, 0.19, Some((deep, true))),
+                ("extruded", &extruded, edge, 0.18, None),
+                ("extruded", &extruded, edge, 0.19, Some((deep, true))),
+                ("extruded", &extruded, edge, 0.3, Some((deep, true))),
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A turned wall with a groove beside its flat end names the groove's depth, as a surface of
+    /// revolution and as the B-spline surface a body read from its record holds for it (the app's
+    /// own turned parts: their walls are such nets, and lost the distance while only the kind was
+    /// asked). The profile is [`grooved_profile`] with `a = 1.5`, 0.187897 deep
+    /// (`a_groove_that_changes_along_a_straight_edge_is_refused_from_its_least_depth_with_no_distance`),
+    /// the edge the circle of radius 8 about the axis.
+    #[test]
+    fn a_turned_walls_groove_names_its_depth_as_a_revolution_and_as_its_net() {
+        let k = Kernel::default();
+        let deep = 0.187_897;
+        let turned = turned_grooved_wall(&k, 1.5);
+        let as_net = Surface::from(as_b_spline(&k, &turned).unwrap().unwrap().into_owned());
+        assert!(matches!(as_net.kind(), SurfaceKind::BSpline(_)));
+        let circle = round_edge();
+        let edge = (&circle, true);
+        let wrong = grooves_read_otherwise(
+            &k,
+            &[
+                ("turned", &turned, edge, 0.18, None),
+                ("turned", &turned, edge, 0.19, Some((deep, true))),
+                ("turned", &turned, edge, 0.3, Some((deep, true))),
+                ("its net", &as_net, edge, 0.18, None),
+                ("its net", &as_net, edge, 0.19, Some((deep, true))),
+                ("its net", &as_net, edge, 0.3, Some((deep, true))),
+            ],
+        );
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A wall has one section along an edge only where the edge is a circle about the wall's own
+    /// line, or a line along its extrusion: the turned walls beside the circle of radius 8 about
+    /// the z axis, not beside one about the line through (1, 0, 0), whose points are √65, 7 and
+    /// √65 from the axis, nor under a plane that is not square to the axis; the extruded walls
+    /// along x, not along y. Six rows of one section are read as neither.
+    #[test]
+    fn a_wall_has_one_section_only_about_its_own_line_or_along_its_extrusion() {
+        let k = Kernel::default();
+        let turned = turned_grooved_wall(&k, 1.5);
+        let as_net = Surface::from(as_b_spline(&k, &turned).unwrap().unwrap().into_owned());
+        let (extruded, two_rows) = (extruded_grooved_wall(&k, 1.5), two_row_grooved_wall(1.5));
+        let six_rows = grooved_wall([1.5; 6]);
+        // three points of the circle of radius 8 about (x, 0, 0), and its directions there
+        let round = |x: f64| {
+            [
+                (Vec3::new(x, 8.0, 0.0), Vec3::X * -1.0),
+                (Vec3::new(x - 8.0, 0.0, 0.0), Vec3::Y * -1.0),
+                (Vec3::new(x, -8.0, 0.0), Vec3::X),
+            ]
+        };
+        let along = |way: Vec3| [0.25, 0.5, 0.75].map(|t| (Vec3::new(20.0 * t, 8.0, 0.0), way));
+        let (own, shifted) = (round(0.0), round(1.0));
+        let (along_x, along_y) = (along(Vec3::X), along(Vec3::Y));
+        let leaning = Vec3::new(0.0, 0.6, 0.8);
         let cases = [
-            ("changing", &changing, 0.08, None),
-            ("changing", &changing, 0.12, Some((shallow, false))),
-            ("changing", &changing, 0.19, Some((shallow, false))),
-            ("changing", &changing, 0.3, Some((shallow, false))),
-            ("a net alone", &net_alone, 0.18, None),
-            ("a net alone", &net_alone, 0.19, Some((deep, false))),
-            ("extruded", &extruded, 0.18, None),
-            ("extruded", &extruded, 0.19, Some((deep, true))),
-            ("extruded", &extruded, 0.3, Some((deep, true))),
+            ("turned, about its axis", &turned, &own, Vec3::Z, true),
+            (
+                "turned, about another line",
+                &turned,
+                &shifted,
+                Vec3::Z,
+                false,
+            ),
+            (
+                "turned, under a leaning plane",
+                &turned,
+                &own,
+                leaning,
+                false,
+            ),
+            ("its net, about its axis", &as_net, &own, Vec3::Z, true),
+            (
+                "its net, about another line",
+                &as_net,
+                &shifted,
+                Vec3::Z,
+                false,
+            ),
+            (
+                "its net, under a leaning plane",
+                &as_net,
+                &own,
+                leaning,
+                false,
+            ),
+            ("extruded, along it", &extruded, &along_x, Vec3::Z, true),
+            ("extruded, across it", &extruded, &along_y, Vec3::Z, false),
+            ("two rows, along them", &two_rows, &along_x, Vec3::Z, true),
+            ("two rows, across them", &two_rows, &along_y, Vec3::Z, false),
+            ("six rows", &six_rows, &along_x, Vec3::Z, false),
         ];
         let mut wrong = Vec::new();
-        for (name, wall, d, want) in cases {
-            let found = groove_run_out(&k, wall, d).map(|out| (out.depth, out.reached));
-            let same = match (found, want) {
-                (None, None) => true,
-                (Some((depth, named)), Some((least, name_it))) => {
-                    (depth - least).abs() < 1e-5 && named == name_it
-                }
-                _ => false,
-            };
-            if !same {
-                wrong.push(format!("{name} by {d}: {found:?} against {want:?}"));
+        for (name, wall, at, up, want) in cases {
+            let found = one_section_along(&k, wall, at, up, 1e-3, 1e-6).unwrap();
+            if found != want {
+                wrong.push(format!("{name}: {found} against {want}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
