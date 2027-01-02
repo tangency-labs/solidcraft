@@ -401,6 +401,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod installation_steps;
 mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joint_settings;
@@ -1199,6 +1200,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
+    v.extend(installation_steps::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());

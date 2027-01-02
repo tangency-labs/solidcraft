@@ -213,6 +213,19 @@ impl Aabb3 {
             max: max(self.max, o.max),
         }
     }
+    /// The box carried `by` along; an empty one stays empty.
+    #[must_use]
+    pub fn moved_by(&self, by: Vec3) -> Aabb3 {
+        Aabb3 {
+            min: self.min + by,
+            max: self.max + by,
+        }
+    }
+    /// The box holding everything it passes through while it is carried `by` along.
+    #[must_use]
+    pub fn swept_by(&self, by: Vec3) -> Aabb3 {
+        self.union(&self.moved_by(by))
+    }
     /// Its centre; the origin for an empty box.
     pub fn center(&self) -> Vec3 {
         if self.is_empty() {
@@ -564,5 +577,27 @@ mod image_bounds_tests {
         assert_eq!(turned.min, Vec3::new(9.0, 0.0, 0.0));
         assert_eq!(turned.max, Vec3::new(10.0, 1.0, 1.0));
         assert!(Aabb3::EMPTY.image_bounds(|p| p).is_empty());
+    }
+
+    /// Moved by (10, -3, 0) a unit box spans [10, 11] x [-3, -2]; on its way it passes through
+    /// [0, 11] x [-3, 1]. An empty box stays empty.
+    #[test]
+    fn a_box_carried_along_and_what_it_passes_through() {
+        let unit = Aabb3 {
+            min: Vec3::ZERO,
+            max: Vec3::new(1.0, 1.0, 1.0),
+        };
+        let by = Vec3::new(10.0, -3.0, 0.0);
+        let there = Aabb3 {
+            min: Vec3::new(10.0, -3.0, 0.0),
+            max: Vec3::new(11.0, -2.0, 1.0),
+        };
+        assert_eq!(unit.moved_by(by), there);
+        let way = Aabb3 {
+            min: Vec3::new(0.0, -3.0, 0.0),
+            max: Vec3::new(11.0, 1.0, 1.0),
+        };
+        assert_eq!(unit.swept_by(by), way);
+        assert!(Aabb3::EMPTY.swept_by(by).is_empty());
     }
 }

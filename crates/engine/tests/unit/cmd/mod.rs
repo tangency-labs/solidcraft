@@ -165,6 +165,7 @@ pub(crate) mod inspect {
     #[path = "pbr_appearance_tests.rs"]
     mod pbr_tests;
 }
+mod installation_steps_tests;
 mod kernel_heal_tests;
 #[path = "."]
 pub(crate) mod machinability {

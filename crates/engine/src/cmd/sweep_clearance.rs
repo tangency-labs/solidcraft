@@ -1099,7 +1099,7 @@ pub(super) fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::
 
 /// [`shares_volume`] of the solid the `parts` make up together. What each shares is added before
 /// it is held against the floor: a contact where several parts meet is split between them.
-fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+pub(super) fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
     let floor = parts.iter().map(|a| shared_volume_floor(a, b)).fold(0.0, f64::max);
     let mut shared = 0.0;
     for a in parts {
@@ -1111,8 +1111,36 @@ fn parts_share_volume(parts: &[solidcraft_kernel::Body], b: &solidcraft_kernel::
     Ok(false)
 }
 
+/// Whether the solid the `parts` make up together, which `moving` passes through on its way,
+/// reaches into `b`. What they share is held against the two bodies and not against the way: a
+/// film no thicker than a ten-millionth of the smaller one is contact, however long the way is.
+/// `Err`: it could not be told, with why.
+pub(super) fn way_reaches_into(
+    parts: &[solidcraft_kernel::Body],
+    moving: &solidcraft_kernel::Body,
+    b: &solidcraft_kernel::Body,
+) -> std::result::Result<bool, String> {
+    let size = moving.size().min(b.size()).max(1.0);
+    for a in parts {
+        let shared = shared_solid(a, b, 1e-9 * size.det_powi(3))?;
+        if shared.is_some_and(|m| cad_geom::mass::mean_thickness(m.volume, m.area) > 1e-7 * size) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The volume (mm³) `a` and `b` share; one the kernel could not check counts only above `floor`.
 pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, floor: f64) -> std::result::Result<f64, String> {
+    Ok(shared_solid(a, b, floor)?.map_or(0.0, |m| m.volume))
+}
+
+/// The solid `a` and `b` share, measured, as [`shared_volume`]: `None` when they share none.
+fn shared_solid(
+    a: &solidcraft_kernel::Body,
+    b: &solidcraft_kernel::Body,
+    floor: f64,
+) -> std::result::Result<Option<solidcraft_kernel::MassMeasure>, String> {
     match super::interference::measure_overlap(
         a,
         b,
@@ -1122,8 +1150,8 @@ pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::
         true,
         || false,
     ) {
-        super::interference::OverlapOutcome::Empty => Ok(0.0),
-        super::interference::OverlapOutcome::Measured(m) => Ok(m.volume),
+        super::interference::OverlapOutcome::Empty => Ok(None),
+        super::interference::OverlapOutcome::Measured(m) => Ok(Some(m)),
         super::interference::OverlapOutcome::Unchecked { reason, .. } => Err(reason),
     }
 }
@@ -1132,7 +1160,7 @@ pub(super) fn shared_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::
 /// exact minimum, as Measure takes it between two whole bodies. It is the distance between the
 /// bodies unless one holds the other, which [`shares_volume`] tells. `Err`: it could not be
 /// measured, with why.
-fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
+pub(super) fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
     let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
     match solidcraft_kernel::faces_closest(a, &faces, b, &to) {
         Ok(Some(d)) => Ok(d.distance),

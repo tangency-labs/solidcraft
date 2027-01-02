@@ -665,6 +665,21 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
     Some(high.min(length) - low.max(0.0))
 }
 
+/// How far straight moves made one after the other lead in all.
+#[must_use]
+pub fn moves_total(moves: &[Vec3]) -> Vec3 {
+    moves.iter().fold(Vec3::ZERO, |sum, by| sum + *by)
+}
+
+/// Straight moves made one after the other from `start`: where each begins, and the move.
+pub fn moves_in_turn(start: Vec3, moves: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    moves.iter().scan(start, |at, by| {
+        let from = *at;
+        *at = from + *by;
+        Some((from, *by))
+    })
+}
+
 /// How many times as fast as `before` a curve goes on at `after`, its velocities either side of a
 /// joint. `None` where it stands still on a side, or turns there by more than the angle whose
 /// cosine is `least_cos`.
@@ -687,6 +702,19 @@ pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moves_in_turn_begin_where_the_one_before_ends() {
+        let moves = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, -1.0)];
+        let start = Vec3::new(1.0, 2.0, 0.0);
+        let legs: Vec<_> = moves_in_turn(start, &moves).collect();
+        assert_eq!(
+            legs,
+            [(start, moves[0]), (Vec3::new(1.0, 2.0, 5.0), moves[1])]
+        );
+        assert_eq!(moves_total(&moves), Vec3::new(3.0, 0.0, 4.0));
+        assert_eq!(moves_total(&[]), Vec3::ZERO);
+    }
 
     #[test]
     fn a_joint_has_a_speed_ratio_where_the_curve_runs_straight_on() {

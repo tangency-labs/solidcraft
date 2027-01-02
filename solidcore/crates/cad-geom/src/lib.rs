@@ -221,6 +221,7 @@ mod space_section_tests;
 pub mod split_curve;
 pub mod spread;
 pub mod spread_sum;
+pub mod standing;
 pub mod stepped_lines;
 pub mod stock_surf;
 pub mod strip;
