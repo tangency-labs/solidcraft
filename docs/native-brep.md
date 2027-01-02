@@ -260,6 +260,16 @@ by lifting it. On a spline face, a straight (u, v) line is taken where it lifts
 onto the edge within the tolerance. Anything else, and an exact one that misses,
 is refused (`Failed`, "no exact pcurve"): nothing is fitted.
 
+One of SMLib's own trims is laid again. SMLib makes a face's loop close in
+(u, v). Where a cut's new straight edge ends on an imported edge that lies off
+the flat face, its trim is therefore carried on to that edge's trim, past the new
+edge's own end, and no longer lifts onto its edge at the same parameter. In a
+body made by an operation such a trim is drawn from its edge's line
+(`line_trims` in `solidcraft-kernel-solidcore`) where it is off the edge by more
+than the edge's tolerance and the vertex there covers both ends. The loop is then
+open in (u, v) at that vertex, by no more than the vertex covers, as it is where
+SMLib draws the trim afresh from a record.
+
 ## Validation and trust
 
 `Brep::validate` checks structure and resources without a kernel. It caps 1,024

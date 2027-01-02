@@ -1,0 +1,1 @@
+boolean: where a cut, join or intersection leaves a straight edge that ends on an imported edge lying off its face, that edge's trim ends where the edge does (#46356)
