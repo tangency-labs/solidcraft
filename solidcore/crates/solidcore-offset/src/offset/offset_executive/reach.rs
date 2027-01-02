@@ -1953,7 +1953,7 @@ fn sections_run_out(
             .image(start)?
             .map(|moved| [start, along, moved - start, plane.normal]))
     };
-    let mut middle = Vec::with_capacity(SMOOTH_AT.len());
+    let mut middle = Vec::new();
     for t in SMOOTH_AT {
         let Some(found) = on_edge(t)? else {
             return Ok(None);
