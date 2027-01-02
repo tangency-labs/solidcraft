@@ -160,16 +160,24 @@ impl SideByHand {
                 let mut out = WeldSide { kind, ..own.clone() };
                 // (what the sign now there cannot carry is not kept from the weld's)
                 if out.validate().is_err() {
-                    (out.size, out.gap_mm, out.angle_deg, out.fillet) = (None, None, None, None);
+                    (out.size, out.gap_mm, out.angle_deg, out.fillet, out.groove_depth_mm) = (None, None, None, None, None);
                 }
                 if out.validate().is_err() {
                     (out.length_mm, out.intermittent) = (None, None);
                 }
                 out
             }
-            (Some(Some(kind)), None) => {
-                WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
-            }
+            (Some(Some(kind)), None) => WeldSide {
+                kind,
+                size: None,
+                length_mm: None,
+                intermittent: None,
+                contour: None,
+                gap_mm: None,
+                angle_deg: None,
+                fillet: None,
+                groove_depth_mm: None,
+            },
             (None | Some(None), _) => {
                 let rest = Self { sign: None, ..self.clone() };
                 return if rest.is_empty() { Ok(None) } else { Err(Invalid("a value is set on a side that has no sign")) };

@@ -3684,7 +3684,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.flush_deferred_edits_checked()?;
             let before = s.model.state_before(id);
-            let mut names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
+            let mut names = solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
             // A point sent as it was saved means the pick's own edge while that edge is there, as
             // for the window (#31498): another edge may lie at the point by now.
             if let FeatureKind::SheetFlange { body: was, .. } = &f.kind
@@ -3712,8 +3712,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.model.state_before(id);
         let old = super::features::flange_stays_on_sheet(s, &st, &f, &nf).then_some(&f);
         let open = super::features::flange_open_picks(&st, old, a, &nf.edge_names);
-        if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
+        let from = super::features::flange_setback_from(&st, old, a, &nf.edge_names);
+        if let FeatureKind::SheetFlange { open_picks, setback_from, .. } = &mut nf.kind {
             *open_picks = open;
+            *setback_from = from;
         }
     }
     // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
@@ -3890,6 +3892,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         nf.keep_pattern_names_with_sources(old);
     }
+    // An Unstitch given names, or of another body, names its pieces anew.
+    if set.get("body_names").is_some() || nf.kind != f.kind {
+        nf.pieces_by_face.clear();
+    }
     // Names the edit gives are those of the picks it gives.
     if f.names_by_pick && set.get("body_names").is_none() && !nf.keeps_places_of_picks(&f) {
         s.flush_deferred_edits();
@@ -3920,6 +3926,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits_checked()?;
             let before = s.model.state_before(id);
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
+            super::face::keep_names_sent_again(&before, &f, &mut nf);
+            super::face::name_on_picked_bodies(&before, &nf.kind, None, &mut nf.face_names);
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
@@ -6248,7 +6256,7 @@ pub(super) fn matching_input_names(s: &Session, old: &Feature, new: &Feature) ->
         let mut resolved = match &f.kind {
             FeatureKind::SheetFlange { edges, body, .. } if f.edge_names.is_empty() => {
                 let points: Vec<_> = edges.iter().map(|e| e.point.0).collect();
-                return solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
+                return solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state_before(old.id), body, f.component, &points);
             }
             FeatureKind::Hole { references, position, .. } if missing(references) => {
                 let points: Vec<_> = references.iter().map(|reference| reference.edge.0).collect();
@@ -8634,6 +8642,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         {
             slot.keep_pattern_names_with_sources(old_bodies);
         }
+        if names_given || old.kind != slot.kind {
+            slot.pieces_by_face.clear();
+        }
         if matches!(by_profile, NamesByProfile::Move { .. }) {
             // The names are those of the bodies there are, one after another.
             slot.names_by_pick = false;
@@ -8771,8 +8782,9 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         && !s.keep_failed_features
     {
         // A blend's only build is this one: its failure is the constructor's, with its code.
-        // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
-        return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
+        // Preserve `unretried` for any feature so a live preview can retry certified (#29568), and
+        // `size_unsearched` so that it can search at rest.
+        return Err(if blend || res.unretried || res.size_unsearched { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
     // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
     // edit are kept as they are.

@@ -354,6 +354,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             .filter(|v| !v.trim().is_empty())
             .collect(),
         D::Move { x, y, z, .. } => vec![x, y, z],
+        D::CheckBody(c) => vec![&mut c.tiny],
         D::CapturePosition(c) => {
             let mut values = Vec::new();
             for m in &mut c.moves {
@@ -379,6 +380,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 cb_depth,
                 cs_diameter,
                 &mut opts.head_clearance,
+                &mut opts.min_wall,
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,

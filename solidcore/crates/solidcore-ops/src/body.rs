@@ -1760,8 +1760,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
-/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes, its "Certify geometry" and the memos
+/// of its own it may be on ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1796,7 +1796,9 @@ pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Opt
 }
 
 /// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
-/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+/// `fixes` and "Certify geometry" `certify`, and on this thread's memos where it has its own
+/// ([`crate::session::with_memos_of_its_own`]): `stop` counts the judge's polls too. `None` where
+/// it cannot say or its thread panicked.
 fn judged_apart(
     copy: Body,
     judge: FinishJudge,
@@ -1805,6 +1807,7 @@ fn judged_apart(
     certify: bool,
 ) -> Option<bool> {
     let fuel = crate::fuel::current();
+    let own_memos = crate::session::memos_of_its_own();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
@@ -1813,7 +1816,9 @@ fn judged_apart(
                 let run = || {
                     crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
-                            crate::fuel::within(fuel, || (judge.0)(copy))
+                            crate::session::with_own_memos(own_memos, || {
+                                crate::fuel::within(fuel, || (judge.0)(copy))
+                            })
                         })
                     })
                 };

@@ -220,7 +220,8 @@ use crate::weld_edge::{
     EDGE_MELT, EdgeAsked, EdgeCorner, EdgeCorners, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as, proposed_height,
 };
 use crate::weld_fillet::{
-    FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection, fillet_weld, openings,
+    ANGLE_UNDER_EDITIONS, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, OutsideCorner, OutsideCorners, Row as LengthRow, RowSection,
+    fillet_weld, openings,
 };
 
 /// A fillet's corner as saved (`corners`): mitred, else wrapped (rounded is wrapped on a fillet,
@@ -1157,12 +1158,18 @@ impl std::fmt::Display for WeldNotice {
                     };
                     write!(f, "joint {joint}: {whose} meets the part at {degrees:.1}° at its toe, under the {least:.0}° {source} asks for")
                 }
-                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, .. } => write!(
-                    f,
-                    "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
-                     the bead builds on the real faces all the same",
-                    band[0], band[1]
-                ),
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, .. } => {
+                    write!(
+                        f,
+                        "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                         the bead builds on the real faces all the same",
+                        band[0], band[1]
+                    )?;
+                    if *degrees < band[0] {
+                        write!(f, ". {ANGLE_UNDER_EDITIONS}")?;
+                    }
+                    Ok(())
+                }
                 FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, .. } => write!(
                     f,
                     "the faces of joint {joint} meet at {degrees:.1}°, outside the {:.0} to {:.0}° {source} recommends for a T welded \
@@ -6435,6 +6442,12 @@ fn hollow_foot(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
     })
 }
 
+/// Whether every one of `joints` runs round the opening in the foot of the part that stands on them, inside its hollow. Not beside a web in
+/// a box section or under a roof: its room is shut in as well ([`enclosed`]), but by the part that it stands on.
+fn in_own_hollow(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
+    enclosed(joints, parts) && joints.iter().all(|pick| foot_loop(pick, parts).is_some_and(|foot| foot.opening))
+}
+
 /// Whether joints that run all around have another side ([`far_pick`] of each): behind a ring always, for
 /// that is another ring; else the hollow of a tube or a box section, the outside where the joints
 /// picked lie in the hollow themselves, or a closed run of its own (a nozzle's inside its vessel).
@@ -6642,8 +6655,9 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
 
 /// Whether a fillet all around its joints takes the corner behind the standing part as well:
 /// every joint picked has one ([`far_pick`]), none of them is picked already (a web picked on
-/// both sides, a block picked all the way round), and none lies inside a part (behind a tube's
-/// wall, where a weld round the outside does not go).
+/// both sides, a block picked all the way round), none lies inside a part (behind a tube's
+/// wall, where a weld round the outside does not go), and the picked ones do not lie in the standing part's
+/// own hollow ([`in_own_hollow`]: a weld round the inside does not go outside).
 fn far_side_is_free(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let Ok(line) = picked(s, "line", parts) else { return false };
     let (picks, _) = fillet_joints(&line, parts);
@@ -6660,6 +6674,7 @@ fn far_side_is_free(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
     let by_itself = s.side == "other" && has_inside(&picks, parts);
     !picks.is_empty()
         && !by_itself
+        && !in_own_hollow(&picks, parts)
         && picks.iter().all(|pick| {
             let Some(far) = behind_standing(pick, parts) else { return false };
             let Some((pair, on)) = joint_faces(&far, parts) else { return false };
