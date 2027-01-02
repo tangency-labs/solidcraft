@@ -181,6 +181,15 @@ exact face history.
 An edge name is found as the edge between the two faces it names, each found as above: when
 exactly one edge runs between them it is that edge, even after a split of one of its faces.
 
+A Fillet or Chamfer on a piece numbered by where it lies (`F1:+z#2`) also keeps how many such pieces
+there were at the pick (`edge_numbers`, `crates/doc/src/edge_numbers.rs`). When an earlier cut leaves
+one more or one less, the numbers after it shift. While the body still fills the box it had at the
+pick, the picked point says which piece is meant, and the blend then also keeps the number that piece
+has among the pieces there are now. After a size change, when names decide, it goes by the number for
+the pieces there are. The saved name and point don't change. Nothing is kept where there are as many
+pieces as at the pick but the point lies on another one: the pieces moved, and the blend warns that
+its name and its place disagree, as it does in a design saved after such a change without the count.
+
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,

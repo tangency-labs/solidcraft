@@ -57,6 +57,8 @@ pub mod drafting_profile;
 pub mod drawing;
 pub mod drawing_view;
 mod driven_own;
+mod edge_numbers;
+pub use edge_numbers::{EdgeNumbers, NumberedAmong, edge_numbers_to_keep, may_number_edges};
 pub mod emissive;
 pub mod end_cap;
 pub mod end_plate;

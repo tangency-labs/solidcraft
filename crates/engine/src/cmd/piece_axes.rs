@@ -62,6 +62,18 @@ impl Session {
         found
     }
 
+    /// The numbers still to keep for the edges of each Fillet and Chamfer that was built (#45115).
+    pub(crate) fn edge_numbers_to_keep(&self) -> Vec<(u64, Vec<solidcraft_doc::EdgeNumbers>)> {
+        let mut found = Vec::new();
+        for f in self.doc.features.iter().filter(|f| solidcraft_doc::may_number_edges(f)) {
+            if self.model.result(f.id).is_none_or(|r| r.error.is_some() || r.skipped || r.stale || r.is_unkept()) {
+                continue;
+            }
+            found.extend(solidcraft_doc::edge_numbers_to_keep(&self.doc, &self.model.state_before(f.id), f).map(|numbers| (f.id, numbers)));
+        }
+        found
+    }
+
     /// How the faces named `pieces` are counted, for each feature that may have numbered them and does
     /// not keep it yet. `None` when there are no such faces or no direction to read from them.
     fn piece_axis(&self, pieces: &str) -> Option<Vec<(u64, PieceAxis)>> {

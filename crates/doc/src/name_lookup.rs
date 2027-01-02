@@ -2262,7 +2262,7 @@ fn holds_pick(b: &ModelBody, i: usize, near: Vec3) -> bool {
 /// in the body's edge order. A point at an end of the edge is on the edges that meet there as
 /// well, so it names none. `None` too for a mesh body, a point that is not finite, or a point a
 /// pick's reach from every edge but a periodic face's seam or a pole.
-fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
+pub(crate) fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
     let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
     (d <= pick_reach(b) && clear_of_ends(b, i, near)).then_some(i)
 }
