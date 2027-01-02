@@ -497,7 +497,8 @@ pub fn read_solid_with_beside(ex: &Exchange, item: u64, context: units::Context,
 /// hands it to its caller, which runs it on a thread it may start, under its own stop.
 pub trait Beside: Sync {
     /// Runs `here` on the calling thread and `there` together with it, returning once both are
-    /// done (where `there` cannot be run together, after `here`).
+    /// done (where `there` cannot be run together, after `here` or not at all: it only works
+    /// ahead).
     fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send));
 
     /// Runs `work` for each of `0..count`, together where it can, returning once all are done.

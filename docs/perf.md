@@ -230,9 +230,10 @@ and the check and the heal no longer work out the same answer twice:
   its own.
 
 Nothing is worked out on the kernel's workers where the stop counts its polls (they would count
-in another order), with one core, or on one of those workers. The read and the heals beside the
-checks share their work out only for a file's one solid: the solids of a file of several already
-share the workers. The import's answer is the same at any number of threads.
+in another order), with one core, or on one of those workers. The heals beside the checks share
+their work out only for a file's one solid: the solids of a file of several already share the
+workers. There the read of a large solid takes only the cores that the other solids leave free
+(#45878). The import's answer is the same at any number of threads.
 
 Tests:
 
