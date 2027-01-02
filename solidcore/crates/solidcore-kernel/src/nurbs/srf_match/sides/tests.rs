@@ -192,6 +192,14 @@ const LIMITS: SidesLimits = SidesLimits {
 };
 
 fn run(s: &Surface, n: &[Neighbour]) -> std::result::Result<SidesMatched, SidesRefused> {
+    run_to(s, n, &LIMITS)
+}
+
+fn run_to(
+    s: &Surface,
+    n: &[Neighbour],
+    limits: &SidesLimits,
+) -> std::result::Result<SidesMatched, SidesRefused> {
     let partials: Vec<_> = n
         .iter()
         .map(|n| move |p: Vec3, _: Vec3, _: Vec3| Some((n.shape.partials)(p)))
@@ -207,7 +215,7 @@ fn run(s: &Surface, n: &[Neighbour]) -> std::result::Result<SidesMatched, SidesR
             carried: n.carried.clone(),
         })
         .collect();
-    match_sides(s, &asks, &LIMITS).unwrap()
+    match_sides(s, &asks, limits).unwrap()
 }
 
 /// The clamped surface of degree `p` both ways on `spans` even spans, its control point (i, j) at
@@ -553,6 +561,38 @@ fn four_sides_on_a_cylinder_and_on_a_sphere_hold() {
             assert_contact(&made, &n, 1e-5);
             let (rows, cols, _) = size_of(&made.surface);
             assert!(rows < 40 && cols < 40, "{name}: {rows} x {cols}");
+        }
+    }
+}
+
+/// The miss on a round neighbour goes on falling as the spans are halved: limits 10 000 times
+/// tighter are reached too, a gap of 1e-9 and an angle of 8.7e-8 on a patch 30 wide. The surface then
+/// leaves the neighbour by what that angle makes over the depth the contact is read at, under 1e-6.
+#[test]
+fn round_neighbours_are_met_as_closely_as_asked() {
+    let patch = net(1, 1, [-15.0, 15.0, -15.0, 15.0], |x, y| {
+        Vec3::new(x, y, 1.0)
+    });
+    let tight = SidesLimits {
+        gap: LIMITS.gap * 1e-4,
+        angle: LIMITS.angle * 1e-4,
+        curvature: LIMITS.curvature * 1e-4,
+        change: LIMITS.change * 1e-4,
+        ..LIMITS
+    };
+    for order in [1, 2] {
+        for (name, n) in [
+            (
+                "cylinder",
+                round(0.3, order, &cylinder(50.0), on_cylinder(50.0)),
+            ),
+            ("sphere", round(0.3, order, &sphere(50.0), on_sphere(50.0))),
+        ] {
+            let made = run_to(&patch, &n, &tight).unwrap();
+            for s in &made.seams {
+                assert_eq!(s.held(order, &tight), Some(order), "{name} {order}: {s:?}");
+            }
+            assert_contact(&made, &n, 1e-6);
         }
     }
 }

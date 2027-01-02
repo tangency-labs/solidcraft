@@ -1145,6 +1145,26 @@ pub fn match_surface(
     refused("match surface")
 }
 
+/// One side of a face a match moves with others: the body whose edges are picked, points on them, and
+/// the order the side holds there, G0 to G3.
+pub struct SideTarget<'a> {
+    /// The body whose edges are picked.
+    pub target: &'a Body,
+    /// Points on those edges.
+    pub pick: &'a [Vec3],
+    /// The order of contact, G0 to G3.
+    pub order: solidcraft_kernel_api::Continuity,
+}
+
+/// One to four sides of a face of `_body` matched together, each to its own target. Its history is
+/// over the body and the targets, in order.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn match_sides(_body: &Body, _faces: &[Vec3], _sides: &[SideTarget<'_>]) -> Result<(Body, Option<String>)> {
+    refused("match surface")
+}
+
 /// Create a reduced copy using SolidCore's checked connectivity, without import-time welding.
 /// Exact repeated facets are removed before simplification; closed results repaired by duplicate
 /// removal use the outward-winding convention. Returns the mesh and its achieved triangle count;
