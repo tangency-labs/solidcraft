@@ -475,7 +475,7 @@ pub(in crate::cmd) fn body_names_from(s: &Session, at: usize) -> std::collection
 
 /// The names `f` stores for the bodies it makes. A Frame Member keeps the names its lines' bodies
 /// are given with the feature's own settings.
-fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
+pub(in crate::cmd) fn stored_body_names(f: &solidcraft_doc::Feature) -> impl Iterator<Item = &String> {
     let members = match &f.kind {
         FeatureKind::FrameMember { names, .. } => Some(names.values().filter(|n| !n.is_empty())),
         _ => None,
@@ -735,6 +735,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][1] = t.y;
         shift[3][2] = t.z;
     }
+    // Whether the copies are placed elsewhere in the design, and not just in another component's frame.
+    let elsewhere = shift.iter().zip(&solidcraft_doc::IDENTITY).any(|(row, own)| row.iter().zip(own).any(|(v, o)| (v - o).abs() > 1e-12));
     let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
     let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
         feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
@@ -1050,6 +1052,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             dropped = super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift, held)?;
         }
+        if elsewhere || scaled.is_some() || plane_translation.is_some() {
+            // Placed elsewhere, a plane on a scan cannot follow the scan where it is.
+            doc.fix_scan_points(f.component, &mut kind);
+        }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
             if let FeatureKind::Sketch { plane, sketch } = &mut kind {
@@ -1108,6 +1114,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let id = doc.add_feature_in(kind, Some(&name), comp)?;
         if let Some(nf) = doc.feature_mut(id) {
             nf.body_names = copied_names;
+            nf.scan_mesh_source = f.scan_mesh_source.clone();
+            // The names are copied slot by slot, a lost pick's too (#42077).
+            nf.names_by_pick = f.names_by_pick;
             nf.plain_face_names = f.plain_face_names && !face_names.is_empty();
             nf.piece_face_names = f.piece_face_names && !face_names.is_empty();
             nf.face_names = face_names;
@@ -1172,6 +1181,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.kept_names = kept_names;
             nf.split_names = split.iter().map(|(name, _)| name.clone()).collect();
             nf.touching = f.touching;
+            nf.material.clone_from(&f.material);
             nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
                 parameters.insert(old.clone(), new.clone());
@@ -1248,6 +1258,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
+    }
+    // A material renamed or deleted since the copy comes back with the frame that was copied with it.
+    if let Some(copied) = s.clipboard_doc.clone() {
+        let missing = |f: &solidcraft_doc::Feature| f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| s.doc.material_name(m).is_none());
+        let steps: Vec<u64> = made.iter().map(|m| m.id).filter(|id| s.doc.feature(*id).is_some_and(missing)).collect();
+        super::component_clone::bring_materials(s, &copied, &[], &steps)?;
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);

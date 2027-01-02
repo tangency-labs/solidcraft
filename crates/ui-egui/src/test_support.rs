@@ -104,6 +104,25 @@ pub(crate) fn sample_app() -> SolveApp {
     app_with_script(solidcraft_engine::sample::script())
 }
 
+/// The commands after which the sample's Fillet1 fails, and nothing else of it, whatever fillets the
+/// kernel can make: its radius is a formula, 6 mm as before at the sample's width, that divides by
+/// zero at 5 mm. The formula's long name is in the error, so that it takes more than one line.
+pub(crate) fn failing_fillet() -> Vec<(String, Value)> {
+    let radius = "corner_radius_with_no_value_once_the_plate_is_only_5_mm_wide";
+    vec![
+        ("parameters.change".into(), json!({"name": radius, "expression": "6 mm * (75 mm / (width - 5 mm))"})),
+        ("timeline.edit".into(), json!({"feature": "Fillet1", "set": {"radius": radius}})),
+        ("parameters.change".into(), json!({"name": "width", "expression": "5 mm"})),
+    ]
+}
+
+/// The sample with Fillet1 failing ([`failing_fillet`]).
+pub(crate) fn failing_sample() -> SolveApp {
+    let mut app = sample_app();
+    run_all(&mut app, failing_fillet());
+    app
+}
+
 pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     for (id, params) in commands {
         app.run(&id, params).unwrap();

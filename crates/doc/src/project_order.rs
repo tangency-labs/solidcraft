@@ -19,25 +19,31 @@ pub(super) fn join_tolerance(mesh: &Mesh) -> f64 {
 }
 
 /// Boundary of the picked face as drawn: a closed surface cut into pieces (a cylinder or a
-/// round's torus in halves) projects as the whole patch, since its seams are hidden.
-pub(super) fn face_edges(mesh: &Mesh, face: u32, plane: &Plane) -> Result<Vec<usize>> {
+/// round's torus in halves) projects as the whole patch, since its seams are hidden. `slit`: see
+/// [`boundary_edges`].
+pub(super) fn face_edges(mesh: &Mesh, face: u32, plane: &Plane, slit: &dyn Fn(usize) -> bool) -> Result<Vec<usize>> {
     let patch = mesh.surface_patch(face as usize);
     if patch.len() > 1 {
-        return family_edges(mesh, &patch.into_iter().collect(), plane);
+        return family_edges(mesh, &patch.into_iter().collect(), plane, slit);
     }
     let edges = mesh.face_edges(face).into_iter().filter(|e| !mesh.seams.get(*e).copied().unwrap_or(false)).collect();
-    boundary_edges(mesh, edges, &[face as usize].into_iter().collect(), plane)
+    boundary_edges(mesh, edges, &[face as usize].into_iter().collect(), plane, slit)
 }
 
 /// Full boundary of an explicitly selected analytic planar piece. Display seams
 /// hide subdivisions for picking, but cannot remove a raw piece's closing edge.
-pub(super) fn raw_face_edges(mesh: &Mesh, face: u32, plane: &Plane) -> Result<Vec<usize>> {
-    boundary_edges(mesh, mesh.face_edges(face), &[face as usize].into_iter().collect(), plane)
+pub(super) fn raw_face_edges(mesh: &Mesh, face: u32, plane: &Plane, slit: &dyn Fn(usize) -> bool) -> Result<Vec<usize>> {
+    boundary_edges(mesh, mesh.face_edges(face), &[face as usize].into_iter().collect(), plane, slit)
 }
 
 /// Exterior of an exact current face family. Shared topological edges are internal;
 /// geometric proximity never merges distinct edges or chooses a different face.
-pub(super) fn family_edges(mesh: &Mesh, selected: &std::collections::BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
+pub(super) fn family_edges(
+    mesh: &Mesh,
+    selected: &std::collections::BTreeSet<usize>,
+    plane: &Plane,
+    slit: &dyn Fn(usize) -> bool,
+) -> Result<Vec<usize>> {
     let mut edges = Vec::new();
     for (index, faces) in mesh.edge_faces.iter().enumerate() {
         let count = faces.iter().filter(|face| selected.contains(&(**face as usize))).count();
@@ -51,13 +57,19 @@ pub(super) fn family_edges(mesh: &Mesh, selected: &std::collections::BTreeSet<us
             edges.push(index);
         }
     }
-    boundary_edges(mesh, edges, selected, plane)
+    boundary_edges(mesh, edges, selected, plane, slit)
 }
 
 /// `faces`: the faces the edges bound. Where boundaries touch at a vertex (a pinch: an even number of
 /// boundary edge ends meet there), the walk stays on the face it came along, or else takes the first
 /// edge in geometric order; either way every loop closes. An odd number is a real branch.
-fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
+///
+/// `slit`: whether an edge has one face on both its sides, as the line where a hole behind a flat
+/// face just touches it. Such an edge bounds nothing and is left out: where it ends on the real
+/// boundary it would read as a branch (#24939). `mesh` alone cannot tell it from the open edge of a
+/// sheet, since it lists a face once per edge.
+fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, plane: &Plane, slit: &dyn Fn(usize) -> bool) -> Result<Vec<usize>> {
+    edges.retain(|e| !(mesh.edge_faces.get(*e).is_some_and(|faces| faces.len() == 1) && slit(*e)));
     let bounds = mesh.bounds();
     let origin = bounds.min;
     let local_origin = plane.to_local(origin);
@@ -189,6 +201,42 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// [`super::face_edges`] of a face without slits.
+    fn face_edges(mesh: &Mesh, face: u32, plane: &Plane) -> Result<Vec<usize>> {
+        super::face_edges(mesh, face, plane, &|_| false)
+    }
+
+    /// [`super::family_edges`] of faces without slits.
+    fn family_edges(mesh: &Mesh, selected: &BTreeSet<usize>, plane: &Plane) -> Result<Vec<usize>> {
+        super::family_edges(mesh, selected, plane, &|_| false)
+    }
+
+    /// An edge with the face on both its sides bounds nothing, whether it ends on the boundary or
+    /// inside the face, and the boundary is the same without it. A lone edge that the body does not
+    /// have on both sides is still a branch.
+    #[test]
+    fn an_edge_with_the_face_on_both_sides_is_no_part_of_its_boundary() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.);
+        let mut mesh = Mesh::default();
+        for (a, b) in [(v(0., 0.), v(4., 0.)), (v(4., 0.), v(4., 2.)), (v(4., 2.), v(2., 2.)), (v(2., 2.), v(0., 2.)), (v(0., 2.), v(0., 0.))] {
+            mesh.positions.push(a);
+            mesh.edges.push(vec![a, b]);
+            mesh.edge_faces.push(vec![0]);
+        }
+        let boundary = face_edges(&mesh, 0, &Plane::XY).unwrap();
+        assert_eq!(boundary.len(), 5);
+        for (a, b) in [(v(2., 2.), v(2., 1.)), (v(1., 1.), v(1., 0.5))] {
+            let mut slit = mesh.clone();
+            slit.edges.push(vec![a, b]);
+            slit.edge_faces.push(vec![0]);
+            assert!(face_edges(&slit, 0, &Plane::XY).is_err());
+            let is_slit = |e: usize| e == 5;
+            assert_eq!(super::face_edges(&slit, 0, &Plane::XY, &is_slit).unwrap(), boundary);
+            assert_eq!(super::raw_face_edges(&slit, 0, &Plane::XY, &is_slit).unwrap(), boundary);
+            assert_eq!(super::family_edges(&slit, &[0].into_iter().collect(), &Plane::XY, &is_slit).unwrap(), boundary);
+        }
+    }
 
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too
     /// few, zero or not numbers fall back to each triangle's own normal, and so do normals

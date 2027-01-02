@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -4620,6 +4621,8 @@ fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
 /// printed them in English): a section of a 1:1 front view, on a sheet that also holds a 1:2 pictorial
 /// view, so its label gives its scale (`A-A` over `比例 1:1`), and the part template's title block
 /// Scale label and note: the three words the report found in English. None of them is left in English.
+/// A row is as many pieces as it takes fonts to print, so each cell's are put together first (#44848).
+/// The same check finds an English drawing's words, and each piece that isn't printed.
 #[test]
 fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     crate::paper_words::install_test_catalogs();
@@ -4632,28 +4635,62 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
     assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
 
-    // Built, not extracted: that waits for the font the Chinese words fall back to.
-    let drawing = s.drawing("test").unwrap().clone();
-    let scene = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap().scene;
-    let words: Vec<String> = scene
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None })
-        .collect();
-    for english in ["SCALE", "Scale", "Unless stated"] {
-        assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
-    }
     let inspected = run(&mut s, "drawing.inspect", json!({}));
     let cells = inspected["sheets"][0]["title_block_cells"].as_array().unwrap();
     let note = cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap();
     assert!(note["text"].as_str().unwrap().starts_with("除非另有说明"), "{note}");
+    let whole = without_spaces(note["text"].as_str().unwrap());
+    let chinese = words_by_cell(&s);
+    for (cell, words) in &chinese {
+        let words = without_spaces(&words.concat());
+        assert!(!["SCALE", "Scale", "Unlessstated"].iter().any(|english| words.contains(english)), "{cell} in English: {words}");
+    }
     if note["notes"].to_string().contains("refused") {
         // No font on this computer has the script: the words are left off the paper.
         return;
     }
-    assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
-    assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
+    // The cells that lack a Chinese word they should print.
+    let lacking = |printed: &BTreeMap<String, Vec<String>>| -> Vec<&str> {
+        let lacks = |(cell, words): &(&'static str, &str)| !without_spaces(&printed[*cell].concat()).contains(words);
+        [("scale", "比例"), ("general_tolerances", whole.as_str())].into_iter().filter(lacks).map(|(cell, _)| cell).collect()
+    };
+    assert_eq!(lacking(&chinese), [""; 0], "{chinese:?}");
+    for cell in ["scale", "general_tolerances"] {
+        for piece in (0..chinese[cell].len()).filter(|at| !chinese[cell][*at].is_ascii()) {
+            let mut fewer = chinese.clone();
+            let lost = fewer.get_mut(cell).unwrap().remove(piece);
+            assert_eq!(lacking(&fewer), [cell], "without {lost:?}");
+        }
+    }
+    run(&mut s, "drawing.set", json!({"language": "en"}));
+    let english = words_by_cell(&s);
+    assert_eq!(lacking(&english), ["scale", "general_tolerances"], "{english:?}");
+}
+
+/// The words on the first sheet, by the title block cell they stand in: a cell's pieces, in the order
+/// they are read. Those outside the block, a view's label among them, are under "".
+fn words_by_cell(s: &Session) -> BTreeMap<String, Vec<String>> {
+    use solidcraft_geom::paper::Item;
+    let d = s.drawing("test").unwrap().clone();
+    let block = d.sheets[0].title_block.as_ref().unwrap();
+    let placed = d.sheets[0].title_block_layout().unwrap().unwrap();
+    // Built, not extracted: that waits for the font the Chinese words fall back to.
+    let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+    let mut words = BTreeMap::<String, Vec<String>>::new();
+    for item in scene.groups.iter().flat_map(|group| &group.items) {
+        let Item::Text(run) = item else { continue };
+        let holds = |at: &solidcraft_geom::title_block::CellLayout| {
+            (at.rect.min.x..at.rect.max.x).contains(&run.origin.x) && (at.rect.min.y..at.rect.max.y).contains(&run.origin.y)
+        };
+        let cell = block.cells.iter().zip(&placed.cells).find(|(_, at)| holds(at));
+        words.entry(cell.map_or_else(String::new, |(cell, _)| cell.name.clone())).or_default().push(run.text.clone());
+    }
+    words
+}
+
+/// `text` without its spaces: a row of a text ends at one that isn't printed.
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
@@ -4815,7 +4852,7 @@ fn section_of(
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
 /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
-/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
+/// an unsupported aligned section it has no layout and cannot be dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -4872,7 +4909,7 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
+    // Shading without edges leaves no outline to carry the dimension extension lines.
     let aligned = section_of(
         &mut s,
         front,
@@ -4881,21 +4918,31 @@ fn a_section_view_inspects_copies_and_draws() {
         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
-    for undrawn in [cut, aligned] {
-        s.edit_drawing(EDIT, |d| {
-            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
-            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
-            Ok(())
-        })
-        .unwrap();
-        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
-        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
-        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
-        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
-        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    let mut expected = read["layout"].clone();
+    assert_eq!(expected["extension_lines"], json!([]));
+    expected["extension_lines"] = json!([[[100.0, 36.0], [100.0, 39.25]], [[200.0, 36.0], [200.0, 39.25]]]);
+    assert_eq!(shaded["layout"], expected);
+    // Restoring the edges covers both extensions again. No other part of the layout moves.
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible"] {
+        edit_view(&mut s, cut, json!({"visual_style": style}));
+        let edged = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+        assert_eq!(edged["layout"], read["layout"], "{style}");
     }
+    // An unsupported aligned section still has no layout.
+    s.edit_drawing(EDIT, |d| {
+        let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+        Arc::make_mut(&mut d.dimensions[at]).view = aligned;
+        Ok(())
+    })
+    .unwrap();
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
 }
 
 /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
@@ -5011,6 +5058,64 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+}
+
+/// A section showing only the cut faces leaves the mesh out. It explains that
+/// omission without warning that the mesh is visible on the sheet.
+#[test]
+fn a_cut_only_section_does_not_report_an_omitted_mesh_as_shown_uncut() {
+    for only in ["removed", "revolved"] {
+        let mut s = block();
+        with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "uncut-faces-only");
+        let (mut s, [front, ..]) = three_views_of(s);
+        let line = cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "right");
+        let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        let drawing = s.drawing("test").unwrap();
+        let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+        let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+        assert_eq!(view.status, crate::drawing_scene::Status::Drawn);
+        assert_eq!(view.why.as_deref(), Some("1 mesh body is left out: a mesh has no faces to cut"));
+        assert!(view.uncut_bodies.is_none());
+    }
+}
+
+/// A detail round the cut block leaves out the uncut mesh above it. A detail
+/// around the mesh corner keeps the warning, counting the two edges only once.
+#[test]
+fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    use solidcraft_geom::PlaneGeom;
+    let mut s = block();
+    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
+    let mut detail = |corner: Vec3, x: f64| {
+        let centre = basis.to_local(corner);
+        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
+        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
+        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
+    };
+    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
+    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
+    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
+    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
+    let parent = view(cut).uncut_bodies.as_deref().unwrap();
+    assert_eq!(parent.count, 1);
+    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
+    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.
@@ -5025,10 +5130,9 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
 
-/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
-/// draws its other views.
+/// A saved aligned section is still refused alongside a drawable shaded full section.
 #[test]
-fn other_sections_and_shaded_ones_wait() {
+fn a_shaded_section_draws_beside_an_aligned_section() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
     let (mut s, [front, ..]) = three_views();
     let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
@@ -5038,7 +5142,7 @@ fn other_sections_and_shaded_ones_wait() {
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
     assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
-    assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
+    assert_eq!(state(full)["status"], json!("drawn"), "{scene}");
     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
 }
 
@@ -5263,13 +5367,13 @@ fn flat_size(s: &mut Session) -> Vec2 {
 }
 
 /// View `id`'s strokes on its sheet, drawn at once: each path with its dash lengths, and the view's
-/// state.
+/// state. A detail view's mark on its parent isn't among them.
 fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<cad_values::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
     let d = s.drawing("test").unwrap();
     let sheet = d.view(id).unwrap().sheet;
     let built = crate::drawing_scene::build(s, d, sheet).unwrap();
     let status = built.views.iter().find(|v| v.view == id).unwrap().status.clone();
-    let items = built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items);
+    let items = built.scene.groups.iter().filter(|g| g.object == id && g.kind == ObjectKind::View).flat_map(|g| &g.items);
     let stroke = |item: &solidcraft_geom::paper::Item| match item {
         solidcraft_geom::paper::Item::Stroke { path, pattern, .. } => Some((path.clone(), pattern.as_ref().map(|p| p.lengths_mm.clone()))),
         _ => None,
@@ -6302,8 +6406,8 @@ fn a_flat_view_follows_the_flange_and_the_rule() {
     assert!((size_on_sheet(&mut s) - smaller).len() < 1e-6);
 }
 
-/// A flat view inspects as `flat`, and the drawing's status answers with it on the sheet. No view of
-/// any kind is made from it yet: each command refuses with nothing changed, and
+/// A flat view inspects as `flat`, and the drawing's status answers with it on the sheet. No view but a
+/// detail is made from it yet: each command refuses with nothing changed, and
 /// `drawing.view.projection_for` gives none with the same reason.
 #[test]
 fn a_flat_view_inspects_as_flat() {
@@ -6425,6 +6529,168 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     let ((lines, status), (was, before)) = (flat_strokes(&opened, id), flat_strokes(&s, id));
     assert_eq!(status.name(), "drawn", "{status:?}");
     assert_eq!((lines, status.name()), (was, before.name()));
+}
+
+/// A detail view of `parent` showing `region` at `scale`, centred at (300, 150) on the sheet.
+fn detail_view(s: &mut Session, parent: u64, region: Value, scale: &str) -> u64 {
+    let p = json!({"parent": ids::encode(parent), "boundary": region, "scale": scale, "place": {"at": [300, 150]}});
+    create(s, "drawing.view.detail", p).1
+}
+
+/// Where the flat's bend line is on [`sheet_plate`]'s flat, by hand: the base ends 2 + 1 mm (the
+/// thickness and the bend's radius) from the flange's outer face, and the bend takes
+/// (1 + 0.5 x 2) x 90 degrees = π mm, its line in the middle. The flange's 20 - 3 mm go on past it.
+const PLATE_BEND_Y: f64 = 3.0 - std::f64::consts::FRAC_PI_2;
+const PLATE_FREE_Y: f64 = 3.0 - std::f64::consts::PI - 17.0;
+
+/// The ends of `path`'s one line, the lower or left one first.
+fn one_line(path: &[cad_values::Seg2]) -> (Vec2, Vec2) {
+    match path {
+        [cad_values::Seg2::Line { a, b }] if (a.x, a.y) <= (b.x, b.y) => (*a, *b),
+        [cad_values::Seg2::Line { a, b }] => (*b, *a),
+        other => panic!("not one line: {other:?}"),
+    }
+}
+
+/// A detail of a flat pattern view (#35304) shows its region of the flat at its own scale, and nothing
+/// past it. At 2:1 the region x -5 to 15, y -5 to 10 holds a stretch of the flat's left edge (x = 0)
+/// and of its bend line, 0 to 15 along x, dashed as bent up: about the region's middle (5, 2.5), each
+/// is twice as far from the view's centre on paper. Of a flat turned a quarter, the same region of the
+/// flat, turned with it, shows both turned. With its border on, the region's outline is drawn too.
+#[test]
+fn a_detail_of_a_flat_view_draws_its_region_of_the_flat() {
+    let quarter = |p: Vec2| Vec2::new(-p.y, p.x);
+    for turn in [0, 90] {
+        let mut s = sheet_plate();
+        let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [100, 150], "turn": turn}));
+        let turned = |p: Vec2| if turn == 90 { quarter(p) } else { p };
+        let region = if turn == 90 { json!({"min": [-10, -5], "max": [5, 15]}) } else { json!({"min": [-5, -5], "max": [15, 10]}) };
+        let id = detail_view(&mut s, flat, json!({"rectangle": region}), "2:1");
+        let on_paper = |x: f64, y: f64| Vec2::new(300.0, 150.0) + turned(Vec2::new(x - 5.0, y - 2.5)) * 2.0;
+        let near = |(a, b): (Vec2, Vec2), p: Vec2, q: Vec2| (a.dist(p) < 1e-6 && b.dist(q) < 1e-6) || (a.dist(q) < 1e-6 && b.dist(p) < 1e-6);
+
+        let (strokes, status) = flat_strokes(&s, id);
+        assert_eq!(status.name(), "drawn", "{status:?}");
+        let lines = |strokes: &[(Vec<cad_values::Seg2>, Option<Vec<f64>>)]| -> Vec<Vec<cad_values::Seg2>> {
+            strokes.iter().filter(|(_, dashes)| dashes.is_none()).map(|(path, _)| path.clone()).collect()
+        };
+        let solid = lines(&strokes);
+        assert_eq!((strokes.len(), solid.len()), (2, 1), "the edge and the bend line: {strokes:?}");
+        assert!(near(one_line(&solid[0]), on_paper(0.0, -5.0), on_paper(0.0, 10.0)), "{turn}: {solid:?}");
+        let (bend, dashes) = strokes.iter().find(|(_, dashes)| dashes.is_some()).unwrap();
+        assert_eq!(dashes.as_deref(), Some(bend_dashes_mm(true, LineGroup::DEFAULT).as_slice()), "{turn}");
+        assert!(near(one_line(bend), on_paper(0.0, PLATE_BEND_Y), on_paper(15.0, PLATE_BEND_Y)), "{turn}: {bend:?}");
+
+        let (size, centre) = boundary(&inspect_view(&mut s, id));
+        let want = turned(Vec2::new(40.0, 30.0));
+        assert!((size - Vec2::new(want.x.abs(), want.y.abs())).len() < EPS && centre.dist(Vec2::new(300.0, 150.0)) < EPS, "{turn}: {size:?}");
+
+        edit_view(&mut s, id, json!({"border": true}));
+        let bordered = lines(&flat_strokes(&s, id).0);
+        assert_eq!(bordered.len(), 2, "{bordered:?}");
+        assert!(bordered.iter().any(|path| path.len() == 4 && (line_box(path.iter()).size() - size).len() < EPS), "{bordered:?}");
+    }
+}
+
+/// A circular detail cuts a round cut-out at its own edge. The hole of radius 5 about (50, 30), in the
+/// region of radius 5 about (55, 30), is inside it where both circles meet, 60 degrees either side of
+/// +x: at 4:1 one open arc of 120 degrees and radius 20, 20 mm left of the view's centre.
+#[test]
+fn a_detail_of_a_flat_view_cuts_a_hole_at_its_circle() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(s, "sketch.circle.center", json!({"center": [50, 30], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    });
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"circle": {"centre": [55, 30], "radius": 5}}), "4:1");
+    let (strokes, _) = flat_strokes(&s, id);
+    let [(path, None)] = strokes.as_slice() else { panic!("one solid arc: {strokes:?}") };
+    let mut swept = 0.0;
+    for seg in path {
+        let cad_values::Seg2::Arc { center, radius, sweep, .. } = seg else { panic!("{seg:?}") };
+        assert!(center.dist(Vec2::new(280.0, 150.0)) < 1e-6 && (radius - 20.0).abs() < 1e-6, "{seg:?}");
+        swept += sweep.abs();
+    }
+    assert!((swept - 120f64.to_radians()).abs() < 1e-6, "{swept}");
+    let mut ends = [path[0].start(), path[path.len() - 1].end()];
+    ends.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let rise = 10.0 * 3f64.sqrt();
+    assert!(ends[0].dist(Vec2::new(290.0, 150.0 - rise)) < 1e-6 && ends[1].dist(Vec2::new(290.0, 150.0 + rise)) < 1e-6, "{ends:?}");
+}
+
+/// A detail of a flat pattern view follows the part, and draws the same after its design is saved and
+/// opened again. The region round the flange's free edge shows it at y -17.14; with the flange 10 mm
+/// taller the edge is 10 mm further down the same region, 20 mm at 2:1. With its body renamed, the
+/// detail says why it draws nothing, as the flat pattern view does.
+#[test]
+fn a_detail_of_a_flat_view_follows_the_part_and_a_save() {
+    let mut s = sheet_plate();
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"rectangle": {"min": [40, -30], "max": [60, -10]}}), "2:1");
+    let edge_y = |s: &Session| {
+        let (strokes, status) = flat_strokes(s, id);
+        assert_eq!((strokes.len(), status.name()), (1, "drawn"), "the free edge alone: {strokes:?}");
+        let (a, b) = one_line(&strokes[0].0);
+        assert!((a.x - 280.0).abs() < 1e-6 && (b.x - 320.0).abs() < 1e-6 && (a.y - b.y).abs() < 1e-9, "{a:?} {b:?}");
+        a.y
+    };
+    let at = |y: f64| 150.0 + (y + 20.0) * 2.0;
+    let before = edge_y(&s);
+    assert!((before - at(PLATE_FREE_Y)).abs() < 1e-6, "{before}");
+    with_the_model(&mut s, |s| {
+        let names = s.doc.features.last().map(|f| f.param_names.clone()).unwrap_or_default();
+        run(s, "parameters.change", json!({"name": names[0], "expression": "30"}));
+    });
+    let after = edge_y(&s);
+    assert!((after - at(PLATE_FREE_Y - 10.0)).abs() < 1e-6, "{after}");
+
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let dir = std::env::temp_dir().join(format!("solidcraft-flat-detail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("part.{}", solidcraft_io::DESIGN_EXT));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "drawing.open", drawing);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(opened.drawing("test").unwrap().view(id).unwrap().kind, s.drawing("test").unwrap().view(id).unwrap().kind);
+    assert_eq!(flat_strokes(&opened, id).0, flat_strokes(&s, id).0);
+
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Plate", "name": "Blank"}));
+    });
+    let (strokes, status) = flat_strokes(&s, id);
+    assert!(strokes.is_empty() && status.reason().is_some_and(|why| why.contains("`Plate` is not a sheet metal body")), "{status:?}");
+}
+
+/// A bend note is on a detail of a flat pattern view when all of it lies in the region, set as on the
+/// flat pattern view and the same distance from the bend line's middle. A region that would cut
+/// through the text leaves it out and still draws the bend line.
+#[test]
+fn a_detail_of_a_flat_view_writes_the_bend_notes_it_holds_whole() {
+    let mut s = sheet_plate();
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [100, 150]}));
+    in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let of_bend = |s: &Session, id: u64| {
+        let strokes = flat_strokes(s, id).0;
+        let bends: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_some()).flat_map(|(path, _)| path.iter().copied()).collect();
+        line_box(bends.iter()).center()
+    };
+    let whole = detail_view(&mut s, flat, json!({"rectangle": {"min": [0, -15], "max": [100, 15]}}), "1:1");
+    let (on_flat, on_detail) = (flat_texts(&s, flat), flat_texts(&s, whole));
+    let written = |texts: &[(String, Vec2, f64)]| texts.iter().map(|(text, ..)| text.as_str()).collect::<String>();
+    // The detail's own label is text of the view's too, drawn after its lines.
+    assert!(written(&on_flat) == "B1 UP 90° R1" && written(&on_detail).contains("B1 UP 90° R1"), "{on_flat:?} {on_detail:?}");
+    let on_detail = on_detail.iter().find(|(text, ..)| *text == on_flat[0].0).unwrap();
+    let (from, to) = (on_flat[0].1 - of_bend(&s, flat), on_detail.1 - of_bend(&s, whole));
+    assert!(from.dist(to) < 1e-6 && on_detail.2 == on_flat[0].2, "{from:?} {to:?}");
+
+    let through = detail_view(&mut s, flat, json!({"rectangle": {"min": [45, -5], "max": [55, 8]}}), "1:1");
+    assert!(!written(&flat_texts(&s, through)).contains("B1"), "{:?}", flat_texts(&s, through));
+    assert!((of_bend(&s, through).y - (150.0 + PLATE_BEND_Y - 1.5)).abs() < 1e-6);
 }
 
 /// A sheet 60 x 40 mm and 1 mm thick, K 0.5 and inside radius 1, before a drawing of it is made.
@@ -6733,6 +6999,37 @@ fn a_perforations_holes_are_circles_on_a_flat_view() {
                 assert_eq!(circles.iter().filter(|c| c.dist(at) < 1e-6).count(), 1, "{cut}, {scale}, {turn} degrees: {hole:?}");
             }
         }
+    }
+}
+
+/// A detail of a flat pattern view draws the perforation's holes in its region, the ones its edge
+/// crosses cut there (#35304). In the field above without its cut-out, the region x 0 to 19, y 0 to 21
+/// holds (7.5, 7.5) and (12.5, 16.16) whole and cuts (17.5, 7.5) at x = 19, 1.5 mm right of its centre:
+/// the arc left out is 2 acos(1.5 / 2.5).
+#[test]
+fn a_detail_of_a_flat_view_draws_the_perforations_holes_in_its_region() {
+    let mut s = perforated_sheet([80.0, 60.0], false, Some(json!({"diameter": 5, "pitch": 10, "cut": "annotate"})));
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"rectangle": {"min": [0, 0], "max": [19, 21]}}), "2:1");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let arcs = |path: &[cad_values::Seg2]| -> Option<(Vec2, f64)> {
+        let all: Option<Vec<(Vec2, f64)>> = path
+            .iter()
+            .map(|seg| match seg {
+                cad_values::Seg2::Arc { center, radius, sweep, .. } if (radius - 5.0).abs() < 1e-9 => Some((*center, sweep.abs())),
+                _ => None,
+            })
+            .collect();
+        all.map(|all| (all[0].0, all.iter().map(|(_, sweep)| sweep).sum()))
+    };
+    let holes: Vec<(Vec2, f64)> = strokes.iter().filter_map(|(path, _)| arcs(path)).collect();
+    assert_eq!(holes.len(), 3, "{holes:?}");
+    let full = std::f64::consts::TAU;
+    let row = 7.5 + 5.0 * 3f64.sqrt();
+    for (x, y, sweep) in [(7.5, 7.5, full), (12.5, row, full), (17.5, 7.5, full - 2.0 * 0.6f64.det_acos())] {
+        let at = Vec2::new(300.0, 150.0) + (Vec2::new(x, y) - Vec2::new(9.5, 10.5)) * 2.0;
+        assert_eq!(holes.iter().filter(|(c, swept)| c.dist(at) < 1e-6 && (swept - sweep).abs() < 1e-6).count(), 1, "{x} {y}: {holes:?}");
     }
 }
 
@@ -7611,9 +7908,8 @@ fn a_bad_cutting_line_is_refused() {
     }
 }
 
-/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
-/// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
-/// failed view on the sheet that stops `drawing.export` (#19879).
+/// Refusing an aligned cut must leave the sheet exportable, both before and after
+/// the parent is shaded. Its shaded full section can be exported too (#19879).
 #[test]
 fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let mut s = block_drawing();
@@ -7623,23 +7919,26 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
         "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
         "place": {"at": [300.0, 60.0]},
     });
-    let why = create_refused(&mut s, SECTION, params);
+    let why = create_refused(&mut s, SECTION, params.clone());
     assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
 
-    // A full section of a shaded parent would inherit the shaded style, which isn't cut yet either.
     edit_view(&mut s, front, json!({"visual_style": "shaded"}));
-    let shaded = create_refused(
+    let why = create_refused(&mut s, SECTION, params);
+    assert!(why.contains("not supported yet: an aligned section"), "{why}");
+    let (_, cut) = create(
         &mut s,
         SECTION,
         json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"}}),
     );
-    assert!(shaded.contains(SECTION) && shaded.contains("not supported yet: a shaded section view"), "{shaded}");
+    assert_eq!(scene_entry(&mut s, cut).0, json!("drawn"));
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
-    assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
-    assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
+    let views = exported["views"].as_array().unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v["status"] == "drawn"));
+    assert_eq!(exported["svg"].as_str().unwrap().matches("<image").count(), 2);
 }
 
 /// A section view takes its letter as it is made, the next one free: A for the first, then B.

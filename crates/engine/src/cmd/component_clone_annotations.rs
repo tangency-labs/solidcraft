@@ -283,6 +283,7 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
             text: note.text.clone(),
             hidden: note.hidden,
             color: note.color,
+            requirement: note.requirement,
             component,
             // A note whose plane stays is the component's.
             plane: note.plane.and_then(|id| planes.get(&id).copied()),
