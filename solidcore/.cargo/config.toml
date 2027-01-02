@@ -4,6 +4,8 @@ target-dir = "bin"
 [alias]
 # Repository chores; see crates/xtask. `cargo xtask rm <path>` replaces `rm -rf`.
 xtask = "run --quiet --package xtask --"
+# Rebuild one test group quickly while editing a test. Keep its geometry dependencies at level 3.
+test-group = ["test", "--profile", "goldens", "-p", "solidcore", "--config", "profile.goldens.package.solidcore.opt-level=0", "--test"]
 
 [env]
 # Threads that take Rust's default stack, the test harness's among them, get 8 MiB, the stack
