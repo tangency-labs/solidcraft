@@ -47,8 +47,8 @@ use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
-    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, reverse, spline_curve,
-    spline_surface, transposed, unsupported, v3,
+    Assembly, Bound, EdgeB, Kind, MAX_SPLINE_DEGREE, MAX_SPLINE_POINTS, MAX_TOLERANCE, VERTEX_GAP_MARGIN, index, is_circle_seams, reverse,
+    spline_curve, spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
 use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
@@ -2190,6 +2190,17 @@ impl<'b, 'a> Builder<'b, 'a> {
             let s = self.reader.surface(rid(p.get(2), "face geometry")?).map_err(|m| format!("face #{id}: {m}"))?;
             (s, flag(p.get(3), "face same_sense")?)
         };
+        // A spline torus, with no bounds or bounded by its two circles alone, takes its own seams
+        // and their pcurves (#45099): circles have no closed form on a closed spline.
+        if let crate::geom::Surface::BSpline(b) = &*step_surface
+            && (loops.is_empty() || is_circle_seams(&loops, &self.asm))
+        {
+            let surface = map_bspline_surface(b)?;
+            if let Some((seams, pcurves)) = self.asm.ring_spline(&surface)? {
+                let i = self.asm.add_face_with_pcurves(id, surface, seams, None, same_sense, pcurves)?;
+                return Ok((i, same_sense));
+            }
+        }
         let has_edge_loop = loops.iter().any(|l| matches!(l, Bound::Edges(_)));
         let repaired = if has_edge_loop {
             None

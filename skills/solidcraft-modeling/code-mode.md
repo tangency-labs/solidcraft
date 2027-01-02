@@ -9,6 +9,7 @@ The script is TypeScript with the types stripped, not checked. It runs in a sand
 - **Commands are functions.** Each takes its parameters by name in one object and returns the command's result: `solid.box({length: 80, width: 50, height: 6})`, `sketch.create({plane: "XY", name: "Base"})`, `inspect.measure({})`. The parameters are those `find_commands` and `describe_command` show. `cmd("solid.box", {...})` reaches any command by its id.
 - **A failed command throws** a `CommandError` with `e.command` and `e.error.message`. Catch it to try something else. Uncaught, it ends the run with the script's line and column.
 - **The last expression is the reply's `value`.** `console.log(...)` goes to `output`.
+- **No top-level `await`.** Commands return at once, so none is needed. `async` functions and `then` callbacks do run, after the last statement; `main()` as the last expression gives what it resolves to, and a rejection nobody handles fails the run.
 - **Types:** `call_command engine.script_types {"commands": ["solid", "sketch.rectangle"]}` returns the `.d.ts` of those families: every parameter with its type and documentation, and each command's result type. Ask for the families you use; all of them is over a megabyte.
 
 ## Checked steps

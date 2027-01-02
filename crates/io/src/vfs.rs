@@ -16,6 +16,31 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// What tells one content of a regular file from another without reading it ([`version`]): its
+/// size and modification time, and what else the system keeps that a rewrite changes. On Unix
+/// that includes its device, inode and change time, which nothing sets back; on Windows the
+/// creation time is recorded too, though NTFS tunnels creation times when a file is replaced
+/// under the same name within 15 s (as `safe_write::write_atomic` does), so in practice the key
+/// on Windows comes down to `(size, modified)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// When the file was last written.
+    pub fn modified(&self) -> std::time::SystemTime {
+        self.modified
+    }
+}
+
 /// Kind of entry returned by [`list_dir`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DirEntryKind {
@@ -125,6 +150,31 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path)?;
         Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
+    }
+    /// The [`FileVersion`] of the regular file at `path`: `None` when the scope refuses it, it is
+    /// not a regular file or the system keeps no modification time. Nothing is opened.
+    pub fn version(path: &str) -> Option<FileVersion> {
+        check(path).ok()?;
+        touched();
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileVersion { size: meta.len(), modified: meta.modified().ok()?, identity: identity(&meta) })
+    }
+    #[cfg(unix)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+    #[cfg(windows)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::windows::fs::MetadataExt;
+        (meta.creation_time(), 0, 0, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn identity(_meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        (0, 0, 0, 0)
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -355,6 +405,10 @@ mod imp {
     /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
     pub fn stat(path: &str) -> Result<FileStat> {
         FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
+    }
+    /// Browser storage keeps no modification times.
+    pub fn version(_path: &str) -> Option<FileVersion> {
+        None
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -1478,6 +1532,12 @@ pub fn is_windows_device_name(name: &str) -> bool {
 pub fn name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
     name.to_lowercase().nfc().collect()
+}
+
+/// Whether `c` is a mark that Unicode orders and composes with the letter before it (its canonical
+/// combining class is not zero), so [`name_key`] spells it only together with that letter.
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
 }
 
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows

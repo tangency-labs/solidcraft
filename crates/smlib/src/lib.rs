@@ -511,6 +511,8 @@ pub struct Brep {
     body: core::Body,
     /// Every bounded region with more than one shell had its outer shell confirmed on import.
     enclosing_shell_order_proven: bool,
+    /// A face was read on its written cylinder over a found one ([`Brep::reads_written_cylinders`]).
+    written_cylinders: bool,
     /// solidcore's body as the record it was made from gave it ([`Brep::copy_as_made`]); `None` for
     /// a body made another way, a copy among them. Boxed, as few bodies have one.
     as_made: Option<Box<solidcore_ops::body::BodyStamp>>,
@@ -527,7 +529,7 @@ impl std::fmt::Debug for Brep {
 impl Brep {
     /// A body solidcore made.
     fn made_core(body: core::Body) -> Brep {
-        Brep { body, enclosing_shell_order_proven: false, as_made: None, id: trace::next_id() }
+        Brep { body, enclosing_shell_order_proven: false, written_cylinders: false, as_made: None, id: trace::next_id() }
     }
 
     /// solidcore's body.
