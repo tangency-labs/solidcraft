@@ -2170,9 +2170,35 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
     }
     let mut reply = feature_reply(s, id, &before, false)?;
+    // Warn when a feature authored in another component (typically root) targets a body inside a
+    // non-root component: it evaluates in the active component's frame and will shift when a joint
+    // moves that component.
+    let mut extra_warnings = renumbered;
+    if let Some(f) = s.doc.feature(id) {
+        let mut seen_targets = std::collections::BTreeSet::new();
+        let explicit_targets = f
+            .participants
+            .iter()
+            .filter(|t| *t != "*" && !t.starts_with(solidcraft_doc::PART_SCOPE))
+            .cloned()
+            .chain(string_list(UNKNOWN_COMMAND, p, "targets").unwrap_or_default());
+        for target in explicit_targets {
+            if !seen_targets.insert(target.clone()) {
+                continue;
+            }
+            let Some(body) = before.body(&target) else { continue };
+            let owner = s.doc.model_body_component(body);
+            if owner != 0 && owner != comp {
+                let comp_name = s.doc.components.iter().find(|c| c.id == owner).map(|c| c.name.as_str()).unwrap_or("component");
+                extra_warnings.push(format!(
+                    "target body `{target}` belongs to component `{comp_name}` (id {owner}), not the active component: this feature evaluates in the active component's frame and will shift if `{comp_name}` moves with a joint; activate `{comp_name}` first to keep it in its local frame"
+                ));
+            }
+        }
+    }
     // A script that goes on with the name it gave would find no body.
-    if !renumbered.is_empty() {
-        let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(renumbered);
+    if !extra_warnings.is_empty() {
+        let warnings = reply["warning"].as_str().map(str::to_string).into_iter().chain(extra_warnings);
         reply["warning"] = Value::from(warnings.collect::<Vec<_>>().join("; "));
     }
     show_joined(s, id, &before, &shown);
