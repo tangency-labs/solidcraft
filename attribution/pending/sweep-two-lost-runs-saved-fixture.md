@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/sweep-two-lost-runs-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a rectangle swept along a path with two short pieces before its corner, with a notch in the inner side, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
