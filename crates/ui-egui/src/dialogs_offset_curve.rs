@@ -1,10 +1,10 @@
 //! The Offset Curve dialog (#22414): `surface.offset_curve` from the SURFACE tab while a sketch is
 //! being edited. Picks: the face (where it is clicked also picks the side, for a curve inside the
 //! face) and the edge of that face, or curve of another sketch lying on it, to offset from. Values:
-//! the distance, Flip (a curve's other side), Measure (along the face or in a straight line, #34047)
-//! and the fit tolerance (empty: the command's default). The curve is previewed live; the command's
-//! refusals show in the dialog and leave the sketch as it was. After OK the status line gives the
-//! deviation the command reports.
+//! the distance, Flip (a curve's other side), whether the curve continues across smooth edges
+//! (#35317), Measure (along the face or in a straight line, #34047) and the fit tolerance (empty:
+//! the command's default). The curve is previewed live; the command's refusals show in the dialog
+//! and leave the sketch as it was. After OK the status line gives the deviation the command reports.
 //!
 //! An offset curve is a link of its sketch, not a feature of its own: Edit Offset Curve (the
 //! context menu of its 3D curve) reopens the dialog with the link's stored values, and OK changes
@@ -30,6 +30,9 @@ pub const COMMAND: &str = "surface.offset_curve";
 /// The second pick's label (and its row's handle): what the curve is offset from.
 pub const FROM: &str = "ui.offset_curve_from";
 
+/// The switch for running on across smooth edges: its label (and its handle).
+pub const ACROSS: &str = "ui.offset_curve_across";
+
 /// The Measure row's label, and what it offers in the order it lists them.
 pub const MEASURE: &str = "ui.offset_curve_measure";
 const MEASURES: [(&str, FaceOffsetMeasure); 2] =
@@ -42,6 +45,9 @@ pub struct OffsetCurveOpts {
     pub distance: String,
     /// From a curve on the face: to the other side of it than the picked face point.
     pub flip: bool,
+    /// Whether the curve runs on where another face continues the picked one smoothly; off, it is
+    /// cut at the edge of the picked face.
+    pub across: bool,
     /// Whether the distance is along the face or in a straight line.
     pub measure: FaceOffsetMeasure,
     /// How far the fitted curve may be from the true offset; empty for the command's default.
@@ -53,7 +59,7 @@ pub struct OffsetCurveOpts {
 impl OffsetCurveOpts {
     /// A new offset curve's values: `distance` (the design unit's default) and the rest unset.
     pub fn new(distance: String) -> OffsetCurveOpts {
-        OffsetCurveOpts { distance, flip: false, measure: FaceOffsetMeasure::default(), tolerance: String::new(), link: None }
+        OffsetCurveOpts { distance, flip: false, across: true, measure: FaceOffsetMeasure::default(), tolerance: String::new(), link: None }
     }
 }
 
@@ -62,7 +68,8 @@ pub fn inputs() -> Vec<SelInput> {
     vec![SelInput::new("Face", FACES, false), SelInput::new(FROM, EDGES | SKETCH_LINES, false).tip("ui.offset_curve_from_tip")]
 }
 
-/// The rows after the picks: Distance, Tolerance, Flip and Measure. True when Enter was pressed in a field.
+/// The rows after the picks: Distance, Tolerance, Flip, Continue across smooth edges and Measure.
+/// True when Enter was pressed in a field.
 pub(crate) fn rows(host: &mut impl ToolBody, o: &mut OffsetCurveOpts) -> bool {
     let hint = solidcraft_ui_text::tr("ui.offset_curve_tolerance_hint");
     let mut enter = render(host, [Field::expr("distance", "Distance", &mut o.distance, "")]);
@@ -71,6 +78,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, o: &mut OffsetCurveOpts) -> bool {
     let labels = MEASURES.map(|(label, _)| label);
     let options = vec![
         Field::toggle("flip", "Flip", &mut o.flip),
+        Field::toggle("offset_curve_across", ACROSS, &mut o.across).with_help(solidcraft_ui_text::tr("ui.offset_curve_across_tip")),
         Field::choice("offset_curve_measure", MEASURE, &mut measure, &labels).with_help(solidcraft_ui_text::tr("ui.offset_curve_measure_tip")),
     ];
     render(host, [Field::section("offset_curve_options", "Options", true, options)]);
@@ -87,8 +95,8 @@ fn length(app: &SolveApp, label: &str, text: &str) -> Result<f64, String> {
 }
 
 /// `surface.offset_curve`'s parameters from the dialog: the face point (and its body), what to
-/// offset from, the distance and its measure, and the tolerance, Flip and the edited link when they
-/// are set.
+/// offset from, the distance and its measure, whether it runs on across smooth edges, and the
+/// tolerance, Flip and the edited link when they are set.
 pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Result<(&'static str, Value), String> {
     let Some(Sel::Face { body, point, .. }) = items(inputs, 0).first() else {
         return Err(solidcraft_ui_text::tr("ui.offset_curve_pick_face").to_string());
@@ -118,6 +126,8 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
     if o.flip {
         p["flip"] = json!(true);
     }
+    // Said either way: an edit that does not say it keeps what the curve has.
+    p["across_smooth_edges"] = json!(o.across);
     if let Some(link) = &o.link {
         p["link"] = json!(link);
     }
@@ -128,7 +138,9 @@ pub fn command(app: &SolveApp, o: &OffsetCurveOpts, inputs: &[SelInput]) -> Resu
 /// its face and what it is offset from picked again where they are stored, its numbers in the
 /// design's unit. `None` when `source` is not an offset curve.
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(OffsetCurveOpts, Vec<SelInput>)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, distance_expr, measure, .. } = source else { return None };
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, distance_expr, measure, across_smooth_edges, .. } = source else {
+        return None;
+    };
     let s = &app.session;
     let only = |b: &str| (!b.is_empty()).then_some(b.to_string());
     let face = crate::dialogs::face_sel_on(s, only(body).as_deref(), *at);
@@ -140,6 +152,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Offs
     let o = OffsetCurveOpts {
         distance: distance_expr.clone().unwrap_or_else(|| crate::length_input::model(&s.doc, *distance)),
         flip: *flip,
+        across: *across_smooth_edges,
         measure: *measure,
         tolerance: tolerance.map(|t| crate::length_input::model(&s.doc, t)).unwrap_or_default(),
         link: Some(link.to_string()),

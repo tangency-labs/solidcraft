@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.offset_curve_across": "Continue across smooth edges",
+    "ui.offset_curve_across_tip": "On: where another face continues the picked one smoothly, the curve runs on along it. It stops at a sharp edge.\nOff: the curve stops at the edge of the picked face."
+  },
+  "de": {
+    "ui.offset_curve_across": "Über glatte Kanten fortsetzen",
+    "ui.offset_curve_across_tip": "Ein: Wo eine andere Fläche die gewählte glatt fortsetzt, läuft die Kurve auf ihr weiter. An einer scharfen Kante endet sie.\nAus: Die Kurve endet am Rand der gewählten Fläche."
+  },
+  "ar": {
+    "ui.offset_curve_across": "المتابعة عبر الحواف الملساء",
+    "ui.offset_curve_across_tip": "تشغيل: حيث يتابع وجه آخر الوجه المختار بسلاسة، يستمر المنحنى عليه. ويتوقف عند حافة حادة.\nإيقاف: يتوقف المنحنى عند حافة الوجه المختار."
+  },
+  "he": {
+    "ui.offset_curve_across": "המשך מעבר למקצועות חלקים",
+    "ui.offset_curve_across_tip": "פועל: במקום שבו פאה אחרת ממשיכה את הפאה שנבחרה בחלקות, העקומה ממשיכה לאורכה. היא נעצרת במקצוע חד.\nכבוי: העקומה נעצרת בקצה הפאה שנבחרה."
+  },
+  "ja": {
+    "ui.offset_curve_across": "なめらかなエッジを越えて続ける",
+    "ui.offset_curve_across_tip": "オン: 選んだ面から別の面がなめらかに続くところでは、曲線もその面に沿って続きます。鋭いエッジで止まります。\nオフ: 曲線は選んだ面の端で止まります。"
+  },
+  "ko": {
+    "ui.offset_curve_across": "매끄러운 모서리를 넘어 계속",
+    "ui.offset_curve_across_tip": "켬: 다른 면이 선택한 면에서 매끄럽게 이어지면 곡선도 그 면을 따라 계속됩니다. 날카로운 모서리에서 멈춥니다.\n끔: 곡선이 선택한 면의 가장자리에서 멈춥니다."
+  },
+  "vi": {
+    "ui.offset_curve_across": "Tiếp tục qua các cạnh trơn",
+    "ui.offset_curve_across_tip": "Bật: nơi một mặt khác nối tiếp trơn từ mặt đã chọn, đường cong chạy tiếp trên mặt đó. Nó dừng ở cạnh sắc.\nTắt: đường cong dừng ở cạnh của mặt đã chọn."
+  },
+  "zh": {
+    "ui.offset_curve_across": "越过平滑边继续",
+    "ui.offset_curve_across_tip": "开：当另一个面与所选面平滑相接时，曲线沿该面继续延伸，遇到尖锐边时停止。\n关：曲线止于所选面的边缘。"
+  }
+}

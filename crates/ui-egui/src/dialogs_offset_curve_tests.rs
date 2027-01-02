@@ -109,6 +109,7 @@ fn the_dialog_makes_the_link_the_command_makes() {
     h.settle();
     assert_eq!(opts(&h).link, None);
     assert!(!opts(&h).flip && opts(&h).tolerance.is_empty() && opts(&h).measure == FaceOffsetMeasure::Surface);
+    assert!(opts(&h).across, "a new curve continues across smooth edges");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Face", FROM]);
     // Nothing picked: no parameters, and the reason says what to pick.
     let e = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
@@ -121,12 +122,13 @@ fn the_dialog_makes_the_link_the_command_makes() {
     for row in ["Face", FROM, "Distance", "Tolerance", MEASURE] {
         assert!(scenario::rect_of(&format!("dialog:row:{row}")).is_some(), "row {row}");
     }
+    assert!(scenario::rect_of(&format!("dialog:{ACROSS}")).is_some(), "the switch is shown");
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(cmds.len(), 1);
     let (cmd, p) = &cmds[0];
     assert_eq!(cmd, "surface.offset_curve");
     assert_eq!(p["body"], json!("Plate"));
-    assert_eq!((&p["distance"], &p["measure"]), (&json!(7.0), &json!("surface")));
+    assert_eq!((&p["distance"], &p["across_smooth_edges"], &p["measure"]), (&json!(7.0), &json!(true), &json!("surface")));
     assert_eq!(p["from"]["body"], json!("Plate"));
     assert!(p.get("flip").is_none() && p.get("tolerance").is_none() && p.get("link").is_none(), "{p}");
     // The live preview builds it, with no refusal, and draws the new linked 3D curve.
@@ -468,5 +470,94 @@ fn an_offset_curve_opened_and_closed_with_ok_keeps_its_measure() {
         let after = links(&h);
         assert_eq!(after.len(), 1, "{measure:?}");
         assert_eq!(held(&after[0]), held(&before[0]), "{measure:?}");
+    }
+}
+
+/// A sheet `Bend` of a flat face, 20 long on y = 0, and a quarter cylinder of radius 10 that
+/// continues it smoothly at x = 20, both 10 high, and a 3D sketch being edited.
+fn smooth_sheet() -> Harness {
+    let mut h = Harness::new();
+    let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut h, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut h, "sketch.arc.center_point", json!({"center": [20, 10], "start": [20, 0], "end": [30, 10]}));
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "surface.extrude", json!({"sketch": "Path", "curves": ["l1", "a1"], "distance": 10, "body_name": "Bend"}));
+    run(&mut h, "sketch.create3d", json!({"name": "Offsets"}));
+    h.settle();
+    h
+}
+
+/// Whether the one offset curve is one 3D curve 5 above the sheet's bottom edge that ends at
+/// (20, 0), where the flat face does, or else goes on round the cylinder to (30, 10).
+fn assert_reach(h: &Harness, across: bool) {
+    let made = links(h);
+    assert_eq!((made.len(), made[0].2.len()), (1, 1), "{made:?}");
+    assert!(matches!(made[0].1, LinkSource::FaceOffset { across_smooth_edges, .. } if across_smooth_edges == across), "{:?}", made[0].1);
+    let pts = wire_points(h, &made[0].2[0]);
+    assert!(!pts.is_empty() && pts.iter().all(|q| (q.z - 5.0).abs() < 2e-3), "{pts:?}");
+    let far = pts.iter().map(|q| q.x).fold(f64::NEG_INFINITY, f64::max);
+    let expected = if across { 30.0 } else { 20.0 };
+    assert!((far - expected).abs() < 2e-3, "it reaches x = {far}, not {expected}");
+}
+
+/// Continue across smooth edges (#35317): on for a new curve, which then runs over both faces. Off,
+/// the curve is cut where the picked face ends. The choice is saved, shown when the curve is edited,
+/// changes no other value, and can be turned back on; the curve keeps its id.
+#[test]
+fn continuing_across_smooth_edges_can_be_turned_off_and_on_again() {
+    let mut h = smooth_sheet();
+    h.app.start("surface.offset_curve");
+    h.settle();
+    let s = &h.app.session;
+    let face = crate::dialogs::face_sel_on(s, Some("Bend"), Vec3::new(10.0, 0.0, 2.0)).unwrap();
+    let from = crate::dialogs::edge_sel_on(s, Some("Bend"), Vec3::new(10.0, 0.0, 0.0)).unwrap();
+    set_picks(&mut h, vec![face, from]);
+    let o = opts_mut(&mut h);
+    (o.distance, o.tolerance) = ("5 mm".into(), "0.0001 mm".into());
+    settle_preview(&mut h);
+    assert!(opts(&h).across);
+    press_ok(&mut h);
+    assert_reach(&h, true);
+
+    let (link, _, wires) = links(&h)[0].clone();
+    for across in [false, true] {
+        assert!(edit(&mut h.app, &link));
+        settle_preview(&mut h);
+        let shown = opts(&h).clone();
+        assert_eq!(shown.across, !across, "the window shows what the curve has");
+        h.step(&json!({"click": {"handle": format!("dialog:{ACROSS}")}})).unwrap();
+        settle_preview(&mut h);
+        assert_eq!(*opts(&h), OffsetCurveOpts { across, ..shown }, "its own value only");
+        assert_eq!(h.app.preview.error, None);
+        press_ok(&mut h);
+        assert_reach(&h, across);
+        assert_eq!(links(&h)[0].2, wires, "the curve keeps its id");
+    }
+}
+
+/// Curves a script made, running on or cut at the face's edge (as every one saved by an older
+/// version is), opened and closed with OK stay as they are, by either measure: up the sheet both
+/// give the curve at 5.
+#[test]
+fn an_offset_curve_opened_and_closed_with_ok_keeps_its_reach() {
+    let (along, straight) = (FaceOffsetMeasure::Surface, FaceOffsetMeasure::Straight);
+    for (given, across, measure) in [(None, true, along), (Some(true), true, straight), (Some(false), false, along), (Some(false), false, straight)] {
+        let mut h = smooth_sheet();
+        let mut p = json!({"face": [10, 0, 2], "body": "Bend", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 0.0001, "measure": measure});
+        if let Some(on) = given {
+            p["across_smooth_edges"] = json!(on);
+        }
+        h.app.run("surface.offset_curve", p).unwrap();
+        h.settle();
+        assert_reach(&h, across);
+        let (link, _, wires) = links(&h)[0].clone();
+        assert!(edit(&mut h.app, &link));
+        settle_preview(&mut h);
+        assert_eq!((opts(&h).across, opts(&h).measure), (across, measure), "{given:?}");
+        press_ok(&mut h);
+        assert_reach(&h, across);
+        assert_eq!((&links(&h)[0].0, &links(&h)[0].2), (&link, &wires), "{given:?}");
+        assert_eq!(stored_measure(&h), measure, "{given:?}");
     }
 }
