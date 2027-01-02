@@ -1,6 +1,7 @@
 //! Entry-face rise and run-on column re-entry queries on a body.
 
 use crate::entry_rise as k;
+use cad_geom::stepped_lines::same_direction;
 use cad_values::Vec3;
 use solidcraft_geom::PlaneGeom;
 
@@ -171,6 +172,21 @@ fn curved_entry_rise(
     };
     let total = d0 + rise_from_foot.min(max_h);
     if total.is_finite() { total.max(0.0) } else { 0.0 }
+}
+
+/// Whether `body` has a flat face square to the hole axis (facing `normal`) that holds `position`
+/// within `tol`, on its edge included. Square is as exact as directions are kept: a face leaning
+/// only 1e-5 rad has a rise of its own across the hole (#17873), and that is no wall.
+#[must_use]
+pub fn enters_square(body: &Body, position: Vec3, normal: Vec3, tol: f64) -> bool {
+    let near = body.faces_near(position, tol);
+    (0..body.face_count()).filter(|&face| near.as_ref().and_then(|n| n.get(face)).is_none_or(|near| *near)).any(|face| {
+        body.planar_face(face).is_some_and(|plane| {
+            let (facing, along) = (arr(plane.normal()), arr(normal));
+            // `same_direction` takes either way round, so the side the face looks to is asked too.
+            k::dot_greater(facing, along, 0.0) && same_direction(facing, along)
+        }) && matches!(body.point_lies_on_face(face, position, tol), Ok(Some(_)))
+    })
 }
 
 #[cfg(test)]
