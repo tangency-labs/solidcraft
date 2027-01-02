@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/split-sheet-then-solid-0.78.0.sc` | SolidCraft | made for the test, not from anyone's model: a block split by a surface body and then a cylinder, one wall the cylinder cut pushed out, saved with SolidCraft 0.78.0 | MIT OR Apache-2.0 |

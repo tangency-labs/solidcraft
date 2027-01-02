@@ -147,6 +147,10 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+The faces a surface body cuts in a Split Body come from no body, so they are named from geometry; a solid
+that cuts across them later in the same split leaves every other face its history. In a split saved
+before #45423 (no `history_past_sheets`) such a solid leaves none of them one, as it was saved.
+
 Where the feature's history names its other faces, such a face is named after the faces it lies
 on of the bodies the feature made it from (the body it changes, its targets and tools, also
 those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries, and the

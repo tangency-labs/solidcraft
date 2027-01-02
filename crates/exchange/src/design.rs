@@ -187,6 +187,7 @@ impl Design {
                             extend: true,
                             whole_curves: false,
                             passed_by_once: true,
+                            history_past_sheets: true,
                         };
                         let label = if crossed.len() > 1 { format!("{name} ({body})") } else { name.clone() };
                         features
