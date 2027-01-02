@@ -13,8 +13,10 @@
 //! So the edit is made in place, exactly: the surface, the curves and the points are moved, the
 //! straight edges drawn again to the moved vertices, the walls run on where they get longer, and
 //! the walls' trims taken again. The face keeps its own trims, as its surface keeps its
-//! parameters. The result passes the local operation's own final gate, and no face that moved or
-//! grew may run through another.
+//! parameters. The result passes the local operation's own final gate, and neither the moved face
+//! nor a wall may run through another face, nor a wall into one. A wall whose straight edges get
+//! shorter can cover more than before too: the top a boss stands on closes over the place the
+//! boss's end left, and a hole that ran on up into the boss there would stand through it.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -33,7 +35,7 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self, OldSurface};
 use crate::topology::brep::p3::edit_brep;
-use crate::topology::brep::validation::crossing::faces_through_others;
+use crate::topology::brep::validation::crossing::{faces_run_into, faces_through_others};
 use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
 use crate::topology::face::{p1 as face1, p2 as face_ops};
 use crate::topology::topology_traverser::face_edges;
@@ -69,7 +71,8 @@ struct Slide {
 /// shorter (the module's text) and the face runs smoothly into one of them; `false`, with `b` as it
 /// came in, for any other move. That is one with a face beside the moved one that is not a plane or
 /// a cylinder the move runs along; one that leaves nothing of a wall's straight edge; and one after
-/// which a face runs through another, or that passes a separate skin of the body.
+/// which a face runs through another or a wall runs into one, or that passes a separate skin of the
+/// body.
 ///
 /// # Errors
 ///
@@ -356,26 +359,20 @@ fn apply(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide) -> Result<()
     })
 }
 
-/// Whether, after the slide, the moved face or a wall that got longer runs through another face, or
-/// that cannot be told. The moved face and its walls meet as they did before it, so of two of them
+/// Whether, after the slide, the moved face or a wall runs through another face, or that cannot be
+/// told, or a wall runs into another face or lies on it ([`faces_run_into`]). Every wall is asked,
+/// not only one whose straight edges got longer: a wall beside edges that got shorter can cover the
+/// place the face left. The moved face and its walls meet as they did before it, so of two of them
 /// only a crossing that is found counts.
 fn runs_through(k: &Kernel, b: &Brep, face: FaceId, slide: &Slide) -> Result<bool> {
     let mut changed = vec![face];
-    for &wall in &slide.walls {
-        let beside = face_edges(b, wall)?;
-        if slide
-            .runners
-            .iter()
-            .any(|r| r.longer && beside.contains(&r.edge))
-        {
-            changed.push(wall);
-        }
-    }
+    changed.extend(&slide.walls);
     let found = faces_through_others(k, b, &changed)?;
     let one_piece = |f: &FaceId| *f == face || slide.walls.contains(f);
     Ok(!found.crossings.is_empty()
         || found
             .unread
             .iter()
-            .any(|(f, g)| !(one_piece(f) && one_piece(g))))
+            .any(|(f, g)| !(one_piece(f) && one_piece(g)))
+        || !faces_run_into(k, b, &slide.walls)?.is_empty())
 }

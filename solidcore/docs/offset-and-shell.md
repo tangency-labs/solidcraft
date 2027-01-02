@@ -1090,12 +1090,18 @@ face moved without a turn. Where every face beside the moved one is a plane or a
 move runs along, and one of them at least is met smoothly, each wall's surface is the same after
 the move. The face, its edges and its vertices then move as one rigid piece, and the straight
 edges that end on it get longer or shorter; nothing is intersected. The body passes the local
-operation's own final gate, and no moved face or longer wall may run through another
-(`faces_through_others`). Any other move, a wall's straight edge used up, and a hollow or a
+operation's own final gate, and neither the moved face nor a wall may run through another face
+(`faces_through_others`), nor a wall into one (`faces_run_into`). Every wall is asked, not only one
+whose straight edges got longer: the top a boss stands on closes over the place the boss's
+half-ball end left, where a hole from below ran on up into the boss, or a pin from above down into
+a groove. The slide would leave the hole's wall or the pin's running through the top, or their end
+lying on it; opening the hole or joining the pin there changes the top's loops, which the slide
+does not do. Any other move, a wall's straight edge used up, and a hollow or a
 separate piece whose box meets the box of the space the face passes through, is left to the local
 operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
-`a_half_round_slot_bottom_moves_along_the_slots_sides` and
-`a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
+`a_half_round_slot_bottom_moves_along_the_slots_sides`,
+`a_half_ball_does_not_move_through_another_face` and
+`a_half_ball_does_not_move_off_a_hole_that_ends_under_it`, `solidcore-ops/src/offset/tests.rs`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the

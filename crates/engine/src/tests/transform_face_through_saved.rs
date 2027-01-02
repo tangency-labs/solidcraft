@@ -494,6 +494,33 @@ fn a_plate_0_75_0_moved_out_without_a_piece_of_fillet_slots_cut_free_is_refused_
     assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
 }
 
+/// `transform-face-half-ball-off-a-hole-0.80.0.sc`, saved by SolidCraft 0.80.0 (`solidcraft-cli run
+/// --save`): a 30 x 30 x 12 block with a boss on its top, turned about the line y = 0 from the
+/// outline (-9, 0), an arc of radius 4 about (-5, 0) to (-5, 4), (5, 4), (8, 0); a hole of radius 0.3
+/// from below at x = -7, up to 0.5 above the top inside the boss; and a Transform Face that moves the
+/// boss's half-ball end 5 along x. 0.80.0 closed the top over the place the end left and kept the
+/// hole's wall running on through it, to its end in the air, with no message (#46472). Opened, the
+/// part is shown as saved; the rebuild refuses the move, says the body came out differently and keeps
+/// the saved one, and Undo shows the part before the move: the block, the half of the turned solid
+/// above the top (a quarter ball, 64 pi / 3, half the cylinder of length 10, 80 pi, and half the
+/// cone, 8 pi), less the hole, 0.09 pi for each unit of its height of 12.5 in the part.
+#[test]
+fn a_half_ball_0_80_0_moved_off_a_hole_that_ends_under_it_is_refused_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-half-ball-off-a-hole-0.80.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 11_014.282_798_913_606;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.80.0 saved it: {} not {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {} not {saved}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let before = 10_800.0 + std::f64::consts::PI * (64.0 / 3.0 + 80.0 + 8.0 - 0.09 * 12.5);
+    assert!(rel(volume(&mut s), before) < 1e-9, "the part before the move: {} not {before}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
+}
+
 /// #42585: the side a rib stands on moved 1 in takes the fillet at the rib's foot along, as its wall
 /// moved in does: the block 19 deep, the rib 9 out, and the fillet, `(1 - pi/4) 2^2` along 10.
 #[test]
