@@ -1,1 +1,0 @@
-offset: Offset Face and Move Face put the rounds of a three-edge corner back together where they cross holes, so the corner keeps its patch (#43975)

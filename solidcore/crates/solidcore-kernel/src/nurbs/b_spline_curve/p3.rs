@@ -2601,7 +2601,7 @@ impl BSplineCurve {
 
     /// [`BSplineCurve::assert_valid`] of a UV trim on `trim_surface`, its face's
     /// surface: the first derivative (11), radius of curvature (13) and coincident
-    /// control point (15) tests measure the trim on that surface (WR-560; test 11,
+    /// control point (3, 4, 15) tests measure the trim on that surface (WR-560; test 11,
     /// tangency-labs/solidcraft#23062).
     ///
     /// # Errors
@@ -2737,6 +2737,33 @@ impl BSplineCurve {
         if !degenerate {
             // for now - allow endPair ControlPoint coincidence, but output a warning
 
+            // A large constant u can put the whole v interval inside the UV
+            // rounding tolerance (and vice versa). Confirm a suspect pair on
+            // the face, retaining the UV finding if either point cannot be read.
+            let coincident_on_face = |a, b| -> Result<bool> {
+                let Some(surface) = ovr.trim_surface.filter(|_| self.dim == 2) else {
+                    return Ok(true);
+                };
+                let image = |p| {
+                    let uv = to_euclid(p);
+                    ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))
+                };
+                let (Some(p), Some(q)) = (image(a)?, image(b)?) else {
+                    return Ok(true);
+                };
+                if !p
+                    .to_array()
+                    .into_iter()
+                    .chain(q.to_array())
+                    .all(f64::is_finite)
+                {
+                    return Ok(true);
+                }
+                let zero = EFF_ZERO * (1.0 + p.max_dimension().max(q.max_dimension()));
+                let distance = p.distance(q);
+                Ok(!distance.is_finite() || !zero.is_finite() || is_zero_to_tol(distance, zero))
+            };
+
             // check for start ControlPoint coincidence
             let euclid = cpt(0)?.to_euclid();
             let start_scaled_zero = EFF_ZERO * (1.0 + euclid.max_dimension());
@@ -2745,6 +2772,7 @@ impl BSplineCurve {
             // not upstream (WR-668): not at a zero-speed tangent end, whose first two
             // control points coincide by construction (the fork's ecf1963)
             if is_zero_to_tol(start_cpt_dist, start_scaled_zero)
+                && coincident_on_face(cpt(0)?, cpt(1)?)?
                 && !is_zero_speed_tangent_end(self, 0, start_scaled_zero, ovr.edge_ends)?
             {
                 /*  3 */
@@ -2770,6 +2798,7 @@ impl BSplineCurve {
             // and reported the start pair's values here, so coincident last control points
             // passed whenever the first two did not coincide.
             if is_zero_to_tol(end_cpt_dist, end_scaled_zero)
+                && coincident_on_face(cpt(i_n.wrapping_sub(1))?, cpt(i_n)?)?
                 && !is_zero_speed_tangent_end(self, 1, end_scaled_zero, ovr.edge_ends)?
             {
                 /*  4 */
@@ -4450,6 +4479,51 @@ mod tests {
         };
         assert_eq!(runs(true), 0);
         assert_eq!(runs(false), 2);
+    }
+
+    #[test]
+    fn non_finite_trim_images_keep_both_endpoint_findings() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let row = |x| vec![CPoint::new(x, 0., 0., NOW), CPoint::new(x, 1., 0., NOW)];
+        let knots = vec![0., 0., 1., 1.];
+        let net = NlSurface::new(vec![row(0.), row(f64::NAN)], 1, 1, knots.clone(), knots).unwrap();
+        let face = Surface::from(BSplineSurface::from_nurb(net, false));
+        let trim = uv_bezier(&[[1., 0.], [1., 0.], [1., 1.], [1., 1.]]);
+        let idx = failed_tests(&Kernel::default(), &trim, Some(&face));
+        assert!(idx.contains(&3) && idx.contains(&4), "{idx:?}");
+    }
+
+    #[test]
+    fn trim_end_pairs_are_distinct_on_a_surface_with_a_long_u_interval() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = Kernel::default();
+        for u in [67_108_864.0, 1e12] {
+            let row = |x| vec![CPoint::new(x, 0.0, 0.0, 1.0), CPoint::new(x, 7.0, 0.0, 1.0)];
+            let net = NlSurface::new(
+                vec![row(0.0), row(4.0)],
+                1,
+                1,
+                vec![0.0, 0.0, u, u],
+                vec![0.0, 0.0, 4.0, 4.0],
+            )
+            .unwrap();
+            let face = Surface::from(BSplineSurface::from_nurb(net, false));
+            // Only the end pairs are within the UV tolerance. The whole
+            // trim must clear it or the point-curve check skips both tests.
+            let step = 0.5 * EFF_ZERO * u;
+            let trim = uv_bezier(&[[u, 0.0], [u, step], [u, 4.0 - step], [u, 4.0]]);
+            let idx = failed_tests(&k, &trim, None);
+            assert!(idx.contains(&3) && idx.contains(&4), "{idx:?}");
+            let idx = failed_tests(&k, &trim, Some(&face));
+            assert!(!idx.contains(&3) && !idx.contains(&4), "{idx:?}");
+            let repeated = uv_bezier(&[[u, 0.0], [u, 0.0], [u, 4.0], [u, 4.0]]);
+            let idx = failed_tests(&k, &repeated, Some(&face));
+            assert!(idx.contains(&3) && idx.contains(&4), "{idx:?}");
+        }
     }
 
     /// WR-560 (fork tangency-labs/smlib 54ca3e0, #1524): the trim of a r 0.003 hole on a

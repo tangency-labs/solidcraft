@@ -49,3 +49,6 @@ folded one + 1, which no release reads), and lists the changes a file has in its
 `format_pending` field, so a later build applies only the steps that file is missing. At release
 time `scripts/fold-format-pending.sh` moves these files into `../v<N>/`, which fixes that number
 for good. See `crates/doc/src/format.rs` and CONTRIBUTING.md.
+
+A test that needs a file from before your change sets an older `format` in it as well (the last
+folded number). Leaving your change's name off `format_pending` alone stops working at the release.

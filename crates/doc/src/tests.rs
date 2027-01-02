@@ -110,6 +110,7 @@ mod weld_tests {
                     gap_mm: None,
                     angle_deg: None,
                     fillet: None,
+                    groove_depth_mm: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -8195,6 +8196,17 @@ fn a_surface_tool_face_is_a_pick_on_its_own_body() {
             vec![tool],
             [Some("T"), None],
         ),
+        // The reference face of an Angle extension comes first, on the body that is extended (#35407).
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "0 mm", "face": [1, 2, 3], "up_to": {"face": at}}),
+            vec![face, tool],
+            [Some("B"), Some("T")],
+        ),
+        (
+            serde_json::json!({"type": "surface_extend", "body": "B", "edges": [[0, 0, 0]], "distance": "1 mm", "face": [1, 2, 3]}),
+            vec![face],
+            [Some("B"), None],
+        ),
         (
             serde_json::json!({"type": "split_face", "body": "B", "faces": [[1, 2, 3]], "plane": plane, "tool": at}),
             vec![face, tool],
@@ -8925,14 +8937,37 @@ fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
     let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
     let motion = rigid(Vec3::new(2.0, 4.0, -6.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 2.0, 3.0), 0.9);
     for (index, at) in [(0, inner_at), (1, inner_at), (2, outer_at)] {
-        let (frame, carried) = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
-        assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "move {index} carries the part where the step puts it");
+        let step_frame = doc.captured_move_frame(&vals, &moves, index).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let carried = step_frame.carried(&path).unwrap();
+            assert!(same(&mat_mul(&carried, &world(&[], at)), &world(&moves, at)), "{path:?} is carried where the step puts it");
+        }
+        let frame = step_frame.frame;
         let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
         let mut edited = moves.clone();
         edited[index] = step(moves[index].occurrence, moves[index].space, mat_mul(&in_frame, &moves[index].eval_delta(&vals).unwrap()));
         assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
     }
     assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+
+    // The outer move first: a world move of the inner part is replayed on top of it, a local one
+    // goes along with it. The frame for the inner part's path takes the motion either way.
+    for later in [
+        vec![moves[1].clone()],
+        vec![moves[0].clone()],
+        vec![moves[1].clone(), step(outer_id, MoveSpace::World, rigid(Vec3::new(3.0, 0.0, 1.0), Vec3::ZERO, Vec3::Y, 0.5))],
+    ] {
+        let mut moves = vec![moves[2].clone()];
+        moves.extend(later);
+        let step_frame = doc.captured_move_frame(&vals, &moves, 0).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let frame = step_frame.frame_at(&path).unwrap();
+            let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+            let mut edited = moves.clone();
+            edited[0] = step(outer_id, MoveSpace::Local, mat_mul(&in_frame, &moves[0].eval_delta(&vals).unwrap()));
+            assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "{path:?} takes the motion");
+        }
+    }
 }
 
 #[test]
@@ -11258,6 +11293,79 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     let mut all_bad_model = Model::new();
     all_bad_model.evaluate(&all_bad);
     assert!(all_bad_model.saved(&all_bad).is_none());
+}
+
+/// #37085: a saved model without room for every state opens by evaluating only the features whose
+/// state it left out, also after a failing feature. The failure it kept stands, and so do the
+/// features after it: they were all rebuilt, so one failing feature cost a large design its whole
+/// saved model at every open.
+#[test]
+fn a_saved_failure_does_not_rebuild_the_features_after_it_when_another_state_was_left_out() {
+    let failing = |doc: &mut Document, component: u64, name: &str| {
+        let kind =
+            serde_json::json!({"type": "box", "corner": [50.0, 0.0, 0.0], "length": "0", "width": "10", "height": "10", "operation": "new_body"});
+        add_in(doc, component, name, kind);
+        doc.find_feature(name).unwrap().id
+    };
+    let mut doc = Document::new("Failure in a thinned cache");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    boxed(&mut doc, part, "First", 0.0, &["FirstBody"]);
+    boxed(&mut doc, 0, "Second", 100.0, &["SecondBody"]);
+    let broken = failing(&mut doc, 0, "Broken");
+    boxed(&mut doc, part, "Third", 200.0, &["ThirdBody"]);
+    let broken_later = failing(&mut doc, part, "BrokenLater");
+    boxed(&mut doc, 0, "Fourth", 300.0, &["FourthBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("saved model");
+    let without = |at: usize, keys: &[&str]| {
+        let mut thinned = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let record = thinned.records["features"][at].as_object_mut().unwrap();
+        for key in keys {
+            record.remove(*key).unwrap();
+        }
+        thinned
+    };
+    for (at, f) in doc.features.iter().enumerate() {
+        // A failure left out whole is how a refusal that lists its faces is saved.
+        let failed = f.id == broken || f.id == broken_later;
+        let thinned = without(at, if failed { &["state", "error"] } else { &["state"] });
+        let mut opened = Model::adopt(&doc, &thinned).unwrap();
+        assert_eq!(opened.last_recomputed, 1, "only `{}` was left out", f.name);
+        for id in [broken, broken_later] {
+            assert_eq!(opened.result(id).unwrap().error, model.result(id).unwrap().error, "without `{}`", f.name);
+        }
+        same_as_opened(&opened, &doc, &format!("opened without the state of `{}`", f.name));
+        opened.evaluate(&doc);
+        assert_eq!(opened.last_recomputed, 0, "the next evaluation finds every result, without `{}`", f.name);
+    }
+}
+
+/// A failure taken from a saved model that left another state out still follows the names its
+/// error quotes: renaming the component it names evaluates the feature again (#37085).
+#[test]
+fn a_saved_failure_naming_a_component_follows_its_rename_after_a_thinned_open() {
+    let mut doc = Document::new("Renamed after opening");
+    let plate = doc.add_component(Some("OldName"), 0).unwrap();
+    let cutter = doc.add_component(Some("Cutter"), 0).unwrap();
+    boxed(&mut doc, plate, "Plate", 0.0, &["PlateBody"]);
+    // Its component has no body, so the refusal names the component of the body it overlaps.
+    let kind = serde_json::json!({"type": "box", "corner": [2.0, 2.0, 0.0], "length": "4", "width": "4", "height": "10", "operation": "cut"});
+    add_in(&mut doc, cutter, "MissCut", kind);
+    let cut = doc.find_feature("MissCut").unwrap().id;
+    boxed(&mut doc, 0, "After", 100.0, &["AfterBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = |m: &Model| m.result(cut).unwrap().error.clone().unwrap_or_default();
+    assert!(error(&model).contains("OldName"), "{}", error(&model));
+    let mut thinned = model.saved(&doc).expect("saved model");
+    thinned.records["features"][0].as_object_mut().unwrap().remove("state");
+    let mut opened = Model::adopt(&doc, &thinned).unwrap();
+    assert_eq!((opened.last_recomputed, error(&opened)), (1, error(&model)));
+    doc.components.iter_mut().find(|c| c.id == plate).unwrap().name = "NewName".into();
+    opened.evaluate(&doc);
+    assert!(error(&opened).contains("NewName"), "{}", error(&opened));
+    same_as_opened(&opened, &doc, "renamed after opening");
 }
 
 /// The vertices of the only body of `doc`, sorted, as exact boundary points.

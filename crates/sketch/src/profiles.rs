@@ -2548,6 +2548,8 @@ enum Turns {
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
+/// Lines and arcs drawn twice beside an area that is found are left out only where that brings
+/// another area back (#44824).
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
     let free_form = |ci: &&usize| {
@@ -2568,48 +2570,57 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
-    let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
-    let better = |one: &Island, leave_out: LeaveOut| {
-        let strip = strip(one);
-        let found_again = area(one) > area(&all) + strip;
-        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(one) >= area(&all) - strip;
-        // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
-        let whole_again =
-            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(one) >= area(&all) - strip;
-        !one.incomplete && (found_again || without_crumbs || whole_again) && keeps_areas(&all, one, crumb)
-    };
-    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
-        let once = drawings.once(leave_out)?;
-        // With every corner closed: what it finds apart is not run together through a corner, also
-        // where the search with all curves found neither area.
-        let closed = drawings.once_closed(leave_out).filter(|curves| *curves != once).map(|curves| search(&curves));
-        let one = search(&once);
-        if better(&one, leave_out) && closed.as_ref().is_none_or(|closed| closed.incomplete || keeps_areas(closed, &one, crumb)) {
-            // The drawings hold which curves the last call left out.
-            drawings.once(leave_out)?;
-            return Some(one);
+    // Lines and arcs are cut exactly where they cross, so two drawings of them are mostly left as
+    // they are. An area lost beside one that is found shows only as an end that leads nowhere or a
+    // region the walk missed: the second drawing is left out there for a lost area alone, and
+    // crumbs stay.
+    let beside_an_area = straight && !settled && !only_crumbs;
+    for (lines_too, only_lost) in [(only_crumbs, false)].into_iter().chain(beside_an_area.then_some((true, true))) {
+        let Some(mut drawings) = Drawings::new(sk, curves, lines_too) else { continue };
+        let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+        let better = |one: &Island, leave_out: LeaveOut| {
+            let strip = strip(one);
+            let found_again = area(one) > area(&all) + strip;
+            let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(one) >= area(&all) - strip;
+            // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
+            let whole_again =
+                leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(one) >= area(&all) - strip;
+            let good = found_again || !only_lost && (without_crumbs || whole_again);
+            !one.incomplete && good && keeps_areas(&all, one, crumb)
+        };
+        let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
+            let once = drawings.once(leave_out)?;
+            // With every corner closed: what it finds apart is not run together through a corner, also
+            // where the search with all curves found neither area.
+            let closed = drawings.once_closed(leave_out).filter(|curves| *curves != once).map(|curves| search(&curves));
+            let one = search(&once);
+            if better(&one, leave_out) && closed.as_ref().is_none_or(|closed| closed.incomplete || keeps_areas(closed, &one, crumb)) {
+                // The drawings hold which curves the last call left out.
+                drawings.once(leave_out)?;
+                return Some(one);
+            }
+            let closed = closed.filter(|closed| better(closed, leave_out))?;
+            drawings.once_closed(leave_out)?;
+            Some(closed)
+        });
+        let Some(mut one) = found else { continue };
+        // A pick saved with the names of the second drawing's curves still finds its area.
+        let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
+        let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
+        let beside: std::collections::HashMap<&str, Vec<String>> = drawings
+            .beside(|k| id(k).is_some_and(|name| used.contains(name)))
+            .iter()
+            .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
+            .collect();
+        for l in &mut one.loops {
+            l.alternates.resize(l.ids.len(), Vec::new());
+            for (name, others) in l.ids.iter().zip(&mut l.alternates) {
+                others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
+            }
         }
-        let closed = closed.filter(|closed| better(closed, leave_out))?;
-        drawings.once_closed(leave_out)?;
-        Some(closed)
-    });
-    let Some(mut one) = found else { return all };
-    // A pick saved with the names of the second drawing's curves still finds its area.
-    let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
-    let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
-    let beside: std::collections::HashMap<&str, Vec<String>> = drawings
-        .beside(|k| id(k).is_some_and(|name| used.contains(name)))
-        .iter()
-        .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
-        .collect();
-    for l in &mut one.loops {
-        l.alternates.resize(l.ids.len(), Vec::new());
-        for (name, others) in l.ids.iter().zip(&mut l.alternates) {
-            others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
-        }
+        return one;
     }
-    one
+    all
 }
 
 /// Whether each area of `all`, but for a `crumb`, is in `one`, a search without curves drawn twice,

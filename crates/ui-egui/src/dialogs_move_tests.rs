@@ -709,6 +709,46 @@ fn sketch_move_box_follows_the_dragged_arrow_and_tab() {
     assert!((p.x - 10.0).abs() < 1e-6 && (p.y - 12.0).abs() < 1e-6, "moved along Y: {p:?}");
 }
 
+/// #39149: the picked geometry brings up "Type a distance or an angle to move by" while the
+/// distance is typed in the box in the view. In a low window the message takes the room X Distance
+/// was in, and the form scrolls just enough to show it. Without a message it stays at its top.
+#[test]
+fn a_refusal_keeps_the_distance_typed_in_the_view_in_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Flat"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    let point = h.app.run("sketch.point", json!({"point": [10, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+    h.app.run("sketch.point", json!({"point": [-30, -20]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    h.frames(30);
+    let rect = |name: &str| crate::scenario::rect_of(name);
+    assert!(rect("dialog:notice").is_none(), "nothing picked yet: no message");
+    assert_eq!(crate::scenario::count_of("dialog:body:scroll_y"), Some(0.0), "and no scrolling");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchPoint { id: format!("{sketch}:{point}") }];
+    h.frames(30);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box in the view has the keyboard");
+    assert!(rect("dialog:notice").is_some(), "the message shows");
+    let (body, field) = (rect("dialog:body:viewport").expect("the form"), rect("dialog:widget:X Distance").expect("X Distance"));
+    assert!(body.contains_rect(field), "{field:?} in {body:?}");
+    // Tab goes on to Y, to the angle and round to X in the box: the form keeps that value's field
+    // in view, while the message stays as it is.
+    for (value, label) in [(0, "X Distance"), (1, "Y Distance"), (5, "Angle"), (0, "X Distance")] {
+        h.app.dialog.as_mut().unwrap().extra.insert("value_field".into(), json!(value));
+        h.frames(30);
+        let (_, kept) = h.ctx.data(|d| d.get_temp::<(u64, egui::Id)>(egui::Id::unique("sc_field_in_use"))).expect("the field to keep");
+        let kept = h.ctx.read_response(kept).expect("a field of the form").rect;
+        let named = rect(&format!("dialog:widget:{label}")).expect("the value's field");
+        assert!(named.expand(1.0).contains(kept.center()), "{label} at {named:?}, not {kept:?}");
+        let body = rect("dialog:body:viewport").expect("the form");
+        assert!(rect("dialog:notice").is_some() && body.contains_rect(kept), "{label} at {kept:?} in {body:?}");
+    }
+}
+
 /// Dragging a sketch move's ring shows its Angle in the box, the field Tab then steps from.
 #[test]
 fn sketch_move_ring_drag_shows_the_angle() {
@@ -3092,6 +3132,16 @@ fn a_moved_bodys_woken_points_show_where_it_is_drawn() {
     let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn));
     assert!(matches!(hits.first(), Some((_, crate::viewport::Hit::Vertex { point, .. }, _)) if point.dist(drawn) < 1e-6), "{hits:?}");
     assert!(crate::snap_wake::hits(&h.app, &proj, screen(model)).is_empty(), "nothing where the model has the plate");
+    // The selection distance that is set decides how near the pointer must be (#42042).
+    for (distance, reach) in [(3.0, 8.0), (6.0, 16.0), (12.0, 32.0_f32)] {
+        h.app.preferences.selection_distance = distance;
+        let near = |pixels: f32| {
+            let hits = crate::snap_wake::hits(&h.app, &proj, screen(drawn) + egui::vec2(pixels, 0.0));
+            hits.iter().any(|(_, hit, _)| matches!(hit, crate::viewport::Hit::Vertex { point, .. } if point.dist(drawn) < 1e-6))
+        };
+        assert_eq!((near(reach - 0.5), near(reach + 0.5)), (true, false), "a woken point at {distance} pixels");
+    }
+    h.app.preferences.selection_distance = 6.0;
     h.step(&json!({ "click": { "world": [75, 20, 10] } })).unwrap();
     let from = &h.app.dialog.as_ref().unwrap().inputs[1].items;
     assert!(matches!(from.as_slice(), [Sel::Vertex { body, point }] if body == "Body1" && point.dist(drawn) < 1e-6), "{from:?}");
@@ -3298,6 +3348,121 @@ fn pointer_button(p: [f64; 2], pressed: bool) -> egui::Event {
 
 fn pointer_at(p: [f64; 2]) -> egui::Event {
     egui::Event::PointerMoved(egui::pos2(p[0] as f32, p[1] as f32))
+}
+
+/// A drag cut short, by the picks that have the handles going or by the dialog closing, ends there:
+/// the handles that come back leave the values alone until they are pressed again.
+#[test]
+fn a_drag_cut_short_leaves_later_values_alone() {
+    let pick = |h: &mut crate::scenario::Harness, x_mm: &str| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+        let Kind::Move { x, .. } = &mut d.kind else { panic!("not a move") };
+        *x = x_mm.into();
+    };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    for closes in [false, true] {
+        let mut h = move_triad_fixture();
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+        h.frame_with(vec![pointer_at(grip)]);
+        h.frame_with(vec![pointer_button(grip, true)]);
+        h.frame_with(vec![pointer_at(to)]);
+        assert_eq!(value(&h), "20 mm", "the drag is under way");
+        if closes {
+            h.app.dialog = None;
+        } else {
+            h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        }
+        h.frame_with(vec![]);
+        h.frame_with(vec![pointer_button(to, false)]);
+        if closes {
+            h.app.start("solid.move");
+        }
+        pick(&mut h, "3 mm");
+        h.frame_with(vec![pointer_at(later)]);
+        h.frames(3);
+        assert_eq!(value(&h), "3 mm", "closes: {closes}");
+        // Pressed again, they drag from there.
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+        h.frame_with(vec![pointer_at(grip)]);
+        h.frame_with(vec![pointer_button(grip, true)]);
+        h.frame_with(vec![pointer_at(to)]);
+        h.frame_with(vec![pointer_button(to, false)]);
+        assert_eq!(value(&h), "23 mm", "closes: {closes}");
+    }
+}
+
+/// OK pressed during a drag takes the handles away while it computes. When it fails, the dialog comes
+/// back with the values it had, and the handles leave them alone until they are pressed again.
+#[test]
+fn a_drag_cut_short_by_ok_leaves_the_values_alone() {
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let mut h = move_triad_fixture();
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    assert_eq!(value(&h), "20 mm", "the drag is under way");
+    let computing = crate::apply_off_thread_tests::hold_result(&mut h, false);
+    h.frame_with(vec![]);
+    h.frame_with(vec![pointer_button(to, false)]);
+    drop(computing);
+    h.frame_with(vec![pointer_at(later)]);
+    h.frames(3);
+    assert!(h.app.applying.is_none(), "OK failed");
+    assert_eq!(value(&h), "20 mm", "the handles moved it with no press");
+}
+
+/// The same with the position shown in a chosen frame: handles that go while a frame is picked end
+/// their drag.
+#[test]
+fn a_coordinate_drag_cut_short_leaves_later_values_alone() {
+    let frame = |h: &mut crate::scenario::Harness, mode| {
+        let mut d = h.app.dialog.take().unwrap();
+        coordinates::set(&mut h.app, &mut d, mode, coordinates::ORIGIN_PIVOT);
+        h.app.dialog = Some(d);
+        h.frames(2);
+    };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let mut h = move_triad_fixture();
+    frame(&mut h, coordinates::WORLD);
+    let before = value(&h);
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    let dragged = value(&h);
+    assert_ne!(dragged, before, "the drag is under way");
+    frame(&mut h, coordinates::REFERENCE);
+    assert!(coordinates::waiting(h.app.dialog.as_ref().unwrap()), "no frame is picked yet");
+    assert!(!dragging(&h.app), "the drag ended with the handles");
+    h.frame_with(vec![pointer_button(to, false)]);
+    frame(&mut h, coordinates::WORLD);
+    assert_eq!(value(&h), dragged);
+    h.frame_with(vec![pointer_at(later)]);
+    h.frames(3);
+    assert_eq!(value(&h), dragged, "the handles moved it with no press");
+    // Pressed again, they drag from there.
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    h.frame_with(vec![pointer_button(to, false)]);
+    assert_ne!(value(&h), dragged);
 }
 
 fn box_label(h: &mut crate::scenario::Harness) -> Option<&'static str> {
@@ -5392,7 +5557,8 @@ fn right_click_move(selected: &[Sel], at: [f64; 3], ring: bool) -> SolveApp {
     crate::context_menu::open(&mut app, egui::pos2(400.0, 300.0), Default::default());
     assert!(app.menu.face.is_some(), "the menu knows the face under the pointer");
     let rows = if ring { crate::context_menu::radial_items(&app) } else { crate::context_menu::items(&app, &crate::context_menu::Target::Viewport) };
-    let row = rows.iter().find(|i| i.label == "Move/Copy").expect("Move/Copy is offered");
+    let label = if !ring && selected.is_empty() { "Move/Copy Face" } else { "Move/Copy" };
+    let row = rows.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("{label} is offered"));
     crate::context_menu::run_item(&mut app, row, egui::pos2(400.0, 300.0));
     app
 }
