@@ -2403,7 +2403,7 @@ fn compute_file(
     // The display meshes are made once the design is in the window, which shows its bodies as
     // they come ([`crate::open_meshing`]): framing, picking and drawing never mesh on the UI.
     // Its outlines frame it in the window until it is meshed: measured here, not there.
-    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
         let _ = b.outline_bounds();
     });
     drop(world);
@@ -6484,6 +6484,40 @@ M30
         assert!(h.app.rebuild_queue.is_empty());
         assert!(!std::path::Path::new(&lost).exists());
         assert!(h.app.messages.iter().any(|m| m.error && m.count == 1 && m.text.contains("Not exported") && m.text.contains("lost.step")));
+    }
+
+    /// #45421: named views saved, renamed and deleted, and a Home view set, while the tab shows its
+    /// saved model are in the rebuilt design, which replaces the one shown. Restoring a view and
+    /// turning the camera don't wait.
+    #[test]
+    fn view_changes_made_during_the_rebuild_are_in_the_rebuilt_design() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        for name in ["Old", "Gone"] {
+            h.app.run("view.save", json!({"name": name, "camera": h.app.cam.captured()})).unwrap();
+        }
+        let file = h.app.session.doc.to_json();
+        h.app.session.provisional = true;
+        h.app.cam.distance = 321.0;
+        assert_eq!(crate::browser::save_view(&mut h.app, None), None, "it has no name yet");
+        h.app.cam.distance = 50.0;
+        h.app.run("view.rename", json!({"view": "Old", "name": "New"})).unwrap();
+        h.app.run("view.delete", json!({"view": "Gone"})).unwrap();
+        crate::view_gizmo::set_home(&mut h.app);
+        assert_eq!(h.app.rebuild_queue.len(), 4);
+        assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"), "{:?}", h.app.status);
+        h.app.run("view.apply", json!({"view": "Gone"})).unwrap();
+        h.app.run("view.apply", json!({"view": "front"})).unwrap();
+        assert_eq!(h.app.rebuild_queue.len(), 4, "a look at the design doesn't wait");
+
+        let rebuilt = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file).unwrap());
+        assert!(crate::documents::replace_provisional(&mut h.app, rebuilt));
+        run_after_rebuild(&mut h.app);
+        let doc = &h.app.session.doc;
+        let views: Vec<_> = doc.named_views.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(views, ["New", "Named View3"], "named as the third of three, before the other is deleted");
+        assert!((doc.named_views[1].distance - 321.0).abs() < 1e-9, "the camera as it was when it was saved");
+        assert!(doc.home_view.is_some());
     }
 
     #[test]

@@ -1,1 +1,0 @@
-| assets/locales/pending/french-command-labels.json | iZnogoude | Original French translation of 120 messages, drafted with Claude Code from the meaning of each English string, then reviewed and approved one by one by a French-speaking CAD user; no commercial CAD text used | MIT OR Apache-2.0 |
