@@ -1,0 +1,1 @@
+exchange: imported faces sewn across a small gap give a body whose tolerance allows its joined edge's (#44303)
