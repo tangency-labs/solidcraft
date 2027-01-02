@@ -5587,6 +5587,30 @@ fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
     }
 }
 
+/// #46379: a shaft of radius 17.192, 22.548 high, with a flat leaning 5.45 degrees. One long edge of the
+/// flat is chamfered 0.1439, then the other 0.4797 at 88 degrees. The chamfer's second side is over ten
+/// times the distance at one end, and the most a strip may hold, worked out from the distance alone, was
+/// 21.3 mm³: the right chamfer was thrown away for one with a single setting, which takes 37.04.
+///
+/// Worked out without the kernel, from sections square to the edge, both sizes in the faces' tangent
+/// planes, the distance on the shaft: 22.6 mm³.
+#[test]
+fn a_steep_chamfer_by_an_angle_on_a_shafts_leaning_flat_has_its_size() {
+    let mut s = Session::default();
+    let edge = |side: f64| json!([-1.201_19, side * 17.149_985, 10.1466]);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 17.192, "height": 22.548, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-1.201_19, 0, 10.1466], "axis": [0.995_484_76, 0, -0.094_923_21], "radius": 515.76, "height": 515.76, "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [edge(-1.0)], "body": "P", "distance": 0.1439}));
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [edge(1.0)], "body": "P", "distance": 0.4797, "angle": 88}));
+    let off = before - volume(&mut s);
+    assert!((off / 22.6 - 1.0).abs() < 0.03, "{off} off of {before}: {made}");
+}
+
 /// The same with two distances, 2.0995 and 1.2122, on two cones 40 high turned by 155 degrees: 41.8 mm³ of
 /// 9,562 and 40.4 of 6,753 were left, in 0.79.0 too.
 ///

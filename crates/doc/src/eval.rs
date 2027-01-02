@@ -894,12 +894,11 @@ impl ModelBody {
     /// of this geometry share it; a geometry edit makes a new body, which is measured anew. The
     /// last [`FACES_KEPT`] are kept. A measurement that was stopped can be tried again.
     pub fn faces_at(&self, tol: f64) -> kernel::Result<Arc<[kernel::FaceInfo]>> {
-        let key = tol.to_bits();
-        let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
-        let known = self.picks.faces.lock().ok().and_then(|list| list.iter().find(|(k, body, _)| same(k, body)).map(|(_, _, found)| found.clone()));
-        if let Some(found) = known {
+        if let Some(found) = self.faces_at_ready(tol) {
             return found;
         }
+        let key = tol.to_bits();
+        let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
         #[cfg(test)]
         cost_tests::count(|c| c.faces_at += 1);
         let found: kernel::Result<Arc<[kernel::FaceInfo]>> = self.body.faces(tol).map(Arc::from);
@@ -912,6 +911,14 @@ impl ModelBody {
             list.truncate(FACES_KEPT);
         }
         found
+    }
+
+    /// [`ModelBody::faces_at`] when it is worked out already, else `None`. It measures nothing, so
+    /// the window can ask while it draws.
+    pub fn faces_at_ready(&self, tol: f64) -> Option<kernel::Result<Arc<[kernel::FaceInfo]>>> {
+        let key = tol.to_bits();
+        let list = self.picks.faces.lock().ok()?;
+        list.iter().find(|(k, body, _)| *k == key && body.same(&self.body)).map(|(_, _, found)| found.clone())
     }
 
     /// The body's edges as `model.edges` lists them, at chord tolerance `tol`, worked out once
@@ -12291,13 +12298,66 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
 /// thousandth of that for the rotation), so the same relative placement reached through
 /// different whole-assembly motions (each rounding a little differently) reads the same.
 fn hash_placement(m: &Mat, h: &mut impl Hasher) {
-    for (col, column) in m.iter().enumerate() {
+    for v in placement_on_grid(m) {
+        v.to_bits().hash(h);
+    }
+}
+
+/// A placement's entries on [`hash_placement`]'s grid, each a whole number of its step.
+fn placement_on_grid(m: &Mat) -> impl Iterator<Item = f64> + '_ {
+    m.iter().enumerate().flat_map(|(col, column)| {
         let q = if col == 3 { QUANTUM } else { QUANTUM * 1e-3 };
-        for v in column {
+        column.iter().map(move |v| {
             let r = (v / q).round();
             // -0 and 0 are the same place.
-            (if r == 0.0 { 0.0f64 } else { r }).to_bits().hash(h);
-        }
+            if r == 0.0 { 0.0f64 } else { r }
+        })
+    })
+}
+
+/// Where body `b`, in a component placed at `component`, is placed relative to the reading frame
+/// `inverse`, multiplied out as the cache key does ([`hash_placed_bodies`]): a refusal that
+/// tests this placement on the key's grid sees exactly what the key sees (#35407).
+pub(crate) fn keyed_placement(doc: &Document, inverse: &Mat, component: &Mat, b: &ModelBody) -> Mat {
+    let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(component, offset)).unwrap_or(*component);
+    crate::mat_mul(inverse, &world)
+}
+
+/// Whether placement `m` reads as no placement at all on [`hash_placement`]'s grid: where a
+/// result is kept or refused by whether a body is placed apart, the answer follows what the
+/// cache key sees, so a move too small to change the key never changes the answer (#35407).
+pub(crate) fn placement_reads_as_identity(m: &Mat) -> bool {
+    placement_on_grid(m).eq(placement_on_grid(&crate::assembly::IDENTITY))
+}
+
+#[cfg(test)]
+mod placement_grid_tests {
+    use super::placement_reads_as_identity;
+    use crate::assembly::IDENTITY;
+
+    /// No placement, and a move or turn below the grid's step, read as none; a move of a
+    /// hundredth of a millimetre or a turn of a thousandth of a radian do not.
+    #[test]
+    fn a_move_below_the_cache_grid_reads_as_no_placement() {
+        let moved = |x: f64| {
+            let mut m = IDENTITY;
+            m[3][0] = x;
+            m
+        };
+        // A small turn about z, its cosine and sine to second order.
+        let turned = |a: f64| {
+            let mut m = IDENTITY;
+            m[0][0] = 1.0 - a * a / 2.0;
+            m[0][1] = a;
+            m[1][0] = -a;
+            m[1][1] = 1.0 - a * a / 2.0;
+            m
+        };
+        assert!(placement_reads_as_identity(&IDENTITY));
+        assert!(placement_reads_as_identity(&moved(1e-7)) && placement_reads_as_identity(&moved(-1e-7)));
+        assert!(placement_reads_as_identity(&turned(1e-10)));
+        assert!(!placement_reads_as_identity(&moved(0.01)));
+        assert!(!placement_reads_as_identity(&turned(1e-3)));
     }
 }
 
@@ -13426,7 +13486,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // component, and a plane the design names is found there: each is taken into the frame of
         // its body, so moving a body that lies outside that component, relative to it, extends it
         // again (one in it is read in its own frame, wherever the component goes).
-        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, mode, .. } => {
             let target = match up_to {
                 Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
                 _ => None,
@@ -13447,9 +13507,19 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     }
                 }
             } else if let Some(target) = target {
-                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                // A law strip may stand alone, kept in the feature's frame (#35407): its
+                // placements are read from there, so moving the sheet and its target together
+                // evaluates it again too.
+                if *mode != crate::ExtendMode::Law {
+                    frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                }
                 reads.placed_body(st, body);
                 reads.placed_body(st, target);
+            } else if *mode == crate::ExtendMode::Law {
+                // A law strip off edges between two faces is a new body, kept in the feature's
+                // frame only where the sheet is (#35407): moving the sheet's part evaluates it
+                // again, to be refused there.
+                reads.placed_body(st, body);
             }
             // The sheets beside it are read too, for the note that a side has left one (#37159):
             // those kept where it is. Only a move of its own can take a sheet of its component
@@ -14310,8 +14380,7 @@ fn hash_placed_bodies(
             Some(b) => {
                 let component = component_of(b);
                 let m = *frames.entry(component).or_insert_with(|| doc.component_transform(component));
-                let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
-                hash_placement(&crate::mat_mul(inverse, &world), h);
+                hash_placement(&keyed_placement(doc, inverse, &m, b), h);
             }
             None => u8::MAX.hash(h),
         }
@@ -31384,6 +31453,10 @@ fn feature_tools_with_constructor(
         }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
+        // A pattern's or mirror's copy of an Emboss with no picked face is a copy of the prisms it
+        // raises or sinks (#23815). One on a picked face is built again on the face each copy lands
+        // on (`replay_planned`).
+        FeatureKind::Emboss { face: None, .. } => Ok(unnamed(more::emboss_tools(vals, st, f)?)),
         // A pattern's or mirror's copy of a Surface Loft or a new Boundary Surface is a copy of the
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
@@ -37181,10 +37254,10 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                     | FeatureKind::SnapFit { .. }
                     | FeatureKind::Rest { .. }
                     | FeatureKind::SurfaceTrim { .. }
-                    | FeatureKind::SurfaceExtend { .. }
                     | FeatureKind::Sweep { .. }
                     | FeatureKind::SurfaceSweep { .. }
             )
+            || f.kind.extend_target_slot() == Some(k)
             || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
             || matches!(&f.kind, FeatureKind::SurfaceMorph { faces, .. } if k >= faces.len())
         {
@@ -38581,6 +38654,13 @@ fn pattern_tool_positions(
         // A Remove leaves nothing at its copies to mark: the bodies it removes are gone.
         FeatureKind::Remove { .. } => Ok(Vec::new()),
         FeatureKind::Thread { face, .. } | FeatureKind::TransformFace { face, .. } => Ok(vec![(single, [face.0; 2])]),
+        // An Emboss on a picked face is marked at its pick, taken from the placement it was made in
+        // to its body's frame, where its copies are made, and shown from there in this one.
+        FeatureKind::Emboss { face: Some(face), .. } => {
+            let on = st.body(&face.body).and_then(|b| Some((more::emboss_pick(doc, src, face, b).ok()?, body_in(doc, own, b))));
+            let at = on.map_or(face.at.0, |(pick, frame)| frame.map_or(pick, |frame| crate::apply_point(&frame, pick)));
+            Ok(vec![(single, [at; 2])])
+        }
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
             .map(|(body, path)| {
@@ -40782,7 +40862,10 @@ fn replay_planned(
     // chamfer picked before the hole it blends would otherwise find no edge to copy.
     let (mut missed, mut total) = (0usize, 0usize);
     let own = f.component;
-    let output_slots = matches!(f.kind, FeatureKind::Pattern { .. }) && plan.iter().all(|(src, _, _)| feature_op(src).0 == Operation::NewBody);
+    // (An Emboss with no picked face keeps its operation in its own kind: its copies join or cut,
+    // `copy_targets`, and make no body.)
+    let output_slots = matches!(f.kind, FeatureKind::Pattern { .. })
+        && plan.iter().all(|(src, _, _)| feature_op(src).0 == Operation::NewBody && !matches!(src.kind, FeatureKind::Emboss { face: None, .. }));
     let skips = plan.iter().any(|(_, active, all)| active.len() < *all || active.iter().any(|copy| !copy.skipped.is_empty()));
     // A separate rib's or web's copy is found to be buried only as it is built, so the slots are
     // counted from the first source on; they are recorded only when a copy is left out.
@@ -41250,6 +41333,36 @@ fn replay_planned(
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
                 let before = before_this(began_with.as_ref(), target);
                 moved.apply(MovedBy { doc, f, history }, target, before)?;
+            }
+            continue;
+        }
+        // An Emboss on a picked face is built again on the face each copy lands on, of the body it
+        // picked or of this pattern's copy of that body, with its profiles and their sketch plane
+        // moved by the copy (#23815): wrapped or projected there as the Emboss itself is. One with
+        // no picked face is copied as its prisms, below.
+        if let FeatureKind::Emboss { face: Some(face), .. } = &src.kind {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let seed = more::emboss_seed(doc, vals, inputs.before(sources, src)?, st, f, src, face)?;
+            let body = Some(face.body.clone());
+            let picks = PickFrames::on_body(doc, st, own, &face.body);
+            let per_instance = instance_body_targets(doc, st, f.id, src.id, &body, mats, true);
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
+                let instance_body = match per_instance.as_ref().and_then(|per| per.get(k)) {
+                    Some(InstanceBodyTarget::AlreadyApplied) => continue,
+                    Some(InstanceBodyTarget::Apply(names)) => Some(names.as_slice()),
+                    None => None,
+                };
+                let (m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &[seed.at], &body, instance_body)?;
+                let (Some(mb), Some(at)) = (st.bodies.get(i).cloned(), moved.first().copied()) else { return Err(DocError::Invalid("body".into())) };
+                let made = more::emboss_copy(&seed, &mb, &m, at, warning).map_err(|e| more::emboss_copy_refused(src, placement.slot.number, e))?;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = mb.remade(made);
+                }
             }
             continue;
         }
@@ -42201,6 +42314,9 @@ fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Featu
         FeatureKind::Combine { target, operation, .. } => {
             (if *operation == Operation::NewBody { Operation::Join } else { *operation }, vec![target.0.clone()])
         }
+        // An Emboss's copies join its targets, or are cut from them, as the Emboss is (#23815): it
+        // keeps its targets in its own kind, not in `feature_op`.
+        FeatureKind::Emboss { deboss, targets, .. } => (if *deboss { Operation::Cut } else { Operation::Join }, crate::plain(targets)),
         _ => feature_op(src),
     };
     if !src.participant_features.is_empty() {
@@ -46306,13 +46422,11 @@ fn eval_feature_kind(
             // A join one sheet thick in the plane of a flat panel of a sheet made from surfaces
             // becomes part of that panel. A Join to an object (#6424) is left to the generic path
             // below, which joins the object as well.
-            if *operation == Operation::Join
-                && to_body.is_empty()
-                && matches!(f.kind, FeatureKind::Extrude { .. })
-                && !st.surface_sheets.is_empty()
-                && !more::surface_sheet_join(f, st, targets, constructor.as_ref())?.is_empty()
-            {
-                return Ok(());
+            if *operation == Operation::Join && to_body.is_empty() && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
+                let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+                if !more::surface_sheet_join(f, st, &bodies, targets, constructor.as_ref())?.is_empty() {
+                    return Ok(());
+                }
             }
             // A Join extrude to an object joins that object too (#6424): the tool and the body
             // it runs to are one body, not only the body the profile was sketched on.

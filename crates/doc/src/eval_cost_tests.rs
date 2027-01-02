@@ -839,6 +839,8 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Block".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap(), 0));
     let snapshot = state.clone();
+    let lookup = counted(|| assert!(snapshot.bodies[0].faces_at_ready(0.01).is_none()));
+    assert_eq!(lookup.faces_at, 0);
     let work = counted(|| {
         for _ in 0..8 {
             assert_eq!(state.bodies[0].faces_at(0.01).unwrap().len(), 6);
@@ -847,6 +849,10 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
         }
     });
     assert_eq!(work.faces_at, 1, "every rebuild and every snapshot shares one measurement: {work:?}");
+
+    let ready = snapshot.bodies[0].faces_at_ready(0.01).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&ready, &state.bodies[0].faces_at(0.01).unwrap()));
+    assert!(snapshot.bodies[0].faces_at_ready(0.02).is_none());
 
     // Another tolerance is another measurement, kept beside the first.
     let work = counted(|| {
@@ -858,6 +864,8 @@ fn face_measurements_are_made_once_per_body_and_tolerance() {
 
     // Body is public; a clone's old measurement must never mask a direct replacement.
     state.bodies[0].body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    assert!(state.bodies[0].faces_at_ready(0.01).is_none());
+    assert!(Arc::ptr_eq(&ready, &snapshot.bodies[0].faces_at_ready(0.01).unwrap().unwrap()));
     let work = counted(|| {
         for _ in 0..3 {
             assert!((measured_area(&state.bodies[0], 0.01) - 600.0).abs() < 1e-6);
@@ -4303,6 +4311,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             distance: "10".into(),
             mode: ExtendMode::default(),
             angle: None,
+            face: None,
             up_to: None,
             neighbours: true,
             stays_surface: true,

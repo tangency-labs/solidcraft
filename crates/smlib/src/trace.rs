@@ -259,6 +259,12 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
     json!({"kind": kind, "points": points, "tolerance": tolerance, "picked": picked})
 }
 
+/// As [`picks`], for edges the operation picked itself: `indices`, one for each of `points`.
+pub(crate) fn resolved_edges(points: &[[f64; 3]], tolerance: f64, indices: &[usize]) -> Value {
+    let picked: Vec<Value> = indices.iter().map(|i| json!({"index": i, "at": []})).collect();
+    json!({"kind": "edge", "points": points, "tolerance": tolerance, "picked": picked})
+}
+
 /// A profile, path or section curve as data.
 pub(crate) fn curve(c: &Curve) -> Value {
     match c {
@@ -364,6 +370,33 @@ mod tests {
                 "origin": origin, "axis": axis, "angle": angle, "translate": translate
             })
         );
+    }
+
+    /// Several edges of a flat sheet moved at once are traced as the edges that moved, also where
+    /// a pick at a corner is as near to the edge beside it and a pick of its own takes that one.
+    #[test]
+    fn extend_flat_sheet_records_the_edges_it_moved() {
+        let at = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [14.0, 6.0, 0.0], [5.0, 12.0, 0.0], [-4.0, 6.0, 0.0]];
+        let side = |i: usize| crate::sweeps::Curve::Line { start: at[i], end: at[(i + 1) % 5] };
+        let sheet = Brep::planar_faces(&[2, 0, 3, 1, 4].map(side)).unwrap();
+        let mut another = 0;
+        for i in 0..5 {
+            let (a, b) = (at[(i + 2) % 5], at[(i + 3) % 5]);
+            let points = [at[i], [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0]];
+            let run = Run::new();
+            run.within(|| sheet.extend_flat_sheet(&points, 0.01, 1.0)).unwrap().unwrap();
+            let events = run.take();
+            let recorded = events.iter().find_map(|e| match e {
+                Event::Call { op: "extend_flat_sheet", params, .. } => Some(params["edges"].clone()),
+                _ => None,
+            });
+            let moved = crate::core::trim::flat_sheet_edges(sheet.core(), &points, 0.01).unwrap();
+            let picked: Vec<Value> = moved.iter().map(|i| json!({"index": i, "at": []})).collect();
+            assert_eq!(recorded, Some(json!({"kind": "edge", "points": points, "tolerance": 0.01, "picked": picked})));
+            let again = picks(&sheet, PickKind::NearestEdge, &points, 0.01);
+            another += usize::from(again["picked"][0]["index"] != json!(moved[0]));
+        }
+        assert!(another > 0, "a corner where a second pick takes the other edge");
     }
 
     /// Two runs traced side by side on two threads keep their own events: each has its own

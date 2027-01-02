@@ -76,7 +76,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
     SeamSplit as Split,
 };
-use solidcore::blend::cut_apart::{only_cut_apart, takes_too_much};
+use solidcore::blend::cut_apart::{only_cut_apart, strip_by_angle, takes_too_much};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -12845,7 +12845,14 @@ fn blend_session(
                 if let Some(picked) = asked_edges_on(asked, order, edges) {
                     apart = only_cut_apart(k, asked, b, &picked, each)?;
                     strip = !apart
-                        && keeps_the_strip(k, asked, b, &picked, each, held_chamfers() != held)?;
+                        && keeps_the_strip(
+                            k,
+                            (asked, &*b),
+                            &picked,
+                            each,
+                            None,
+                            held_chamfers() != held,
+                        )?;
                 }
                 if apart {
                     return Ok(Err(cut_apart()));
@@ -13101,20 +13108,27 @@ fn held_chamfers() -> (u64, u64) {
 /// `sizes`, kept the strip beside it instead of the body ([`takes_too_much`]). One that was `held` can
 /// be built another way, so taking too much is enough; another has to have lost most of the body. The
 /// volume of a body of many faces is measured only for one held, or that lost half of its faces: a
-/// strip has few.
+/// strip has few. `by_angle` is the first face of each edge and the angle to it, where the second size
+/// is one.
 fn keeps_the_strip(
     k: &Kernel,
-    before: &Brep,
-    after: &Brep,
+    (before, after): (&Brep, &Brep),
     picked: &[EdgeId],
     sizes: &[f64],
+    by_angle: Option<(&[FaceId], f64)>,
     held: bool,
 ) -> solidcore::Result<bool> {
     let (was, now) = (before.face_list().len(), after.face_list().len());
     if !held && was > FEW_FACES && 2 * now >= was {
         return Ok(false);
     }
-    let taken = takes_too_much(k, before, after, picked, sizes)?;
+    let strip = match (by_angle, sizes) {
+        (Some((first, angle)), &[distance, ..]) => {
+            strip_by_angle(k, before, picked, first, distance, angle)?
+        }
+        _ => None,
+    };
+    let taken = takes_too_much(k, before, after, picked, sizes, strip)?;
     Ok(taken.is_some_and(|share| held || share > 0.5))
 }
 
@@ -19538,12 +19552,13 @@ fn chamfer_sides_session(
             let made = done(k, b, expect, contract)?;
             // (not upstream, solidcraft#43332) refused, so the body is put back
             if let (Some(asked), Ok(())) = (&asked, &made) {
-                let most = match second {
-                    ChamferSecond::Distance(other) => distance.max(other),
-                    ChamferSecond::Angle(_) => distance,
+                let (most, by_angle) = match second {
+                    ChamferSecond::Distance(other) => (distance.max(other), None),
+                    ChamferSecond::Angle(angle) => (distance, Some((faces.as_slice(), angle))),
                 };
                 let sizes = vec![most; picked.len()];
-                if keeps_the_strip(k, asked, b, &picked, &sizes, held_chamfers() != held)? {
+                let held = held_chamfers() != held;
+                if keeps_the_strip(k, (asked, &*b), &picked, &sizes, by_angle, held)? {
                     return Ok(Err(strip_kept()));
                 }
             }
