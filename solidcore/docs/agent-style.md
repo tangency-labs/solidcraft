@@ -28,8 +28,12 @@ nice -n 10 cargo test-group blend fillet_session::
 nice -n 10 cargo test --profile goldens -p solidcore --lib --tests
 ```
 
-A filter alone still builds every test program. Find your group in
-`crates/solidcore/tests/<group>/main.rs`. Omit the filter to run the whole group.
+A filter alone still builds every test program. Find the test targets in
+`crates/solidcore/Cargo.toml`. Most groups start in
+`crates/solidcore/tests/<group>/main.rs`. The `panic_fuzz` target has its own
+file, `crates/solidcore/tests/panic_fuzz.rs`, because it installs a process-wide
+panic hook. Omit the filter to run a whole target.
+
 The shortcut builds the solidcore package at level 0 and reuses the fully
 optimised geometry crates from the goldens profile. This saves time on test
 edits. The test binary can be larger and take longer to run. Use the usual
