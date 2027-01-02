@@ -2915,7 +2915,7 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
 pub(crate) fn build_motion(before: &ModelState, after: &ModelState, mut colors: Colors) -> Built {
     colors.tint_new = false;
     colors.cut_tint = false;
-    build_scene(before, after, colors, None, true, &HashMap::new())
+    build_scene(before, after, colors, None, true, &HashMap::new(), display_quality::current())
 }
 
 pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
@@ -2939,7 +2939,7 @@ pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit:
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
 /// preview standing in for it); an intersect, the tools' material it drops as yellow ghosts.
 fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<&Combine>, looks: &HashMap<String, [u8; 4]>) -> Built {
-    build_scene(before, after, c, combine, false, looks)
+    build_scene(before, after, c, combine, false, looks, display_quality::current())
 }
 
 /// The colour and opacity each new body has once the previewed commands are applied (its look,
@@ -3014,7 +3014,7 @@ fn drawn_mesh(a: &ModelBody, q: DisplayQuality) -> solidcraft_engine::kernel::Re
 
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
-/// drawn see-through.
+/// drawn see-through. `q`: the quality the view draws at ([`drawn_mesh`]).
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -3022,6 +3022,7 @@ fn build_scene(
     combine: Option<&Combine>,
     motion: bool,
     looks: &HashMap<String, [u8; 4]>,
+    q: DisplayQuality,
 ) -> Built {
     let mut sc = GpuScene::default();
     let added_color = sc.color(c.added);
@@ -3084,7 +3085,7 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = match drawn_mesh(a, display_quality::current()) {
+        let am = match drawn_mesh(a, q) {
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
@@ -3886,12 +3887,8 @@ mod tests {
         s.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"}))
             .unwrap();
         let (p, _) = s.preview_world_evaluated(&cmds).unwrap();
-        let before = display_quality::current();
-        build_as(&p.before, &p.after, colors(), None, &HashMap::new());
-        if (before, display_quality::current()) != (DisplayQuality::Normal, DisplayQuality::Normal) {
-            // (another test's window set the process's quality meanwhile)
-            return;
-        }
+        // (given here: another test's window may set the process's own quality at any moment)
+        build_scene(&p.before, &p.after, colors(), None, false, &HashMap::new(), DisplayQuality::Normal);
         let made = |name: &str| p.after.body(name).unwrap().display_plan_made(DisplayQuality::Normal);
         assert!(made("Post"));
         assert!(!made("Other"), "a body the commands leave alone is not planned for the preview");
