@@ -291,7 +291,7 @@ commands:
                   check in headless Chrome that the web app works offline and updates to a new
                   build (a stand-in app, or the web build in DIR such as dist/web)
   fast [--base REF] [-p PACKAGE]... [--units ID,...] [--no-tests] [--list] [-- TEST ARGS]
-                  the check before a commit and a push: what the change touches, against REF
+                  a narrower check for while you work: what the change touches, against REF
                   (default origin/main; committed, uncommitted and untracked files). Formats,
                   runs the quick checks of ci, workspace clippy, and the tests of the packages
                   whose files changed (scripts/ci/affected.py --owners; heavy tests skipped).

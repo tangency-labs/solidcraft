@@ -1,6 +1,7 @@
-//! `cargo xtask fast`: the local check before a commit and a push. It checks what the change
-//! touches and leaves the rest to CI, which runs the full gate on every pull request (and the
-//! heavy tests in the merge queue).
+//! `cargo xtask fast`: a narrower check than `cargo xtask ci`, for while you work. It checks what the
+//! change touches and leaves the rest to CI, which runs the full gate on every pull request (and the
+//! heavy tests in the merge queue). It is not the check before a push: that is `cargo xtask ci`. Code
+//! in `solidcore/` needs this one too, as `ci` does not test that workspace.
 //!
 //! 1. The packages to test are the ones the change itself touches: the files that differ from
 //!    the base (`origin/main`, else `main`), committed, uncommitted or untracked, mapped to
