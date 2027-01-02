@@ -41,6 +41,48 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Sets whether this thread's extrusions and revolves from now on leave a profile's curve that
+/// turns back on itself as it is, giving the setting before, for the caller to put back. Such a
+/// curve is otherwise cut round the turn, for a body that passes the check by itself.
+pub fn leave_sharp_turns(on: bool) -> bool {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::leave_sharp_turns(on),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => on,
+    }
+}
+
+/// While it lives, this thread's sweeps leave such curves as they are, or not
+/// ([`leave_sharp_turns`]).
+pub struct LeavingTurns(bool);
+
+impl LeavingTurns {
+    /// Leaves them as they are where `on`.
+    #[must_use]
+    pub fn new(on: bool) -> Self {
+        Self(leave_sharp_turns(on))
+    }
+}
+
+impl Drop for LeavingTurns {
+    fn drop(&mut self) {
+        leave_sharp_turns(self.0);
+    }
+}
+
+/// How many curves this thread has left as they are for [`leave_sharp_turns`], a count that only
+/// grows: 0 in the stub build, which sweeps nothing.
+#[must_use]
+pub fn sharp_turns_left() -> u64 {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::sharp_turns_left(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => 0,
+    }
+}
+
 /// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
 /// already name any; a certified thread, a mesh, and a body that already names unchecked faces are
 /// unchanged. The stub build builds no faces, so its bodies are unchanged.

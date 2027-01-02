@@ -92,7 +92,8 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
-use crate::surface::surface::assert_valid::{control_line_turns_back, fails_net_fold_test};
+use crate::nurbs::net_monotonic::control_line_turns_back;
+use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::Surface;
 
 /// The operation this module's failures name.

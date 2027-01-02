@@ -320,6 +320,13 @@ impl Unchecked {
         }
         self.operands.lock().ok().and_then(|mut r| r.take())
     }
+
+    /// Puts back the operands [`Self::take`] gave.
+    fn give_back(&self, operands: Vec<Operand>) {
+        if let Ok(mut r) = self.operands.lock() {
+            *r = Some(operands);
+        }
+    }
 }
 
 /// Outcome of checking a decoded record as [`Body::smlib`] imports it
@@ -1117,12 +1124,37 @@ pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
 /// made is checked at the stitch's scope ([`check_imported_stitched`]). A mesh body has
 /// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
+    judge_kept(body, false)
+}
+
+/// [`check_kept`] of `body` before the end of its feature, which then still judges it as the step
+/// that made it left it: for a feature that does its work another way where the check refuses it.
+///
+/// # Errors
+/// As [`check_kept`].
+pub fn check_kept_ahead(body: &Body) -> Result<()> {
+    judge_kept(body, true)
+}
+
+/// [`check_kept`], and with `ahead` the step's operands put back for the check at the end.
+fn judge_kept(body: &Body, ahead: bool) -> Result<()> {
     if no_kept_check_needed(body) {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
-        Some((u, operands)) => check_kept_step(&u.what, body, &operands, u.cut_target),
+        Some((u, operands)) if u.proved && body.smlib().is_ok() => {
+            if ahead {
+                u.give_back(operands);
+            }
+            Ok(())
+        }
+        Some((u, operands)) => {
+            let judged = check_kept_step(&u.what, body, &operands, u.cut_target);
+            if ahead {
+                u.give_back(operands);
+            }
+            judged
+        }
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
             "SMLib",

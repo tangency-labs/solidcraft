@@ -39,6 +39,14 @@ pub fn check_kept(body: &Body) -> Result<()> {
     unchecked("the check of a kept body")
 }
 
+/// [`check_kept`], before the end of the feature: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn check_kept_ahead(body: &Body) -> Result<()> {
+    unchecked("the check of a kept body")
+}
+
 /// Whether [`check_kept`] still judges `body` as the step that made it left it: no stub step
 /// leaves a body unchecked, so always.
 #[must_use]

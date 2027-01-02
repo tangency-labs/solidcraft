@@ -313,6 +313,10 @@ pub(crate) fn with_own_memos<R>(memos: Option<SharedMemos>, f: impl FnOnce() -> 
     f()
 }
 
+pub use solidcore::primitive::primitive_creation::p3::{
+    leave_sharp_turns, sharp_turns_cut, sharp_turns_left,
+};
+
 /// Whether this thread's calls only try sizes ([`trying_sizes`]).
 #[must_use]
 pub fn tries_sizes() -> bool {
