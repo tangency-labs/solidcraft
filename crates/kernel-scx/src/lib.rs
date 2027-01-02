@@ -43,6 +43,7 @@ mod warned;
 
 use std::sync::Arc;
 
+use solidcraft_kernel_api::op_values::LoftShape;
 use solidcraft_kernel_api::{
     BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, Helix, Loop2, NeutralBody, PathSpan, Plane, PointPath, Primitive, RailFit,
     Region2, StoredBody, SweepOptions, Vec3,
@@ -103,6 +104,15 @@ impl HeldKernel for ScxKernel {
 
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Some(held(loft::through_regions(sections)))
+    }
+
+    fn loft_regions_shaped(
+        &self,
+        sections: &[(Plane, Region2)],
+        joins: &[bool],
+        shape: &LoftShape,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(held(loft::through_drawn(sections, joins, shape)))
     }
 
     fn loft_to_point(
