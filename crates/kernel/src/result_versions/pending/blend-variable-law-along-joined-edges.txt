@@ -1,0 +1,1 @@
+blend: a variable or spline fillet runs its radius law once along picked edges joined end to end, a closed loop included, whatever the order of the picks (#44398)

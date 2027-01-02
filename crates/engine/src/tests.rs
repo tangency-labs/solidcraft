@@ -8170,6 +8170,7 @@ mod uprights_between_unequal_rims_saved;
 mod variable_round_of_cut_rims_saved;
 mod variable_round_on_a_closed_rim;
 mod variable_round_one_face_saved;
+mod variable_round_pocket_floor_saved;
 mod varying_round_curved_side_saved;
 mod weaving_blend_saved;
 mod window_round_saved;
@@ -16704,6 +16705,111 @@ fn a_variable_round_of_a_notched_rim_builds_as_the_constant_one() {
     let (v3, v6) = (round(true, 0.3, None, false).0, round(true, 0.6, None, false).0);
     let (v, _) = round(true, 0.3, Some(0.6), true);
     assert!(v6 < v && v < v3, "{v} not between {v6} and {v3}");
+}
+
+/// #44398: a variable fillet of edges joined end to end runs one law along them all, whatever
+/// order they are picked in. The floor of a pocket 20 x 14 x 8 cut into the top of a 40 x 30 x
+/// 20 block, its corner at (10, 8, 12), the edges picked by their middles. Round the floor's
+/// loop, 2 at that corner, 3 half way round (34 along its 68) and 2 back at it, three orders of
+/// the picks give one volume to the bit, and no warning; so do both orders of the open run of
+/// the first two edges, 2 growing to 3 over its 34. At a position s along the run the ball of
+/// radius r(s) stands r off the floor and the wall, so a slice 0.04 thick across the middle of
+/// an edge holds (1 - pi/4) r^2 of the round per unit thickness, less by a share that goes with
+/// the square of the law's slope: on a 20 mm edge 2 -> 3 -> 2 (a slope of 1/10) takes
+/// 27.093682 mm3 ([`chord_and_variable_fillets`]) where its circles take
+/// (1 - pi/4) 20 (4 + 6 + 9) / 3 = 27.182899, 0.33% less, so a slope of 1/34 leaves under 0.03%
+/// on the area and 0.015% on the radius. The middles at s = 10, 27, 44 and 61 have 2 + 10/34,
+/// 2 + 27/34, 3 - 10/34 and 3 - 27/34 round the loop, and the first two the same along the
+/// open run. Each picked edge took the whole law before, one after another, over what the
+/// rounds before it had left of it: about 3 at each middle of the loop, and 21844.163,
+/// 21844.290 and 21844.065 mm3 for these orders.
+#[test]
+fn a_variable_fillet_of_a_pocket_floor_runs_one_law_whatever_the_pick_order() {
+    let middles = [[20.0, 8.0, 12.0], [30.0, 15.0, 12.0], [20.0, 22.0, 12.0], [10.0, 15.0, 12.0]];
+    // the slice across edge i's middle, 4 into the pocket's corner: its corner and size
+    let (d, a) = (0.02, 4.0);
+    let slices = [
+        ([20.0 - d, 8.0, 12.0], [2.0 * d, a, a]),
+        ([30.0 - a, 15.0 - d, 12.0], [a, 2.0 * d, a]),
+        ([20.0 - d, 22.0 - a, 12.0], [2.0 * d, a, a]),
+        ([10.0, 15.0 - d, 12.0], [a, 2.0 * d, a]),
+    ];
+    let round = |order: &[usize], law: &Value, slice: Option<usize>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 14, "height": 8, "corner": [10, 8, 12], "operation": "cut", "targets": ["P"]}));
+        let mut params = law.clone();
+        params["edges"] = json!(order.iter().map(|&i| middles[i]).collect::<Vec<_>>());
+        params["start"] = json!([10, 8, 12]);
+        let out = run(&mut s, "solid.fillet", params);
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone());
+        assert_eq!(warning, None, "{order:?}");
+        if let Some(i) = slice {
+            let (corner, [x, y, z]) = slices[i];
+            run(&mut s, "solid.box", json!({"length": x, "width": y, "height": z, "corner": corner, "operation": "intersect", "targets": ["P"]}));
+        }
+        run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    let radius = |held: f64| (held / (2.0 * d) / (1.0 - PI / 4.0)).sqrt();
+    let peak = json!({"type": "variable", "radius": 2, "radius2": 2, "mid": [[0.5, 3]]});
+    let line = json!({"type": "variable", "radius": 2, "radius2": 3});
+    let want = [2.0 + 10.0 / 34.0, 2.0 + 27.0 / 34.0, 3.0 - 10.0 / 34.0, 3.0 - 27.0 / 34.0];
+    let first = round(&[0, 1, 2, 3], &peak, None);
+    for order in [[3, 2, 1, 0], [2, 0, 3, 1]] {
+        let v = round(&order, &peak, None);
+        assert_eq!(v.to_bits(), first.to_bits(), "{order:?}: {v} against {first}");
+    }
+    for (i, r) in want.iter().enumerate() {
+        let got = radius(round(&[2, 0, 3, 1], &peak, Some(i)));
+        assert!(rel(got, *r) < 1e-3, "loop, edge {i}: {got} against {r}");
+    }
+    let first = round(&[0, 1], &line, None);
+    let v = round(&[1, 0], &line, None);
+    assert_eq!(v.to_bits(), first.to_bits(), "{v} against {first}");
+    for (i, r) in want.iter().take(2).enumerate() {
+        let got = radius(round(&[1, 0], &line, Some(i)));
+        assert!(rel(got, *r) < 1e-3, "open, edge {i}: {got} against {r}");
+    }
+}
+
+/// #44398: the six top edges of an L plate 200 deep (its outline (0, 0), (460.7, 0), (460.7, 296),
+/// (120, 296), (120, 436), (0, 436)) with a variable fillet: 20 at (120, 436, 0), 28 at 0.3 and 26
+/// at the end. At this size and at 1/100 of it the kernel refuses the radius run once round the
+/// loop, at the inside corner (120, 296, 0), and each edge in turn too: each edge then takes the
+/// whole law, all in one blend, as before picks joined end to end were one run, and the warning
+/// says so. At 1/10 of the size the law runs once round, with no warning. The radius stays
+/// between 20 and 28, so each part lies between the constant rounds of those two (a larger round
+/// takes more off each convex edge), and the part at 1/100 of the size is the large one scaled
+/// by 1/100 in each direction, 1e-6 of its volume.
+#[test]
+fn a_variable_fillet_round_an_l_plates_top_builds_at_each_size() {
+    let part = |k: f64, mut fillet: Value| {
+        let outline = [(0.0, 0.0), (460.7, 0.0), (460.7, 296.0), (120.0, 296.0), (120.0, 436.0), (0.0, 436.0)];
+        let points: Vec<[f64; 2]> = outline.iter().chain(outline.first()).map(|&(x, y)| [x * k, y * k]).collect();
+        let middles: Vec<[f64; 3]> = points.iter().zip(points.iter().skip(1)).map(|(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0]).collect();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({ "points": points }));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 200.0 * k, "direction": "negative", "operation": "new", "body_name": "P"}));
+        fillet["edges"] = json!(middles);
+        let out = run(&mut s, "solid.fillet", fillet);
+        let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone());
+        (run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap(), warning)
+    };
+    let mut volumes = Vec::new();
+    for k in [1.0, 0.1, 0.01] {
+        let law =
+            json!({"type": "variable", "radius": 20.0 * k, "radius2": 26.0 * k, "mid": [[0.3, 28.0 * k]], "start": [120.0 * k, 436.0 * k, 0.0]});
+        let (v, warning) = part(k, law);
+        let (least, _) = part(k, json!({"radius": 28.0 * k}));
+        let (most, _) = part(k, json!({"radius": 20.0 * k}));
+        assert!(least < v && v < most, "{k}: {v} not between {least} and {most}");
+        let each = warning.as_deref().is_some_and(|w| w.contains("so each pick takes it, all in one blend"));
+        assert_eq!(each, k != 0.1, "{k}: {warning:?}");
+        volumes.push(v);
+    }
+    assert!(rel(volumes[2] * 1e6, volumes[0]) < 1e-9, "{volumes:?}");
 }
 
 /// The volume of the cone frustum 25 to 15 in radius and 30 high whose top rim has a variable fillet
