@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/cube-hair-notch-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: two cubes that overlap by a hair, one cut from the other, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

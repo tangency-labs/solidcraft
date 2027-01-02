@@ -1,6 +1,6 @@
 //! Insert Edge's whole loop at a chosen position of the hovered edge instead of the middle of a face.
 use super::*;
-use solidcraft_engine::doc::expr::Kind;
+use controls::Measure;
 
 /// How close to the middle, as a share of the edge, the cursor gives exactly the middle.
 const MIDDLE: f64 = 0.02;
@@ -14,26 +14,17 @@ pub(super) struct State {
     /// The last click made while the edge curves were being prepared, with its distance and view. [`tick`] inserts its loop.
     pub click: Option<(curves::Key, String, Proj, Pos2)>,
 }
-enum Distance {
-    Share(f64),
-    Length(f64),
-}
 
 pub(super) fn at_cursor(app: &SolveApp) -> bool {
     let tools = &app.forms_prototype.tools;
     tools.mode == Mode::Edge && tools.whole_loop && tools.loop_position.choice == 1
 }
-fn distance(app: &SolveApp) -> Result<Option<Distance>, String> {
+fn distance(app: &SolveApp) -> Result<Option<Measure>, String> {
     let text = app.forms_prototype.tools.loop_position.distance.trim();
     if text.is_empty() {
         return Ok(None);
     }
-    match text.strip_suffix('%') {
-        Some(percent) => controls::number(app, percent, Kind::Unitless).map(|percent| Distance::Share(percent / 100.0)),
-        None => controls::number(app, text, Kind::Length).map(Distance::Length),
-    }
-    .map(Some)
-    .ok_or_else(|| tr!(app, "forms.insert.distance_invalid").to_owned())
+    controls::share_or_length(app, text).map(Some).ok_or_else(|| tr!(app, "forms.insert.distance_invalid").to_owned())
 }
 /// The edge under the cursor, where the loop cuts it as a fraction from its lower vertex ID, and
 /// whether the cursor is nearer its other end.
@@ -43,14 +34,14 @@ pub(super) fn station(app: &SolveApp, proj: &Proj, pos: Pos2) -> Result<Option<(
     let fraction = match distance(app)? {
         None if (cursor - 0.5).abs() <= MIDDLE => 0.5,
         None => (cursor * 100.0).round().clamp(1.0, 99.0) / 100.0,
-        Some(Distance::Share(share)) => {
+        Some(Measure::Share(share)) => {
             if from_end {
                 1.0 - share
             } else {
                 share
             }
         }
-        Some(Distance::Length(length)) => {
+        Some(Measure::Length(length)) => {
             let curve = curves::get(app, edge).ok_or_else(|| tr!(app, "forms.prototype.preview_stopped").to_owned())?;
             let found = (length > 0.0).then(|| curve.fraction_at_distance(length, from_end)).transpose();
             found.map_err(|error| error.to_string())?.flatten().unwrap_or(0.0)
@@ -138,7 +129,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, pos: Pos2,
     }
     // Measured as the Distance field is.
     let mut label = format!("{}%", (if from_end { 1.0 - fraction } else { fraction } * 1000.0).round() / 10.0);
-    if let (Ok(Some(Distance::Length(aim))), Some(ends)) = (distance(app), loop_preview::landing(app)) {
+    if let (Ok(Some(Measure::Length(aim))), Some(ends)) = (distance(app), loop_preview::landing(app)) {
         let length = |mm| crate::prefs::format_length(mm, &app.session.doc.units, app.preferences.length_decimals);
         label = tr!(app, "forms.insert.lands_at", aim = &length(aim), place = &length(ends[usize::from(from_end)]));
     }

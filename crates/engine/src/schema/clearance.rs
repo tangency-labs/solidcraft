@@ -231,8 +231,10 @@ pub struct Clearance {
     pub near: Vec<Reviewed<NearPair>>,
     /// The pairs that overlap or are closer than `clearance` but were declared intended, for the
     /// session (`inspect.interference`'s `exclude_pairs` with a reason) or saved in the design
-    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Absent when there are
-    /// none.
+    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Two cable bodies that
+    /// meet at the split their routes share are listed here as well, and in `near` or `unchecked`
+    /// too where they come near each other again away from it, or that cannot be told. Absent when
+    /// there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intended: Vec<Reviewed<IntendedPair>>,
     /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
