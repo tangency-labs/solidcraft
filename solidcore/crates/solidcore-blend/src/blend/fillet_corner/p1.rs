@@ -1273,6 +1273,11 @@ const OP_EDGE_GEOM: &str = "blend::fillet_corner::p1::calc_corner_edge_geom";
 /// two ends of a round for the two to be one end ([`FilletCorner::end_at_touch`]): what the
 /// solve of a rail's end leaves between them, far below any modelling tolerance.
 const TOUCHING_FACES_GAP: f64 = 1.0e-8;
+/// Not upstream (#44221): how far apart, in approximation tolerances, the two ends of a round may
+/// be to be asked whether they are one end ([`FilletCorner::end_at_touch`]). Ends farther apart
+/// are two, and the offsets are not evaluated for them: a fillet of a 0.69.0 design was refused
+/// after such an evaluation (#37198's bar).
+const TOUCHING_ENDS_APART: f64 = 10.0;
 const OP_DEGENERACY: &str = "blend::fillet_corner::p1::check_and_fix_degeneracy";
 const OP_END_PATCH: &str = "blend::fillet_corner::p1::create_end_patch";
 
@@ -2499,6 +2504,12 @@ impl FilletCorner {
         let (Some(first), Some(second)) = (base.surface(0)?, base.surface(1)?) else {
             return Ok(None);
         };
+        let between = pseudo
+            .vertex_point(one)?
+            .distance(pseudo.vertex_point(other)?);
+        if between > TOUCHING_ENDS_APART * self.approx_tol_3d {
+            return Ok(None);
+        }
         let offsets = [&first.surface, &second.surface];
         let [one_uv, other_uv] = ends;
         for i in 0..=8 {
