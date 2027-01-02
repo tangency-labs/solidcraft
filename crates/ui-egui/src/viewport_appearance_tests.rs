@@ -1254,14 +1254,52 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     let up = solidcraft_viewport::UpAxis::Z;
     let sky = |app: &SolveApp| {
         let p = &app.preferences;
-        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, up)
+        super::sky_uniform(p.dark_parts_shading, p.viewport_material_finish, p.viewport_look, p.viewport_even_light, up)
     };
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_look": "classic"})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 10.0], "the classic look");
+    crate::prefs::set(&mut app, &json!({"viewport_look": "even", "viewport_even_light": 120})).unwrap();
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, f32::from(16 + 120 * 256u16)], "the even light, as bright as set");
+    let refused = crate::prefs::set(&mut app, &json!({"viewport_even_light": 200})).unwrap_err();
+    assert!(refused.contains("50…150"), "{refused}");
     crate::prefs::set(&mut app, &json!({"viewport_look": "studio"})).unwrap();
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// #31154: asked for by name, the even light turns ambient occlusion off and leaving it sets it as the
+/// next look has it, as the look's control in Preferences does. One asked for together with the look
+/// stays, and so does one set while the look stays as it is.
+#[test]
+fn asking_for_the_even_light_turns_ambient_occlusion_off() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    assert!(app.preferences.ambient_occlusion, "on in the clean studio");
+    for (asked, occlusion) in [
+        (json!({"viewport_look": "even"}), false),
+        (json!({"viewport_look": "studio"}), true),
+        (json!({"viewport_look": "even"}), false),
+        (json!({"viewport_look": "classic"}), false),
+        (json!({"viewport_look": "even", "ambient_occlusion": true}), true),
+        (json!({"viewport_look": "even", "viewport_even_light": 120}), true),
+        (json!({"viewport_look": "studio", "ambient_occlusion": false}), false),
+    ] {
+        crate::prefs::set(&mut app, &asked).unwrap();
+        assert_eq!(app.preferences.ambient_occlusion, occlusion, "{asked}");
+    }
+}
+
+/// #31154: a saved brightness no version can have set reads as the default, so it does not refuse a
+/// later change of another preference.
+#[test]
+fn a_saved_even_light_out_of_range_does_not_refuse_other_changes() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (saved, read) in [(200, 100), (0, 100), (50, 50), (150, 150)] {
+        app.preferences = crate::prefs::lenient(&json!({"viewport_look": "even", "viewport_even_light": saved}));
+        assert_eq!(app.preferences.viewport_even_light, read, "saved as {saved}");
+        crate::prefs::set(&mut app, &json!({"constraint_glyph_scale": 2.0})).unwrap();
+        assert_eq!(app.preferences.viewport_look, crate::prefs::ViewportLook::Even);
+    }
 }
 
 /// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader

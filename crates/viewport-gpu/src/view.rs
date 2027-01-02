@@ -8460,6 +8460,38 @@ mod tests {
         assert_ne!(super::frame_key(&f), off);
     }
 
+    /// #31154: in the even light every face that can be seen shows between half and all of its colour,
+    /// whichever way it looks on the screen, and the three faces of a block seen from a corner, from
+    /// above or from below, differ enough to be told apart. Worked out here from the lamps in the shader.
+    #[test]
+    fn the_even_light_leaves_no_face_dark_or_washed_out() {
+        let numbers = |text: &str| text.split([',', '(', ')']).filter_map(|t| t.trim().parse::<f64>().ok()).collect::<Vec<_>>();
+        let around = super::SHADER.split_once("const EVEN_AROUND: f32 = ").unwrap().1.split_once(';').unwrap().0.parse::<f64>().unwrap();
+        let lamps = numbers(super::SHADER.split_once("const EVEN_LAMPS").unwrap().1.split_once('=').unwrap().1.split_once(';').unwrap().0);
+        assert!(super::SHADER.contains("let light = EVEN_AROUND * visibility"), "ambient occlusion takes from the light from everywhere");
+        assert_eq!(lamps.len(), 12, "three lamps, each a direction and a strength: {lamps:?}");
+        let light =
+            |n: [f64; 3]| around + lamps.as_chunks::<4>().0.iter().map(|[x, y, z, w]| w * (x * n[0] + y * n[1] + z * n[2]).max(0.0)).sum::<f64>();
+        for [x, y, z, _] in lamps.as_chunks::<4>().0 {
+            assert!((x * x + y * y + z * z - 1.0).abs() < 2e-3, "a lamp's direction is one long");
+        }
+        for up in 0..=90 {
+            for round in 0..360 {
+                let (s, c) = f64::from(up).to_radians().sin_cos();
+                let (t, d) = f64::from(round).to_radians().sin_cos();
+                let shown = light([c * d, c * t, s]);
+                assert!((0.5..=1.0).contains(&shown), "{up} degrees toward the eye, {round} round it: {shown}");
+            }
+        }
+        let (side, down, toward) = (0.5f64.sqrt(), (1.0f64 / 6.0).sqrt(), (1.0f64 / 3.0).sqrt());
+        for from in [1.0, -1.0] {
+            let faces = [[0.0, from * 2.0 * down, toward], [-side, -from * down, toward], [side, -from * down, toward]].map(light);
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                assert!((faces[a] - faces[b]).abs() > 0.08, "seen from {from}: {faces:?}");
+            }
+        }
+    }
+
     #[test]
     fn render_lights_preview_shader_uniform_and_frame_cache_include_light_state() {
         let source = format!("{}\n{}", super::SHADER, crate::pbr::SOURCE);
@@ -10226,8 +10258,117 @@ mod glass_tests {
         samples: u32,
         clip: [f32; 4],
     ) -> Option<[u8; 4]> {
+        let straight_down = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
+        middle_pixel_seen(
+            format,
+            depth_override,
+            scene,
+            sketch,
+            [highlight, preview, grid],
+            oit,
+            samples,
+            clip,
+            (straight_down, [0.0, 0.0, 100.0, 0.0], [0.0; 4]),
+        )
+    }
+
+    /// #31154: the even light is worked out from the camera alone. A tile's perspective view is moved to
+    /// its place in the picture by the matrix, and the same face looked at straight on is then as bright
+    /// in the middle of the picture as far off it. Skipped without a GPU.
+    #[test]
+    fn the_even_light_is_the_same_wherever_the_view_stands_in_the_picture() {
+        let scene = || {
+            let mut b = BlockBuilder::default();
+            b.triangle([[-90.0, -90.0, 0.0], [90.0, -90.0, 0.0], [0.0, 90.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[120, 120, 120, 255]])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                ..GpuScene::default()
+            }
+        };
+        // 90 degrees wide, from 10 mm above the face; `x`, `y`: how far off the middle it is drawn.
+        let seen = |x: f32, y: f32| {
+            let view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-x, -y, -0.5, -1.0], [10.0 * x, 10.0 * y, 5.0, 10.0]];
+            let lit = (view, [0.0, 0.0, 10.0, 1.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * 100u16)]);
+            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None, None], false, 1, [0.0; 4], lit)
+        };
+        let Some(middle) = seen(0.0, 0.0) else { return };
+        assert!((60..200).contains(&middle[1]), "the face is drawn, not the white behind it: {middle:?}");
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.5), (0.0, -1.5)] {
+            let off = seen(x, y).unwrap();
+            assert!(off.iter().zip(&middle).all(|(a, b)| a.abs_diff(*b) <= 1), "drawn {x}, {y} off the middle: {off:?}, not {middle:?}");
+        }
+    }
+
+    /// #31154: the brightness as the shader reads it. A white face straight on and one tilted 30 degrees
+    /// away show the light worked out by hand from the lamps at 50, 100 and 150 %, and stay apart and
+    /// under white at 150 %, where a plain scale would show both white. Skipped without a GPU.
+    #[test]
+    fn a_bright_even_light_keeps_bright_faces_apart() {
+        let seen = |slope: f32, percent: u16| {
+            white_in_the_even_light(slope, [-slope / (1.0 + slope * slope).sqrt(), 0.0, 1.0 / (1.0 + slope * slope).sqrt()], percent)
+        };
+        if seen(0.0, 100).is_none() {
+            return;
+        }
+        // The light straight on: 0.45 + 0.46 * 0.716 + 0.14 * 0.704 + 0.14 * 0.581 = 0.959. Turned 30
+        // degrees to the right (n = 0.5, 0, 0.866): 0.45 + 0.46 * 0.397 + 0.14 * 0.962 + 0.14 * 0.503 = 0.837.
+        let slope = -(1.0f32 / 3.0).sqrt();
+        for (percent, straight, turned) in [(50, 0.480, 0.419), (100, 0.959, 0.837), (150, 0.992, 0.934)] {
+            for (slope, want) in [(0.0, straight), (slope, turned)] {
+                let got = f64::from(seen(slope, percent).unwrap()[1]) / 255.0;
+                assert!((got - want).abs() < 0.012, "{percent} %, slope {slope}: {got}, not {want}");
+            }
+        }
+    }
+
+    /// #31154: a lamp behind a face takes nothing from its light. A face seen almost from its edge, lit
+    /// down and to the left (n = -0.766, -0.643, 0.01), has the second lamp well behind it, and shows the
+    /// other two alone: 0.45 + 0.46 * 0.004 + 0.14 * 0.529 = 0.526. Were that lamp taken off, it would
+    /// show 0.442, darker than the half the light promises. Skipped without a GPU.
+    #[test]
+    fn a_lamp_behind_a_face_takes_nothing_from_the_even_light() {
+        let Some(got) = white_in_the_even_light(0.0, [-0.766, -0.643, 0.01], 100) else { return };
+        let got = f64::from(got[1]) / 255.0;
+        assert!((got - 0.526).abs() < 0.012, "{got}");
+    }
+
+    /// The middle pixel of a white face shaded with the normal `n`, in the even light at `percent`. The
+    /// face passes through the origin and rises by `slope` along x. `None` without a GPU.
+    fn white_in_the_even_light(slope: f32, n: [f32; 3], percent: u16) -> Option<[u8; 4]> {
+        let mut b = BlockBuilder::default();
+        b.triangle([[-9.0, -9.0, -9.0 * slope], [9.0, -9.0, 9.0 * slope], [0.0, 9.0, 0.0]], [n; 3], PaletteIndex(0), TriClass::Opaque);
+        let scene = GpuScene {
+            palette: Arc::new(Palette::with_stable(vec![[255, 255, 255, 255]])),
+            blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+            ..GpuScene::default()
+        };
+        let view = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
+        let lit = (view, [0.0, 0.0, 100.0, 0.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * percent)]);
+        middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None, None], false, 1, [0.0; 4], lit)
+    }
+
+    /// [`middle_pixel_with_grid`] in a view of its own: its matrix, its eye and its sky.
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_seen(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        [highlight, preview, grid]: [Option<GpuScene>; 3],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+        (view_proj, eye, sky): ([[f32; 4]; 4], [f32; 4], [f32; 4]),
+    ) -> Option<[u8; 4]> {
         const SIZE: u32 = 64;
-        let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(why) => {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &why);
+                return None;
+            }
+        };
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
         let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
         assert!(r.oit.is_some(), "this device does order-independent transparency");
@@ -10251,7 +10392,7 @@ mod glass_tests {
             pv_slot: Arc::new(Mutex::new(preview)),
             pv_hide: false,
             preview_bounds: None,
-            view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
+            view_proj,
             turned_depth: None,
             back: [0.0, 0.0, 1.0],
             size_px: [SIZE as f32; 2],
@@ -10268,13 +10409,13 @@ mod glass_tests {
             analysis_colors: [0.0; 44],
             access: None,
             outline: false,
-            eye: [0.0, 0.0, 100.0, 0.0],
+            eye,
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
             coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             occlusion: false,
-            sky: [0.0; 4],
+            sky,
             ssaa: 1.0,
             hover_tint: [0.0; 3],
             selection_all: false,
@@ -10348,8 +10489,8 @@ mod glass_tests {
         );
         queue.submit([encoder.finish()]);
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        let bytes = read.slice(..).get_mapped_range().ok()?.to_vec();
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU draws the picture");
+        let bytes = read.slice(..).get_mapped_range().expect("the picture is read back").to_vec();
         let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
         bytes.get(at..at + 4).and_then(|p| p.try_into().ok())
     }

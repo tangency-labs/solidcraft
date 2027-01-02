@@ -625,6 +625,9 @@ pub enum ViewportLook {
     Studio,
     /// As it was before: a dark room with hard-edged lights, satin plastic and full edge lines.
     Classic,
+    /// Light from three sides that turns with the view, so no face goes dark or white however the model
+    /// is turned; every face in its plain colour, with full edge lines (#31154).
+    Even,
 }
 
 /// What the interface calls the origin planes (Preferences › Interface). Only the names shown
@@ -5069,6 +5072,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::viewport_even_light(&p) {
+        p.viewport_even_light = Prefs::default().viewport_even_light;
+    }
     if !accepted::selection_distance(&p) {
         p.selection_distance = SELECTION_DISTANCE_DEFAULT;
     }
@@ -5525,6 +5531,9 @@ fn prepare_preferences(
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
     }
+    if !accepted::viewport_even_light(&new) {
+        return Err("`viewport_even_light` must be 50…150".into());
+    }
     if !accepted::selection_distance(&new) {
         return Err("`selection_distance` must be 1…20".into());
     }
@@ -5764,7 +5773,14 @@ pub fn set(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Valu
 }
 
 /// All fallible preference checks finish before any application or file write.
-fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+fn apply_preferences(app: &mut SolveApp, mut new: Prefs, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    // Asked into or out of the even light, ambient occlusion goes with the look, as the look's own
+    // control sets it (#31154): it darkens faces, and that light leaves none dark. One asked for is kept.
+    let even = |look| look == ViewportLook::Even;
+    let asked = p.get("viewport_look").is_some() && p.get("ambient_occlusion").is_none();
+    if asked && even(new.viewport_look) != even(app.preferences.viewport_look) {
+        new.ambient_occlusion = new.viewport_look == ViewportLook::Studio;
+    }
     if new.graphics_backend != app.preferences.graphics_backend {
         save_graphics_backend(app, &new.graphics_backend)?;
     }
@@ -17111,11 +17127,15 @@ mod ambient_occlusion_tests {
         use solidcraft_viewport::UpAxis;
         let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
         assert!(!old.dark_parts_shading && !Prefs::default().dark_parts_shading);
-        assert_eq!(crate::viewport::sky_uniform(false, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
-        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(false, true, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
-        assert_eq!(crate::viewport::sky_uniform(true, true, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
+        assert_eq!(crate::viewport::sky_uniform(false, false, ViewportLook::Studio, 100, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, 100, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, 100, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(false, true, ViewportLook::Studio, 100, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
+        assert_eq!(crate::viewport::sky_uniform(true, true, ViewportLook::Studio, 100, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
+        let even = |finish, percent| crate::viewport::sky_uniform(true, finish, ViewportLook::Even, percent, UpAxis::Z)[3];
+        assert_eq!(even(true, 100), f32::from(16 + 100 * 256u16), "the even light at its brightness, and no studio");
+        assert_eq!([even(true, 0), even(true, 255)], [50, 150].map(|p: u16| f32::from(16 + p * 256)), "kept in its range");
+        assert_eq!(even(false, 100), 1.0, "the finish off: shaded as before in every look");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "prefs:dark_parts_shading");
@@ -17314,9 +17334,13 @@ mod graphics_preset_tests {
             assert!(h.app.preferences.ambient_occlusion);
             h.app.prefs_window.shell.filter = "3D look".into();
             h.frames(5);
-            for (label, look, occlusion) in
-                [("Classic", ViewportLook::Classic, false), ("Clean studio", ViewportLook::Studio, true), ("Classic", ViewportLook::Classic, false)]
-            {
+            for (label, look, occlusion) in [
+                ("Classic", ViewportLook::Classic, false),
+                ("Clean studio", ViewportLook::Studio, true),
+                ("Classic", ViewportLook::Classic, false),
+                ("Even light", ViewportLook::Even, false),
+                ("Classic", ViewportLook::Classic, false),
+            ] {
                 let handle = format!("dialog:3D look:{label}");
                 reveal_preference(&mut h, &handle);
                 h.step(&json!({"click":{"handle":handle}})).unwrap();
