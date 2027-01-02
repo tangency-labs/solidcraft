@@ -4086,8 +4086,7 @@ fn sheet_area(s: &mut Session, name: &str) -> (f64, usize) {
 /// - the inside one, where no ball passes, is always mitred: the mitre's two terms, taken away.
 ///
 /// With `turn: swept` the five outside corners are swept and the inside one is mitred, and the
-/// warning says where and why. Rounds that leave the inside corner out are all swept, and say
-/// nothing. The default mitres all, and says nothing.
+/// warning says where and why. The default mitres all, and says nothing.
 #[test]
 fn rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_not() {
     let sheet = || {
@@ -4120,20 +4119,34 @@ fn rounds_on_a_sheet_sweep_the_corners_a_ball_passes_and_name_the_one_it_does_no
             assert_eq!(said, "");
         }
     }
-    // One outside corner alone, the sheet's normals either way: swept, with nothing to say.
+}
+
+/// #46634: two walls 10 × 10 at a right angle sewn to a 20 × 20 floor less the quarter behind them,
+/// 500 in all, rounded at 2 outside the corner. Every corner there is swept, so nothing is said, and
+/// the sheet's normals make no difference: 500 − 40r − πr²/4 + 10πr + π/2·r²(π/2 − 1).
+#[test]
+fn a_sheets_corner_is_swept_whichever_way_its_normals_point() {
+    let r = 2.0;
+    let want = 500.0 - 40.0 * r - PI * r * r / 4.0 + 10.0 * PI * r + PI / 2.0 * r * r * (PI / 2.0 - 1.0);
     for reversed in [false, true] {
-        let area = |turn: &str| {
-            let mut s = sheet();
-            if reversed {
-                run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
-            }
-            let reply = run(&mut s, "solid.fillet", json!({"body": "A", "edges": [foot[0], foot[3]], "radius": r, "turn": turn}));
-            assert_eq!(reply["warning"], json!(null), "{reply}");
-            sheet_area(&mut s, "A")
-        };
-        let ((by_mitre, few), (by_sweep, more)) = (area("mitre"), area("swept"));
-        assert_eq!(more, few + 1, "reversed {reversed}");
-        assert!((by_mitre - by_sweep - (mitred - swept)).abs() < 1e-5, "reversed {reversed}: {by_mitre} and {by_sweep}");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SW", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [0, 10]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 10, "body_name": "W", "curves": ["l1", "l2"]}));
+        run(&mut s, "sketch.create", json!({"name": "SF", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, -10], [10, -10], [10, 10], [-10, 10]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SF", "body_name": "F"}));
+        let trim = json!({"body": "W", "with": "F", "keep": [-5, 0, 8], "keep_with": [5, -5, 0], "extend": false, "stitch": true});
+        run(&mut s, "surface.trim", trim);
+        if reversed {
+            run(&mut s, "surface.reverse_normal", json!({"body": "W"}));
+        }
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[-5, 0, 0], [0, 5, 0]], "radius": r, "turn": "swept"}));
+        assert_eq!(reply["warning"], json!(null), "{reply}");
+        let (area, faces) = sheet_area(&mut s, "W");
+        assert!(rel(area, want) < 1e-7 && faces == 6, "reversed {reversed}: {area}, not {want}, {faces} faces");
     }
 }
 
