@@ -3224,9 +3224,9 @@ pub(crate) fn unfolded_curve(c: &BCurve, tol: f64) -> Option<(BCurve, usize)> {
 /// A side is made a pole only where the surface narrows to it: some control line parallel to
 /// the side has a point more than `10 tol` from that line's centroid. A surface no wider than
 /// that anywhere (a sliver) is thin, not collapsed, and stays as it is. So does a side the
-/// kernel already takes as a pole (its points one to their rounding), and a surface with a
-/// weight that is not positive. `None` when
-/// no side is made a pole.
+/// kernel already takes as a pole when every one of its points lies within `EFF_ZERO` of its
+/// first point (the check's exact pole bound is at least `EFF_ZERO`), and a surface with a
+/// weight that is not positive. `None` when no side is made a pole.
 pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<(BSurface, usize)> {
     let (u_knots, v_knots, mut rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
@@ -3295,13 +3295,20 @@ pub(crate) fn poles_within(s: &BSurface, tol: f64, vertices: &[Vec3]) -> Option<
             if !ends.get(d).and_then(|e| e.get(end)).copied().unwrap_or(false) {
                 continue;
             }
-            if is_pole(d, end) {
+            let side = line(&rows, d, i);
+            let Some(first) = side.first() else { continue };
+            let first = point(first);
+            // A side the kernel already takes as a pole stays where every point is within rounding
+            // (`EFF_ZERO`) of the first point: the check's exact pole tolerance is at least this,
+            // either through its clamped boundary check or its boundary length. Any side collapsed
+            // further but not exactly is snapped below, which is the "tightened to exactly singular"
+            // the check asks of it.
+            if is_pole(d, end) && side.iter().all(|h| point(h).dist(first) <= EFF_ZERO) {
                 continue;
             }
-            let side = line(&rows, d, i);
+            let (centroid, _) = spread(&side);
             // The farthest of the side's control points from `p`.
             let farthest = |p: Vec3| side.iter().map(|h| point(h).dist(p)).fold(0.0, f64::max);
-            let (centroid, _) = spread(&side);
             let at_vertex = vertices.iter().map(|&v| (v, farthest(v))).min_by(|a, b| a.1.total_cmp(&b.1));
             let (c, far) = match at_vertex {
                 Some((v, far)) if far <= tol => (v, far),
