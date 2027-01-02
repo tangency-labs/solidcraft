@@ -936,3 +936,143 @@ fn a_stopped_round_into_a_void_is_a_stop() {
     }
     assert_eq!(b.volume(1e-12).unwrap().to_bits(), before);
 }
+
+/// A plate 60 x 45 x 5 with a rim 6 wide along x = 0 and y = 0, up to z = 17: the rim's outer
+/// corner is the upright edge at the origin, its inner corner stands at (6, 6).
+fn rimmed_plate() -> Body {
+    box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [61.0, 46.0, 18.0],
+    )
+}
+
+/// [`rimmed_plate`]'s volume: the plate, and the rim's 60 x 6 + 39 x 6 above it, 12 high.
+const RIMMED_PLATE: f64 = 60.0 * 45.0 * 5.0 + (60.0 * 6.0 + 39.0 * 6.0) * 12.0;
+
+/// What an equal chamfer `d` of its outer corner takes: the corner's triangle, less above the
+/// plate the smaller one past the inner corner, its legs d - 12.
+fn off_the_corner(d: f64) -> f64 {
+    let past = (d - 12.0).max(0.0);
+    0.5 * d * d * 17.0 - 0.5 * past * past * 12.0
+}
+
+/// The upright outer corner of a rim on a plate, chamfered past the rim's inner corner: the corner
+/// goes, the rim is left as two walls on the plate, and the chamfer's face is one with a notch
+/// down to the plate. Both ways of asking for an equal chamfer take the same. Up to the inner
+/// corner (12) the chamfer is the blend executives' as before.
+#[test]
+fn a_chamfer_past_a_rims_inner_corner_leaves_two_walls() {
+    all_fixes();
+    for d in [11.0, 13.0, 18.0, 30.0] {
+        let want = RIMMED_PLATE - off_the_corner(d);
+        for sides in [false, true] {
+            let b = rimmed_plate();
+            close(volume(&b), RIMMED_PLATE);
+            let e = edge_at(&b, [0.0, 0.0, 8.5]);
+            if sides {
+                let [(face, _), _] = edge_faces_along(&b, e, [1.0, 0.0, 0.0]).unwrap();
+                chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d)).unwrap();
+            } else {
+                let made = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+                assert_eq!(made.made.len(), 1, "{d}: {:?}", made.made);
+            }
+            close(volume(&b), want);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{d}");
+        }
+    }
+}
+
+/// Four upright corners of a frame on a plate, chamfered in one go past its inner corners.
+#[test]
+fn a_frames_four_corners_chamfered_past_its_inner_corners_leave_four_walls() {
+    all_fixes();
+    let b = box_less_box(
+        [0.0, 0.0, 0.0],
+        [80.0, 70.0, 17.0],
+        [6.0, 6.0, 5.0],
+        [74.0, 64.0, 18.0],
+    );
+    let whole = 80.0 * 70.0 * 17.0 - 68.0 * 58.0 * 12.0;
+    close(volume(&b), whole);
+    let corners = [[0.0, 0.0], [80.0, 0.0], [80.0, 70.0], [0.0, 70.0]];
+    let edges = corners.map(|[x, y]| edge_at(&b, [x, y, 8.5]));
+    let made = blend(&b, Blend::Chamfer, &edges, &[18.0], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 4, "{:?}", made.made);
+    close(volume(&b), whole - 4.0 * off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The rim alone would fall in two, so that chamfer is refused still, the body as it was, and
+/// so is a round of the rimmed plate's corner past the inner one.
+#[test]
+fn a_rim_that_would_fall_in_two_keeps_its_corner() {
+    all_fixes();
+    let rim = box_less_box(
+        [0.0, 0.0, 0.0],
+        [60.0, 45.0, 17.0],
+        [6.0, 6.0, -1.0],
+        [61.0, 46.0, 18.0],
+    );
+    let before = volume(&rim);
+    let e = edge_at(&rim, [0.0, 0.0, 8.5]);
+    let r = blend(&rim, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&rim), before);
+    let plate = rimmed_plate();
+    let e = edge_at(&plate, [0.0, 0.0, 8.5]);
+    let r = blend(&plate, Blend::Round, &[e], &[30.0], &[], Corners::Filled);
+    assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
+    close(volume(&plate), RIMMED_PLATE);
+}
+
+/// [`rimmed_plate`] with a post joined to it.
+fn rimmed_plate_with(corner: [f64; 3], size: [f64; 3]) -> Body {
+    let post = make_box(corner, size).unwrap();
+    boolean::boolean(rimmed_plate(), post, BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A post on the plate within the chamfer is no wall of the corner: it would be cut away with it,
+/// so the chamfer is refused still, the body as it was. One the chamfer does not reach stays.
+#[test]
+fn a_post_behind_the_rims_corner_is_not_cut_away_with_it() {
+    all_fixes();
+    for (corner, d) in [([9.0, 9.0, 5.0], 30.0), ([14.0, 14.0, 5.0], 30.0)] {
+        let b = rimmed_plate_with(corner, [3.0, 3.0, 7.0]);
+        close(volume(&b), RIMMED_PLATE + 63.0);
+        let e = edge_at(&b, [0.0, 0.0, 8.5]);
+        let r = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled);
+        assert!(
+            matches!(r, Err(Error::TooLarge { .. })),
+            "{corner:?}: {r:?}"
+        );
+        close(volume(&b), RIMMED_PLATE + 63.0);
+    }
+    let b = rimmed_plate_with([20.0, 20.0, 5.0], [3.0, 3.0, 7.0]);
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE + 63.0 - off_the_corner(18.0));
+}
+
+/// The rim's inner corner rounded 4: all the round holds beside the sharp corner,
+/// (1 - pi / 4) 16 over its height 12, lies within the chamfer of 18 (its ends stand at
+/// x + y = 16), so what is left is what is left of the sharp one.
+#[test]
+fn a_chamfer_past_a_rims_rounded_inner_corner_leaves_the_same_walls() {
+    all_fixes();
+    let b = rimmed_plate();
+    let inner = edge_at(&b, [6.0, 6.0, 11.0]);
+    blend(&b, Blend::Round, &[inner], &[4.0], &[], Corners::Filled).unwrap();
+    close(
+        volume(&b),
+        RIMMED_PLATE + (1.0 - std::f64::consts::FRAC_PI_4) * 16.0 * 12.0,
+    );
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE - off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}

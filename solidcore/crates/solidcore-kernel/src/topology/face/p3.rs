@@ -84,8 +84,9 @@
 //!   path replaces all four vectors with the intersector's.
 //! - **Caps within the tolerance** (not upstream; WR-79, #2412). `FaceIntersect` takes a
 //!   crossing curve whose cap (the region it bounds) lies within `approx_tol_3d` of both
-//!   surfaces as a touching point at the cap's centre (`cap_centre_within_tolerance`):
-//!   upstream's sphere closed forms collapsed such circles in the intersector itself,
+//!   surfaces as a touching point at the cap's centre. `cap_enclosure::enclose_cap` proves
+//!   this for supported surface pairs. Unsupported pairs use `cap_centre_within_tolerance`.
+//!   Upstream's sphere closed forms collapsed such circles in the intersector itself,
 //!   which loses them for every other caller.
 //! - **A crossing beside a tangent curve** (not upstream; #15049). A crossing or
 //!   near-tangent curve of a face pair that runs beside the pair's tangent curve, with the
@@ -155,6 +156,8 @@ use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::cap_enclosure::{enclose_cap, CapBreps, CapVerdict, PairPatches};
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse as lu1;
 use crate::topology::topology as topo;
@@ -295,6 +298,27 @@ pub(crate) fn point_3d_classify(
         crate::query::face::p1::Point3dClassifyOptions::default(),
     )?;
     Ok(pc.point_class())
+}
+
+/// Whether `point` lies on both `faces`, the second of `other_brep` where that is not the first's,
+/// each within its tolerance.
+fn lies_on_both(
+    k: &Kernel,
+    this_brep: &mut Brep,
+    other_brep: Option<&mut Brep>,
+    faces: [FaceId; 2],
+    point: Point3,
+    tols: [f64; 2],
+) -> Result<bool> {
+    let ([f, other], [this_tol, other_tol]) = (faces, tols);
+    let this = point_3d_classify(k, this_brep, f, point, this_tol)?;
+    let that = point_3d_classify(k, other_brep.unwrap_or(this_brep), other, point, other_tol)?;
+    Ok([this, that].iter().all(|class| {
+        matches!(
+            class,
+            PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+        )
+    }))
 }
 
 // ---- small accessors ----------------------------------------------------------------------
@@ -1781,6 +1805,9 @@ fn loop_orientation_3d(
     if let Some(found) = key.and_then(|key| check_memo::loop_walk(k, key)) {
         return Ok(orient_of_code(found));
     }
+    if uv_bounds.is_none() && loop_is_a_slit(k, b, f, edgeuses)? {
+        return Ok(OrientType::Unknown);
+    }
     #[cfg(test)]
     tests::LOOP_WALKS.with(|n| n.set(n.get() + 1));
     let found = loop_orientation_walk(k, b, f, edgeuses, uv_bounds)?;
@@ -1788,6 +1815,54 @@ fn loop_orientation_3d(
         check_memo::keep_loop_walk(k, key, orient_code(found));
     }
     Ok(found)
+}
+
+/// Not upstream (#42292): whether the loop runs along each of its curves once each way, on a
+/// surface closed in neither direction: a slit without width. What it encloses cancels, so the walk
+/// ([`loop_orientation_walk`]) can only end at `Unknown`, after all its passes, each finer than the
+/// one before: seconds a face on a surface that is slow to drop onto, a blend's own definition.
+/// The curves are the same where their content is, and their ranges to rounding. On a surface
+/// closed in a direction (a whole torus's face, whose seams run each way) such a loop can enclose
+/// the whole of it, and is walked, as is one with a curve that has no digest.
+fn loop_is_a_slit(k: &Kernel, b: &Brep, f: FaceId, edgeuses: &[EdgeuseId]) -> Result<bool> {
+    use crate::geom::content::Content;
+
+    if edgeuses.is_empty() || edgeuses.len() % 2 != 0 {
+        return Ok(false);
+    }
+    let mut runs = Vec::new();
+    for &eu in edgeuses {
+        let edge = eu1::edge(b, eu)?.ok_or_else(|| null("edge use without edge"))?;
+        let mut d = Digest::new();
+        if edge_curve(b, edge)?.content(&mut d).is_none() {
+            return Ok(false);
+        }
+        let same = eu1::orientation(b, eu)? == OrientType::Same;
+        runs.push((d.finish(), edge::interval(b, edge)?, same, false));
+    }
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs());
+    for i in 0..runs.len() {
+        let Some(&(curve, range, same, paired)) = runs.get(i) else {
+            return Ok(false);
+        };
+        if paired {
+            continue;
+        }
+        let Some(back) = runs.iter_mut().skip(i + 1).find(|r| {
+            !r.3 && r.0 == curve
+                && r.2 != same
+                && near(r.1.min(), range.min())
+                && near(r.1.max(), range.max())
+        }) else {
+            return Ok(false);
+        };
+        back.3 = true;
+    }
+    let surface = surface_of(b, f)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let closed_u = surface.is_closed(k, &domain, SurfParamType::U, None, false)?;
+    let closed_v = surface.is_closed(k, &domain, SurfParamType::V, None, false)?;
+    Ok(!closed_u.0 && !closed_v.0)
 }
 
 /// The defining-geometry walk itself (upstream's).
@@ -2015,6 +2090,35 @@ pub fn create_uv_trim_curves_notified(
     opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
     env: Option<&mut NotifyEnv<'_>>,
 ) -> Result<UvTrimCurveGaps> {
+    create_uv_trim_curves_in(k, b, f, adjust_tolerances, opt_uv_curves, env, None)
+}
+
+/// Not upstream: [`create_uv_trim_curves`] with neither candidates nor tolerance edits, for
+/// a caller that does not read the gaps. The loops `kept` holds and nothing has written
+/// since are passed over (their trim curves exist and meet, so there is nothing to make or
+/// mend); a loop found so is noted in it ([`KeptLoops`]).
+///
+/// # Errors
+///
+/// Those of [`create_uv_trim_curves`].
+pub(crate) fn create_uv_trim_curves_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    kept: Option<&mut KeptLoops>,
+) -> Result<()> {
+    create_uv_trim_curves_in(k, b, f, false, None, None, kept).map(|_| ())
+}
+
+fn create_uv_trim_curves_in(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    adjust_tolerances: bool,
+    opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
+    env: Option<&mut NotifyEnv<'_>>,
+    kept: Option<&mut KeptLoops>,
+) -> Result<UvTrimCurveGaps> {
     // queried before the surface owner is cleared, as upstream: the surface is still
     // face-owned, so `GetSingularities`' approximation tolerance
     // (`SmTol::GetApproxTol3d(this)`) is the face's
@@ -2033,7 +2137,8 @@ pub fn create_uv_trim_curves_notified(
     // (recorded on the B-rep: a nested `smsurf_GetSurfaceCache` of the face's surface
     // then finds no face, so it does not build the face's UV trim curves itself)
     b.begin_surface_owner_cleared(f);
-    let result = create_uv_trim_curves_body(k, b, f, adjust_tolerances, opt_uv_curves, &pre, env);
+    let result =
+        create_uv_trim_curves_body(k, b, f, adjust_tolerances, opt_uv_curves, &pre, env, kept);
     // SmRescueSurfaceOwner's destructor restores the owner on every return
     b.end_surface_owner_cleared(f);
     if let Some(s) = b.face_mut(f)?.surface.as_mut() {
@@ -2061,6 +2166,7 @@ fn create_uv_trim_curves_body(
     mut opt_uv_curves: Option<(&mut [Option<Curve>], &[OrientType])>,
     pre: &PreRescue,
     mut env: Option<&mut NotifyEnv<'_>>,
+    mut kept: Option<&mut KeptLoops>,
 ) -> Result<UvTrimCurveGaps> {
     let mut mean_cs_gap = 0.0;
     let mut max_cs_gap = 0.0_f64;
@@ -2079,7 +2185,12 @@ fn create_uv_trim_curves_body(
 
     let loopuses = upward_loopuses(b, f)?;
     for lu in loopuses {
+        if kept.as_deref().is_some_and(|kept| kept.holds(b, lu)) {
+            continue;
+        }
         let edgeuses = lu1::edgeuses(b, lu, None, None)?;
+        // whether every edge use's trim curve starts where its clockwise neighbour's ends
+        let mut ends_meet = true;
         for &eu in &edgeuses {
             total_dropped += 1;
 
@@ -2167,6 +2278,7 @@ fn create_uv_trim_curves_body(
             let mut gap_at_pole = false;
 
             if uv_gap_size > uv_scaled_zero {
+                ends_meet = false;
                 let uv0 = Point2::new(uv_pnt0.x, uv_pnt0.y);
                 let uv1 = Point2::new(uv_pnt1.x, uv_pnt1.y);
 
@@ -2237,6 +2349,11 @@ fn create_uv_trim_curves_body(
                         crate::geom::tol::vertex_tol_covering_gap(gap_3d, b.vertex(v)?.point);
                     vertex::set_tolerance(b, v, cover, true, true)?;
                 }
+            }
+        }
+        if let Some(kept) = kept.as_deref_mut() {
+            if ends_meet {
+                kept.keep(b, lu, &edgeuses);
             }
         }
     }
@@ -3204,6 +3321,81 @@ fn cap_centre_within_tolerance(
     }
 }
 
+/// Takes the centre from each piece in `centres` that is a piece of a longer closed loop. The rule of
+/// [`cap_centre_within_tolerance`] reads one curve, and a domain side can cut a cap's worth off the
+/// tip of a loop of any length (#39711: a ring's seam cut 0.005 mm off a loop 120 mm long; that end
+/// became a point, which left the loop open). The curves that meet end to end are one loop. Its pieces
+/// stay curves where it has one that bounds no cap and none of its ends is loose: a point in a loop
+/// that is open anyway leaves it no worse. A curve no longer than `tol` is a point in it.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn keep_pieces_of_longer_loops(
+    k: &Kernel,
+    curves: &[Curve],
+    types: &[TsectCurveType],
+    centres: &mut [Option<Point3>],
+    tol: f64,
+) -> Result<()> {
+    if centres.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    // each curve's ends, and the loop it is in
+    let mut pieces: Vec<(Option<[Point3; 2]>, usize)> = Vec::new();
+    for (i, (curve, kind)) in curves.iter().zip(types).enumerate() {
+        let ivl = curve.natural_interval();
+        let ends = [
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ];
+        let [a, b] = ends;
+        let open = *kind != TsectCurveType::Touching && a.distance(b) > tol;
+        pieces.push((open.then_some(ends), i));
+    }
+    let mut loose = Vec::new();
+    for i in 0..pieces.len() {
+        let Some(&(Some(ends), _)) = pieces.get(i) else {
+            continue;
+        };
+        for end in ends {
+            let mut met = false;
+            for j in (0..pieces.len()).filter(|j| *j != i) {
+                let (Some(&(_, mine)), Some(&(Some(others), theirs))) =
+                    (pieces.get(i), pieces.get(j))
+                else {
+                    continue;
+                };
+                if others.iter().any(|p| p.distance(end) <= tol) {
+                    met = true;
+                    for (_, of) in &mut pieces {
+                        if *of == theirs {
+                            *of = mine;
+                        }
+                    }
+                }
+            }
+            if !met {
+                loose.push(i);
+            }
+        }
+    }
+    let loop_of = |i: usize| pieces.get(i).map(|(_, of)| *of);
+    let open: Vec<_> = loose.into_iter().filter_map(loop_of).collect();
+    let long: Vec<_> = pieces
+        .iter()
+        .zip(centres.iter())
+        .filter(|((ends, _), centre)| ends.is_some() && centre.is_none())
+        .map(|((_, of), _)| *of)
+        .collect();
+    for ((_, of), centre) in pieces.iter().zip(centres) {
+        if long.contains(of) && !open.contains(of) {
+            *centre = None;
+        }
+    }
+    Ok(())
+}
+
 /// The samples of [`cap_centre_within_tolerance`], with every failure an error.
 fn cap_centre_samples(
     k: &Kernel,
@@ -3743,6 +3935,7 @@ pub fn face_intersect_breps_cached(
         let this_handle = SideObject(0, CacheObject::Surface(f));
         let other_handle = SideObject(other_index, CacheObject::Surface(other));
         let mut sided = SidedFaceServices(services);
+        k.caches.side_pieces.take_lost();
         let step: Result<()> = (|| {
             let r = surface.global_surface_intersect_with_context(
                 k,
@@ -3765,34 +3958,89 @@ pub fn face_intersect_breps_cached(
             // A crossing curve that bounds a cap within the tolerance is a touch at the
             // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
             // the cap's centre, once for all the pieces of one cap.
+            //
+            // Supported analytic and plane/B-spline pairs are decided by the proved interval
+            // enclosure (`cap_enclosure::enclose_cap`); pair kinds without an enclosure yet
+            // (such as B-spline/B-spline), caps across a B-spline's seam and blends without a
+            // certified bound fall through explicitly to the legacy sampled check.
+            let mut patches = PairPatches::default();
+            let mut centres = Vec::new();
+            let mut proved = false;
+            for ii in 0..curves_3d.len() {
+                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
+                centres.push(match curves_3d.get(ii) {
+                    Some(curve) if !touching => {
+                        let uv1 = uv_curves1.get(ii).and_then(Option::as_ref);
+                        let uv2 = uv_curves2.get(ii).and_then(Option::as_ref);
+                        let mut enclose = |breps: &mut CapBreps<'_>| {
+                            enclose_cap(
+                                k,
+                                breps,
+                                [f, other],
+                                [&surface, other_surface],
+                                [uv1, uv2],
+                                &mut patches,
+                                approx_tol_3d,
+                            )
+                        };
+                        let verdict = match sided.0.as_slice() {
+                            [one] => one.with_brep_mut(|b| enclose(&mut CapBreps::One(b)))?,
+                            [one, two] => one.with_brep_mut(|b| {
+                                two.with_brep_mut(|ob| enclose(&mut CapBreps::Two(b, ob)))
+                            })?,
+                            _ => CapVerdict::Unsupported,
+                        };
+                        match verdict {
+                            CapVerdict::Collapse(centre) => {
+                                k.work_counters.add_cap_enclosure_collapsed();
+                                proved = true;
+                                Some(centre)
+                            }
+                            CapVerdict::KeepCrossing => {
+                                k.work_counters.add_cap_enclosure_proved_crossing();
+                                None
+                            }
+                            CapVerdict::Undecided => {
+                                k.work_counters.add_cap_enclosure_undecided();
+                                None
+                            }
+                            CapVerdict::Unsupported => cap_centre_within_tolerance(
+                                k,
+                                curve,
+                                [
+                                    (&surface, &domain, uv1, this_handle),
+                                    (other_surface, &other_domain, uv2, other_handle),
+                                ],
+                                &mut sided,
+                                approx_tol_3d,
+                            )?,
+                        }
+                    }
+                    _ => None,
+                });
+            }
+            let pieces = &k.caches.side_pieces;
+            // (a cap that is proved stays one)
+            if pieces.wanted() && !proved {
+                let mut kept = centres.clone();
+                match keep_pieces_of_longer_loops(k, &curves_3d, &curve_types, &mut kept, zone_tol)
+                {
+                    Err(e) if pieces.are_joined() || e.is_cancelled() => return Err(e),
+                    // (nothing told, and only the second try asks)
+                    Err(_) => {}
+                    Ok(()) => {
+                        let mut both = kept.iter().zip(&centres);
+                        if pieces.join(both.any(|(a, b)| a.is_some() != b.is_some())) {
+                            centres = kept;
+                        }
+                    }
+                }
+            }
             let mut caps: Vec<Point3> = Vec::new();
+            let mut centres = centres.into_iter();
             let mut ii = 0;
             while ii < curves_3d.len() {
-                let touching = curve_types.get(ii) == Some(&TsectCurveType::Touching);
-                let cap = match curves_3d.get(ii) {
-                    Some(curve) if !touching => cap_centre_within_tolerance(
-                        k,
-                        curve,
-                        [
-                            (
-                                &surface,
-                                &domain,
-                                uv_curves1.get(ii).and_then(Option::as_ref),
-                                this_handle,
-                            ),
-                            (
-                                other_surface,
-                                &other_domain,
-                                uv_curves2.get(ii).and_then(Option::as_ref),
-                                other_handle,
-                            ),
-                        ],
-                        &mut sided,
-                        approx_tol_3d,
-                    )?,
-                    _ => None,
-                };
-                let Some(centre) = cap else {
+                let Some(centre) = centres.next().flatten() else {
                     ii += 1;
                     continue;
                 };
@@ -3872,6 +4120,21 @@ pub fn face_intersect_breps_cached(
             }
         }
         step?;
+        // (not upstream, #39711) a body cut without a curve its faces are known to cross in is
+        // wrong; one that runs where either face is cut away is none of theirs
+        for point in k.caches.side_pieces.take_lost() {
+            let ob = other_brep.as_deref_mut();
+            let tols = [this_zone_tol, other_zone_tol].map(|tol| smos_max(tol, approx_tol_3d));
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
+                return Err(SolidError::intersect(
+                    "FaceIntersect",
+                    crate::error::intersect::IntersectFailure::Defect {
+                        why: "a point beside a seam was found on both faces, so they cross there, \
+                              and the trace from it lost that crossing",
+                    },
+                ));
+            }
+        }
     }
     for (ii, curve) in curves_3d.iter().enumerate() {
         let curve_type = curve_types
@@ -3885,16 +4148,9 @@ pub fn face_intersect_breps_cached(
             // status ignored upstream, passed on by the fork
             let point = curve.evaluate_point(k, 0.5)?;
             // `Point3DClassify` on both faces, in place on their own B-reps
-            let pct1 = point_3d_classify(k, this_brep, f, point, this_zone_tol)?;
-            let ob = other_brep.as_deref_mut().unwrap_or(&mut *this_brep);
-            let pct2 = point_3d_classify(k, ob, other, point, other_zone_tol)?;
-            let on = |t: PointClassType| {
-                matches!(
-                    t,
-                    PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
-                )
-            };
-            if on(pct1) && on(pct2) {
+            let tols = [this_zone_tol, other_zone_tol];
+            let ob = other_brep.as_deref_mut();
+            if lies_on_both(k, this_brep, ob, [f, other], point, tols)? {
                 points.push(point);
             }
             continue;
@@ -4226,6 +4482,55 @@ mod tests {
             first
         );
         assert_eq!(walks() - off, 2);
+    }
+
+    /// #42292: a loop that runs out along its edges and back along the same ones encloses nothing.
+    /// It is told apart without a walk, with the answer the walk gives; the face's own loop, and
+    /// one that comes back along another edge, are walked.
+    #[test]
+    fn a_loop_out_and_back_along_the_same_edges_is_not_walked() {
+        let n = 12;
+        let point = |i: usize| {
+            let t = core::f64::consts::TAU * i as f64 / n as f64;
+            crate::math::Vec3::new(30.0 * det::cos(t), 30.0 * det::sin(t), 0.0)
+        };
+        let curves: Vec<Curve> = (0..n)
+            .map(|i| Curve::from(create_line_segment(point(i), point(i + 1)).unwrap()))
+            .collect();
+        let mut k = Kernel::default();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let face = b.faces().ids().next().unwrap();
+        let outer = b.face(face).unwrap().loops[0];
+        let (lu, _) = super::lu1::loop_loopuses(&b, outer).unwrap();
+        let out = super::lu1::edgeuses(&b, lu, None, None).unwrap();
+        // the use of the same edge that runs the other way
+        let back = |eu| {
+            let edge = super::eu1::edge(&b, eu).unwrap().unwrap();
+            let sense = super::eu1::orientation(&b, eu).unwrap();
+            let uses = &b.edge(edge).unwrap().edgeuses;
+            *uses
+                .iter()
+                .find(|&&other| super::eu1::orientation(&b, other).unwrap() != sense)
+                .unwrap()
+        };
+        let walks = || LOOP_WALKS.with(Cell::get);
+
+        let slit = [out[0], out[1], back(out[1]), back(out[0])];
+        let before = walks();
+        let told = super::loop_orientation_3d(&k, &b, face, &slit, None).unwrap();
+        assert_eq!(told, super::OrientType::Unknown);
+        assert_eq!(walks(), before, "no walk");
+        let walked = super::loop_orientation_walk(&k, &b, face, &slit, None).unwrap();
+        assert_eq!(walked, told);
+
+        for other in [&out[..], &[out[0], out[1], back(out[1]), back(out[2])][..]] {
+            assert!(!super::loop_is_a_slit(&k, &b, face, other).unwrap());
+        }
+        assert_ne!(
+            super::loop_orientation_3d(&k, &b, face, &out, None).unwrap(),
+            super::OrientType::Unknown
+        );
+        assert_eq!(walks(), before + 1);
     }
 
     /// The B-rep's tolerance is in the walk's key: it sets the floor of the planar shortcut

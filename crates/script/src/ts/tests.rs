@@ -157,6 +157,68 @@ fn a_command_error_is_catchable_and_uncaught_names_the_line() {
 }
 
 #[test]
+fn async_functions_and_then_callbacks_run_and_their_failures_fail_the_run() {
+    let (r, calls) = cad();
+    value(&r, "async function main() { await 1; solid.box({ length: 2 }); }\nmain();");
+    value(&r, "Promise.resolve().then(() => { solid.box({ length: 2 }); }); 1");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    // A promise as the last expression is what it resolves to.
+    assert_eq!(value(&r, "async function main() { await 1; return 7; }\nmain()"), json!(7));
+    // A rejection the script handles is its own business.
+    assert_eq!(value(&r, "async function f() { throw new Error('no'); }\nf().catch(() => 1)"), json!(1));
+    assert_eq!(value(&r, "const p = Promise.reject(new Error('no'));\np.catch(() => {});\n2"), json!(2));
+    // One nobody handles fails the run, at its line, whether or not the script's value is that promise.
+    for src in
+        ["async function f() {\n  throw new Error('boom');\n}\nf();\n'done'", "1;\nPromise.resolve().then(() => { throw new Error('boom'); });"]
+    {
+        match error(&r, src) {
+            ScriptError::Runtime { line, message, .. } => {
+                assert_eq!(line, Some(2), "{src}");
+                assert!(message.contains("boom"), "{message}");
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    match error(&r, "const main = async () => {\n  await null;\n  solid.box({});\n};\nmain();") {
+        ScriptError::Command { line, command, .. } => assert_eq!((line, command.as_str()), (Some(3), "solid.box")),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "Promise.reject(null); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // `reject` under another name.
+    match error(&r, "new Promise((ok, fail) => fail(null)); 1") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("null"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // One more than are kept, and the kept ones handled afterwards: the extra one still fails.
+    let many = "const all = [];\nfor (let i = 0; i <= 10000; i++) all.push(Promise.reject(new Error('x')));\n\
+                all.slice(0, 10000).reverse().forEach((p) => p.catch(() => {}));\n1";
+    match error(&r, many) {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("10000 rejected"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // A rejection still kept when something else ends the run goes with the run.
+    match error(&r, "Promise.reject(new Error('first'));\nthrow new Error('second');") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("second"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    match error(&r, "new Promise(() => {})") {
+        ScriptError::Runtime { message, .. } => assert!(message.contains("never settles"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn promise_jobs_stay_within_the_limits() {
+    let (r, _) = cad();
+    assert_eq!(limit_of(error(&r, "function again() { Promise.resolve().then(again); }\nagain()")), Limit::Operations);
+    assert_eq!(limit_of(error(&r, "async function f() { await 1; for (;;) {} }\nf()")), Limit::Operations);
+    assert!(matches!(error(&r, "async function f() { await 1; refuse(); }\nf().catch(() => 1)"), ScriptError::Refused { .. }));
+}
+
+#[test]
 fn a_refusal_ends_the_run_whatever_the_script_catches() {
     let (r, _) = cad();
     let e = error(&r, "let n = 0; try { refuse() } catch (e) { n = 1 } finally { n = 2 } n");
@@ -208,6 +270,28 @@ fn deep_recursion_and_huge_allocations_are_limits_not_crashes() {
     assert_eq!(value(&r, "1 + 1"), json!(2));
 }
 
+/// Small objects fill the heap to its last bytes. The engine then has no room for its "out of memory"
+/// error and throws null in its place, which is no mistake of the script (#40535).
+#[test]
+fn a_heap_full_of_small_objects_is_the_memory_limit() {
+    let r = plain();
+    for src in [
+        "let p: any = null; for (;;) p = { p }",
+        // What a function held is free again when its error is read.
+        "function fill() { let p: any = null; for (;;) p = { p } } fill()",
+        "let p: any = null; for (let i = 0; ; i++) { if (i < 0) throw new Error('negative'); p = { p } }",
+    ] {
+        assert_eq!(limit_of(error(&r, src)), Limit::Memory, "{src}");
+    }
+    // A null the script throws itself stays one.
+    for src in ["throw null", "const nothing: any = null; if (nothing === null) throw nothing"] {
+        match error(&r, src) {
+            ScriptError::Runtime { message, .. } => assert!(message.contains("uncaught thrown value null"), "{src}: {message}"),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn stop_and_the_wall_time_cancel() {
     let r = plain();
@@ -220,6 +304,32 @@ fn stop_and_the_wall_time_cancel() {
     let slow = rt(TsProfile::new(TsLimits { wall_ms: 50, ..limits() }));
     let e = slow.run("for (;;) {}", &Run::new().clock_ms(move || t.fetch_add(10, Ordering::Relaxed))).err();
     assert_eq!(e, Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }));
+}
+
+/// What a run printed before it was ended (the wall time, Stop, the output limit, its own throw)
+/// is left where the host asked for it, never more than the output limit.
+#[test]
+fn a_run_that_is_ended_leaves_what_it_printed() {
+    let r = rt(TsProfile::new(TsLimits { wall_ms: 50, output_bytes: 64, ..limits() }));
+    let kept = |source: &str, run: Run| {
+        let kept = Arc::new(std::sync::Mutex::new(String::new()));
+        let e = r.run(source, &run.keep_failed_output(kept.clone())).err();
+        let text = crate::run::lock(&kept).clone();
+        (e, text)
+    };
+    let still = || Run::new().clock_ms(|| 0);
+    let tick = AtomicU64::new(0);
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", Run::new().clock_ms(move || tick.fetch_add(10, Ordering::Relaxed)));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }), "pair 1\n"));
+    // Stop pressed a few checks in, once the script has printed: one there from the start ends it before.
+    let checks = AtomicU64::new(0);
+    let stop = move || checks.fetch_add(1, Ordering::Relaxed) >= 5;
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", still().stop_when(stop));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Stop }), "pair 1\n"));
+    let (e, text) = kept("for (;;) console.log('0123456789')", still());
+    assert_eq!((e.map(limit_of), text), (Some(Limit::Output), "0123456789\n".repeat(5)));
+    let (e, text) = kept("console.log('pair 1'); throw new Error('stop')", still());
+    assert!(matches!(e, Some(ScriptError::Runtime { .. })) && text == "pair 1\n", "{e:?} {text}");
 }
 
 #[test]

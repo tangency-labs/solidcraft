@@ -4,7 +4,7 @@
 //! the faces beside a face and the draft of the walls round it.
 
 use cad_geom::Aabb3;
-use cad_values::{Plane, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcore_record::brep::Surface;
 
 use crate::Backend;
@@ -83,6 +83,19 @@ pub struct AxisSpread {
 /// Faces about an axis and analytic surfaces carried on, in one kernel
 /// ([`crate::OpKind::Query`]).
 pub trait SurfaceAxes: Backend {
+    /// The body's outer radius at stations along `origin + t * direction`, laid into
+    /// `plane`. B-rep bodies use trimmed sections and keep shoulders in their own
+    /// two-point runs. Mesh bodies use their own facets. `None` asks the caller for
+    /// the display-mesh outline of a tilted body beyond the exact section budget.
+    fn spun_profile(
+        &self,
+        body: &Self::Form,
+        origin: Vec3,
+        direction: Vec3,
+        plane: &Plane,
+        intervals: u16,
+    ) -> Result<Option<Vec<Vec<Vec2>>>, Self::Error>;
+
     /// The section of face `face` by `plane` when its surface is one of revolution the record
     /// holds and the plane holds its axis; `None` for any other face or plane, a plane face, a
     /// mesh body or an index out of range; empty when the plane misses the face.
@@ -102,6 +115,12 @@ pub trait SurfaceAxes: Backend {
     /// How faces `faces` of `body` lie about the line through `on` along `dir`, sampled on their
     /// exact edges and surfaces.
     fn faces_about_axis(&self, body: &Self::Form, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread, Self::Error>;
+    /// How far `body` goes round the line through `on` along `axis` from the side `towards` lies on:
+    /// the greatest angle (radians, right-hand rule) at a vertex or where an exact edge or an exact
+    /// face stops rising. A whole turn when a curved face, or an edge that is curved or beside one,
+    /// crosses that side, or when an edge or a face can't be read; a flat face with straight edges
+    /// across it counts by its corners.
+    fn farthest_turn_about(&self, body: &Self::Form, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64, Self::Error>;
     /// `count` points `radius` from the line through `on` along `dir`, at `level` along it from
     /// `on`, evenly round it. `None` for a number that is not finite or a `dir` of no length.
     fn points_round_axis(&self, on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>>;

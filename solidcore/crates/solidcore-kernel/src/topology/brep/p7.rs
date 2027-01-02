@@ -1049,8 +1049,7 @@ fn make_face_transfer_attempt_with_state(
             transfer.install(b, new_face)?;
         }
         transfer.surface_mut(b)?.set_owner(Some(owner));
-        b.geometry_owner_keys
-            .insert(EntityRef::Face(new_face), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_face), Some(owner));
         b.sync_face_surface_tolerance(new_face)?;
         Ok(())
     })();
@@ -1060,7 +1059,7 @@ fn make_face_transfer_attempt_with_state(
             // result canonical without changing its status or construction order.
             let owner = this_face(face);
             transfer.surface_mut(b)?.set_owner(Some(owner));
-            b.geometry_owner_keys.insert(EntityRef::Face(face), owner);
+            b.set_geometry_owner_key(EntityRef::Face(face), Some(owner));
             b.sync_face_surface_tolerance(face)?;
         }
     }
@@ -2683,6 +2682,7 @@ fn copy_faces_carrying_with(
         &face_ref,
         &mut state.env(None),
         Some(&mut copies),
+        false,
     );
     let restored = state.restore_attributes(src, dest);
     let (_, all) = copied?;
@@ -2763,7 +2763,30 @@ pub fn copy_faces_from(
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<(Vec<FaceId>, bool)> {
     copy_faces_from_with(
-        k, src, faces, dest, use_merge, true, source_key, this_face, env, None,
+        k, src, faces, dest, use_merge, true, source_key, this_face, env, None, false,
+    )
+}
+
+/// [`copy_faces_from`] face by face (no merge), each copy made with
+/// [`make_face_with_curves_strict`]: an edge longer than the tolerance keeps its two
+/// vertices. Not upstream (#32256): the copy of a face matched an edge's ends within twice
+/// the tolerance, so an edge between the two lengths became a loop at one vertex, though
+/// the source kept them apart. For faces whose edges meet within the tolerance itself.
+///
+/// # Errors
+///
+/// As [`copy_faces_from`].
+pub(crate) fn copy_exact_faces_from(
+    k: &mut Kernel,
+    src: &mut Brep,
+    faces: &[FaceId],
+    dest: &mut Brep,
+    source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<(Vec<FaceId>, bool)> {
+    copy_faces_from_with(
+        k, src, faces, dest, false, true, source_key, this_face, env, None, true,
     )
 }
 
@@ -2790,11 +2813,12 @@ pub fn copy_faces_between_stores(
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<(Vec<FaceId>, bool)> {
     copy_faces_from_with(
-        k, src, faces, dest, use_merge, false, source_key, this_face, env, None,
+        k, src, faces, dest, use_merge, false, source_key, this_face, env, None, false,
     )
 }
 
-/// [`copy_faces_from`], with `MakeFaceuse`'s surface-attribute copy as `surface_attributes`.
+/// [`copy_faces_from`], with `MakeFaceuse`'s surface-attribute copy as `surface_attributes`, and
+/// the copies made face by face with [`make_face_with_curves_strict`] with `exact`.
 #[allow(clippy::too_many_arguments)] // copy_faces_from's arguments and the switch
 fn copy_faces_from_with(
     k: &mut Kernel,
@@ -2807,6 +2831,7 @@ fn copy_faces_from_with(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     env: &mut ed::NotifyEnv<'_>,
     copies: Option<&mut FaceCopyReport>,
+    exact: bool,
 ) -> Result<(Vec<FaceId>, bool)> {
     // (not upstream) the copies' names (`env.key_of`, `this_face` for faces) against
     // the source's: where they coincide on the source's objects, a copy would take the
@@ -2830,6 +2855,7 @@ fn copy_faces_from_with(
             this_face,
             env,
             copies,
+            exact,
         );
     };
     // a source object's list on a key the copies' naming also gives out would be a
@@ -2883,6 +2909,7 @@ fn copy_faces_from_with(
         this_face,
         env,
         copies,
+        exact,
     );
     for (key, h) in lent {
         env.attributes.remove_attribute(key, h, true)?;
@@ -2906,6 +2933,7 @@ fn copy_faces_named(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     env: &mut ed::NotifyEnv<'_>,
     copies: Option<&mut FaceCopyReport>,
+    exact: bool,
 ) -> Result<(Vec<FaceId>, bool)> {
     // pDestinationBrep->SetTolerance(GetTolerance()) = (tol, TRUE, TRUE): grow only
     brep_set_tolerance(k, dest, src.tolerance(), true, true)?;
@@ -3007,7 +3035,12 @@ fn copy_faces_named(
         // Not upstream (WR-722): the copy keeps the face's own trims (`pbOptCrvOnSurf`),
         // not projected again later
         let keep = input.uv_curves.is_some().then_some(true);
-        match make_face_with_curves(
+        let make = if exact {
+            make_face_with_curves_strict
+        } else {
+            make_face_with_curves
+        };
+        match make(
             k,
             dest,
             inf,

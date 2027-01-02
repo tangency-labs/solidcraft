@@ -47,8 +47,7 @@ const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidd
 /// `0..360°` in steps of `0.01°` via [`kept_turn`].
 pub(super) fn parse_angle_deg(typed: &str) -> Option<f64> {
     let stripped = typed.trim().trim_end_matches('°').trim().trim_end_matches("deg").trim();
-    let value = stripped.parse::<f64>().ok().filter(|v| v.is_finite())?;
-    Some(kept_turn(value))
+    ui_kit::parse_number(stripped).map(kept_turn)
 }
 
 /// Format a normalized angle (`0..360°`, `0.01°` precision) without trailing decimal zeros.
@@ -119,7 +118,7 @@ pub(super) fn apply_orientation(app: &mut SolveApp, view: u64, named: NamedView,
     match app.run("drawing.view.edit", json!({"view": encode(view), "set": {"view": ViewDirection::rotated(named, degrees)}})) {
         Ok(_) => true,
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.view.edit", &error);
             false
         }
     }
@@ -141,6 +140,8 @@ pub(super) struct Placement {
     owner: (u64, u64, u64),
     orientation: NamedView,
     angle: String,
+    /// The design's named view a base view looks along, by name, in place of `orientation` and `angle`.
+    saved: Option<String>,
     scale: usize,
     /// The scale typed in, used when `scale` is the entry after [`SCALES`].
     typed_scale: String,
@@ -158,6 +159,8 @@ pub(super) struct Placement {
     preview: Option<Marks>,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<std::sync::mpsc::Receiver<Option<Marks>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
 }
 
 impl Placement {
@@ -166,6 +169,7 @@ impl Placement {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
             orientation: NamedView::Front,
             angle: "0".into(),
+            saved: None,
             scale: FULL_SIZE,
             typed_scale: String::new(),
             as_sheet: true,
@@ -177,6 +181,8 @@ impl Placement {
             preview: None,
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            starter: crate::worker::Starter::default(),
         })
     }
 
@@ -222,9 +228,13 @@ impl Placement {
         Some(placement)
     }
 
-    fn direction(&self) -> Option<ViewDirection> {
+    /// The `view` the commands take: the named view chosen, or the orientation at its angle.
+    fn direction(&self) -> Option<Value> {
+        if let Some(name) = &self.saved {
+            return Some(json!({"saved": name}));
+        }
         let degrees = parse_angle_deg(&self.angle)?;
-        Some(ViewDirection::rotated(self.orientation, degrees))
+        Some(json!(ViewDirection::rotated(self.orientation, degrees)))
     }
 
     /// The scale of the sheet it places on.
@@ -242,7 +252,7 @@ impl Placement {
     fn own_scale(&self) -> Option<String> {
         match SCALES.get(self.scale) {
             Some(listed) => Some((*listed).to_owned()),
-            None => self.typed_scale.trim().parse::<Scale>().ok().map(|scale| scale.to_string()),
+            None => super::panels::typed_scale(&self.typed_scale).map(|scale| scale.to_string()),
         }
     }
 
@@ -297,6 +307,25 @@ impl Placement {
         }
     }
 
+    /// The Saved view choice: none, or one of the design's named views. With none saved there is
+    /// nothing to choose. Until the view is placed, one deleted or renamed since it was chosen is no
+    /// longer chosen.
+    fn saved_field(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        let names = doc.named_views.iter().map(|view| view.name.as_str());
+        let labels: Vec<&str> = std::iter::once(tr!("ui.drawing_panel.none")).chain(names).collect();
+        let mut chosen = self.saved.as_ref().and_then(|name| doc.named_views.iter().position(|view| view.name == *name)).map_or(0, |at| at + 1);
+        let row = ui
+            .add_enabled_ui(labels.len() > 1, |ui| {
+                ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut chosen, &labels)
+            })
+            .inner;
+        crate::scenario::publish_handle("drawing:placement:saved_view", row.rect.right_center() - vec2(12.0, 0.0));
+        // A placed view keeps the direction it copied, whatever becomes of the named view.
+        if self.parent.is_none() {
+            self.saved = chosen.checked_sub(1).and_then(|at| doc.named_views.get(at)).map(|view| view.name.clone());
+        }
+    }
+
     fn style(&self) -> VisualStyle {
         STYLES.get(self.style).copied().unwrap_or_default()
     }
@@ -342,15 +371,15 @@ impl Placement {
         if self.parent.is_none() {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
-        let mut selected = Some(self.orientation);
+        // A named view looks its own way: no button shows as chosen, and there is no angle to give.
+        let mut selected = self.saved.is_none().then_some(self.orientation);
         let pick = ui.add_enabled_ui(self.orientable, |ui| orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle)).inner;
         if let Some(chosen) = selected {
             self.orientation = chosen;
+            self.saved = None;
         }
         ui.add_enabled_ui(self.parent.is_none(), |ui| {
-            ui.add_enabled_ui(false, |ui| {
-                ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut 0, &[tr!("ui.drawing_panel.none")]);
-            });
+            self.saved_field(ui, doc);
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.view"));
             let choices = sources(doc);
             let mut chosen = choices.iter().position(|(_, path)| *path == self.source).unwrap_or(0);
@@ -399,22 +428,25 @@ impl Placement {
                 self.worker = None;
             }
             if changed {
-                let session = app.session.scratch();
-                let request = key.1.clone();
+                self.preview = None;
                 let (tx, rx) = std::sync::mpsc::channel();
-                let repaint = ctx.clone();
-                if std::thread::Builder::new()
-                    .name("drawing placement preview".into())
-                    .spawn(move || {
+                if self.starter.wait().is_none() {
+                    let job = (app.session.scratch(), key.1.clone(), ctx.clone());
+                    let started = self.starter.start("drawing placement preview", job, move |(session, request, repaint)| {
                         let preview = snapshot_marks(session, &request);
                         let _ = tx.send(preview);
                         repaint.request_repaint();
-                    })
-                    .is_ok()
-                {
-                    self.worker = Some(rx);
+                    });
+                    if started.is_ok() {
+                        self.worker = Some(rx);
+                    }
                 }
-                self.preview = None;
+                if let Some(wait) = self.starter.wait() {
+                    // Not started: nothing is shown for any key, so the next try is for what is asked then.
+                    self.key = None;
+                    ctx.request_repaint_after(wait);
+                    return;
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -488,7 +520,7 @@ pub(crate) fn on_sheet(
                     }
                 }
                 Ok(_) => {}
-                Err(error) => app.set_status(error, true),
+                Err(error) => super::say_refused(app, command, &error),
             }
             painter.ctx().request_repaint();
         }
@@ -497,9 +529,50 @@ pub(crate) fn on_sheet(
     true
 }
 
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("angle", parse_angle_deg(typed))]
+}
+
 #[cfg(test)]
 mod scale_tests {
     use super::*;
+
+    /// A preview whose thread did not start is asked for again, also for what was shown before (#44490).
+    #[test]
+    fn a_preview_whose_thread_did_not_start_is_tried_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        let ctx = h.ctx.clone();
+        let mut tool = Placement::new(&h.app).unwrap();
+        let request = |tool: &mut Placement, orientation: NamedView| {
+            tool.orientation = orientation;
+            tool.request(h.app.session.drawing("drawing.inspect").unwrap()).unwrap()
+        };
+        let (front, top) = (request(&mut tool, NamedView::Front), request(&mut tool, NamedView::Top));
+        assert_ne!(front, top);
+        let shown = |tool: &mut Placement| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while tool.preview.is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                tool.update_preview(&h.app, &ctx, front.clone());
+            }
+            tool.preview.is_some()
+        };
+        assert!(shown(&mut tool), "the front view");
+        crate::worker::refused(|| tool.update_preview(&h.app, &ctx, top.clone()));
+        assert!(tool.preview.is_none() && tool.worker.is_none(), "no thread for the top view");
+        // At once it is too soon, whether or not there is room by now.
+        tool.update_preview(&h.app, &ctx, front.clone());
+        assert!(tool.worker.is_none(), "it waits");
+        tool.starter.waited();
+        assert!(shown(&mut tool), "the front view again");
+    }
 
     #[test]
     fn the_scale_list_starts_at_full_size_and_the_command_takes_every_entry() {

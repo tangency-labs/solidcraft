@@ -111,6 +111,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         }],
         vec![step_node(name)],
         Vec::new(),
@@ -139,7 +140,7 @@ fn linked_import(faces: usize) -> Feature {
     let (_, id) = add_imported_part(&mut doc, "Link", "Link body", 0.0, 10.0);
     let mut f = doc.feature(id).unwrap().clone();
     f.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    f.link_faces = vec![(0..faces).map(|k| format!("F{}:link:face{k}", f.id)).collect()];
+    f.link_faces = vec![(0..faces).map(|k| format!("F{}:link:face{k}", f.id)).collect()].into();
     if let FeatureKind::Import { components, .. } = &mut f.kind {
         components.push(step_node("Link"));
     }
@@ -196,8 +197,13 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
     let records = records_box(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0), "Records");
     type Edit = (&'static str, bool, Box<dyn Fn(&mut Feature)>);
     let edits: Vec<Edit> = vec![
-        ("linked face names", true, Box::new(|f: &mut Feature| f.link_faces[0][1] = "F1:link:renamed".into())),
-        ("a linked face more", true, Box::new(|f: &mut Feature| f.link_faces[0].push("F1:link:extra".into()))),
+        ("linked face names", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0][1] = "F1:link:renamed".into())),
+        ("a linked face more", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0].push("F1:link:extra".into()))),
+        (
+            "linked face numbers",
+            true,
+            Box::new(|f: &mut Feature| f.link_face_numbers.bodies = vec![crate::linked_face_numbers::FaceNumbers { faces: vec![1, 0], next: 2 }]),
+        ),
         ("body names", true, Box::new(|f: &mut Feature| f.body_names = vec!["Renamed".into()])),
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
         ("suppressed", true, Box::new(|f: &mut Feature| f.suppressed = true)),
@@ -337,7 +343,7 @@ fn random_edits_to_imports_keep_the_fingerprints_written_out_again() {
         match edit {
             0 => {
                 let len = f.link_faces[0].len();
-                f.link_faces[0][(v as usize) % len] = format!("F{}:link:r{v}", f.id);
+                Arc::make_mut(&mut f.link_faces)[0][(v as usize) % len] = format!("F{}:link:r{v}", f.id);
             }
             1 => f.suppressed = !f.suppressed,
             2 => f.body_names = vec![format!("Body {v}")],
@@ -387,7 +393,7 @@ fn an_import_is_written_out_once_however_often_it_is_fingerprinted() {
     assert_eq!((old, new), (links * rounds, links));
     // One of them relinked (new face names): written again once, and no other.
     let mut relinked = features.clone();
-    relinked[2].link_faces[0].reverse();
+    Arc::make_mut(&mut relinked[2].link_faces)[0].reverse();
     let again = written(|| {
         for _ in 0..rounds {
             for f in &relinked {
@@ -407,7 +413,7 @@ fn a_relinked_import_is_evaluated_again_and_its_neighbours_are_not() {
     let ids: Vec<u64> =
         (0..4).map(|i| add_imported_part(&mut doc, &format!("Part {i}"), &format!("Body {i}"), 30.0 * f64::from(i), 10.0).1).collect();
     for &id in &ids {
-        doc.feature_mut(id).unwrap().link_faces = vec![vec![format!("F{id}:link:a"), format!("F{id}:link:b")]];
+        doc.feature_mut(id).unwrap().link_faces = vec![vec![format!("F{id}:link:a"), format!("F{id}:link:b")]].into();
     }
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -419,7 +425,7 @@ fn a_relinked_import_is_evaluated_again_and_its_neighbours_are_not() {
 
     // What Update Links writes for a link whose design renamed a face and a body.
     let f = doc.feature_mut(ids[2]).unwrap();
-    f.link_faces[0][1] = format!("F{}:link:renamed", ids[2]);
+    Arc::make_mut(&mut f.link_faces)[0][1] = format!("F{}:link:renamed", ids[2]);
     f.body_names = vec!["Renamed body".into()];
     model.evaluate(&doc);
     let second = fingerprints(&model);
@@ -430,7 +436,7 @@ fn a_relinked_import_is_evaluated_again_and_its_neighbours_are_not() {
     assert!(model.state().body("Renamed body").is_some(), "{:?}", model.state().bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     // Put back, it is the first fingerprint again.
     let f = doc.feature_mut(ids[2]).unwrap();
-    f.link_faces[0][1] = format!("F{}:link:b", ids[2]);
+    Arc::make_mut(&mut f.link_faces)[0][1] = format!("F{}:link:b", ids[2]);
     f.body_names = vec!["Body 2".into()];
     model.evaluate(&doc);
     assert_eq!(fingerprints(&model), first);
@@ -476,5 +482,26 @@ fn bench_import_fingerprints() {
         println!(
             "A fingerprints L={links:<3} {rounds} evaluations  texts written {old_written}->{new_written}  time {old_ms:.2} ms -> {new_ms:.2} ms"
         );
+    }
+}
+
+/// Setting a step's material changes no fingerprint, so nothing is evaluated for it: a frame's, and
+/// one a damaged design holds on an import or a mesh.
+#[test]
+fn the_material_of_a_step_is_not_in_its_fingerprint() {
+    let steps = ImportDigests::default();
+    let mut doc = Document::new("fingerprint");
+    let frame =
+        crate::end_plate::tests::add_member(&mut doc, [[0.0, 0.0], [600.0, 0.0]], crate::end_plate::tests::tube(), "T", serde_json::json!({}));
+    for f in [doc.feature(frame).unwrap().clone(), linked_import(4)] {
+        let print = |f: &Feature| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            let written = hash_feature_json(f, &steps, &mut h);
+            (written.is_some(), feature_json(f, &steps), h.finish())
+        };
+        let before = print(&f);
+        for material in [crate::FeatureMaterial::Named("S355J2".into()), crate::FeatureMaterial::Member] {
+            assert_eq!(print(&Feature { material: Some(material), ..f.clone() }), before, "{}", f.name);
+        }
     }
 }

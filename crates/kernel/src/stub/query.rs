@@ -5,8 +5,10 @@
 //! [`super::unanswered`]. What the record itself says (whether an edge is a line) is read as the
 //! solidcore build reads it.
 
+use std::borrow::Cow;
+
 use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::brep::{Brep, Curve};
 
 pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
 
@@ -81,6 +83,12 @@ impl<'a> Query<'a> {
         None
     }
 
+    /// The curve edge `e`'s parameter is on: its record's.
+    #[must_use]
+    pub fn edge_parameters(&self, e: usize) -> Option<Cow<'a, Curve>> {
+        self.record.edges.get(e).map(|x| Cow::Borrowed(x.parameters()))
+    }
+
     /// The faces edge `e` bounds: counted, since the stub reads no topology.
     #[must_use]
     pub fn edge_faces(&self, _e: usize) -> Vec<usize> {
@@ -110,6 +118,12 @@ impl<'a> Query<'a> {
     /// How far `p` is from edge `e`: none, in the stub build.
     #[must_use]
     pub fn edge_distance(&self, _e: usize, _p: Vec3, _sag: f64) -> Option<f64> {
+        None
+    }
+
+    /// How far `p` is from edge `e`, from its points: none, in the stub build.
+    #[must_use]
+    pub fn edge_distance_from(&self, _e: usize, _points: &[(f64, Vec3)], _p: Vec3, _sag: f64) -> Option<f64> {
         None
     }
 

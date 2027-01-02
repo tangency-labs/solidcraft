@@ -2,6 +2,7 @@ ATTRIBUTION.md
 assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf
 assets/fonts/craft-ui-kr/CraftUI-KR.otf
 assets/fonts/craft-ui-sc/CraftUI-SC.otf
+assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf
 assets/icons/ui/design/svg/help/help_combine.svg
 assets/icons/ui/design/svg/help/help_loft.svg
 assets/icons/ui/design/svg/help/help_mirror.svg
@@ -16,6 +17,7 @@ assets/samples/exports/3.png
 assets/samples/exports/4.png
 assets/samples/exports/5.png
 assets/samples/exports/scripts.json
+assets/weld-on/parts.png
 packaging/linux/policies/policy.json
 packaging/macos/policies/solidcraft.mobileconfig
 packaging/windows/policies/en-US/solidcraft.adml

@@ -1,1 +1,0 @@
-blend: a variable round whose radius law has a corner is built from its exact sides before it is trimmed at a hole beside its edge, so one that was refused builds, and one that built can move within its tolerance (#29652)

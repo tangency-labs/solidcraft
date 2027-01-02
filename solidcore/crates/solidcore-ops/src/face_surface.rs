@@ -52,7 +52,7 @@ pub fn planar_tensor(
             let edge = edges.get(edge_use.edge as usize).ok_or(Error::Argument)?;
             let curve = solidcore_convert::curve(&edge.curve).map_err(|_| Error::Argument)?;
             let pcurve = plane.parameter_curve(curve).ok_or(Error::Argument)?;
-            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone());
+            edge_use.pcurve = solidcore_convert::record_curve2(pcurve.clone()).into();
             curves.push(pcurve);
         }
     }
@@ -174,7 +174,7 @@ impl FaceSurface {
         let conv = |s: &Surface| solidcore_convert::surface(s).map_err(|_| Error::Argument);
         // A blend is built on its net; a label on its form; a ball patch's loops, which the
         // kernel certifies on its sphere.
-        let (label, form, definition) = match (&f.surface, &f.nurbs) {
+        let (label, form, definition) = match (&f.surface, f.nurbs.as_deref()) {
             (Surface::Blend { definition }, Some(net)) => (
                 conv(net)?,
                 None,
@@ -183,7 +183,7 @@ impl FaceSurface {
             (Surface::Blend { .. } | Surface::Sweep { .. }, None) => return Err(Error::Argument),
             // A sweep is built on its net (its definition is not yet given back).
             (Surface::Sweep { .. }, Some(net)) => (conv(net)?, None, None),
-            (label, form) => (conv(label)?, form.as_ref().map(conv).transpose()?, None),
+            (label, form) => (conv(label)?, form.map(conv).transpose()?, None),
         };
         let mut boundary = Vec::new();
         if matches!(f.surface, Surface::BallPatch { .. }) {
@@ -192,7 +192,7 @@ impl FaceSurface {
                     for u in edges {
                         let e = record.edges.get(u.edge as usize).ok_or(Error::Argument)?;
                         boundary.push(
-                            solidcore_convert::curve(e.nurbs.as_ref().unwrap_or(&e.curve))
+                            solidcore_convert::curve(e.nurbs.as_deref().unwrap_or(&e.curve))
                                 .map_err(|_| Error::Argument)?,
                         );
                     }
@@ -338,6 +338,73 @@ impl FaceSurface {
             })
         })
     }
+}
+
+/// The torus a face's B-spline or NURBS surface is ([`spline_torus`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplineTorus {
+    /// The centre of the ring.
+    pub centre: [f64; 3],
+    /// The axis.
+    pub axis: [f64; 3],
+    /// The ring's radius, above 0.
+    pub major: f64,
+    /// The tube's radius.
+    pub minor: f64,
+    /// Whether the face lies on the part of the torus past its axis from its tube's centre:
+    /// the lemon of a spindle torus (its tube wider than its ring).
+    pub past_axis: bool,
+}
+
+/// The torus face `face` of `record` lies on, where the record holds its surface as a
+/// B-spline or NURBS surface: the kernel's
+/// [`torus_of`](solidcore::surface::recognise::torus_of) over the face's parameter box, read
+/// off the surface's circles and proved on that part of it to the rounding of its stored
+/// points, or else fitted to it and holding every point of a dense grid within the model's
+/// zone tolerance (a surface written with fewer digits). A surface farther than that from a
+/// torus is none. `None` for a face the record holds as another surface, and for a surface
+/// that is no torus by either step.
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
+/// kernel's refusals.
+pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
+    use solidcore::surface::implicit::Implicit;
+    let f = record.faces.get(face).ok_or(Error::Argument)?;
+    if !matches!(
+        f.surface,
+        Surface::Spline { .. } | Surface::RationalSpline { .. }
+    ) {
+        return Ok(None);
+    }
+    let label = solidcore_convert::surface(&f.surface).map_err(|_| Error::Argument)?;
+    let domain = f.domain;
+    run("face_surface::spline_torus", move |k: &mut Kernel| {
+        let made = face_surface(k, &label, None, domain, &[])?;
+        Ok(
+            match solidcore::surface::recognise::torus_of(k, &made.surface, &made.uv_domain)? {
+                Some(solidcore::surface::recognise::RecognisedTorus {
+                    implicit:
+                        Implicit::Torus {
+                            centre,
+                            axis,
+                            major,
+                            minor,
+                        },
+                    past_axis,
+                    ..
+                }) => Some(SplineTorus {
+                    centre: triple(centre),
+                    axis: triple(axis),
+                    major,
+                    minor,
+                    past_axis,
+                }),
+                _ => None,
+            },
+        )
+    })
 }
 
 /// An analytic surface by its parameters, for [`same_surface`] (the kernel's
@@ -552,6 +619,40 @@ pub fn its_edges_lie_on_it(
         };
         let tolerance = edge::tolerance(b, e)?;
         if edgeuse::max_edge_face_gap(k, b, eu, false)?.is_some_and(|gap| gap.gap_3d > tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether face `f` of `b` lies under its edges and vertices as a body's check measures them:
+/// every edge within its tolerance of the surface ([`its_edges_lie_on_it`], `SmBrep::Test` 4) and
+/// every vertex within half its tolerance (`SmBrep::Test` 1 and 3, "Vertex/Face gap across
+/// Edgeuse"): for a reader that chooses between two surfaces for a face, to take the one its edges
+/// and vertices were made on.
+///
+/// # Errors
+/// The kernel's: those of the face's edge and vertex uses and of the gaps' calculation, a
+/// cancellation.
+pub fn its_edges_and_vertices_lie_on_it(
+    k: &Kernel,
+    b: &mut solidcore::topology::Brep,
+    f: solidcore::topology::FaceId,
+) -> solidcore::Result<bool> {
+    use solidcore::topology::{edgeuse::p1 as edgeuse, face::p2 as face, vertexuse};
+    if !its_edges_lie_on_it(k, b, f)? {
+        return Ok(false);
+    }
+    let Some(faceuse) = face::upward_faceuse(b, f)? else {
+        return Ok(false);
+    };
+    // the start of each edge use: every vertex use of the face's loops, where the check's tests 1
+    // and 3 meet them at the edge uses' starts and ends
+    for eu in edgeuse::faceuse_edgeuses(b, faceuse, false, None)? {
+        let Some(vu) = edgeuse::vertexuse(b, eu)? else {
+            continue;
+        };
+        if !vertexuse::lies_on_its_face(k, b, vu)? {
             return Ok(false);
         }
     }

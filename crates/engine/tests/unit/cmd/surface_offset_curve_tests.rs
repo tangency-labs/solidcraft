@@ -516,6 +516,12 @@ fn offset_curve_refusals() {
     assert!(e.contains("`from` must be"), "{e}");
     let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 5, "tolerance": -1}));
     assert!(e.contains("tolerance"), "{e}");
+    // A tolerance past what a design file holds was saved in the link, and the design then did not
+    // open again: "damaged design: the number 10000000000 is out of range".
+    for tolerance in [json!(1e10), json!(1e300)] {
+        let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 5, "tolerance": tolerance}));
+        assert!(e.contains("`tolerance`") && e.contains("below 1e9"), "{tolerance}: {e}");
+    }
     // A line of a sketch (made before this one) that does not lie on the sheet.
     let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"sketch": "Off", "curve": off}, "distance": 5}));
     assert!(e.contains("not on the face"), "{e}");

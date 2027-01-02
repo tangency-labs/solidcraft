@@ -35,6 +35,12 @@ fn box_certificates_are_six_construction_roles_with_dimension_stable_axes() {
         // Far thinner than the body's flatness tolerance (0.1 µm in 14 mm): each cap is in its
         // own plane only.
         (Vec3::ZERO, Vec3::new(10., 10., 1e-4)),
+        // As thin in x or y: the edges of the thin walls and their neighbours lie closer together
+        // than that tolerance, and each wall is still swept from its own side alone.
+        (Vec3::ZERO, Vec3::new(1e-4, 10., 10.)),
+        (Vec3::ZERO, Vec3::new(2e-4, 10., 10.)),
+        (Vec3::ZERO, Vec3::new(10., 2e-5, 10.)),
+        (Vec3::new(1000., -2000., 30.), Vec3::new(1000.0001, -1990., 40.)),
     ] {
         let body = crate::box_solid(a, b).unwrap().with_box_certificate(42).unwrap();
         let mut roles = std::collections::HashSet::new();

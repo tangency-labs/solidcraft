@@ -515,7 +515,7 @@ fn start_test(app: &SolveApp, e: &agents::Entry, key: Option<String>) -> Test {
     }
 }
 
-/// An endpoint's request timeout field: seconds, 30 s to an hour.
+/// An endpoint's request timeout field: seconds, 30 s to a day.
 fn timeout_field(ui: &mut egui::Ui, secs: &mut u64, handle: &str) -> bool {
     let r = ui_kit::number_field(ui, secs, agents::MIN_REQUEST_TIMEOUT_S..=agents::MAX_REQUEST_TIMEOUT_S, 5.0, "")
         .backing_on_hover_text(tr!("ui.ai_request_timeout_hint"));
@@ -637,7 +637,7 @@ fn instructions_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Extra folders the built-in Assistant's MCP server may reach (`agent_allowed_paths`, #20326).
+/// Extra folders a model behind an API may reach through the app (`agent_allowed_paths`, #20326).
 fn allowed_folders_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = solidcraft_theme::Tokens::get();
     ui_kit::settings_section(ui, "allowed_folders", tr!("ai.prefs.allowed_folders"), |ui| {
@@ -1094,6 +1094,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         for option in options {
                                             crate::ui_kit::settings_search::follow(ui, option, response.rect);
                                         }
+                                        response.backing_on_hover_text(tr!("ai.prefs.permission_override_tip", global = tr!("ui.ai_mode_global")));
                                         match pick {
                                             Some(Some(mode)) => {
                                                 app.preferences.agent_permissions.insert(entry.id.clone(), mode);

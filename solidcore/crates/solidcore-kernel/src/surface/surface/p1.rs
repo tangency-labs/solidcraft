@@ -58,10 +58,8 @@
 //!
 //! Deviations:
 //! - **Zero tests far from the origin (#18634).** [`base_is_degenerate_curve`] calls a
-//!   derivative zero within the caller's tolerance (at least `SM_EFF_ZERO`), or within
-//!   `SM_EFF_ZERO (1 + max |P|)` only when the length it spans across the domain side is
-//!   too, not whenever it is within `max(tol, SM_EFF_ZERO (1 + max |P|))` (every zero
-//!   here is one upstream finds too). [`base_is_degenerate_point`] floors its
+//!   tangent zero when its speed and its length across its side are within the caller's
+//!   tolerance or `SM_EFF_ZERO (1 + max |P|)`. [`base_is_degenerate_point`] floors its
 //!   tolerance with `max(1000 SM_EFF_ZERO, SM_EFF_ZERO (1 + max(|P0|, |P1|)))`, not
 //!   upstream's `1000 SM_EFF_ZERO (1 + |P0| + |P1|)`; the scaled part is the Level 2
 //!   check's own coincidence resolution (`SmBSplineCurve` tests 3 and 4,
@@ -72,10 +70,10 @@
 //!   from the seam to the middle of the domain to exceed the scaled allowance at some
 //!   sample, so a surface nowhere wider than the gap it allows far from the origin is
 //!   not closed (every periodic answer here is one upstream gives too, and every surface
-//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). A wide surface far
-//!   out with a seam gap under upstream's allowance is still called periodic, as
-//!   upstream. Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
-//!   wide at 1e6, 2e-4 wide at 1e5).
+//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). Sides farther apart than
+//!   the intersection tolerance of the surface's face and the rounding of their
+//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far
+//!   from the origin (a box 1e-3 wide at 1e6, 2e-4 wide at 1e5).
 //! - **Nesting.** `StepSurface::new` returns `InvalidInput` when the base surface would nest
 //!   deeper than [`MAX_GEOMETRY_NESTING`](crate::surface::surface::p2::MAX_GEOMETRY_NESTING)
 //!   (32; upstream fixtures nest at most 3), which bounds the recursive dispatch,
@@ -170,15 +168,15 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{directional_derivs, vec_lin_comb_two_vectors};
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation};
+use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation, SortedRun};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
-    is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
-    SmallTopoType, ANG_TOL_RAD,
+    is_zero_to_tol, scaled_zero2, tol3d, xsect_tol_3d, xsect_tol_3d_from_zones,
+    zone_tol_3d as kernel_zone_tol_3d, ScaledZero, SmallTopoType, ANG_TOL_RAD,
 };
 use crate::geom::tree::{AuxDataType, NodeClass, NodeData, Tree, TreeNode, TreeOwner};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -196,6 +194,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::certificate::{axis_foot, meridian_collapse, on_circle, Collapse, OnCircle};
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::plane::Plane;
 use crate::surface::surface_cache::face_context::FaceQueries;
@@ -1634,6 +1633,41 @@ impl Surface {
         self.evaluate_into_at(k, uv, highest_u_deriv, highest_v_deriv, flags, d, 0)
     }
 
+    /// Not upstream: [`Surface::evaluate_into`] with an offset surface, also the basis of a
+    /// curve bounded surface, answering with its base on the sides `flags` asks for
+    /// ([`OffsetSurface::evaluate_on_sides`](crate::surface::offset_surface::OffsetSurface::evaluate_on_sides)).
+    /// Its own `Evaluate` reads the base on its default side whatever side is asked, which
+    /// at a knot across which the base is only `C0` is the span past the knot.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::evaluate_into`].
+    pub fn evaluate_on_sides_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        highest_u_deriv: usize,
+        highest_v_deriv: usize,
+        flags: EvaluateFlags,
+        d: &mut [Vec3],
+    ) -> Result<()> {
+        const OP: &str = "surface::surface::p1::evaluate_on_sides_into";
+        let (hu, hv) = (highest_u_deriv, highest_v_deriv);
+        let mut cur = self;
+        let mut depth = 0;
+        while let SurfaceKind::CurveBounded(s) = cur.kind() {
+            cur = s.basis();
+            depth = nesting_depth(depth, OP)?;
+        }
+        match cur.kind() {
+            SurfaceKind::OffsetSurface(offset) => {
+                let m = offset.evaluate_on_sides(k, uv, hu, hv, flags)?;
+                copy_written(&m, hu, hv, flags.only_upper_half, d, OP)
+            }
+            _ => cur.evaluate_into_at(k, uv, hu, hv, flags, d, depth),
+        }
+    }
+
     /// [`Surface::evaluate_step`] into the caller's array `d`, as
     /// [`Surface::evaluate_into`].
     ///
@@ -1906,27 +1940,7 @@ impl Surface {
         flags: EvaluateFlags,
         d: &mut [[Vec3; 2]; 2],
     ) -> Result<()> {
-        let base = match self.kind() {
-            SurfaceKind::BSpline(s) => Some(s),
-            SurfaceKind::BallPatch(s) => Some(s.net()),
-            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
-            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
-            SurfaceKind::Cone(_)
-            | SurfaceKind::SurfOfRevolution(_)
-            | SurfaceKind::SurfOfExtrusion(_)
-            | SurfaceKind::Sphere(_)
-            | SurfaceKind::Torus(_) => Some(self.analytic_base_with_nurb(k)?),
-            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
-            // net scope, the net's)
-            SurfaceKind::Plane(_)
-            | SurfaceKind::ProceduralBlend(_)
-            | SurfaceKind::CurveBounded(_)
-            | SurfaceKind::OffsetSurface(_)
-            | SurfaceKind::SrfInVolume(_)
-            | SurfaceKind::Step(_) => None,
-        };
-        if let Some(b) = base {
-            self.check_evaluation_copy_depth(0)?;
+        if let Some(b) = self.simple_evaluation_net(k)? {
             return b.evaluate_simple_first_into(
                 uv,
                 flags.u_side == Side::Left,
@@ -1942,6 +1956,46 @@ impl Surface {
             }
         }
         Ok(())
+    }
+
+    /// The B-spline whose net [`Surface::evaluate_simple_first_into`] evaluates; `None` for a
+    /// kind that it evaluates otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Those of making an analytic surface's NURB, and of a copy nested too deep.
+    fn simple_evaluation_net(&self, k: &Kernel) -> Result<Option<&BSplineSurface>> {
+        let base = match self.kind() {
+            SurfaceKind::BSpline(s) => s,
+            SurfaceKind::BallPatch(s) => s.net(),
+            // inherited from SmBSplineSurface, which reads m_pNurb: upstream's analytic
+            // surfaces always hold one (the port makes it on demand, kind_with_nurb)
+            SurfaceKind::Cone(_)
+            | SurfaceKind::SurfOfRevolution(_)
+            | SurfaceKind::SurfOfExtrusion(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_) => self.analytic_base_with_nurb(k)?,
+            // (a procedural blend: its own EvaluateSimple, the definition's or, in a
+            // net scope, the net's)
+            SurfaceKind::Plane(_)
+            | SurfaceKind::ProceduralBlend(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::SrfInVolume(_)
+            | SurfaceKind::Step(_) => return Ok(None),
+        };
+        self.check_evaluation_copy_depth(0)?;
+        Ok(Some(base))
+    }
+
+    /// The line of constant `uv.x` over the inside of the v knot span that holds `uv.y`: its
+    /// points are bit for bit those of [`Surface::evaluate_simple_first_into`] from the left
+    /// in u with only the upper half, without finding the spans and reading the control
+    /// points again at each. `None` for a surface that is not evaluated from a net, and
+    /// where its evaluation fails.
+    #[must_use]
+    pub fn iso_u_span(&self, k: &Kernel, uv: Point2) -> Option<IsoUSpan> {
+        self.simple_evaluation_net(k).ok()??.iso_u_span(uv)
     }
 
     /// The UV direction that the tangent plane maps onto `vec` (its projection) at
@@ -2782,6 +2836,13 @@ impl Surface {
             {
                 Ok(None)
             }
+            // Not upstream: a point moves along the surface's normal, which lies in the plane
+            // through the axis and that point. Moving the generator within the frame's x-z
+            // plane is that only for a generator lying in it; any other takes the surface
+            // offset by its own normals
+            SurfaceKind::SurfOfRevolution(s) if !s.planar_generator() => {
+                base_create_offset_surface(k, self, signed_offset_distance).map(Some)
+            }
             SurfaceKind::SurfOfRevolution(s) => Ok(Some(Self::from(s.create_offset_surface(
                 k,
                 signed_offset_distance,
@@ -2804,9 +2865,20 @@ impl Surface {
             SurfaceKind::BallPatch(s) => Ok(Some(Self::from(
                 s.create_offset_surface(k, signed_offset_distance)?,
             ))),
+            // Not upstream (#42251): the surface a ball rolls out at a tight corner offsets to
+            // the same surface of a smaller or larger ball, exactly
+            SurfaceKind::BSpline(net) => {
+                match crate::blend::blend_corner::tight_spec::offset_ball_patch(
+                    net,
+                    signed_offset_distance,
+                    approx_tol_3d,
+                )? {
+                    Some(offset) => Ok(Some(Self::from(offset))),
+                    None => base_create_offset_surface(k, self, signed_offset_distance).map(Some),
+                }
+            }
             // (SmSurfOfExtrusion's override is commented out upstream)
-            SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::SurfOfExtrusion(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::Step(_)
@@ -3233,7 +3305,9 @@ impl Surface {
     /// directions (to the angle tolerance, checked again unitised). A surface whose
     /// squared gap exceeds `SM_EFF_ZERO` (the allowance at the origin) must also reach
     /// farther than the scaled zero from the seam somewhere (its squared chord to the
-    /// middle of the domain across it exceeds it at some sample, #18634).
+    /// middle of the domain across it exceeds it at some sample, #18634), and its two sides
+    /// must lie within the tolerance at which two curves are one
+    /// ([`Surface::sides_are_one_curve`], #32255).
     ///
     /// Upstream ignores the evaluation statuses and goes on with what a failed
     /// evaluation left; here, as the fork (WR-663, tangency-labs/smlib 21dcf69), a
@@ -3288,7 +3362,7 @@ impl Surface {
 
             // Check position difference.
             let gap = (p_min[0][0] - p_max[0][0]).length_squared();
-            if gap > scaled_zero {
+            if gap > scaled_zero || !self.sides_are_one_curve(k, gap, scaled_zero) {
                 return Ok(false);
             }
             gap_square = gap_square.max(gap);
@@ -3332,6 +3406,28 @@ impl Surface {
         // periodic and its face reported a crossed or missing seam). A surface whose gap
         // is within `SM_EFF_ZERO` keeps upstream's answer wherever it lies.
         Ok(wide || gap_square <= EFF_ZERO) // passed all tests
+    }
+
+    /// Whether two sides of the surface whose squared distance is `gap_square` can be one seam:
+    /// their distance is within the intersection tolerance of two edges of the surface's face
+    /// (twice its zone tolerance) and the rounding of their coordinates, for which `scaled_zero`,
+    /// `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the sides are two curves
+    /// with a slit between them.
+    ///
+    /// Not upstream: [`Surface::is_periodic`] compares the squared gap with `scaled_zero`,
+    /// which admits gaps of `1e-6 sqrt(1 + max |P|)`: 4.5e-4 at 2e5 from the origin. A tube
+    /// turned 359.999 degrees there, its start and end 1.7e-4 apart at radius 10, was taken for
+    /// a closed one, and its face reported a crossed and a missing seam (#32255). At the default
+    /// tolerance this changes no answer within 399 of the origin.
+    fn sides_are_one_curve(&self, k: &Kernel, gap_square: f64, scaled_zero: f64) -> bool {
+        let within = |xsect_tol: f64| {
+            let tol = xsect_tol + scaled_zero;
+            gap_square <= tol * tol
+        };
+        // (a face whose tolerance is not known proves no slit)
+        within(xsect_tol_3d(k, SmallTopoType::NormalSize))
+            || zone_tol_3d(k, self)
+                .map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
     }
 
     /// Whether the surface over `uv_domain` (default the natural domain) degenerates
@@ -3730,7 +3826,7 @@ pub fn base_is_degenerate_point(
     // scaled zero of sP0 and sP1 (#18634: upstream scales the thousandfold floor,
     // `1000 * SM_EFF_ZERO * (1 + |P0| + |P1|)`, which refused faces far from the origin
     // that the Level 2 check accepts)
-    let uv_size2 = uv_domain.max_dimension() * uv_domain.max_dimension();
+    let span = uv_domain.size();
     let scaled_zero = pv0[0][0]
         .max_dimension()
         .max(pv1[0][0].max_dimension())
@@ -3738,8 +3834,9 @@ pub fn base_is_degenerate_point(
     let tol = tol_3d.max(1000.0 * EFF_ZERO).max(scaled_zero);
     let tol2 = tol * tol;
     let near = |a: Vec3, b: Vec3| a.distance_squared(b) < tol2;
-    let zero_derivs = |pv: &[[Vec3; 2]; 2]| {
-        pv[1][0].length_squared() * uv_size2 < tol2 && pv[0][1].length_squared() * uv_size2 < tol2
+    let zero_derivs = |&[[_, sv], [su, _]]: &[[Vec3; 2]; 2]| {
+        (su * span.x.max(1.0)).length_squared() < tol2
+            && (sv * span.y.max(1.0)).length_squared() < tol2
     };
 
     // when corner points are close and have zero 1st derivatives
@@ -3801,8 +3898,8 @@ pub fn base_is_degenerate_point(
 /// `SmSurface::IsDegenerateCurve` (base body): the domain is an iso-parameter line,
 /// or the corners, four interior points, four diagonal points and the centre all have
 /// parallel first derivatives, or all have a vanishing `Su` (or all a vanishing `Sv`):
-/// within `max(opt_3d_tol, SM_EFF_ZERO)`, or within the scaled zero
-/// `SM_EFF_ZERO (1 + max |P|)` only when its length times the domain side is too
+/// both the speed and its length across the corresponding domain side are within
+/// `max(opt_3d_tol, SM_EFF_ZERO (1 + max |P|))`
 /// (upstream: within `max(scaled zero, opt_3d_tol)`, #18634). A domain that is a point
 /// is not a curve.
 ///
@@ -3887,29 +3984,24 @@ pub fn base_is_degenerate_curve(
     let mut d2: Option<[[[Vec3; 2]; 2]; 4]> = None;
     let mut d3: Option<[[Vec3; 2]; 2]> = None;
 
-    // pick a tangent tolerance: a derivative is zero within the caller's tolerance (at
-    // least SM_EFF_ZERO), or within the scaled zero of the two corners when the length
-    // it spans across the domain side, `|S_u| * u-side` or `|S_v| * v-side`, is too
+    // The derivatives on the unit square are Su * du and Sv * dv by the chain rule.
+    // For a short interval retain the native speed test. A narrow unit-speed
+    // side of a thin box still has a well-defined direction.
     // (#18634: upstream takes the derivative alone against `max(tol, SM_EFF_ZERO * (1 +
-    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero;
-    // every derivative zero here is zero upstream too)
+    // max |P|))`, which called a unit-speed side 5e3 long at 1e12 from the origin zero.)
     let tol = opt_3d_tol.max(EFF_ZERO);
-    let tol_square = tol * tol;
     let scaled_zero =
         EFF_ZERO * (1.0 + d0[0][0][0].max_dimension().max(d0[2][0][0].max_dimension()));
-    let scaled_zero_square = scaled_zero * scaled_zero;
-    let u_side = uv_domain.x_length();
-    let v_side = uv_domain.y_length();
+    let tangent_tol = tol.max(scaled_zero);
+    let tol_square = tangent_tol * tangent_tol;
 
     // Nearly parallel nonzero derivatives collapse a surface onto a curve only when the
     // cross-span width `min(|S_u| * du, |S_v| * dv) * |u_hat x v_hat|` fits inside the
     // caller's 3D tolerance (plus translation-invariant cross-product rounding) (#32979).
     // Zero-length derivatives are left to the consistent-direction zero loop below so a
     // surface where `S_u` vanishes at one probe and `S_v` at another is not called a curve.
-    let flat = |d: &[[Vec3; 2]; 2]| {
-        let su = d[1][0];
-        let sv = d[0][1];
-        if !su.is_parallel_to(sv, angle_tol_deg) {
+    let flat = |&[[_, sv], [su, _]]: &[[Vec3; 2]; 2]| {
+        if !(su * du.max(1.0)).is_parallel_to(sv * dv.max(1.0), angle_tol_deg) {
             return false;
         }
         let su_len = su.length();
@@ -3928,7 +4020,7 @@ pub fn base_is_degenerate_curve(
         if sin_theta == 0.0 {
             return true;
         }
-        let short_span = (su_len * u_side).min(sv_len * v_side);
+        let short_span = (su_len * du).min(sv_len * dv);
         let width_tol = tol.max(16.0 * f64::EPSILON * short_span);
         short_span * sin_theta <= width_tol
     };
@@ -3961,17 +4053,12 @@ pub fn base_is_degenerate_curve(
     }
 
     // Surface degenerates to Curve when all Su (then all Sv) values are zero
-    for (i, j) in [(1, 0), (0, 1)] {
-        let side = if i == 1 {
-            uv_domain.x_length()
-        } else {
-            uv_domain.y_length()
-        };
+    for (i, j, side) in [(1, 0, du), (0, 1, dv)] {
         let zero = |d: &[[Vec3; 2]; 2]| {
-            let speed_square = block_at(d, i, j).length_squared();
-            is_zero_to_tol(speed_square, tol_square)
-                || (is_zero_to_tol(speed_square, scaled_zero_square)
-                    && is_zero_to_tol(speed_square * (side * side), scaled_zero_square))
+            is_zero_to_tol(
+                (block_at(d, i, j) * side.max(1.0)).length_squared(),
+                tol_square,
+            )
         };
         if d0.iter().all(zero) {
             // check sample points
@@ -4768,6 +4855,8 @@ pub struct CsiGlobalSolver<'t, 's, O> {
     /// solutions name (`IdenticalSolutions` reads them through upstream's objects);
     /// `None` reads them from the handles themselves.
     pub operands: Option<SolveOperands<O>>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    pub(super) run: Option<SortedRun<O>>,
 }
 
 impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
@@ -4794,6 +4883,7 @@ impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
             interval,
             uv_domain,
             operands: None,
+            run: None,
         }
     }
 }
@@ -5771,6 +5861,67 @@ mod tests {
         let d = s.natural_uv_domain_if_built();
         assert!(!s.is_periodic(k, &d, SurfParamType::U).unwrap());
         assert!(!s.is_analytic().unwrap());
+    }
+
+    #[test]
+    fn degeneracy_measures_each_tangent_over_its_own_parameter_interval() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let k = &Kernel::default();
+        let long = 67_108_864.0;
+        for (u, v) in [
+            (1.0, 1.0),
+            (long, 1.0),
+            (1.0, long),
+            (long, long),
+            (1e12, 1e12),
+            (1e12, 1.0),
+            (1e-6, 1.0),
+            (1.0, 1e-6),
+        ] {
+            let row = |x| vec![CPoint::new(x, 0.0, 0.0, 1.0), CPoint::new(x, 7.0, 0.0, 1.0)];
+            let net = NlSurface::new(
+                vec![row(0.0), row(4.0)],
+                1,
+                1,
+                vec![0.0, 0.0, u, u],
+                vec![0.0, 0.0, v, v],
+            )
+            .unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(net, false));
+            let curve = |domain: Option<Extent2d>| {
+                s.is_degenerate_curve(k, EFF_ZERO_DEG, domain.as_ref(), DEGENERATE_TOL_3D)
+                    .unwrap()
+            };
+            assert!(!curve(None), "u = {u}, v = {v}");
+            let uv = Point2::new(0.5 * u, 0.5 * v);
+            let (_, su, sv) = s.evaluate_1st_derivatives(k, uv, true, true).unwrap();
+            assert!((su.x * u - 4.0).abs() < 1e-12);
+            assert!((sv.y * v - 7.0).abs() < 1e-12);
+            let normal = s.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
+            assert!((normal - Vec3::Z).length() < 1e-12);
+            // A strip half the tolerance wide has a zero tangent only when
+            // the native speed is also within tolerance.
+            let thin_u = u * (0.5 * DEGENERATE_TOL_3D / 4.0);
+            let thin_v = v * (0.5 * DEGENERATE_TOL_3D / 7.0);
+            let slow_u = 4.0 / u < DEGENERATE_TOL_3D;
+            let slow_v = 7.0 / v < DEGENERATE_TOL_3D;
+            // A parameter interval below UV resolution is itself an iso-line.
+            assert_eq!(
+                curve(Some(Extent2d::from_bounds(0.0, 0.0, thin_u, v))),
+                thin_u < EFF_ZERO || slow_u
+            );
+            assert_eq!(
+                curve(Some(Extent2d::from_bounds(0.0, 0.0, u, thin_v))),
+                thin_v < EFF_ZERO || slow_v
+            );
+            let tiny = Extent2d::from_bounds(0.0, 0.0, thin_u, thin_v);
+            assert_eq!(
+                base_is_degenerate_point(k, &s, DEGENERATE_TOL_3D, Some(&tiny)).unwrap(),
+                slow_u && slow_v
+            );
+        }
     }
 
     /// #32979: a surface whose first derivatives are nearly parallel everywhere (below

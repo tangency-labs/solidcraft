@@ -747,6 +747,15 @@ fn end_plate_sketch_takes_clicks_typing_drags_keys_and_the_wheel() {
     h.step(&json!({"key": "Y", "ctrl": true})).unwrap();
     h.frames_after_preview(3);
     assert_eq!(x1(&h, "redo both"), "60 mm");
+    // The Undo and Redo buttons step through the sketch's edits too, Redo although the design has
+    // none of its own.
+    assert!(h.app.session.redo.is_empty());
+    h.step(&json!({"click": {"handle": "titlebar:undo"}})).unwrap();
+    h.frames(2);
+    assert_eq!(x1(&h, "button undo"), "50 mm");
+    h.step(&json!({"click": {"handle": "titlebar:redo"}})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(x1(&h, "button redo"), "60 mm");
     // H, then a click on the plate: a hole there.
     let spot = view.screen([-30.0, 30.0]);
     h.step(&json!({"move": [spot.x, spot.y]})).unwrap();
@@ -901,6 +910,38 @@ fn end_plate_sketch_pan_goes_on_through_another_buttons_click() {
     let after = target(&h);
     assert!((after - before).distance(before - start) < 1e-6 * before.distance(start), "the pan goes on: {start:?} {before:?} {after:?}");
     h.frame_with(vec![button(c + egui::vec2(40.0, 0.0), PointerButton::Middle, false)]);
+}
+
+/// A two-finger swipe pans the sketch to its last move, also when that move and the lift arrive
+/// in one frame: the model view reads the same events first and must not end the sketch's swipe.
+#[test]
+fn end_plate_sketch_two_finger_pan_keeps_panning_as_the_fingers_lift() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let wheel = |phase, y| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, y),
+        phase,
+        modifiers: Modifiers::NONE,
+        source: MouseWheelSource::Trackpad,
+    };
+    let mut h = editor();
+    open_window(&mut h);
+    h.app.preferences.navigation.trackpad_pan = true;
+    assert!(h.app.preferences.trackpad_pans(), "the preset pans with two fingers");
+    let at = canvas(&h, "open").1.big.rect.unwrap().center();
+    let cam = |h: &crate::scenario::Harness| canvas(h, "swipe").1.big.cam.unwrap();
+    h.frame_with(vec![Event::PointerMoved(at)]);
+    let (model, start) = (h.app.cam, cam(&h));
+    h.frame_with(vec![wheel(TouchPhase::Start, 0.0)]);
+    h.frame_with(vec![wheel(TouchPhase::Move, 20.0)]);
+    let moved = cam(&h);
+    assert_ne!(moved.target, start.target, "the swipe pans the sketch");
+    h.frame_with(vec![wheel(TouchPhase::Move, 20.0), wheel(TouchPhase::End, 0.0)]);
+    let lifted = cam(&h);
+    assert_eq!(lifted.distance, start.distance, "the last move does not zoom");
+    let (first, last) = (moved.target - start.target, lifted.target - moved.target);
+    assert!(last.distance(first) < 1e-6 * moved.target.distance(start.target), "the last move pans as far: {first:?} then {last:?}");
+    assert_eq!(h.app.cam, model, "and the model view stays");
 }
 
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as

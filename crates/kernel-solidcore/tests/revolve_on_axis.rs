@@ -256,3 +256,20 @@ fn a_spline_moved_onto_the_axis_still_turns_as_one_face() {
         }
     }
 }
+
+/// A side a hair off square to the axis, 1e-9 over its height of 0.01: the kernel makes a circle
+/// whose axes are off square by more than a record may hold, and the body is still read back.
+/// The volumes are Pappus's (the outline's area times its centroid's path).
+#[test]
+fn a_circle_made_a_little_off_square_is_read_back() {
+    for (dx, want) in [(0.0, 61.308_285_354_560), (1e-9, 61.308_285_361_644), (-1e-9, 61.308_285_347_476), (1e-7, 61.308_286_062_989)] {
+        let pts = [(0.0, 0.0), (6.0, 0.0), (6.0, 1.0), (6.0 + dx, 1.01), (5.0, 2.5), (0.0, 1.0)];
+        let outline = Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y)));
+        let body = revolve(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], Vec2::ZERO, Vec2::new(1.0, 0.0), TAU);
+        let body = body.unwrap_or_else(|e| panic!("dx {dx:e}: {e}")).pop().unwrap();
+        assert!(body.ops_body().is_some(), "dx {dx:e}: the kernel refuses the body's record");
+        assert!(body.history().is_some(), "dx {dx:e}: no face history");
+        let v = measure(&body).unwrap().volume;
+        assert!((v - want).abs() < 1e-9 * want, "dx {dx:e}: volume {v}, want {want}");
+    }
+}

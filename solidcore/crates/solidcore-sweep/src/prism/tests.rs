@@ -19,7 +19,7 @@ use super::extrude::{
 use super::extrude::{half_planes_about, HOLDS_AXIS};
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
-use super::placement::LoopPlacement;
+use super::placement::{nesting, LoopPlacement, Nesting};
 use super::profile::rational_curve;
 use super::profile::{
     check_regions, curve_on_frame, largest_arc_sweep, smallest_arc_sweep, Loop2, ProfileRefusal,
@@ -360,6 +360,52 @@ fn distance_to_a_line_or_an_arc_is_exact_and_a_curve_has_none() {
     // Not a number: none, never a NaN.
     assert_eq!(line.distance_to(p(f64::NAN, 1.0)), None);
     assert_eq!(arc.distance_to(p(f64::INFINITY, 0.0)), None);
+}
+
+/// Loops nested one in the next are told from loops that cross, touch, lie beside each other or
+/// turn from growing to shrinking, with lines, arcs and free-form curves. The ellipse of
+/// half-axes 3 and 2 holds the circle of radius 1.9 and touches that of radius 2; the circle of
+/// radius 2.5 crosses it, and that of radius 3.1 holds it.
+#[test]
+fn nesting_names_the_first_loops_that_are_not_one_inside_the_next() {
+    let tol = 1e-5;
+    let square = |x: f64, h: f64| polygon(&[p(x - h, -h), p(x + h, -h), p(x + h, h), p(x - h, h)]);
+    let round = |r: f64| circle(p(0.0, 0.0), r);
+    let oval = || ellipse(p(0.0, 0.0), 3.0, 2.0);
+    let (a, b, c) = (square(0.0, 10.0), square(0.0, 20.0), square(0.0, 30.0));
+    for (loops, want) in [
+        (vec![a.clone(), b.clone(), c.clone()], Nesting::Nested),
+        (vec![c.clone(), b.reversed(), a.clone()], Nesting::Nested),
+        (
+            vec![a.clone(), b.clone(), square(0.0, 15.0)],
+            Nesting::HoldsBoth(1),
+        ),
+        (
+            vec![b.clone(), a.clone(), square(0.0, 15.0)],
+            Nesting::InsideBoth(1),
+        ),
+        (vec![a.clone(), square(15.0, 10.0)], Nesting::Meets(0)),
+        (vec![a.clone(), square(50.0, 10.0)], Nesting::Meets(0)),
+        // touching along a side, from inside
+        (
+            vec![a.clone(), c.clone(), square(5.0, 25.0)],
+            Nesting::Meets(1),
+        ),
+        // free-form
+        (vec![round(1.9), oval(), round(3.1)], Nesting::Nested),
+        (vec![oval(), round(1.9)], Nesting::Nested),
+        (vec![round(2.0), oval()], Nesting::Meets(0)),
+        (vec![oval(), round(2.5)], Nesting::Meets(0)),
+        (
+            vec![ellipse(p(9.0, 0.0), 3.0, 2.0), round(1.0)],
+            Nesting::Meets(0),
+        ),
+        (vec![round(1.0), oval(), round(1.5)], Nesting::HoldsBoth(1)),
+    ] {
+        assert_eq!(nesting(&loops, tol), Some(want), "{loops:?}");
+    }
+    assert_eq!(nesting(&[a.clone(), Loop2 { segs: Vec::new() }], tol), None);
+    assert_eq!(nesting(&[a, b], f64::NAN), None);
 }
 
 #[test]
@@ -5986,6 +6032,180 @@ fn an_end_of_a_prism_of_arcs_meeting_bluntly_moves_however_it_is_turned() {
             assert!(gone.is_none());
         }
     }
+}
+
+/// Moves each end of the prism of `region` out and in, and checks each result: `area` times the new
+/// height, and every wall the face that stood there, by the number put on it before the move.
+fn both_ends_move(region: &Region2, area: f64, at: Point2) {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
+    use crate::geom::vector3d::Vec3;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use solidcore_kernel::EntityRef;
+
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let mut b = extrude_region(&mut k, &xy(), region, 0.0, 12.0).unwrap();
+    let walls: Vec<Vec3> = region
+        .loops()
+        .flat_map(|lp| &lp.segs)
+        .map(|s| s.point_at(0.5))
+        .map(|q| Vec3::new(q.x, q.y, 6.0))
+        .collect();
+    let number = |i: usize| i64::try_from(i).unwrap();
+    for (i, q) in walls.iter().enumerate() {
+        let wall = only_face(&k, &mut b, *q, 1e-6).unwrap().unwrap();
+        b.add_attribute(
+            EntityRef::Face(wall),
+            Attribute::long(ids::USER_1, number(i), Behavior::Copy),
+        )
+        .unwrap();
+    }
+    for level in [12.0, 0.0] {
+        for distance in [1.0, -1.0, 0.1, -0.1, 5.0] {
+            let cap = only_face(&k, &mut b, Vec3::new(at.x, at.y, level), 1e-6)
+                .unwrap()
+                .unwrap();
+            let mut made = prism_end_move(&mut k, &mut b, &[cap], distance)
+                .unwrap()
+                .unwrap_or_else(|| panic!("the end at {level} moved {distance} is refused"));
+            let volume = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+            let want = area * (12.0 + distance);
+            assert!(
+                (volume - want).abs() < 1e-6 * want,
+                "{level} moved {distance}: {volume} against {want}"
+            );
+            assert_eq!(made.face_list().len(), walls.len() + 2);
+            for (i, q) in walls.iter().enumerate() {
+                let wall = only_face(&k, &mut made, *q, 1e-6).unwrap().unwrap();
+                let numbers: Vec<_> = made
+                    .entity_attributes(EntityRef::Face(wall))
+                    .into_iter()
+                    .filter(|(_, a)| a.attribute_id() == ids::USER_1)
+                    .map(|(_, a)| a.value().clone())
+                    .collect();
+                assert_eq!(numbers, [AttributeValue::Long(number(i))]);
+            }
+        }
+    }
+}
+
+/// A hole of radius `r` about `c`, one closed edge at each end.
+fn round_hole(c: Point2, r: f64) -> Loop2 {
+    Loop2 {
+        segs: vec![Seg2::Arc {
+            center: c,
+            radius: r,
+            start: 0.3,
+            sweep: -TAU,
+        }],
+    }
+}
+
+/// A slot along x, `2 a` between the centres of its ends of radius `r`: `4 a r + pi r^2`.
+fn slot(c: Point2, a: f64, r: f64) -> Loop2 {
+    let end = |x: f64, start: f64| Seg2::Arc {
+        center: p(c.x + x, c.y),
+        radius: r,
+        start,
+        sweep: PI,
+    };
+    let side = |from: f64, to: f64, y: f64| Seg2::Line {
+        a: p(c.x + from, c.y + y),
+        b: p(c.x + to, c.y + y),
+    };
+    Loop2 {
+        segs: vec![
+            side(-a, a, -r),
+            end(a, -FRAC_PI_2),
+            side(a, -a, r),
+            end(-a, FRAC_PI_2),
+        ],
+    }
+    .reversed()
+}
+
+/// #37012: the arcs that meet at about 6 degrees with holes beside them: round in the middle, round
+/// 0.01 from an arc, a slot, a square, and three at once.
+#[test]
+fn an_end_moves_with_holes_beside_bluntly_meeting_arcs() {
+    let square = |x: f64, y: f64| {
+        polygon(&[p(x, y), p(x + 2.0, y), p(x + 2.0, y + 2.0), p(x, y + 2.0)]).reversed()
+    };
+    for degrees in [0.0, 10.0, 90.0, 180.0] {
+        let outline = blunt_arcs(degrees * PI / 180.0);
+        let &Seg2::Arc { center, radius, .. } = &outline.outer.segs[0] else {
+            panic!("an arc");
+        };
+        // towards the middle of the first arc, 0.01 inside it
+        let out = outline.outer.segs[0].point_at(0.5) - center;
+        let near = round_hole(center + out * ((radius - 1.51) / out.length()), 1.5);
+        for (holes, taken) in [
+            (vec![round_hole(p(0.0, 0.0), 2.0)], 4.0 * PI),
+            (vec![near], 2.25 * PI),
+            (vec![slot(p(0.0, 0.0), 1.0, 1.5)], 6.0 + 2.25 * PI),
+            (vec![square(-1.0, -1.0)], 4.0),
+            (
+                vec![
+                    round_hole(p(-3.0, 3.0), 1.0),
+                    slot(p(0.0, 0.0), 1.0, 0.5),
+                    square(-1.0, -5.0),
+                ],
+                PI + 2.0 + 0.25 * PI + 4.0,
+            ),
+        ] {
+            let region = Region2 {
+                holes,
+                ..outline.clone()
+            };
+            both_ends_move(&region, BLUNT_AREA - taken, p(4.0, 0.5));
+        }
+    }
+}
+
+/// A round hole through a square and through a disc is one closed edge at each end, which the
+/// section reads as two halves of one wall.
+#[test]
+fn an_end_moves_with_a_round_hole_of_one_edge() {
+    let holed = |outer: Loop2| Region2 {
+        outer,
+        holes: vec![round_hole(p(1.0, 0.0), 2.0)],
+    };
+    let square = rectangle(p(-5.0, -5.0), p(5.0, 5.0)).outer;
+    both_ends_move(&holed(square), 100.0 - 4.0 * PI, p(4.0, 0.5));
+    let disc = Loop2 {
+        segs: vec![Seg2::Arc {
+            center: p(0.0, 0.0),
+            radius: 5.0,
+            start: 0.0,
+            sweep: TAU,
+        }],
+    };
+    both_ends_move(&holed(disc), 21.0 * PI, p(4.0, 0.5));
+}
+
+/// A square of side 10 with a half disc on each side: its corners are hollow.
+#[test]
+fn an_end_moves_where_arcs_meet_in_hollow_corners() {
+    let lobe = |x: f64, y: f64, start: f64| Seg2::Arc {
+        center: p(x, y),
+        radius: 5.0,
+        start,
+        sweep: PI,
+    };
+    let region = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                lobe(5.0, 0.0, -FRAC_PI_2),
+                lobe(0.0, 5.0, 0.0),
+                lobe(-5.0, 0.0, FRAC_PI_2),
+                lobe(0.0, -5.0, PI),
+            ],
+        },
+        holes: vec![round_hole(p(0.0, 0.0), 2.0)],
+    };
+    both_ends_move(&region, 100.0 + 50.0 * PI - 4.0 * PI, p(4.0, 0.5));
 }
 
 /// Only an end of a prism is taken: not where a wall leans to the end, nor where material stands

@@ -1,11 +1,11 @@
 //! Whether round bores of one feature are one hole or several, and how a hole's faces are bounded:
 //! what a hole callout reads of the copies a pattern or mirror makes. The relation of two bores is
-//! [`crate::bore_copies::relate`]'s; how a face is bounded is read from the record's loops
+//! [`crate::bore_copies::relate`]'s; how a face is bounded is read from the body's loops
 //! ([`face_loops`]).
 
 use crate::bore_copies as k;
 use cad_values::Vec3;
-use solidcraft_kernel::api::record::brep::{Brep, Loop};
+use solidcraft_kernel::Body;
 use solidcraft_math::prelude::*;
 
 pub use k::{PARALLEL_DEG, Relation};
@@ -66,15 +66,15 @@ pub struct Extent {
 }
 
 /// How far along `axis` from `origin`, and how far out from that line, the vertices bounding the
-/// `faces` of `record` reach: a bore's wall, a counterbore's or a countersink's, as far as its
+/// `faces` of `body` reach: a bore's wall, a counterbore's or a countersink's, as far as its
 /// edges' ends say (the rim of a wall on a curved face bulges past them). `None` for a face not in
-/// the record or faces with no edge.
+/// the body or faces with no edge.
 #[must_use]
-pub fn extent(record: &Brep, faces: &[usize], origin: [f64; 3], axis: [f64; 3]) -> Option<Extent> {
+pub fn extent(body: &Body, faces: &[usize], origin: [f64; 3], axis: [f64; 3]) -> Option<Extent> {
     let mut out: Option<Extent> = None;
-    for e in used_edges(record, faces)? {
-        for v in record.edges.get(e as usize)?.vertices {
-            let p = record.vertices.get(v as usize)?.point;
+    for e in used_edges(body, faces)? {
+        for v in body.topology().edge_vertices(e as usize)? {
+            let p: [f64; 3] = body.vertex_point(v as usize)?.into();
             let (t, r) = (level(origin, axis, p), across(origin, axis, p));
             out = Some(match out {
                 None => Extent { span: [t, t], reach: r },
@@ -86,20 +86,16 @@ pub fn extent(record: &Brep, faces: &[usize], origin: [f64; 3], axis: [f64; 3]) 
 }
 
 /// Each use of an edge by the `faces`' loops, an edge once per use. `None` for a face not in the
-/// record.
-fn used_edges(record: &Brep, faces: &[usize]) -> Option<Vec<u32>> {
+/// body.
+fn used_edges(body: &Body, faces: &[usize]) -> Option<Vec<u32>> {
     let mut used = Vec::new();
     for f in faces {
-        for l in &record.faces.get(*f)?.loops {
-            if let Loop::Edges { edges } = l {
-                used.extend(edges.iter().map(|e| e.edge));
-            }
-        }
+        used.extend(body.topology().face_edge_loops(*f)?.into_iter().flatten().map(|(edge, _)| edge));
     }
     Some(used)
 }
 
-/// How face `face` of `record` is bounded, as one hole's faces `group` see it: for each closed
+/// How face `face` of `body` is bounded, as one hole's faces `group` see it: for each closed
 /// boundary of it, how many runs of edges (edges in a row against one face) run against another
 /// face of `group` and against a face outside it (or no face), and whether a seam (an edge whose
 /// every use is on `face`) closes it, sorted. A loop that crosses the face's own seam is cut there
@@ -108,27 +104,28 @@ fn used_edges(record: &Brep, faces: &[usize]) -> Option<Vec<u32>> {
 /// (where a neighbour's own seam crosses it) nor where the face's own seam lies changes anything.
 /// Two holes whose faces are bounded alike, face for face, meet the rest of the part alike: a
 /// part's end, a chamfer or another cut that notches one adds a run against a face outside the
-/// group to a boundary, or joins two, whatever the surface that cut it. `None` for a face, edge or
-/// use not in the record.
+/// group to a boundary, or joins two, whatever the surface that cut it. `None` for a face or edge
+/// not in the body.
 #[must_use]
-pub fn face_loops(record: &Brep, face: usize, group: &[usize]) -> Option<Vec<[usize; 3]>> {
+pub fn face_loops(body: &Body, face: usize, group: &[usize]) -> Option<Vec<[usize; 3]>> {
+    let topology = body.topology();
     let mut out = Vec::new();
-    for l in &record.faces.get(face)?.loops {
+    // A loop of one vertex bounds the face against nothing, so only the edge loops count.
+    for edges in topology.face_edge_loops(face)? {
         // Each edge: `None` along a seam, else `(0 in the group or 1 outside, the face beside it)`.
-        let mut marks: Vec<Option<(usize, Option<usize>)>> = Vec::new();
-        if let Loop::Edges { edges } = l {
-            for u in edges {
-                let edge = record.edges.get(u.edge as usize)?;
-                let others: Vec<usize> = edge.uses.iter().map(|x| x.face as usize).filter(|f| *f != face).collect();
-                marks.push(if others.is_empty() && edge.uses.len() > 1 {
-                    None
-                } else {
-                    Some(match others.iter().copied().filter(|f| group.contains(f)).min() {
-                        Some(g) => (0, Some(g)),
-                        None => (1, others.iter().copied().min()),
-                    })
-                });
-            }
+        let mut marks: Vec<Option<(usize, Option<usize>)>> = Vec::with_capacity(edges.len());
+        for (edge, _) in edges {
+            let uses = topology.edge_uses(edge as usize)?;
+            let used = uses.len();
+            let others: Vec<usize> = uses.map(|x| x.face as usize).filter(|f| *f != face).collect();
+            marks.push(if others.is_empty() && used > 1 {
+                None
+            } else {
+                Some(match others.iter().copied().filter(|f| group.contains(f)).min() {
+                    Some(g) => (0, Some(g)),
+                    None => (1, others.iter().copied().min()),
+                })
+            });
         }
         // Start just after a seam, so no boundary is cut where the loop's list begins.
         let seamed = marks.iter().any(Option::is_none);

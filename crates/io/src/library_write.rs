@@ -41,30 +41,30 @@ fn at(path: &str, e: impl std::fmt::Display) -> String {
 
 /// The reads and writes a write makes, each checked first as a scan's reads are.
 mod checked_write {
-    use crate::vfs::{self, check_design_path, check_new_design_path};
+    use crate::vfs::{self, check_named_path, check_new_named_path};
     use std::io::Result;
     use std::path::Path;
 
     pub(super) fn create(path: &str, bytes: &[u8]) -> Result<()> {
-        check_new_design_path(path, None)?;
+        check_new_named_path(path)?;
         crate::safe_write::create_atomic(Path::new(path), bytes)
     }
     /// `still` is asked again just before the new file takes the name.
     pub(super) fn replace(path: &str, bytes: &[u8], still: impl FnOnce() -> Result<()>) -> Result<()> {
-        check_design_path(path, None)?;
+        check_named_path(path)?;
         crate::safe_write::write_atomic_no_follow_if(Path::new(path), bytes, still)
     }
     pub(super) fn move_to(from: &str, to: &str) -> Result<()> {
-        check_design_path(from, None)?;
-        check_new_design_path(to, None)?;
+        check_named_path(from)?;
+        check_new_named_path(to)?;
         crate::safe_write::move_no_replace(Path::new(from), Path::new(to))
     }
     pub(super) fn make_dirs(path: &str) -> Result<()> {
-        check_new_design_path(path, None)?;
+        check_new_named_path(path)?;
         vfs::create_new_dir_all(path)
     }
     pub(super) fn real_dir(path: &str) -> Result<bool> {
-        check_new_design_path(path, None)?;
+        check_new_named_path(path)?;
         vfs::real_dir(path)
     }
 }
@@ -101,11 +101,11 @@ impl Libraries {
                 return match status {
                     Some(Status::Available) => Ok((scan, library)),
                     Some(Status::Unavailable(why)) => Err(format!("the library {id} at {} {why}", library.shown_at())),
-                    None => Err(format!("no library {id} is listed")),
+                    None => Err(format!("no library {id:?} is listed")),
                 };
             }
         }
-        Err(format!("no library {id} is listed"))
+        Err(format!("no library {id:?} is listed"))
     }
 
     /// The library `id`, when it may be written: never the built-in one, nor one in a read-only
@@ -124,7 +124,8 @@ impl Libraries {
 
     /// The entry `id` with its library, and the file it was read from.
     fn listed_entry(&self, id: &str) -> Result<(&Library, &Listed, Entry), String> {
-        let library_id = id.split_once('/').map(|(library, _)| library).ok_or_else(|| format!("{id}: an entry id is <library id>/<entry id>"))?;
+        let library_id =
+            id.split_once('/').map(|(library, _)| library).ok_or_else(|| format!("an entry id is <library id>/<entry id>, not {id:?}"))?;
         let (_, library) = self.find(library_id)?;
         let listed = library
             .entries

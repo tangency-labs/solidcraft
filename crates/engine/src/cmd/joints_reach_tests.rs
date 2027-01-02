@@ -811,6 +811,62 @@ fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
     }
 }
 
+/// The copy a Pattern made of a part, and a part jointed to that copy, go with the part in a drag's shown
+/// frames, as they do when the drag is let go: a pin on a sliding plug, its copy 30 mm along Y, and a cap
+/// held by the copy. Both in a drag of the plug (`reach_preview`) and in one of the joint's handle
+/// (`drive_preview`). The frames used to leave the copy and the cap where they were.
+#[test]
+fn a_patterned_copy_and_a_part_jointed_to_it_follow_in_a_joint_drags_frames() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Plug", [10.0, -1.0, -1.0]);
+    part(&mut s, "Pin", [10.0, -1.0, 1.0]);
+    part(&mut s, "Cap", [10.0, 29.0, 3.0]);
+    let (base, plug, pin_part, cap) = (occ(&s, "Base"), occ(&s, "Plug"), occ(&s, "Pin"), occ(&s, "Cap"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Slide", "Base", "Plug", Vec3::ZERO, Vec3::X);
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": plug, "b": pin_part, "name": "Hold pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": "30 mm"}));
+    let of_pin = s.doc.find_component("Pin").unwrap();
+    let copies: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == of_pin && o.id != pin_part).map(|o| o.id).collect();
+    let [copy] = copies.as_slice() else { panic!("one copy of the pin: {copies:?}") };
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": copy, "b": cap, "name": "Hold cap"}));
+    let slide = s.doc.assembly.joints.iter().find(|j| j.name == "Slide").unwrap().id;
+    let parts = [("plug", plug), ("pin", pin_part), ("copy", *copy), ("cap", cap)];
+    let local = Vec3::new(1.0, 2.0, 3.0);
+    for by in [5.6, -3.0] {
+        let st = s.model.state();
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: plug,
+            point: Vec3::ZERO,
+            to: Vec3::new(by, 0.0, 0.0),
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
+        let mut pose = (*s.doc).clone();
+        let mut carry = solidcraft_doc::joints::FrameCarry::default();
+        for _ in 0..60 {
+            super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        }
+        let mut driven = (*s.doc).clone();
+        super::drive_preview(&mut driven, &st, slide, 0, by);
+        // Let go: the design moves as each drag's frames showed it.
+        let (mut dragged, mut handle) = (s.scratch(), s.scratch());
+        reach(&mut dragged, "Plug", Vec3::ZERO, json!({"point": pt(r.to)}));
+        run(&mut handle, "joint.drive", json!({"joint": slide, "value": by}));
+        for (what, shown, design) in [("joint drag", &pose, &dragged.doc), ("joint handle drag", &driven, &handle.doc)] {
+            for (name, id) in parts {
+                let (start, shown, applied) = (place_in(&s.doc, id, local), place_in(shown, id, local), place_in(design, id, local));
+                assert!((applied.dist(start) - by.abs()).abs() < 1e-3, "{what} by {by}: the {name} moved on the design, {start:?} to {applied:?}");
+                assert!(shown.dist(applied) < 1e-3, "{what} by {by}: the frame shows the {name} at {shown:?}, the design has it at {applied:?}");
+            }
+        }
+    }
+}
+
 /// Where the occurrence `id` of `doc` puts its own point `local`.
 fn place_in(doc: &solidcraft_doc::Document, id: u64, local: Vec3) -> Vec3 {
     solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, id), local)
@@ -958,6 +1014,147 @@ fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
     let x = place(&s, "B", near_face).x;
     assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "B's face at x = {x}");
     assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
+}
+
+/// A quiet frame of a drag that a contact stops, with no joint free to go on (the rail moves B):
+/// the step past the contact solves the design the drive left and changes nothing, so the reach
+/// ends on that solve rather than solving the same design again. Its reply is a solve's of the
+/// design it ends on.
+#[test]
+fn a_quiet_frame_a_contact_stops_with_no_joint_free_solves_where_it_ends_once() {
+    let (centre, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut s = blocks_on_a_rail(true);
+    for frame in 1..=2 {
+        let from = place(&s, "B", centre);
+        let p = json!({"occurrence": "B", "at": pt(from), "point": pt(from - Vec3::new(25.0, 0.0, 0.0)), "continuous": true, "quiet": true});
+        super::solve_counts::take();
+        super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.reach", p);
+        let (solves, (_, on_layout)) = (super::solve_counts::take().0, super::solve_counts::take_laid());
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        let x = place(&s, "B", near_face).x;
+        assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "frame {frame}: B stops touching A: its face at x = {x}");
+        // Off the drive's layout: the design as the drive left it, and where the rail alone would
+        // take B. Not the same design a third time.
+        assert_eq!(solves - on_layout, 2, "frame {frame}: {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
+}
+
+/// The same quiet frames try the rail alone on one copy of the design, which they place and read:
+/// not on a copy of the session, which copied its design to store the rail's value and again to
+/// place it.
+#[test]
+fn a_quiet_frame_a_contact_stops_tries_a_joint_alone_on_one_copy_of_the_design() {
+    let centre = Vec3::new(25.0, 5.0, 5.0);
+    let mut s = blocks_on_a_rail(true);
+    for frame in 1..=2 {
+        let from = place(&s, "B", centre);
+        let p = json!({"occurrence": "B", "at": pt(from), "point": pt(from - Vec3::new(25.0, 0.0, 0.0)), "continuous": true, "quiet": true});
+        crate::tests::doc_copies::take();
+        super::solve_counts::take_copies();
+        let r = run(&mut s, "joint.reach", p);
+        let copies = crate::tests::doc_copies::take() + super::solve_counts::take_copies();
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        assert_eq!(copies, COPIES_IN_A_QUIET_FRAME, "frame {frame}: {r}");
+    }
+}
+
+/// The copies of the design a quiet frame of [`blocks_on_a_rail`] stopped by the contact makes:
+/// the reach's own, and one to try the rail alone.
+const COPIES_IN_A_QUIET_FRAME: usize = 3;
+
+/// Where a joint tried alone puts the parts, worked out on a copy of the design alone, is where a
+/// copy of the session with those values stored and solved has them, to the last bit, and the
+/// values the solve leaves are the same: on a rail with a cross slide, the same with the rail's
+/// offset an expression, then with limits on the rail that a value tried past them is held to, then
+/// with the cross slide's value an expression that a value tried for it goes back to, with the cross slide
+/// linked to the rail by an offset that is an expression, and a four-bar, whose loop the solve
+/// closes again.
+#[test]
+fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
+    use std::collections::BTreeMap;
+    let on_a_copy_of_the_session = |s: &Session, values: &BTreeMap<u64, Vec<f64>>| {
+        let mut there = s.scratch();
+        for j in &mut there.doc_mut().assembly.joints {
+            if let Some(q) = values.get(&j.id) {
+                j.values.clone_from(q);
+            }
+        }
+        super::resolve_uncaptured(&mut there, solidcraft_doc::joints::Analysis::Placement);
+        there.doc.as_ref().clone()
+    };
+    let bits = |doc: &solidcraft_doc::Document| {
+        let placed: Vec<(Vec<u64>, Vec<u64>)> =
+            doc.placements().into_iter().map(|(_, path, at)| (path, at.iter().flatten().map(|x| x.to_bits()).collect())).collect();
+        let values: Vec<(u64, Vec<u64>)> = doc.assembly.joints.iter().map(|j| (j.id, j.values.iter().map(|x| x.to_bits()).collect())).collect();
+        (placed, values)
+    };
+    let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap_or_default();
+    let check = |s: &Session, tries: &[&[(&str, Vec<f64>)]]| {
+        // One layout for all the tries, as a step past a contact shares one.
+        let st = s.model.state();
+        let mut layout = solidcraft_doc::joints::SharedLayout::new(&st);
+        for values in tries {
+            let values: BTreeMap<u64, Vec<f64>> = values.iter().map(|(name, q)| (id(s, name), q.clone())).collect();
+            let (mine, theirs) = (super::placed_with_values(s, &values, &mut layout), on_a_copy_of_the_session(s, &values));
+            assert_eq!(bits(&mine), bits(&theirs), "{values:?}");
+        }
+    };
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let slides: [&[(&str, Vec<f64>)]; 4] =
+        [&[("Rail", vec![0.0])], &[("Rail", vec![-3.25])], &[("Cross", vec![17.5])], &[("Rail", vec![4.0]), ("Cross", vec![-2.0])]];
+    check(&s, &slides);
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "offset": "gap"}));
+    check(&s, &slides);
+    // Limits on the rail, which has an expression: a value tried past them is held to them.
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -2, "max": 2}));
+    check(&s, &slides);
+    // The cross slide's value set by an expression (as a captured position sets one): a value tried
+    // for it goes back to the expression's.
+    for j in s.doc_mut().assembly.joints.iter_mut().filter(|j| j.name == "Cross") {
+        j.exprs.set_value(0, Some("gap * 4".into()));
+    }
+    super::resolve_uncaptured(&mut s, solidcraft_doc::joints::Analysis::Placement);
+    check(&s, &slides);
+    // The cross slide linked to the rail by an offset given as an expression, the offset stored
+    // another than the expression's: both work it out again before they solve.
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Cross", "ratio": 1, "offset": "gap"}));
+    for l in &mut s.doc_mut().assembly.links {
+        l.offset = 40.0;
+    }
+    check(&s, &slides);
+    let (s, _, _) = four_bar();
+    let turns: [&[(&str, Vec<f64>)]; 3] = [&[("Crank", vec![0.3])], &[("Crank", vec![-1.1])], &[("Rocker", vec![0.2])]];
+    check(&s, &turns);
+}
+
+/// The same quiet frames with a joint free to go on (the cross slide moves neither A nor B): the
+/// second drive still runs and C still ends level with the point, 10 mm along the rail. On the
+/// next frame the cross slide is already there: only the reach's own drive runs.
+#[test]
+fn a_quiet_frame_a_contact_stops_still_drives_the_joint_free_to_go_on() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let to = place(&s, "C", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    for frame in 1..=2 {
+        let drives = crate::cmd::motion::drives_solved();
+        let r = reach(&mut s, "C", centre, json!({"point": pt(to), "continuous": true, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        assert_eq!(crate::cmd::motion::drives_solved() - drives, 3 - frame, "frame {frame}: the reach's drive, then the cross slide's: {r}");
+        let c = place(&s, "C", centre);
+        assert!((c.y - to.y).abs() < 1e-3 && (c.x - 15.0).abs() < 1e-3, "frame {frame}: {c:?} {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
 }
 
 /// The joints that go on are checked for contact as well: C meets a block D in its way, in a set of

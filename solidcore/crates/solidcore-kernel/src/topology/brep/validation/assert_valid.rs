@@ -23,6 +23,7 @@
 //! | `edge::edge`, `edge::edgeuse`, `edge::curve` (private) | `SmEdge::AssertValid`, `sm_AssertTestEdge14`, `SmEdgeuse::AssertValid`, the virtual `SmCurve::AssertValid` |
 //! | `vertex::vertex`, `vertex::vertexuse` (private) | `SmVertex::AssertValid`, `SmVertexuse::AssertValid` |
 //! | [`curve_assert_valid`] | the virtual `SmCurve::AssertValid` of a free-standing curve |
+//! | [`edge_curve_assert_valid`] | none (the same check of a curve or a UV trim an edge is about to be given, with the edge's ends) |
 //! | `curves` (private) | `SmOffsetCurve`, `SmProjectedCurve`, `SmHermiteCurve`, `SmCrvOnSurf`, `SmCrvInVolume::AssertValid` |
 //! | `seams` (private) | the callees other packages port (see that module) |
 //!
@@ -74,6 +75,37 @@ use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
+
+/// Gather independent geometry checks in input order. A missing result falls
+/// back to the serial walk. Ordinary failures are reported at the entity's
+/// position in that walk. An unported step is left to it too, so that whatever
+/// the walk finds or fails on first still comes first; only a cancel stops here.
+fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
+    k: &Kernel,
+    work: &[T],
+    check: impl Fn(&Kernel, &T) -> (Id, Result<Value>) + Sync,
+) -> Result<BTreeMap<Id, Result<Value>>> {
+    let mut out = BTreeMap::new();
+    if work.len() < 4 {
+        return Ok(out);
+    }
+    if let Some(results) = crate::beside::work_beside(k, work.len(), |wk, i| {
+        work.get(i).map(|item| check(wk, item))
+    }) {
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            let Some((id, result)) = result else { continue };
+            match result {
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) if err.is_unported_or_cancelled() => {}
+                other => {
+                    out.insert(id, other);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
@@ -455,7 +487,7 @@ pub fn check_brep_local(
             "an edge to check is not an edge of the B-rep",
         ));
     }
-    let recorded = b.geometry_owner_keys().clone();
+    let recorded = b.shared_geometry_owner_keys();
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
     let lacking = faces.iter().any(|&f| {
@@ -465,7 +497,7 @@ pub fn check_brep_local(
         )
     });
     let mut standing = if lacking {
-        Some(b.clone_standing_for_self_keeping_definitions()?)
+        Some(b.clone_for_trial_keeping_definitions()?)
     } else {
         None
     };
@@ -519,7 +551,7 @@ pub fn check_brep_local(
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
     for f in face_list {
         k.check_cancelled(OP)?;
-        ok &= face::face(k, b, &mut cx, f)?;
+        ok &= face::face(k, b, &mut cx, f, None)?;
     }
     for l in loop_list {
         k.check_cancelled(OP)?;
@@ -527,7 +559,7 @@ pub fn check_brep_local(
     }
     for e in edge_list {
         k.check_cancelled(OP)?;
-        ok &= edge::edge(k, b, &mut cx, e)?;
+        ok &= edge::edge(k, b, &mut cx, e, None)?;
     }
     for v in vertex_list {
         k.check_cancelled(OP)?;
@@ -681,7 +713,9 @@ fn check_with_keys_counted(
     // the next. On the copy, `b` keeps nothing of any check, as it keeps nothing of one that
     // builds missing trims (above).
     if standing.is_none() && salt.is_some() {
-        standing = Some(b.clone_standing_for_self_keeping_definitions()?);
+        // Start with private copies of the body's face caches. Rebuilding a missing
+        // cache can widen a vertex tolerance before the pointer pass checks its edges.
+        standing = Some(b.clone_for_trial_keeping_definitions()?);
     }
     let stars = |b: &Brep, salt| {
         check_memo::Stars::of(b, salt, level.code(), |f| {
@@ -735,7 +769,7 @@ fn check_once(
     let mut pointer_reports = AssertArray::new();
     let before = b.write_stamps();
     let mut faces_whole = true;
-    let (pointers, exclusion_failed) = validate_pointers_traced(
+    let (pointers, checks_failed) = validate_pointers_traced(
         k,
         b,
         Some(&mut pointer_reports),
@@ -748,7 +782,7 @@ fn check_once(
     )?;
     let pointers_repeat = !(k.memoize_curve_caches
         && pointers.is_passed()
-        && !exclusion_failed
+        && !checks_failed
         && faces_whole
         && !pointer_reports.reports().iter().any(is_failure)
         && b.write_stamps() == before);
@@ -844,9 +878,9 @@ pub fn assert_valid_scoped(
     assert_valid_with(k, b, reports, level, walk, keys, scope, true, &given)
 }
 
-/// (not upstream, #21105) The B-rep a check runs on in place of `b`: a copy standing for it,
-/// its faces' definitions kept ([`Brep::clone_standing_for_self_keeping_definitions`]), where
-/// one of its faces lacks UV trim curves
+/// (not upstream, #21105) The B-rep a check runs on in place of `b`: a trial copy standing
+/// for it, keeping its faces' definitions and private copies of their existing face caches
+/// ([`Brep::clone_for_trial_keeping_definitions`]), where one of its faces lacks UV trim curves
 /// ([`face_uv_curves_present`](crate::topology::trimming_tools::face_uv_curves_present)),
 /// else `None`, and the check runs on `b`. The walk builds a face's missing trims (`CheckFace`,
 /// a vertex use's UV point), and attaching a trim raises the tolerances of its edge and
@@ -865,7 +899,7 @@ pub fn assert_valid_scoped(
 fn standing_where_trims_lack(b: &Brep) -> Result<Option<Brep>> {
     for &f in b.face_list() {
         if !trims_present(b, f) {
-            return Ok(Some(b.clone_standing_for_self_keeping_definitions()?));
+            return Ok(Some(b.clone_for_trial_keeping_definitions()?));
         }
     }
     Ok(None)
@@ -1067,6 +1101,30 @@ pub fn curve_assert_valid(
     edge::curve_in_walk(
         k, curve, reports, level, key, polar_key, None, None, &mut walk,
     )
+}
+
+/// Whether the check of `b` would pass `curve` as the 3D curve of its edge `e`, or with
+/// `trim_surface` as a UV trim of `e` on that surface (not upstream): the virtual curve check
+/// as the edge and edge-use checks run it on their own curves, at [`CheckLevel::Level2`] with
+/// the edge's ends ([`edge_ends`], WR-668). For a caller that chooses an edge's curve before it
+/// puts it in the body.
+///
+/// # Errors
+///
+/// As [`curve_assert_valid`], and the arena lookups of the edge's ends.
+pub fn edge_curve_assert_valid(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    curve: &mut crate::curve::curve::Curve,
+    trim_surface: Option<&crate::surface::surface::Surface>,
+) -> Result<bool> {
+    let ends = edge_ends(k, b, e)?;
+    let key = ObjectKey(0);
+    let polar_key = curves::Walk::new(key).next_key()?;
+    let level = CheckLevel::Level2.code();
+    let ends = Some(&ends);
+    edge::curve(k, curve, None, level, key, polar_key, trim_surface, ends)
 }
 
 /// Per-run upper bounds computed via certified B-spline nets during a validate-only
@@ -1407,6 +1465,52 @@ mod tests {
             err.topology_failure(),
             Some(&crate::error::topology::TopologyFailure::VertexuseWithoutVertex)
         );
+    }
+
+    /// #36333: a vertex 7e-6 off its faces and edges, `(x, y)` from the origin, gets a tolerance
+    /// whose half covers that gap and the rounding of reading it off another copy of the body, not
+    /// just the gap as the update read it; the update then finds nothing more to grow, and a tolerance
+    /// that covers the gap without that room (as an imprint sets it near the origin) is given it.
+    #[test]
+    fn a_raised_vertex_tolerance_has_room_for_the_gaps_rounding() {
+        for (x, y) in [(0.0, 0.0), (1000.0, 250.0), (-5000.0, 3000.0)] {
+            let mut k = Kernel::default();
+            let corner = crate::math::Point3::new(x, y, 0.0);
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 20.0, 20.0, 10.0)
+                    .unwrap();
+            let v = b
+                .vertices()
+                .ids()
+                .find(|&v| b.vertex(v).unwrap().point.distance(corner) == 0.0)
+                .unwrap();
+            b.vertex_mut(v).unwrap().point = corner + Vec3::new(-7e-6, 0.0, 0.0);
+            // the gap as it is at these coordinates
+            let gap = corner.x - b.vertex(v).unwrap().point.x;
+            // (the largest coordinate; a reading takes half the 32 roundings counted, the other
+            // copy of the body the rest)
+            let largest = f64::max(20.0, f64::max((x + 20.0).abs(), x.abs()));
+            let read_again = gap + crate::nurbs::math::gamma(16) * largest;
+            for tolerance in [1e-5, 2.0 * gap] {
+                b.vertex_mut(v).unwrap().tolerance = tolerance;
+                assert!(
+                    validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                let raised = b.vertex(v).unwrap().tolerance;
+                assert!(raised / 2.0 >= read_again, "{x}: {raised} for {gap}");
+                // (no more than twice that room, the coordinate rounded up to a power of two)
+                let most = gap + 2.0 * crate::nurbs::math::gamma(33) * largest;
+                assert!(raised / 2.0 <= most, "{x}: {raised} for {gap}");
+                assert!(
+                    !validate_and_update_tolerances(&mut k, &mut b, false, None, 2)
+                        .unwrap()
+                        .violated_or_updated
+                );
+                assert_eq!(raised.to_bits(), b.vertex(v).unwrap().tolerance.to_bits());
+            }
+        }
     }
 
     /// A `SmBrep::AssertValid` check (`assert_valid`) whose list holds the failed report
@@ -2561,5 +2665,57 @@ mod tests {
         assert_eq!(fast.is_valid(), full.is_valid());
         assert_eq!(fast.lines(), full.lines());
         assert_eq!(fast.reports.len(), full.reports.len());
+    }
+
+    #[test]
+    fn moved_vertex_with_missing_trims_keeps_face_caches_and_stays_invalid() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+        use crate::topology::trimming_tools::clear_uv_trim_curves;
+        use crate::topology::{edge, topology_traverser};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let faces = b.face_list().to_vec();
+        let edges = b.edge_list().to_vec();
+        for &f in &faces {
+            let mut lease = face_surface_cache(&k, &mut b, f).unwrap();
+            let built = face_cache_tree(&k, &mut b, f, &mut lease.cache);
+            lease.release();
+            built.unwrap();
+        }
+        let v = b.vertex_list()[0];
+        let tol = b.vertex(v).unwrap().tolerance;
+        b.vertex_mut(v).unwrap().point.x += 0.002;
+        let far = faces
+            .iter()
+            .copied()
+            .find(|&f| {
+                !topology_traverser::face_edges(&b, f)
+                    .unwrap()
+                    .into_iter()
+                    .any(|e| {
+                        edge::vertices(&b, e, None)
+                            .unwrap()
+                            .into_iter()
+                            .flatten()
+                            .any(|w| w == v)
+                    })
+            })
+            .expect("box has a face away from vertex 0");
+        clear_uv_trim_curves(&mut b, far).unwrap();
+        b.vertex_mut(v).unwrap().tolerance = tol;
+        let before = b.write_stamps();
+
+        let whole = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(!whole.is_valid(), "lines: {:?}", whole.lines());
+        assert_eq!(b.write_stamps(), before);
+        assert_eq!(b.vertex(v).unwrap().tolerance, tol);
+
+        let local = check_brep_local(&mut k, &mut b, CheckLevel::Level2, &faces, &edges).unwrap();
+        assert!(!local.is_valid(), "lines: {:?}", local.lines());
+        assert_eq!(b.write_stamps(), before);
+        assert_eq!(b.vertex(v).unwrap().tolerance, tol);
     }
 }

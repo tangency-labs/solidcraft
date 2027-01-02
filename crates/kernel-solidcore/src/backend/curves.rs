@@ -150,10 +150,12 @@ impl Curves for Solidcore {
 
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
         let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        let jet = |below| eval.jet_from(t, below).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature });
         Ok(match order {
             CurveOrder::Point => eval.point(t).map(CurveAt::Point),
             CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
-            CurveOrder::Jet => eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature }),
+            CurveOrder::Jet => jet(false),
+            CurveOrder::JetBelow => jet(true),
         })
     }
 
@@ -528,8 +530,10 @@ mod tests {
                 assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Point), Ok(eval.point(t).map(CurveAt::Point)));
                 let velocity = eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first });
                 assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Velocity), Ok(velocity));
-                let jet = eval.jet(t).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature });
-                assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Jet), Ok(jet));
+                for (order, below) in [(CurveOrder::Jet, false), (CurveOrder::JetBelow, true)] {
+                    let jet = eval.jet_from(t, below).map(|j| CurveAt::Jet { point: j.point, tangent: j.tangent, curvature: j.curvature });
+                    assert_eq!(Solidcore.curve_at(curve, t, order), Ok(jet));
+                }
             }
         }
         let bad = Curve::Spline { knots: vec![0.0, 1.0], points: vec![[0.0; 3]; 3] };

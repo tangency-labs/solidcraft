@@ -2,8 +2,9 @@
 //! count or to a degree and a tolerance, and a body's edge as a free curve. The curve is the
 //! record's ([`Curve`]); the knots, the fits, the edge's trimmed curve and the bound are the
 //! kernel's ([`interp`]: global interpolation, The NURBS Book's §9.2.1; [`periodic_uniform`];
-//! [`approx_knots`]: least squares at given parameters, §9.4.1; [`refit_within`]: least squares
-//! with the fewest spans a halving search finds within a tolerance;
+//! [`approx_knots`]: least squares at given parameters, §9.4.1;
+//! [`refit_within_on_unit`]: least squares with the fewest spans a halving search finds within a
+//! tolerance;
 //! [`create_trimmed_nurbs_curve`]; [`certified_distance`] and [`interpolation_bound`]). Ops
 //! checks the inputs and converts; every fit comes with the kernel's certified bound of how far
 //! it is from what it fits. A fit made elsewhere, as cubic pieces through its points, gets the
@@ -13,13 +14,16 @@ use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_rec
 use solidcore::error::nurbs::NurbsFailure;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
-use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
+use solidcore::nurbs::crv_deviation::{
+    certified_distance, interpolation_bound, onto_unit_interval,
+};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
 use solidcore::nurbs::crv_fit::p3::{approx_closed_conditions, interp_high_derivs};
 use solidcore::nurbs::crv_fit::within::{
-    closed_curvature_continuous, own_end_directions, refit_to_count, refit_within, WithinFit,
+    closed_curvature_continuous, own_end_directions, refit_to_count, refit_within_on_unit,
+    WithinFit,
 };
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
@@ -219,7 +223,7 @@ pub fn ep_curve_with_end_derivatives(
 ///
 /// Unlike [`closed_cv_curve`], which builds an unclamped periodic control-polygon spline, this
 /// returns a clamped closed spline on `[0, 1]` so clamped-only operations such as [`rebuild`]
-/// and [`refit_within`] accept it directly.
+/// and [`refit_within_on_unit`] accept it directly.
 ///
 /// # Errors
 /// [`Error::Argument`] for fewer than three points, more than `CURVE_MAX_POINTS - 1` points
@@ -441,8 +445,8 @@ pub fn curve_distance(a: &Curve, b: &Curve) -> Result<f64> {
 /// `curve` refitted as a clamped spline of `degree` on `[0, 1]` within `tolerance` of it at
 /// every parameter (mapped onto `[0, 1]`), through its two ends, the start leaving along
 /// `start` and the end reached along `end` where they are given, and the kernel's certified
-/// bound of how far it is from `curve` ([`refit_within`]: least squares on simple knots, the
-/// span with the largest bound halved until every span is within the tolerance, at most 4096
+/// bound of how far it is from `curve` ([`refit_within_on_unit`]: least squares on simple knots,
+/// the span with the largest bound halved until every span is within the tolerance, at most 4096
 /// control points, as many as [`rebuild`] takes).
 ///
 /// The fit is made on the curve's own domain, so the bound is against the curve as it is
@@ -498,7 +502,7 @@ pub fn rebuild_within(
         // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
         // lose the span between them, and the bound would be against another curve.
         rebuilt(
-            refit_within(&nurb, degree, tolerance, start, end, 4096),
+            refit_within_on_unit(&nurb, degree, tolerance, start, end, 4096),
             Some(tolerance),
             "an end the fit cannot bring to leave along its direction",
         )
@@ -510,38 +514,33 @@ pub fn rebuild_within(
 /// along its direction (the search stopped at its limit before the end's reach was positive,
 /// or the end's leg is too short against the rounding of its coordinates to lie along the
 /// direction), else the fit mapped onto `[0, 1]` as every curve of this module, refused when
-/// two of its knots round together there (a span of it lost), with its bound.
+/// two of its knots round together there (a span of it lost), with the bound of the mapped
+/// curve, the rounding of its knots included ([`onto_unit_interval`]), which is held to the
+/// tolerance too.
 fn rebuilt(
     searched: solidcore::Result<WithinFit>,
     tolerance: Option<f64>,
     unheld: &'static str,
 ) -> solidcore::Result<Result<(Curve, f64)>> {
-    // How many spans of non-zero length a knot vector has.
-    let spans = |knots: &[f64]| {
-        knots
-            .windows(2)
-            .filter(|w| matches!(w, [a, b] if a < b))
-            .count()
-    };
     let fit = match searched {
         Ok(fit) => fit,
         Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
         Err(e) => return Err(e),
     };
-    if tolerance.is_some_and(|t| fit.bound > t) {
+    let past = |bound: f64| tolerance.is_some_and(|t| bound > t);
+    if past(fit.bound) {
         return Ok(Err(Error::PastTolerance { bound: fit.bound }));
     }
     if !fit.ends_held() {
         return Ok(Err(Error::Unsupported(unheld)));
     }
-    let bound = fit.bound;
-    let mut unit = fit.curve;
-    let before = spans(unit.knots());
-    unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
-    if spans(unit.knots()) != before {
+    let Some((unit, bound)) = onto_unit_interval(&fit.curve, fit.bound)? else {
         return Ok(Err(Error::Unsupported(
             "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
         )));
+    };
+    if past(bound) {
+        return Ok(Err(Error::PastTolerance { bound }));
     }
     Ok(record_of(&unit).map(|c| (c, bound)))
 }
@@ -550,7 +549,7 @@ fn rebuilt(
 /// fewest control points the halving search needs to keep it within `tolerance` of `curve` at
 /// every parameter, at most `most`;
 /// or, with no tolerance, with `most` control points; and the kernel's certified bound of how
-/// far it is from `curve`. The kernel's halving search makes both ([`refit_within`],
+/// far it is from `curve`. The kernel's halving search makes both ([`refit_within_on_unit`],
 /// [`refit_to_count`]): least squares on simple knots through `curve`'s two ends, the span with
 /// the largest bound halved, so a smaller count's knots are the first a larger one takes. From
 /// degree 2 each end leaves (or is reached) along `curve`'s own tangent there, where it has
@@ -613,7 +612,7 @@ pub fn rebuild_spline(
             own_end_directions(&nurb)
         };
         let searched = match tolerance {
-            Some(t) => refit_within(&nurb, degree, t, start, end, most),
+            Some(t) => refit_within_on_unit(&nurb, degree, t, start, end, most),
             None => refit_to_count(&nurb, degree, most, start, end),
         };
         // a count the search stops short of (its spans have no floating-point room for more

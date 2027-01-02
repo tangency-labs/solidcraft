@@ -1,1 +1,0 @@
-offset: short spline spans keep their derivatives accurate (blend-short-span-derivative-net): Offset and Shell find their reach on spline walls with the same derivatives, whose last digits change, and a round made again after an offset can change as a round does (#35734)

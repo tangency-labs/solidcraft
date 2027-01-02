@@ -172,6 +172,7 @@ use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::topology::DropStop;
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_point_distance;
@@ -182,7 +183,7 @@ use crate::geom::tol::{approx_tol3d, scaled_zero_of_curve, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_intersector::sphere_span;
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, PoleReading};
 use crate::math::{max2, min2, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -190,7 +191,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::plane::PlaneDropCurve;
 use crate::surface::surface::p1::{map_to_2d_dir, zone_tol_3d, SurfaceSolveContext};
 use crate::surface::surface::p2::{
-    CreateUvTrimCurvePathType, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
+    CreateUvTrimCurvePathType, DropCurveFail, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
 use crate::surface::surface::p4::FaceTest;
 use crate::surface::surface::p5::within_a_pole;
@@ -1444,7 +1445,7 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
 /// # Errors
 ///
 /// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
-fn start_at_a_pole(
+pub(super) fn start_at_a_pole(
     k: &Kernel,
     surface: &Surface,
     uv: Point2,
@@ -2139,8 +2140,98 @@ impl Surface {
 
     /// [`Surface::drop_curve_base`] whose start point drop's trim test is `face_test`
     /// (`None`: the surface's own, as [`Surface::global_point_solve`]).
+    ///
+    /// Not upstream (#29854): a point beside a pole keeps its place there
+    /// ([`PoleReading::ByDistance`]). A curve passing a large sphere's pole that closely turns
+    /// through up to half the period in the trim over a few times its distance from the pole,
+    /// and a cubic trim's rounding there can bend more sharply on the surface than a trim may.
+    /// Where such a trim fails the trim checks on this surface, the drop is the one with the
+    /// trim's end put at the pole's tangent longitude ([`PoleReading::ByDerivatives`], as
+    /// upstream), unless a trim of that one fails them as well. That drop may hold no trim (they
+    /// are out of tolerance) or fail: the callers then try the curve reversed, or a wider
+    /// tolerance.
     #[allow(clippy::too_many_arguments)]
     fn drop_curve_base_in<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        mut record: Option<DropFailRecord<'_, O>>,
+        mut face_test: Option<FaceTest<'_>>,
+        mut context: Option<DropSolveContext<'_, O>>,
+        split_at_seams: bool,
+    ) -> Result<DropCurveOut> {
+        let reading = k.contact_readings().poles().reading();
+        let (out, beside_pole) = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            record.as_mut().map(|r| DropFailRecord {
+                fail: &mut *r.fail,
+                surface: r.surface,
+                curve: r.curve,
+            }),
+            face_test
+                .as_mut()
+                .map(|test| test.as_mut().map(|f| &mut **f as _)),
+            context.as_mut().map(|c| DropSolveContext {
+                solver: &mut *c.solver,
+                handle: c.handle,
+            }),
+            split_at_seams,
+            reading,
+        )?;
+        if beside_pole {
+            k.contact_readings().poles().note_beside();
+        }
+        if !beside_pole || trims_pass(k, self, &out.uv_curves)? {
+            return Ok(out);
+        }
+        // its own record: the caller's keeps the drop that is returned
+        let mut fail = DropCurveFail::default();
+        let (surface, curve_handle) = record
+            .as_ref()
+            .map_or((None, None), |r| (r.surface, r.curve));
+        let at_pole = self.drop_curve_base_read(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol_3d,
+            keep_all_drop_curves,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface,
+                curve: curve_handle,
+            }),
+            face_test,
+            context,
+            split_at_seams,
+            PoleReading::ByDerivatives,
+        );
+        if let Ok((at_pole, _)) = &at_pole {
+            if !trims_pass(k, self, &at_pole.uv_curves)? {
+                return Ok(out);
+            }
+        }
+        if let Some(r) = record {
+            // the B-rep is the caller's
+            fail.brep = r.fail.brep;
+            *r.fail = fail;
+        }
+        Ok(at_pole?.0)
+    }
+
+    /// [`Surface::drop_curve_base_in`] with the points near a pole read by `reading`, and
+    /// whether one the singularity test reads as singular was taken as off the pole.
+    #[allow(clippy::too_many_arguments)]
+    fn drop_curve_base_read<O: SolutionObject>(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,
@@ -2152,7 +2243,8 @@ impl Surface {
         face_test: Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
         split_at_seams: bool,
-    ) -> Result<DropCurveOut> {
+        reading: PoleReading,
+    ) -> Result<(DropCurveOut, bool)> {
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2273,6 +2365,7 @@ impl Surface {
 
         // to reduce tolerances - define an offset surface
         let mut offset = DropOffset::new(1.0, singularities);
+        offset.set_pole_reading(reading);
         // not upstream: the surface's C0 knot lines, which the spans below end on
         offset.set_knot_lines(KnotLines::of(this, &s_uv_domain)?);
 
@@ -2352,7 +2445,7 @@ impl Surface {
                 },
             );
             default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set sStart's Curve Start Point, 1stDeriv, and 2nd Deriv
@@ -2433,7 +2526,7 @@ impl Surface {
                 CreateUvTrimCurvePathType::FirstDropUncontainedFail,
                 &early,
             );
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // remove duplicate solutions
@@ -2509,7 +2602,7 @@ impl Surface {
                 out.uv_curves.push(uv_trim_curve);
                 out.max_drop_to_surf = start.drop_to_surf;
                 out.max_approx_dev = start.approx_dev;
-                return Ok(out);
+                return Ok((out, offset.passed_beside_pole()));
             }
 
             // Drop NonDegen Curve to Pole
@@ -3251,6 +3344,8 @@ impl Surface {
                         end.uv_pd = saved_end.uv_pd;
                         // (not upstream: with the knot lines and seam-exit state of its UV point)
                         end.on_knot_line = saved_end.on_knot_line;
+                        // (not upstream: nor may a midpoint's reading beside a pole stay on it)
+                        end.beside_pole = saved_end.beside_pole;
                         if seam_wrap.any() {
                             end.on_boundary = saved_end.on_boundary;
                             end.on_seam = saved_end.on_seam;
@@ -3385,7 +3480,10 @@ impl Surface {
                         // fix boundary tangents (not upstream: with the traced jets kept, only
                         // a tangent at an end on the boundary, or within the UV tolerance of
                         // it, that would take the span out of the domain, before the span is
-                        // tested, #22816)
+                        // tested, #22816). Keep the pre-fix `start` so that if this span fails
+                        // accuracy and is subdivided, the child span starts with its original
+                        // traced tangent rather than a flattened one from the rejected parent.
+                        let saved_start = start;
                         if preserve_uv {
                             let _fix_bt_change = start.keep_boundary_tangents_inside(
                                 &s_uv_domain,
@@ -3905,7 +4003,10 @@ impl Surface {
                             continue;
                         }
 
-                        // the span fails: find a split point that drops
+                        // the span fails: restore `start` before splitting so a boundary
+                        // tangent flattened for the rejected parent does not leak into the
+                        // subdivided child span, then find a split point that drops
+                        start = saved_start;
                         let mut found_good_one = false;
                         let mut split_crossed_seam: Option<CrossedSeam> = None;
                         for _kk in 0..6 {
@@ -4120,7 +4221,7 @@ impl Surface {
 
         // no curves (no record, as upstream)
         if out.uv_curves.is_empty() {
-            return Ok(out);
+            return Ok((out, offset.passed_beside_pole()));
         }
 
         // set output
@@ -4150,7 +4251,8 @@ impl Surface {
             let mut better = Vec::new();
             let mut drop_to_surf = 0.0;
             let mut approx_dev = 0.0;
-            for ((c, &dist), &dev) in out.uv_curves.drain(..).zip(&distances).zip(&deviations) {
+            let trims = std::mem::take(&mut out.uv_curves);
+            for ((c, &dist), &dev) in trims.into_iter().zip(&distances).zip(&deviations) {
                 if dist < approx_tol_3d {
                     better.push(c);
                     if drop_to_surf < dist {
@@ -4184,8 +4286,20 @@ impl Surface {
             },
         );
         default_path(&mut record, CreateUvTrimCurvePathType::DropCurveOkay);
-        Ok(out)
+        Ok((out, offset.passed_beside_pole()))
     }
+}
+
+/// Not upstream (#29854): whether every one of a drop's UV trims passes the trim checks on
+/// `surface`, among them that it bends nowhere more sharply than a trim may.
+fn trims_pass(k: &Kernel, surface: &Surface, trims: &[BSplineCurve]) -> Result<bool> {
+    for trim in trims {
+        let checked = trim.assert_valid_on(k, None, true, ObjectKey(0), Some(surface));
+        if ignored(checked)? == Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -6522,5 +6636,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #43086: an oblique curve leaving a surface's `v_max` boundary within the UV boundary
+    /// tolerance band whose initial span is flattened by `fix_boundary_tangents` (its S-curve
+    /// curvature radius just above `1e-4 * along_dom`) and then fails `test_span_accuracy`
+    /// must restore `start` before subdividing. Without the restore, the flattened zero
+    /// cross-boundary tangent leaks into the subdivided child spans, disabling the monotone
+    /// cusp guard (`would_cusp_monotone_crossing`) and cascading into a staircase of
+    /// flattened spans that fails `SmBSplineCurve::Test #13` (`Bad CurveCusp`).
+    #[test]
+    fn subdivided_boundary_span_restores_start_tangent_before_splitting() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+
+        let k = Kernel::default();
+        // Flat B-spline patch S(u, v) = (u, v, 0) over u in [0, 25.0], v in [0, 0.5].
+        // With tol = 1e-4, uv_tol_x = uv_tol_y = 5e-5 and 1e-4 * u_max = 2.5e-3.
+        let (u_max, v_max) = (25.0_f64, 0.5_f64);
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, v_max, 0.0),
+            Point3::new(u_max, 0.0, 0.0),
+            Point3::new(u_max, v_max, 0.0),
+        ];
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &pts,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, u_max],
+                v_knots: &[0.0, v_max],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let dom = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        // A strictly monotone rational cubic on the patch leaving v = v_max obliquely:
+        // du = -1.0e-3, dv = -4.5e-5 (< uv_tol_y = 5e-5), so on the initial span [0, 1],
+        // R_uv = du^2 / (6 |dv|) = 3.70e-3 > 1e-4 * 25.0 = 2.5e-3 (parent span flattens in
+        // fix_boundary_tangents). The non-uniform weight makes the non-rational cubic Hermite
+        // miss the rational curve by > tol = 1e-4, forcing subdivision. On the subdivided
+        // child span, R_uv < 2.5e-3, so restoring `start` lets would_cusp_monotone_crossing
+        // preserve the oblique v-tangent instead of leaking 0.0 from the rejected parent.
+        let cpts = [
+            Point3::new(1.0, v_max, 0.0),
+            Point3::new(1.0 - 1.0e-3 / 3.0, v_max - 1.50e-5, 0.0),
+            Point3::new(1.0 - 2.0e-3 / 3.0, v_max - 3.00e-5, 0.0),
+            Point3::new(1.0 - 1.00e-3, v_max - 4.50e-5, 0.0),
+        ];
+        let weights = [1.0, 1.0, 2.5, 1.0];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&crate::nurbs::b_spline_curve::p1::CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &cpts,
+                form: crate::nurbs::b_spline_curve::p1::BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: Some(&weights),
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let tol = 1e-4;
+        let out = surface
+            .drop_curve_base::<NoObject>(
+                &k,
+                &dom,
+                &curve,
+                &curve.natural_interval(),
+                tol,
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.uv_curves.len(), 1);
+        let uv = &out.uv_curves[0];
+        let nurb = uv.nurb.as_ref().unwrap();
+        let pw = nurb.cpts();
+        assert!(
+            pw.len() > 4,
+            "parent span should have subdivided (got {} CPs)",
+            pw.len()
+        );
+        assert!(
+            (pw[0].y - pw[1].y).abs() > 1e-6,
+            "subdivided first span leaked zeroed v-tangent from rejected parent: cp[0]={:?} cp[1]={:?}",
+            pw[0],
+            pw[1]
+        );
+        let mut asserts = AssertArray::new();
+        assert!(
+            uv.assert_valid(&k, Some(&mut asserts), true, ObjectKey(1))
+                .unwrap(),
+            "dropped UV curve failed assert_valid: {asserts:?}"
+        );
     }
 }

@@ -1,1 +1,0 @@
-blend: a round of concave edges that would drop a piece of a short boss inside its band keeps the piece (#38335)

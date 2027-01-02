@@ -1,1 +1,0 @@
-split: Surface Trim by a whole solid builds where it was refused (#34048)

@@ -158,15 +158,23 @@ pub fn angle(s: f64) -> f64 {
     q * FRAC_PI_2 + quarter_psi(s - q)
 }
 
+/// The most of its own width an interval may lose, or gain, at an end put on a quarter's end
+/// ([`quarters`]): a face at least ten reaches wide has the whole reach.
+const SNAPPED_SHARE: f64 = 0.1;
+
 /// The quarters an angle interval needs: the first one and how many. An end within `reach` (an
 /// angle) of a quarter's end is on it: a face whose boundary lies within its tolerance of a
-/// quarter's end needs no part of the quarter past it. `None` for an interval that is not finite,
-/// not increasing or more than one turn.
+/// quarter's end needs no part of the quarter past it. That is an allowance for how the boundary
+/// was made, not for the face itself: an end is on the line only where that moves it by at most
+/// [`SNAPPED_SHARE`] of the interval, so a face as narrow as its tolerance keeps the quarters it
+/// lies in (with both its ends on one line none of it would be left). `None` for an interval that
+/// is not finite, not increasing or more than one turn.
 #[must_use]
 pub fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
     if !(a0.is_finite() && a1.is_finite() && a1 > a0 && a1 - a0 <= TAU * (1.0 + 1e-9)) {
         return None;
     }
+    let reach = reach.min(SNAPPED_SHARE * (a1 - a0));
     let (a0, a1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
     let q0 = quarter_of(a0);
     let q1 = (a1 / FRAC_PI_2 - SLACK).ceil();
@@ -323,6 +331,39 @@ pub fn line(start: [f64; 3], end: [f64; 3], [t0, t1]: [f64; 2]) -> (Vec<f64>, Ve
     let (a, d) = (v3(start), v3(end) - v3(start));
     let (p0, p1) = (a + d * t0, a + d * t1);
     (vec![t0, t0, t1, t1], vec![arr(p0), arr(p1)])
+}
+
+/// The furthest, in mm, that keeping a line by two points may move a point of its edge
+/// ([`line_reach`]): under what a face's check takes for an edge beside its seam (1e-9).
+pub const LINE_DRIFT: f64 = 1e-9;
+
+/// How many times `direction` from `origin` a line's second point is to lie, for the line
+/// `origin + t * direction` over the parameters `interval` to be kept by those two points: 1
+/// where that keeps the edge within [`LINE_DRIFT`], else the greatest power of two that stays on
+/// the edge's side of its furthest parameter.
+///
+/// The second point is rounded to the size of its coordinates, and the direction read back from
+/// the two points is off by that rounding over their distance. One direction of 1 mm at 70,000 mm
+/// from the origin loses 1e-11 of it, and an edge 100,000 mm long then ends 2e-7 mm beside where
+/// it did: a cylinder's seam no longer lies on the cylinder. From a point as far off as the edge
+/// is long, the end is off by a rounding or two. A power of two divides the edge's parameters
+/// exactly.
+#[must_use]
+pub fn line_reach(origin: [f64; 3], direction: [f64; 3], [t0, t1]: [f64; 2]) -> f64 {
+    let far = t0.abs().max(t1.abs());
+    let lost = origin
+        .iter()
+        .zip(direction)
+        .map(|(o, d)| ((o + d - o) - d).abs())
+        .fold(0.0, f64::max);
+    if !(far.is_finite() && lost * far > LINE_DRIFT) {
+        return 1.0;
+    }
+    let mut reach = 1.0;
+    while reach * 2.0 <= far {
+        reach *= 2.0;
+    }
+    reach
 }
 
 /// The piece of the ellipse on `frame` with `radii` from `ends[0]` to `ends[1]`, the short way
@@ -923,6 +964,42 @@ pub fn circle_tube_on_grid(
 mod tests {
     use super::*;
 
+    /// A face narrower than its reach keeps the quarters it lies in (#40245). A round of radius
+    /// 0.3 mm at 0.0334 mm reaches 6.4 degrees: from 88 to 90 degrees both its ends are within that
+    /// of the line at 90, and it lies in the first quarter, not in the one past the line; from 89 to
+    /// 91 it lies in both; from 90 to 92 in the second. An end a tenth of the width or less over the
+    /// line is on it, as a boundary's rounding or gap leaves it, one a fifth of it over is not. An
+    /// interval ten reaches wide (64 degrees) loses what lies past the line within its reach.
+    #[test]
+    fn a_face_narrower_than_its_reach_keeps_its_own_quarters() {
+        let reach = 0.0334 / 0.3;
+        for (from, to, first, count) in [
+            (88.0, 90.0, 0.0, 1),
+            (89.0, 91.0, 0.0, 2),
+            (90.0, 92.0, 1.0, 1),
+            (86.0, 88.0, 0.0, 1),
+            (92.0, 94.0, 1.0, 1),
+            (88.0, 90.1, 0.0, 1),
+            (89.9, 92.0, 1.0, 1),
+            (88.4, 90.4, 0.0, 2),
+            (-2.0, 0.0, -1.0, 1),
+            (85.0, 100.0, 0.0, 2),
+            (85.0, 160.0, 1.0, 1),
+            (20.0, 95.0, 0.0, 1),
+            (20.0, 97.0, 0.0, 2),
+        ] {
+            let a: [f64; 2] = [from, to].map(f64::to_radians);
+            assert_eq!(quarters(a, reach), Some((first, count)), "{from} to {to}");
+        }
+        // The round's face keeps its width on its form.
+        let a: [f64; 2] = [88.0, 90.0].map(f64::to_radians);
+        let (_, [s0, s1]) = face_quarters(a, reach).expect("a form");
+        assert!(
+            (s0 - param(a[0])).abs() < 1e-12 && (s1 - 1.0).abs() < 1e-12,
+            "{s0} {s1}"
+        );
+    }
+
     /// A cylinder face short of a turn whose boundary needs the four quarters of one turn has a form
     /// that closes on itself, its seam on the quarter line the face starts or ends on. Radius 10 at a
     /// tolerance of 1e-7 mm reaches 1e-8 rad. A 300 degree face that starts within that reach of the
@@ -1100,5 +1177,31 @@ mod tests {
         assert!(off.abs() < 1e-9, "{off}");
         assert!(conic_piece(&frame, radii, [at(t0), at(t0)]).is_none());
         assert!(conic_piece(&frame, radii, [at(0.0), at(3.0)]).is_none());
+    }
+
+    /// A line kept by two points has its second point 1 mm on where that keeps its edge within
+    /// [`LINE_DRIFT`], and at the greatest power of two within the edge where it does not. The
+    /// direction read back over the two points is then within a rounding of the largest coordinate
+    /// over the edge's length: at 70 m off and 100 m long, 2^-53 * 2^17 / 2^16 a coordinate.
+    #[test]
+    fn a_long_far_line_has_its_second_point_far_on() {
+        let d = [2. / 7., 3. / 7., 6. / 7.];
+        assert_eq!(line_reach([10., 20., 30.], d, [0., 500.]), 1.);
+        // on whole and half millimetres nothing is rounded, however far
+        assert_eq!(line_reach([70_000.5, 0., 0.], [0.5, 0., 0.], [0., 1e6]), 1.);
+        // a short edge far out stays as it is
+        assert_eq!(line_reach([70_000.1, 0.1, 0.1], d, [0., 10.]), 1.);
+        // the edge may lie before the line's origin
+        let o = [-30_000.1, 50_000.3, 70_000.7];
+        for r in [[0., 100_000.], [-100_000., 0.], [-100_000., 7.]] {
+            let n = line_reach(o, d, r);
+            assert_eq!(n, 65_536.);
+            for (o, d) in o.into_iter().zip(d) {
+                let back = (o + d * n - o) / n;
+                assert!((back - d).abs() <= f64::EPSILON, "{back} {d}");
+            }
+        }
+        assert_eq!(line_reach(o, d, [0., f64::INFINITY]), 1.);
+        assert_eq!(line_reach([f64::NAN; 3], d, [0., 1.]), 1.);
     }
 }

@@ -979,8 +979,7 @@ impl ListStore {
         usize::try_from(i)
             .ok()
             .and_then(|i| self.slots.get(i))
-            .map(|s| s.list)
-            .unwrap_or_default()
+            .map_or_default(|s| s.list)
     }
     fn unlinked(&self, k: ObjectKey) -> bool {
         let r = self.rec(k);
@@ -1547,6 +1546,17 @@ impl solidcore::topology::proto_topology::p3::BrepGlue<H> for Pool {
         Err(SolidError::invalid_input(
             "difftest::topology_proto_topology_p1::Pool",
             "the pool has no B-rep arena to delete in",
+        ))
+    }
+    fn collapse_closed_edge(
+        &mut self,
+        _k: &mut Kernel,
+        _brep: H,
+        _edge: H,
+    ) -> solidcore::Result<()> {
+        Err(SolidError::invalid_input(
+            "difftest::topology_proto_topology_p1::Pool",
+            "the pool has no B-rep arena to collapse in",
         ))
     }
 }
@@ -3648,8 +3658,7 @@ fn run_proto(
                         let mut left: Vec<VertexDefId> = r
                             .mgr
                             .proto_vertex(owner)
-                            .map(|v| v.vertex_definitions().to_vec())
-                            .unwrap_or_default();
+                            .map_or_default(|v| v.vertex_definitions().to_vec());
                         if let Some(i) = left.iter().position(|&x| x == d) {
                             left.remove(i);
                         }
@@ -3658,8 +3667,7 @@ fn run_proto(
                             let pes = r
                                 .mgr
                                 .proto_vertex(owner)
-                                .map(|v| v.proto_edges().to_vec())
-                                .unwrap_or_default();
+                                .map_or_default(|v| v.proto_edges().to_vec());
                             if pes.iter().any(|&x| r.mgr.proto_edge(x).is_none()) {
                                 skip = true;
                             }
@@ -3714,8 +3722,7 @@ fn run_proto(
                         let deleted = r
                             .mgr
                             .edge_def_mut(d)
-                            .map(EdgeDefinition::destruct)
-                            .unwrap_or_default();
+                            .map_or_default(EdgeDefinition::destruct);
                         out.push(deleted.len() as f64);
                         out.extend(deleted.iter().map(|&c| r.pool.id(Some(c))));
                         for c in deleted {
@@ -3755,8 +3762,7 @@ fn run_proto(
                     let eds = r
                         .mgr
                         .proto_edge(e)
-                        .map(|x| x.edge_definitions().to_vec())
-                        .unwrap_or_default();
+                        .map_or_default(|x| x.edge_definitions().to_vec());
                     let mut curves = Vec::new();
                     for &d in &eds {
                         if let Some(x) = r.mgr.edge_def(d) {
@@ -3783,8 +3789,7 @@ fn run_proto(
                     let vds = r
                         .mgr
                         .proto_vertex(v)
-                        .map(|x| x.vertex_definitions().to_vec())
-                        .unwrap_or_default();
+                        .map_or_default(|x| x.vertex_definitions().to_vec());
                     if unique_live(&vds, |x| r.mgr.vertex_def(x).is_some()) {
                         r.mgr.delete_proto_vertex_object(v);
                     } else {
@@ -4937,8 +4942,7 @@ fn run_proto(
                     for &pv in m.proto_vertices() {
                         let vds = m
                             .proto_vertex(pv)
-                            .map(|x| x.vertex_definitions().to_vec())
-                            .unwrap_or_default();
+                            .map_or_default(|x| x.vertex_definitions().to_vec());
                         for &vd in vds.iter().skip(1) {
                             let first = vds.first().and_then(|&f| m.vertex_def(f));
                             let this = m.vertex_def(vd);

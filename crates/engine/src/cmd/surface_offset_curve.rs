@@ -6,7 +6,7 @@
 use serde_json::Value;
 use solidcraft_sketch::{LinkKind, LinkSource};
 
-use super::sketch_project::{one_link, relink, source};
+use super::sketch_project::{one_link, own_part_source, relink, source};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, str_, vec3};
 use crate::schema::surface_offset_curve::{FROM_MESSAGE, OffsetCurveParams, OffsetCurveResult};
@@ -38,7 +38,11 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         num(p, "distance").filter(|d| d.is_finite() && *d > 0.0).ok_or_else(|| bad(cmd, "`distance` must be a number of mm more than 0"))?;
     let tolerance = match p.get("tolerance") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_f64().filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a number of mm more than 0"))?),
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|t| t.is_finite() && *t > 0.0 && *t < 1e9)
+                .ok_or_else(|| bad(cmd, "`tolerance` must be a number of mm more than 0 and below 1e9"))?,
+        ),
     };
     let flip = match p.get("flip") {
         None | Some(Value::Null) => false,
@@ -48,7 +52,7 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().filter(|l| !l.is_empty()).ok_or_else(|| bad(cmd, "`link` must be the id of an offset curve's link"))?.to_string()),
     };
-    let src = LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None };
+    let src = own_part_source(s, LinkSource::FaceOffset { body, at, from: Box::new(from), distance, tolerance, flip, side: None });
     let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| solidcraft_doc::project::face_offset(st, src).map(|r| r.2);
     let (made, report) = match link {
         None => {

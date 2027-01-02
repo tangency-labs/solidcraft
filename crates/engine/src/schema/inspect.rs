@@ -77,6 +77,11 @@ pub struct ScriptTypesResult {
 pub struct BodyListParams {
     /// The body, by name.
     pub body: String,
+    /// A feature, by id or name: list the body as it was right after that feature, from the
+    /// state the history holds, without moving the history marker. Not past the history marker.
+    /// Default: the body at the history marker.
+    #[serde(default)]
+    pub at: Option<super::types::IdOrName>,
 }
 
 /// Maximum points in one exact classification or distance request.
@@ -101,6 +106,11 @@ pub struct ClassifyPointsParams {
     #[serde(default, deserialize_with = "super::types::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "super::types::FaceRef")]
     pub face: Option<super::types::FaceRef>,
+    /// Gives each point's class alone, with no face and no normal. A boundary point without a
+    /// single outward normal, such as the tip of a drilled hole, has an answer only this way.
+    /// Not with `face`, which picks a normal. Default: false.
+    #[serde(default)]
+    pub classes_only: bool,
 }
 
 fn body_points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<super::types::Point3>, D::Error> {
@@ -146,6 +156,162 @@ pub struct BodyDistance {
     pub closest: [f64; 3],
     /// Persistent name from model.faces of a face containing the closest point.
     pub face: String,
+}
+
+/// Read selected measurements on a body's surface at one point.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ValueAtParams {
+    /// The body's name (1–512 UTF-8 bytes), including a placed copy's name for an occurrence.
+    #[schemars(length(min = 1, max = 512))]
+    pub body: String,
+    /// A world-space point on the body, in mm. It may lie on the display mesh: it is moved to the
+    /// nearest point of the exact faces first. A point farther from them than 1 mm, or than the
+    /// coarsest display mesh of a large body (0.3 % of its size), is refused.
+    pub at: super::types::Point3,
+    /// The values to read, at least one.
+    #[schemars(length(min = 1))]
+    pub values: Vec<SurfaceValue>,
+    /// The pull direction `draft` is measured to. Default +Z.
+    #[serde(default, deserialize_with = "super::features_more::rib_pull")]
+    #[schemars(with = "Option<super::types::AxisDir>")]
+    pub pull: Option<super::types::AxisDir>,
+    /// Wall measurement method. Defaults to the active Thickness method, otherwise ray.
+    pub method: Option<crate::ThicknessMethod>,
+    /// Exclude points this close to sharp convex edges, in design units or as a length expression.
+    /// From 0 to less than 1e6 mm. Defaults to the active Thickness margin, otherwise 0.
+    pub edge_margin: Option<super::types::LengthExpr>,
+    /// Build direction for overhang. Defaults to the active Overhang direction, otherwise +Z.
+    #[serde(default, deserialize_with = "super::present")]
+    #[schemars(with = "super::types::AxisDir")]
+    pub direction: Option<super::types::AxisDir>,
+    /// Overhang limit from vertical in degrees. Defaults to the active limit, otherwise 45.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle: Option<f64>,
+    /// Extra degrees allowed above the limit. Defaults to the active allowance, otherwise 0.
+    #[schemars(range(min = 0.0, max = 90.0))]
+    pub angle_tolerance_deg: Option<f64>,
+}
+
+/// A value `inspect.value_at` reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceValue {
+    Draft,
+    Curvature,
+    Thickness,
+    Overhang,
+}
+
+/// The exact values at one point of a body's surface.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ValueAtResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// The face's index in model.faces. On an edge or a corner, one of the faces that meet there.
+    pub face: usize,
+    /// The point of the exact face the values are read at, in world-space mm.
+    pub at: [f64; 3],
+    /// Outward unit normal in world coordinates, away from material (on a surface body, to the
+    /// side the face looks to). Null where the face has none, such as the tip of a cone.
+    pub normal: Option<[f64; 3]>,
+    /// 90° less the angle between the normal and the pull direction, as Draft Analysis shades it:
+    /// positive where the face looks along the pull, negative where it looks against it. Left out
+    /// when not asked for, and where the face has no normal (`note` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_deg: Option<f64>,
+    /// Left out when not asked for, and where the face has no curvature (`note` says so).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature: Option<SurfaceCurvature>,
+    /// Wall thickness in mm. Zero is a measurement. Omitted if unavailable or not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_mm: Option<f64>,
+    /// Signed angle from vertical in degrees. A downward face reads +90, an upward one −90.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang_deg: Option<f64>,
+    /// Whether this point is beyond the effective overhang limit and off the build plate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overhang: Option<bool>,
+    /// Contact with the build plate defined by the visible scene along the build direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_build_plate: Option<bool>,
+    /// Whether the values are the exact face's. Always true: a mesh body is refused.
+    pub exact: bool,
+    /// Why a value asked for is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// The principal curvatures of a face at a point: positive where it bends round the material (a
+/// shaft), negative where it bends round the space outside (a bore).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceCurvature {
+    /// The larger of the two, in 1/mm.
+    pub max_per_mm: f64,
+    /// The smaller of the two, in 1/mm.
+    pub min_per_mm: f64,
+    /// The radius of the tighter bend, whichever way it goes. Null where the face is flat.
+    pub min_radius_mm: Option<f64>,
+}
+
+/// The reply of `inspect.classify_points`: with faces and normals, or with `classes_only` without.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ClassifyPointsReply {
+    /// Each boundary point with its face and outward normal.
+    Detailed(ClassifyPointsResult),
+    /// With `classes_only`.
+    Classes(PointClassesResult),
+}
+
+/// Exact point classes alone, in input order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointClassesResult {
+    /// The body's world-space name.
+    pub body: String,
+    /// Always true: no point has a face or a normal.
+    pub classes_only: bool,
+    /// One answer per input point.
+    pub results: Vec<PointClassRow>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One point's class.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointClassRow {
+    /// The point's relation to material.
+    pub class: PointClassName,
+}
+
+/// A point's relation to material.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PointClassName {
+    /// In the body's material.
+    Inside,
+    /// Outside the body or in a hole or cavity.
+    Outside,
+    /// On a face, edge or vertex, with or without a normal there.
+    On,
+    /// In a region of which the kernel cannot tell whether it is material. Not outside.
+    Undecided,
+}
+
+impl From<solidcraft_kernel::points::PointLocation> for PointClassName {
+    fn from(location: solidcraft_kernel::points::PointLocation) -> Self {
+        use solidcraft_kernel::points::PointLocation;
+        match location {
+            PointLocation::Inside => Self::Inside,
+            PointLocation::Outside => Self::Outside,
+            PointLocation::On => Self::On,
+            PointLocation::Undecided => Self::Undecided,
+        }
+    }
 }
 
 /// Exact point classes, in input order.
@@ -734,11 +900,13 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
-/// `material.assign` takes its bodies and one of `material` and `entry`.
+/// `material.assign` takes its bodies and one of `material`, `entry` and `follow: true`.
 fn bodies_and_material_required(schema: &mut Schema) {
     require_keys(schema, &["bodies"]);
-    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
-    schema.insert("not".into(), json!({"required": ["material", "entry"]}));
+    let follow = json!({"required": ["follow"], "properties": {"follow": {"enum": [true]}}});
+    let both = |key: &str| json!({"allOf": [follow, {"required": [key]}]});
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}, follow]));
+    schema.insert("not".into(), json!({"anyOf": [{"required": ["material", "entry"]}, both("material"), both("entry")]}));
 }
 
 /// The message of a handler's parameter error, for a reader the contract shares.
@@ -759,6 +927,23 @@ fn body_names<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D:
 fn body_names_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": params::MAX_STRING_LIST}, {"type": "null"}]})
 }
+
+/// `inspect.measure`'s `body`: one name, with the handler's message for anything else.
+fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name)),
+        v => Err(D::Error::custom(whole(measure_body_not_a_name(&v)))),
+    }
+}
+
+/// What `inspect.measure` says of a `body` that is not a name.
+pub(crate) fn measure_body_not_a_name(v: &Value) -> String {
+    format!("`body` must be a body's name; it is {}", params::json_brief(v))
+}
+
+/// What `inspect.measure` says of `body` and `bodies` together.
+pub(crate) const MEASURE_BODY_AND_BODIES: &str = "give `body` or `bodies`, not both";
 
 /// `inspect.measure` counts and pages bodies, not `items`.
 pub(crate) const MEASURE_ITEMS_NO_PAGING: &str = "`count_only`, `limit` and `offset` cannot be combined with `items`";
@@ -1166,7 +1351,8 @@ pub enum DocumentBodies {
 pub struct DocumentBody {
     #[serde(flatten)]
     pub detail: DocumentBodyDetail,
-    /// Whether it is shown.
+    /// Whether it is shown: false when it is hidden itself, by a placement above it, by its
+    /// Browser folder or by an Isolate.
     pub visible: bool,
     /// Present, and true, when the timeline is rolled back and the body is deleted further on.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1247,7 +1433,7 @@ pub struct BodyFailure {
 }
 
 /// An axis-aligned box (mm).
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct BoundingBox {
     pub min: [f64; 3],
     pub max: [f64; 3],
@@ -1391,17 +1577,29 @@ pub struct MeasureKeys {
     #[serde(default, deserialize_with = "body_names", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "body_names_schema")]
     pub bodies: Option<Vec<String>>,
-    /// Give each body's name and its definition's and measure nothing. Default: false. Not read
+    /// One body to measure, by name, instead of `bodies` (both together are refused). Not read
+    /// with `items`.
+    #[serde(default, deserialize_with = "body_name", skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Give each body's name and its definition's and measure nothing. With `limit` and no body or
+    /// box filter, pages can reach placements beyond the geometry walk. Default: false. Not read
     /// with `items`.
     #[serde(default)]
     pub names_only: Option<bool>,
+    /// Keep only the stage-check fields per body (`name`, `volume_mm3`, `bbox`, `faces`, `closed`,
+    /// or `name` and `error`) and `total` (`volume_mm3`, `bbox`). Default: false. Ignored with
+    /// `items`, `count_only` or `names_only`.
+    #[serde(default)]
+    pub summary: Option<bool>,
     /// Return only `body_count` (matching `bodies` and `within`/`mode`), without listing or
-    /// measuring bodies. Default: false. Refused with `items`.
+    /// measuring bodies. Without a body or box filter this counts repeated placements beyond the
+    /// geometry walk when the assembly depth and count fit. Default: false. Refused with `items`.
     #[serde(default)]
     pub count_only: Option<bool>,
     /// At most this many bodies in the reply; adds `offset` and `truncated`, while `body_count`
-    /// keeps the total matching count and `total` sums the returned page. Default: all. Refused
-    /// with `items`, not read with `count_only`.
+    /// keeps the total matching count and `total` sums the returned page. Large name pages may be
+    /// shortened to limit memory use. When `truncated`, advance `offset` by the number of returned
+    /// bodies. Default: all. Refused with `items`, not read with `count_only`.
     #[serde(default, deserialize_with = "page_limit")]
     #[schemars(range(min = 1))]
     pub limit: Option<usize>,
@@ -1420,7 +1618,8 @@ pub struct MeasureKeys {
     /// One or two selections to measure, instead of bodies: a face or edge `{type, body, point}`,
     /// `{type, body, index}` (as `model.faces` and `model.edges` list it) or both, or a body,
     /// vertex, sketch curve or profile as `Sel` has it. Or 3 to 64 round edges or cylinder faces
-    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`.
+    /// with parallel axes (a row of holes, a bolt circle), for their `spacing`. Or 2 to 64 edges of
+    /// one body that make one closed flat loop, in any order, for the area inside (`enclosed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "items_schema")]
     pub items: Option<Vec<Value>>,
@@ -1429,7 +1628,7 @@ pub struct MeasureKeys {
 /// The most items `inspect.measure` takes.
 pub(crate) const MEASURE_MAX_ITEMS: usize = 64;
 /// What `inspect.measure` says of a number of items it cannot measure together.
-pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, or three or more round edges or holes";
+pub(crate) const MEASURE_ITEM_COUNT: &str = "measure one or two items, three or more round edges or holes, or the edges of one closed flat loop";
 /// What `inspect.measure` says of more than [`MEASURE_MAX_ITEMS`] items.
 pub(crate) const MEASURE_TOO_MANY: &str = "measure at most 64 items";
 
@@ -1461,7 +1660,9 @@ impl<'de> Deserialize<'de> for MeasureParams {
             }
             return Ok(MeasureParams(MeasureKeys {
                 bodies: None,
+                body: None,
                 names_only: None,
+                summary: None,
                 count_only: None,
                 limit: None,
                 offset: None,
@@ -1470,7 +1671,10 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 items: Some(list.clone()),
             }));
         }
-        serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
+        if ["body", "bodies"].iter().all(|k| value.get(k).is_some_and(|v| !v.is_null())) {
+            return Err(D::Error::custom(whole(MEASURE_BODY_AND_BODIES)));
+        }
+        super::path_de::deserialize_value(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1503,6 +1707,8 @@ pub enum Measured {
     Count(BodyCount),
     /// With `names_only`.
     Names(BodyNames),
+    /// With `summary`.
+    Summary(MeasuredSummary),
     /// Bodies.
     Bodies(MeasuredBodies),
 }
@@ -1603,10 +1809,92 @@ pub struct MeasureTotal {
     pub faces: u64,
     pub edges: u64,
     pub vertices: u64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// Summary of measured bodies (`summary: true`). Omits `unmeasured_bodies`; failed bodies carry
+/// `{name, error}` in `bodies`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasuredSummary {
+    pub body_count: usize,
+    pub bodies: Vec<SummaryBody>,
+    /// Starting index applied to `bodies`; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    pub total: SummaryTotal,
+    /// What the reply says of itself, such as bodies left out of the totals. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One body in a `summary: true` reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBody {
+    pub name: String,
+    #[serde(flatten)]
+    pub outcome: SummaryBodyOutcome,
+}
+
+/// The summary fields for a measured body, or the error when it could not be measured.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SummaryBodyOutcome {
+    Measured(SummaryBodyFigures),
+    Failed(SummaryBodyFailure),
+}
+
+/// The stage-check figures of one measured body.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFigures {
+    pub closed: bool,
+    pub volume_mm3: Option<f64>,
+    pub bbox: BoundingBox,
+    pub faces: i64,
+}
+
+/// Why a body could not be measured in a summary reply.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryBodyFailure {
+    pub error: String,
+}
+
+/// The summary totals over the returned page.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SummaryTotal {
+    pub volume_mm3: f64,
+    /// Union of the measured bodies' bounding boxes in the returned page (mm). Omitted when no
+    /// measured body has finite bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BoundingBox>,
+}
+
+/// Signed offsets in mm along a placed part's axes. Each offset uses the same
+/// two points, in the same order, as the corresponding world offset.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PartOffsets {
+    /// The complete occurrence path from the assembly root.
+    pub path: Vec<u64>,
+    /// The displayed name of the occurrence.
+    pub name: String,
+    /// Closest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<[f64; 3]>,
+    /// Farthest points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_delta: Option<[f64; 3]>,
+    /// Centres or axes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center_delta: Option<[f64; 3]>,
 }
 
 /// The picked items measured: each item, then what its shape gives (for one item), what lies
-/// between the two, or the spacing of three or more round ones.
+/// between the two, the spacing of three or more round ones, or the area inside a loop of edges.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct MeasuredItems {
     /// Each item described: its kind, what it is and its own figures.
@@ -1666,10 +1954,11 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
-    /// bodies of a solid or surface body is approximate, measured on the display mesh because
-    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
-    /// it is exact, and for mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance is approximate: between edges, faces,
+    /// vertices or whole bodies of a solid or surface body, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them, or between two edges, on their exact
+    /// curves but not proved the closest (`closest_note` says why, and how much less it could be).
+    /// Absent where it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -1689,12 +1978,49 @@ pub struct MeasuredItems {
     pub center_distance: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center_delta: Option<[f64; 3]>,
+    /// Only for two faces on the same occurrence, alongside their world offsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_offsets: Option<PartOffsets>,
     /// Two items: which distance is the one to read, `center` or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// Two or more edges of one body that make one closed flat loop: the area inside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosed: Option<EnclosedArea>,
+    /// One flat face of a solid or surface body, or such a face and a straight line that runs along
+    /// it: the face's second moments of area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_moments: Option<AreaMoments>,
+}
+
+/// What a closed flat loop of edges bounds, whether or not there is a face across it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct EnclosedArea {
+    /// The area inside the loop (mm²).
+    pub area_mm2: f64,
+    /// The length of its edges together (mm).
+    pub perimeter_mm: f64,
+}
+
+/// A flat face's second moments of area about axes in the face through its centroid.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct AreaMoments {
+    /// The face's centroid.
+    pub centroid: [f64; 3],
+    /// The direction of the X axis: along the picked line, else along the world's X as seen on the
+    /// face, or its Y on a face square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from outside the body.
+    pub y_axis: [f64; 3],
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.
@@ -1866,6 +2192,11 @@ pub struct MaterialAssignParams {
     /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `true`, in place of `material`: the bodies' own material is taken away, so each has the one
+    /// of the Frame Member, Endplate Connector or copied body it comes from again. Refused when a
+    /// body comes from none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<bool>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1881,7 +2212,7 @@ fn material_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct MaterialAssignResult {
     /// The bodies that got the material.
     pub bodies: Vec<String>,
-    /// The material's name as the design has it.
+    /// The material's name as the design has it. With `follow`, the one the first body now has.
     pub material: String,
     /// The library entry given, when `entry` named the material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1985,7 +2316,8 @@ pub struct SketchInspected {
     pub constraints: Vec<SketchConstraint>,
     pub profiles: Vec<SketchProfile>,
     /// Planar closed loops the 3D sketch curves take part in, in planes of their own (#741):
-    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`.
+    /// each has `index`, `area_mm2`, `plane` (origin and unit normal), `centroid`, `curves`, `holes`;
+    /// then the closed loops that lie in no plane (#34059), each `index`, `planar: false`, `curves`.
     #[schemars(with = "Vec<Map<String, Value>>")]
     pub profiles_3d: Vec<Value>,
     /// Links to geometry outside the sketch (projections, intersections, includes), as saved.
@@ -2134,6 +2466,24 @@ pub struct SketchConstraint {
     pub kind: Map<String, Value>,
 }
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point `[x, y]` in the sketch's plane (mm).
+    pub start: [f64; 2],
+    /// End point `[x, y]` in the sketch's plane (mm).
+    pub end: [f64; 2],
+    /// Normalized parameter range `[t_start, t_end]` on the curve:
+    /// lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction; circles start
+    /// at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`; ellipses and
+    /// multi-span splines use `(segment + u) / segment_count`; free-form curves without exact spans
+    /// use arc-length fraction in `[0.0, 1.0]`. A piece crossing the seam of a closed curve continues
+    /// past `1.0`; `t_start > t_end` means the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
 /// A region the sketch closes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SketchProfile {
@@ -2145,6 +2495,10 @@ pub struct SketchProfile {
     pub curves: Vec<String>,
     /// The curves of each hole's loop.
     pub holes: Vec<Vec<String>>,
+    /// The trimmed boundary pieces of its outer loop, in counter-clockwise loop order.
+    pub outer_pieces: Vec<ProfilePiece>,
+    /// The trimmed boundary pieces of each hole's loop, in clockwise loop order (aligned with `holes`).
+    pub hole_pieces: Vec<Vec<ProfilePiece>>,
 }
 
 /// A 3D curve a sketch carries.

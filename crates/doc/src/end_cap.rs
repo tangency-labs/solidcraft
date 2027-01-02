@@ -50,6 +50,21 @@ pub fn member(doc: &Document, st: &ModelState, plane: &PlaneRef) -> Result<Membe
     let PlaneRef::Face { anchor: Some(anchor), .. } = plane else { return Err(invalid("an end cap needs a planar face picked on a frame member")) };
     let source = doc.feature(anchor.target.origin_feature).ok_or_else(|| invalid("the capped member's feature no longer exists"))?;
     if !matches!(source.kind, FeatureKind::FrameMember { .. }) {
+        if matches!(source.kind, FeatureKind::FrameTrim { .. })
+            && let Some(body) = doc.anchored_body(st, &anchor.target)
+            && let Ok((indices, _)) = doc.anchored_face_indices(st, body, &anchor.target)
+            && let Some(record) = st.frame_members.iter().find(|r| r.body == body.name)
+            && record.fitted.iter().flatten().any(|fit| {
+                let planes = fit.exposed_planes(&body.body);
+                planes.len() > 1
+                    && indices
+                        .iter()
+                        .filter_map(|&i| body.body.planar_face(i))
+                        .any(|face| planes.iter().any(|p| p.matches_oriented_face(face.origin, face.normal(), 1.0 - 1e-12, 1e-6)))
+            })
+        {
+            return Err(invalid("an end cap needs a full square end, and this face is only part of a fitted end"));
+        }
         return Err(invalid("the face is not on a frame member"));
     }
     let line = crate::frame::member_of_body(doc, st, source, &anchor.target.body)?
@@ -76,6 +91,32 @@ pub fn member_axes(doc: &Document, st: &ModelState, source: &crate::Feature, lin
 pub fn member_pivot(doc: &Document, st: &ModelState, member: &Member) -> Result<cad_values::Vec3> {
     let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
     crate::eval::frame_member::member_pivot(doc, &doc.evaluation_values(), source, st, &member.line)
+}
+
+/// How far `member` stands from where its Frame Member laid it, along its profile's x and y before its turn (mm),
+/// once it is turned to `angle` (radians) and moved from where it is now until its outside just touches `lines`
+/// (each a point on it and its direction, in the member's component's frame as [`member_axis`] is): one line or two,
+/// seen along the member, each touched from the side the member's centre is on.
+pub fn member_touching(
+    doc: &Document,
+    st: &ModelState,
+    member: &Member,
+    angle: f64,
+    lines: &[(cad_values::Vec3, cad_values::Vec3)],
+) -> Result<[f64; 2]> {
+    let source = doc.feature(member.feature.0).ok_or_else(|| invalid("the member's feature no longer exists"))?;
+    let vals = doc.evaluation_values();
+    let (plane, regions, centre) = crate::eval::frame_member::member_stand(doc, &vals, source, st, &member.line)?;
+    let now = crate::frame::member_moves(doc, &vals, member.feature).remove(&member.line).map_or([0.0; 2], |(_, now)| now);
+    // The Frame Member's own turn for the line adds to the step's.
+    let own = match &source.kind {
+        crate::FeatureKind::FrameMember { turns, .. } => turns.get(&member.line).copied().unwrap_or(0.0).to_radians(),
+        _ => 0.0,
+    };
+    let outline: Vec<_> = regions.into_iter().flat_map(|r| r.outer.segs).collect();
+    let seen: Vec<_> = lines.iter().map(|(p, d)| (plane.to_local(*p), plane.to_local(*p + *d))).collect();
+    let by = solidcraft_feature_frames::touch::touch_move(&outline, centre, own + angle, &seen).map_err(|e| invalid(e.to_string()))?;
+    Ok([now[0] + by.x, now[1] + by.y])
 }
 
 /// A point inside planar face `index` of `body`, decided on the face by the kernel: its first

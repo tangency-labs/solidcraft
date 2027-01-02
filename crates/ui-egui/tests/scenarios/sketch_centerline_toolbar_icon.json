@@ -17,8 +17,20 @@
   {"click": {"sketch": [30, 20]}},
   {"key": "Escape"},
   {"expect": {"query": {"command": "sketch.inspect", "path": ["profiles", 0, "area_mm2"], "value": 600}}},
-  {"start": "sketch.centerline"},
-  {"click": {"sketch": [15, 0]}},
+  {"note": "A line across the rectangle cuts it in two; as a centerline it no longer does."},
+  {"start": "sketch.line"},
+  {"click": {"sketch": [10, 0]}},
+  {"click": {"sketch": [10, 20]}},
   {"key": "Escape"},
-  {"expect": {"query": {"command": "sketch.inspect", "path": ["profiles"], "value": []}}}
+  {"key": "Escape"},
+  {"expect": {"query": {"command": "sketch.inspect", "path": ["profiles", 0, "area_mm2"], "value": 400}}},
+  {"start": "sketch.centerline"},
+  {"click": {"sketch": [10, 8]}},
+  {"key": "Escape"},
+  {"expect": {"query": {"command": "sketch.inspect", "path": ["profiles", 0, "area_mm2"], "value": 600}}},
+  {"note": "A side that becomes a centerline still closes the outline (#3905)."},
+  {"start": "sketch.centerline"},
+  {"click": {"sketch": [20, 0]}},
+  {"key": "Escape"},
+  {"expect": {"query": {"command": "sketch.inspect", "path": ["profiles", 0, "area_mm2"], "value": 600}}}
 ]

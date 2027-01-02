@@ -38,6 +38,30 @@ fn coincident_independent_primitives_keep_their_own_semantic_faces() {
     assert!(!b_names.contains(&format!("F{first}:+z")));
 }
 
+/// A revolve about a line of another sketch, copied with its component, turns about the copy's line:
+/// moving the original's line leaves the copy as it was (#36963).
+#[test]
+fn a_copied_revolve_turns_about_the_copied_sketchs_line() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Axis"}));
+    run(&mut s, "sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line":"middle"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"sketch":"Axis","curve":"middle"}}));
+    let copied = copy(&mut s, part)["component"].as_u64().unwrap();
+    // A 10 mm square whose centre is 20 mm from the axis, then 25 mm.
+    let ring = |radius: f64| 100.0 * std::f64::consts::TAU * radius;
+    near(volume(&mut s, copied), ring(20.0));
+    run(&mut s, "parameters.change", json!({"name":beside["param"],"expression":"10 mm"}));
+    near(volume(&mut s, part), ring(25.0));
+    near(volume(&mut s, copied), ring(20.0));
+}
+
 #[test]
 fn nested_definition_dag_and_histories_are_independent() {
     let mut s = Session::default();
@@ -1491,6 +1515,251 @@ fn paste_new_copies_a_revolve_that_stops_at_a_face_of_its_own_component() {
     assert!(anchor.path.last() == Some(&occurrence) || anchor.path.is_empty(), "{anchor:?}");
     near(volume(&mut s, new), want);
     near(volume(&mut s, part), want);
+}
+
+/// A Mirror across the x = 40 side of a 40 x 30 x 10 box of its component, the box picked with and
+/// without its placement (#44259). Paste New builds the copy with no failing feature, its mirror
+/// plane anchored to the copy's own box: that box made 50 long, the copy mirrors from x = 50, while
+/// the original still mirrors from x = 40.
+#[test]
+fn paste_new_copies_a_mirror_across_a_face_of_its_own_component() {
+    use solidcraft_doc::FeatureKind;
+    for placed in [false, true] {
+        let mut s = Session::default();
+        let part = component(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        let mut mirror = json!({"bodies":["Block"],"plane":{"face":[40,15,5]}});
+        if placed {
+            mirror["placements"] = json!([[s.doc.occurrence_of(part).unwrap().id]]);
+        }
+        run(&mut s, "solid.mirror", mirror);
+        near(volume(&mut s, part), 24000.0);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, part)["component"].as_u64().unwrap();
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        near(volume(&mut s, new), 24000.0);
+
+        let mirror = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Mirror { .. })).unwrap();
+        let FeatureKind::Mirror { plane, .. } = &mirror.kind else { panic!("{:?}", mirror.kind) };
+        let anchor = super::super::sketch::face::anchor(plane).unwrap();
+        assert_eq!(anchor.component, new, "{anchor:?}");
+
+        let mirrored = |s: &Session, component: u64| -> (f64, f64) {
+            let mirror = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, FeatureKind::Mirror { .. })).unwrap().id;
+            let state = s.model.state();
+            let bounds = state.bodies.iter().find(|b| b.feature == mirror).unwrap().mesh().bounds();
+            (bounds.min.x, bounds.max.x)
+        };
+        let block = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Box { .. })).unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 50}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        for (component, from, to) in [(part, 40.0, 80.0), (new, 50.0, 100.0)] {
+            let (min, max) = mirrored(&s, component);
+            near(min, from);
+            near(max, to);
+        }
+    }
+}
+
+/// A Mirror (across the block's own x = 40 side) or a Pattern of three (one copy left out), made in a
+/// component, of the 40 x 30 x 10 block of a component inside it (#44259). Each names the block by its
+/// placement: Paste New refused the copy, which still named the original's. The copy names its own
+/// block's, holds two blocks as the original does, and alone follows its block, made 50 long.
+#[test]
+fn paste_new_copies_a_mirror_or_pattern_of_a_body_of_a_component_inside() {
+    use solidcraft_doc::{FeatureKind, PatternKind, PatternMemberIdentity, PatternMemberKey};
+    for pattern in [false, true] {
+        let mut s = Session::default();
+        let sub = component(&mut s, "Sub");
+        let part = run(&mut s, "component.create", json!({"name":"Part","parent":"Sub"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "component.activate", json!({"component":sub}));
+        if pattern {
+            let mut p = json!({"bodies":["Block"],"dir1":[1,0,0],"count1":3,"spacing1":60});
+            let markers = s.pattern_markers("solid.pattern.rectangular", &p).unwrap();
+            let left_out =
+                markers.iter().find(|m| matches!(m.member.2, PatternMemberKey::Stable(PatternMemberIdentity::Body { .. }))).unwrap().member.clone();
+            p["skip_members"] = json!([left_out]);
+            run(&mut s, "solid.pattern.rectangular", p);
+        } else {
+            run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[40,15,5]}}));
+        }
+        // The placements a component's Mirror or Pattern names, a left-out copy's among them.
+        let named = |s: &Session, component: u64| -> Vec<Vec<u64>> {
+            let kinds = s.doc.features.iter().filter(|f| f.component == component).map(|f| &f.kind);
+            kinds
+                .flat_map(|kind| match kind {
+                    FeatureKind::Mirror { placements, .. } => placements.clone(),
+                    FeatureKind::Pattern { placements, pattern: PatternKind::Rectangular { skip_members, .. }, .. } => {
+                        let left_out = skip_members.iter().map(|m| match &m.2 {
+                            PatternMemberKey::Stable(PatternMemberIdentity::Body { path, .. }) => path.clone(),
+                            other => panic!("{other:?}"),
+                        });
+                        placements.iter().cloned().chain(left_out).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect()
+        };
+        let count = if pattern { 2 } else { 1 };
+        let own = vec![s.doc.occurrence_of(sub).unwrap().id, s.doc.occurrence_of(part).unwrap().id];
+        assert_eq!(named(&s, sub), vec![own.clone(); count]);
+        near(volume(&mut s, sub), 24000.0);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, sub)["component"].as_u64().unwrap();
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        let inside = s.doc.occurrences.iter().find(|o| o.parent == new).unwrap();
+        let (inside, new_part) = (inside.id, inside.component);
+        assert_ne!(new_part, part);
+        let copied = vec![s.doc.occurrence_of(new).unwrap().id, inside];
+        assert_eq!(named(&s, new), vec![copied; count]);
+        assert_eq!(named(&s, sub), vec![own; count]);
+        near(volume(&mut s, new), 24000.0);
+
+        let block = s.doc.features.iter().find(|f| f.component == new_part && matches!(f.kind, FeatureKind::Box { .. })).unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 50}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        near(volume(&mut s, new), 30000.0);
+        near(volume(&mut s, sub), 24000.0);
+        // Mirrored across the copy's own side, now at x = 50.
+        if let Some(mirror) = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Mirror { .. })) {
+            let state = s.model.state();
+            let bounds = state.bodies.iter().find(|b| b.feature == mirror.id).unwrap().mesh().bounds();
+            near(bounds.min.x, 50.0);
+            near(bounds.max.x, 100.0);
+        }
+    }
+}
+
+/// A pattern that leaves out a copy of the block of a component inside it, and doesn't pick that block
+/// itself (#44259): it copies the row of blocks and pins another pattern makes, or it no longer picks the
+/// block. Paste New names the left-out copy by the copy's own block. The first was refused: the copy
+/// had one block too many. In the second the left-out copy is still left out once the copy's pattern picks
+/// its block again. Three blocks of 12,000 and four pins of 1,000, or one block and two pins.
+#[test]
+fn paste_new_takes_left_out_copies_along_where_the_pattern_does_not_pick_their_body() {
+    use solidcraft_doc::{FeatureKind, PatternKind, PatternMemberIdentity, PatternMemberKey};
+    for (of_a_pattern, total) in [(true, 40000.0), (false, 14000.0)] {
+        let mut s = Session::default();
+        let sub = component(&mut s, "Sub");
+        let part = run(&mut s, "component.create", json!({"name":"Part","parent":"Sub"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":30,"height":10,"body_name":"Block"}));
+        run(&mut s, "solid.box", json!({"corner":[0,0,20],"length":10,"width":10,"height":10,"body_name":"Pin","operation":"new"}));
+        run(&mut s, "component.activate", json!({"component":sub}));
+        let own = vec![s.doc.occurrence_of(sub).unwrap().id, s.doc.occurrence_of(part).unwrap().id];
+        let mut row = json!({"bodies":["Block","Pin"],"dir1":[1,0,0],"count1":2,"spacing1":60,"name":"Row"});
+        if of_a_pattern {
+            run(&mut s, "solid.pattern.rectangular", row);
+            let rows = json!({"features":["Row"],"dir1":[0,1,0],"count1":2,"spacing1":50,"skip_members":[[2,"Row",0]]});
+            run(&mut s, "solid.pattern.rectangular", rows);
+        } else {
+            let markers = s.pattern_markers("solid.pattern.rectangular", &row).unwrap();
+            let of_block =
+                |key: &PatternMemberKey| matches!(key, PatternMemberKey::Stable(PatternMemberIdentity::Body { body, .. }) if body.0 == "Block");
+            row["skip_members"] = json!([markers.iter().find(|m| of_block(&m.member.2)).unwrap().member]);
+            let id = run(&mut s, "solid.pattern.rectangular", row)["feature"].as_u64().unwrap();
+            run(&mut s, "timeline.edit", json!({"feature":id,"set":{"bodies":["Pin"],"placements":[own]}}));
+        }
+        let left_out = |s: &Session, component: u64| -> Vec<Vec<u64>> {
+            let kinds = s.doc.features.iter().filter(|f| f.component == component).map(|f| &f.kind);
+            kinds
+                .flat_map(|kind| match kind {
+                    FeatureKind::Pattern { pattern: PatternKind::Rectangular { skip_members, .. }, .. } => skip_members.as_slice(),
+                    _ => &[],
+                })
+                .map(|member| match &member.2 {
+                    PatternMemberKey::Stable(PatternMemberIdentity::Body { path, .. }) => path.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(left_out(&s, sub), std::slice::from_ref(&own));
+        near(volume(&mut s, sub), total);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let new = copy(&mut s, sub)["component"].as_u64().unwrap();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let inside = s.doc.occurrences.iter().find(|o| o.parent == new).unwrap();
+        let (new_part, copied) = (inside.component, vec![s.doc.occurrence_of(new).unwrap().id, inside.id]);
+        assert_eq!(left_out(&s, new), std::slice::from_ref(&copied));
+        assert_eq!(left_out(&s, sub), [own]);
+        near(volume(&mut s, new), total);
+        if of_a_pattern {
+            continue;
+        }
+        let state = s.model.state();
+        let boxes = s.doc.features.iter().filter(|f| f.component == new_part && matches!(f.kind, FeatureKind::Box { .. }));
+        let bodies: Vec<String> = boxes.map(|f| state.bodies.iter().find(|b| b.feature == f.id).unwrap().name.clone()).collect();
+        let pattern = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, FeatureKind::Pattern { .. })).unwrap().id;
+        assert_eq!(bodies.len(), 2);
+        run(&mut s, "timeline.edit", json!({"feature":pattern,"set":{"bodies":bodies,"placements":[copied, copied]}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // The second pin alone: the second block is still left out.
+        assert_eq!(s.model.state().bodies.iter().filter(|b| b.feature == pattern).count(), 1);
+        near(volume(&mut s, new), total);
+    }
+}
+
+/// A Mirror across a face of `Jig`, a box outside the component (#44259). Paste New builds the copy and
+/// says it still uses that face, as for a sketch on one. Into another design it is refused by the jig's
+/// name, also where a box of that name was made the same way: the copy would follow that one.
+#[test]
+fn a_copied_mirror_across_a_face_outside_its_component_reports_it() {
+    let jig = |s: &mut Session| run(s, "solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"Jig"}));
+    let mut s = Session::default();
+    jig(&mut s);
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.mirror", json!({"bodies":["Block"],"plane":{"face":[20,5,5]}}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+
+    let mut target =
+        Session { foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occ]]).unwrap())), ..Session::default() };
+    jig(&mut target);
+    let before = target.doc.to_json();
+    let error = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("exact face attachment to Jig"), "{error}");
+    assert_eq!(target.doc.to_json(), before);
+
+    let copied = copy(&mut s, part);
+    assert!(
+        copied["notices"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("retains external exact face attachment to Jig")),
+        "{copied}"
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), 2000.0);
+}
+
+/// A Form Revolve of a cube's upright edge about another of its upright edges, in the cube's
+/// component: Paste New builds the copy with no failing feature, and its profile edge and its
+/// axis name the copy's cube's edges.
+#[test]
+fn paste_new_copies_a_form_revolve_about_an_edge_of_its_own_component() {
+    use solidcraft_doc::{AxisRef, FeatureKind, construct::GeoRef, forms::PipeSource};
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Support"}));
+    let mesh = s.model.state().body("Support").unwrap().mesh();
+    let on = |p: &solidcraft_kernel::api::Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+    let profile = mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap();
+    run(&mut s, "form.revolve", json!({"body":"Support","edges":[profile],"axis":{"edge":[0,0,10]},"segments":2}));
+    run(&mut s, "form.prototype.commit", json!({"name":"Sleeve","tolerance":0.01}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    let copied = |of: fn(&FeatureKind) -> bool| s.doc.features.iter().find(|f| f.component == new && of(&f.kind)).unwrap();
+    let cube = copied(|kind| matches!(kind, FeatureKind::Box { .. })).id;
+    let FeatureKind::Form { definition, .. } = &copied(|kind| matches!(kind, FeatureKind::Form { .. })).kind else { panic!("the copy has no Form") };
+    let pipe = definition.pipe.as_ref().unwrap();
+    let Some(AxisRef::Model { geo: GeoRef::Edge { name: Some(axis), .. } }) = pipe.axis() else { panic!("{:?}", pipe.axis()) };
+    assert_eq!(axis, &format!("F{cube}:-x|F{cube}:-y"));
+    let PipeSource::Edges { edges, .. } = &pipe.source else { panic!("{:?}", pipe.source) };
+    assert_eq!(edges[0].name, format!("F{cube}:+x|F{cube}:-y"));
 }
 
 fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {
@@ -3039,6 +3308,73 @@ fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
     assert_eq!(s.doc.plane_extents.get(&copied_plane), Some(&[0.0, 0.0, 9.0, 9.0]), "a plane dragged to a size keeps it");
 }
 
+/// An assembly with a part in it (a box and a sketch), nothing active: the assembly, its placement,
+/// the part, and the part's placement in it.
+fn assembly_with_a_part(s: &mut Session) -> [u64; 4] {
+    let made = run(s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    let part = run(s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    run(s, "sketch.create", json!({"name": "Outline", "plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [-12, -8], "p1": [12, 8]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "component.activate", json!({"component": 0}));
+    let id = |v: &Value, key: &str| v[key].as_u64().unwrap();
+    [id(&made, "component"), id(&made, "occurrence"), id(&part, "component"), id(&part, "occurrence")]
+}
+
+/// #37526: a part, or a folder, hidden inside an assembly is hidden in its Paste New copy, and
+/// showing it in the copy leaves the source's hidden.
+#[test]
+fn a_copy_of_an_assembly_hides_the_parts_and_folders_the_original_hides() {
+    let mut s = Session::default();
+    let [assembly, placed, _, inner] = assembly_with_a_part(&mut s);
+    let paste = |s: &mut Session| {
+        let made = run(s, "component.paste_new", json!({"component": assembly, "occurrence": placed, "translate": [40, 0, 0]}));
+        let (component, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        vec![occurrence, s.doc.occurrences.iter().find(|o| o.parent == component).unwrap().id]
+    };
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": false}));
+    let copy = paste(&mut s);
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner], copy.clone()]);
+    assert!(!s.occurrence_visible(&copy) && s.occurrence_visible(&copy[..1]));
+    run(&mut s, "browser.visibility", json!({"paths": [copy], "visible": true}));
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner]], "the original's part stays hidden");
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": true}));
+
+    // Its folders: the part's own, and the assembly's.
+    let (part_key, own_key) = (format!("o:{placed}/{inner}/sketches"), format!("o:{placed}/bodies"));
+    run(&mut s, "browser.visibility", json!({"tree_folders": [part_key.clone(), own_key.clone()], "visible": false}));
+    let copy = paste(&mut s);
+    let copied = [format!("o:{}/{}/sketches", copy[0], copy[1]), format!("o:{}/bodies", copy[0])];
+    assert_eq!(s.visibility.hidden_folders, [part_key, own_key, copied[0].clone(), copied[1].clone()]);
+    assert!(s.visibility.hidden_occurrences.is_empty() && s.occurrence_visible(&copy));
+
+    // The assembly hidden whole: its copy shows, as before.
+    run(&mut s, "browser.visibility", json!({"paths": [[placed]], "visible": false}));
+    let copy = paste(&mut s);
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed]]);
+    assert!(s.occurrence_visible(&copy[..1]));
+}
+
+/// Another placement of the same component (`occurrence.copy`) hides the parts, folders and browser
+/// groups the original hides.
+#[test]
+fn another_placement_hides_the_parts_folders_and_groups_the_original_hides() {
+    let mut s = Session::default();
+    let [_, placed, part, inner] = assembly_with_a_part(&mut s);
+    let group = run(&mut s, "browser.group", json!({"component": part, "folder": "bodies", "items": ["Block"]}))["group"].as_u64().unwrap();
+    let (group_key, folder_key) = (format!("o:{placed}/{inner}/g{group}"), format!("o:{placed}/{inner}/sketches"));
+    run(&mut s, "browser.visibility", json!({"tree_folders": [group_key.clone(), folder_key.clone()], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"paths": [[placed, inner]], "visible": false}));
+    let before = s.visibility.clone();
+    let made = run(&mut s, "occurrence.copy", json!({"occurrence": placed, "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+    assert_eq!(s.visibility.hidden_occurrences, [vec![placed, inner], vec![made, inner]]);
+    let copied = [format!("o:{made}/{inner}/g{group}"), format!("o:{made}/{inner}/sketches")];
+    assert_eq!(s.visibility.hidden_folders, [group_key, folder_key, copied[0].clone(), copied[1].clone()]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.visibility, before, "undone with the copy");
+}
+
 #[test]
 fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
     let mut s = Session::default();
@@ -3087,6 +3423,55 @@ fn a_pasted_materials_numbered_name_is_one_a_material_library_carries() {
     let path = std::env::temp_dir().join(format!("solidcraft-pasted-material-{}.json", std::process::id()));
     run(&mut target, "library.export", json!({"path":path,"overwrite":true}));
     let _ = std::fs::remove_file(path);
+}
+
+/// A copy that is its original's own shape is not measured against it (#35940).
+#[test]
+fn a_pasted_component_equals_the_original_and_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, part), 8.0);
+    near(volume(&mut s, new), 8.0);
+}
+
+/// A body held with an offset, as the parts of an imported assembly are: its copy has the same
+/// offset, so it is not measured either (#35940).
+#[test]
+fn a_copied_body_with_the_same_offset_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    let offset = solidcraft_doc::rigid(cad_values::Vec3::new(7.0, -3.0, 11.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.5);
+    s.doc_mut().body_offsets.insert("Cube".into(), offset);
+    s.refresh();
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    let state = s.model.state();
+    let copied = state.bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap();
+    assert_eq!(s.doc.model_body_offset(copied), Some(&offset));
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, new), 8.0);
+}
+
+/// What still has to be measured: another shape, and the same shape somewhere else.
+#[test]
+fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
+    let mut s = Session::default();
+    box2(&mut s);
+    run(&mut s, "solid.box", json!({"length":3,"width":2,"height":2,"operation":"new_body","body_name":"Longer"}));
+    let state = s.model.state();
+    let (cube, longer) = (&state.body("Cube").unwrap().body, &state.body("Longer").unwrap().body);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 5.0;
+    assert!(super::copied_exactly(cube, None, cube, Some(&solidcraft_doc::IDENTITY)));
+    assert!(!super::copied_exactly(cube, None, longer, None));
+    assert!(!super::copied_exactly(cube, None, cube, Some(&moved)));
 }
 
 /// #35940, #27695: an imported solid that needs repair, held by a component that did not import
@@ -3156,6 +3541,89 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let component = target.doc.model_body_component(&pasted);
     check(&mut target, component);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `n` boxes of side 10 in a row, 20 apart, in component `component`, evaluated once.
+fn row_of_boxes(s: &mut Session, component: u64, prefix: &str, n: usize) {
+    for i in 0..n {
+        let kind = serde_json::from_value(serde_json::json!({
+            "type": "box", "corner": [20 * i, 0, 0], "length": "10", "width": "10", "height": "10", "operation": "new_body"
+        }))
+        .unwrap();
+        let name = format!("{prefix}{i}");
+        let id = s.doc_mut().add_feature(kind, Some(&name)).unwrap();
+        let feature = s.doc_mut().feature_mut(id).unwrap();
+        feature.component = component;
+        feature.body_names = vec![name];
+    }
+    s.refresh();
+}
+
+fn feature_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// #38339: Paste New of a component of many features. The faces of a body with 400 features or more
+/// before it were named by their numbers, so the copy of a fillet that comes that late lost its
+/// edge, which was picked on the original under a name from its history: "the reference
+/// `F404:-x|F404:-y` no longer exists as it was picked". The copy has the original's round, and the
+/// edge it is on is named in it as in the original.
+#[test]
+fn paste_new_of_many_features_keeps_a_fillet_on_the_last_ones() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    row_of_boxes(&mut s, part, "B", 203);
+    run(&mut s, "solid.fillet", json!({"edges":[[4040,0,5]],"radius":3,"body":"B202","name":"Round"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,50,0]}))["component"].as_u64().unwrap();
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    // A round of radius 3 takes (1 - π/4) 3² of the edge's cross-section, over its 10 mm.
+    let volumes = [part, copied].map(|id| volume(&mut s, id));
+    near(volumes[0], 203_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 90.0);
+    near(volumes[1], volumes[0]);
+    let round = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).unwrap();
+    let cube = s.doc.features.iter().rfind(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    assert_eq!((round.component, round.edge_names.clone()), (copied, vec![format!("F{0}:-x|F{0}:-y", cube.id)]));
+}
+
+/// Two parts made after 400 features and joined on their faces, as a design saved before #38339
+/// holds them: the faces by their numbers. The joint finds them in the design opened now, and once
+/// features before the parts are deleted (#26838), as does a joint picked now.
+#[test]
+fn a_joint_picked_by_number_past_400_features_finds_its_faces() {
+    let mut s = Session::default();
+    row_of_boxes(&mut s, 0, "B", 400);
+    for (name, x) in [("Lid", 0), ("Base", 100)] {
+        component(&mut s, name);
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,100,0],"body_name":format!("{name}B")}));
+        run(&mut s, "component.activate", json!({"component":0}));
+    }
+    run(&mut s, "joint.create", json!({"type":"rigid","a":{"occurrence":"Lid","face":[5,105,10]},"b":{"occurrence":"Base","face":[105,105,10]}}));
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let number = |body: &str| {
+        let state = s.model.state();
+        let b = state.body(body).unwrap();
+        let top = solidcraft_doc::naming::face_names(b).iter().position(|n| n.ends_with(":+z")).unwrap();
+        format!("{body}:face:{top}")
+    };
+    let (lid, base) = (number("LidB"), number("BaseB"));
+    let joint = &mut saved["assembly"]["joints"][0];
+    for (end, face) in [("a", &lid), ("b", &base)] {
+        let name = &mut joint[end]["snap"]["face"];
+        assert!(name.as_str().is_some_and(|n| n.starts_with('F') && n.ends_with(":+z")), "{name}");
+        *name = serde_json::json!(face);
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    for s in [&mut s, &mut old] {
+        for deleted in [0, 10] {
+            for i in 0..deleted {
+                run(s, "timeline.delete", json!({"feature":format!("B{i}")}));
+            }
+            let solved = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+            assert!(feature_errors(s).is_empty(), "{:?}", feature_errors(s));
+            assert!(solved.errors.is_empty() && solved.conflicts.is_empty(), "{deleted} deleted: {:?}", solved.errors);
+        }
+    }
 }
 
 #[test]
@@ -3256,4 +3724,414 @@ fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
     assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
     assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The copies a pattern of parts placed inside the pasted component are its copies in the paste
+/// too: they were placed twice, and shown though the pattern is suppressed.
+#[test]
+fn a_pasted_component_pattern_keeps_the_copies_it_placed() {
+    // Three cubes of 8 mm³, or the first alone when the pattern is suppressed.
+    for (suppressed, each) in [(false, 24.0), (true, 8.0)] {
+        let mut s = Session::default();
+        let rig = component(&mut s, "Rig");
+        component(&mut s, "Part");
+        box2(&mut s);
+        run(&mut s, "component.activate", json!({"component": rig}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "name": "Pat"}));
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": "Pat", "suppressed": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let pasted = copy(&mut s, rig)["component"].as_u64().unwrap();
+        near(volume(&mut s, rig), each);
+        near(volume(&mut s, pasted), each);
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.parent == pasted).count(), 3, "suppressed {suppressed}");
+    }
+}
+
+/// A pattern made in a Unit of a Pin and a Nut, 3 along X, 30 apart, where the Pin's first placement
+/// is outside the Unit and the Unit has one of its own: the pattern copies the Pin from that first
+/// placement, so the Pin's copies stand outside the Unit, and the Nut's in it. A joint holds the
+/// Nut to its first copy. Paste New of the Unit copies the Nut's copies and not the Pin's, which the
+/// copied pattern places again (#45064). With a copy left out, the copied pattern's list was
+/// emptied, and the pattern placed the Nut's copies a second time beside the copied ones. The list
+/// now keeps a place for each copy of the Pin it has none of: it is read in one block for each part,
+/// and without those places the Nut's first copy would fall in the Pin's block and be removed with
+/// its joint. The copy has its joint, and its Nut's copies once each where the original's are, moved
+/// 100 along Y: the box spans (20, 5, 0) to (24, 9, 2), centred at (22 + 30 k, 107, 1).
+#[test]
+fn paste_new_keeps_a_patterns_copies_in_place_where_some_are_outside_the_copy() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Pin","activate":true,"grounded":false}));
+    run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":[10,10,0],"operation":"new","body_name":"Pin body"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Unit","activate":true,"grounded":false}));
+    let nut = run(&mut s, "component.create", json!({"name":"Nut","parent":"Unit","activate":true,"grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":2,"corner":[20,5,0],"operation":"new","body_name":"Nut body"}));
+    run(&mut s, "component.activate", json!({"component":"Unit"}));
+    run(&mut s, "occurrence.copy", json!({"component":"Pin","parent":"Unit","translate":[0,40,0]}));
+    let row = run(&mut s, "solid.pattern.rectangular", json!({"components":["Pin","Nut"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
+    let copies: Vec<u64> = row["occurrences"].as_array().unwrap().iter().map(|o| o.as_u64().unwrap()).collect();
+    assert_eq!(copies.len(), 4, "{row}");
+    run(&mut s, "joint.as_built", json!({"type":"rigid","a":nut,"b":copies[2],"name":"Hold"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.paste_new", json!({"component":"Unit","translate":[0,100,0]}));
+
+    let bom = run(&mut s, "assembly.bom", json!({}));
+    let counts: Vec<(&str, u64)> =
+        bom["rows"].as_array().unwrap().iter().map(|r| (r["definition"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
+    assert_eq!(counts, [("Nut", 3), ("Nut (2)", 3), ("Pin", 4), ("Pin (2)", 3)]);
+    let joints = &s.doc.assembly.joints;
+    assert_eq!(joints.iter().map(|j| j.name.as_str()).collect::<Vec<_>>(), ["Hold", "Hold (2)"]);
+    for j in joints {
+        assert!(
+            j.a.occurrences().chain(j.b.occurrences()).all(|o| s.doc.occurrences.iter().any(|x| x.id == o)),
+            "{} holds a placement that is gone",
+            j.name
+        );
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let mut nuts: Vec<[f64; 3]> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["name"].as_str().unwrap().starts_with("Nut body (2)"))
+        .map(|b| [0_usize, 1, 2].map(|i| b["center_of_mass"][i].as_f64().unwrap()))
+        .collect();
+    nuts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(nuts.len(), 3, "{nuts:?}");
+    for (c, x) in nuts.iter().zip([22.0, 52.0, 82.0]) {
+        assert!((c[0] - x).abs() < 1e-6 && (c[1] - 107.0).abs() < 1e-6 && (c[2] - 1.0).abs() < 1e-6, "{nuts:?}");
+    }
+}
+
+/// Counts what a paste says of its checks.
+#[derive(Default)]
+struct Told(std::sync::Mutex<Vec<(usize, usize)>>, std::sync::atomic::AtomicBool);
+
+impl solidcraft_kernel::watch::Watch for Told {
+    fn cancelled(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn progress(&self, stage: &'static str, done: usize, total: usize) {
+        if stage == "checking" {
+            self.0.lock().unwrap().push((done, total));
+        }
+    }
+}
+
+/// The copied bodies are checked on several threads (#35940): each is still measured against its
+/// own original, the first that differs is named, whoever watches is told how many are done, never fewer than before, and
+/// a cancelled paste measures nothing more.
+#[test]
+fn copied_bodies_are_checked_together_and_the_one_that_differs_is_named() {
+    let blocks = |sizes: [f64; 5]| {
+        let mut s = Session::default();
+        for (i, size) in sizes.into_iter().enumerate() {
+            let at = 20.0 * i as f64;
+            run(&mut s, "solid.box", json!({"corner":[at, 0, 0], "length": size, "width": 5, "height": 7, "body_name": format!("Block {i}")}));
+            // A round hole, so that nothing but measuring shows the two alike.
+            run(&mut s, "solid.cylinder", json!({"base":[at + 1.5, 2, -1], "axis":[0, 0, 1], "radius": 1, "height": 9, "operation": "cut"}));
+        }
+        s
+    };
+    let (source, same, other) = (blocks([4.0; 5]), blocks([4.0; 5]), blocks([4.0, 4.0, 4.0, 4.5, 4.75]));
+    let check = |design: &Session, told: &std::sync::Arc<Told>| {
+        let (a, b) = (source.model.state(), design.model.state());
+        let pairs: Vec<_> = a.bodies.iter().zip(&b.bodies).collect();
+        assert_eq!(pairs.len(), 5);
+        super::MEASURED.set(0);
+        solidcraft_kernel::watch::watching(told.clone(), || super::check_copies(&source.doc, &design.doc, &pairs))
+    };
+    let told = std::sync::Arc::new(Told::default());
+    check(&same, &told).unwrap();
+    let said = told.0.lock().unwrap().clone();
+    assert_eq!(said, [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5), (5, 5)]);
+    let error = check(&other, &told).unwrap_err().to_string();
+    assert!(error.contains("copy geometry differs for body Block 3"), "{error}");
+    let stopped = std::sync::Arc::new(Told::default());
+    stopped.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(check(&other, &stopped).unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(*stopped.0.lock().unwrap(), [(0, 5)], "nothing is checked after a cancel");
+}
+
+/// The counterbore diameters `inspect.holes` measures in `s`, to 1 µm, smallest first.
+fn counterbores(s: &mut Session) -> Vec<f64> {
+    let r = run(s, "inspect.holes", json!({}));
+    let mut d: Vec<f64> = r["holes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .filter_map(|h| h["counterbore"]["diameter"].as_f64())
+        .map(|d| (d * 1e3).round() / 1e3)
+        .collect();
+    d.sort_by(f64::total_cmp);
+    d
+}
+
+/// #36051: a counterbore a screw head sized grows by the hole's allowance while its diameter is the
+/// text the head gave, and that text goes along wherever the design is written anew: a part pasted
+/// from another design whose `gap` takes the name `gap_2` beside the target's own, and one from an
+/// inch design, whose bare lengths are inches (0.02 in gap, 0.008 in allowance). ISO 4762 M3: dk
+/// 5.5 mm; 5.5 + 2 × 0.5 + 0.2 = 6.7 mm, and 5.5 + 2 × 0.508 + 0.2032 = 6.719 mm.
+#[test]
+fn a_head_sized_recess_pasted_from_another_design_still_grows() {
+    for (units, gap, allowance, want) in [("mm", "0.5 mm", "0.2 mm", 6.7), ("in", "0.02", "0.008", 6.719)] {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units": units}));
+        run(&mut source, "parameters.add", json!({"name": "gap", "expression": gap}));
+        let knob = component(&mut source, "Knob");
+        run(&mut source, "solid.box", json!({"length": "20 mm", "width": "20 mm", "height": "10 mm", "body_name": "KnobBox"}));
+        run(
+            &mut source,
+            "solid.hole",
+            json!({"position": ["10 mm", "10 mm", "10 mm"], "clearance": "M3", "head": "ISO 4762", "head_gap": "gap", "allowance": allowance}),
+        );
+        assert_eq!(counterbores(&mut source), [want], "{units}: in the design it was made in");
+        let occ = source.doc.occurrence_of(knob).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        run(&mut target, "parameters.add", json!({"name": "gap", "expression": "3 mm"}));
+        run(&mut target, "component.paste_from_design", json!({"translate": [0, 80, 0]}));
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{units}");
+        assert_eq!(counterbores(&mut target), [want], "{units}: pasted");
+    }
+}
+
+/// #36051: a hole whose bolt is a text parameter of its design (`screw`, M4: ISO 273 normal 4.5 mm)
+/// pasted into another design keeps the size it has there, written out: the target's own `screw`
+/// (M8, 9 mm) is none of its, and a target without one takes it too.
+#[test]
+fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
+    for target_screw in [Some("M8"), None] {
+        let mut source = Session::default();
+        run(&mut source, "parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"}));
+        let knob = component(&mut source, "Knob");
+        run(&mut source, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "KnobBox"}));
+        run(&mut source, "solid.hole", json!({"position": [10, 10, 10], "clearance": "screw", "name": "Bolted"}));
+        let occ = source.doc.occurrence_of(knob).unwrap().id;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+            ..Session::default()
+        };
+        if let Some(size) = target_screw {
+            run(&mut target, "parameters.add", json!({"name": "screw", "expression": size, "unit": "text"}));
+        }
+        run(&mut target, "component.paste_from_design", json!({"translate": [0, 80, 0]}));
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{target_screw:?}");
+        let r = run(&mut target, "inspect.holes", json!({}));
+        let d: Vec<f64> = r["holes"].as_array().unwrap().iter().map(|h| (h["diameter"].as_f64().unwrap() * 1e3).round() / 1e3).collect();
+        assert_eq!(d, [4.5], "{target_screw:?}: {r}");
+        let sizes: Vec<String> = target
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Hole { clearance: Some(c), .. } => Some(c.size.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, ["M4"], "{target_screw:?}");
+    }
+}
+
+/// The curves a sketch links to a cylinder of radius 10 mm and height 40 mm placed at x = 100 mm, as (command, what it is
+/// given, the height the curve ends at, whether it follows the cylinder's height). `Include 3D Geometry` keeps the
+/// placement by its path, the others by the name the world gives its body.
+fn curves_on(body: &str) -> [(&'static str, Value, f64, bool); 4] {
+    [
+        ("sketch.helix", json!({"face": [100, 10, 5], "turns": 3, "body": body}), 40.0, true),
+        ("sketch.isoparametric_curve", json!({"face": [100, 10, 5], "direction": "v", "body": body}), 40.0, true),
+        (
+            "surface.offset_curve",
+            json!({"face": [100, 10, 5], "body": body, "from": {"edge": [110, 0, 40], "body": body}, "distance": 5}),
+            35.0,
+            false,
+        ),
+        ("sketch.include_3d", json!({"refs": [{"edge": [110, 0, 40], "body": body}]}), 40.0, true),
+    ]
+}
+
+/// `Asm` with two placements of `Part`, a cylinder, the second 100 mm along X: `Asm`, its placement and the second.
+fn assembly_of_two_bars(s: &mut Session) -> (u64, u64, u64) {
+    let asm = component(s, "Asm");
+    component(s, "Part");
+    run(s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 0], "name": "Bar"}));
+    run(s, "component.activate", json!({"component": asm}));
+    let second = run(s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(asm).unwrap().id;
+    (asm, placed, second)
+}
+
+/// A 3D sketch in `Asm` with one linked curve.
+fn draw_in_assembly(s: &mut Session, asm: u64, (command, given, ..): &(&str, Value, f64, bool)) {
+    run(s, "component.activate", json!({"component": asm}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, command, given.clone());
+    run(s, "sketch.finish", json!({}));
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+/// How high the linked curves of the only sketch in `component` end. They all have their source.
+fn curves_end_at(s: &mut Session, component: u64) -> f64 {
+    let id = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let r = run(s, "sketch.inspect", json!({"sketch": id}));
+    assert!(r["links"].as_array().unwrap().iter().all(|link| link["lost"] != json!(true)), "{r}");
+    assert_eq!(s.model.results.iter().find(|r| r.id == id).unwrap().warning, None);
+    let ends = r["wires"].as_array().unwrap().iter().flat_map(|w| [w["start"][2].as_f64().unwrap(), w["end"][2].as_f64().unwrap()]);
+    ends.fold(f64::NEG_INFINITY, f64::max)
+}
+
+fn set_bar_height(s: &mut Session, bar: &str, height: f64) {
+    run(s, "timeline.redefine", json!({"feature": bar, "command": "solid.cylinder", "params": {"radius": 10, "height": height, "base": [0, 0, 0]}}));
+}
+
+/// #45516: a curve linked to a further placement of a part in the copied assembly is linked to the same placement in
+/// the copy: it follows the copy's part and not the original's. The copy lost it before.
+#[test]
+fn paste_new_takes_a_curve_on_a_further_placement_along() {
+    for case in curves_on("Body1 (Asm:1/Part:2)") {
+        let mut s = Session::default();
+        let (asm, _, second) = assembly_of_two_bars(&mut s);
+        draw_in_assembly(&mut s, asm, &case);
+        let (command, _, end, follows) = case;
+        let r = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 100, 0]}));
+        assert_eq!(r["notices"], json!([]), "{command}");
+        let copy = r["component"].as_u64().unwrap();
+        near(curves_end_at(&mut s, copy), end);
+        if !follows {
+            continue;
+        }
+        set_bar_height(&mut s, "Bar", 60.0);
+        near(curves_end_at(&mut s, asm), 60.0);
+        near(curves_end_at(&mut s, copy), 40.0);
+        set_bar_height(&mut s, "Bar (2)", 50.0);
+        near(curves_end_at(&mut s, asm), 60.0);
+        near(curves_end_at(&mut s, copy), 50.0);
+        // A projection goes with the placement it was made on.
+        if command == "sketch.include_3d" {
+            let copied_second = s.doc.occurrences.iter().filter(|o| o.parent == copy).nth(1).unwrap().id;
+            run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 0, 7]}));
+            near(curves_end_at(&mut s, asm), 67.0);
+            near(curves_end_at(&mut s, copy), 50.0);
+            run(&mut s, "occurrence.move", json!({"occurrence": copied_second, "translate": [0, 0, 5]}));
+            near(curves_end_at(&mut s, asm), 67.0);
+            near(curves_end_at(&mut s, copy), 55.0);
+        }
+    }
+}
+
+/// #45516: such an assembly is pasted into another design, also where one with the same names is there already. It was
+/// refused, or its curve was lost.
+#[test]
+fn a_curve_on_a_further_placement_is_pasted_into_another_design() {
+    for case in curves_on("Body1 (Asm:1/Part:2)") {
+        let mut source = Session::default();
+        let (asm, placed, _) = assembly_of_two_bars(&mut source);
+        draw_in_assembly(&mut source, asm, &case);
+        let (command, _, end, follows) = case;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![placed]]).unwrap())),
+            ..Session::default()
+        };
+        let mut pasted = Vec::new();
+        for _ in 0..2 {
+            let r = run(&mut target, "component.paste_from_design", json!({}));
+            let root = r["paths"][0][0].as_u64().unwrap();
+            pasted.push(target.doc.occurrences.iter().find(|o| o.id == root).unwrap().component);
+        }
+        for copy in &pasted {
+            near(curves_end_at(&mut target, *copy), end);
+        }
+        if follows {
+            set_bar_height(&mut target, "Bar (2)", 60.0);
+            near(curves_end_at(&mut target, pasted[0]), 40.0);
+            near(curves_end_at(&mut target, pasted[1]), 60.0);
+        }
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{command}");
+    }
+}
+
+/// The assembly inside a component that is placed twice, copied from the second of those: the copy's curve is on its
+/// own second part, where its sketch is read.
+#[test]
+fn a_curve_on_a_further_placement_is_copied_in_its_parents_second_placement() {
+    for case in curves_on("Body1 (Parent:1/Asm:1/Part:2)") {
+        let mut s = Session::default();
+        let parent = component(&mut s, "Parent");
+        let (asm, placed, _) = assembly_of_two_bars(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let second =
+            run(&mut s, "occurrence.copy", json!({"component": parent, "parent": 0, "translate": [0, 200, 0]}))["occurrence"].as_u64().unwrap();
+        draw_in_assembly(&mut s, asm, &case);
+        let (command, _, end, follows) = case;
+        let r =
+            run(&mut s, "component.paste_new", json!({"component": asm, "occurrence": placed, "path": [second, placed], "translate": [0, 100, 0]}));
+        assert_eq!(r["notices"], json!([]), "{command}");
+        let copy = r["component"].as_u64().unwrap();
+        // A projection keeps its placements by their paths: they go through the parent's second one, as the copy does.
+        if command == "sketch.include_3d" {
+            let root = r["occurrence"].as_u64().unwrap();
+            let bar = s.doc.occurrences.iter().filter(|o| o.parent == copy).nth(1).unwrap().id;
+            let sketch = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } if f.component == copy => Some(sketch),
+                _ => None,
+            });
+            let placement = sketch.unwrap().links[0].placement.as_ref().unwrap();
+            assert_eq!((&placement.source, &placement.author), (&vec![second, root, bar], &vec![second, root]));
+        }
+        near(curves_end_at(&mut s, copy), end);
+        if follows {
+            set_bar_height(&mut s, "Bar (2)", 50.0);
+            near(curves_end_at(&mut s, asm), 40.0);
+            near(curves_end_at(&mut s, copy), 50.0);
+        }
+    }
+}
+
+/// A curve on a placement that isn't in the copied one stays with the original, which Paste New says and Paste from
+/// Another Design refuses: the part placed beside the assembly, and the part in the assembly's second placement.
+#[test]
+fn a_curve_on_a_placement_outside_the_copy_stays_outside() {
+    for (placed_too, body, face) in [("Part", "Body1 (Part:3)", [0, -90, 5]), ("Asm", "Body1 (Asm:2/Part:1)", [0, -90, 5])] {
+        let mut s = Session::default();
+        let (asm, placed, _) = assembly_of_two_bars(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": placed_too, "parent": 0, "translate": [0, -100, 0]}));
+        draw_in_assembly(&mut s, asm, &("sketch.helix", json!({"face": face, "turns": 3, "body": body}), 40.0, true));
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap())),
+            ..Session::default()
+        };
+        let refused = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains(&format!("Lines uses linked body {body}")), "{refused}");
+        let r = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
+        assert_eq!(r["notices"], json!([format!("Lines retains external linked body {body}")]));
+    }
+}
+
+/// A disc extruded from the rim of the second part, projected. With that part moved but not captured, the original's
+/// disc still stands where the part was, and the copy is made with the disc there as well. Once the move is captured the
+/// disc goes along, and so does the copy's: that paste was refused, as the copy's disc stayed behind.
+#[test]
+fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
+    for (capture, moved) in [(false, 0.0), (true, 50.0)] {
+        let mut s = Session::default();
+        let (asm, _, second) = assembly_of_two_bars(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [110, 0, 40], "body": "Body1 (Asm:1/Part:2)"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": -5, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 50, 0], "capture": capture}));
+        run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        for (disc, beside) in [("Disc", 0.0), ("Disc (2)", 300.0)] {
+            let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!(disc)).unwrap();
+            near(body["center_of_mass"][1].as_f64().unwrap(), beside + moved);
+        }
+    }
 }

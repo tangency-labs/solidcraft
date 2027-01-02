@@ -15,8 +15,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use cad_values::Vec2;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use cad_values::{Vec2, Vec3};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -61,13 +61,14 @@ enum Path {
     Slide { pts: Vec<(usize, Vec2)>, d: Vec2 },
     /// A circle's radius or an ellipse's minor radius follows the cursor.
     Radius { c: usize, from: f64, to: f64 },
-    /// An arc's ends move along their rays from the centre `o` to the cursor's radius.
+    /// An arc's ends move along their rays from the centre `o` to the cursor's radius (a
+    /// curvature-continuous round's points along theirs from its corner).
     ArcRadius { o: Vec2, ends: Vec<(usize, Vec2)>, from: f64, to: f64 },
     /// A conic's `rho` follows the cursor, read off its position between the chord's midpoint
     /// and the apex (see [`solidcraft_sketch::conic_rho_from_point`]). `a`, `b` and `apex` stay
     /// put; only the curve's fullness changes, the way an ellipse's outline changes its minor
-    /// radius rather than sliding the ellipse.
-    ConicRho { c: usize, from: f64, to: f64 },
+    /// radius rather than sliding the ellipse. `cs` is the grabbed conic and its mirror images.
+    ConicRho { cs: Vec<usize>, from: f64, to: f64 },
 }
 
 impl Path {
@@ -111,9 +112,11 @@ impl Path {
                     *r = from + (to - from) * t;
                 }
             }
-            Path::ConicRho { c, from, to } => {
-                if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
-                    *rho = from + (to - from) * t;
+            Path::ConicRho { cs, from, to } => {
+                for c in cs {
+                    if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
+                        *rho = from + (to - from) * t;
+                    }
                 }
             }
         }
@@ -688,11 +691,16 @@ impl LineGrab {
 }
 
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
-/// may swap), kept to undo a step. Its buffers are reused from step to step.
+/// may swap) and what the driven dimensions read there ([`DrivenReadings`]), kept to undo a step.
+/// Its buffers are reused from step to step.
 #[derive(Default)]
 pub(in crate::cmd) struct Geometry {
     pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
+    /// Closed-group text/pattern metadata synced by `solve_inner`: captured only when groups carry
+    /// texts or patterns so a rejected drag step restores them without leaving stale mutations.
+    group_sync: Option<(Vec<solidcraft_sketch::SketchPattern>, Vec<solidcraft_sketch::Constraint>, Vec<solidcraft_sketch::Link>)>,
+    driven: DrivenReadings,
 }
 
 impl Geometry {
@@ -701,6 +709,12 @@ impl Geometry {
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        if sk.groups.iter().any(|b| !b.is_open() && (!b.texts.is_empty() || !b.patterns.is_empty())) {
+            self.group_sync = Some((sk.patterns.clone(), sk.constraints.clone(), sk.links.clone()));
+        } else {
+            self.group_sync = None;
+        }
+        self.driven.take(sk);
     }
 
     pub(super) fn restore(&self, sk: &mut Sketch) {
@@ -711,6 +725,12 @@ impl Geometry {
             c.kind = kind.clone();
             c.reversed = *reversed;
         }
+        if let Some((patterns, constraints, links)) = &self.group_sync {
+            sk.patterns.clone_from(patterns);
+            sk.constraints.clone_from(constraints);
+            sk.links.clone_from(links);
+        }
+        self.driven.restore(sk);
     }
 
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this
@@ -917,6 +937,20 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
             let free = |q: &usize| !locked.get(*q).copied().unwrap_or(true);
             // A cursor on the centre leaves the radius as it is.
             let radius_to = |o: Vec2, r: f64| Some(o.dist(to)).filter(|x| *x > 1e-9).unwrap_or(r);
+            // A curvature-continuous round sizes as an arc does, about its corner: the point of it
+            // under the cursor stays there.
+            if let Some(round) = kind.lead_in() {
+                let o = sk.point(round.corner)?;
+                let reach = sk.point(round.ends()[0])?.dist(o);
+                let grabbed = from.dist(o);
+                if reach <= 1e-9 || grabbed <= 1e-9 {
+                    return None;
+                }
+                hold.points.extend(round.sides);
+                hold.points.push(round.corner);
+                let ends = round.sides.into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o) * (1.0 / reach)))).collect();
+                return Some((Path::ArcRadius { o, ends, from: reach, to: reach * radius_to(o, grabbed) / grabbed }, hold));
+            }
             match kind {
                 CurveKind::Circle { c: cc, r } => {
                     let to_r = sk.point(cc).map_or(r, |o| radius_to(o, r));
@@ -948,7 +982,14 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let (pa, px, pb) = (sk.point(a)?, sk.point(apex)?, sk.point(b)?);
                     hold.points.extend([a, b, apex]);
                     let to_rho = conic_rho_from_point(pa, px, pb, to);
-                    Path::ConicRho { c, from: rho, to: to_rho }
+                    let cs = mirror_images(sk, c);
+                    // An image that is fixed, projected or a pattern's copy keeps its shape, and so
+                    // does the conic that mirrors it.
+                    let copied = |id: &String| sk.patterns.iter().flat_map(|p| &p.instances).any(|i| i.curves.contains(id));
+                    if cs.iter().any(|&c| sk.curve_locked(c) || sk.curves.get(c).is_some_and(|x| copied(&x.id))) {
+                        return None;
+                    }
+                    Path::ConicRho { cs, from: rho, to: to_rho }
                 }
                 k => {
                     // Lines and splines slide with the cursor. An ellipse's construction axis
@@ -976,6 +1017,56 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
         }
     };
     Some((path, hold))
+}
+
+/// Whether point `p` lies on line `l`.
+fn on_line(sk: &Sketch, p: usize, l: usize) -> bool {
+    let Some(&CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { return false };
+    let (Some(p), Some(a), Some(b)) = (sk.point(p), sk.point(a), sk.point(b)) else { return false };
+    let flat = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    a != b && cad_geom::vec_geom::line_point_distance(flat(a), flat(b) - flat(a), flat(p)) < 1e-6
+}
+
+/// Conic `c` and the conics that mirror it, directly or through another image. `sketch.mirror`
+/// ties their points with Symmetric constraints, but `rho` is not a point the solver moves, so
+/// whatever reshapes one of them has to give the others the same `rho`.
+fn mirror_images(sk: &Sketch, c: usize) -> Vec<usize> {
+    let conic = |i: usize| match sk.curves.get(i).map(|x| &x.kind) {
+        Some(&CurveKind::Conic { a, b, apex, .. }) => Some((a, b, apex)),
+        _ => None,
+    };
+    let mut tied = std::collections::HashSet::new();
+    for k in &sk.constraints {
+        if let ConstraintKind::Symmetric { p, q, l } = k.kind {
+            tied.insert((p, q, l));
+            tied.insert((q, p, l));
+        }
+    }
+    let mut lines: Vec<usize> = tied.iter().map(|t| t.2).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut found = vec![c];
+    let mut next = 0;
+    while let Some(&x) = found.get(next) {
+        next += 1;
+        let Some((a, b, apex)) = conic(x) else { continue };
+        for d in 0..sk.curves.len() {
+            let Some((a2, b2, apex2)) = conic(d) else { continue };
+            // Two conics on the same three points are no images of each other.
+            let same = apex == apex2 && ((a == a2 && b == b2) || (a == b2 && b == a2));
+            // A point on the mirror line is its own image, so the two conics share it.
+            let mirrored = !same
+                && !found.contains(&d)
+                && lines.iter().any(|&l| {
+                    let image = |u: usize, v: usize| tied.contains(&(u, v, l)) || (u == v && on_line(sk, u, l));
+                    image(apex, apex2) && ((image(a, a2) && image(b, b2)) || (image(a, b2) && image(b, a2)))
+                });
+            if mirrored {
+                found.push(d);
+            }
+        }
+    }
+    found
 }
 
 /// A selection dragged by one of its entities (`e`, the rest `with`): every free point of all of
@@ -1100,7 +1191,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     };
     for k in sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind) {
         match *k {
-            ConstraintKind::Equal { a, b } => {
+            ConstraintKind::Equal { a, b } | ConstraintKind::EqualLineArc { a, b } => {
                 if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min) {
                     take(v, &|| in_group(&|| points(k), &[]));
                 }

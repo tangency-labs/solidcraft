@@ -25,6 +25,7 @@ const CREATE_CONTRACT: TypedContract<MaterialCreateParams> = TypedContract::new(
 const EDIT_CONTRACT: TypedContract<MaterialEditParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<MaterialInspectParams> = TypedContract::new();
 const DELETE_CONTRACT: TypedContract<MaterialDeleteParams> = TypedContract::new();
+const CONTACT_CONTRACT: TypedContract<crate::schema::materials::MaterialContactParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("material.create", "New Physical Material", crate::checked!("material.create", create))
@@ -32,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
+        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
     CommandSpec::new("material.edit", "Edit Physical Material", crate::checked!("material.edit", edit))
         .icon("material")
@@ -49,7 +50,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<MaterialInspected>)
         .params(
-        "material: built-in or design-owned name. Returns assigned density, default appearance, optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
+        "material: built-in or design-owned name. Returns assigned density, default appearance, contact (friction and restitution, null when it has none), optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
+    ),
+    CommandSpec::new("material.contact", "Material Contact", crate::checked!("material.contact", contact))
+        .icon("material")
+        .contract(&CONTACT_CONTRACT)
+        .output(output_schema_for::<crate::schema::materials::MaterialContactResult>)
+        .params(
+        "material: built-in or design-owned name; static_friction, dynamic_friction: 0–100; restitution? (0–1, default 0); or clear: true. How the material touches others in a simulation: the OpenUSD physics export writes it as a physics material on the colliders of the bodies made of it",
     ),
     CommandSpec::new("material.delete", "Delete Physical Material", crate::checked!("material.delete", delete))
         .icon("delete")
@@ -209,12 +217,14 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let canonical = s.doc.material_name(name).ok_or_else(|| bad(cmd, format!("unknown material `{name}` (see material.list)")))?;
     // The look a material's bodies show: its own, or a built-in material's default.
     let appearance = s.doc.material_look(&canonical).as_ref().map(LookReply::from);
+    let contact = s.doc.material_contact(&canonical).map(crate::schema::materials::MaterialContact::from);
     let out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
         let own = material_reply(cmd, material)?;
         MaterialInspected {
             name: own.name,
             density_g_cm3: own.density_g_cm3,
             appearance,
+            contact,
             user: true,
             physical_card: own.physical_card,
             physical_validation: own.physical_validation,
@@ -231,6 +241,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             name: canonical,
             density_g_cm3: density,
             appearance,
+            contact,
             user: false,
             physical_card: None,
             physical_validation: None,
@@ -272,7 +283,13 @@ fn material_columns(s: &Session) -> Vec<bool> {
     s.doc.configs.columns.iter().map(|c| matches!(c, Column::Material(_))).collect()
 }
 
-/// Where material `name` is used: bodies, and configuration rows with a cell naming it.
+/// The Frame Members and Endplate Connectors that give their bodies material `name`.
+fn steps_of(s: &Session, name: &str) -> Vec<String> {
+    let names = |f: &&solidcraft_doc::Feature| f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| m.eq_ignore_ascii_case(name));
+    s.doc.features.iter().filter(names).map(|f| f.name.clone()).collect()
+}
+
+/// Where material `name` is used but for steps ([`steps_of`]): bodies, and configuration rows with a cell naming it.
 fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
     let bodies = s.doc.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(name)).map(|(b, _)| b.clone()).collect();
     let columns = material_columns(s);
@@ -287,17 +304,22 @@ fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
     (bodies, rows)
 }
 
-/// Point every use of material `from` (body assignments, configuration cells) at `to`
-/// ([`DEFAULT_MATERIAL`] removes the body assignments).
+/// Point every use of material `from` (body assignments, steps, configuration cells) at `to`
+/// ([`DEFAULT_MATERIAL`] removes the body assignments and leaves the steps not set).
 fn move_uses(s: &mut Session, from: &str, to: &str) {
     let columns = material_columns(s);
     let d = s.doc_mut();
     let bodies: Vec<String> = d.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(from)).map(|(b, _)| b.clone()).collect();
     for b in bodies {
-        if to == DEFAULT_MATERIAL && !d.has_copy_material_lineage(&b) {
+        if to == DEFAULT_MATERIAL && !d.follows_a_material(&b) && !d.keeps_default(&b) {
             d.materials.remove(&b);
         } else {
             d.materials.insert(b, to.to_string());
+        }
+    }
+    for f in &mut d.features {
+        if f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| m.eq_ignore_ascii_case(from)) {
+            f.material = (to != DEFAULT_MATERIAL).then(|| solidcraft_doc::FeatureMaterial::Named(to.to_string()));
         }
     }
     // Rows another snapshot shares are copied only when one of their cells names `from`.
@@ -343,6 +365,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if name != old.name {
         move_uses(s, &old.name, &name);
+        let d = s.doc_mut();
+        if let Some(contact) = d.material_contacts.remove(&old.name) {
+            d.material_contacts.insert(name.clone(), contact);
+        }
         // Renamed, a material a file gave a body is still the file's (#25169); a material deleted
         // for another is not, so that one's look shows.
         for m in s.doc_mut().file_materials.values_mut().filter(|m| m.eq_ignore_ascii_case(&old.name)) {
@@ -353,11 +379,42 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, out)
 }
 
+/// Set or clear a material's contact properties.
+fn contact(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "material.contact";
+    let asked = str_(p, "material").ok_or_else(|| bad(cmd, "`material` is required"))?;
+    let name = s.doc.material_name(asked).ok_or_else(|| bad(cmd, format!("unknown material `{asked}` (see material.list)")))?;
+    let clear = p.get("clear").and_then(Value::as_bool).unwrap_or(false);
+    let number =
+        |k: &str| p.get(k).filter(|v| !v.is_null()).map(|v| v.as_f64().ok_or_else(|| bad(cmd, format!("`{k}` must be a number")))).transpose();
+    let (stat, dynamic, restitution) = (number("static_friction")?, number("dynamic_friction")?, number("restitution")?);
+    let d = s.doc_mut();
+    d.material_contacts.retain(|n, _| !n.eq_ignore_ascii_case(&name));
+    if clear {
+        if stat.is_some() || dynamic.is_some() || restitution.is_some() {
+            return Err(bad(cmd, "`clear` takes no friction or restitution"));
+        }
+        return Ok(serde_json::json!({"material": name, "contact": Value::Null}));
+    }
+    let (Some(static_friction), Some(dynamic_friction)) = (stat, dynamic) else {
+        return Err(bad(cmd, "give `static_friction` and `dynamic_friction`, or `clear: true`"));
+    };
+    let contact = solidcraft_doc::ContactProperties { static_friction, dynamic_friction, restitution: restitution.unwrap_or(0.0) };
+    if !contact.is_sane() {
+        return Err(bad(cmd, format!("friction must be from 0 to {} and restitution from 0 to 1", solidcraft_doc::ContactProperties::MAX_FRICTION)));
+    }
+    d.material_contacts.insert(name.clone(), contact);
+    Ok(
+        serde_json::json!({"material": name, "contact": {"static_friction": static_friction, "dynamic_friction": dynamic_friction, "restitution": contact.restitution}}),
+    )
+}
+
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.delete";
     let i = existing(s, cmd, p)?;
     let name = s.doc.user_materials.get(i).map(|m| m.name.clone()).ok_or_else(|| bad(cmd, "no such material"))?;
     let (bodies, rows) = uses(s, &name);
+    let features = steps_of(s, &name);
     let replace = match str_(p, "replace") {
         Some(r) => {
             let r = s.doc.material_name(r).ok_or_else(|| bad(cmd, format!("unknown material `{r}` (see material.list)")))?;
@@ -366,10 +423,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(r)
         }
-        None if bodies.is_empty() && rows.is_empty() => None,
+        None if bodies.is_empty() && features.is_empty() && rows.is_empty() => None,
         None => {
-            let mut used: Vec<String> =
-                bodies.iter().map(|b| format!("body `{b}`")).chain(rows.iter().map(|r| format!("configuration `{r}`"))).collect();
+            let mut used: Vec<String> = bodies.iter().map(|b| format!("body `{b}`")).collect();
+            used.extend(features.iter().map(|f| format!("feature `{f}`")));
+            used.extend(rows.iter().map(|r| format!("configuration `{r}`")));
             if used.len() > 10 {
                 let more = used.len() - 10;
                 used.truncate(10);
@@ -381,6 +439,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = &replace {
         move_uses(s, &name, r);
     }
-    s.doc_mut().user_materials.remove(i);
-    reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })
+    let d = s.doc_mut();
+    d.user_materials.remove(i);
+    // Its contact properties go with it: a material made later under the name starts without them.
+    d.material_contacts.retain(|n, _| !n.eq_ignore_ascii_case(&name));
+    reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, features, param_warnings: Vec::new() })
 }

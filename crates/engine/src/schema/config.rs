@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use solidcraft_doc::config::{MAX_COLUMNS, MAX_RULES, RowKey};
 
 use super::check::whole;
@@ -328,6 +328,39 @@ impl JsonSchema for NameList {
         json_schema!({
             "description": "A name, or a list of names (at most 10000).",
             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": MAX_STRING_LIST}]
+        })
+    }
+}
+
+/// Features by name or id, as `params::name_or_id_values` reads them, with its messages: a list of
+/// at most 10 000 names and ids, or one name as text. `null` is left out (`Option`), as the
+/// reader reads it. The entries keep their JSON types: a number is an id, a string a name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NameOrIdList(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for NameOrIdList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            v @ Value::String(_) => Ok(NameOrIdList(vec![v])),
+            Value::Array(list) if list.len() > MAX_STRING_LIST => Err(D::Error::custom(format!("must list at most {MAX_STRING_LIST} keys"))),
+            Value::Array(list) => match list.iter().enumerate().find(|(_, v)| !v.is_string() && !v.is_u64()) {
+                Some((i, v)) => Err(D::Error::custom(format!("must list names or ids; the entry {} is {}", i + 1, json_brief(v)))),
+                None => Ok(NameOrIdList(list)),
+            },
+            v => Err(D::Error::custom(format!("must be a list of names or ids; it is {}", json_brief(&v)))),
+        }
+    }
+}
+
+impl JsonSchema for NameOrIdList {
+    fn schema_name() -> Cow<'static, str> {
+        "NameOrIdList".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let entry = json!({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]});
+        json_schema!({
+            "description": "A name, or a list of names and ids (at most 10000). A number is an id.",
+            "anyOf": [{"type": "string"}, {"type": "array", "items": entry, "maxItems": MAX_STRING_LIST}]
         })
     }
 }
@@ -754,7 +787,7 @@ fn rule_value_schema() -> Value {
             "id": {"description": "The rule's id: 1 to 64 characters, not only spaces. A rule with an id the table has replaces it.", "type": "string", "minLength": 1, "maxLength": 64},
             "name": {"description": "A name to show: 1 to 128 characters, not only spaces.", "type": "string", "minLength": 1, "maxLength": 128},
             "enabled": {"description": "Whether the rule runs. Default: true.", "type": "boolean"},
-            "enforce_on_edit": {"description": "Also hold a parameter_range or allow_parameter_values restriction when a parameter is changed by an ordinary edit (parameters.change), refusing the edit and naming the rule. Default: false (checked at activation and preview only). Generators set it on the limits they declare.", "type": "boolean"},
+            "enforce_on_edit": {"description": "Also hold a parameter_range or allow_parameter_values restriction when a parameter is changed by an ordinary edit (parameters.change or parameters.import), refusing the edit and naming the rule. Default: false (checked at activation and preview only). Generators set it on the limits they declare.", "type": "boolean"},
             "length_unit": {"description": "The unit of plain numbers in the rule's length expressions. Default: the replaced rule's, or the design's unit.", "enum": ["mm", "cm", "m", "in", "ft"]},
             "condition": {
                 "description": "When the rule applies, by `type`: `always`; `all` or `any` of `conditions` (1 to 64); `not` (`condition`); `parameter`, a parameter compared (`operator`) with an `expression`; or `suppression`, whether a feature (`feature`, by id) is suppressed (`value`). At most 64 conditions, 8 deep.",
@@ -865,6 +898,11 @@ pub struct ConfigTableRow {
     /// What went wrong the last time it was built in this session.
     #[serde(flatten)]
     pub problems: RowProblems,
+    /// Not built since the design or this row's cells last changed, so its problems may be out
+    /// of date; `config.rebuild_all`, `config.preview` or `config.activate` clears it. Left out
+    /// when false, as for every row of a design opened and not changed since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// What a configuration row's rebuild left wrong, `<name>: <message>` each, from the last time
@@ -942,6 +980,10 @@ pub struct ConfigRebuildAll {
 pub struct ConfigTableReply {
     #[serde(flatten)]
     pub table: ConfigTable,
+    /// From `config.column`, when it deletes the column of an input that is gone: what went with it,
+    /// and the cells that still read the input. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -167,14 +167,17 @@ pub fn reconstruct_with_diagnostics(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    convert(k, positions, triangles, tolerance, Strips::Close)
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::Close,
+        Overlaps::Unite,
+    )
 }
 
-/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: a side that a strip of zero-area
-/// triangles leaves open stays open, so the mesh is refused for it. A repair can cut a notch
-/// where both sides of a strip share a split point, and the strip's triangles still join the
-/// notch's sides: closed along them, the notch would become part of the solid without a word
-/// (#38555).
+/// [`reconstruct_with_diagnostics`] of a mesh a repair changed: [`Strips::LeaveOpen`].
 ///
 /// # Errors
 /// As [`reconstruct`].
@@ -184,25 +187,53 @@ pub fn reconstruct_leaving_strips_open(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    convert(k, positions, triangles, tolerance, Strips::LeaveOpen)
+    convert(
+        k,
+        positions,
+        triangles,
+        tolerance,
+        Strips::LeaveOpen,
+        Overlaps::Unite,
+    )
 }
 
-/// What becomes of the sides that strips of zero-area triangles leave open ([`close_strips`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Strips {
+/// What becomes of the sides that strips of zero-area triangles leave open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strips {
     /// They are split at the strip's corners, so both sides of the strip share them.
     Close,
-    /// They stay open, and the mesh is refused for them.
+    /// They stay open, and the mesh is refused for them. For a mesh a repair changed: the repair
+    /// can cut a notch where both sides of a strip share a split point, and the strip's triangles
+    /// still join the notch's sides, so closed along them the notch would become part of the solid
+    /// without a word (#38555).
     LeaveOpen,
 }
 
-/// The conversion of [`reconstruct_with_diagnostics`] and [`reconstruct_leaving_strips_open`].
-fn convert(
+/// What becomes of parts of a mesh that run through each other, where the source's own facets
+/// are kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overlaps {
+    /// They are united into one solid.
+    #[default]
+    Unite,
+    /// Each keeps its own closed shell, and the shared volume counts twice: the solid built
+    /// before parts were united (#37394), with a face per facet in the source's order, for a
+    /// caller that refers to its faces by that order.
+    Keep,
+}
+
+/// [`reconstruct_with_diagnostics`], with what becomes of open strips and of parts that run
+/// through each other.
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn convert(
     k: &mut Kernel,
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
     strips: Strips,
+    overlaps: Overlaps,
 ) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm").into());
@@ -237,7 +268,7 @@ fn convert(
     }
     // The fitted solids above hold the source's volume or are unions; only the source's own
     // facets keep parts that run through each other apart.
-    let overlapping = match overlap::resolve(k, &mesh, tolerance)? {
+    let overlapping = match overlap::resolve(k, &mesh, tolerance, overlaps)? {
         overlap::Shells::United(body, kind) => {
             return Ok(MeshReconstruction {
                 body: *body,
@@ -531,6 +562,10 @@ fn resolve_slivers(
         }
     }
     let mut ready: VecDeque<_> = slivers.iter().copied().collect();
+    // Kept triangles a sliver cancelled, taken out once the indices in `users` are done with.
+    let mut gone = Vec::new();
+    // The split points such a cancelled triangle had for a corner.
+    let mut cancelled_at = std::collections::BTreeSet::new();
     let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32, Option<[u32; 3]>)>>::new();
     while let Some((u, v, middle, source)) = ready.pop_front() {
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
@@ -555,6 +590,19 @@ fn resolve_slivers(
                 list.retain(|&j| j != i);
             }
         }
+        if z == middle {
+            // The triangle on the long side is the sliver's own three corners: the half an
+            // earlier split left of a neighbour, where the split point lies on two sides at
+            // once (a part smaller than the weld distance is across). Splitting it at its own
+            // corner would make two triangles of two corners each. The two run opposite ways
+            // over the same corners and bound nothing, so both go, as a fin does.
+            gone.push(i);
+            cancelled_at.insert(middle);
+            for side in [edge(x, y), edge(y, z), edge(z, x)] {
+                ready.extend(waiting.remove(&side).into_iter().flatten());
+            }
+            continue;
+        }
         let j = kept.len();
         let left = [x, middle, z];
         let right = [middle, y, z];
@@ -578,7 +626,44 @@ fn resolve_slivers(
         .filter_map(|(.., source)| source)
         .collect();
     restore_closing_needles(kept, &users, needles);
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        let mut index = 0;
+        kept.retain(|_| {
+            let stays = gone.binary_search(&index).is_err();
+            index += 1;
+            stays
+        });
+        remove_pairs_at(kept, &cancelled_at);
+    }
     Ok(())
+}
+
+/// Remove what a cancelled half leaves behind at its split point: the split's other half, lying
+/// back on the triangle behind it. The two are on the same three corners and bound nothing,
+/// whichever way each runs: a part this small need not be wound one way, and the winding is
+/// only made consistent after the weld. Taking out two triangles on the same corners changes
+/// the use of each of their sides by two, so a mesh that is closed without them was closed by
+/// the rest alone, and the closed-mesh check still refuses any other.
+fn remove_pairs_at(kept: &mut Vec<[u32; 3]>, points: &std::collections::BTreeSet<u32>) {
+    let mut on = BTreeMap::<[u32; 3], Vec<usize>>::new();
+    for (i, &triangle) in kept.iter().enumerate() {
+        if triangle.iter().any(|corner| points.contains(corner)) {
+            let mut corners = triangle;
+            corners.sort_unstable();
+            on.entry(corners).or_default().push(i);
+        }
+    }
+    let mut paired = vec![false; kept.len()];
+    for pair in on.values().flat_map(|list| list.as_chunks::<2>().0) {
+        for &i in pair {
+            if let Some(slot) = paired.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let mut paired = paired.into_iter();
+    kept.retain(|_| !paired.next().unwrap_or(false));
 }
 
 /// Close the sides a strip of slivers leaves open. A strip says only in what order points lie on

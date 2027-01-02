@@ -104,6 +104,25 @@ pub(crate) fn sample_app() -> SolveApp {
     app_with_script(solidcraft_engine::sample::script())
 }
 
+/// The commands after which the sample's Fillet1 fails, and nothing else of it, whatever fillets the
+/// kernel can make: its radius is a formula, 6 mm as before at the sample's width, that divides by
+/// zero at 5 mm. The formula's long name is in the error, so that it takes more than one line.
+pub(crate) fn failing_fillet() -> Vec<(String, Value)> {
+    let radius = "corner_radius_with_no_value_once_the_plate_is_only_5_mm_wide";
+    vec![
+        ("parameters.change".into(), json!({"name": radius, "expression": "6 mm * (75 mm / (width - 5 mm))"})),
+        ("timeline.edit".into(), json!({"feature": "Fillet1", "set": {"radius": radius}})),
+        ("parameters.change".into(), json!({"name": "width", "expression": "5 mm"})),
+    ]
+}
+
+/// The sample with Fillet1 failing ([`failing_fillet`]).
+pub(crate) fn failing_sample() -> SolveApp {
+    let mut app = sample_app();
+    run_all(&mut app, failing_fillet());
+    app
+}
+
 pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     for (id, params) in commands {
         app.run(&id, params).unwrap();
@@ -258,4 +277,63 @@ pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::O
             crate::ui_kit::test_raster(&ctx, frame.shapes, frame.pixels_per_point, rect.expand(5.0), &textures).save(&path).unwrap();
         }
     }
+}
+
+/// Hold the top face of a 60 × 40 plate while crossing a cap whose centre is
+/// offset from the plate's. Both clicks project to the same screen position.
+pub(crate) fn pick_covered_plate_center(command: &str, through: bool) -> Harness {
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[20,8,12],"length":26,"width":24,"height":2,"operation":"new_body","body_name":"Cap"})).unwrap();
+    h.settle();
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[30,20,5],"distance":160}));
+    h.app.start(command);
+    if command == "solid.align" {
+        h.app.dialog.as_mut().unwrap().active = 1;
+    }
+    h.frames(3);
+    assert!(!h.app.dialog.as_ref().unwrap().point_pick_through);
+    if through {
+        h.step(&json!({"click":{"handle":"dialog:Pick through bodies with Shift"}})).unwrap();
+        assert!(h.app.dialog.as_ref().unwrap().point_pick_through);
+    }
+    h.step(&json!({"move":{"world":[8,30,10]}})).unwrap();
+    // Scenario clicks first hover without modifiers. Keep Shift down across
+    // the whole crossing here, including the frame that moves over the cap.
+    let [x, y] = h.at(&json!({"world":[30,20,10]})).unwrap();
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(egui::pos2(x as f32, y as f32))], egui::Modifiers::SHIFT);
+    assert!(h.app.viewport.holding_points);
+    assert!(h.app.viewport.woken.points.iter().any(|p| p.body == "Plate" && p.at.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6));
+    h.call("ui.click", json!({"x":x,"y":y,"shift":true}));
+    h
+}
+
+/// A body with a readable record whose backend cannot make its display triangles.
+pub(crate) fn untessellatable_body(name: &str, model: &solidcraft_engine::doc::ModelBody) -> solidcraft_engine::doc::ModelBody {
+    use solidcraft_engine::kernel::{Body, api};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Broken(api::record::brep::Brep);
+    impl api::HeldBody for Broken {
+        fn backend(&self) -> api::BackendId {
+            api::BackendId("test")
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn export(&self) -> Result<api::Exported, api::BackendError> {
+            Ok(api::Exported { record: self.0.clone(), history: None })
+        }
+        fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<api::HeldMesh, api::BackendError>> {
+            Some(Err(api::BackendError::Failed("missing boss boundary".into())))
+        }
+    }
+
+    let broken = Body::held(Arc::new(Broken(model.body.try_record().unwrap().clone())));
+    solidcraft_engine::doc::ModelBody::new(name.into(), broken, 2)
 }

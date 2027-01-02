@@ -11,6 +11,7 @@ fn position() -> Frame {
         characteristic: Characteristic::Position,
         feature: Feature::DerivedFeatureOfSize,
         zone: Zone { value_mm: 0.1, shape: ZoneShape::Diameter, material: Some(MaterialModifier::Maximum), projected_height_mm: None },
+        tolerance_text: String::new(),
         datums: ["A", "B", "C"].into_iter().map(|s| DatumReference { identifier: s.into(), material: None }).collect(),
     }
 }
@@ -221,6 +222,25 @@ fn feature_and_zone_shape_are_validated_together() {
                 }
             }
         }
+        // A diameter takes what a surface takes for runout, and what a derived feature takes for the rest.
+        let on = if matches!(characteristic, CircularRunout | TotalRunout) { S } else { D };
+        for shape in [W, Dia, Sphere] {
+            let mut f = valid_characteristic(characteristic);
+            f.feature = Feature::DiameterOfSize;
+            f.zone.shape = shape;
+            assert_eq!(f.validate().is_ok(), allowed.contains(&(on, shape)), "{characteristic:?} on a diameter, {shape:?}");
+        }
+    }
+    for characteristic in [CircularRunout, TotalRunout] {
+        let mut f = valid_characteristic(characteristic);
+        f.feature = Feature::DerivedFeatureOfSize;
+        assert_eq!(f.validate(), Err(Invalid(RUNOUT_NEEDS_SURFACE)));
+        f.feature = Feature::DiameterOfSize;
+        f.zone.material = Some(MaterialModifier::Maximum);
+        assert_bad(&f);
+        f.zone.material = None;
+        f.datums.clear();
+        assert_bad(&f);
     }
     let mut f = valid_characteristic(Characteristic::Flatness);
     f.zone.shape = ZoneShape::Diameter;
@@ -660,4 +680,39 @@ fn a_symbol_or_a_sign_alone_draws_in_its_square() {
     }
     assert!(sign('X', Standard::AsmeY14_5_2018, style).is_err());
     assert!(symbol(Characteristic::Flatness, Style { text_height_mm: 0.1 }).is_err());
+}
+
+/// #30321: words or a mark stand right after the value, before its modifiers, in one compartment.
+/// A frame without them writes, saves and draws as it did.
+#[test]
+fn a_text_beside_the_tolerance_stands_after_its_value() {
+    let plain = position();
+    let drawn = |f: &Frame| f.layout(Style::default(), |v| Ok((v.to_string(), v)));
+    assert!(!serde_json::to_string(&plain).unwrap().contains("tolerance_text"));
+    let worded = Frame { tolerance_text: "TBD".into(), ..plain.clone() };
+    assert_eq!(worded.text().unwrap(), "⌖ | ⌀0.1 TBDⓂ | A | B | C");
+    assert_eq!(serde_json::from_value::<Frame>(serde_json::to_value(&worded).unwrap()).unwrap(), worded);
+    let (before, after) = (drawn(&plain).unwrap(), drawn(&worded).unwrap());
+    assert_eq!(before.compartments[0], after.compartments[0]);
+    assert_eq!(before.compartments.len(), after.compartments.len());
+    assert!(after.size_mm.x > before.size_mm.x + 3.0 * 0.6 * 3.5, "three letters wider: {after:?}");
+
+    // Every character it takes is drawn, all but the space, and the frame can go on a sheet.
+    let strokes = |text: &str| drawn(&Frame { tolerance_text: text.into(), ..plain.clone() }).unwrap().items.len();
+    let without = strokes("AZ");
+    for c in ('A'..='Z').chain('0'..='9').chain(" .,-/()*".chars()) {
+        let f = Frame { tolerance_text: format!("A{c}Z"), ..plain.clone() };
+        let layout = drawn(&f).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        assert_eq!(layout.items.len() > without, c != ' ', "{c:?}");
+        assert!(
+            Scene::new(Vec2::new(400.0, 50.0), vec![Group { object: 1, kind: ObjectKind::FeatureFrame, items: layout.items }]).validate().is_ok()
+        );
+    }
+    // The first character can't read as part of the number, and only what is drawn is taken.
+    for text in ["(TBC)", "* 2", "CZ", "MAX 0.2/100", &"A".repeat(24)] {
+        assert!(check_tolerance_text(text).is_ok(), "{text}");
+    }
+    for text in ["5", ".5", ",1", "-1", "/2", " A", "A ", "tbd", "É", "Ⓜ", "A|B", "A\n", "🦀", &"A".repeat(25)] {
+        assert_eq!(Frame { tolerance_text: text.into(), ..plain.clone() }.validate(), Err(Invalid(TOLERANCE_TEXT_RULE)), "{text:?}");
+    }
 }

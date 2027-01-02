@@ -113,7 +113,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::are_same;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -138,6 +138,7 @@ use crate::nurbs::srf_adv::p6::{
 };
 use crate::nurbs::srf_basic::{size_arrays, Direction, Surface, SurfaceIndices};
 use crate::nurbs::srf_common::ruled_srf;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::nurbs::srf_tool::p3::{join, make_compatible as make_surfaces_compatible};
 use crate::nurbs::srf_tool::p4::make_compatible_uv;
 
@@ -900,10 +901,17 @@ pub fn check_trim_boundaries(
 
 // ---- sm_check_zero_surface_derivs -----------------------------------------------------
 
+/// Away from a collapsed iso-line, keep a tangent if either its native speed
+/// or its length over the interval is significant. A short interval can have
+/// a well-resolved tangent even where the displacement rounds away.
+pub(super) fn tangent_repair_scale(domain: &Extent2d) -> Vec2 {
+    Vec2::new(domain.x_length().max(1.0), domain.y_length().max(1.0))
+}
+
 /// Tries to find a direction for zero-length first derivatives (upstream
 /// `sm_check_zero_surface_derivs`, a helper of `Evaluate`).
 ///
-/// A first derivative shorter than `scaled_zero` is replaced by the mixed partial
+/// A first derivative below `scaled_zero` at both scales is replaced by the mixed partial
 /// `suv` (or, when that is zero too, `suu` for `su` / `svv` for `sv`) scaled to
 /// `1.1 * scaled_zero`, negated when the parameter the replacement differentiates by
 /// lies above the middle of `domain`. Returns `false` when the last zero derivative
@@ -921,6 +929,7 @@ pub fn check_zero_surface_derivs(
 ) -> bool {
     let mut ret_val = true;
 
+    let span = tangent_repair_scale(domain);
     let new_length = 1.1 * scaled_zero; // length of output vectors.
 
     // The mixed partial (Suv) is the first derivative of both Su and Sv, with respect
@@ -929,19 +938,19 @@ pub fn check_zero_surface_derivs(
     // zero, so its change is in the opposite direction of its derivative.
     let mut flip = false;
 
-    if su.length() < scaled_zero {
+    if su.length() * span.x < scaled_zero {
         ret_val = false;
 
         // first check how Su is changing with v
         let len = suv.length();
-        if len > scaled_zero {
+        if len * span.x * span.y > scaled_zero {
             *su = suv * (new_length / len);
             flip = uv.y > domain.v_interval().mid(); // v-deriv of Su
             ret_val = true;
         } else {
             // try change w.r.t. u
             let len = suu.length();
-            if len > scaled_zero {
+            if len * span.x * span.x > scaled_zero {
                 *su = suu * (new_length / len);
                 flip = uv.x > domain.u_interval().mid(); // u-deriv of Su
                 ret_val = true;
@@ -953,19 +962,19 @@ pub fn check_zero_surface_derivs(
         }
     }
 
-    if sv.length() < scaled_zero {
+    if sv.length() * span.y < scaled_zero {
         ret_val = false;
 
         // first check how Sv is changing with u
         let len = suv.length();
-        if len > scaled_zero {
+        if len * span.x * span.y > scaled_zero {
             *sv = suv * (new_length / len);
             flip = uv.x > domain.u_interval().mid(); // u-deriv of Sv
             ret_val = true;
         } else {
             // try change w.r.t. v
             let len = svv.length();
-            if len > scaled_zero {
+            if len * span.y * span.y > scaled_zero {
                 *sv = svv * (new_length / len);
                 flip = uv.y > domain.v_interval().mid(); // v-deriv of Sv
                 ret_val = true;
@@ -1896,21 +1905,39 @@ impl BSplineSurface {
             return Ok(());
         }
 
-        // clamped to the natural domain as `evaluate_simple` clamps it (upstream's
-        // `EvaluateSimple`, whatever the out-of-bounds flag); not within the mass
-        // integration's scope where a face's continuation is certified (#16735, adapted
-        // from #15946)
-        let mut s_uv = uv;
-        let natural_uv_domain = self.natural_uv_domain();
-        if !natural_uv_domain.contains_point(s_uv, 0.0) && !self.continues_past_domain() {
-            s_uv = natural_uv_domain.clamp_point(s_uv);
-        }
-
+        let s_uv = self.first_derivs_uv(uv);
         let uflg = if u_from_left { Side::Left } else { Side::Right };
         let vflg = if v_from_left { Side::Left } else { Side::Right };
         let sur = surface_nurb(self, OP)?;
         sur.first_derivs_into(s_uv.x, s_uv.y, uflg, vflg, only_upper_half, d)
             .map_err(SolidError::nurbs_routine(OP))
+    }
+
+    /// Where [`BSplineSurface::evaluate_simple_first_into`] evaluates for `uv`: clamped to
+    /// the natural domain as `evaluate_simple` clamps it (upstream's `EvaluateSimple`,
+    /// whatever the out-of-bounds flag); not within the mass integration's scope where a
+    /// face's continuation is certified (#16735, adapted from #15946).
+    fn first_derivs_uv(&self, uv: Point2) -> Point2 {
+        let natural_uv_domain = self.natural_uv_domain();
+        if natural_uv_domain.contains_point(uv, 0.0) || self.continues_past_domain() {
+            uv
+        } else {
+            natural_uv_domain.clamp_point(uv)
+        }
+    }
+
+    /// The line of constant `uv.x` over the inside of the v knot span that holds `uv.y`,
+    /// evaluated from the left in u ([`Surface::iso_u_span`]): its points are those of
+    /// [`BSplineSurface::evaluate_simple_first_into`]. `None` where that evaluation does not
+    /// read the NURB's net (a [`BSplineSurfaceForm::Polynomial`]), and where the NURB gives
+    /// no such line.
+    #[must_use]
+    pub fn iso_u_span(&self, uv: Point2) -> Option<IsoUSpan> {
+        if self.form == BSplineSurfaceForm::Polynomial {
+            return None;
+        }
+        let s_uv = self.first_derivs_uv(uv);
+        self.gw_nurb()?.iso_u_span(s_uv.x, s_uv.y, Side::Left)
     }
 
     /// The point at `uv` (`EvaluatePoint`): `N_SrfEvalPt` from the left at knots, or the
