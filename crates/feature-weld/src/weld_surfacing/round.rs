@@ -21,7 +21,8 @@ use crate::weld_fillet::Row;
 use crate::weld_seam::{add, len, scale, sub};
 
 /// Beads that only touch side by side (an overlap of 0) are joined this deep (mm), the weld
-/// tools' 0.01: a body whose pieces meet in a line only is none.
+/// tools' 0.01: a body whose pieces meet in a line only is none. So are beads that overlap too little
+/// to meet as high: under 0.5 % for beads 12 wide and 1 high.
 const JOIN: f64 = 0.01;
 /// Rows cut to the smooth layer lie this share of their height under its top and start this share
 /// under its foot: faces that touch along a line, or lie on each other, are the boolean's worst case.
