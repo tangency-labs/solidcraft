@@ -348,7 +348,7 @@ impl CopiedFace {
         let (plane, _) = doc.resolve_face_anchor_saved(anchor, f.component, &state, Some((saved, *at))).ok()?;
         let to_body = solidcraft_doc::mat_inverse(&anchor.source_to_author(doc, f.component, body).ok()?)?;
         let plane = solidcraft_doc::map_plane(&to_body, &plane)?;
-        let with = GoesWith::of(doc, &state, [target.origin_feature, body.feature])?;
+        let with = GoesWith::of(doc, &state, [target.origin_feature, body.feature], &plane)?;
         Some(CopiedFace { body: target.body.clone(), place: [plane.origin, plane.x, plane.normal()], from: MeasuredFrom::History(with) })
     }
 }
@@ -367,16 +367,23 @@ fn box_side(s: &Session, maker: u64, axis: u8, high: bool, inner: bool) -> Optio
 }
 
 impl GoesWith {
-    /// Of the features that made the face and the body, the first that says it: a chamfer's face goes
-    /// where the body goes.
-    fn of(doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState, makers: [u64; 2]) -> Option<Self> {
+    /// Of the features that made the `face` and the body, the first that says it: a chamfer's face goes
+    /// where the body goes. An end of a loft goes with the section it is, and not with the other one.
+    fn of(doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState, makers: [u64; 2], face: &Plane) -> Option<Self> {
         for maker in makers {
             let maker = doc.feature(maker)?;
             if matches!(maker.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
                 return Some(GoesWith::Stays);
             }
             let profile = maker.kind.constructor_profile_sketch().or_else(|| maker.kind.turned_sketch().map(|sketch| sketch.0));
-            if let Some(sketch) = profile.or_else(|| maker.kind.input_sketches().first().copied()) {
+            let drawn_on = |sketch: &&u64| {
+                let plane = plane_seen(doc, state, **sketch, maker.component).and_then(|seen| solidcraft_doc::map_plane(&seen, &Plane::XY));
+                plane.is_some_and(|plane| {
+                    plane.height(face.origin).abs() < 1e-6 && cad_geom::affine::directions_parallel(plane.normal().into(), face.normal().into(), 1e-6)
+                })
+            };
+            let inputs = maker.kind.input_sketches();
+            if let Some(sketch) = profile.or_else(|| inputs.iter().find(drawn_on).or(inputs.first()).copied()) {
                 let seen = plane_seen(doc, state, sketch, maker.component)?;
                 return Some(GoesWith::Sketch { sketch, seen, component: maker.component });
             }
@@ -3369,23 +3376,28 @@ mod tests {
         }
     }
 
-    /// A loft pasted without its sketches stays where they are, and so does what is on its end.
+    /// What is on the end of a loft goes with the sketch of that end, and stays with it where the paste
+    /// leaves that sketch behind, whether the other end's is copied or not.
     #[test]
-    fn a_boss_on_a_loft_pasted_without_its_sketches_stays_on_it() {
-        let mut s = Session::default();
-        for (name, offset) in [("Low", 0), ("High", 20)] {
-            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
-            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [40, 30]}));
-            run(&mut s, "sketch.finish", json!({}));
+    fn a_boss_on_the_end_of_a_loft_goes_with_that_ends_sketch() {
+        for (sections, by) in [(&[][..], 0.0), (&["Low"][..], 0.0), (&["High"][..], 50.0), (&["Low", "High"][..], 50.0)] {
+            let mut s = Session::default();
+            for (name, offset) in [("Low", 0), ("High", 20)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [40, 30]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "name": "Loft", "body_name": "Block"}));
+            round_on_face(&mut s, "Ring", [25.0, 20.0, 20.0], ([25.0, 20.0], 4.0), 6, "join");
+            let ring = s.doc.find_feature("Ring").unwrap().id;
+            let boss = s.doc.features.last().unwrap().name.clone();
+            let features: Vec<&str> = sections.iter().copied().chain(["Loft", "Ring", boss.as_str()]).collect();
+            let pasted = copy_paste(&mut s, &features, json!({"translate": [50, 0, 0]}));
+            let origin = |id: u64| s.model.state().sketch(id).unwrap().plane.origin;
+            let (was, now) = (origin(ring), origin(pasted[sections.len() + 1]));
+            let want = was + cad_values::Vec3::new(by, 0.0, 0.0);
+            assert!(now.dist(want) < 1e-6, "with {sections:?} copied: {now:?}, not {want:?}");
         }
-        let loft = run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "body_name": "Block"}));
-        round_on_face(&mut s, "Ring", [25.0, 20.0, 20.0], ([25.0, 20.0], 4.0), 6, "join");
-        let before = measured(&mut s);
-        let on_it = s.doc.features.iter().map(|f| f.id).filter(|id| *id >= loft["feature"].as_u64().unwrap()).collect::<Vec<_>>();
-        run(&mut s, "timeline.copy", json!({"features": on_it}));
-        let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
-        assert_eq!(r["errors"], json!([]), "{r}");
-        assert_copied(&mut s, &before, [0; 3], "a loft");
     }
 
     /// So it is where the part is copied out of a component that stands elsewhere, to the top level,
