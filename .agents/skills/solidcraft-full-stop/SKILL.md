@@ -16,7 +16,7 @@ Nobody is watching. You own the change until its PR is green and ready for a mai
 
 ## Steps
 1. **Finish the change.** Read `AGENTS.md` and the skill for the area. Make the smallest change that fixes the case that happened. Claim the issue first (`.agents/skills/solidcraft-contributing/SKILL.md`).
-2. **Prove it** with evidence you saw yourself: the failing case, then the same case passing; `cargo xtask fast` green; for UI or model behaviour, the app driven and a screenshot you looked at (`.agents/skills/solidcraft-agent-tools/SKILL.md`). Green mocked tests don't prove the user's experience.
+2. **Prove it** with evidence you saw yourself: the failing case, then the same case passing; `cargo xtask ci` green (for `solidcore/` code, `cargo xtask fast` too); for UI or model behaviour, the app driven and a screenshot you looked at (`.agents/skills/solidcraft-agent-tools/SKILL.md`). Green mocked tests don't prove the user's experience.
 3. **Review it yourself** before anyone else does. Read the whole diff against `origin/main` once more, with this list:
    - the hard rules in `AGENTS.md`: never crash, layering, commands, licences, lists;
    - the area skill's rules: `.agents/skills/solidcraft-shared-controls/SKILL.md` for controls, `.agents/skills/solidcraft-kernel-rules/SKILL.md` for geometry and tests, `.agents/skills/solidcraft-repro-first/SKILL.md` for platform fixes;
