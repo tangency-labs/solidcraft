@@ -126,6 +126,67 @@ fn a_mirrored_copy_keeps_the_material_and_appearance_of_its_body() {
     assert_eq!(s.doc.appearances.bodies.get(&copy), look);
 }
 
+/// #46532: the mirror image of a body is drawn as the body is, with its visual style, hidden edge lines and triangle
+/// edges, as a pattern's copy is. What is set on the image itself stays when the Mirror is redefined, and an image of
+/// another body takes that one's.
+#[test]
+fn a_mirrored_copy_takes_the_visual_style_and_edge_lines_of_its_body() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+    let drawn = |s: &Session, body: &str| {
+        let doc = &s.doc;
+        (doc.body_visual_styles.get(body).copied(), doc.edgeless_bodies.contains(body), doc.triangle_edge_bodies.contains(body))
+    };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Housing"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 20, 0], "operation": "new", "body_name": "Plain"}));
+    run(&mut s, "body.visual_style", json!({"body": "Housing", "style": "wireframe"}));
+    run(&mut s, "body.edge_lines", json!({"body": "Housing", "show": false}));
+    // The command takes mesh bodies only.
+    s.doc_mut().triangle_edge_bodies.insert("Housing".into());
+    let mirror = |body: &str, x: i32| json!({"bodies": [body], "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+    let r = run(&mut s, "solid.mirror", mirror("Housing", 30));
+    let (feature, copy) = (r["feature"].clone(), r["created_bodies"][0].as_str().unwrap().to_string());
+    assert_ne!(copy, "Housing");
+    assert_eq!(drawn(&s, &copy), (Some(Wireframe), true, true));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(drawn(&reopened, &copy), (Some(Wireframe), true, true), "reopened");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(drawn(&s, &copy), (None, false, false), "undone");
+    run(&mut s, "edit.redo", json!({}));
+
+    run(&mut s, "body.visual_style", json!({"body": copy, "style": "shaded"}));
+    run(&mut s, "body.edge_lines", json!({"body": copy, "show": true}));
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.mirror", "params": mirror("Housing", 40)}));
+    assert_eq!(drawn(&s, &copy), (Some(Shaded), false, true), "its own");
+    assert_eq!(drawn(&s, "Housing"), (Some(Wireframe), true, true));
+
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.mirror", "params": mirror("Plain", 40)}));
+    let id = feature.as_u64().unwrap();
+    let image = s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    assert_eq!(drawn(&s, &image), (None, false, false), "the image of a plain body");
+}
+
+/// #46532: so is the body of an opposite-hand part that Mirror Components makes.
+#[test]
+fn an_opposite_hand_part_takes_the_visual_style_and_edge_lines_of_its_source() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Housing"}));
+    run(&mut s, "body.visual_style", json!({"body": "Housing", "style": "wireframe"}));
+    run(&mut s, "body.edge_lines", json!({"body": "Housing", "show": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(
+        &mut s,
+        "component.mirror",
+        json!({"components": ["Bracket"], "plane": {"origin": [30, 0, 0], "normal": [1, 0, 0]}, "as": "opposite_hand"}),
+    );
+    let id = r["mirrored"][0]["feature"].as_u64().unwrap();
+    let image = s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    assert_ne!(image, "Housing");
+    assert_eq!(s.doc.body_visual_styles.get(&image), Some(&solidcraft_doc::BodyVisualStyle::Wireframe));
+    assert!(s.doc.edgeless_bodies.contains(&image));
+}
+
 /// A Mirror of two bodies still mirrors one when the feature that makes the other is suppressed,
 /// as a pattern of them does, and says which body it left out. Before, the whole Mirror failed
 /// with "unknown body". Each copy keeps its name while the other is left out, after a save and

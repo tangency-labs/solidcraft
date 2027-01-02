@@ -8899,17 +8899,12 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         let had = state.bodies.iter().chain(built.iter().flat_map(|r| &r.state.bodies)).map(|b| &b.name).chain(stored);
         let doc = trial.doc_mut();
         for name in had {
-            for (set, was) in [
-                (&mut doc.massless_bodies, &s.doc.massless_bodies),
-                (&mut doc.edgeless_bodies, &s.doc.edgeless_bodies),
-                (&mut doc.triangle_edge_bodies, &s.doc.triangle_edge_bodies),
-            ] {
-                if was.contains(name) {
-                    set.insert(name.clone());
-                } else {
-                    set.remove(name);
-                }
+            if s.doc.massless_bodies.contains(name) {
+                doc.massless_bodies.insert(name.clone());
+            } else {
+                doc.massless_bodies.remove(name);
             }
+            super::features::BodyDisplay::of(&s.doc, name).give(doc, name);
             match s.doc.collision_shapes.get(name) {
                 Some(shape) => doc.collision_shapes.insert(name.clone(), *shape),
                 None => doc.collision_shapes.remove(name),

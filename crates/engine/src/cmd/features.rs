@@ -2643,7 +2643,7 @@ fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
     !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
 }
 
-/// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
+/// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's visual style,
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
 /// that already has its own (kept under its name from before) keeps it. A material a frame gives the
@@ -2657,6 +2657,7 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
                 .into_iter()
                 .any(|set| set.contains(from) && !set.contains(piece))
+            || (!s.doc.body_visual_styles.contains_key(piece) && s.doc.body_visual_styles.contains_key(from))
             || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
     if pieces.iter().any(|(piece, from)| needs(piece, from)) {
@@ -2684,6 +2685,9 @@ pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, 
             if set.contains(from) {
                 set.insert(piece.clone());
             }
+        }
+        if let Some(style) = doc.body_visual_styles.get(from).copied() {
+            doc.body_visual_styles.entry(piece.clone()).or_insert(style);
         }
         if let Some(shape) = doc.collision_shapes.get(from).copied() {
             doc.collision_shapes.entry(piece.clone()).or_insert(shape);
@@ -2910,9 +2914,43 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
     Ok(())
 }
 
+/// How a body is drawn, apart from its appearance: its own visual style, whether its edge lines are
+/// hidden, and whether a mesh's triangle edges are shown.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct BodyDisplay {
+    style: Option<solidcraft_doc::BodyVisualStyle>,
+    edgeless: bool,
+    triangle_edges: bool,
+}
+
+impl BodyDisplay {
+    pub(crate) fn of(doc: &solidcraft_doc::Document, body: &str) -> Self {
+        Self {
+            style: doc.body_visual_styles.get(body).copied(),
+            edgeless: doc.edgeless_bodies.contains(body),
+            triangle_edges: doc.triangle_edge_bodies.contains(body),
+        }
+    }
+
+    /// Draw `body` of `doc` like this, whatever it had.
+    pub(crate) fn give(self, doc: &mut solidcraft_doc::Document, body: &str) {
+        match self.style {
+            Some(style) => doc.body_visual_styles.insert(body.to_string(), style),
+            None => doc.body_visual_styles.remove(body),
+        };
+        for (set, on) in [(&mut doc.edgeless_bodies, self.edgeless), (&mut doc.triangle_edge_bodies, self.triangle_edges)] {
+            if on {
+                set.insert(body.to_string());
+            } else {
+                set.remove(body);
+            }
+        }
+    }
+}
+
 /// Give each body a pasted feature made (`(body, original)`) what the original has in `from`: its
-/// physical material, body appearance, what `body.mass` says of it, edge lines and collision shape
-/// (#41598). The two are independent, so unlike a pattern's copy it does not follow the original.
+/// physical material, body appearance, what `body.mass` says of it, visual style, edge lines and
+/// collision shape (#41598). The two are independent, so unlike a pattern's copy it does not follow the original.
 pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::Document, pasted: &[(String, String)]) {
     let state = s.model.state();
     let pasted: Vec<_> = pasted.iter().filter(|(body, _)| state.body(body).is_some()).collect();
@@ -2939,12 +2977,7 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
             None => doc.identification.bodies.remove(body),
         };
         doc.set_mass_choice(body, from.mass_choice(original));
-        if from.edgeless_bodies.contains(original) {
-            doc.edgeless_bodies.insert(body.clone());
-        }
-        if from.triangle_edge_bodies.contains(original) {
-            doc.triangle_edge_bodies.insert(body.clone());
-        }
+        BodyDisplay::of(from, original).give(doc, body);
         if let Some(shape) = from.collision_shapes.get(original) {
             doc.collision_shapes.insert(body.clone(), *shape);
         }
@@ -7181,21 +7214,8 @@ pub(super) fn copy_keeps_appearance_for(
             }
             let mass = s.doc.mass_choice(&source);
             s.doc_mut().set_mass_choice(&copy, mass);
-            if let Some(style) = s.doc.body_visual_styles.get(&source).copied() {
-                s.doc_mut().body_visual_styles.insert(copy.clone(), style);
-            } else {
-                s.doc_mut().body_visual_styles.remove(&copy);
-            }
-            if s.doc.edgeless_bodies.contains(&source) {
-                s.doc_mut().edgeless_bodies.insert(copy.clone());
-            } else {
-                s.doc_mut().edgeless_bodies.remove(&copy);
-            }
-            if s.doc.triangle_edge_bodies.contains(&source) {
-                s.doc_mut().triangle_edge_bodies.insert(copy.clone());
-            } else {
-                s.doc_mut().triangle_edge_bodies.remove(&copy);
-            }
+            let display = BodyDisplay::of(&s.doc, &source);
+            display.give(s.doc_mut(), &copy);
         }
         if !same_source && s.doc.materials.contains_key(&copy) {
             s.doc_mut().materials.remove(&copy);
@@ -8871,8 +8891,8 @@ fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Optio
 }
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
-/// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
-/// and `body.collision` say of its source, as a pattern's copies do. Physical material is
+/// face appearances, unless it has its own (kept under its name from before), its visual style and
+/// edge lines, and what `body.mass` and `body.collision` say of it, as a pattern's copies do. Physical material is
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
@@ -8937,6 +8957,10 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
         let mass = s.doc.mass_choice(from);
         if s.doc.mass_choice(copy) != mass {
             s.doc_mut().set_mass_choice(copy, mass);
+        }
+        let display = BodyDisplay::of(&s.doc, from);
+        if BodyDisplay::of(&s.doc, copy) != display {
+            display.give(s.doc_mut(), copy);
         }
         if let Some(shape) = s.doc.collision_shapes.get(from).copied() {
             s.doc_mut().collision_shapes.insert(copy.clone(), shape);
