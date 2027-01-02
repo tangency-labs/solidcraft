@@ -2,30 +2,35 @@
 //! made (`file.insert_step` with `pmi: true`). The kernel reads the records
 //! ([`solidcraft_kernel::step_read_pmi`]); this decides what each becomes:
 //!
-//! - a datum feature on faces or edges: a datum with its letters, on its first face or edge (the
-//!   others are listed);
-//! - a geometric tolerance: a feature control frame of its characteristic on its first face or
-//!   edge (the others are listed), with its zone, Ⓜ or Ⓛ and its datums in order;
-//! - a size that establishes a datum: that datum, on the size's face.
+//! - a datum feature on faces or edges: a datum with its letters on one face or edge;
+//! - a geometric tolerance: a feature control frame of its characteristic on one face or
+//!   edge, with its zone, Ⓜ or Ⓛ and its datums in order;
+//! - a size that establishes a datum: that datum on the driven dimension;
+//! - a diameter or radius on one cylinder: a driven dimension on a projection of its circular rim.
 //!
 //! Each goes on the component of the body it is on (RFC 0025, 12.1: a part's datums mean that part),
-//! on one new annotation plane of that component square to its front view, its box beside the point
-//! its leader ends at. Not brought in yet, each listed with why: dimensions (they are plane
-//! dimensions on projected model edges), spherical zones, and frames on a datum that did not come
-//! in or is on another component.
+//! on a plane square to its front view for datums and frames, normal to the axis for sizes.
+//! Dimensions that cannot be represented, spherical zones and frames on a missing datum or one
+//! on another component are listed with why.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, annotated_face};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
-use solidcraft_doc::naming::{edge_names, face_names, face_spot};
-use solidcraft_doc::{Document, ModelBody, PlaneRef};
+use solidcraft_doc::naming::{edge_named, edge_names, face_names, face_spot};
+use solidcraft_doc::project;
+use solidcraft_doc::{Document, ModelBody, ModelState, PlaneRef};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, DatumReference, MaterialModifier, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_kernel::{PmiItem, PmiMaterial, PmiMeasured, PmiToleranceKind, PmiZone, StepImport};
+use solidcraft_kernel::{
+    EdgeCurveKind, FaceSurface, PmiDimension, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiToleranceKind, PmiZone, StepImport,
+    face_surface,
+};
+use solidcraft_sketch::{ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind};
 
 use super::standard_of;
+use crate::cmd::sketch_project;
 use crate::schema::insert_step::PmiRead;
 use crate::{EngineError, Result, Session};
 
@@ -106,23 +111,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     out.not_read = read.not_read;
     out.table_sources = read.table_sources.into_iter().map(Into::into).collect();
     let (pmi, ids) = (read.pmi, read.datum_ids);
-    for d in &pmi.dimensions {
-        let what = match &d.measured {
-            PmiMeasured::Size { .. } | PmiMeasured::PatternSize { .. } => "a size",
-            PmiMeasured::Distance { .. } => "a distance",
-            PmiMeasured::Angle { .. } => "an angle",
-        };
-        out.not_read.push(format!("{what} of {:.6}: dimensions are not brought in yet", d.value));
-    }
-    // Sizes that establish a datum carry their datum.
-    let sized_datums = pmi.dimensions.iter().zip(&ids.dimensions).filter_map(|(d, id)| match (&d.datum, &d.measured) {
-        (Some(label), PmiMeasured::Size { items, .. }) => Some((*id, label.as_str(), items.as_slice())),
-        _ => None,
-    });
-    // Each with the file's `DATUM` it establishes: two parts may each have a datum A.
-    let datums: Vec<(Option<u64>, &str, &[PmiItem])> =
-        pmi.datums.iter().zip(&ids.datums).map(|(d, id)| (*id, d.label.as_str(), d.items.as_slice())).chain(sized_datums).collect();
-    if datums.is_empty() && pmi.tolerances.is_empty() {
+    if pmi.is_empty() {
         return out;
     }
     let Some(on) = super::view_plane("front") else { return out };
@@ -186,15 +175,15 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     };
 
     let mut new_datums = Vec::new();
-    for (id, label, items) in &datums {
-        let items = built_items(items, bodies);
-        let Some(first) = items.first() else { continue };
-        if items.len() > 1 {
-            out.not_read
-                .push(format!("datum {label}: it is on its first face or edge; {} more of its faces or edges were not brought in", items.len() - 1));
-        }
-        match controls(first) {
-            Ok((component, controls, near)) => new_datums.push((*id, *label, On { component, controls, at: spot(component, near) })),
+    for (datum, id) in pmi.datums.iter().zip(&ids.datums) {
+        let label = &datum.label;
+        let items = built_items(&datum.items, bodies);
+        let [item] = items.as_slice() else {
+            out.not_read.push(format!("datum {label}: its feature came in as {} items, not one", items.len()));
+            continue;
+        };
+        match controls(item) {
+            Ok((component, controls, near)) => new_datums.push((*id, label.as_str(), On { component, controls, at: spot(component, near) })),
             Err(why) => out.not_read.push(format!("datum {label}: {why}")),
         }
     }
@@ -206,18 +195,17 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
             continue;
         }
         let items = built_items(&t.items, bodies);
-        let Some(first) = items.first() else { continue };
-        if items.len() > 1 {
-            out.not_read.push(format!("{what}: it is on its first face or edge; {} more of its faces or edges were not brought in", items.len() - 1));
-        }
-        match controls(first) {
+        let [item] = items.as_slice() else {
+            out.not_read.push(format!("{what}: its feature came in as {} items, not one", items.len()));
+            continue;
+        };
+        match controls(item) {
             Ok((component, controls, near)) => new_frames.push((t, named, On { component, controls, at: spot(component, near) })),
             Err(why) => out.not_read.push(format!("{what}: {why}")),
         }
     }
 
-    // The plane made on each component that has something to go on it.
-    let mut planes: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut planes = Vec::new();
     // The file's datums that came in, each with its component.
     let mut came_in: BTreeSet<(u64, u64)> = BTreeSet::new();
     for (id, letters, on_body) in new_datums {
@@ -234,6 +222,28 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
                 came_in.extend(id.map(|id| (id, component)));
             }
             Err(e) => out.not_read.push(format!("datum {letters}: {e}")),
+        }
+    }
+    // A datum on a size must be resolved before frames can refer to it.
+    for ((d, datum), source) in pmi.dimensions.iter().zip(&ids.dimensions).zip(&ids.dimension_sources) {
+        let record = source.record;
+        if source.with_datum && d.datum.is_none() {
+            out.not_read.push(format!("dimension #{record}: its datum could not be read"));
+            continue;
+        }
+        match add_size(s, &state, feature, bodies, &mut planes, d, &mut spot) {
+            Ok(component) => {
+                out.dimensions += 1;
+                if let Some(id) = datum {
+                    came_in.insert((*id, component));
+                    out.datums += 1;
+                }
+            }
+            Err(why) => {
+                let unit = if matches!(d.measured, PmiMeasured::Angle { .. }) { "rad" } else { "mm" };
+                let label = d.datum.as_ref().map_or_else(String::new, |l| format!(" (datum {l})"));
+                out.not_read.push(format!("dimension #{record}{label}, {} {unit}: {why}", d.value));
+            }
         }
     }
     for (t, named, on_body) in new_frames {
@@ -277,9 +287,9 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
             Err(e) => out.not_read.push(format!("tolerance `{}`: {e}", t.name)),
         }
     }
-    // A plane whose only datum or frame was refused goes again.
-    let made: BTreeSet<u64> = planes.into_values().collect();
-    let empty = |p: &AnnotationPlane| made.contains(&p.id) && p.datums.is_empty() && p.frames.is_empty();
+    // A plane whose only item was refused goes again.
+    let made: BTreeSet<u64> = planes.into_iter().map(|(_, _, id)| id).collect();
+    let empty = |p: &AnnotationPlane| made.contains(&p.id) && p.datums.is_empty() && p.frames.is_empty() && p.sketch.constraints.is_empty();
     if s.doc.annotations.planes.iter().any(empty) {
         s.doc_mut().annotations.planes.retain(|p| !empty(p));
     }
@@ -315,11 +325,156 @@ pub(in crate::cmd) fn settle_step_pmi(s: &mut Session, feature: u64) {
     }
 }
 
-/// The plane of `planes` (component → plane) for `component`, made, `on` in the component's frame,
-/// the first time it is asked for.
-fn plane_for(s: &mut Session, planes: &mut BTreeMap<u64, u64>, component: u64, on: Plane) -> Result<u64> {
-    if let Some(plane) = planes.get(&component) {
-        return Ok(*plane);
+/// A size may use either end of the same cylinder. Only use a closed circle shared
+/// with a plane: a second curved neighbour would be another target on re-export.
+fn rim(b: &ModelBody, face: usize) -> Option<usize> {
+    let topology = b.body.topology();
+    topology.face_edge_loops(face)?.into_iter().flatten().find_map(|(edge, _)| {
+        let edge = edge as usize;
+        let [first, second] = topology.edge_face_pair(edge)?;
+        let other = if first as usize == face {
+            second
+        } else if second as usize == face {
+            first
+        } else {
+            return None;
+        };
+        let [start, end] = topology.edge_vertices(edge)?;
+        (start == end
+            && matches!(b.body.edge_curve_kind(edge), EdgeCurveKind::Circle { .. })
+            && matches!(face_surface(&b.body, other as usize), Some(FaceSurface::Plane { .. })))
+        .then_some(edge)
+    })
+}
+
+/// The reader has converted both nominal and deviations to mm. Do not repair an
+/// inverted interval or drop part of a tolerance to make it fit the sketch.
+fn size_tolerance(d: &PmiDimension) -> std::result::Result<Option<DimensionTolerance>, String> {
+    let tolerance = match (&d.fit, d.deviations) {
+        (None, None) => return Ok(None),
+        (None, Some([upper, lower])) => DimensionTolerance::PlusMinus { plus: upper, minus: -lower },
+        (Some(fit), None) => DimensionTolerance::Fit { fit: format!("{}{}", fit.deviation, fit.grade) },
+        (Some(_), Some(_)) => return Err("it has both a fit and deviations".into()),
+    };
+    Ok(Some(tolerance))
+}
+
+/// Follow the file's one face through this import. Project as sketch.dimension does,
+/// but check the persistent name against the exact rim before keeping the projection.
+fn add_size(
+    s: &mut Session,
+    state: &ModelState,
+    feature: u64,
+    bodies: &[Option<String>],
+    planes: &mut Vec<(u64, Plane, u64)>,
+    d: &PmiDimension,
+    spot: &mut impl FnMut(u64, [f64; 2]) -> [f64; 2],
+) -> std::result::Result<u64, String> {
+    let PmiMeasured::Size { size, items } = &d.measured else {
+        return Err(match d.measured {
+            PmiMeasured::PatternSize { .. } => "a size on a pattern is not brought in yet",
+            PmiMeasured::Angle { .. } => "an angular location is not brought in yet",
+            _ => "a distance is not brought in yet",
+        }
+        .into());
+    };
+    let [PmiItem::Face(f)] = items.as_slice() else {
+        return Err(format!("its size is not on one face ({} items)", items.len()));
+    };
+    let role = match d.qualifier {
+        None => DimensionRole::Normal,
+        Some(PmiQualifier::Theoretical) => DimensionRole::Exact,
+        Some(PmiQualifier::Auxiliary) => DimensionRole::Auxiliary,
+    };
+    let tolerance = size_tolerance(d)?;
+    solidcraft_sketch::tolerance::check_annotation(role, tolerance.as_ref(), None, false)?;
+    let name = bodies.get(f.body).and_then(Option::as_ref).ok_or("its body did not come in")?;
+    let b = state.body(name).filter(|b| b.feature == feature).ok_or("its imported body is missing")?;
+    let Some(FaceSurface::Cylinder { axis, radius, .. }) = face_surface(&b.body, f.face) else {
+        return Err("its face is not a cylinder".into());
+    };
+    // Only roundoff in reading the two lengths is allowed, never the specified tolerance.
+    const ROUNDING_MM: f64 = 1e-7;
+    let (kind, factor) = match size {
+        PmiSize::Diameter => ("diameter", 2.0),
+        PmiSize::Radius => ("radius", 1.0),
+    };
+    let agrees = |r: f64| d.value.is_finite() && d.value > 0.0 && (factor * r - d.value).abs() <= ROUNDING_MM;
+    if !agrees(radius) {
+        return Err(format!("its nominal {kind} disagrees with the cylinder ({} mm)", factor * radius));
+    }
+    let faces = face_names(b);
+    if faces.get(f.face).and_then(|face| annotated_face(b, face)) != Some(f.face) {
+        return Err("its cylinder has no unique face name".into());
+    }
+    let edge = rim(b, f.face).ok_or("its cylinder has no whole circular rim beside a plane")?;
+    let offset = s.doc.model_body_offset(b);
+    let normal = offset.map_or(axis.vec(), |m| solidcraft_doc::apply_vector(m, axis.vec()));
+    let on = Plane::from_normal(Vec3::ZERO, normal).ok_or("its cylinder has no axis")?;
+    let component = s.doc.model_body_component(b);
+    let id = plane_for(s, planes, component, on).map_err(|e| e.to_string())?;
+    let annotation = s.doc.annotations.plane(id).ok_or("the plane is gone")?;
+    if annotation.sketch.links.len() >= sketch_project::MAX_PROJECTED_ENTITIES {
+        return Err("too many projections on its annotation plane".into());
+    }
+    let framed = sketch_project::state_for_sketch(s, &s.doc, id, state, &[name]).map_err(|e| e.to_string())?;
+    let plane = s.doc.annotation_sketch_plane(&BTreeMap::new(), &framed, annotation).map_err(|e| e.to_string())?;
+    let projected = project::project_edge_by_index(&framed, &plane, name, edge).map_err(|e| e.to_string())?;
+    let saved = project::resolved_edge_name(&framed, &projected).ok_or("its rim has no persistent name")?;
+    if saved.is_empty() || edge_named(b, &saved) != Some(edge) {
+        return Err("the projected edge does not identify its rim uniquely".into());
+    }
+    let mut sketch = annotation.sketch.clone();
+    let link = sketch.add_link(LinkKind::Project, projected.source, &projected.geom).map_err(|e| e.to_string())?;
+    let stored = sketch.links.iter_mut().find(|l| l.id == link).ok_or("the projection is gone")?;
+    stored.read_planes = project::unturned_planes(&s.doc, Some(id));
+    stored.numbered_piece = project::names_numbered_piece(&saved);
+    stored.edge_name = Some(saved);
+    let curves = sketch.link_curves(&link);
+    let [c] = curves.as_slice() else { return Err("its rim did not project to one curve".into()) };
+    let Some(CurveKind::Circle { c: centre, r }) = sketch.curves.get(*c).map(|curve| &curve.kind) else {
+        return Err("its rim did not project to a circle".into());
+    };
+    if !agrees(*r) {
+        return Err(format!("its projected {kind} disagrees with its nominal value"));
+    }
+    let centre = sketch.point(*centre).ok_or("its centre is missing")?;
+    let kind = match size {
+        PmiSize::Diameter => ConstraintKind::Diameter { c: *c, value: d.value },
+        PmiSize::Radius => ConstraintKind::Radius { c: *c, value: d.value },
+    };
+    let dimension = sketch.add_constraint(kind, None).map_err(|e| e.to_string())?;
+    let constraint = sketch.constraints.iter_mut().find(|k| k.id == dimension).ok_or("the size is gone")?;
+    constraint.driven = true;
+    constraint.tolerance = tolerance;
+    constraint.role = role;
+    // Keep the link, size and any associated datum together or none of them.
+    let mut probe = s.doc.annotations.clone();
+    probe.plane_mut(id).ok_or("the plane is gone")?.sketch = sketch;
+    if let Some(label) = &d.datum {
+        if probe.datum_lettered(component, label).is_some() {
+            return Err(format!("{} has a datum {label} already", component_words(s, component)));
+        }
+        let datum = ModelDatum {
+            id: s.doc.next_item_id().map_err(|e| e.to_string())?,
+            controls: ModelControls::Dimension { constraint: dimension },
+            at: spot(component, [centre.x, centre.y]),
+            letters: label.clone(),
+        };
+        probe.plane_mut(id).ok_or("the plane is gone")?.datums.push(datum);
+    }
+    probe.validate().map_err(|e| e.to_string())?;
+    if d.datum.is_some() {
+        s.doc_mut().allocate_id().map_err(|e| e.to_string())?;
+    }
+    s.doc_mut().annotations = probe;
+    Ok(component)
+}
+
+/// Reuse this import's plane for the same component and reading direction.
+fn plane_for(s: &mut Session, planes: &mut Vec<(u64, Plane, u64)>, component: u64, on: Plane) -> Result<u64> {
+    if let Some((_, _, id)) = planes.iter().find(|(owner, p, _)| *owner == component && (p.normal() == on.normal() || p.normal() == -on.normal())) {
+        return Ok(*id);
     }
     let id = s.doc.next_item_id()?;
     let mut probe = s.doc.annotations.clone();
@@ -336,7 +491,7 @@ fn plane_for(s: &mut Session, planes: &mut BTreeMap<u64, u64>, component: u64, o
     probe.validate().map_err(|e| EngineError::Other(e.to_string()))?;
     s.doc_mut().allocate_id()?;
     s.doc_mut().annotations = probe;
-    planes.insert(component, id);
+    planes.push((component, on, id));
     Ok(id)
 }
 

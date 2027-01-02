@@ -6722,7 +6722,7 @@ fn a_step_export_names_the_component_of_a_plane_whose_name_another_component_has
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
 /// (on faces and an edge) and the frames come back on the imported faces and edges, with their
 /// letters, characteristics, zones, modifiers and datums, every reference found; the second
-/// export writes the same datums and tolerances. Dimensions are listed as not brought in yet.
+/// export writes the same datums and tolerances and the bore diameter.
 #[test]
 fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     let mut s = model_fixture();
@@ -6766,12 +6766,11 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     let reply = run(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     let pmi = &reply["pmi"];
     assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(4), Some(3)), "{reply}");
-    let not_read: Vec<&str> = pmi["not_read"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert_eq!(not_read.len(), 1, "{not_read:?}");
-    assert!(not_read[0].contains("dimensions are not brought in yet"), "{not_read:?}");
+    assert_eq!(pmi["dimensions"], 1, "{reply}");
+    assert!(pmi.get("not_read").is_none(), "{reply}");
     let list = run(&mut t, "annotation.list", json!({}));
     let items = list["items"].as_array().unwrap();
-    assert_eq!(items.len(), 7, "{list}");
+    assert_eq!(items.len(), 8, "{list}");
     assert!(items.iter().all(|i| i["status"] == "ok"), "every reference is found: {list}");
     let mut letters: Vec<&str> = items.iter().filter(|i| i["kind"] == "datum").filter_map(|i| i["text"].as_str()).collect();
     letters.sort_unstable();
@@ -6784,6 +6783,7 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     let rewrote = run(&mut t, "file.export_step", json!({"path": again.to_string_lossy(), "pmi": true, "bodies": reply["bodies"]}));
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!((rewrote["pmi"]["datums"].as_u64(), rewrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{rewrote}");
+    assert_eq!(rewrote["pmi"]["dimensions"], 1, "{rewrote}");
     assert!(rewrote["pmi"].get("not_written").is_none(), "{rewrote}");
     assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
 }
@@ -7510,6 +7510,236 @@ fn model_with_dimensioned_bore() -> (Session, u64) {
         json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
     );
     (s, plane)
+}
+
+/// #36561: a file with only a size still needs a plane. Read the actual projected
+/// diameter, its limits and its named edge before and after the native save.
+#[test]
+fn step_diameter_alone_follows_the_bore_through_save_edit_and_export() {
+    fn check(s: &mut Session) -> Value {
+        let q = run(s, "annotation.query", json!({"kind": "dimension"}));
+        assert_eq!(q["total"], 1, "{q}");
+        let d = &q["items"][0];
+        assert_eq!(
+            json!([d["status"], d["measures"], d["unit"], d["nominal"], d["lower"], d["upper"]]),
+            json!(["ok", "diameter", "mm", 12.0, 11.95, 12.1]),
+            "{q}"
+        );
+        let list = run(s, "annotation.list", json!({}));
+        let edge = &list["items"][0]["references"][0];
+        assert_eq!(edge["kind"], "edge", "{list}");
+        assert!(edge["name"].as_str().is_some_and(|name| !name.is_empty()), "{list}");
+        edge.clone()
+    }
+    let (mut original, _) = model_with_dimensioned_bore();
+    check(&mut original);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Bore.step");
+    let file = dir.path().join("Bore.sc");
+    let wrote = run(&mut original, "file.export_step", json!({"path": path, "pmi": true, "ap242_edition": 3}));
+    assert_eq!(wrote["pmi"]["dimensions"], 1);
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path, "pmi": true}));
+    let pmi = &reply["pmi"];
+    assert_eq!(pmi["dimensions"], 1, "{reply}");
+    assert!(pmi.get("not_read").is_none(), "{reply}");
+    let plane = pmi["plane"].as_u64().unwrap();
+    let edge = check(&mut s);
+    let state = s.model.state();
+    let b = state.body(edge["body"].as_str().unwrap()).unwrap();
+    let index = solidcraft_doc::naming::edge_named(b, edge["name"].as_str().unwrap()).unwrap();
+    assert!(b.body.topology().edge_faces(index).iter().any(|f| {
+        matches!(solidcraft_kernel::face_surface(&b.body, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 6.0).abs() < 1e-9)
+    }));
+    let saved = s.doc.annotations.plane(plane).unwrap();
+    assert_eq!(saved.component, s.doc.model_body_component(b));
+    let dimension = saved.sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap();
+    assert!(dimension.driven && dimension.param.is_none());
+    let id = dimension.id.clone();
+    run(&mut s, "file.save", json!({"path": file}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": file}));
+    assert_eq!(check(&mut reopened), edge);
+    run(&mut reopened, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "tolerance": {"plus": 0.2, "minus": 0.05}}));
+    let (written, text) = export_pmi(&mut reopened, json!({"bodies": reply["bodies"]}));
+    assert_eq!(written["dimensions"], 1, "{written}");
+    assert!(written.get("not_written").is_none(), "{written}");
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    let read = solidcraft_kernel::step_read_pmi(&text, &imported.bodies).unwrap();
+    let [size] = read.pmi.dimensions.as_slice() else { panic!("{read:?}") };
+    assert!((size.value - 12.0).abs() < 1e-9);
+    assert_eq!(size.deviations, Some([0.2, -0.05]));
+    let edited = dir.path().join("Edited.step");
+    std::fs::write(&edited, text).unwrap();
+    let mut again = Session::default();
+    let reply = run(&mut again, "doc.open", json!({"path":edited,"pmi":true}));
+    assert_eq!(reply["pmi"]["dimensions"], 1, "{reply}");
+    let query = run(&mut again, "annotation.query", json!({"kind":"dimension"}));
+    let d = &query["items"][0];
+    assert_eq!(json!([d["measures"], d["nominal"], d["lower"], d["upper"], d["status"]]), json!(["diameter", 12.0, 11.95, 12.2, "ok"]), "{query}");
+}
+
+/// An end view of a Z bore is not the standard front plane. Author the STEP
+/// requirement independently of the PMI writer, using the exported solid's ids.
+#[test]
+fn step_diameter_opens_a_fit_and_lists_unresolved_sizes() {
+    use solidcraft_kernel::api::record::step::p21;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Plate.step");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [30, 20, -1], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "file.export_step", json!({"path": path, "ap242_edition": 4}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let entity = |name: &str| *ex.entities.iter().find(|(_, e)| e.name() == name).unwrap().0;
+    let shape = entity("PRODUCT_DEFINITION_SHAPE");
+    let rep = entity("ADVANCED_BREP_SHAPE_REPRESENTATION");
+    let context = ex.get(rep).unwrap().params()[2].as_ref_id().unwrap();
+    let wall = *ex
+        .entities
+        .iter()
+        .find(|(_, e)| {
+            e.name() == "ADVANCED_FACE" && e.params()[2].as_ref_id().and_then(|id| ex.get(id)).is_some_and(|s| s.name() == "CYLINDRICAL_SURFACE")
+        })
+        .unwrap()
+        .0;
+    let records = format!(
+        "#90000=SHAPE_ASPECT('','',#{shape},.T.);
+#90001=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#90000,#{rep},#{wall});
+#90002=DIMENSIONAL_SIZE(#90000,'diameter');
+#90003=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#90002,#90004);
+#90004=SHAPE_DIMENSION_REPRESENTATION('',(#90005),#{context});
+#90005=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(20.),#90006)REPRESENTATION_ITEM('nominal value'));
+#90006=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#90007=PLUS_MINUS_TOLERANCE(#90008,#90002);
+#90008=LIMITS_AND_FITS('H','hole','7','');
+"
+    );
+    let open = |records: &str, pmi: bool| {
+        let mut step = text.clone();
+        step.insert_str(text.rfind("ENDSEC;").unwrap(), records);
+        std::fs::write(&path, step).unwrap();
+        let mut s = Session::default();
+        let reply = run(&mut s, "doc.open", json!({"path": path, "pmi": pmi}));
+        (s, reply)
+    };
+    let (plain, reply) = open(&records, false);
+    assert!(reply.get("pmi").is_none() && plain.doc.annotations.planes.is_empty());
+    let (mut part, reply) = open(&records, true);
+    assert_eq!(reply["pmi"]["dimensions"], 1, "{reply}");
+    let q = run(&mut part, "annotation.query", json!({"kind": "dimension"}));
+    let d = &q["items"][0];
+    assert_eq!(json!([d["measures"], d["nominal"], d["fit"], d["status"]]), json!(["diameter", 20.0, "H7", "ok"]), "{q}");
+    let saved = dir.path().join("Fit.sc");
+    run(&mut part, "file.save", json!({"path":saved}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":saved}));
+    assert_eq!(run(&mut reopened, "annotation.query", json!({"kind":"dimension"})), q);
+    let (report, exported) = export_pmi(&mut reopened, json!({"visible_only":true,"ap242_edition":4}));
+    assert_eq!(report["dimensions"], 1, "{report}");
+    assert!(exported.contains("LIMITS_AND_FITS('H','hole','7','')"));
+    let bare = records.split("#90007=").next().unwrap();
+    for (name, role) in [("theoretical", "exact"), ("auxiliary", "auxiliary")] {
+        let radius = bare.replace("'diameter'", "'radius'").replace("20.", "10.").replace("(#90005)", "(#90005,#90009)");
+        let radius = format!("{radius}#90009=DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','{name}');\n");
+        let (mut part, reply) = open(&radius, true);
+        assert_eq!(reply["pmi"]["dimensions"], 1, "{reply}");
+        let q = run(&mut part, "annotation.query", json!({"kind":"dimension"}));
+        let d = &q["items"][0];
+        assert_eq!(json!([d["measures"], d["nominal"], d["role"], d["status"]]), json!(["radius", 10.0, role, "ok"]), "{q}");
+        let (report, exported) = export_pmi(&mut part, json!({"visible_only":true,"ap242_edition":4}));
+        assert_eq!(report["dimensions"], 1, "{report}");
+        assert!(exported.contains(",'radius');") && exported.contains(&format!("'dimensional note','{name}'")));
+    }
+    let linked = records.replace("#90002=DIMENSIONAL_SIZE(#90000,'diameter');",&format!(
+        "#90002=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('B','',#{shape},.T.,#90002,'diameter');\n#90010=DATUM('B','',#{shape},.F.,'B');\n#90011=SHAPE_ASPECT_RELATIONSHIP('','',#90002,#90010);"
+    )).replace(&format!("#90000,#{rep},"), &format!("#90002,#{rep},"));
+    let (mut part, reply) = open(&linked, true);
+    assert_eq!(reply["pmi"]["datums"], 1, "{reply}");
+    let q = run(&mut part, "annotation.query", json!({"kind":"dimension"}));
+    assert_eq!(q["items"][0]["fit"], "H7", "{q}");
+    let bad_target = linked.replace(".T.,#90002,", ".T.,#90000,");
+    let mixed = format!("{bad_target}{}", bare.replace("#9000", "#9010"));
+    let (mut part, reply) = open(&mixed, true);
+    assert_eq!(reply["pmi"]["dimensions"], 1, "{reply}");
+    assert_eq!(reply["pmi"]["datums"], 0, "{reply}");
+    assert!(reply["pmi"]["not_read"][0].as_str().unwrap().contains("#90002"), "{reply}");
+    let q = run(&mut part, "annotation.query", json!({"kind":"dimension"}));
+    assert_eq!(q["total"], 1, "{q}");
+    assert!(q["items"][0].get("fit").is_none());
+    let flat = *ex.entities.iter().find(|(id, e)| **id != wall && e.name() == "ADVANCED_FACE").unwrap().0;
+    let split = format!("ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#90000,#{rep},SET_REPRESENTATION_ITEM((#{wall},#{flat})))");
+    let single = format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#90000,#{rep},#{wall})");
+    for (bad, why) in [
+        (records.replace("20.", "19."), "nominal diameter"),
+        (records.replace(&format!("#{rep},#{wall}"), &format!("#{rep},#{flat}")), "not a cylinder"),
+        (records.replace("'H','hole'", "'I','hole'"), "fit class"),
+        (records.replace("'diameter'", "'radius'"), "nominal radius"),
+        (
+            format!("{}#90009=DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','auxiliary');\n", records.replace("(#90005)", "(#90005,#90009)")),
+            "no tolerance",
+        ),
+        (linked.replace("#90011=SHAPE_ASPECT_RELATIONSHIP('','',#90002,#90010);", ""), "no datum"),
+        (format!("{linked}#90012=DATUM('C','',#{shape},.F.,'C');\n#90013=SHAPE_ASPECT_RELATIONSHIP('','',#90002,#90012);\n"), "several datums"),
+        (records.replace(&single, &split), "one face"),
+    ] {
+        let (part, reply) = open(&bad, true);
+        assert!(part.doc.annotations.planes.is_empty(), "{reply}");
+        assert!(reply["pmi"].get("dimensions").is_none(), "{reply}");
+        let lost = reply["pmi"]["not_read"].as_array().unwrap();
+        assert_eq!(lost.len(), 1, "{reply}");
+        assert!(lost[0].as_str().unwrap().contains(why), "{reply}");
+    }
+}
+
+/// A datum feature that is itself a size stays on that dimension. The frame
+/// must refer to the same datum, including after the STEP file goes away.
+#[test]
+fn step_diameter_datum_stays_on_the_size_and_serves_its_frame() {
+    let (mut original, plane) = model_with_dimensioned_bore();
+    let constraint = run(&mut original, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].clone();
+    run(&mut original, "annotation.datum.add", json!({"plane":plane, "controls":{"dimension":constraint}, "letters":"B", "at":[60,50]}));
+    run(
+        &mut original,
+        "annotation.frame.add",
+        json!({"plane":plane,"controls":{"face":[40,20,0]},"at":[0,-20],"characteristic":"perpendicularity","tolerance_mm":0.05,"datums":[{"letters":"B"}]}),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let step = dir.path().join("Plate.step");
+    for edition in [3, 4] {
+        let file = dir.path().join(format!("Plate{edition}.sc"));
+        let (_, text) = export_pmi(&mut original, json!({"ap242_edition":edition}));
+        assert_eq!(text.matches("=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE(").count(), 1);
+        std::fs::write(&step, text).unwrap();
+        let mut part = Session::default();
+        let reply = run(&mut part, "file.insert_step", json!({"path":step, "pmi":true,"link":false}));
+        let pmi = &reply["pmi"];
+        assert_eq!(json!([pmi["dimensions"], pmi["datums"], pmi["tolerances"]]), json!([1, 1, 1]), "{reply}");
+        assert!(pmi.get("not_read").is_none(), "{reply}");
+        let query = |s: &mut Session| run(s, "annotation.query", json!({"members":true}));
+        let before = query(&mut part);
+        assert_eq!(before["total"], 3, "{before}");
+        let items = before["items"].as_array().unwrap();
+        let datum = items.iter().find(|r| r["kind"] == "datum").unwrap();
+        let size = items.iter().find(|r| r["kind"] == "dimension").unwrap();
+        let frame = items.iter().find(|r| r["characteristic"] == "perpendicularity").unwrap();
+        assert_eq!(datum["of"], size["id"], "{before}");
+        assert_eq!(frame["datums"][0]["id"], datum["id"], "{before}");
+        assert_eq!(frame["datums"][0]["letters"], "B");
+        assert!(items.iter().all(|row| row["status"] == "ok"), "{before}");
+        run(&mut part, "file.save", json!({"path":file}));
+        std::fs::remove_file(&step).unwrap();
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path":file}));
+        assert_eq!(query(&mut reopened), before);
+        let (report, text) = export_pmi(&mut reopened, json!({"visible_only":true,"ap242_edition":edition}));
+        assert!(report.get("not_written").is_none(), "{report}");
+        assert_eq!(text.matches("=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('B'").count(), 1);
+        assert!(!text.contains("=DATUM_FEATURE("));
+        assert_eq!(text.matches("PERPENDICULARITY_TOLERANCE(").count(), 1);
+    }
 }
 
 /// #41641: the diameter and its two limits still refer to the bore after an Edition 2 export.

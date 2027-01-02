@@ -104,7 +104,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
             "AP242 Edition 4 text files with work instructions → step_tasks (see file.insert_step); ",
-            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, planes?, datums, tolerances, table_sources?, not_read?}); a STEP file with alternative shapes of a part → representations: [{part, name?, kind, status}] (see file.insert_step); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, planes?, datums, tolerances, dimensions?, table_sources?, not_read?}); a STEP file with alternative shapes of a part → representations: [{part, name?, kind, status}] (see file.insert_step); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -12038,17 +12038,34 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cache = solidcraft_io::ImportCache::new(dir.join("imports"));
-        // A box with datum A on its bottom face, written with its PMI.
+        // Datum A on the bottom and a one-inch bore, written in inches.
         let mut source = Session::default();
-        source.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30})).unwrap();
+        source.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        source
+            .execute(
+                "solid.cylinder",
+                &json!({"base": [40, -1, 15], "axis": "Y", "radius": 12.7, "height": 42, "operation": "cut", "targets": ["Box"]}),
+            )
+            .unwrap();
         let plane = source.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
         source.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        source
+            .execute("sketch.dimension", &json!({"sketch": plane, "type": "diameter", "entities": [{"body": "Box", "edge": [52.7, 0, 15]}]}))
+            .unwrap();
         let path = dir.join("Box.step").to_string_lossy().to_string();
-        let wrote = source.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap();
+        let wrote = source.execute("file.export_step", &json!({"path": path, "pmi": true, "units": "in"})).unwrap();
         assert_eq!(wrote["pmi"]["datums"].as_u64(), Some(1), "{wrote}");
+        assert_eq!(wrote["pmi"]["dimensions"], 1, "{wrote}");
         let open = |pmi: bool| {
-            let (s, reply) = open_step(&path, &json!({"pmi": pmi}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
+            let (mut s, reply) = open_step(&path, &json!({"pmi": pmi}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
             let datums: usize = s.doc.annotations.planes.iter().map(|plane| plane.datums.len()).sum();
+            let sizes = s.execute("annotation.query", &json!({"kind": "dimension"})).unwrap();
+            assert_eq!(sizes["total"], usize::from(pmi), "{sizes}");
+            if pmi {
+                assert_eq!(reply["pmi"]["dimensions"], 1, "{reply}");
+                assert_eq!(sizes["items"][0]["nominal"], 25.4, "{sizes}");
+                assert_eq!(sizes["items"][0]["status"], "ok", "{sizes}");
+            }
             (datums, reply.get("pmi").is_some(), reply["import_reused"].clone())
         };
         assert_eq!(open(false), (0, false, json!(false)), "no PMI, fresh import");

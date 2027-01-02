@@ -941,6 +941,151 @@ fn many_tolerances_on_large_groups_are_each_read_or_listed() {
     assert!(own > 0 && listed > 0 && own + listed == 600, "{own} read, {listed} listed");
 }
 
+/// #36561: a second size must not change, strip or supply the first one's tolerance.
+/// The nominal is in inches, the lower deviation in mm and the upper one in cm.
+#[test]
+fn step_diameter_keeps_its_units_and_refuses_incomplete_requirements() {
+    let records = "#320=DIMENSIONAL_SIZE(#222,'diameter');
+#321=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#320,#322);
+#322=SHAPE_DIMENSION_REPRESENTATION('',(#323),#9);
+#323=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#324)REPRESENTATION_ITEM('nominal value'));
+#324=(CONVERSION_BASED_UNIT('inch',#325)LENGTH_UNIT()NAMED_UNIT(#326));
+#325=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);
+#326=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);
+#327=PLUS_MINUS_TOLERANCE(#328,#320);
+#328=TOLERANCE_VALUE(#329,#330);
+#329=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.05),#5);
+#330=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01),#331);
+#331=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));
+#332=TYPE_QUALIFIER('maximum');
+#333=DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','envelope requirement');
+#334=LIMITS_AND_FITS('H','hole','7','');
+#340=DIMENSIONAL_SIZE(#226,'diameter');
+#341=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#340,#342);
+#342=SHAPE_DIMENSION_REPRESENTATION('',(#343),#9);
+#343=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(20.),#5)REPRESENTATION_ITEM('nominal value'));
+#344=PLUS_MINUS_TOLERANCE(#334,#340);";
+    let read = |records: &str| {
+        let sample = include_str!("../../../../docs/formats/samples/pmi-block.step");
+        let text = sample.replace(END, &format!("{records}\n{END}"));
+        let (pmi, _, left) = read_ids(&p21::parse(&text).unwrap());
+        (pmi.dimensions, left)
+    };
+    let (both, left) = read(records);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(both.len(), 2);
+    assert_eq!((both[0].value, both[0].deviations), (25.4, Some([0.1, -0.05])));
+    assert_eq!(both[1].fit, Some(PmiFit { deviation: "H".into(), grade: "7".into() }));
+    // All the links can precede their targets.
+    let reversed = records.lines().rev().collect::<Vec<_>>().join("\n");
+    assert_eq!(read(&reversed), (both.clone(), Vec::new()));
+    let repeated = (0..256)
+        .map(|i| {
+            format!(
+                "#{}=DIMENSIONAL_SIZE(#222,'radius');\n#{}=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#{},#322);\n",
+                500 + 2 * i,
+                501 + 2 * i,
+                500 + 2 * i
+            )
+        })
+        .collect::<String>();
+    let (many, left) = read(&format!("{records}\n{repeated}"));
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(many.len(), 258);
+    assert!(many[2..].iter().all(|d| d.value == 25.4 && matches!(d.measured, PmiMeasured::Size { size: PmiSize::Radius, .. })));
+    for (before, after, why) in [
+        ("(#329,#330)", "(#330,#329)", "lower deviation"),
+        ("(#329,#330)", "(#329,#330,#330)", "exactly two limits"),
+        ("(#329,#330)", "(#329,#329)", "lower deviation"),
+        ("LENGTH_MEASURE(1.)", "LENGTH_MEASURE(0.)", "positive finite length"),
+        ("(#323)", "(#99999)", "missing"),
+        ("LENGTH_MEASURE(1.),#324", "LENGTH_MEASURE(1.),#99999", "unit"),
+        ("(#323)", "(#323,#333,#333)", "envelope requirement"),
+        ("#322=SHAPE_DIMENSION_REPRESENTATION", "#322=REPRESENTATION", "shape dimension representation"),
+        ("#321=DIMENSIONAL", "#345=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#320,#342);\n#321=DIMENSIONAL", "more than one value representation"),
+        ("(#323)", "(#323,#333)", "envelope requirement"),
+        ("(#323)", "(#323,#323)", "more than one nominal"),
+        ("#324)REPRESENTATION_ITEM", "#324)QUALIFIED_REPRESENTATION_ITEM((#332))REPRESENTATION_ITEM", "maximum"),
+        ("LENGTH_MEASURE(-0.05)", "MASS_MEASURE(-0.05)", "length measure"),
+        ("#331=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))", "#331=SI_UNIT(*,$,.RADIAN.)", "angle"),
+        ("#328=TOLERANCE_VALUE", "#335=PLUS_MINUS_TOLERANCE(#334,#320);\n#328=TOLERANCE_VALUE", "more than one tolerance"),
+        ("#328=TOLERANCE_VALUE(#329,#330)", "#328=LIMITS_AND_FITS('H','shaft','7','')", "limits and fits"),
+        ("#328=TOLERANCE_VALUE(#329,#330)", "#328=LIMITS_AND_FITS('H','hole','7','extra')", "limits and fits"),
+    ] {
+        assert_eq!(records.matches(before).count(), 1);
+        let (sizes, left) = read(&records.replace(before, after));
+        assert_eq!(sizes, both[1..], "{after}");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("dimension #320:") && left[0].contains(why), "{left:?}");
+    }
+}
+
+/// #36561: exercise the native body reader and the file-to-body mapping, without
+/// first asking the PMI writer to decide which entity the size should identify.
+#[test]
+fn step_diameter_resolves_the_named_wall_of_an_imported_bore() {
+    let plate = crate::box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+    let tool = crate::cylinder(Vec3::new(30.0, 20.0, -1.0), Vec3::Z, 10.0, 12.0).unwrap();
+    let bore = crate::boolean(&plate, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let part = ExportBody { name: "Plate".into(), body: &bore, color: None };
+    for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+        let header = StepHeader { edition, ..StepHeader::default() };
+        let exported = step_export_bodies_with_pmi(std::slice::from_ref(&part), &header, |_, _| String::new(), &StepPmi::default()).unwrap();
+        let wall = exported.face_ids[0][side(&bore)];
+        let ex = p21::parse(&exported.text).unwrap();
+        let entity = |name: &str| *ex.entities.iter().find(|(_, e)| e.name() == name).unwrap().0;
+        let rep = entity("ADVANCED_BREP_SHAPE_REPRESENTATION");
+        let shape = entity("PRODUCT_DEFINITION_SHAPE");
+        let context = ex.get(rep).unwrap().params()[2].as_ref_id().unwrap();
+        let records = format!(
+            "#90000=SHAPE_ASPECT('','',#{shape},.T.);
+#90001=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#90000,#{rep},#{wall});
+#90002=DIMENSIONAL_SIZE(#90000,'diameter');
+#90003=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#90002,#90004);
+#90004=SHAPE_DIMENSION_REPRESENTATION('',(#90005),#{context});
+#90005=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(20.),#90006)REPRESENTATION_ITEM('nominal value'));
+#90006=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#90007=PLUS_MINUS_TOLERANCE(#90008,#90002);
+#90008=LIMITS_AND_FITS('H','hole','7','');
+"
+        );
+        let read = |rows: &str| {
+            let mut text = exported.text.clone();
+            text.insert_str(text.rfind("ENDSEC;").unwrap(), rows);
+            let imported = crate::step_import(&text).unwrap();
+            assert_eq!(imported.bodies.len(), 1);
+            let pmi = step_read_pmi(&text, &imported.bodies).unwrap();
+            let [d] = pmi.pmi.dimensions.as_slice() else { panic!("{pmi:?}") };
+            let PmiMeasured::Size { size, items } = &d.measured else { panic!("{d:?}") };
+            let [PmiItem::Face(f)] = items.as_slice() else { panic!("{items:?}") };
+            assert_eq!((*size, f.body, f.face), (PmiSize::Diameter, 0, side(&imported.bodies[0].body)));
+            assert!(
+                matches!(crate::face_surface(&imported.bodies[0].body, f.face),Some(crate::FaceSurface::Cylinder{radius,..}) if (radius-10.0).abs()<1e-9)
+            );
+            assert_eq!(d.value, 20.0);
+            assert_eq!(d.fit, Some(PmiFit { deviation: "H".into(), grade: "7".into() }));
+            assert_eq!(pmi.datum_ids.dimension_sources.len(), 1);
+            assert_eq!(pmi.datum_ids.dimension_sources[0].record, 90002);
+            pmi
+        };
+        let plain = read(&records);
+        assert!(plain.not_read.is_empty() && plain.pmi.tolerances.is_empty() && plain.pmi.datums.is_empty(), "{plain:?}");
+        assert_eq!(plain.datum_ids.dimensions, [None]);
+        assert!(!plain.datum_ids.dimension_sources[0].with_datum);
+        let linked=records.replace("#90002=DIMENSIONAL_SIZE(#90000,'diameter');",&format!(
+            "#90002=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('B','',#{shape},.T.,#90002,'diameter');\n#90010=DATUM('B','',#{shape},.F.,'B');\n#90011=SHAPE_ASPECT_RELATIONSHIP('','',#90002,#90010);"
+        )).replace(&format!("#90000,#{rep},"), &format!("#90002,#{rep},"));
+        let named = read(&linked);
+        assert!(named.not_read.is_empty(), "{named:?}");
+        assert_eq!(named.pmi.dimensions[0].datum.as_deref(), Some("B"));
+        assert_eq!(named.datum_ids.dimensions, [Some(90010)]);
+        assert!(named.datum_ids.dimension_sources[0].with_datum);
+        let mixed = read(&format!("{records}#90012=DIMENSIONAL_SIZE(#90000,'diameter');\n"));
+        assert_eq!(mixed.not_read.len(), 1);
+        assert!(mixed.not_read[0].starts_with("dimension #90012: no value"), "{mixed:?}");
+    }
+}
+
 /// #36561: a size on a pattern keeps each feature with all its faces (a bore of two halves is
 /// one), and a size with a datum on several faces lists that datum.
 #[test]
@@ -956,6 +1101,9 @@ fn a_size_on_a_group_keeps_its_features_apart() {
         PmiMeasured::Size { items, .. } => vec![items.len()],
         other => panic!("a size: {other:?}"),
     };
+    let around = on("ALL_AROUND_SHAPE_ASPECT", &["#208"], "");
+    assert!(around.pmi.dimensions.is_empty());
+    assert!(around.not_read.iter().any(|why| why.starts_with("dimension #321:") && why.contains("all around")), "{:?}", around.not_read);
     let halves = ["SET_REPRESENTATION_ITEM((#208,#201))", "SET_REPRESENTATION_ITEM((#165,#187))"];
     assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "")), [2, 2]);
     assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "#330=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);")), [2, 2], "the first twice");
