@@ -104,6 +104,14 @@
 //! enclosures of the rounding). A rail may be split at the ball's seam; an end may not, and such
 //! a face is offset as any other.
 //!
+//! **A neighbour used up with it** (solidcraft#45701). Mating N1' and N2' across P' says that both
+//! are still there where they meet. The flat rim of a recess in the top of a part with a slanted
+//! outer side is such a strip, and the recess's own wall N2 ends at the recess's floor M, in a
+//! reflex edge. N2' lies between the ridge and M', and with a rim narrow enough beside the wall
+//! the ridge has passed M': nothing of N2' is left either, and N1' meets M' instead. Then P is
+//! not taken out here, and the merge cuts the offsets of P and N2 away
+//! ([`past_the_face_beyond`]).
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 //!
 //! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of
@@ -751,6 +759,9 @@ pub(super) fn rails(
                 continue;
             };
             if ridge > tolerance {
+                if sector_uses_up_a_neighbour(k, b, p, [f1, f2], d, tan_tol_deg, unmoved)? {
+                    continue;
+                }
                 return Ok(Some(Eliminated::Mated([e1, e2])));
             }
             // past the axis only a cylinder is gone; a cone goes on above its new apex
@@ -762,11 +773,86 @@ pub(super) fn rails(
         if plane_pair_closes(strip, n1, n2, d, tolerance, parallel)
             && !eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
             && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
+            && !strip_uses_up_a_neighbour(
+                b,
+                (p, strip),
+                [(f1, e1, n1), (f2, e2, n2)],
+                d,
+                parallel,
+                unmoved,
+            )?
         {
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
     }
     Ok(None)
+}
+
+/// Whether the inset by `d` of a strip's neighbour N is used up between the strip and the face
+/// beyond N, of plane `beyond`, which N meets in a reflex edge: `ridge`, a point where the insets
+/// of the strip's two neighbours meet, lies on the material side of that face's inset by more than
+/// `tol`. `rail` is a point of the edge between the strip and N, outside `beyond` where the edge
+/// beyond is reflex. (At a convex edge N is a strip between the two, decided on its own.)
+fn past_the_face_beyond(rail: Point3, ridge: Point3, beyond: Plane, d: f64, tol: f64) -> bool {
+    let outside = |p: Point3| beyond.normal.dot(p - beyond.origin);
+    outside(rail) > tol && outside(ridge) + d < -tol
+}
+
+/// Whether one of the two plane neighbours of the plane strip `p`, each with its rail and its
+/// plane, is used up by the inset `d` all along the strip ([`past_the_face_beyond`]), `parallel` as
+/// for [`plane_pair_closes`]. Only a neighbour of four edges is asked, whose edge across from the
+/// strip is shared with a plane face that is not `unmoved`. `false` where the strip's other
+/// neighbour closes too, as the chamfer round such a rim: the two are left out together.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn strip_uses_up_a_neighbour(
+    b: &Brep,
+    (p, strip): (FaceId, Plane),
+    beside: [(FaceId, EdgeId, Plane); 2],
+    d: f64,
+    parallel: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let [one, two] = beside;
+    let (n1, n2) = (one.2, two.2);
+    let along = n1.normal.cross(n2.normal);
+    for ((side, rail, _), (other, _, own)) in [(one, two), (two, one)] {
+        let Some((_, _, beyond)) = across(b, side, p)? else {
+            continue;
+        };
+        if unmoved.contains(&beyond) {
+            continue;
+        }
+        let (Some(beyond), (Some(v0), Some(v1))) =
+            (plane(b, beyond)?, edge::start_end_vertices(b, rail)?)
+        else {
+            continue;
+        };
+        if let Some((_, _, past)) = across(b, other, p)? {
+            if plane(b, past)?
+                .is_some_and(|q| plane_pair_closes(own, q, strip, d, b.tolerance(), parallel))
+            {
+                continue;
+            }
+        }
+        // the ridge is a line, so what holds beside both ends of the rail holds between them
+        let mut used_up = true;
+        for v in [v0, v1] {
+            let origin = crate::topology::vertex::point(b, v)?;
+            let level = Plane {
+                origin,
+                normal: along,
+            };
+            used_up &= meet([(n1, d), (n2, d), (level, 0.0)])
+                .is_some_and(|r| past_the_face_beyond(origin, r, beyond, d, b.tolerance()));
+        }
+        if used_up {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What the inset does with a plane strip beside an opening that it runs backwards
@@ -2677,10 +2763,111 @@ pub(super) fn ring_round(
     Ok(Some([f1, f2]))
 }
 
+/// Whether one of the two neighbours `beside` of the face of revolution `p` is used up by the
+/// inset `d` ([`past_the_face_beyond`]), all three planes, cylinders and cones about one axis.
+/// `beyond` holds, for each neighbour, the face it meets across from `p`; a neighbour without
+/// one, or whose face is no such surface, is not asked.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+fn section_uses_up_a_neighbour(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    beside: [FaceId; 2],
+    beyond: [Option<FaceId>; 2],
+    d: f64,
+) -> Result<bool> {
+    let [f1, f2] = beside;
+    let Some((origin, axis)) = band_axis(b, [p, f1, f2])? else {
+        return Ok(false);
+    };
+    let ang_tol = Meridian::axis_tol(b, &[p, f1, f2], origin, b.tolerance())?;
+    let (Some(n1), Some(n2)) = (
+        meridian_plane(k, b, f1, origin, axis, ang_tol)?,
+        meridian_plane(k, b, f2, origin, axis, ang_tol)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some((r, z)) = line_line_meet(n1, n2, d) else {
+        return Ok(false);
+    };
+    let ridge = Point3::new(r, 0.0, z);
+    for (side, beyond) in beside.into_iter().zip(beyond) {
+        let Some(beyond) = beyond else {
+            continue;
+        };
+        let (Some(beyond), Some((r, z))) = (
+            meridian_plane(k, b, beyond, origin, axis, ang_tol)?,
+            rail_meridian_point(k, b, p, side, origin, axis)?,
+        ) else {
+            continue;
+        };
+        let rail = Point3::new(r, 0.0, z);
+        if past_the_face_beyond(rail, ridge, beyond, d, b.tolerance()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`section_uses_up_a_neighbour`] for the band `p`, which runs whole round its axis: a neighbour
+/// is asked that is a band itself, between `p` and one other face, neither of them `unmoved`.
+///
+/// # Errors
+///
+/// Those of [`section_uses_up_a_neighbour`].
+fn band_uses_up_a_neighbour(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    beside: [FaceId; 2],
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let mut beyond = [None; 2];
+    for (side, beyond) in beside.into_iter().zip(&mut beyond) {
+        *beyond =
+            between_two(b, side, unmoved)?.and_then(|around| around.into_iter().find(|&f| f != p));
+    }
+    section_uses_up_a_neighbour(k, b, p, beside, beyond, d)
+}
+
+/// [`section_uses_up_a_neighbour`] for the sector `p`, a part of a turn: a neighbour of four edges
+/// is asked, whose edge across from `p` is shared with a face that is not `unmoved`. Not where the
+/// neighbour on the other side closes too, as for a plane strip ([`strip_uses_up_a_neighbour`]).
+///
+/// # Errors
+///
+/// Those of [`section_uses_up_a_neighbour`] and [`closed_section`].
+fn sector_uses_up_a_neighbour(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    beside: [FaceId; 2],
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let [f1, f2] = beside;
+    let past = [across(b, f1, p)?, across(b, f2, p)?].map(|q| q.map(|(_, _, f)| f));
+    let mut closes = [false; 2];
+    for ((side, past), closes) in beside.into_iter().zip(past).zip(&mut closes) {
+        if let Some(q) = past.filter(|&q| q != p && q != side) {
+            *closes = closed_section(k, b, [side, q, p], d, tan_tol_deg)?.is_some();
+        }
+    }
+    let [one, two] = past.map(|q| q.filter(|f| !unmoved.contains(f)));
+    let [first, second] = closes;
+    let beyond = [one.filter(|_| !second), two.filter(|_| !first)];
+    section_uses_up_a_neighbour(k, b, p, beside, beyond, d)
+}
+
 /// The two neighbours of original face `p` where it is a band of revolution whose inset by
-/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
-/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
-/// other face.
+/// `d` is empty between them (the module notes, "Bands of revolution") and leaves some of each
+/// ([`band_uses_up_a_neighbour`]), `tan_tol_deg` the tangency tolerance and `unmoved` the faces
+/// the offset leaves in place. `None` for any other face.
 ///
 /// # Errors
 ///
@@ -2699,7 +2886,12 @@ pub(super) fn band(
     // the neighbours' circle after the inset lies off the axis too: the ridge moves on a
     // line, so it does all the way
     let ridge = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)?;
-    Ok(ridge.is_some_and(|r| r > b.tolerance()).then_some([f1, f2]))
+    if !ridge.is_some_and(|r| r > b.tolerance())
+        || band_uses_up_a_neighbour(k, b, p, [f1, f2], d, unmoved)?
+    {
+        return Ok(None);
+    }
+    Ok(Some([f1, f2]))
 }
 
 #[cfg(test)]
