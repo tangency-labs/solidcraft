@@ -23,18 +23,22 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
         assert_eq!(before.len(), original.body.face_count());
         assert_eq!(after.len(), original.body.face_count());
         for (face, (before, after)) in before.iter().zip(&after).enumerate() {
-            let before = before.as_ref().expect("the established triangle point");
-            let after = after.as_ref().expect("an interior point without display triangles");
-            // Keep existing saved picks where triangles exist. The fallback need not choose
-            // that same point: it must lie inside and pick the same exact trimmed face.
+            let before = before.as_ref().expect("a point with display triangles");
+            let after = after.as_ref().expect("a point without display triangles");
+            // The exact body gives both, so they are one point, which picks its trimmed face.
+            assert_eq!(after.point, before.point);
             assert_eq!(crate::naming::face_spot(&original, face).unwrap().point, before.point);
-            assert_eq!(after.point, original.body.point_inside_face(face).unwrap());
             assert_eq!(crate::naming::face_spot(&without_triangles, face).unwrap().point, after.point);
             assert!(original.body.point_lies_on_face(face, after.point, 1e-8).unwrap().is_some());
             assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
             assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
         }
-        // Losing just one face's triangles must neither move the other faces' saved points
+        // The point of a whole round wall is half-way up it: 4.5 of the cylinder's 9 mm, 2.5 of the bore's 5.
+        for spot in before.iter().flatten().filter(|spot| matches!(spot.surface, Some(solidcraft_kernel::FaceSurface::Cylinder { .. }))) {
+            let height = original.body.exact_bounds().unwrap().max.z;
+            assert!((spot.point.z - height / 2.0).abs() < 0.01 * height, "{} of {height}", spot.point.z);
+        }
+        // Losing just one face's triangles must neither move a face's point
         // nor truncate the canonical face list when its last face has no triangles.
         for missing in [0, original.body.face_count() - 1] {
             let mut mesh = (*original.mesh()).clone();
@@ -44,7 +48,7 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
             let spots = crate::naming::face_spots(&partial);
             assert_eq!(spots.len(), before.len());
             for (face, spot) in spots.iter().enumerate() {
-                let expected = if face == missing { after[face].unwrap().point } else { before[face].unwrap().point };
+                let expected = before[face].unwrap().point;
                 assert_eq!(spot.unwrap().point, expected);
                 assert_eq!(crate::naming::face_spot(&partial, face).unwrap().point, expected);
             }
@@ -53,13 +57,95 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
         assert_eq!(measure(&without_triangles.body).unwrap().volume, measure(&original.body).unwrap().volume);
     }
 
-    // These are ordinary legacy picks, rather than points made by the new interior query.
+    // These are ordinary picks, rather than points the kernel placed.
     let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 4.0, 9.0).unwrap();
     let original = ModelBody::new("Part".into(), body, 1);
     let missing = original.clone().with_reference_mesh_for_test(Default::default());
     for pick in [Vec3::new(4.0, 0.0, 3.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 9.0)] {
         let face = original.body.face_at_point(pick).unwrap().unwrap();
         assert_eq!(crate::appearance::face_index_at(&missing, pick), Some(face));
+    }
+}
+
+/// The point a face is listed with lies on the exact face and inside its outline, and the exact body
+/// finds that face there: whatever mesh the body shows, or none, and asked for one face or for all
+/// (#45508). The oval's wall is no plane, cylinder, cone, sphere or torus: x²/40² + y²/20² = 1. The
+/// plate's sides are 0.02 mm wide, the leaf's 0.00002 mm, twice the kernel's tolerance, and the ball's
+/// one face ends only at its own seam.
+#[test]
+fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
+    use cad_values::{Loop2, Region2, Seg2};
+    let corners = [Vec2::new(40.0, 0.0), Vec2::new(0.0, 20.0), Vec2::new(-40.0, 0.0), Vec2::new(0.0, -20.0)];
+    let quarter = |(a, b): (Vec2, Vec2)| Seg2::Conic { a, apex: a + b, b, w: std::f64::consts::FRAC_1_SQRT_2 };
+    let outer = Loop2 { segs: corners.into_iter().zip(corners.into_iter().cycle().skip(1)).map(quarter).collect() };
+    let oval =
+        solidcraft_kernel::extrude_whole_sides(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0, &|_, _| true).unwrap().remove(0);
+    let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 0.02)).unwrap();
+    let leaf = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 0.00002)).unwrap();
+    let ball = solidcraft_kernel::sphere(Vec3::new(5.0, 0.0, 0.0), 8.0).unwrap();
+    for (what, body, faces) in [("oval", oval, 3), ("plate", plate, 6), ("leaf", leaf, 6), ("ball", ball, 1)] {
+        assert_eq!(body.face_count(), faces, "{what}");
+        let shown = ModelBody::new("Part".into(), body.clone(), 1);
+        let rough = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1.0)).unwrap();
+        let others = [("rough mesh", rough), ("no mesh", Default::default())].map(|(mesh, m)| (mesh, shown.clone().with_reference_mesh_for_test(m)));
+        let points: Vec<Vec3> = crate::naming::face_spots(&shown).into_iter().map(|spot| spot.unwrap().point).collect();
+        assert_eq!(points.len(), faces, "{what}");
+        for (face, &p) in points.iter().enumerate() {
+            assert!(body.point_lies_on_face(face, p, 1e-9).unwrap().is_some(), "{what}: {p} is off face {face}");
+            assert_eq!(body.face_at_point(p).unwrap(), Some(face), "{what}: {p} finds another face than {face}");
+            // (on a body of its own: `shown` keeps the points it gave for the list)
+            let alone = ModelBody::new("Part".into(), body.clone(), 1);
+            assert_eq!(crate::naming::face_spot(&alone, face).unwrap().point, p, "{what}: face {face} asked for alone");
+            for (mesh, other) in &others {
+                assert_eq!(crate::naming::face_spots(other)[face].unwrap().point, p, "{what}: face {face} with {mesh}");
+            }
+        }
+        if what == "oval" {
+            assert_ne!(others[0].1.mesh().triangles.len(), shown.mesh().triangles.len(), "the two meshes are alike");
+            let walls: Vec<Vec3> = points.into_iter().filter(|p| p.z > 1e-9 && p.z < 10.0 - 1e-9).collect();
+            let [wall] = walls[..] else { panic!("one wall: {walls:?}") };
+            let on = (wall.x / 40.0).det_powi(2) + (wall.y / 20.0).det_powi(2);
+            assert!((on - 1.0).abs() < 1e-12, "{wall} is off the ellipse: {on}");
+        }
+    }
+}
+
+/// The middle of a sheet of 200 x 200 mm is a hole of radius 0.1 mm, less than a pick's reach on it: no
+/// other face is near, and the sheet's point still lies on the sheet, not in the hole (#45508).
+#[test]
+fn a_face_point_is_not_in_a_hole_of_a_sheet() {
+    use cad_values::{Loop2, Region2};
+    let outer = Loop2::polygon(&[Vec2::new(-100.0, -100.0), Vec2::new(100.0, -100.0), Vec2::new(100.0, 100.0), Vec2::new(-100.0, 100.0)]);
+    let sheet = solidcraft_kernel::patch_region(&Plane::XY, &Region2 { outer, holes: vec![Loop2::circle(Vec2::ZERO, 0.1)] }).unwrap();
+    assert_eq!(sheet.face_count(), 1);
+    let sheet = ModelBody::new("Sheet".into(), sheet, 1);
+    let p = crate::naming::face_spot(&sheet, 0).unwrap().point;
+    assert!(p.length() > 0.1 - 1e-9 && p.z.abs() < 1e-9, "{p} is in the hole or off the sheet");
+    assert!(sheet.body.point_lies_on_face(0, p, 1e-9).unwrap().is_some(), "{p}");
+}
+
+/// The rounds along a bar's top edge and round the boss it runs into meet in a corner patch of a few
+/// mm² (the kernel case `1207-fillet-bar-top-edge-and-boss-arc-together`). The kernel's point inside
+/// the patch lies 0.1 mm off it, nearer the boss's round (#44686): the patch's point is one on it, and
+/// every face's point picks that face.
+#[test]
+fn a_small_corner_patch_has_a_point_that_picks_it() {
+    let bar = solidcraft_kernel::box_solid(Vec3::new(0.0, -15.0, 0.0), Vec3::new(100.0, 15.0, 10.0)).unwrap();
+    let boss = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+    let arm = solidcraft_kernel::boolean(&bar, &boss, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let arm = solidcraft_kernel::fillet(&arm, &[Vec3::new(60.0, -15.0, 10.0), Vec3::new(16.0, 12.0, 10.0)], 2.0).unwrap();
+    let arm = ModelBody::new("Arm".into(), arm, 1);
+    let spots = crate::naming::face_spots(&arm);
+    assert_eq!(spots.len(), arm.body.face_count());
+    // The bar and the boss are planes and a cylinder, the rounds a cylinder and a torus: the patch alone
+    // is of free form.
+    let patches = spots.iter().filter(|spot| spot.is_some_and(|spot| spot.surface.is_none())).count();
+    assert_eq!(patches, 1);
+    for (face, spot) in spots.into_iter().enumerate() {
+        let p = spot.unwrap().point;
+        assert!(arm.body.point_lies_on_face(face, p, arm.body.tolerance()).unwrap().is_some(), "{p} is off face {face}");
+        assert_eq!(arm.body.face_at_point(p).unwrap(), Some(face), "{p}");
+        assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p}");
     }
 }
 

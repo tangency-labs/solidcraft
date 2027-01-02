@@ -36,7 +36,7 @@ use solidcraft_feature_weld::edge_place::{self, FaceEdge};
 use solidcraft_feature_weld::weld_interface::contacts;
 
 use crate::name_lookup::{edge_pieces, faces_with_stem, locate_edge, locate_on};
-use crate::naming::{edge_names, face_names, face_spot};
+use crate::naming::{edge_names, face_names, weld_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::weld::{FromEdges, WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start, corner_sides};
@@ -813,7 +813,7 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         return Ok(cut);
     }
     // a face pick without a point is looked for from where its face was
-    let near = pick.face.map(Vec3::from).or_else(|| face_spot(part, index).map(|s| s.point)).unwrap_or(Vec3::ZERO);
+    let near = pick.face.map(Vec3::from).or_else(|| weld_spot(part, index)).unwrap_or(Vec3::ZERO);
     // (a place, a spot's, goes on on the piece it lies on of a face split since)
     let whole = locate_on(part, &name, near).map(|hit| (vec![hit.face], hit.point));
     let hit = whole.or_else(|| {
@@ -1018,8 +1018,8 @@ fn nearest_on(part: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
 /// A point inside face `face` of `part`, clear of its edges: the middle of its roomiest triangle,
 /// taken onto the exact face.
 fn inside(part: &ModelBody, face: usize) -> Option<Vec3> {
-    let spot = face_spot(part, face)?;
-    Some(nearest_on(part, face, spot.point).unwrap_or(spot.point))
+    let spot = weld_spot(part, face)?;
+    Some(nearest_on(part, face, spot).unwrap_or(spot))
 }
 
 /// The size that fits, where the builder's refusal names one: its key among the weld's sizes and

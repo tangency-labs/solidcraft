@@ -218,10 +218,11 @@ A command that takes a face as a point can be given a name `model.faces` lists i
 of `solid.replace_face`, the `face` of `sheet.convert`). It is found with the same lookup
 (`naming::locate_one`: the face with that name, or the one face answering to it, on the given
 body or any body; a name that finds several faces is refused). The command takes a point on that
-face (`naming::named_face_point`: the incentre of the face's roomiest triangle, moved onto the
-surface of a plane, cylinder, cone, sphere or torus), which the feature stores like a picked one,
-with the name it then gets as before. Nothing new is stored in the design. `model.faces` lists
-that point for every face.
+face (`naming::named_face_point`: the exact face's centroid where that lies on the face and on no
+other, else the kernel's point inside the face or one of its samples of it; the display mesh has
+no part in it), which
+the feature stores like a picked one, with the name it then gets as before. Nothing new is stored
+in the design. `model.faces` lists that point for every face.
 
 ### Walls made from a projected edge
 

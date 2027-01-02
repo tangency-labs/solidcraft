@@ -435,10 +435,9 @@ fn same_points(a: &[(Vec3, usize)], b: &[(Vec3, usize)]) -> bool {
 fn points_inside(body: &Body, faces: &[usize]) -> Option<Vec<Vec3>> {
     let found = body.points_inside_faces(faces).ok();
     found.and_then(|found| found.into_iter().map(|at| at.map(|(point, _)| point)).collect()).or_else(|| {
-        // A face the kernel places no point in: every point from the triangles instead.
+        // A face the kernel gives no point with a normal in: each face's own point instead.
         let shown = crate::ModelBody::new(String::new(), body.clone(), 0);
-        let spots = crate::naming::face_spots(&shown);
-        faces.iter().map(|face| spots.get(*face)?.as_ref().map(|spot| spot.point)).collect()
+        crate::naming::face_spots_of(&shown, faces).into_iter().map(|spot| spot.map(|spot| spot.point)).collect()
     })
 }
 

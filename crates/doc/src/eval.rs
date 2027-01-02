@@ -174,6 +174,8 @@ pub struct ModelBody {
     /// [`ModelBody::edge_measures`] worked out so far. Shared by snapshots of this geometry;
     /// each measurement's body guards direct replacement.
     edge_measures: Arc<std::sync::Mutex<MeasuredEdges>>,
+    /// Where the body's faces are, worked out so far, shared and guarded the same way.
+    pub(crate) face_spots: crate::naming::KeptFaceSpots,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
@@ -685,6 +687,7 @@ impl ModelBody {
             joint_mesh_centres: Arc::new(OnceLock::new()),
             faces: Default::default(),
             edge_measures: Default::default(),
+            face_spots: Default::default(),
             mesh_placement: None,
             measure_placement: None,
             cam_curves: Arc::new(OnceLock::new()),
@@ -1044,6 +1047,7 @@ impl ModelBody {
     pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
         self.mesh = Arc::default();
         let _ = self.mesh.ready.set(Arc::new(mesh));
+        self.face_spots = Default::default();
         self
     }
 
@@ -51129,6 +51133,7 @@ impl PlacedBodies {
             fresh.joint_mesh_centres = placed.joint_mesh_centres.clone();
             fresh.faces = placed.faces.clone();
             fresh.edge_measures = placed.edge_measures.clone();
+            fresh.face_spots = placed.face_spots.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();

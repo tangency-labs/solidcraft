@@ -1103,19 +1103,27 @@ fn faces_to_color(c: &compare::Comparison, r: &compare::Region) -> Vec<(usize, u
 fn color_regions(s: &mut Session, c: &compare::Comparison, names: [&String; 2], colors: [[u8; 3]; 2]) -> Result<usize> {
     use solidcraft_doc::appearance::{FaceLook, Look};
     let st = s.model.state();
-    // Where each face of the two bodies is, as the design file names and finds it. A body placed
-    // by an occurrence is coloured where it is defined, if at all.
-    let found: Vec<_> =
-        names.iter().map(|n| st.body(n).map(|b| (solidcraft_doc::naming::face_spots(b), solidcraft_doc::naming::face_names(b)))).collect();
+    // The two bodies with their faces' names. A body placed by an occurrence is coloured where it is
+    // defined, if at all.
+    // The faces to colour, and where each is as the design file finds it.
+    let regions: Vec<(Side, Vec<(usize, u32)>)> = c.regions.iter().rev().map(|r| (r.side, faces_to_color(c, r))).collect();
+    let found = names.iter().enumerate().map(|(m, n)| {
+        let b = st.body(n)?;
+        let faces = regions.iter().flat_map(|(_, faces)| faces).filter(|(of, _)| *of == m).map(|(_, f)| *f as usize);
+        let faces: Vec<usize> = faces.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let spots: std::collections::HashMap<usize, _> = faces.iter().copied().zip(solidcraft_doc::naming::face_spots_of(b, &faces)).collect();
+        Some((spots, solidcraft_doc::naming::face_names(b)))
+    });
+    let found: Vec<_> = found.collect();
     let mut picks: Vec<(String, Vec3, Option<String>, Look)> = Vec::new();
     // Smallest region first, so the largest one's colour is the one that stays.
-    for r in c.regions.iter().rev() {
-        let colour = if r.side == Side::OnlyInA { colors[0] } else { colors[1] };
+    for (side, faces) in &regions {
+        let colour = if *side == Side::OnlyInA { colors[0] } else { colors[1] };
         let mut look = Look::custom(colour, 1.0);
-        look.name = if r.side == Side::OnlyInA { "Only in a".into() } else { "Only in b".into() };
-        for (m, f) in faces_to_color(c, r) {
+        look.name = if *side == Side::OnlyInA { "Only in a".into() } else { "Only in b".into() };
+        for &(m, f) in faces {
             let (Some(Some((spots, face_names))), Some(name)) = (found.get(m), names.get(m)) else { continue };
-            let Some(spot) = spots.get(f as usize).copied().flatten() else { continue };
+            let Some(spot) = spots.get(&(f as usize)).copied().flatten() else { continue };
             picks.retain(|(b, pt, _, _)| !(b == *name && pt.dist(spot.point) < 1e-9));
             picks.push(((*name).clone(), spot.point, face_names.get(f as usize).cloned(), look.clone()));
         }

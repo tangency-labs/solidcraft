@@ -3720,8 +3720,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     }
     let painted = part.doc.painted_for_link(&world);
     // Package each evaluated solid body's exact B-rep record directly into native import records
-    // instead of round-tripping through STEP export + re-import and tessellating every face in
-    // `carried_face_names` (#21375). Multi-lump bodies split into one record per lump using exact
+    // instead of round-tripping through STEP export + re-import and finding every face again
+    // (#21375). Multi-lump bodies split into one record per lump using exact
     // lump history so face names, per-face paint and thread-split warnings match STEP.
     let mut record_bodies: Vec<(String, solidcraft_kernel::Body)> = Vec::new();
     let mut faces: Vec<Vec<String>> = Vec::new();
@@ -4352,7 +4352,8 @@ fn inherit_faces(
     }
     s.doc_mut().appearances.faces = local;
     blocked.extend(s.doc.authored_face_colors(body).into_iter().map(|(index, _)| index));
-    let spots = if source.faces.is_empty() { Vec::new() } else { solidcraft_doc::naming::face_spots(body) };
+    let coloured: Vec<usize> = source.faces.iter().map(|(index, _)| *index).filter(|index| !blocked.contains(index)).collect();
+    let spots: std::collections::HashMap<usize, _> = coloured.iter().copied().zip(solidcraft_doc::naming::face_spots_of(body, &coloured)).collect();
     let mut assignments = Vec::new();
     for (index, look) in &source.faces {
         if blocked.contains(index) {
@@ -4370,7 +4371,7 @@ fn inherit_faces(
             continue;
         }
         let Some(face_name) = names.get(*index).filter(|name| !name.is_empty()) else { continue };
-        let Some(spot) = spots.get(*index).and_then(|spot| *spot) else { continue };
+        let Some(spot) = spots.get(index).copied().flatten() else { continue };
         let face = FaceLook {
             body: name.into(),
             point: spot.point,
@@ -15251,7 +15252,7 @@ mod tests {
     #[cfg(feature = "solidcore")]
     /// #21375: `component.insert_design` of a saved `.sc` part built on a STEP import keeps its
     /// evaluated bodies as native B-rep records directly — no STEP export/re-import round-trip
-    /// and no serial reference meshing in `carried_face_names` — while preserving exact geometry,
+    /// and no reference meshing to carry the face names — while preserving exact geometry,
     /// face names, materials, appearances, placement transforms, cold reload and Update Links.
     #[test]
     fn insert_design_of_step_backed_part_uses_native_records_without_step_roundtrip_or_meshing() {
@@ -15310,7 +15311,7 @@ mod tests {
             other => panic!("expected Import with native records, got {other:?}"),
         }
 
-        // No body was tessellated during insert_design (carried_face_names meshing bypassed).
+        // No body was tessellated during insert_design (the names come from the records).
         let st = s.model.state();
         assert_eq!(st.bodies.len(), 2);
         assert!(st.bodies.iter().all(|b| b.cached_mesh().is_none()), "insert_design must not tessellate bodies");

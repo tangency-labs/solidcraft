@@ -764,6 +764,21 @@ fn origins_take_faces_by_name_and_an_end_and_turn_by_name() {
     }
 }
 
+/// #45508: a joint origin made from a round wall's name alone takes the same end of the wall whatever
+/// its size. It took the end the display mesh's roomiest triangle was nearer: the lower one of a pin of
+/// radius 5 mm and height 7.3 mm, the upper one at 10 mm.
+#[test]
+fn an_origin_by_a_round_walls_name_takes_the_same_end_at_any_size() {
+    for height in [3.0, 7.3, 10.0, 20.0, 61.7] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": height, "body_name": "Pin"}));
+        run(&mut s, "joint.origin", json!({"circle": "F1:side", "name": "Seat"}));
+        let snap = &s.doc.assembly.origins.iter().find(|o| o.name == "Seat").unwrap().origin.snap;
+        let Snap::CircleCenter { end: Some(end), .. } = snap else { panic!("a round end with its name: {snap:?}") };
+        assert_eq!(end, "F1:bottom", "height {height}");
+    }
+}
+
 /// A face split by a cut whose edge runs in many segments is named after the faces around its
 /// piece (`<face>#[<face>,…]`): several hundred characters. Such a name, as `model.faces` gives
 /// it, is taken for a face centre and as a round end (it was refused over 512 characters).

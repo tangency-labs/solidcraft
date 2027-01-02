@@ -500,13 +500,13 @@ fn ends(c: &CylinderFace) -> [(f64, f64); 2] {
     [(c.start, -1.0), (c.end, 1.0)]
 }
 
-/// The end of `c` nearer `pick` along the axis. On a tie, the end older builds took: the start
-/// of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way the face's
-/// own surface runs.
-fn nearer_end(c: &CylinderFace, pick: Vec3) -> (f64, f64) {
-    let s = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), pick.into());
+/// The end of `c` nearer `pick` along the axis. On a tie, or without a pick, the end older builds
+/// took: the start of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way
+/// the face's own surface runs.
+fn nearer_end(c: &CylinderFace, pick: Option<Vec3>) -> (f64, f64) {
     let [start, end] = ends(c);
-    let (to_start, to_end) = ((s - c.start).abs(), (c.end - s).abs());
+    let along = |p: Vec3| solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), p.into());
+    let (to_start, to_end) = pick.map(along).map_or((0.0, 0.0), |s| ((s - c.start).abs(), (c.end - s).abs()));
     let reversed = c.axis.x + c.axis.y * 1e-3 + c.axis.z * 1e-6 < 0.0;
     if to_start < to_end || (to_start == to_end && !reversed) { start } else { end }
 }
@@ -521,10 +521,10 @@ fn end_by_pick(nf: &NamedFace, own: &RoundFace, raw_pick: Vec3) -> (f64, f64) {
         let candidates = own.valid_ends(nf.body.body.size());
         return match candidates.as_slice() {
             [only] => *only,
-            _ => nearer_end(&own.cyl, nf.local(raw_pick)),
+            _ => nearer_end(&own.cyl, Some(nf.local(raw_pick))),
         };
     }
-    nearer_end(&own.cyl, nf.local(raw_pick))
+    nearer_end(&own.cyl, Some(nf.local(raw_pick)))
 }
 
 /// A round joint origin worked out: its cylinder (when cylindrical or conical), and the centre
@@ -1643,6 +1643,16 @@ pub fn pin_end(doc: &Document, st: &ModelState, component: u64, snap: &mut Snap)
         rim_neighbour(nf.body, nf.face, &own.cyl, chosen.0)
     };
     *end = neighbour.and_then(|n| crate::naming::face_names(nf.body).get(n).cloned()).filter(|n| !n.is_empty());
+}
+
+/// The name of the face across the end that an origin given only the name `face` of a round wall of
+/// `component` takes: the one [`nearer_end`] takes without a pick, as the wall's point is as near to
+/// either. `None` for another face, or where no named face is across that end.
+pub fn first_end(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str) -> Option<String> {
+    let nf = named_face(doc, st, component, pick, face).ok()?;
+    let cyl = nf.own_round()?.cyl;
+    let across = rim_neighbour(nf.body, nf.face, &cyl, nearer_end(&cyl, None).0)?;
+    crate::naming::face_names(nf.body).get(across).filter(|n| !n.is_empty()).cloned()
 }
 
 /// The names of the faces across the rims at the ends of the cylindrical or conical face a named
