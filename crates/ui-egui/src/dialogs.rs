@@ -1476,6 +1476,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     } else if crate::canvas::pattern_handles::parameter_change(app, d).is_some() {
         // The parameter a pattern's handle pulled, and the pattern (#41262).
         prepared.one_undo_step();
+    } else if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::Joint(_))) {
+        // The joint, and the limits and dynamics its OK sets after it.
+        prepared.one_undo_step_as_first();
     }
     let before = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let revision = app.session.revision;

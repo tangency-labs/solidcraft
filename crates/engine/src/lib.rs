@@ -1868,6 +1868,16 @@ impl ComputedCommands {
         }
     }
 
+    /// [`Self::one_undo_step`] named after the first command that made a step: the one the window
+    /// is for, ahead of what its OK ran after it (a joint's limits).
+    pub fn one_undo_step_as_first(&mut self) {
+        let Some(label) = self.computed.undo.first().map(|step| step.label.clone()) else { return };
+        self.one_undo_step();
+        if let Some(step) = self.computed.undo.first_mut() {
+            step.label = label;
+        }
+    }
+
     /// Whether accepting this undoes a step instead of adding one: a plugin's undo of its own.
     pub fn undoes_own_step(&self) -> bool {
         self.computed.plugin_state.pending_own_undo.is_some()
