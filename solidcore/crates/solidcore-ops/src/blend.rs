@@ -5342,19 +5342,22 @@ fn blend_impl(
             },
         )
     };
-    let made = if kind == Blend::Chamfer {
-        // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
-        // only with that face's derivatives from the basis functions there too
-        // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
-    } else {
-        then_at_end_rims(tried, ends_the_work)
-    };
+    // round all the other tries: the picks' splits come out only of a blend they all refuse (#35976)
+    let made = or_with_corner_splits_out(body, order, edges, || {
+        if kind == Blend::Chamfer {
+            // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some
+            // build only with that face's derivatives from the basis functions there too
+            // (tangency-labs/solidcraft#40024)
+            or_differenced_otherwise(
+                body,
+                DifferencedSpans::None,
+                |_, sliver| sliver,
+                || then_at_end_rims(tried, ends_the_work),
+            )
+        } else {
+            then_at_end_rims(tried, ends_the_work)
+        }
+    });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -6673,6 +6676,124 @@ fn beside_swept_walls(body: &Body, order: Option<&crate::Order>, edges: &[usize]
         None => measure_body("beside_swept_walls", body, |k, b| {
             let list = b.edge_list().to_vec();
             run(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
+    }
+}
+
+thread_local! {
+    /// [`or_with_corner_splits_out`] is building its second time on this thread.
+    static CORNER_SPLITS_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn corner_splits_out() -> bool {
+    CORNER_SPLITS_OUT
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+/// What `build`, a whole blend with all it tries, makes of `edges` of `body`, and where it is
+/// refused and two of them meet at a vertex with no face in common ([`picks_part_at_a_vertex`]),
+/// what it makes with the splits at the picks' vertices taken out even where another edge of the
+/// body is left there ([`without_splits_at_picks`]): a wall joined on one cylinder is left in two
+/// along a seam, and at the foot of a step the seam parts the two edges that bound that wall
+/// (#35976). Refused both times: the first refusal, or of two size refusals the second where only
+/// that names a size that was built. A blend inside a blend is part of its try.
+fn or_with_corner_splits_out<T>(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    build: impl Fn() -> Result<T>,
+) -> Result<T> {
+    if corner_splits_out() || trace_try() != TraceTry::Outside || in_a_last_try() {
+        return build();
+    }
+    let refused = match build() {
+        Err(
+            e @ (Error::Argument
+            | Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile),
+        ) => return Err(e),
+        Err(e) => e,
+        made => return made,
+    };
+    // the first refusal keeps its own note, code and words, whatever is asked or tried after it
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    if !picks_part_at_a_vertex(body, order, edges)? {
+        crate::session::note_back(note);
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
+    let was = CORNER_SPLITS_OUT.try_with(|c| c.replace(true));
+    let again = crate::attempts::run("ops.blend.corner_splits_out", build);
+    let _ = CORNER_SPLITS_OUT.try_with(|c| c.set(was.unwrap_or(false)));
+    match again {
+        Err(e) if stops(&e) => Err(e),
+        Err(e) => {
+            let sized = matches!(
+                (&refused, &e),
+                (
+                    Error::TooLarge { size: first, .. },
+                    Error::TooLarge { size, builds: true, .. },
+                ) if *first <= 0.0 && *size > 0.0
+            );
+            if sized {
+                return Err(e);
+            }
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
+}
+
+/// Whether two of `edges` share a vertex and no face, as only a vertex four or more edges share
+/// lets them. `false` where the question cannot be asked: asked only of a blend that has been
+/// refused, it decides whether that is built once more, and the refusal stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn picks_part_at_a_vertex(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    let run = |b: &mut Brep, list: &[EdgeId]| {
+        let picked: Vec<EdgeId> = edges.iter().filter_map(|&i| list.get(i).copied()).collect();
+        for (i, &e) in picked.iter().enumerate() {
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            let faces = edge::faces(b, e, None)?;
+            for &other in picked.iter().skip(i + 1) {
+                let (os, oz) = edge::start_end_vertices(b, other)?;
+                let meet = [s, z]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| os == Some(v) || oz == Some(v));
+                if meet
+                    && !edge::faces(b, other, None)?
+                        .iter()
+                        .any(|f| faces.contains(f))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("picks_part_at_a_vertex", &copy, |_, b| {
+                run(b, &mapped.edges)
+            })
+        }),
+        None => measure_body("picks_part_at_a_vertex", body, |_, b| {
+            let list = b.edge_list().to_vec();
+            run(b, &list)
         }),
     };
     match asked {
@@ -13456,6 +13577,26 @@ fn blend_on_body_inner(
         None => blend_expect(k, b, contract)?,
     }
     .judged_by(options.judge);
+    // A chamfer built once more with the splits at its picks' vertices out
+    // ([`or_with_corner_splits_out`], #35976): they come out before any of its passes is planned,
+    // which would meet the corner they make. The rounds' come out below.
+    let mut picked = picked;
+    let mut left = each.to_vec();
+    // each pick's place among the asked edges
+    let mut asked_at: Vec<usize> = (0..picked.len()).collect();
+    if kind == Blend::Chamfer && back.is_empty() && corner_splits_out() {
+        if let Some(d) = without_splits_with_ends(k, b, &picked, each)? {
+            *b = d.body;
+            left = d
+                .kept
+                .iter()
+                .filter_map(|&i| each.get(i).copied())
+                .collect();
+            picked = d.picks;
+            asked_at = d.kept;
+        }
+    }
+    let each = left.as_slice();
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -13618,7 +13759,10 @@ fn blend_on_body_inner(
             };
             if let Some(e) = refused {
                 // (#19967) for [`crossing_in_turns`]
-                let at = |e: &EdgeId| picked.iter().position(|a| a == e);
+                let at = |e: &EdgeId| {
+                    let i = picked.iter().position(|a| a == e)?;
+                    asked_at.get(i).copied()
+                };
                 let (pairs, _) = stopped.meeting.as_chunks::<2>();
                 crossing.extend(pairs.iter().filter_map(|[x, y]| Some([at(x)?, at(y)?])));
                 return Ok(Err(e));
@@ -14372,7 +14516,8 @@ struct WithoutSplitsDetail {
 /// which edges are such splits (`SmBrep::RemoveTopologicalEdgesAndVertices`); every other edge
 /// and vertex of the body stays. A vertex where an edge that is no such split meets the picks
 /// too (the four-edge corner of #10876: two picks, a seam and a sharp edge) is a corner of the
-/// body and keeps its splits. `None` when no two picks share a vertex with another edge, no
+/// body and keeps its splits, except in a blend refused with them
+/// (`or_with_corner_splits_out`). `None` when no two picks share a vertex with another edge, no
 /// vertex has only splits beside its picks, no pick is left, or a pick is gone into another (the
 /// removal joins two picks where it takes out the vertex between them) while the `sizes` asked
 /// differ (#16654). The blend then runs through those vertices as along one edge; SolidCraft's
@@ -14427,7 +14572,8 @@ fn without_splits_with_ends(
     let pairs: HashSet<Vec<usize>> = at.values().cloned().collect();
     let mut only_splits = pairs.clone();
     for (&v, pair) in &at {
-        if all.vertex_list().contains(&v)
+        if !corner_splits_out()
+            && all.vertex_list().contains(&v)
             && vertex::edges(&all, v, None)?
                 .iter()
                 .any(|e| !picks.contains(e))
