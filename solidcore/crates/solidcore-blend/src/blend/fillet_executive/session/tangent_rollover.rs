@@ -56,12 +56,14 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p5::edge_ride::balls_held_by_edge;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{
-    carried_flat_offsets, flat_past_round_sides, tangent_rollover_supports, CarriedFlat, Rollover,
+    band_within_own_face, carried_flat_offsets, contact_still_on_cylinder, flat_past_round_sides,
+    planar_section, tangent_rollover_supports, CarriedFlat, Rollover,
 };
 use crate::curve::curve::p9::CurveSolveOptions;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::geom::expansion as exact;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -185,10 +187,216 @@ enum Apart {
     /// Another round meets it where its rollover would not be checked: decided by its ball's
     /// sections.
     No,
-    /// No other round's edge has a vertex on a face it may roll off, nor on a face it may
+    /// No other round reaches its band on a face it may roll off, nor a face it may
     /// roll onto other than away from the edge it rolls over (where the bands' check compares
     /// that round's band with this round's rolled rail).
     Clear,
+}
+
+/// The strip of space a convex circular round between two planes cuts away, square to the plane
+/// of its held rail. A ball tangent to that plane lies wholly on its centre's side, so the cut
+/// begins at the plane. It ends at the contact on the shared plane, where the cut is the
+/// triangle's between the edge and the two contacts at most; a round that rolls on past the
+/// shared plane is given no end.
+struct Strip {
+    /// A point of the held plane.
+    from: Point3,
+    /// The held plane's normal, towards the ball's centre.
+    normal: Vec3,
+    /// The contact on the shared plane, `None` for a round that rolls off it.
+    to: Option<Point3>,
+}
+
+/// Whether `ahead` lies past `behind` along `n` by more than `gap`: an exact predicate.
+fn lies_past(ahead: Point3, behind: Point3, n: Vec3, gap: f64) -> bool {
+    let (Some(a), Some(b)) = (exact::dot(ahead, n), exact::dot(behind, n)) else {
+        return false;
+    };
+    let gap = exact::sub(&exact::sub(&a, &b), &[gap]);
+    gap.iter().all(|x| x.is_finite()) && exact::sign(&gap) > 0
+}
+
+impl Strip {
+    /// Whether this strip and `other` lie apart by more than `gap`. Strips of planes that are
+    /// not parallel are not told apart.
+    fn apart_from(&self, other: &Self, gap: f64) -> bool {
+        let n = self.normal;
+        let (Some(cross), Some(dot)) = (exact::cross(n, other.normal), exact::dot(n, other.normal))
+        else {
+            return false;
+        };
+        if !cross.iter().all(|c| exact::is_zero(c)) {
+            return false;
+        }
+        // the other strip's two sides along this one's normal
+        let (low, high) = match exact::sign(&dot) {
+            0 => return false,
+            sign if sign < 0 => (other.to, Some(other.from)),
+            _ => (Some(other.from), other.to),
+        };
+        high.is_some_and(|high| lies_past(self.from, high, n, gap))
+            || matches!((low, self.to), (Some(low), Some(to)) if lies_past(low, to, n, gap))
+    }
+
+    /// Whether the straight edge `e` lies wholly on one side of this strip, by more than `gap`.
+    ///
+    /// # Errors
+    /// Those of the edge's interval and its curve's evaluation.
+    fn clear_of_edge(&self, k: &Kernel, target: &Brep, e: EdgeId, gap: f64) -> Result<bool> {
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            return Ok(false);
+        }
+        let span = edge::interval(target, e)?;
+        let ends = [
+            curve.evaluate_point(k, span.min())?,
+            curve.evaluate_point(k, span.max())?,
+        ];
+        let n = self.normal;
+        Ok(ends.iter().all(|&p| lies_past(self.from, p, n, gap))
+            || self
+                .to
+                .is_some_and(|to| ends.iter().all(|&p| lies_past(p, to, n, gap))))
+    }
+}
+
+/// The [`Strip`] of a round between the plane `shared` and another plane, its held one, where
+/// its rail on the held plane stays there and its rail on `shared` stays too or rolls onto a
+/// prismatic support. This needs neither a radius bound nor a sampled rail. `None` for any other
+/// round, one whose contact lies past the end of `shared` among them
+/// ([`band_within_own_face`]) and one that rolls off it by less than the body's tolerance can
+/// tell ([`contact_still_on_cylinder`]), which keeps the joint section construction.
+///
+/// # Errors
+/// Those of the topology queries, the tangency test and the round's section.
+fn strip_of(
+    k: &Kernel,
+    target: &mut Brep,
+    shared: FaceId,
+    (inputs, decision): (&Inputs, Decision),
+    tangency: &mut Tangency,
+) -> Result<Option<Strip>> {
+    k.check_cancelled(OP)?;
+    let Some(rollovers) = decision else {
+        return Ok(None);
+    };
+    if inputs.not_circular
+        || !rollovers
+            .iter()
+            .flatten()
+            .all(|r| r.prismatic_beyond && !r.onto_edge)
+        || !matches!(
+            edge::curve(target, inputs.edge)?.map(Curve::kind),
+            Some(CurveKind::Line(_))
+        )
+    {
+        return Ok(None);
+    }
+    let [o0, o1] = inputs.offsets;
+    let radius = o0.abs();
+    if !radius.is_finite() || radius <= 0.0 || o1.abs() != radius {
+        return Ok(None);
+    }
+    let [f0, f1] = inputs.faces;
+    let [r0, r1] = rollovers;
+    let (held, offset, held_roll, rail, shared_offset, shared_roll) =
+        if f0 == shared && f1 != shared {
+            (f1, o1, r1, 0, o0, r0)
+        } else if f1 == shared && f0 != shared {
+            (f0, o0, r0, 1, o1, r1)
+        } else {
+            return Ok(None);
+        };
+    if held_roll.is_some() {
+        return Ok(None);
+    }
+    let surface = |face| crate::topology::face::p2::surface(target, face);
+    let (Some(shared_surface), Some(held_surface)) = (surface(shared)?, surface(held)?) else {
+        return Ok(None);
+    };
+    let (SurfaceKind::Plane(_), SurfaceKind::Plane(plane)) =
+        (shared_surface.kind(), held_surface.kind())
+    else {
+        return Ok(None);
+    };
+    let from = plane.evaluate_point_fast(Point2::new(0.0, 0.0));
+    let normal = plane.evaluate_normal() * offset.signum();
+    let Some(section) = planar_section(k, target, inputs.edge, inputs.faces, inputs.offsets)?
+    else {
+        return Ok(None);
+    };
+    let Some(contact) = section.contact(rail, shared_offset) else {
+        return Ok(None);
+    };
+    let to = if let Some(roll) = shared_roll {
+        // Past the smooth edge by a hair, a round rolled over it has a sliver between two edges
+        // and is refused; the joint construction takes its contact on the plane.
+        if contact_still_on_cylinder(k, target, &section, roll.face, contact)? {
+            return Ok(None);
+        }
+        None
+    } else {
+        // Past the plane's own end the round holds the sharp corner there, which only the
+        // construction of a round on its own does.
+        if !band_within_own_face(target, &section, inputs.edge, shared, contact)? {
+            return Ok(None);
+        }
+        Some(contact)
+    };
+    // A partial-length seam on the held plane is outside the closed decision.
+    // It must not let this rail roll off the separating plane during the trace.
+    if smooth_edges(k, target, held, inputs.tangency, inputs.edge, tangency)?
+        .iter()
+        .any(|&(e, _)| e != inputs.edge)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Strip { from, normal, to }))
+}
+
+/// Whether a round decided as `sides` rolls off `face` onto a prismatic support.
+fn rolls_off(inputs: &Inputs, sides: Decision, face: FaceId) -> bool {
+    sides.is_some_and(|sides| {
+        inputs
+            .faces
+            .iter()
+            .zip(sides)
+            .any(|(&from, rollover)| from == face && rollover.is_some_and(|r| r.prismatic_beyond))
+    })
+}
+
+/// Whether two rounds sharing the plane `shared` are independent: both convex, and their
+/// [`Strip`]s apart by more than twice the body's tolerance, which also keeps their trims apart.
+///
+/// # Errors
+/// Those of [`strip_of`] and of the convexity tests.
+fn separate_rounds(
+    k: &Kernel,
+    target: &mut Brep,
+    shared: FaceId,
+    pair: [(&Inputs, Decision); 2],
+    tangency: &mut Tangency,
+) -> Result<bool> {
+    let [a, b] = pair;
+    let gap = 2.0 * target.tolerance();
+    let Some(own) = strip_of(k, target, shared, a, tangency)? else {
+        return Ok(false);
+    };
+    let Some(other) = strip_of(k, target, shared, b, tangency)? else {
+        return Ok(false);
+    };
+    if !own.apart_from(&other, gap) {
+        return Ok(false);
+    }
+    let copy = tangency.concavity_copy(k, target)?;
+    for (inputs, _) in pair {
+        if !edge_bounds_material(copy, inputs.edge)? || is_concave_edge(k, copy, inputs.edge)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The intervals a round's edge is cut into to tell where its ball's contacts lie: the ball's
@@ -459,7 +667,7 @@ impl FilletSession<'_> {
             let apart = if lone {
                 Apart::No
             } else {
-                self.round_apart(k, i, ends.as_deref(), inputs, &decided, &mut tangency)?
+                self.round_apart(k, i, ends.as_deref(), &all_inputs, &decided, &mut tangency)?
             };
             let closed = if lone || apart != Apart::No {
                 match own_decisions.get_mut(i).and_then(Option::take) {
@@ -788,13 +996,16 @@ impl FilletSession<'_> {
     /// Whether the round `i` of a blend of several, of `ends` (each round's edge's vertices,
     /// [`Self::rounds_ends`]), is apart from the others: no other round's edge has a vertex on
     /// its edge, nor on a face beside it that has a smooth far edge T (one tangent to the face
-    /// beyond within `inputs.tangency`, a side it may roll off). On the face beyond T (one it
-    /// may roll onto) another round's edge may have a vertex only where that round touches the
-    /// face beyond as a face of its own, away from T: it has no vertex at T's ends, where this
+    /// beyond within the round's tangency tolerance, a side it may roll off), unless the
+    /// strips the rounds cut away are proved apart ([`separate_rounds`]) and one of the blend's
+    /// rounds rolls off that face.
+    /// On the face beyond T (one it may roll onto) another round's edge may have a vertex
+    /// only where that round touches the face beyond as a face of its own, away from T:
+    /// it has no vertex at T's ends, where this
     /// round's rolled rail ends, and `decided` (each round's closed-form decision,
     /// [`tangent_rollover_supports`]) shows it does not roll over T itself. Nothing of another
-    /// round then lies at its ends or on the face it may roll off, and another round's band
-    /// on the face beyond is a band on a face both rounds' rails lie on, which the bands'
+    /// round then lies at its ends or within its band on the face it may roll off. Another
+    /// round's band on the face beyond is on a face both rounds' rails lie on, which the bands'
     /// check (`geometry_bands_clear_other_rails`) compares with this round's rolled rail.
     /// [`Apart::No`] where `ends` is `None`. `tangency` holds each edge's tangency test once
     /// made, for the other rounds' tests on the same body.
@@ -806,10 +1017,13 @@ impl FilletSession<'_> {
         k: &Kernel,
         i: usize,
         ends: Option<&[Vec<VertexId>]>,
-        inputs: &Inputs,
+        all_inputs: &[Option<Inputs>],
         decided: &[Decision],
         tangency: &mut Tangency,
     ) -> Result<Apart> {
+        let Some(inputs) = all_inputs.get(i).and_then(Option::as_ref) else {
+            return Ok(Apart::No);
+        };
         let Some(ends) = ends else {
             return Ok(Apart::No);
         };
@@ -840,8 +1054,44 @@ impl FilletSession<'_> {
                 for f in edge::faces(target, e, None)? {
                     let on_face = face_vertices(target, f)?;
                     if f == face {
-                        if met(&on_face) {
-                            return Ok(Apart::No);
+                        for (j, own) in ends.iter().enumerate() {
+                            if j == i || !own.iter().any(|v| on_face.contains(v)) {
+                                continue;
+                            }
+                            let own_decision = decided.get(i).copied().flatten();
+                            // Where no round rolls off this face, all keep their sections.
+                            if !all_inputs.iter().zip(decided).any(|(inputs, sides)| {
+                                inputs
+                                    .as_ref()
+                                    .is_some_and(|inputs| rolls_off(inputs, *sides, face))
+                            }) {
+                                return Ok(Apart::No);
+                            }
+                            // Only retain a proved full-span rollover here. A seam split along
+                            // the edge can require sections even between planes, so a round that
+                            // doesn't roll has to stay clear of the smooth edge altogether.
+                            if !rolls_off(inputs, own_decision, face) {
+                                let gap = 2.0 * target.tolerance();
+                                let strip =
+                                    strip_of(k, target, face, (inputs, own_decision), tangency)?;
+                                let clear = match strip {
+                                    Some(strip) => strip.clear_of_edge(k, target, e, gap)?,
+                                    None => false,
+                                };
+                                if !clear {
+                                    return Ok(Apart::No);
+                                }
+                            }
+                            let Some(other) = all_inputs.get(j).and_then(Option::as_ref) else {
+                                return Ok(Apart::No);
+                            };
+                            let pair = [
+                                (inputs, own_decision),
+                                (other, decided.get(j).copied().flatten()),
+                            ];
+                            if !separate_rounds(k, target, face, pair, tangency)? {
+                                return Ok(Apart::No);
+                            }
                         }
                         continue;
                     }
@@ -6286,14 +6536,7 @@ fn crossed_contacts(
     ) else {
         return Ok(None);
     };
-    let Some(section) = crate::blend::fillet_tangent_rollover::planar_section(
-        k,
-        b,
-        link.edge,
-        link.faces,
-        link.offsets,
-    )?
-    else {
+    let Some(section) = planar_section(k, b, link.edge, link.faces, link.offsets)? else {
         return Ok(None);
     };
     let mut plan = [None, None];
@@ -6492,6 +6735,79 @@ fn clear_of_seam(
 mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
+
+    #[test]
+    fn strips_are_apart_only_where_neither_reaches_the_other() {
+        let at = |x: f64| Point3::new(x, 0.0, 0.0);
+        let strip = |from: f64, way: f64, to: Option<f64>| Strip {
+            from: at(from),
+            normal: Vec3::new(way, 0.0, 0.0),
+            to: to.map(at),
+        };
+        let gap = 1e-6;
+        // the two sides of a window, one or both rolling on
+        let near = strip(24.0, 1.0, None);
+        assert!(strip(8.0, -1.0, Some(5.0)).apart_from(&near, gap));
+        assert!(near.apart_from(&strip(8.0, -1.0, None), gap));
+        // the facing sides of two windows, and the same sides of both
+        let facing = strip(18.0, 1.0, Some(21.0));
+        assert!(facing.apart_from(&strip(28.0, -1.0, Some(25.0)), gap));
+        assert!(!facing.apart_from(&strip(23.0, -1.0, Some(20.0)), gap));
+        assert!(!facing.apart_from(&strip(28.0, -1.0, None), gap));
+        assert!(facing.apart_from(&near, gap));
+        assert!(near.apart_from(&facing, gap));
+        assert!(!strip(18.0, 1.0, None).apart_from(&near, gap));
+        // no gap, and planes that are not parallel
+        assert!(!strip(24.0, -1.0, None).apart_from(&near, gap));
+        let mut turned = strip(8.0, -1.0, Some(5.0));
+        turned.normal = Vec3::new(-0.8, 0.6, 0.0);
+        assert!(!turned.apart_from(&near, gap));
+    }
+
+    #[test]
+    fn a_stopped_separation_proof_returns_the_stop_before_classifying_inputs() {
+        let mut k = Kernel::default();
+        let mut body = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let edge = body.edges().ids().next().unwrap();
+        let face = body.faces().ids().next().unwrap();
+        let inputs = Inputs {
+            edge,
+            faces: [face, face],
+            offsets: [-1.0, -1.0],
+            tangency: ANG_TOL_RAD,
+            not_circular: false,
+            chamfer: false,
+            seam_split: false,
+            rides: false,
+        };
+        let cancelled = crate::kernel::CancelToken::new();
+        cancelled.cancel();
+        for (token, fuel) in [
+            (cancelled, false),
+            (crate::kernel::CancelToken::with_fuel(0), true),
+        ] {
+            k.set_cancel_token(token);
+            let got = separate_rounds(
+                &k,
+                &mut body,
+                face,
+                [(&inputs, None), (&inputs, None)],
+                &mut Tangency::default(),
+            );
+            if fuel {
+                assert!(matches!(got, Err(SolidError::OutOfFuel { .. })), "{got:?}");
+            } else {
+                assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
+            }
+        }
+    }
 
     /// A cylinder's offset toward its axis folds past its radius, and away from it never: the
     /// bound proves the offset regular at 4.5 toward the axis of a radius 5 cylinder and away
