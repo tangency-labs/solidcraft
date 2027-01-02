@@ -124,8 +124,8 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
 
 /// Not upstream: makes the rows of a drafted extrusion's wall (`rows[i]`, the wall's
 /// columns, on knots `knots` of degree `degree`) tangent continuous, `C1`, at each joint
-/// where an interior knot has multiplicity `degree` and no point moves more than `limit`.
-/// Returns whether any point moved.
+/// where an interior knot has multiplicity `degree` and the kink is no more than `limit`
+/// ([`smooth_joint`]). Returns whether any point moved.
 ///
 /// Each column is the certified offset of a section, and the offset of a tangent continuous
 /// curve is tangent continuous. But the offset is built of Bezier pieces that meet only in
@@ -137,14 +137,15 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
 /// At a joint with point `P1` between `P0` and `P2`, the one-sided derivatives are
 /// `p (P1 - P0) / dL` and `p (P2 - P1) / dR`, with `dL` and `dR` the spans either side. They
 /// are equal where `P1 = a P0 + b P2`, with `a = dR / (dL + dR)` and `b = dL / (dL + dR)`.
-/// The three points get the least change that meets it: with `e = P1 - a P0 - b P2` and
-/// `N = 1 + a^2 + b^2`, `P0 += a e / N`, `P1 -= e / N` and `P2 += b e / N`. No point moves
-/// more than `|e| / N`, and a non-rational curve moves no more than its points.
+/// The joint's point `P1` ends both pieces, and a piece ends on the offset section itself, so it
+/// stays. `P0` and `P2` get the least change that meets it: with `e = P1 - a P0 - b P2` and
+/// `M = a^2 + b^2`, `P0 += a e / M` and `P2 += b e / M`. The curve moves by less than `0.54 |e|`
+/// beside the joint and not at all in it.
 ///
-/// That moves the joint's point off the section by up to `limit`. A cut that only touches the
-/// wall there, as at the end of an ellipse's axis, then runs into it: with the point 1.4e-8 mm
-/// out, the cut's edges ended 1.6e-3 mm apart and none of them could be rounded (#46283). So
-/// [`smooth_beside_joints`] is tried first.
+/// With `P1` moved too it would move less at `P0` and `P2`, but the wall would miss the section
+/// at the joint. A cut that only touches the wall there, as at the end of an ellipse's axis, then
+/// runs into it: with the joint 1.4e-8 mm out, the cut's edges ended 1.6e-3 mm apart and none of
+/// them could be rounded (#46283).
 ///
 /// Every column moves alike, so the ruled wall between them is `C1` across the joint along
 /// its whole length. A closed row's seam (its first row of points its last, exactly) is a
@@ -152,43 +153,6 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
 /// touched; at those degrees two joints never share a neighbour. The caller keeps the result
 /// only where the wall's certificate still holds.
 fn smooth_joints(rows: &mut [Vec<CPoint>], knots: &[f64], degree: usize, limit: f64) -> bool {
-    smooth_all_joints(rows, knots, degree, limit, JointPoint::Moves)
-}
-
-/// Not upstream (#46283): [`smooth_joints`] with each joint's own point held where the offset
-/// has it. The offset's pieces end on the offset section itself, so the wall goes through its
-/// joints to rounding.
-///
-/// The least change of `P0` and `P2` alone that meets `P1 = a P0 + b P2` is `P0 += a e / M` and
-/// `P2 += b e / M`, with `M = a^2 + b^2`. The same joints are smoothed as there, those where
-/// `|e| / N` is within `limit`: the two points move at most twice that (1.5 times with equal
-/// spans), and the curve at the joint not at all.
-fn smooth_beside_joints(
-    rows: &mut [Vec<CPoint>],
-    knots: &[f64],
-    degree: usize,
-    limit: f64,
-) -> bool {
-    smooth_all_joints(rows, knots, degree, limit, JointPoint::Stays)
-}
-
-/// What becomes of a joint's own point where the wall is made tangent continuous there.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JointPoint {
-    /// It moves with its two neighbours ([`smooth_joints`]).
-    Moves,
-    /// It stays, and its two neighbours move ([`smooth_beside_joints`]).
-    Stays,
-}
-
-/// The joints of [`smooth_joints`] and [`smooth_beside_joints`], found alike for both.
-fn smooth_all_joints(
-    rows: &mut [Vec<CPoint>],
-    knots: &[f64],
-    degree: usize,
-    limit: f64,
-    own: JointPoint,
-) -> bool {
     if degree < 3 || rows.iter().flatten().any(|c| c.w != NOW || c.z == NOZ) {
         return false;
     }
@@ -236,16 +200,15 @@ fn smooth_all_joints(
     }
     let mut moved = false;
     for (before, at, after, dl, dr) in joints {
-        moved |= smooth_joint(rows, before, &at, after, [dl, dr], limit, own);
+        moved |= smooth_joint(rows, before, &at, after, [dl, dr], limit);
     }
     moved
 }
 
-/// One joint of [`smooth_joints`]: the points of rows `before`, `at` (one point, or a seam's
-/// two) and `after` in every column moved by the least change that makes the joint `C1`,
-/// with spans `dl` and `dr` either side, `at` moving or not as `own` says. A joint where a point
-/// would move more than `limit`, were all of them to move, is left as it is. Returns whether any
-/// point moved.
+/// One joint of [`smooth_joints`]: the points of rows `before` and `after` in every column moved
+/// by the least change that makes the joint at the rows `at` (one point, or a seam's two) `C1`,
+/// with spans `dl` and `dr` either side. A joint that the least change of all its points would
+/// move by more than `limit` is left as it is. Returns whether any point moved.
 fn smooth_joint(
     rows: &mut [Vec<CPoint>],
     before: usize,
@@ -253,14 +216,13 @@ fn smooth_joint(
     after: usize,
     [dl, dr]: [f64; 2],
     limit: f64,
-    own: JointPoint,
 ) -> bool {
     let total = dl + dr;
     if !(dl > 0.0 && dr > 0.0 && total.is_finite()) {
         return false;
     }
     let (a, b) = (dr / total, dl / total);
-    let n = 1.0 + a * a + b * b;
+    let m = a * a + b * b;
     let Some(&first) = at.first() else {
         return false;
     };
@@ -278,7 +240,7 @@ fn smooth_joint(
         ];
         // a joint whose points would move past `limit` is a corner of the section, not a
         // fit's leftover, and stays as it is
-        let size = det::hypot(det::hypot(e[0], e[1]), e[2]) / n;
+        let size = det::hypot(det::hypot(e[0], e[1]), e[2]) / (1.0 + m);
         if !matches!(
             size.partial_cmp(&limit),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
@@ -287,11 +249,6 @@ fn smooth_joint(
         }
         residuals.push(e);
     }
-    // `N`, or `M` where the joint's own point takes no share
-    let shared = match own {
-        JointPoint::Moves => n,
-        JointPoint::Stays => a * a + b * b,
-    };
     let mut moved = false;
     for (c, e) in residuals.into_iter().enumerate() {
         if e.iter().all(|&x| x == 0.0) {
@@ -303,17 +260,10 @@ fn smooth_joint(
             p.z += t * e[2];
         };
         if let Some(p) = rows.get_mut(before).and_then(|r| r.get_mut(c)) {
-            shift(p, a / shared);
-        }
-        if own == JointPoint::Moves {
-            for &i in at {
-                if let Some(p) = rows.get_mut(i).and_then(|r| r.get_mut(c)) {
-                    shift(p, -1.0 / n);
-                }
-            }
+            shift(p, a / m);
         }
         if let Some(p) = rows.get_mut(after).and_then(|r| r.get_mut(c)) {
-            shift(p, b / shared);
+            shift(p, b / m);
         }
         moved = true;
     }
@@ -407,15 +357,12 @@ fn build_extrusion_wall(
         };
         rows.push(vec![a, on_weight_of(a, b)]);
     }
-    // the rows made tangent continuous at their joints, within a row's own bound, and kept where
-    // the wall still certifies: with the joints' points where the offset has them, on the
-    // section (#46283), else with those moved too; otherwise the rows as built
+    // the rows made tangent continuous at their joints, each point moved no more than
+    // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
+    let mut smooth = rows.clone();
     let mut candidates = Vec::new();
-    for smoothed in [smooth_beside_joints, smooth_joints] {
-        let mut smooth = rows.clone();
-        if smoothed(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
-            candidates.push(smooth);
-        }
+    if smooth_joints(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
+        candidates.push(smooth);
     }
     candidates.push(rows);
     let mut certified = None;
@@ -1151,12 +1098,12 @@ mod tests {
     }
 
     /// #29728: two cubic pieces on knots (0 x4, 1 x3, 2 x4), so the joint is point 3, with
-    /// spans 1 and 1: `a = b = 1/2`, `N = 1 + 1/4 + 1/4 = 3/2`. The points run along x with
-    /// point 4 raised `h` in y, so `e = P3 - (P2 + P4)/2 = (0, -h/2, 0)`. Point 2 moves by
-    /// `a e / N = e / 3`, point 3 by `-e / N = -2e/3` and point 4 by `e / 3`, giving y values
-    /// `-h/6`, `h/3` and `5h/6`. That makes point 3 the middle of 2 and 4, tangent continuous.
-    /// The second column is the first raised 10 in z and moves alike. A raise of 1 (a
-    /// corner: it would move 1/3) is past a limit of 1e-6 and stays.
+    /// spans 1 and 1: `a = b = 1/2`, `M = 1/4 + 1/4 = 1/2`. The points run along x with
+    /// point 4 raised `h` in y, so `e = P3 - (P2 + P4)/2 = (0, -h/2, 0)`. Points 2 and 4 each
+    /// move by `a e / M = e`, giving y values `-h/2` and `h/2`, and point 3 stays at 0 (#46283).
+    /// That makes it the middle of 2 and 4, tangent continuous. The second column is the first
+    /// raised 10 in z and moves alike. A raise of 1 (a corner: `|e| / (1 + M)` is 1/3) is past a
+    /// limit of 1e-6 and stays.
     #[test]
     fn a_drafted_walls_kinked_joint_is_made_tangent_continuous() {
         let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
@@ -1172,7 +1119,7 @@ mod tests {
         let h = 3e-7;
         let mut rows = net(h);
         assert!(smooth_joints(&mut rows, &knots, 3, 1e-6));
-        for (i, y) in [(2, -h / 6.0), (3, h / 3.0), (4, 5.0 * h / 6.0)] {
+        for (i, y) in [(2, -h / 2.0), (4, h / 2.0)] {
             for (c, z) in [(0, 0.0), (1, 10.0)] {
                 let p = rows[i][c];
                 assert!(
@@ -1187,52 +1134,13 @@ mod tests {
             let mid = 0.5 * (before.y + after.y);
             assert!((at.y - mid).abs() <= 1e-20);
         }
-        // the other points, off the joint, are untouched
-        for i in [0, 1, 5, 6] {
-            assert_eq!(rows[i], net(h)[i]);
-        }
-
-        let mut corner = net(1.0);
-        assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
-        assert_eq!(corner, net(1.0));
-    }
-
-    /// #46283: the net of the test above with the joint's own point held. `M = 1/4 + 1/4 = 1/2`,
-    /// so points 2 and 4 each move by `(e / 2) / (1/2) = e`, which is `-h/2` in y: to `-h/2` and
-    /// `h/2`, and point 3, still at 0, is the middle of them. A raise of 1 stays here too.
-    #[test]
-    fn a_drafted_walls_kinked_joint_is_made_tangent_continuous_through_its_point() {
-        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
-        let net = |h: f64| -> Vec<Vec<CPoint>> {
-            (0..7)
-                .map(|i| {
-                    let x = f64::from(i);
-                    let y = if i == 4 { h } else { 0.0 };
-                    vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)]
-                })
-                .collect()
-        };
-        let h = 3e-7;
-        let mut rows = net(h);
-        assert!(smooth_beside_joints(&mut rows, &knots, 3, 1e-6));
-        for (i, y) in [(2, -h / 2.0), (4, h / 2.0)] {
-            for (c, z) in [(0, 0.0), (1, 10.0)] {
-                let p = rows[i][c];
-                assert!(
-                    (p.y - y).abs() <= 1e-20,
-                    "point {i}, column {c}: {} vs {y}",
-                    p.y
-                );
-                assert_eq!((p.x, p.z), (net(h)[i][c].x, z));
-            }
-        }
-        // the joint's point and those off the joint are untouched
+        // the joint's own point and those off the joint are untouched
         for i in [0, 1, 3, 5, 6] {
             assert_eq!(rows[i], net(h)[i]);
         }
 
         let mut corner = net(1.0);
-        assert!(!smooth_beside_joints(&mut corner, &knots, 3, 1e-6));
+        assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
         assert_eq!(corner, net(1.0));
     }
 
