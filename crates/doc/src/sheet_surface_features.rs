@@ -28,7 +28,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
 
 use crate::sheet::{HeightFrom, WHOLE_EDGE};
-use crate::sheet_surface::{RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
+use crate::sheet_surface::{ROUNDED_SIZE, RegionOrigins, charge_sources, compose_regions, entry, split_sources, union_sources};
 use crate::sheet_surface_convert::{PanelMade, SheetPart};
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 
@@ -2118,10 +2118,9 @@ impl SurfaceSheet {
             // On the far edge of a flange, the bend before it took its own setback off the
             // panel's flat: beside it, this bend must start within what is left, or the two
             // overlap (#28156). Only the stretch this bend runs along counts, its ends set back.
-            // A size rounded to a few decimals may fall short by up to a micrometre.
             if check_overlap
                 && let Some(room) = self.flat_past_parallel_bend(edge.panel, (anchor.0 - out * by, anchor.1 - out * by))
-                && start > room + 1e-3
+                && start > room + ROUNDED_SIZE
             {
                 // Rounded up, so that a part made that much wider has room.
                 let lacks = ((start - room) * 1e3 - 1e-6).ceil() / 1e3;
@@ -3629,21 +3628,34 @@ impl SurfaceSheet {
         let starts = |mine: bool, l: &Loop2| {
             mine.then(|| (l.segs.iter().map(|g| g.start()).collect::<Vec<Vec2>>(), extent(&Region2 { outer: l.clone(), holes: Vec::new() }, u)))
         };
-        let moved_cuts = beyond(self.sheet.cuts.iter().map(|c| starts(c.panel == i, &c.region.outer)).collect(), None)?;
+        let circle = |center: Vec2, r: f64| {
+            let along = center.dot(u);
+            (vec![center + n * r, center - n * r, center + u * r, center - u * r], (along - r, along + r))
+        };
+        // A drill must move as a whole with the seam. Its one arc's start alone
+        // does not say which side it is on, or whether the bend touches the rim.
+        let mut outlines = Vec::new();
+        let mut moved_cuts = Vec::new();
+        for (k, c) in self.sheet.cuts.iter().enumerate() {
+            if let Some(d) = self.seam_drills.iter().find(|d| d.panel == i && d.is_cut(c)) {
+                let (pts, (lo, hi)) = circle(d.center, d.radius);
+                if !pts.iter().all(|q| side(*q) > ba + tol) && !pts.iter().all(|q| side(*q) < -tol) && on_bend(u * lo, u * hi) {
+                    return err("the fold's bend zone reaches a drilled hole on the seam. Move the fold clear of the hole");
+                }
+                // Its centre, or the first point on the rim, can lie on the
+                // roll. The seam's own anchor identifies the moving piece.
+                if let Some(&(_, _, p)) = anchors.iter().find(|(j, _, _)| self.sheet.joints.get(*j).is_some_and(|j| d.on_seam(j))) {
+                    moved_cuts.push((k, p));
+                }
+                outlines.push(None);
+            } else {
+                outlines.push(starts(c.panel == i, &c.region.outer));
+            }
+        }
+        moved_cuts.extend(beyond(outlines, None)?);
         let recesses = beyond(self.recesses.iter().map(|r| starts(r.panel == i, &r.region.outer)).collect(), Some("a pocket"))?;
-        let countersinks = beyond(
-            self.countersinks
-                .iter()
-                .map(|c| {
-                    (c.panel == i).then(|| {
-                        let r = c.outer_radius;
-                        let along = c.center.dot(u);
-                        (vec![c.center + n * r, c.center - n * r, c.center + u * r, c.center - u * r], (along - r, along + r))
-                    })
-                })
-                .collect(),
-            Some("a countersink"),
-        )?;
+        let countersinks =
+            beyond(self.countersinks.iter().map(|c| (c.panel == i).then(|| circle(c.center, c.outer_radius))).collect(), Some("a countersink"))?;
         let loose = beyond(self.loose.iter().map(|l| starts(l.panel == i, &l.region.outer)).collect(), Some("a loose piece of the sheet"))?;
         let t = self.sheet.thickness;
         let beads = beyond(self.beads.iter().map(|b| b.footprint_loop(t).and_then(|l| starts(b.panel == i, &l))).collect(), Some("a bead"))?;
@@ -3671,6 +3683,9 @@ impl SurfaceSheet {
         }
         for (k, p) in moved_cuts {
             if let Some(c) = self.sheet.cuts.get_mut(k) {
+                for drill in self.seam_drills.iter_mut().filter(|d| d.is_cut(c)) {
+                    drill.panel = p;
+                }
                 c.panel = p;
             }
         }
@@ -4106,6 +4121,9 @@ impl SurfaceSheet {
             if let Some(o) = &mut p.outline {
                 *o = o.iter().map(r).collect();
             }
+        }
+        for d in &mut self.seam_drills {
+            d.center = f(d.center);
         }
         for b in &mut self.bores {
             b.base.x = -b.base.x;
@@ -8043,6 +8061,51 @@ mod tests {
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
+    }
+
+    /// A build stopped part way (cancelled, or out of its limit of work) is a stop, never a part
+    /// refused for its flat lying over itself, whatever its flat does: a 100 x 80 plate (T 2, R 4)
+    /// with a flange set back 2.5 at both ends, and one on the edge beside it that doubles
+    /// (6 - 2.5) x 6 of the flat. Stopped at its first check for a stop, its second, its fourth
+    /// and so on, up to the build that ends.
+    #[test]
+    fn a_build_stopped_where_the_flat_lies_over_itself_is_a_stop() {
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 4.0,
+            gap: 1.0,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 8.0,
+            relief_width: 2.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let plate =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0)]), holes: Vec::new() };
+        let (mut tray, _) = crate::SurfaceSheet::base("Tray", "G", &rule, cad_values::Plane::XY, plate, &[], 1).unwrap();
+        let run = [(super::WHOLE_EDGE.0, super::WHOLE_EDGE.1, 20.0, std::f64::consts::FRAC_PI_2, false)];
+        for (edge, back) in [(Vec3::new(50.0, 0.0, 2.0), 2.5), (Vec3::new(0.0, 40.0, 2.0), 0.0)] {
+            let edge = tray.free_edge_at(edge).unwrap().unwrap();
+            let ends = super::FlangeEnds { setback: (back, back), extension: (0.0, 0.0) };
+            let (made, square) = tray.flanges_on(edge, &run, 4.0, "inside", 0.0, ends, super::HeightFrom::Outer).unwrap();
+            tray.close_flange_corners(&made).unwrap();
+            tray.slant_open_sides(&square).unwrap();
+            tray.clear_of_neighbours(&made).unwrap();
+        }
+        let mut whole = tray.clone();
+        whole.build().unwrap();
+        assert!(whole.doubled.is_some_and(|area| (area - 21.0).abs() < 1e-6), "{:?}", whole.doubled);
+        let mut stops = 0;
+        for checks in (0..40).map(|k| 1u64 << k) {
+            let (built, stopped) = solidcraft_kernel::within_polls(checks, || tray.clone().build());
+            if !stopped {
+                break;
+            }
+            assert!(matches!(built, Err(DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_)))), "{checks}: {:?}", built.err());
+            stops += 1;
+        }
+        assert!(stops > 0, "the build never looks for a stop");
     }
 
     #[test]

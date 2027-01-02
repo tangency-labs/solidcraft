@@ -304,7 +304,7 @@ impl OpCheck {
         let watching = progress.clone();
         #[cfg(test)]
         let held = self.held.take();
-        let spawned = std::thread::Builder::new().name("operation check".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("operation check").spawn(move || {
             #[cfg(test)]
             if let Some(latch) = &held {
                 latch.wait();
@@ -608,18 +608,19 @@ fn labelled_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, l
 }
 
 /// OK in a window still waiting for its check: it applies once the check is in. Returns whether
-/// OK applies now (`again`: Apply, which keeps the window open).
-pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool {
+/// OK applies now (`again`: Apply, which keeps the window open). `held`: it waits for something else too.
+pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool, held: bool) -> bool {
+    let pending = d.op_auto.pending || held;
     if cancel {
         d.op_auto.ok_waiting = None;
         return false;
     }
-    if ok && d.op_auto.pending {
+    if ok && pending {
         d.op_auto.ok_waiting = Some(*again);
         return false;
     }
     if let Some(waiting) = d.op_auto.ok_waiting
-        && !d.op_auto.pending
+        && !pending
     {
         d.op_auto.ok_waiting = None;
         *again = waiting;

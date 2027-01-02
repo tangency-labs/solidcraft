@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/fillet-just-too-large-for-its-wall-0.73.0.sc` | SolidCraft | a low leaning wall on a plate with a 5.98 mm round at its foot, made from its numbers in the test and saved with SolidCraft 0.73.0 (#41435) | MIT OR Apache-2.0 |

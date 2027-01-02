@@ -25,6 +25,9 @@ off. The selector shows it as Custom.
 Custom is derived from the current settings, not a third preset that overwrites them.
 Individual controls remain editable. Selecting a preset applies all three settings
 immediately; MSAA, ground shadow, projection and visual style stay unchanged.
+It also draws weld beads plainly (Performance, for designs with many welds) or with the lines
+across them and their process textures (Quality). Both looks are on until a preset is selected,
+have switches of their own, and never make the preset Custom.
 Graphics preferences support Cancel, Apply and Restore page defaults. Adaptive supersampling
 keeps #1321's 0.25-second settling delay, texture limit and 384 MiB memory cap;
 the requested 2× may be reduced or skipped when the device cannot accommodate it.
