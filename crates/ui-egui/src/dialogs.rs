@@ -901,15 +901,19 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Sketch-space modify tools: scale and offset, and later fillet, chamfer, the patterns,
             /// mirror and move (`sketch_modify_ui`).
             SketchModify(crate::sketch_modify_ui::Mod),
+            /// `edit`: Edit Link (#29459) gives this existing link of the sketch a new source.
             SketchIntersect {
                 bodies: bool,
                 projection_link: bool,
                 construction: bool,
+                edit: Option<String>,
             },
+            /// `edit`: Edit Link (#29459) gives this existing link of the sketch a new source.
             SketchProject {
                 bodies: bool,
                 projection_link: bool,
                 construction: bool,
+                edit: Option<String>,
             },
         }
     }
@@ -1973,7 +1977,7 @@ impl Dialog {
                 });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchIntersect { bodies, projection_link: true, construction },
+                    Kind::SketchIntersect { bodies, projection_link: true, construction, edit: None },
                     vec![
                         SelInput::new("ui.sketch_intersect_geometry", if bodies { selection::BODY_OR_FEATURE } else { INTERSECT_GEOMETRY }, true)
                             .other_sketches(),
@@ -1988,7 +1992,7 @@ impl Dialog {
                 });
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
                 Dialog::new(
-                    Kind::SketchProject { bodies, projection_link: true, construction },
+                    Kind::SketchProject { bodies, projection_link: true, construction, edit: None },
                     vec![if bodies {
                         SelInput::new("ui.sketch_project_geometry", selection::BODY_OR_FEATURE, true).other_sketches()
                     } else {
@@ -6281,6 +6285,7 @@ fn tr(text: &str) -> &str {
 fn title(k: &Kind) -> &'static str {
     match k {
         Kind::Sketch => "CREATE SKETCH",
+        Kind::SketchIntersect { edit: Some(_), .. } | Kind::SketchProject { edit: Some(_), .. } => "ui.edit_link",
         Kind::SketchIntersect { .. } => "INTERSECT",
         Kind::SketchProject { .. } => "PROJECT",
         Kind::Extrude { .. } => "EXTRUDE",
@@ -10257,11 +10262,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let icon = spec.as_ref().map_or("", |s| s.icon);
     let label = spec.as_ref().map_or(heading.as_str(), |s| tr(s.label));
+    // Edit Link (#29459) keeps the Project or Intersect icon and says Edit Link.
+    let edits_link = matches!(&d.kind, Kind::SketchIntersect { edit: Some(_), .. } | Kind::SketchProject { edit: Some(_), .. });
     let label = match &d.kind {
         // (a weld is no feature: its panel knows itself which weld it edits)
         Kind::Weld(state) if state.editing.is_some() => tr!("ui.weld.edit"),
         // `file.export` writes every format, so the command's name does not say this is IGES.
-        _ if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) => heading.as_str(),
+        _ if d.editing.is_some() || edits_link || matches!(d.kind, Kind::IgesExport { .. }) => heading.as_str(),
         _ => label,
     };
     let header = ToolHeader { icon, title: label };
@@ -12782,6 +12789,13 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
                     && let Some(what) = link_status(app, &cmd, &reply)
                 {
                     app.set_status(what, false);
+                }
+                // Edit Link (#29459): the line type of the link's curves as they are now, and how
+                // many constraints the new source couldn't keep.
+                if cmd == "sketch.repair_link"
+                    && let Err(error) = crate::sketch_link_edit::repaired(app, d, &reply)
+                {
+                    return Err(error);
                 }
             }
             Err(error) => {
@@ -15886,7 +15900,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::ConfirmDelete { features, groups, .. } => {
             ("timeline.delete", crate::delete::checked_as_preferred(app, crate::timeline::delete_params(features, groups)))
         }
-        Kind::SketchIntersect { projection_link, construction, .. } => {
+        Kind::SketchIntersect { projection_link, construction, edit, .. } => {
             need(0, "geometry or bodies")?;
             let refs = sels(d, 0)
                 .iter()
@@ -15905,12 +15919,18 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     _ => Err("select geometry or bodies".to_string()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(link) = edit {
+                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link);
+            }
             ("sketch.intersect", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
-        Kind::SketchProject { projection_link, construction, .. } => {
+        Kind::SketchProject { projection_link, construction, edit, .. } => {
             need(0, "geometry or bodies")?;
             let refs = crate::tools::projection_preselection(&s.doc, sels(d, 0))
                 .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
+            if let Some(link) = edit {
+                return crate::sketch_link_edit::commands(app, link, &refs, *projection_link);
+            }
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
         Kind::Sketch if d.attachment.is_some() => {

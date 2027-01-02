@@ -25,8 +25,7 @@ fn every_tool_shows_its_hint_in_the_interface_language() {
         let _scope = scope(language);
         crate::tools::hint(tool)
     };
-    // Repair Link's hint is still written in the code: #29667 replaces it.
-    for tool in MODIFIERS.iter().map(|m| m.tool).filter(|tool| *tool != "sketch.repair_link") {
+    for tool in MODIFIERS.iter().map(|m| m.tool) {
         assert_ne!(said(tool, "de"), said(tool, "en"), "{tool}");
     }
 }

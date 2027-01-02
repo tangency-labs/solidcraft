@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.edit_link": "Edit Link",
+    "ui.edit_link_one_source": "Pick one new source for the link",
+    "ui.edit_link_source_now": "Follows now: {source}. Pick its new source.",
+    "ui.edit_link_source_lost": "Source lost: {source}. Pick its new source.",
+    "sketch.hint.edit_link": "Edit Link: click the edge, face, vertex or sketch curve the link should follow from now on",
+    "sketch.link_source_changed": "Source changed",
+    "sketch.link_source_changed_dropped": "Source changed. Constraints that couldn't be kept: {count}"
+  },
+  "ar": {
+    "ui.edit_link": "تعديل الرابط",
+    "ui.edit_link_one_source": "اختر مصدرًا جديدًا واحدًا للرابط",
+    "ui.edit_link_source_now": "يتبع الآن: {source}. اختر مصدره الجديد.",
+    "ui.edit_link_source_lost": "المصدر مفقود: {source}. اختر مصدره الجديد.",
+    "sketch.hint.edit_link": "تعديل الرابط: انقر على الحافة أو الوجه أو الرأس أو منحنى الرسم الذي يجب أن يتبعه الرابط من الآن",
+    "sketch.link_source_changed": "تم تغيير المصدر",
+    "sketch.link_source_changed_dropped": "تم تغيير المصدر. القيود التي تعذر الاحتفاظ بها: {count}"
+  },
+  "de": {
+    "ui.edit_link": "Verknüpfung bearbeiten",
+    "ui.edit_link_one_source": "Eine neue Quelle für die Verknüpfung wählen",
+    "ui.edit_link_source_now": "Folgt jetzt: {source}. Die neue Quelle wählen.",
+    "ui.edit_link_source_lost": "Quelle verloren: {source}. Die neue Quelle wählen.",
+    "sketch.hint.edit_link": "Verknüpfung bearbeiten: Die Kante, Fläche, den Eckpunkt oder die Skizzenkurve anklicken, der die Verknüpfung ab jetzt folgen soll",
+    "sketch.link_source_changed": "Quelle geändert",
+    "sketch.link_source_changed_dropped": "Quelle geändert. Abhängigkeiten, die nicht erhalten blieben: {count}"
+  },
+  "he": {
+    "ui.edit_link": "עריכת קישור",
+    "ui.edit_link_one_source": "בחרו מקור חדש אחד לקישור",
+    "ui.edit_link_source_now": "עוקב כעת אחרי: {source}. בחרו את המקור החדש.",
+    "ui.edit_link_source_lost": "המקור אבד: {source}. בחרו את המקור החדש.",
+    "sketch.hint.edit_link": "עריכת קישור: לחצו על המקצוע, הפאה, הקודקוד או עקומת השרטוט שהקישור יעקוב אחריהם מעכשיו",
+    "sketch.link_source_changed": "המקור שונה",
+    "sketch.link_source_changed_dropped": "המקור שונה. אילוצים שלא נשמרו: {count}"
+  },
+  "ja": {
+    "ui.edit_link": "リンクを編集",
+    "ui.edit_link_one_source": "リンクの新しい入力元を 1 つ選択してください",
+    "ui.edit_link_source_now": "現在の入力元: {source}。新しい入力元を選択してください。",
+    "ui.edit_link_source_lost": "入力元が失われました: {source}。新しい入力元を選択してください。",
+    "sketch.hint.edit_link": "リンクを編集: 今後リンクが従うエッジ、面、頂点、またはスケッチ曲線をクリックします",
+    "sketch.link_source_changed": "入力元を変更しました",
+    "sketch.link_source_changed_dropped": "入力元を変更しました。維持できなかった拘束: {count}"
+  },
+  "ko": {
+    "ui.edit_link": "링크 편집",
+    "ui.edit_link_one_source": "링크의 새 소스를 하나 선택하세요",
+    "ui.edit_link_source_now": "현재 소스: {source}. 새 소스를 선택하세요.",
+    "ui.edit_link_source_lost": "소스를 잃었습니다: {source}. 새 소스를 선택하세요.",
+    "sketch.hint.edit_link": "링크 편집: 이제부터 링크가 따를 모서리, 면, 꼭짓점 또는 스케치 곡선을 클릭하세요",
+    "sketch.link_source_changed": "소스를 변경했습니다",
+    "sketch.link_source_changed_dropped": "소스를 변경했습니다. 유지하지 못한 구속조건: {count}"
+  },
+  "vi": {
+    "ui.edit_link": "Chỉnh sửa liên kết",
+    "ui.edit_link_one_source": "Chọn một nguồn mới cho liên kết",
+    "ui.edit_link_source_now": "Đang theo: {source}. Chọn nguồn mới.",
+    "ui.edit_link_source_lost": "Mất nguồn: {source}. Chọn nguồn mới.",
+    "sketch.hint.edit_link": "Chỉnh sửa liên kết: nhấp vào cạnh, bề mặt, đỉnh hoặc đường cong phác thảo mà liên kết sẽ theo từ bây giờ",
+    "sketch.link_source_changed": "Đã đổi nguồn",
+    "sketch.link_source_changed_dropped": "Đã đổi nguồn. Ràng buộc không giữ được: {count}"
+  },
+  "zh": {
+    "ui.edit_link": "编辑链接",
+    "ui.edit_link_one_source": "请为链接选择一个新来源",
+    "ui.edit_link_source_now": "当前跟随：{source}。请选择新来源。",
+    "ui.edit_link_source_lost": "来源已丢失：{source}。请选择新来源。",
+    "sketch.hint.edit_link": "编辑链接：单击链接今后应跟随的边、面、顶点或草图曲线",
+    "sketch.link_source_changed": "来源已更改",
+    "sketch.link_source_changed_dropped": "来源已更改。未能保留的约束：{count}"
+  }
+}
