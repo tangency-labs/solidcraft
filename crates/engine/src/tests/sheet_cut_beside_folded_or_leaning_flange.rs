@@ -230,6 +230,12 @@ fn a_cut_up_to_a_leaning_flanges_end_lower_than_its_bend_is_right_or_refused() {
 /// average (287.4886); and the flange from z = 2 to 4.3, 121.2 wide and on average (1.628 + 3.5) / 2
 /// more (284.6571).
 fn leaning_low() -> Session {
+    leaning_low_with("rectangular")
+}
+
+/// [`leaning_low`] with bend reliefs of the `shape`. An obround one leaves 1 - π/4 in each of its
+/// two corners, so the part weighs 4 (1 - π/4) more.
+fn leaning_low_with(shape: &str) -> Session {
     let mut s = Session::default();
     let rule =
         json!({"name": "Q", "active": true, "thickness": 1, "k_factor": 0.44, "bend_radius": 1, "gap": 0.5, "relief_width": 2, "relief_depth": 0.5});
@@ -242,7 +248,7 @@ fn leaning_low() -> Session {
     run(&mut s, "sketch.create", json!({"plane": front, "name": "Profile"}));
     run(&mut s, "sketch.line", json!({"points": [[8.7, 0], [129.9, 0], [129.9, 4.3], [5.2, 4.3]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sheet.flange", json!({"edges": [[69.3, 0, 1]], "height": 1, "profile": "Profile", "bend_relief_shape": "rectangular"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[69.3, 0, 1]], "height": 1, "profile": "Profile", "bend_relief_shape": shape}));
     s
 }
 
@@ -270,6 +276,76 @@ fn a_cut_through_the_full_height_of_a_leaning_bend_within_its_relief_is_kept() {
     run(&mut s, "solid.box", cut);
     let left = volume(&mut s);
     assert!((left - (whole - took)).abs() < 1e-3, "the cut left {left}, not {} (9411.2933)", whole - took);
+}
+
+/// The neighbours of that cut (#46825): the corner of [`leaning_low`] off through the full height of
+/// the flange up to x, before the relief (6.5), at its start (6.7), in it (7.2, 7.7, 8.5), at the
+/// bend's end (8.7) and past it (9.2), and up to y = 3.5, past the relief's end, or y = 2, the
+/// bend's line. The relief is square, so it leaves no slivers beside it: of the relief the plate's
+/// outline has only what lies under the leaning bend, which is the bend's. A cut that takes the
+/// relief's metal leaves the plate nothing there to keep, and the sheet weighs what the cut body
+/// does. With d = 8.7 - x and a = 1.628 the cut takes:
+///
+/// - of the plate x by y, less what the relief has of it, 6.7 to x (at most 2) by y (at most 2.5),
+///   and less the strip under the bend past 8.7, 2 wide;
+/// - of the bend what lies past x: its end lies a s past 8.7 at the share s of its quarter turn, so
+///   the integral of a s - d where that is more than nothing, times 1.5 per radian over π/2:
+///   (a - d)² / 2a while d is more than nothing (nothing from d = a on), a / 2 - d past the end;
+/// - of the flange what lies past x from z = 2 to 4.3, its side at 8.7 - 3.5 z / 4.3: the integral
+///   of 3.5 z / 4.3 - d from z = 2, or from where that starts, d x 4.3 / 3.5, if that is higher.
+///
+/// Up to the bend's line inside the relief (x = 7.7 and 8.5, y = 2) the plate's edge runs along the
+/// line past the bend's end, and the flat lies over itself under the leaning bend: that cut is
+/// right or refused with a message, as before.
+///
+/// With obround reliefs the slivers beside the half round, of radius 1 about y = 1.5, are
+/// 0.5 - (√0.75 / 4 + asin(0.5) / 2) = 0.0217 mm² each. The cut up to the relief's start took both
+/// and was refused for the 0.0434 mm³; they stay, and it weighs what the cut body does.
+#[test]
+fn cuts_through_the_full_height_of_a_leaning_flange_beside_and_within_its_relief() {
+    let a = 3.5 * 2.0 / 4.3;
+    let whole = (138.6 * 65.8 - 121.2 * 2.0 - 2.0 * 2.0 * 2.5) + 1.5 * (121.2 * PI / 2.0 + a * PI / 4.0) + 2.3 * (121.2 + (a + 3.5) / 2.0);
+    let took = |x: f64, y: f64| {
+        let d = 8.7 - x;
+        let plate = x * y - (x - 6.7).clamp(0.0, 2.0) * y.min(2.5) - (-d).max(0.0) * 2.0;
+        let turned = if d > 0.0 { (a - d).max(0.0) * (a - d).max(0.0) / (2.0 * a) } else { a / 2.0 - d };
+        let from = (d * 4.3 / 3.5).max(2.0);
+        let flange = 3.5 / 4.3 * (4.3 * 4.3 - from * from) / 2.0 - d * (4.3 - from);
+        plate + 1.5 * PI / 2.0 * turned + flange
+    };
+    let mut wrong = Vec::new();
+    let mut tried = |shape: &str, whole: f64, x: f64, y: f64, may_be_refused: bool| {
+        let what = format!("{shape}, cut to ({x}, {y})");
+        let mut s = leaning_low_with(shape);
+        let built = volume(&mut s);
+        if (built - whole).abs() >= 1e-3 {
+            wrong.push(format!("{what}: the sheet weighs {built}, not {whole}"));
+        }
+        let cut = json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 14.3, "operation": "cut", "targets": ["E"]});
+        match s.execute("solid.box", &cut) {
+            Ok(_) => {
+                let left = volume(&mut s);
+                if (left - (whole - took(x, y))).abs() >= 1e-3 {
+                    wrong.push(format!("{what}: the cut left {left}, not {}", whole - took(x, y)));
+                }
+            }
+            Err(e) => {
+                let said = e.to_string();
+                if !(may_be_refused && said.contains("lies over itself")) {
+                    wrong.push(format!("{what}: refused: {said}"));
+                } else if (volume(&mut s) - whole).abs() >= 1e-3 {
+                    wrong.push(format!("{what}: refused, and the sheet is not as it was"));
+                }
+            }
+        }
+    };
+    for x in [6.5, 6.7, 7.2, 7.7, 8.5, 8.7, 9.2] {
+        tried("rectangular", whole, x, 3.5, false);
+        tried("rectangular", whole, x, 2.0, x == 7.7 || x == 8.5);
+    }
+    tried("obround", whole + 4.0 * (1.0 - PI / 4.0), 6.7, 3.5, false);
+    tried("obround", whole + 4.0 * (1.0 - PI / 4.0), 6.7, 2.0, false);
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The corner of [`leaning_wide`] off in two cuts, both up to the bend's line, y = 4, and to z = 3,
