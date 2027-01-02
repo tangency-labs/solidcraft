@@ -1,5 +1,5 @@
 {
- "description": "Two halves of a 1.5 mm circle, split by an arc drawn almost on it (its centre 1.4 micron off), cut 1.5 mm into a box together (#11924). Between the circle and the arc lie slivers a micron wide that were not picked; merged, the two halves made an outline the kernel could not extrude (\"SMLib failed (status 1005)\"), and cut one after the other they left walls a micron thick that it refused. The extrude is built again with the slivers lying along the picked regions taken along, and cuts what the halves and the slivers cover.",
+ "description": "Two halves of a 1.5 mm circle, split by an arc drawn almost on it (its centre 1.4 micron off), cut 1.5 mm into a box together (#11924). Between the circle and the arc lie slivers a micron wide that were not picked; merged, the two halves made an outline the kernel could not extrude (\"SMLib failed (status 1005)\"), and cut one after the other they left walls a micron thick that it refused. Since the sketch no longer splits the outline at caps under a millionth of a millimetre wide (#45522), the halves build as picked, without the slivers.",
  "commands": [
   {
    "command": "solid.box",

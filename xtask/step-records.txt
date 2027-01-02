@@ -116,7 +116,7 @@ advanced_face used 1-4 exact shape
 advisory_task_step named 4-4 process plans and tasks
 agc_with_dimension silent 1-4 assembly constraints
 aggregate_id_attribute silent 2-4 persistent ids
-all_around_shape_aspect helper 1-4 tolerances, datums, dimensions
+all_around_shape_aspect named 1-4 tolerances, datums, dimensions
 alternate_product_relationship silent 1-4 spare parts, raw parts, quantities
 alternative_solution_relationship helper 2-4 requirements and evidence
 amount_of_substance_measure_with_unit helper 1-4 units and measures
@@ -283,7 +283,7 @@ basic_round_hole_occurrence_in_assembly silent 3-4 holes and other features
 basic_sparse_matrix helper 1-4 formulas
 bead silent 1-4 holes and other features
 bead_end helper 1-4 holes and other features
-between_shape_aspect helper 1-4 tolerances, datums, dimensions
+between_shape_aspect named 1-4 tolerances, datums, dimensions
 beveled_sheet_representation silent 1-4 plies and laminates
 bezier_curve used 1-4 curves and surfaces
 bezier_surface used 1-4 curves and surfaces
@@ -459,10 +459,10 @@ composite_curve named 1-4 curves and surfaces
 composite_curve_on_surface helper 1-4 curves and surfaces
 composite_curve_segment helper 1-4 curves and surfaces
 composite_curve_transition_locator helper 1-4 curves and surfaces
-composite_group_shape_aspect helper 1-4 tolerances, datums, dimensions
+composite_group_shape_aspect used 1-4 tolerances, datums, dimensions
 composite_hole silent 1-4 holes and other features
 composite_material_designation silent 1-4 plies and laminates
-composite_shape_aspect helper 1-4 tolerances, datums, dimensions
+composite_shape_aspect used 1-4 tolerances, datums, dimensions
 composite_sheet_representation silent 1-4 plies and laminates
 composite_text helper 1-4 drawn annotations
 composite_text_with_associated_curves helper 1-4 drawn annotations
@@ -536,7 +536,7 @@ context_dependent_kinematic_link_representation helper 1-4 joints and movement
 context_dependent_over_riding_styled_item silent 1-4 colours of single placements
 context_dependent_shape_representation used 1-4 assembly structure
 context_dependent_unit helper 1-4 units and measures
-continuous_shape_aspect helper 1-4 tolerances, datums, dimensions
+continuous_shape_aspect used 1-4 tolerances, datums, dimensions
 contract silent 1-4 approvals, contracts, changes
 contract_assignment helper 1-4 approvals, contracts, changes
 contract_relationship helper 1-4 approvals, contracts, changes
@@ -1213,7 +1213,7 @@ interval_expression helper 1-4 formulas
 invisibility used 1-4 layers and visibility
 iso4217_currency helper 1-4 units and measures
 item_defined_transformation used 1-4 assembly structure
-item_identified_representation_usage helper 1-4 assembly structure
+item_identified_representation_usage used 1-4 assembly structure
 item_link_motion_relationship helper 1-4 joints and movement
 joggle silent 1-4 holes and other features
 joggle_termination helper 1-4 holes and other features
