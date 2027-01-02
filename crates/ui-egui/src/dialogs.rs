@@ -1403,6 +1403,11 @@ impl DialogComputation {
         }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
+        // OK computes on this copy, including when a worker runs the commands. Editing an
+        // existing feature keeps its original folder regardless of the editor's marker.
+        if d.editing.is_none() {
+            session.set_open_history_folder(crate::timeline_fold::open_folder_at_marker(app));
+        }
         // With Allow acceptance of failed features on, OK keeps a feature whose build fails, in its
         // failed state (#34504). Only OK's copy: the preview, scripts and agents still refuse it.
         session.set_keep_failed_features(app.preferences.accept_failed_features);

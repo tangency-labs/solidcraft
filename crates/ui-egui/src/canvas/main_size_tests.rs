@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
+use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 
 use super::anchor;
@@ -670,4 +671,125 @@ fn the_dot_does_not_cover_the_head_of_a_short_arrow() {
     assert!(!super::main_size::shows_dot(base, base + egui::vec2(6.0, -4.0), 1.0));
     assert!(super::main_size::shows_dot(base, base + egui::vec2(12.0, -9.0), 1.0));
     assert!(!super::main_size::shows_dot(base, base + egui::vec2(12.0, -9.0), 2.0), "a head drawn twice as large");
+}
+
+/// A block and a mesh body in a part placed twice, once turned. Nothing has asked for a body's mesh
+/// or box yet.
+fn placed_twice() -> crate::SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("parameters.add", &json!({"name": "width", "expression": "20 mm"})).unwrap();
+    let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].clone();
+    let path = std::env::temp_dir().join(format!("solidcraft-value-box-{}-{:?}.stl", std::process::id(), std::thread::current().id()));
+    s.execute("solid.box", &json!({"length": "width", "width": 10, "height": 8, "corner": [3, 0, 0], "body_name": "Flat"})).unwrap();
+    s.execute("file.save_mesh", &json!({"path": path})).unwrap();
+    s.execute("file.insert_mesh", &json!({"path": path, "name": "Scan"})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("occurrence.copy", &json!({"occurrence": part, "translate": [0, 40, 5], "axis": [1, 2, 3], "angle": "35 deg"})).unwrap();
+    // The commands above measured bodies on the way: the design as it is read from a file.
+    let doc = s.doc.clone();
+    let mut s = solidcraft_engine_app::session();
+    s.doc = doc;
+    s.refresh();
+    crate::SolveApp::new(s, crate::Services::default())
+}
+
+/// The windows whose value box or arrow stands at a body's box, each with what is picked in it:
+/// the turned copy of the mesh body, or nothing for a box round everything.
+fn windows(app: &crate::SolveApp) -> Vec<(&'static str, Vec<Sel>)> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let scan = world.bodies.iter().rev().find(|b| b.body.is_mesh()).expect("the mesh body");
+    let body = Sel::Body { name: scan.name.clone() };
+    vec![
+        ("solid.pattern.rectangular", vec![body.clone()]),
+        ("solid.shell", vec![body.clone()]),
+        ("solid.bounding_solid", vec![body]),
+        ("solid.bounding_solid", Vec::new()),
+    ]
+}
+
+/// `command`'s window with `picks` in its first row, before any frame is drawn.
+fn window(app: &mut crate::SolveApp, command: &str, picks: Vec<Sel>) -> crate::dialogs::Dialog {
+    app.dialog = None;
+    app.session.selection.clear();
+    app.start(command);
+    let mut d = app.dialog.take().unwrap_or_else(|| panic!("{command}: no window, {:?}", app.status));
+    d.inputs[0].items = picks;
+    d
+}
+
+/// #46709: the place of a value box is asked for at every frame. The points of a body are gone
+/// through once, its box is kept, and a placed copy gets no mesh of its own.
+#[test]
+fn the_points_of_a_body_are_gone_through_once_for_a_value_box() {
+    for i in 0..4 {
+        let mut app = placed_twice();
+        let (command, picks) = windows(&app).swap_remove(i);
+        let all = picks.is_empty();
+        let whole = command == "solid.bounding_solid";
+        let d = window(&mut app, command, picks);
+        // A Bounding Solid reads the bodies where the part has them, the others where they are placed.
+        let (model, world) = (app.session.model.state(), crate::open_meshing::session_world(&app.session));
+        let read = if whole { &model } else { &world };
+        let kept = || read.bodies.iter().filter(|b| b.mesh_bounds_made()).count();
+        let copies = || world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_some()).count();
+        assert_eq!((kept(), copies()), (0, 0), "{command}: nothing is measured yet");
+        let at = anchor(&app, &d).expect("a place in the model");
+        assert!(kept() >= if all { 2 } else { 1 } && copies() == 0, "{command}: {} boxes kept, {} placed meshes made", kept(), copies());
+        assert_eq!(anchor(&app, &d), Some(at), "{command}");
+    }
+}
+
+/// #46709: the value box stands at the box of the meshes as they are now, after a part is dragged,
+/// a parameter is changed, and that is undone.
+#[test]
+fn a_value_box_follows_its_body_after_every_change() {
+    let mut app = placed_twice();
+    // Opened first: a command asks about a dragged part before its window opens.
+    let open: Vec<_> = windows(&app).into_iter().map(|(command, picks)| window(&mut app, command, picks)).collect();
+    let mut seen = Vec::new();
+    let mut check = |app: &crate::SolveApp, step: &str| {
+        let places: Vec<Vec3> = open.iter().map(|d| anchor(app, d).expect("a place in the model").0).collect();
+        // The places first, from the kept boxes, then the meshes.
+        let (model, world) = (app.session.model.state(), crate::open_meshing::session_world(&app.session));
+        let scan = world.bodies.iter().rev().find(|b| b.body.is_mesh()).unwrap();
+        let top = |b: Aabb3| Vec3 { z: b.max.z, ..b.center() };
+        let own = model.body(scan.definition_name()).unwrap().mesh().bounds();
+        let round = model.bodies.iter().fold(Aabb3::EMPTY, |all, b| all.union(&b.mesh().bounds()));
+        let middle = scan.mesh().bounds().center();
+        assert_eq!(places, [middle, middle, top(own), top(round)], "{step}");
+        seen.push((step.to_owned(), places));
+    };
+    check(&app, "placed");
+    let second = app.session.doc.occurrences[1].id;
+    app.run("occurrence.move", json!({"occurrence": second, "translate": [0, 0, 90], "capture": false})).unwrap();
+    check(&app, "a part dragged, its place not captured");
+    app.run("parameters.change", json!({"name": "width", "expression": "150 mm"})).unwrap();
+    check(&app, "a parameter changed");
+    app.run("edit.undo", json!({})).unwrap();
+    check(&app, "the parameter as it was");
+    for pair in seen.windows(2) {
+        assert_ne!(pair[0].1, pair[1].1, "{} and {}: the change moves a place", pair[0].0, pair[1].0);
+    }
+}
+
+/// #46709: a body whose mesh cannot be made has no part in the box the feature makes, so none in
+/// the box the arrow stands on. Picked alone it has no arrow, and its value box stands in the
+/// middle of its edges.
+#[test]
+fn a_body_without_a_mesh_is_left_out_of_a_bounding_solids_box() {
+    let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Good"})).unwrap();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 90, "corner": [100, 0, 0], "operation": "new", "body_name": "Bad"})).unwrap();
+    let st = app.session.model.state();
+    let bad = crate::test_support::untessellatable_body("Bad", st.body("Bad").unwrap());
+    let shown = st.with_bodies(vec![st.body("Good").unwrap().clone(), bad]);
+    app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(shown);
+    let d = window(&mut app, "solid.bounding_solid", Vec::new());
+    assert_eq!(anchor(&app, &d), Some((Vec3::new(20.0, 15.0, 20.0), Some(Vec3::Z))), "round the body with a mesh");
+    for command in ["solid.bounding_solid", "solid.pattern.rectangular"] {
+        let d = window(&mut app, command, vec![Sel::Body { name: "Bad".into() }]);
+        let (at, way) = anchor(&app, &d).expect("the value box");
+        assert!(near(at, [105.0, 5.0, 45.0], 1e-6) && way.is_none(), "{command}: {at:?} {way:?}");
+    }
 }

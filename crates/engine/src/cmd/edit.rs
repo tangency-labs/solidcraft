@@ -25,6 +25,7 @@ use crate::schema::edit::{
     TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
+use crate::schema::parameters::WarnedFeature;
 use crate::schema::select::{
     EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SameSurfaceParams, SelectAllParams,
     SelectClearParams, SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams,
@@ -275,7 +276,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
          expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
-         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, \
+         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, warnings?: [{feature, warning}] (the \
+         features whose warning the edit gave, changed or ended: the warning now, null when it ended), note?: says which cuts now split a body, or split it into more pieces, and the pieces with their volumes, \
          notice?: {message, contact, action} (a join kept pieces that only touch as separate bodies: why, and the command that makes them one body)",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
@@ -3106,6 +3108,19 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+/// How many pieces each cut that split a body made, by feature id.
+fn split_pieces(s: &Session) -> BTreeMap<u64, usize> {
+    s.model.results.iter().filter_map(|r| Some((r.id, r.cut_split_pieces()?))).collect()
+}
+
+/// What the cuts say that split a body, or split one into more pieces than `before`
+/// ([`split_pieces`]), each after its feature's name (#36378). `None` when there are none.
+fn new_splits_note(s: &Session, before: &BTreeMap<u64, usize>) -> Option<String> {
+    let more = |r: &&solidcraft_doc::FeatureResult| r.cut_split_pieces().is_some_and(|n| before.get(&r.id).is_none_or(|had| n > *had));
+    let notes: Vec<String> = s.model.results.iter().filter(more).filter_map(|r| Some(format!("{}: {}", r.name, r.cut_split_note()?))).collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
 fn is_construction(kind: &FeatureKind) -> bool {
     matches!(kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
 }
@@ -3237,6 +3252,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         )
     };
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
+    // Before the edits this one evaluates first, so their warnings and splits are told too.
+    let warned = WarnedFeature::before(&s.model.results);
+    let split = split_pieces(s);
     if reads_model_throughout {
         s.flush_deferred_edits_checked()?;
     }
@@ -4199,6 +4217,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 recomputed: 0,
                 restored: 0,
                 failing: Vec::new(),
+                warnings: Vec::new(),
                 note,
                 notice: None,
                 failing_joints: Vec::new(),
@@ -4224,7 +4243,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
-            note: note(s),
+            warnings: WarnedFeature::changed(&warned, &s.model.results),
+            note: [note(s), new_splits_note(s, &split)].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
             failing_joints: Vec::new(),
             notice: super::features::kept_separate_notice(s, id),
             param_warnings: Vec::new(),

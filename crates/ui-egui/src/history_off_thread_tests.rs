@@ -12,6 +12,8 @@ use crate::scenario::Harness;
 
 /// A 60 × 20 × 10 block, a 10 × 10 × 5 boss on it, and a 4 mm hole through the boss, the
 /// marker at the end. Every command computes off the window thread (no wait at all).
+/// The checks of these features have ended: an agent's request that comes while they run waits
+/// held, so on a busy machine it would not have started when the test looks.
 fn block_boss_hole() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -22,6 +24,7 @@ fn block_boss_hole() -> Harness {
     ] {
         h.app.run(id, p).unwrap();
     }
+    h.app.session.settle_feature_checks(true);
     h.app.apply_off_thread = Some(Duration::ZERO);
     h
 }
@@ -2042,6 +2045,7 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
         lines.extend(result["created"]["curves"].as_array().unwrap().iter().cloned());
     }
     h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.settle_feature_checks(true);
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.preferences.agent_off_thread = true;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2415,6 +2419,7 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
             h.app.run(command, params).unwrap();
         }
     }
+    h.app.session.settle_feature_checks(true);
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.preferences.agent_off_thread = true;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2435,6 +2440,7 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(h.app.session.model.last_recomputed, 0, "the window reuses the computed cut");
 
+    h.app.session.settle_feature_checks(true);
     let treated = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     let path = h.dir.join("rail-start.dxf");
@@ -2471,6 +2477,7 @@ fn an_agent_part_insert_computes_ahead() {
     let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
     let mut here = h.app.session.scratch();
     let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.session.settle_feature_checks(true);
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.preferences.agent_off_thread = true;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2531,6 +2538,7 @@ fn an_inspection_on_a_copy_reports_the_history_and_the_file() {
     let (tx, rx) = std::sync::mpsc::channel();
     h.app.control_rx = Some(rx);
     let inspect = |h: &mut Harness| {
+        h.app.session.settle_feature_checks(true);
         let reply = ask(&tx, "document.inspect", json!({}));
         h.frames(1);
         assert_eq!(h.app.control_answering.len(), 1, "read a copy");
@@ -2633,6 +2641,7 @@ fn a_parameter_sweep_and_a_machinability_check_read_a_copy_off_the_window_thread
     h.app
         .run("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": "tall", "operation": "new", "body_name": "Tall"}))
         .unwrap();
+    h.app.session.settle_feature_checks(true);
     // The answers but their timing.
     fn untimed(v: &mut serde_json::Value) {
         match v {
@@ -2868,6 +2877,7 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let (mut h, tx) = len_driven();
             let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
             h.app.run("parameters.change", json!({"name": "len", "expression": "70 mm"})).unwrap();
+            h.app.session.settle_feature_checks(true);
             // The same request run at once on the window thread.
             h.app.preferences.agent_off_thread = ahead;
             // Nothing of the design it goes back to is left in the cache.
@@ -3861,6 +3871,7 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         h.app.preferences.language = if context == "selection" { "ja" } else { "en" }.into();
         h.app.run("solid.box", json!({"length":1,"width":1,"height":1,"corner":[200,200,200]})).unwrap();
         h.app.run("edit.undo", json!({})).unwrap();
+        h.app.session.settle_feature_checks(true);
         assert!(!h.app.session.redo.is_empty());
         let root = plugin_package_for_worker_test(&format!("stale-{context}"));
         if context == "expected_design" {
@@ -5024,6 +5035,7 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     h.app.run("joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"})).unwrap();
     h.app.run("joint.drive", json!({"joint": "Rail", "value": 10})).unwrap();
     h.app.run("motion.study", json!({"name": "Push", "steps": 15, "keys": [{"joint": "Rail", "points": [[0, 10], [15, -5]]}]})).unwrap();
+    h.app.session.settle_feature_checks(true);
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.preferences.agent_off_thread = true;
     let (tx, rx) = std::sync::mpsc::channel();

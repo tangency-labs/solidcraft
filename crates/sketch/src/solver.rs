@@ -1577,7 +1577,8 @@ impl TouchIndex {
 
 /// A point where a tangency must happen: an end point shared by the two curves, a line end
 /// point constrained onto the round curve (`on_curve` from [`points_on_curves`]), one reached
-/// through `Coincident` constraints, or a point of one curve held on the other, fixed, curve.
+/// through `Coincident` constraints, a point of one curve held on the other, fixed, curve, or the
+/// held ends of a free-form curve and the other curve at one place.
 pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
@@ -1595,6 +1596,22 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     contact_through_coincident(sk, a, b, ea, eb, index)
         .or_else(|| contact_on_fixed_curve(sk, a, ea, b, index))
         .or_else(|| contact_on_fixed_curve(sk, b, eb, a, index))
+        .or_else(|| contact_at_held_ends(sk, a, b, ea, eb, index))
+}
+
+/// The end of a free-form curve that lies where an end of the other curve is held, with the two
+/// ends being separate points: two projections of one corner (#44590). Both are constants of the
+/// solve, so the curves meet there for good and a tangency touches there. Lines, circles and arcs
+/// among themselves are [`contact_on_fixed_curve`]'s. Of two free-form curves the ends of the one
+/// with the lower index are tried, so that two such places give one answer in either order.
+fn contact_at_held_ends(sk: &Sketch, a: usize, b: usize, ea: &[usize], eb: &[usize], index: &TouchIndex) -> Option<usize> {
+    let free = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let (free_a, free_b) = (free(a), free(b));
+    if !free_a && !free_b {
+        return None;
+    }
+    let (ends, others) = if free_a && (!free_b || a < b) { (ea, eb) } else { (eb, ea) };
+    ends.iter().copied().find(|&p| index.held_at(p).is_some_and(|at| others.iter().any(|&q| index.held_at(q).is_some_and(|to| at.dist(to) <= TOL))))
 }
 
 /// A point of curve `a` (an end in `ends`, a point-on-curve or a line's middle) that is held

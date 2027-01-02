@@ -279,6 +279,12 @@ pub(crate) struct ModelRefresh {
     done: std::sync::mpsc::Receiver<Result<solidcraft_engine::RefreshedSketchModel, String>>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// How much longer a test lets the model behind a finished sketch take, as a busy machine does.
+    pub(crate) static REFRESH_TAKES_LONGER: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
 fn begin_refresh(
     session: &solidcraft_engine::Session,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -287,7 +293,11 @@ fn begin_refresh(
     let (tx, done) = std::sync::mpsc::channel();
     let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
     let watching = progress.clone();
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    let longer = REFRESH_TAKES_LONGER.get();
     let compute = move || {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        std::thread::sleep(longer);
         let result = solidcraft_engine::doc::progress::watch(watching, || ahead.refresh_sketch_model(quality));
         let _ = tx.send(result.map_err(|error| error.to_string()));
     };
@@ -298,10 +308,11 @@ fn begin_refresh(
     Ok(ModelRefresh { done, started: crate::now_ms(), progress })
 }
 
-/// The refresh's result if it comes within `wait`. In the browser the refresh ran on this
+/// The refresh's result if it comes within `wait`, or whenever it comes without one
+/// ([`SolveApp::apply_off_thread`]). In the browser the refresh ran on this
 /// thread ([`begin_refresh`]), so its result is in already, and `recv_timeout` must not be used
 /// there: it reads `std::time::Instant`, which panics on wasm32 (#24836).
-fn receive_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::time::Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+fn receive_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: Option<std::time::Duration>) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = wait;
@@ -311,7 +322,10 @@ fn receive_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::time::Durat
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
-    done.recv_timeout(wait)
+    match wait {
+        Some(wait) => done.recv_timeout(wait),
+        None => done.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+    }
 }
 
 /// A small global cap bounds native rebuild memory even with many open designs.
@@ -331,8 +345,8 @@ pub(crate) fn refresh_model(app: &mut SolveApp) {
     let quality = solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default();
     match begin_refresh(&app.session, quality) {
         Ok(job) => {
-            let wait = app.apply_off_thread.unwrap_or(crate::dialogs::APPLY_AT_ONCE);
-            if !wait.is_zero() {
+            let wait = app.apply_off_thread;
+            if wait != Some(std::time::Duration::ZERO) {
                 match receive_within(&job.done, wait) {
                     Ok(Ok(prepared)) => {
                         let _ = app.session.accept_refreshed_sketch_model(prepared);

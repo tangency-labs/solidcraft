@@ -864,6 +864,36 @@ fn extrude_from_an_open_used_sketch_picks_its_new_profile() {
     }
 }
 
+/// Without off-thread work, as in these tests, Extrude is open once its start returns, however long the model
+/// behind the sketch it ends takes: here 400 ms more than usual, longer than the desktop app waits at once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extrude_from_an_open_used_sketch_waits_for_a_model_that_takes_long() {
+    use serde_json::json;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 10, "profiles": [0]})).unwrap();
+    h.app.edit_feature(sketch);
+    h.settle();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [80, 30]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::from_millis(400));
+    // (started itself, as a step of the harness draws frames after it, in which a late Extrude opens too)
+    h.app.start("solid.extrude");
+    crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::ZERO);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Extrude { .. })), "Extrude is open");
+    h.settle();
+    h.step(&json!({"click": {"world": [70, 15, 0]}})).unwrap();
+    h.settle();
+    let new = h.app.session.model.state().sketch(sketch).unwrap().profiles.iter().position(|p| p.contains(cad_values::Vec2::new(70.0, 15.0)));
+    let index = new.unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [solidcraft_engine::Sel::Profile { sketch, index }], "the new rectangle");
+}
+
 /// #6940: one used sketch gives several features in a row. Extrude from the sketch's menu (here
 /// through `ui.start` with `sketch`, as the menu does) opens with the sketch shown although an
 /// earlier extrude uses and hides it; Apply makes one extrusion, keeps the window with the sketch

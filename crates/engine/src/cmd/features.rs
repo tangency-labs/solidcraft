@@ -2080,7 +2080,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let picked_piece = edited_split.and_then(|old| super::split_picks::of_edited(s, &old, &kind));
     let edited_fill = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. })).cloned();
     let comp = s.active_component;
-    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
+    let folder = s.open_history_folder;
+    let id = s.doc_mut().add_feature_at_marker(kind, name, comp, folder)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
