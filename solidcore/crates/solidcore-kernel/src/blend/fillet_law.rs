@@ -26,6 +26,20 @@ mod radii;
 pub use arc_length::ArcLengthMap;
 pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
+/// One edge's share of a radius law, in order from the chosen end of the chain.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusSpan {
+    /// Index in the list passed to [`FilletLaw::chain_spans`].
+    pub index: usize,
+    /// The edge's curve runs against the chain.
+    pub reversed: bool,
+    /// The interval in the whole law, before reversing it for the edge.
+    pub interval: [f64; 2],
+    /// The chain was refused before #32976, so its rounds are proved the short way
+    /// ([`FilletLaw::short_proof`]).
+    pub short_proof: bool,
+}
+
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
 pub const ONE_DERIVATIVE: &str =
