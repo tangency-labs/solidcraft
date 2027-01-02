@@ -35,7 +35,12 @@ const OP: &str = "sweep::skin_through_stack";
 /// Why a loft is refused whose wall runs through itself however it is made, and what to do.
 pub const WALLS_CROSS: &str = "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart";
 
-/// What becomes of a loft whose wall is shown to run through itself or back past a section.
+/// Why a loft asked for with [`LoftWalls::BetweenSections`] is refused: its sections are no stack.
+pub const NOT_STACKED: &str =
+    "loft walls kept between the sections need every section on a parallel plane, in order";
+
+/// How the walls of a loft through three or more sections are made, and what becomes of one that is
+/// shown to run through itself or back past a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LoftWalls {
     /// The wall is made again as one that does neither; where that fails too the loft is refused
@@ -46,6 +51,13 @@ pub enum LoftWalls {
     Refused,
     /// The wall stays as it is, and is not looked at.
     AsTheyAre,
+    /// Every wall is made as one that is made again is, a cubic between each two sections that is
+    /// smooth to the first derivative only where it passes one. It leans the less at a section the less
+    /// the section's points go on there in the direction they came from ([`agreement`]), so
+    /// that it hardly swings out past the two sections beside it. The loft is
+    /// refused where its sections are not on parallel planes in order ([`NOT_STACKED`]) and where
+    /// that wall crosses itself ([`WALLS_CROSS`]). One through two sections has no other wall.
+    BetweenSections,
 }
 
 /// How finely a wall is sampled.
@@ -797,10 +809,37 @@ struct Layer {
     maps: Option<Vec<Option<KnotMap>>>,
 }
 
+/// The part of `d` within the planes of `stack`.
+fn within_plane(stack: &Stack<'_>, d: Vec3) -> Vec3 {
+    d - stack.unit * stack.unit.dot(d)
+}
+
+/// How far the points of a section go on in the direction they came from, given each point's steps
+/// `before` and `after` it: 1 where every point does, 0 where one turns square or back, and in
+/// between one less the largest `|a| |b| - a . b` of a point over the largest `|a| |b|`. (A point that
+/// stands still on one side does not count: a steady taper with one upright wall stays straight.)
+fn agreement<'a>(
+    stack: &Stack<'_>,
+    steps: impl Iterator<Item = (&'a (Vec3, f64), &'a (Vec3, f64))>,
+) -> f64 {
+    let (mut most, mut turned) = (0.0_f64, 0.0_f64);
+    for ((a, _), (b, _)) in steps {
+        let (a, b) = (within_plane(stack, *a), within_plane(stack, *b));
+        let both = a.length() * b.length();
+        most = most.max(both);
+        turned = turned.max(both - a.dot(b));
+    }
+    if most > 0.0 {
+        (1.0 - turned / most).max(0.0)
+    } else {
+        1.0
+    }
+}
+
 /// How far a whole section moves within its plane: its farthest control point.
 fn sideways(stack: &Stack<'_>, d: &[(Vec3, f64)]) -> f64 {
     d.iter()
-        .map(|(d, _)| (*d - stack.unit * stack.unit.dot(*d)).length())
+        .map(|(d, _)| within_plane(stack, *d).length())
         .fold(0.0, f64::max)
 }
 
@@ -810,7 +849,8 @@ fn sideways(stack: &Stack<'_>, d: &[(Vec3, f64)]) -> f64 {
 /// lean and are spaced alike, by the farthest any of them moves: a slice of the loft is then one
 /// mix of its whole sections, so a bore that is a smaller copy of its block stays inside it.
 /// `ease` from 1 down to 0 scales the wall's lean at the sections; at 0 it meets every
-/// section square to its plane. The maps say where each section's knots went, as
+/// section square to its plane. With `between` it leans less at an inner section whose points
+/// turn off there ([`agreement`]), all walls by the one that turns most. The maps say where each section's knots went, as
 /// `skinned_surface_with_chord_ends` gives them.
 ///
 /// # Errors
@@ -821,6 +861,7 @@ pub(crate) fn skinned_surfaces_through_stack(
     layers: &[Vec<BSplineCurve>],
     stack: &Stack<'_>,
     ease: f64,
+    between: bool,
     want_maps: bool,
 ) -> Result<Vec<MappedSkin>> {
     let layers = layers
@@ -840,10 +881,26 @@ pub(crate) fn skinned_surfaces_through_stack(
         .zip(moves.iter().skip(1))
         .map(|(g, h)| if g + h > 0.0 { h / (g + h) } else { 0.5 })
         .collect();
-    let inner: Vec<Vec<Vec<(Vec3, f64)>>> = layers
+    let mut inner: Vec<Vec<Vec<(Vec3, f64)>>> = layers
         .iter()
         .map(|layer| inner_slopes(&layer.steps, &shares))
         .collect();
+    if between {
+        for i in 0..shares.len() {
+            let agreed = agreement(
+                stack,
+                layers
+                    .iter()
+                    .filter_map(|l| l.steps.get(i).zip(l.steps.get(i + 1)))
+                    .flat_map(|(before, after)| before.iter().zip(after)),
+            );
+            for slope in inner.iter_mut().filter_map(|slopes| slopes.get_mut(i)) {
+                for (d, _) in slope {
+                    *d = *d - within_plane(stack, *d) * (1.0 - agreed);
+                }
+            }
+        }
+    }
     let longer: Vec<f64> = moves
         .iter()
         .zip(moves.iter().skip(1))
@@ -1096,7 +1153,8 @@ mod tests {
             square(x, 4.0, 5.0),
             square(0.0, 4.0, 10.0),
         ];
-        let skins = skinned_surfaces_through_stack(&[block, bore], &stack, 1.0, false).unwrap();
+        let skins =
+            skinned_surfaces_through_stack(&[block, bore], &stack, 1.0, false, false).unwrap();
         let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
         let [a, b] = walls.as_slice() else {
             panic!("two walls");
@@ -1168,7 +1226,8 @@ mod tests {
             sections([4.0, 9.2, 10.85, 10.55]),
         ];
         for (ease, crossing) in [(1.0, true), (0.0, false)] {
-            let skins = skinned_surfaces_through_stack(&layers, &stack, ease, false).unwrap();
+            let skins =
+                skinned_surfaces_through_stack(&layers, &stack, ease, false, false).unwrap();
             let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
             assert_eq!(
                 stack_skins_cross(&k, &walls, &stack).unwrap(),

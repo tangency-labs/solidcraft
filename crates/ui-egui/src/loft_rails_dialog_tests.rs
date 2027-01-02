@@ -636,6 +636,26 @@ fn keep_circle_start_points_can_be_unticked_in_an_edit() {
     assert_ne!(edit(&mut h), Some(true));
 }
 
+/// Keep walls between sections, ticked in an edit, is saved and is ticked the next time; unticked, the
+/// loft is saved without it.
+#[test]
+fn keep_walls_between_sections_is_saved_from_an_edit() {
+    let mut h = Harness::new();
+    setup(&mut h);
+    h.app.run("solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Top"}]})).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    for ticked in [true, false] {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+        h.frames(8);
+        let before = h.app.dialog.as_ref().unwrap().extra.get("walls_between_sections").and_then(serde_json::Value::as_bool);
+        assert_eq!(before.unwrap_or(false), !ticked);
+        h.step(&json!({"widget": "Keep walls between sections"})).unwrap();
+        ok(&mut h);
+        let FeatureKind::Loft { walls_between_sections, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!("a loft") };
+        assert_eq!(*walls_between_sections, ticked);
+    }
+}
+
 /// The rail rows of a Loft or Surface Loft dialog, by label, in order.
 fn rail_labels(h: &Harness) -> Vec<&'static str> {
     h.app.dialog.as_ref().unwrap().inputs.iter().skip(1).map(|i| i.label).collect()
@@ -1471,15 +1491,15 @@ fn joining_sections_of_an_edited_loft_drops_its_connectors_and_leaves() {
     assert!(extra(&h, "connectors") != json!([]) && extra(&h, "leave") != json!([null, null]), "the feature's own came back");
     let pick = |sketch, index| Sel::Profile { sketch, index };
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick(b, 0), pick(c, 0), pick(b, 1)];
+    if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *continuity = [Continuity::G1, Continuity::G1];
+    }
     // The dialog scrolls down to say why this loft is refused: let it arrive, then scroll back to the list.
     h.frames_after_preview(4);
     h.frames(60);
     let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
     h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": 1000}));
     h.frames(60);
-    if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
-        *continuity = [Continuity::G1, Continuity::G1];
-    }
     click(&mut h, "dialog:loft:section:3:up");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick(b, 0), pick(b, 1), pick(c, 0)]);
     ok(&mut h);

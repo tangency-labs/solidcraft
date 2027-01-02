@@ -1113,6 +1113,43 @@ pub fn loft_runs(
     tangent_joints: bool,
     by_rounding: bool,
 ) -> Result<Vec<Vec<SectionRun>>> {
+    loft_runs_with(
+        sections,
+        closed,
+        tangent_joints,
+        by_rounding,
+        StraightRuns::Kept,
+    )
+}
+
+/// Which run is reparametrised where a straight one and a curved one are made tangent across the
+/// sections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StraightRuns {
+    /// The curved one: the straight one stays as given, of degree 1. An arc is then passed at
+    /// another pace in each section, so between two sections points of other angles are blended and
+    /// the wall is no longer round there.
+    #[default]
+    Kept,
+    /// The straight one, whose wall is the same whatever its pace. The curved one keeps its slopes,
+    /// so arcs of one angle are blended point by point at the same angles and stay arcs. Only where the
+    /// two are tangent and the straight runs parallel in every section: lines that turn, passed at
+    /// different paces, would blend into a bent one, so there the curved run is reparametrised as
+    /// with [`Self::Kept`].
+    GiveWay,
+}
+
+/// [`loft_runs`], with `straight` saying which run gives way where a straight and a curved one meet.
+///
+/// # Errors
+/// As [`loft_runs`].
+pub fn loft_runs_with(
+    sections: &[RunSection],
+    closed: bool,
+    tangent_joints: bool,
+    by_rounding: bool,
+    straight: StraightRuns,
+) -> Result<Vec<Vec<SectionRun>>> {
     let parts: Vec<(Vec<Chain>, Vec<std::ops::Range<usize>>)> = sections
         .iter()
         .map(|s| section_chains(s, closed))
@@ -1151,7 +1188,7 @@ pub fn loft_runs(
                     .collect()
             })
             .collect();
-        smooth_joints(&mut all, &loops, closed);
+        smooth_joints(&mut all, &loops, closed, straight);
         if !by_rounding {
             without_new_weights(&plain, &mut all);
         }
@@ -1518,6 +1555,14 @@ fn straight(all: &[Vec<Chain>], run: usize, among: &[bool]) -> bool {
         .all(|(s, _)| s.get(run).is_some_and(|c| c.degree == 1))
 }
 
+/// Whether a joint's tangent has one direction in every section, by the measure a joint itself is
+/// tangent by ([`smooth`]).
+fn one_way(ends: &[(RunEnd, RunEnd)]) -> bool {
+    ends.iter()
+        .zip(ends.iter().take(1).cycle())
+        .all(|((l, _), (first, _))| smooth(first.d, l.d))
+}
+
 /// What the joint `(left, right)` is ([`Joint`]), over the sections where it is tangent: a
 /// joint with a corner in some sections is matched among the others (two or more), the cornered
 /// ones left as they are; tangent in one section or none, it is free. A tangent joint is kept
@@ -1529,8 +1574,15 @@ fn straight(all: &[Vec<Chain>], run: usize, among: &[bool]) -> bool {
 /// brought to one ratio: the largest of theirs where the right run is straight in every section
 /// (it then keeps its slopes), the least where the left one is, else their geometric mean; with
 /// `q_k = target / rho_k` the right run leaves the joint with slope `min(1, q_k)` and the left
-/// run reaches it with slope `min(1, 1 / q_k)`.
-fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
+/// run reaches it with slope `min(1, 1 / q_k)`. With [`StraightRuns::GiveWay`] and one of the two
+/// straight in every section, the other of the two extremes is taken where the joint is tangent in
+/// every section, in one direction ([`one_way`]): the curved run then keeps its slopes. So the
+/// surface does jump there when a section turns past the angular zero.
+fn joint_kind(
+    all: &[Vec<Chain>],
+    (left, right): (usize, usize),
+    straight_runs: StraightRuns,
+) -> Joint {
     let ends: Option<Vec<(RunEnd, RunEnd)>> = all
         .iter()
         .map(|s| {
@@ -1598,12 +1650,23 @@ fn joint_kind(all: &[Vec<Chain>], (left, right): (usize, usize)) -> Joint {
     if intervals_agree(&rho_intervals) && intervals_agree(&kappa_intervals) {
         return Joint::Kept;
     }
-    let target = if straight(all, right, &tangent) {
-        rho.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-    } else if straight(all, left, &tangent) {
-        rho.iter().copied().fold(f64::INFINITY, f64::min)
-    } else {
-        mean
+    let largest = rho.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let least = rho.iter().copied().fold(f64::INFINITY, f64::min);
+    let (left, right) = (
+        straight(all, left, &tangent),
+        straight(all, right, &tangent),
+    );
+    // a section with a corner there may have its line lie another way, and its pace stays
+    let gives_way = straight_runs == StraightRuns::GiveWay
+        && left != right
+        && tangent.iter().all(|t| *t)
+        && one_way(&ends);
+    let target = match (left, right) {
+        (false, true) if gives_way => least,
+        (true, false) if gives_way => largest,
+        (_, true) => largest,
+        (true, false) => least,
+        (false, false) => mean,
     };
     let mut slopes = rho
         .iter()
@@ -1686,14 +1749,19 @@ fn weight_kinks(column: &[&Chain]) -> Vec<Vec<usize>> {
 /// section, whose new spans put control points closer than [`MIN_CONTROL_GAP`], or whose runs
 /// cannot take twice their degree (NLib's largest is [`MATCHED_MAX_DEGREE`]) is left as it is,
 /// creased as before: nothing is refused. A column with nothing to match is not touched.
-fn smooth_joints(all: &mut [Vec<Chain>], loops: &[std::ops::Range<usize>], closed: bool) {
+fn smooth_joints(
+    all: &mut [Vec<Chain>],
+    loops: &[std::ops::Range<usize>],
+    closed: bool,
+    straight_runs: StraightRuns,
+) {
     let n = all.first().map_or(0, Vec::len);
     if all.len() < 2 || all.iter().any(|s| s.len() != n) {
         return;
     }
     let mut kinds: Vec<((usize, usize), Joint)> = joints(loops, closed)
         .into_iter()
-        .map(|j| (j, joint_kind(all, j)))
+        .map(|j| (j, joint_kind(all, j, straight_runs)))
         .collect();
     let mut kinks: Vec<Vec<Vec<usize>>> = (0..n)
         .map(|k| weight_kinks(&all.iter().filter_map(|s| s.get(k)).collect::<Vec<_>>()))
@@ -2630,6 +2698,77 @@ mod tests {
         }
     }
 
+    /// The same rectangles with the straight runs giving way: tangent across every joint as before,
+    /// but every arc keeps its pace, so at one parameter each section's arc is at the same angle.
+    #[test]
+    fn arcs_keep_their_pace_where_the_straight_runs_give_way() {
+        let sections = [
+            rounded_rectangle(0.0, 60.0, 40.0, 5.0, 0.0),
+            rounded_rectangle(60.0, 50.0, 50.0, 20.0, 0.0),
+            rounded_rectangle(120.0, 80.0, 30.0, 2.0, 0.0),
+        ];
+        let turned = |straight: StraightRuns| {
+            let runs = loft_runs_with(&sections, true, true, true, straight).unwrap();
+            let gap = joint_disagreement(&runs, &one_loop(0, 8), true);
+            assert!(gap < 1e-9, "{gap}");
+            for (given, runs) in sections.iter().zip(&runs) {
+                for run in runs {
+                    let off = strays(given, run);
+                    assert!(off < 1e-9, "a section moves {off} mm");
+                }
+            }
+            // How far the directions of the chords of one arc run differ from section to section.
+            let mut most = 0.0_f64;
+            for k in 0..8 {
+                if sections[0].pieces[runs[0][k].pieces[0]].degree == 1 {
+                    continue;
+                }
+                for t in [0.2, 0.5, 0.8] {
+                    let way = |s: usize| {
+                        let c = &runs[s][k].curve;
+                        let chord = at(c, t) - at(c, 0.0);
+                        chord * (1.0 / chord.length())
+                    };
+                    let first = way(0);
+                    for s in 1..3 {
+                        most = most.max((way(s) - first).length());
+                    }
+                }
+            }
+            most
+        };
+        // Where the straight runs turn from section to section nothing gives way.
+        for rot in [1e-3, 0.35] {
+            let sections = [
+                rounded_rectangle(0.0, 60.0, 40.0, 5.0, 0.0),
+                rounded_rectangle(60.0, 50.0, 50.0, 20.0, rot),
+            ];
+            let runs = |s| loft_runs_with(&sections, true, true, true, s).unwrap();
+            assert_eq!(runs(StraightRuns::Kept), runs(StraightRuns::GiveWay));
+        }
+        // Nor where a section has corners at the joints, its lines turned: they keep their pace.
+        let mut cornered = rounded_rectangle(120.0, 80.0, 30.0, 2.0, 0.17);
+        for piece in &mut cornered.pieces {
+            let ends = [
+                *piece.points.first().unwrap(),
+                *piece.points.last().unwrap(),
+            ];
+            *piece = SectionCurve {
+                degree: 1,
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: ends
+                    .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3], 1.0])
+                    .to_vec(),
+            };
+        }
+        let with_corners = [sections[0].clone(), sections[1].clone(), cornered];
+        let runs = |s| loft_runs_with(&with_corners, true, true, true, s).unwrap();
+        assert_eq!(runs(StraightRuns::Kept), runs(StraightRuns::GiveWay));
+        assert!(turned(StraightRuns::Kept) > 1e-3);
+        let most = turned(StraightRuns::GiveWay);
+        assert!(most < 1e-9, "{most}");
+    }
+
     /// Sections whose speed ratios at their joints differ by 1e-7 already agree within
     /// [`ONE_DERIVATIVE`]: nothing is rebuilt, the output is the input. At 1e-5 the joints are
     /// matched, on breaks the column shares (half a span from each joint), so no two control
@@ -2815,7 +2954,10 @@ mod tests {
             .map(|s| section_chains(s, false).unwrap().0)
             .collect();
         assert!(
-            matches!(joint_kind(&chains, (0, 1)), Joint::Matched(_)),
+            matches!(
+                joint_kind(&chains, (0, 1), StraightRuns::Kept),
+                Joint::Matched(_)
+            ),
             "uncertain third section must not hide 1% speed-ratio mismatch"
         );
     }

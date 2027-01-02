@@ -1482,10 +1482,12 @@ fn refuse_shape_unjoined(joins: LoftJoins, shape: &LoftShape) -> Result<()> {
     Ok(())
 }
 
-/// How solidcore skins a loft of `shape`: how its sections are spaced, and whether each full circle
-/// is lined up with the circle before.
+/// How solidcore skins a loft of `shape`: how its sections are spaced, whether each full circle
+/// is lined up with the circle before, and whether its walls stay between the sections.
 fn skin_options(shape: &LoftShape) -> solidcore_ops::sweep::LoftOptions {
+    use solidcore_ops::sweep::LoftWalls;
     solidcore_ops::sweep::LoftOptions {
+        walls: if shape.walls_between_sections { LoftWalls::BetweenSections } else { LoftWalls::default() },
         align_circle_seams: shape.align_circle_seams,
         homogeneous_spacing: shape.homogeneous_spacing,
         ..Default::default()
@@ -1506,6 +1508,9 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
+    }
+    if shape.walls_between_sections {
+        return Err(KernelError::Invalid("not supported yet: walls kept between the sections on a loft that follows guide rails".into()));
     }
     loft_shape::refuse_angle_with_rails(shape, rails.len())?;
     if rails.len() > 2 {

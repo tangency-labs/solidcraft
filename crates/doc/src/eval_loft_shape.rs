@@ -788,7 +788,7 @@ fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], c
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
     match kind {
-        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::Loft { sections, rails, centerline, connectors, leave, continuity, walls_between_sections, measured_spacing, .. } => {
             if sections.iter().any(|s| s.point.is_some()) {
                 return Err(DocError::Invalid("a loft to a point has no connectors or end arrows".into()));
             }
@@ -811,8 +811,9 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
             let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the loft as it is built: through the outlines, without rails (a loft
-            // with holes or rails takes no end angle, and has none).
-            let plain = rails.is_empty() && !holes;
+            // with holes or rails, or with its walls kept between its sections, takes no end angle,
+            // and has none).
+            let plain = rails.is_empty() && !holes && !*walls_between_sections;
             let flat: Vec<bool> = joins.iter().flatten().copied().collect();
             let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {
@@ -829,6 +830,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                 // An end's continuity (#20545) is measured against its section's extrusion, not
                 // against the loft without it: its direction is set, and its strength is not.
                 LeaveRefused::beside_continuity(*continuity)
+            } else if *walls_between_sections {
+                LeaveRefused::both("a loft that keeps its walls between its sections takes no end angle or strength yet")
             } else if holes {
                 let angle = Some("a loft through sections with holes takes no end angle yet".to_string());
                 [(); 2].map(|()| LeaveRefused { angle: angle.clone(), ..LeaveRefused::default() })

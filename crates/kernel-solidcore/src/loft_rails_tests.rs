@@ -2333,6 +2333,62 @@ fn a_sheet_loft_between_nested_sections_that_its_connectors_fold_is_refused() {
     }
 }
 
+/// Walls kept between the sections (#41931) through a round-bottomed outline, 10 mm, 5 mm and 10 mm
+/// from its middle to its upright sides, which are 8 mm high in each and run smoothly into the half
+/// circle: between two sections it is the same kind of outline, its half width r going from 5 to 10 as
+/// 5 + 5 (3/2 s² - 1/2 s³) for s from 0 to 1. So its volume is the integral of π r² / 2 + 16 r over the
+/// 20 mm: 10 π · 49.642857 + 320 · 6.875 = 3759.576. The half circle would not stay one if it were
+/// passed at another pace in each section, as it is where the upright sides keep theirs.
+#[test]
+fn walls_between_sections_keep_an_arc_beside_a_straight_side_round() {
+    use crate::{LoftShape, loft_with_rails_shaped};
+    let outline = |r: f64| {
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: r, start: PI, sweep: PI },
+                Seg2::Line { a: p(r, 0.0), b: p(r, 8.0) },
+                Seg2::Line { a: p(r, 8.0), b: p(-r, 8.0) },
+                Seg2::Line { a: p(-r, 8.0), b: p(-r, 0.0) },
+            ],
+        }
+    };
+    let sections: Vec<(Plane, Loop2)> = [(0.0, 10.0), (10.0, 5.0), (20.0, 10.0)].map(|(z, r)| (at(z), outline(r))).to_vec();
+    let shape = LoftShape { walls_between_sections: true, ..LoftShape::default() };
+    let made = loft_with_rails_shaped(&sections, &[false; 12], &[], RailFit::Scale, &shape).unwrap();
+    let wanted = 10.0 * PI * (25.0 * 139.0 / 70.0) + 320.0 * 6.875;
+    let volume = measure(&made).unwrap().volume;
+    assert!(close(volume, wanted, 1e-8), "{volume} for {wanted}");
+    // two sections have one wall between them, with the option as without it
+    let two = [false, true].map(|walls_between_sections| {
+        let shape = LoftShape { walls_between_sections, ..LoftShape::default() };
+        let made = loft_with_rails_shaped(&sections[..2], &[false; 8], &[], RailFit::Scale, &shape).unwrap();
+        measure(&made).unwrap().volume
+    });
+    assert!(close(two[0], two[1], 1e-12), "{two:?}");
+}
+
+/// Walls kept between the sections (#41931) are refused, not left out, where the loft cannot make
+/// them: along a guide rail and on a surface loft. Such a shape is not a plain one.
+#[test]
+fn walls_between_sections_are_refused_along_a_rail_and_on_a_sheet() {
+    use crate::{LoftShape, loft_sheet_shaped, loft_with_rails_shaped};
+    let shape = LoftShape { walls_between_sections: true, ..LoftShape::default() };
+    assert!(!shape.is_plain() && LoftShape::default().is_plain());
+    let loops = [5.0, 8.0, 5.0].map(square);
+    let solid: Vec<(Plane, Loop2)> = loops.iter().zip([0.0, 5.0, 10.0]).map(|(l, z)| (at(z), l.clone())).collect();
+    let sheet: Vec<(Plane, Vec<Seg2>)> = solid.iter().map(|(p, l)| (*p, l.segs.clone())).collect();
+    let joins: Vec<Vec<bool>> = loops.iter().map(|l| vec![false; l.segs.len()]).collect();
+    let rail = vec![vec![Vec3::new(5.0, 5.0, 0.0), Vec3::new(8.0, 8.0, 5.0), Vec3::new(5.0, 5.0, 10.0)]];
+    for refused in [
+        loft_with_rails_shaped(&solid, &joins.concat(), &rail, RailFit::Scale, &shape),
+        loft_sheet_shaped(&sheet, &joins, &[], RailFit::Scale, true, &shape),
+    ] {
+        let e = refused.unwrap_err();
+        assert!(matches!(&e, KernelError::Invalid(m) if m.contains("walls kept between the sections")), "{e:?}");
+    }
+}
+
 /// The issue's second case (#33031): quads 20 and 40 wide about one centre, their corners
 /// alternately 4 up, so with one mean plane. Each side's strip between them is
 /// (±(2u − 1) w, w, 4u) for w from 10 to 20, its area the integral of √(16 + 16 (2u − 1)² + 4w²):

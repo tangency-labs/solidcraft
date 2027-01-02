@@ -101,7 +101,7 @@ use crate::sweep::skin_ends::{
 };
 use crate::sweep::skin_through_stack::{
     skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
-    Stack, WALLS_CROSS,
+    Stack, NOT_STACKED, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -853,7 +853,8 @@ enum ThroughStack {
 
 /// The skins through sections on parallel planes in order, made so that they neither fold back
 /// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
-/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is, or where `walls`
+/// asks for them whatever `surfaces` do ([`LoftWalls::BetweenSections`]). The walls lean at
 /// the sections as their neighbours have them, or, where that is wrong too, stand square there.
 /// Sections no more than `tol` apart are no stack.
 fn through_stack(
@@ -865,13 +866,15 @@ fn through_stack(
     want_maps: bool,
     (walls, tol): (LoftWalls, f64),
 ) -> Result<ThroughStack> {
-    let Some(planes) = SectionPlanes::of(a, faces)? else {
-        return Ok(ThroughStack::AsTheyAre);
-    };
+    let between = walls == LoftWalls::BetweenSections;
     // Sections in one plane (a ring's) come out in an order too, by the rounding of their heights.
-    if !planes.are_apart(tol) {
-        return Ok(ThroughStack::AsTheyAre);
-    }
+    let Some(planes) = SectionPlanes::of(a, faces)?.filter(|planes| planes.are_apart(tol)) else {
+        return if between {
+            Err(SolidError::invalid_input(OP, NOT_STACKED))
+        } else {
+            Ok(ThroughStack::AsTheyAre)
+        };
+    };
     let stack = Stack {
         origin: planes.origin,
         unit: planes.unit,
@@ -886,14 +889,14 @@ fn through_stack(
         }
         stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
     };
-    if !wrong(surfaces)? {
+    if !between && !wrong(surfaces)? {
         return Ok(ThroughStack::AsTheyAre);
     }
     if walls == LoftWalls::Refused {
         return Ok(ThroughStack::AllWrong);
     }
     for ease in [1.0, 0.0] {
-        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, between, want_maps)?;
         if !wrong(&again)? {
             return Ok(ThroughStack::Again(again));
         }
@@ -1430,6 +1433,25 @@ impl PrimitiveCreation {
                 want_maps,
             )
         };
+        let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
+        // How the caller wants the walls; two sections have one wall between them whatever it says.
+        let mut walls = a.kernel(brep)?.caches.loft_walls.get();
+        if walls == LoftWalls::BetweenSections && profiles.len().max(faces.len()) <= 2 {
+            walls = LoftWalls::default();
+        }
+        let between = walls == LoftWalls::BetweenSections;
+        if between && faces.is_empty() {
+            return Err(SolidError::invalid_input(
+                OP,
+                "loft walls kept between the sections need closed sections, each in a plane",
+            ));
+        }
+        if between && !free_ends {
+            return Err(SolidError::invalid_input(
+                OP,
+                "loft walls kept between the sections take no end condition",
+            ));
+        }
         let mut layer_curves = Vec::new();
         let mut surfaces = Vec::new();
         for layer in 0..layer_count {
@@ -1439,7 +1461,10 @@ impl PrimitiveCreation {
                 .filter(|(_, l)| **l == layer)
                 .map(|(c, _)| c.clone())
                 .collect();
-            surfaces.push(skin(a.kernel(brep)?, &curves, None)?);
+            // (walls asked for between the sections are made below and need no other skin)
+            if !between {
+                surfaces.push(skin(a.kernel(brep)?, &curves, None)?);
+            }
             layer_curves.push(curves);
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
@@ -1454,7 +1479,6 @@ impl PrimitiveCreation {
         // one skin is built, and a failure to build it stops the loft with its cause; a net
         // behind neither plane keeps the chord-length skins, bit for bit.
         // (an end the caller conditions keeps its condition, on upstream's compatible sections)
-        let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
         let plan = (|| -> Result<SkinPlan<_>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(SkinPlan::ChordLength);
@@ -1550,9 +1574,8 @@ impl PrimitiveCreation {
         // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
         // the way there keeps the skins as they are.
         // The caller may ask for the skins as they are, or for the refusal at once.
-        let walls = a.kernel(brep)?.caches.loft_walls.get();
         // (a ruled skin has its own look at its walls; the app asks for degree 2 through three sections)
-        if free_ends && degree >= 2 && walls != LoftWalls::AsTheyAre {
+        if between || (free_ends && degree >= 2 && walls != LoftWalls::AsTheyAre) {
             let tol = a.brep(brep)?.tolerance();
             match through_stack(
                 &*a,
@@ -1570,7 +1593,7 @@ impl PrimitiveCreation {
                 Ok(ThroughStack::AllWrong) => {
                     return Err(SolidError::invalid_input(OP, WALLS_CROSS));
                 }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) if between || e.is_unported_or_cancelled() => return Err(e),
                 Ok(ThroughStack::AsTheyAre) | Err(_) => {}
             }
         }

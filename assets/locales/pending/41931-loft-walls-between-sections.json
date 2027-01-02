@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.loft_walls_between_sections": "Keep walls between sections",
+    "ui.loft_walls_between_sections_tip": "Reduce how far the walls swing out between three or more parallel sections. The curvature can then change suddenly at a section."
+  },
+  "ar": {
+    "ui.loft_walls_between_sections": "إبقاء الجدران بين المقاطع",
+    "ui.loft_walls_between_sections_tip": "يقلل من بروز الجدران إلى الخارج بين ثلاثة مقاطع متوازية أو أكثر. قد يتغير الانحناء عندئذ فجأة عند أحد المقاطع."
+  },
+  "de": {
+    "ui.loft_walls_between_sections": "Wände zwischen Querschnitten halten",
+    "ui.loft_walls_between_sections_tip": "Verringert, wie weit die Wände zwischen drei oder mehr parallelen Querschnitten nach außen ausschwingen. Die Krümmung kann sich dann an einem Querschnitt sprunghaft ändern."
+  },
+  "he": {
+    "ui.loft_walls_between_sections": "שמירת הדפנות בין החתכים",
+    "ui.loft_walls_between_sections_tip": "מצמצם את הבליטה של הדפנות החוצה בין שלושה חתכים מקבילים או יותר. העקמומיות עשויה אז להשתנות בבת אחת בחתך."
+  },
+  "ja": {
+    "ui.loft_walls_between_sections": "壁を断面の間に保つ",
+    "ui.loft_walls_between_sections_tip": "3 つ以上の平行な断面の間で、壁が外側にふくらむ量を減らします。その場合、断面の位置で曲率が急に変わることがあります。"
+  },
+  "ko": {
+    "ui.loft_walls_between_sections": "벽을 단면 사이로 유지",
+    "ui.loft_walls_between_sections_tip": "셋 이상의 평행한 단면 사이에서 벽이 바깥으로 불거지는 정도를 줄입니다. 이때 단면에서 곡률이 갑자기 바뀔 수 있습니다."
+  },
+  "vi": {
+    "ui.loft_walls_between_sections": "Giữ thành giữa các tiết diện",
+    "ui.loft_walls_between_sections_tip": "Giảm mức thành phình ra ngoài giữa ba tiết diện song song trở lên. Khi đó độ cong có thể thay đổi đột ngột tại một tiết diện."
+  },
+  "zh": {
+    "ui.loft_walls_between_sections": "将壁保持在截面之间",
+    "ui.loft_walls_between_sections_tip": "减少壁在三个或更多平行截面之间向外凸出的幅度。此时曲率可能在某个截面处突然变化。"
+  }
+}
