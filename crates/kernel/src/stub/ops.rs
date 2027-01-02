@@ -2925,7 +2925,7 @@ pub fn boundary_side_seams(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn boundary_surface_noted(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+pub fn boundary_surface_noted(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<crate::BoundaryMade<Body>> {
     refused("boundary surface")
 }
 

@@ -64,7 +64,8 @@ pub struct BoundaryParams {
     #[serde(default)]
     pub v: Option<VCurves>,
     /// A network's: `new` (the default) or `join`, which sews the surface into the body of its
-    /// first edge curve, a solid when it closes the gap.
+    /// first edge curve, a solid when it closes the gap. A ring of curves closed both ways has no
+    /// open edge and can't be joined.
     #[serde(default)]
     pub operation: Option<OperationParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -267,8 +268,9 @@ network_direction!(
 );
 network_direction!(
     /// A network's curves the other way, each crossing every `u` curve once: two each way give a
-    /// Coons patch, more a Gordon surface through every curve. A curve that misses another by
-    /// more than 0.01 mm is refused, naming the pair.
+    /// Coons patch, more a Gordon surface through every curve. Closed curves one way are rings
+    /// round a tube; closed curves both ways, two or more each, make a closed ring, as a torus is.
+    /// A curve that misses another by more than 0.01 mm is refused, naming the pair.
     VCurves,
     "v"
 );

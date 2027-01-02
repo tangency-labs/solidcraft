@@ -232,9 +232,26 @@
 //!   Its first and last control columns are then set equal, so its seam is one curve. Which way
 //!   round each ring runs: its crossings' order with three curves across or more, else the way
 //!   of the ring before it (the nearer way at equal arc length from the seams). A point may be
-//!   a ring (a cone's apex). Not built yet, and refused naming the curves: closed curves both
-//!   ways (a torus's network), a continuity condition on a ring; a condition on a curve across a
-//!   tube is inside the network. A direction of closed and open curves is refused.
+//!   a ring (a cone's apex). Not built yet, and refused naming the curve: a continuity condition
+//!   on a ring; a condition on a curve across a tube is inside the network. A direction of closed
+//!   and open curves is refused.
+//! - Closed curves both ways (#35149; a torus's network) are the same done for each direction: the
+//!   v-curves are read from where the first u-curve crosses them, so the two seams cross at one
+//!   corner, at 0 on both, and the v-direction's fit and the operator across the v-curves' places
+//!   are periodic too. The surface is C2 across both seams. Between its curves it is as near the
+//!   shape they were taken from as cubic interpolation is: of a product `f(u) g(v)` the Boolean
+//!   sum leaves the product of the two interpolation errors. It has no side, so a condition on
+//!   any of its curves is inside the network, and it takes two curves or more each way
+//!   ([`NetworkSurfaceRefusal::ClosedBothWaysOneCurve`]). Few curves, or all on one part of the
+//!   way round, can leave both errors large, and the surface pinched or turned over between them:
+//!   it is built only where its normal is shown to vanish nowhere, with the strengths' fold
+//!   certificate ([`check_ring`]), and refused naming the two neighbours farthest apart
+//!   otherwise. With two curves across, which way round the others run is not read from their
+//!   order: the likeliest way is built first, and the next ones only where it folds
+//!   ([`ring_ways`]; [`first_regular`] says why more than one is built), whichever curve is given
+//!   first. Nothing here shows whether two parts of
+//!   the surface pass through each other. Its normal `S_u × S_v` is turned to point out of what it
+//!   encloses, whatever way its curves run.
 //!
 //! Deviations: none (no upstream counterpart). Refusals are [`NetworkSurfaceRefusal`]s naming each
 //! curve by its family and its index in the caller's list ([`CurveId`]), where the SolidCraft
@@ -250,6 +267,7 @@ use crate::geom::spline_space::{
 use crate::kernel::Kernel;
 use crate::math::{clamp_to, det, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint};
 use crate::nurbs::srf_basic::Surface;
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
@@ -652,13 +670,48 @@ pub enum NetworkSurfaceRefusal {
     },
     /// More than [`MAX_NETWORK_CURVES`] curves in one direction.
     TooManyCurves,
-    /// Closed curves in both directions (a network round a torus): the surface would be closed
-    /// both ways, which is not built yet.
-    ClosedBothWays {
-        /// A closed curve of the u-direction.
-        u: CurveId,
-        /// A closed curve of the v-direction.
-        v: CurveId,
+    /// Closed curves in both directions (a network round a torus) with one curve alone in one of
+    /// them, which says nothing of the way round across it.
+    ClosedBothWaysOneCurve {
+        /// The curve alone in its direction.
+        curve: CurveId,
+    },
+    /// A point among closed curves both ways: every curve of such a network runs round it.
+    PointOnRing {
+        /// The point.
+        curve: CurveId,
+    },
+    /// The surface through closed curves both ways is not shown to have a normal near `at`: it
+    /// pinches or turns over on itself there, or comes too near it to tell, as it does where its
+    /// curves leave too much of the way round to be made up.
+    RingFolds {
+        /// The two neighbours farthest apart round it ([`NetworkSides::widest`]).
+        between: [CurveId; 2],
+        /// A point where it was not shown.
+        at: [f64; 3],
+    },
+    /// Whether the surface through closed curves both ways has a normal everywhere was not
+    /// decided: the work of showing it ran out. Nothing is known of where it would not.
+    RingUndecided {
+        /// The two neighbours farthest apart round it ([`NetworkSides::widest`]).
+        between: [CurveId; 2],
+    },
+    /// Two closed curves of one direction that meet, in a network closed both ways that doesn't
+    /// build: no surface passes between them there.
+    RingCurvesMeet {
+        /// The first.
+        a: CurveId,
+        /// The second.
+        b: CurveId,
+        /// Where they meet.
+        at: [f64; 3],
+    },
+    /// Two closed curves across the others of a network closed both ways leave open which way
+    /// round `curve` runs beside its neighbours: turned round, it gives another surface that has
+    /// a normal everywhere too, and nothing about the curves prefers either ([`ring_ways`]).
+    RingEitherWay {
+        /// The curve.
+        curve: CurveId,
     },
     /// A closed curve and an open one in the same direction: the curves of a direction are all
     /// closed (rings round a tube) or all open.
@@ -2510,6 +2563,21 @@ impl Placement {
     }
 }
 
+/// The [`placement`] of a curve through its crossings `cross` (network parameter, place along the
+/// curve, point), in order; `periodic` round a closed curve, and back to its seam at 1.
+fn placed_round(
+    track: &mut Track,
+    mut cross: Vec<(f64, f64, Vec3)>,
+    ends: [f64; 2],
+    periodic: bool,
+) -> Step<Placement> {
+    if let Some(&(_, _, at)) = cross.first().filter(|_| periodic) {
+        cross.push((1.0, 1.0, at));
+    }
+    let nodes = place_nodes(&cross, cross.len());
+    placement(track, &nodes, &cross, ends, periodic)
+}
+
 /// A placement through `nodes` (network parameter, arc-length position), with the shifts that
 /// take the curve onto `targets` at the crossings `(x, s)` it was measured at. `ends` scales the
 /// curve's speed at its first and last node: the tangent strength of the conditioned curve it
@@ -2706,13 +2774,19 @@ pub fn network_surface_with_sides(
 /// crossing tolerance is a ring here, whatever its ends' topology says).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkSides {
-    /// The u-curves are rings round a tube: the surface is periodic in u, its seam at u's first
-    /// and last parameter (one curve), and its two sides along u are rings, each closed on
-    /// itself.
-    pub closed: bool,
+    /// Whether the u-curves and the v-curves are closed. Closed u-curves alone are rings round a
+    /// tube: the surface is periodic in u, its seam at u's first and last parameter (one
+    /// curve), and its two sides along u are rings, each closed on itself. Closed curves both
+    /// ways are a network round a ring (a torus is one): the surface is periodic in v too, its
+    /// second seam at v's first and last parameter, and it has no side that is not a seam.
+    /// Closed v-curves alone are put in u, so the second is never closed without the first.
+    pub closed: [bool; 2],
+    /// On a surface closed both ways, the two neighbours of one direction with the most of the way
+    /// round between them, where another curve would tell it most; `None` on any other.
+    pub widest: Option<[CurveId; 2]>,
     /// The first and last u-curve (along the v-curves, or as given in a loft): the sides at the
     /// first and last v. A point stands for a side collapsed to it; with one u-curve, both are
-    /// that curve.
+    /// that curve. On a surface closed both ways both are the seam curve, the first u-curve.
     pub u_ends: [CurveId; 2],
     /// The first and last v-curve (along the u-curves): the sides at the first and last u. On a
     /// closed surface both are the seam curve, the first v-curve (the other v-curves lie
@@ -2783,7 +2857,8 @@ fn build(
     // surface is periodic along them. They go in the u-direction, whose curves are then all
     // closed (a point may stand for a ring of no size, the apex of a cone), and carry no
     // continuity condition yet; the curves across a tube lie inside the network, so they carry
-    // none either. Closed curves both ways would close the surface both ways (a torus).
+    // none either. Closed curves both ways close the surface both ways (a torus): every curve
+    // then lies inside it, so none carries a condition and none is a point.
     for t in us.iter_mut().chain(vs.iter_mut()).filter(|t| !t.point) {
         t.closed = t
             .pts
@@ -2792,22 +2867,41 @@ fn build(
             .is_some_and(|(a, b)| a.distance(*b) <= tol.cross);
     }
     let first_closed = |ts: &[Track]| ts.iter().find(|t| t.closed).map(|t| t.id);
-    match (first_closed(&us), first_closed(&vs)) {
-        (Some(u), Some(v)) => return refuse(NetworkSurfaceRefusal::ClosedBothWays { u, v }),
-        (None, Some(_)) => std::mem::swap(&mut us, &mut vs),
-        _ => {}
+    if first_closed(&us).is_none() && first_closed(&vs).is_some() {
+        std::mem::swap(&mut us, &mut vs);
     }
-    let closed = first_closed(&us).is_some();
-    if closed {
-        let open = us.iter().find(|t| !t.closed && !t.point).map(|t| t.id);
-        if let (Some(closed), Some(open)) = (first_closed(&us), open) {
+    let closed = [first_closed(&us).is_some(), first_closed(&vs).is_some()];
+    let [closed_u, closed_v] = closed;
+    for ts in [&us, &vs] {
+        let open = ts.iter().find(|t| !t.closed && !t.point).map(|t| t.id);
+        if let (Some(closed), Some(open)) = (first_closed(ts), open) {
             return refuse(NetworkSurfaceRefusal::ClosedAndOpen { closed, open });
         }
+    }
+    if closed_u {
         if let Some(t) = us.iter().find(|t| t.condition.is_some()) {
-            return refuse(NetworkSurfaceRefusal::ClosedConditioned { curve: t.id });
+            return refuse(if closed_v {
+                NetworkSurfaceRefusal::ConditionInside { curve: t.id }
+            } else {
+                NetworkSurfaceRefusal::ClosedConditioned { curve: t.id }
+            });
         }
         if let Some(t) = vs.iter().find(|t| t.condition.is_some()) {
             return refuse(NetworkSurfaceRefusal::ConditionInside { curve: t.id });
+        }
+    }
+    if closed_v {
+        if us.iter().chain(&vs).any(|t| t.point) {
+            let point = us.iter().chain(&vs).find(|t| t.point).map(|t| t.id);
+            return match point {
+                Some(curve) => refuse(NetworkSurfaceRefusal::PointOnRing { curve }),
+                None => Err(internal("a point")),
+            };
+        }
+        for ts in [&us, &vs] {
+            if let [t] = ts.as_slice() {
+                return refuse(NetworkSurfaceRefusal::ClosedBothWaysOneCurve { curve: t.id });
+            }
         }
     }
     let conditioned = |ts: &[Track]| ts.iter().any(|t| t.condition.is_some());
@@ -2820,7 +2914,7 @@ fn build(
     }
     // Conditions go on the u-curves (on both directions when both carry some), and there are
     // two u-curves where possible.
-    if !closed
+    if !closed_u
         && ((conditioned(&vs) && !both) || (us.len() < 2 && vs.len() >= 2 && !conditioned(&us)))
     {
         std::mem::swap(&mut us, &mut vs);
@@ -2868,8 +2962,15 @@ fn build(
     }
     // The first curve of a direction that is not a point (orders are read along it).
     let first_curve = |ts: &[Track]| ts.iter().position(|t| !t.point).unwrap_or(0);
-    if closed {
+    if closed_u {
         seams(&mut us, &mut x, nv)?;
+    }
+    if closed_v {
+        // likewise each v-curve, where the first u-curve crosses it: the two seams cross at one
+        // corner, which is at 0 on both
+        x = crossed_over(&x);
+        seams(&mut vs, &mut x, nu)?;
+        x = crossed_over(&x);
     }
 
     // Order and orient: the u-curves in their order along the first v-curve, each v-curve running
@@ -2882,8 +2983,8 @@ fn build(
         us = reorder(us, &order);
         x = reorder(x, &order);
         for (j, vj) in vs.iter_mut().enumerate() {
-            // A point runs no way: nothing to orient.
-            if vj.point {
+            // A point runs no way: nothing to orient. Closed curves: [`ring`], below.
+            if vj.point || closed_v {
                 continue;
             }
             let rs: Vec<f64> = (0..nu)
@@ -2923,20 +3024,7 @@ fn build(
             *row = reorder(std::mem::take(row), &order);
         }
         for (ui, row) in us.iter_mut().zip(x.iter_mut()) {
-            if ui.point {
-                continue;
-            }
-            if closed {
-                // a ring's crossings run from its seam (the first curve across, at 0) round
-                // it: three or more give its direction; fewer, [`ring_directions`]
-                let ss: Vec<f64> = row.iter().skip(1).map(|c| c.s).collect();
-                if nv >= 3 {
-                    match direction(&ss) {
-                        Some(true) => {}
-                        Some(false) => flip_ring(ui, row),
-                        None => return refuse(NetworkSurfaceRefusal::OutOfOrder { curve: ui.id }),
-                    }
-                }
+            if ui.point || closed_u {
                 continue;
             }
             let ss: Vec<f64> = row.iter().map(|c| c.s).collect();
@@ -2952,8 +3040,14 @@ fn build(
             }
         }
     }
-    if closed && nv < 3 {
-        ring_directions(&mut us, &mut x)?;
+    if closed_v {
+        let (made, sides) = ring(k, &mut us, &mut vs, x, size, tol, extra)?;
+        // (no condition on any curve: nothing to note)
+        let made = surface(&made.su, &made.sv, &made.net)?;
+        return Ok((made, sides, Vec::new()));
+    }
+    if closed_u {
+        ring_senses(&mut us, &mut x, nv)?;
     } else if nv < 2 {
         // No order along the u-curves: each runs the way the one before it does.
         for i in 1..nu {
@@ -2978,7 +3072,7 @@ fn build(
     // Where every curve of a loft ends at one point, that point ([`Network::meet`]).
     let mut meet: [Option<Vec3>; 2] = [None, None];
     // (a ring has no ends)
-    if nv == 0 && !closed {
+    if nv == 0 && !closed_u {
         // A loft passes through the curves in turn, so along each end it runs through their ends
         // in turn. Two neighbours that meet at an end (cross there, within the crossing
         // tolerance) hold it still for one step; unless every curve ends at that point it then
@@ -3052,18 +3146,7 @@ fn build(
         .map(|(row, _)| row.iter().map(|c| c.s).collect())
         .collect();
     let v_ids: Vec<CurveId> = vs.iter().map(|t| t.id).collect();
-    let ubar = if closed && nv >= 1 {
-        // round a ring and back to its seam: the first curve across again, at 1
-        let rows: Vec<Vec<f64>> = rows
-            .iter()
-            .map(|r| r.iter().copied().chain([1.0]).collect())
-            .collect();
-        let mut round = network_params(&rows, nv + 1, &v_ids)?;
-        round.pop();
-        round
-    } else {
-        network_params(&rows, nv, &v_ids)?
-    };
+    let ubar = direction_params(rows, nv, &v_ids, closed_u)?;
     let vbar: Vec<f64> = if nv == 0 {
         chord_params(&mut us)?
     } else if nu >= 2 {
@@ -3092,7 +3175,7 @@ fn build(
     // (solidcraft#17053). The side there is that point, as in a loft. Only one v-curve leaves
     // an end uncrossed: two or more cross at both ends, and one crossing at an end is placed
     // at it exactly ([`network_params`]).
-    if !closed && nu >= 2 && nv >= 1 && points(&us) == 0 && points(&vs) == 0 {
+    if !closed_u && nu >= 2 && nv >= 1 && points(&us) == 0 && points(&vs) == 0 {
         for (slot, e) in meet.iter_mut().zip([0.0, 1.0]) {
             if !ubar.contains(&e) {
                 let ends: Vec<Vec3> = us.iter_mut().map(|t| t.point(e)).collect::<Step<_>>()?;
@@ -3120,11 +3203,12 @@ fn build(
     // One open v-curve is a side only where it crosses the u-curves at their ends (its network
     // parameter is then that end exactly, [`network_params`]); crossing them partway, it lies
     // inside the surface.
-    let inside = !closed && nv == 1 && ubar.first().is_some_and(|x| *x > 0.0 && *x < 1.0);
+    let inside = !closed_u && nv == 1 && ubar.first().is_some_and(|x| *x > 0.0 && *x < 1.0);
     let v_ends = ends(&vs)
         .filter(|_| !inside)
-        .map(|[first, last]| [first, if closed { first } else { last }]);
+        .map(|[first, last]| [first, if closed_u { first } else { last }]);
     let sides = NetworkSides {
+        widest: None,
         closed,
         u_ends,
         v_ends,
@@ -3143,15 +3227,8 @@ fn build(
         closed,
     };
     let mut made = construct(k, &mut us, &mut vs, &network, tol)?;
-    if closed {
-        // The seam: the clamped net's first and last columns are the surface at 0 and 1, the
-        // same curve to rounding by the periodic fits; one curve exactly, so that the face's
-        // seam edge is one edge.
-        if let Some(first) = made.net.first().cloned() {
-            if let Some(last) = made.net.last_mut() {
-                *last = first;
-            }
-        }
+    if closed_u {
+        close_seam(&mut made.net);
     }
     if !made.checks.is_empty() {
         let mut at_one = || at_strengths(k, &mut us, &mut vs, &network, tol, &|_, _| 1.0);
@@ -3159,6 +3236,373 @@ fn build(
     }
     let (made, notes) = turns::settle(k, folds, &made, &mut us, &mut vs, &network, tol, extra)?;
     Ok((made, sides, notes))
+}
+
+/// The seam of a surface closed in u: the clamped net's first and last columns are the surface at
+/// 0 and 1, the same curve to rounding by the periodic fits; one curve exactly, so that the
+/// face's seam edge is one edge.
+fn close_seam(net: &mut [Vec<Vec3>]) {
+    if let Some(first) = net.first().cloned() {
+        if let Some(last) = net.last_mut() {
+            *last = first;
+        }
+    }
+}
+
+/// The ring through closed curves both ways, two or more each, in their order round and with
+/// their crossings `x` read from their seams ([`seams`]): the surface, facing out, and its sides.
+///
+/// With three curves or more across, each curve's crossings say which way round it runs
+/// ([`ring_senses`]). With two they don't, and the ways are taken in the order [`ring_ways`]
+/// gives them, past those that fold, to the first that has a normal everywhere
+/// ([`first_regular`]). Where all fold, the refusal is the likeliest way's. Whatever a refusal is,
+/// two curves of a direction that meet ([`meeting`]) are its cause, and are named instead.
+fn ring<'a>(
+    k: &Kernel,
+    us: &mut [Track<'a>],
+    vs: &mut [Track<'a>],
+    mut x: Vec<Vec<Crossing>>,
+    size: f64,
+    tol: Tolerances,
+    extra: usize,
+) -> Step<(Made, NetworkSides)> {
+    let (nu, nv) = (us.len(), vs.len());
+    let as_read = || vec![RingWay::default()];
+    let ways_u = if nv < 3 {
+        ring_ways(us, &x)?
+    } else {
+        ring_senses(us, &mut x, nv)?;
+        as_read()
+    };
+    x = crossed_over(&x);
+    let ways_v = if nu < 3 {
+        ring_ways(vs, &x)?
+    } else {
+        ring_senses(vs, &mut x, nu)?;
+        as_read()
+    };
+    let x = crossed_over(&x);
+    let mut ways: Vec<(f64, [&[usize]; 2])> = ways_u
+        .iter()
+        .flat_map(|a| {
+            ways_v
+                .iter()
+                .map(move |b| (a.loss + b.loss, [a.turned.as_slice(), b.turned.as_slice()]))
+        })
+        .collect();
+    ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ways.truncate(RING_WAYS);
+    let mut met = false;
+    let found = first_regular(&ways, |[turned_u, turned_v]| {
+        let mut x = x.clone();
+        turn_rings(us, &mut x, turned_u);
+        x = crossed_over(&x);
+        turn_rings(vs, &mut x, turned_v);
+        x = crossed_over(&x);
+        // (a fit that fails is a refusal here too: curves that meet can be why)
+        let made = ring_as_turned(k, us, vs, x, size, tol, extra).map_err(|e| fit_failed(e, None));
+        // as they were, for the next way
+        for (ts, turned) in [(&mut *us, turned_u), (&mut *vs, turned_v)] {
+            for i in *turned {
+                let t = track(ts, *i)?;
+                t.flipped = !t.flipped;
+            }
+        }
+        if !met && matches!(made, Err(Stop::Refused(_))) {
+            met = true;
+            for ts in [&mut *us, &mut *vs] {
+                if let Some((a, b, at)) = meeting(k, ts, tol.cross)? {
+                    return refuse(NetworkSurfaceRefusal::RingCurvesMeet {
+                        a,
+                        b,
+                        at: at.to_array(),
+                    });
+                }
+            }
+        }
+        made
+    })?;
+    match found {
+        Found::One(made) => Ok(made),
+        Found::Two([a, b]) => {
+            // the first curve that runs another way in the one than in the other
+            let differs = |a: &[usize], b: &[usize]| {
+                let once = |p: &[usize], q: &[usize]| p.iter().copied().find(|i| !q.contains(i));
+                once(a, b).or_else(|| once(b, a))
+            };
+            let [[au, av], [bu, bv]] = [a, b];
+            let curve = match (differs(au, bu), differs(av, bv)) {
+                (Some(i), _) => track(us, i)?.id,
+                (None, Some(j)) => track(vs, j)?.id,
+                (None, None) => return Err(internal("two ways round a ring that are one")),
+            };
+            refuse(NetworkSurfaceRefusal::RingEitherWay { curve })
+        }
+    }
+}
+
+/// Whether `e` says that a ring folds, at a place found ([`check_ring`]).
+fn folds(e: &Stop) -> bool {
+    matches!(e, Stop::Refused(NetworkSurfaceRefusal::RingFolds { .. }))
+}
+
+/// What [`first_regular`] finds: the one thing made, or the two ways that serve alike.
+#[derive(Debug, PartialEq)]
+enum Found<T, W> {
+    One(T),
+    Two([W; 2]),
+}
+
+/// The first of `ways` (each with its loss, least first) that `make` makes, past those that
+/// [`folds`] rules out; or two, where the next one within [`ALIKE_WAYS`] of its loss is made as
+/// well, so that rounding never decides between them. Where all fold, the first refusal.
+///
+/// More than one way is built here on purpose, though a construction is otherwise chosen from the
+/// geometry and built once. Two curves across don't say which way round the others run, so each
+/// way is a correct reading of the same curves, built by the same construction, and [`ring_ways`]
+/// only says which is likelier: on rare sound rings it puts the right way second. What rules a way
+/// out is a property of its surface, the fold the certificate finds at a place (or comes too near
+/// to tell from one, which is refused just the same), not that its construction failed. Any other
+/// refusal says nothing against the way, so it ends the search and is given back: after a check
+/// that ran out of work ([`NetworkSurfaceRefusal::RingUndecided`]) above all, a less likely ring
+/// is never built in its place. The ways are at most [`RING_WAYS`].
+fn first_regular<T, W: Copy>(
+    ways: &[(f64, W)],
+    mut make: impl FnMut(&W) -> Step<T>,
+) -> Step<Found<T, W>> {
+    let mut refused: Option<Stop> = None;
+    let mut found: Option<(f64, W, T)> = None;
+    for (loss, way) in ways {
+        let other = found.as_ref().map(|(least, other, _)| (*least, *other));
+        if other.is_some_and(|(least, _)| *loss > least + ALIKE_WAYS) {
+            break;
+        }
+        match make(way) {
+            Ok(made) => match other {
+                Some((_, other)) => return Ok(Found::Two([other, *way])),
+                None => found = Some((*loss, *way, made)),
+            },
+            // the likeliest way's fold stands for the others'
+            Err(e) if folds(&e) => refused = refused.or(Some(e)),
+            Err(e) => return Err(e),
+        }
+    }
+    match (found, refused) {
+        (Some((_, _, made)), _) => Ok(Found::One(made)),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(internal("a ring without a way round")),
+    }
+}
+
+/// [`ring`] with its curves running as they now do: closed both ways, shown regular
+/// ([`check_ring`]) and facing out ([`turn_outward`]).
+fn ring_as_turned<'a>(
+    k: &Kernel,
+    us: &mut [Track<'a>],
+    vs: &mut [Track<'a>],
+    x: Vec<Vec<Crossing>>,
+    size: f64,
+    tol: Tolerances,
+    extra: usize,
+) -> Step<(Made, NetworkSides)> {
+    let (nu, nv) = (us.len(), vs.len());
+    let ids = |ts: &[Track]| -> Vec<CurveId> { ts.iter().map(|t| t.id).collect() };
+    let places = |x: &[Vec<Crossing>]| -> Vec<Vec<f64>> {
+        x.iter()
+            .map(|row| row.iter().map(|c| c.s).collect())
+            .collect()
+    };
+    let ubar = direction_params(places(&x), nv, &ids(vs), true)?;
+    let vbar = direction_params(places(&crossed_over(&x)), nu, &ids(us), true)?;
+    let (Some(first_u), Some(first_v), Some(between)) = (
+        us.first().map(|t| t.id),
+        vs.first().map(|t| t.id),
+        widest_gap(us, &vbar, vs, &ubar),
+    ) else {
+        return Err(internal("a ring without curves"));
+    };
+    let sides = NetworkSides {
+        closed: [true; 2],
+        widest: Some(between),
+        u_ends: [first_u; 2],
+        v_ends: Some([first_v; 2]),
+    };
+    let network = Network {
+        x,
+        ubar,
+        vbar,
+        nu,
+        nv,
+        size,
+        end_order: [0, 0],
+        end_order_v: [0, 0],
+        both: false,
+        meet: [None, None],
+        closed: [true; 2],
+    };
+    let mut made = construct(k, us, vs, &network, tol)?;
+    close_seam(&mut made.net);
+    // the second seam, its ends the same corner as the first's
+    for column in &mut made.net {
+        if let Some(first) = column.first().copied() {
+            if let Some(last) = column.last_mut() {
+                *last = first;
+            }
+        }
+    }
+    check_ring(k, &made, between, tol.fit, extra)?;
+    turn_outward(&mut made)?;
+    Ok((made, sides))
+}
+
+/// Two of the curves `ts` that come within `tol` of each other, and where: the first pair, in
+/// their order round.
+fn meeting(k: &Kernel, ts: &mut [Track], tol: f64) -> Step<Option<(CurveId, CurveId, Vec3)>> {
+    let mut rest = ts;
+    while let Some((a, others)) = rest.split_first_mut() {
+        for b in others.iter_mut() {
+            k.check_cancelled(OP_RING)?;
+            // the nearest samples, by their places as the curves were given, then the nearest
+            // points about them, from the seams
+            let mut nearest = (f64::INFINITY, 0.0, 0.0);
+            for (q, r) in b.pts.iter().zip(&b.s) {
+                for (p, s) in a.pts.iter().zip(&a.s) {
+                    let d = p.distance(*q);
+                    if d < nearest.0 {
+                        nearest = (d, *s, *r);
+                    }
+                }
+            }
+            let (s, r) = (a.s_of_raw(nearest.1), b.s_of_raw(nearest.2));
+            let c = refine(a, b, s, r)?;
+            let c = round_the_end(a, b, c)?;
+            if a.point(c.s)?.distance(b.point(c.r)?) <= tol {
+                return Ok(Some((a.id, b.id, c.at)));
+            }
+        }
+        rest = others;
+    }
+    Ok(None)
+}
+
+/// The two neighbours farthest apart round a network closed both ways, by the share of the way
+/// round between them (their network parameters, `vbar` of the u-curves and `ubar` of the
+/// v-curves, each from 0 round to 1): where another curve tells the surface most. Of shares
+/// alike, the u-curves'.
+fn widest_gap(us: &[Track], vbar: &[f64], vs: &[Track], ubar: &[f64]) -> Option<[CurveId; 2]> {
+    const ALIKE: f64 = 1e-6;
+    let mut widest: Option<(f64, [CurveId; 2])> = None;
+    for (ts, at) in [(us, vbar), (vs, ubar)] {
+        let first = ts.first()?.id;
+        let next = ts.iter().skip(1).map(|t| t.id).chain([first]);
+        let to = at.iter().skip(1).copied().chain([1.0]);
+        for (((t, next), from), to) in ts.iter().zip(next).zip(at).zip(to) {
+            if widest.is_none_or(|(w, _)| to - from > w + ALIKE) {
+                widest = Some((to - from, [t.id, next]));
+            }
+        }
+    }
+    widest.map(|(_, ids)| ids)
+}
+
+/// A surface closed both ways that isn't shown regular everywhere ([`first_cells_shown`], along
+/// both parameters, with the curves' fitting tolerance `tol` as the least a tangent across counts
+/// for) is refused ([`ring_shown`]), naming `between`. A ring that turns
+/// over between its curves has a point without a normal where it does: its normal can't change sides
+/// without one where the surface is tangent continuous, as it is but along a corner its curves have
+/// ([`joint_breaks`]). Each side of such a corner is shown by itself, not how far it turns there.
+fn check_ring(k: &Kernel, made: &Made, between: [CurveId; 2], tol: f64, extra: usize) -> Step<()> {
+    let patches = fold_patches(&made.su, &made.sv, &made.net, 0.0)?;
+    let mut work = FoldWork {
+        k,
+        left: extra.saturating_add(patches.len()),
+    };
+    let shown = first_cells_shown(&mut work, patches, &[(true, tol), (false, tol)])?;
+    ring_shown(&shown, made, between)
+}
+
+/// What [`check_ring`] says of `shown`: nothing, or its refusal. Work that ran out shows nothing
+/// of any place, and is not told as a fold.
+fn ring_shown(shown: &Shown, made: &Made, between: [CurveId; 2]) -> Step<()> {
+    match *shown {
+        Shown::Regular => Ok(()),
+        Shown::Not([u0, u1, v0, v1]) => {
+            let (u, v) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
+            let at = surface_of(made)?.eval(u, v, Side::Left, Side::Left)?;
+            refuse(NetworkSurfaceRefusal::RingFolds {
+                between,
+                at: at.to_array(),
+            })
+        }
+        Shown::Spent => refuse(NetworkSurfaceRefusal::RingUndecided { between }),
+    }
+}
+
+/// The surface of `made`.
+fn surface_of(made: &Made) -> Step<Surface> {
+    let rows = made
+        .net
+        .iter()
+        .map(|col| col.iter().copied().map(CPoint::from_point).collect())
+        .collect();
+    Ok(Surface::new(
+        rows,
+        made.su.degree(),
+        made.sv.degree(),
+        made.su.knots().to_vec(),
+        made.sv.knots().to_vec(),
+    )?)
+}
+
+/// Turns a closed surface round in u where its normal `S_u × S_v` points into what it encloses:
+/// where `∫ (S - S₀)·(S_u × S_v) / 3`, the volume it encloses by the divergence theorem, signed,
+/// is negative. Three Gauss points each way on each patch, exact to degree 5, give a sign: the
+/// volume is that of a ring, far from 0.
+fn turn_outward(made: &mut Made) -> Step<()> {
+    // The Gauss points on [0, 1]: (1 ∓ √0.6)/2, and their weights.
+    const GAUSS: [(f64, f64); 3] = [
+        (0.112_701_665_379_258_3, 5.0 / 18.0),
+        (0.5, 4.0 / 9.0),
+        (0.887_298_334_620_741_7, 5.0 / 18.0),
+    ];
+    let s = surface_of(made)?;
+    let spans = |knots: &[f64]| -> Vec<(f64, f64)> {
+        knots
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] if b > a => Some((*a, *b)),
+                _ => None,
+            })
+            .flat_map(|(a, b)| GAUSS.map(|(x, w)| (a + (b - a) * x, (b - a) * w)))
+            .collect()
+    };
+    let (along_u, along_v) = (spans(made.su.knots()), spans(made.sv.knots()));
+    let from = made
+        .net
+        .first()
+        .and_then(|c| c.first())
+        .copied()
+        .ok_or_else(|| internal("an empty net"))?;
+    let mut volume = 0.0;
+    for &(u, wu) in &along_u {
+        for &(v, wv) in &along_v {
+            let mut d = [[Vec3::ZERO; 2]; 2];
+            s.first_derivs_into(u, v, Side::Left, Side::Left, false, &mut d)?;
+            let [[p, dv], [du, _]] = d;
+            volume += wu * wv * (p - from).dot(du.cross(dv));
+        }
+    }
+    if volume < 0.0 {
+        made.net.reverse();
+        let knots = made.su.knots();
+        let (first, last) = (
+            knots.first().copied().unwrap_or(0.0),
+            knots.last().copied().unwrap_or(1.0),
+        );
+        let turned = knots.iter().rev().map(|x| first + last - x).collect();
+        made.su = Space::new(made.su.degree(), turned)?;
+    }
+    Ok(())
 }
 
 /// What [`build`] finds before the strengths enter: the crossings, the network parameters, the
@@ -3182,8 +3626,9 @@ struct Network {
     meet: [Option<Vec3>; 2],
     /// The u-curves are closed (rings): the surface is periodic in u, its seam on the first
     /// v-curve (at `ū = 0`, and round again at 1) or, with no v-curves, at the start of the
-    /// first ring and the nearest points of the others ([`seams`]).
-    closed: bool,
+    /// first ring and the nearest points of the others ([`seams`]). Likewise the v-curves, in
+    /// v, with the seam on the first u-curve ([`NetworkSides::closed`]).
+    closed: [bool; 2],
 }
 
 /// The surface [`construct`] makes, before the fold check: its spaces and net, and the
@@ -3247,10 +3692,11 @@ fn construct<'a>(
         end_order_v,
         both,
         meet,
-        closed: _,
+        closed: [periodic_u, periodic_v],
     } = network;
     let (nu, nv, size, end_order, end_order_v, both) =
         (*nu, *nv, *size, *end_order, *end_order_v, *both);
+    let (periodic_u, periodic_v) = (*periodic_u, *periodic_v);
     // Placements: each curve through its crossings at the network parameters, its speed where
     // it ends on a conditioned curve of the other direction scaled by that curve's tangent
     // strength. Conditions sit only on first and last curves: a curve's first node is its
@@ -3269,24 +3715,14 @@ fn construct<'a>(
     };
     let (ends_u, ends_v) = (ends_on(vs), ends_on(us));
     let mut up = Vec::new();
-    let periodic = network.closed;
     for (i, t) in us.iter_mut().enumerate() {
-        let mut cross: Vec<(f64, f64, Vec3)> = (0..nv)
+        let cross: Vec<(f64, f64, Vec3)> = (0..nv)
             .map(|j| {
                 let c = cross_at(x, i, j)?;
                 Ok((param(ubar, j)?, c.s, c.at))
             })
             .collect::<Step<_>>()?;
-        // round a ring and back to its seam
-        let count = match cross.first() {
-            Some(&(_, _, at)) if periodic => {
-                cross.push((1.0, 1.0, at));
-                nv + 1
-            }
-            _ => nv,
-        };
-        let nodes = place_nodes(&cross, count);
-        up.push(placement(t, &nodes, &cross, ends_u, periodic)?);
+        up.push(placed_round(t, cross, ends_u, periodic_u)?);
     }
     let mut vp = Vec::new();
     for (j, t) in vs.iter_mut().enumerate() {
@@ -3296,23 +3732,26 @@ fn construct<'a>(
                 Ok((param(vbar, i)?, c.r, c.at))
             })
             .collect::<Step<_>>()?;
-        let nodes = place_nodes(&cross, nu);
-        vp.push(placement(t, &nodes, &cross, ends_v, false)?);
+        vp.push(placed_round(t, cross, ends_v, periodic_v)?);
     }
 
     // The operators across: Π_v over the u-curves and Π_u over the v-curves, each with the end
     // conditions of the curves it interpolates; and the plain ones (values at the crossings only)
     // the corrections are interpolated with. With conditions on the u-curves only, Π_u is plain.
-    let across_v = Across::new(vbar, end_order)?;
-    // Round rings, both periodic: the v-curves carry no conditions there.
+    // Round closed curves the operators across are periodic: no curve carries conditions there.
+    let across_v = if periodic_v {
+        Across::periodic(vbar)?
+    } else {
+        Across::new(vbar, end_order)?
+    };
     let across_u = match nv {
         0 => None,
-        _ if periodic => Some(Across::periodic(ubar)?),
+        _ if periodic_u => Some(Across::periodic(ubar)?),
         _ => Some(Across::new(ubar, end_order_v)?),
     };
     let plain_u = match nv {
         0 => None,
-        _ if periodic => Some(Across::periodic(ubar)?),
+        _ if periodic_u => Some(Across::periodic(ubar)?),
         _ => Some(Across::new(ubar, [0, 0])?),
     };
     let plain_v = if end_order_v == [0, 0] {
@@ -3499,7 +3938,7 @@ fn construct<'a>(
                 });
             }
         }
-        fit_direction(kernel, &base_u, end_order_v, &mut targets, periodic)?
+        fit_direction(kernel, &base_u, end_order_v, &mut targets, periodic_u)?
     };
     // Which fitted function is which: the u-curves, then per conditioned end its derivatives.
     let mut der_index: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
@@ -3640,7 +4079,7 @@ fn construct<'a>(
                 });
             }
         }
-        fit_direction(kernel, &base_v, end_order, &mut targets, false)?
+        fit_direction(kernel, &base_v, end_order, &mut targets, periodic_v)?
     };
     // Which fitted function is which: the v-curves, then per conditioned end its derivatives.
     let mut der_index_v: [[Option<usize>; 2]; 2] = [[None; 2]; 2];
@@ -5091,6 +5530,19 @@ const FOLD_EXTRA_CELLS: usize = 1 << 16;
 /// The bisection steps of the largest strength that fits: `2^-24` of the strength's range.
 const FOLD_BISECTIONS: usize = 24;
 
+/// The most ways round its curves that [`ring`] builds and checks: all there are with two curves
+/// each way, each of which may be turned round against the other of its direction.
+const RING_WAYS: usize = 4;
+
+/// How near two ways round a ring's curves ([`RingWay::loss`]) count as alike. A loss is a sum of
+/// shares of the way round and ratios of distances, read from the curves' tables of [`TABLE`]
+/// chords, whose lengths are short of their arcs' by about `(2π / TABLE)² / 24`, 2.5e-5 of them on
+/// a circle: below this, which way comes first is not the curves' own doing.
+const ALIKE_WAYS: f64 = 1e-4;
+
+/// The operation path of the cancel polls of [`meeting`].
+const OP_RING: &str = "nurbs::network::ring";
+
 /// The operation path of the fold check's cancel polls.
 const OP_FOLDS: &str = "nurbs::network::check_folds";
 
@@ -5488,6 +5940,38 @@ fn compared_with(one: Step<Made>, first: &FoldCheck) -> Step<Made> {
     }
 }
 
+/// What [`first_cells_shown`] finds.
+enum Shown {
+    /// Every cell is regular for every orientation.
+    Regular,
+    /// A cell of the last level that is not shown to be: its rectangle of surface parameters.
+    Not([f64; 4]),
+    /// The work ran out first.
+    Spent,
+}
+
+/// Whether the surface of `patches` is shown regular everywhere for the orientations `orients`:
+/// each patch's cell is quartered, up to [`FOLD_LEVELS`] times, until it is.
+fn first_cells_shown(
+    work: &mut FoldWork,
+    patches: Vec<FoldPatch>,
+    orients: &[(bool, f64)],
+) -> Step<Shown> {
+    let b = Binomials::new();
+    let mut stack = first_cells(patches, None)?;
+    while let Some(cell) = stack.pop() {
+        if !work.spend()? {
+            return Ok(Shown::Spent);
+        }
+        match cell_sign(&cell.d, orients, cell.h, &b)? {
+            FoldSign::Regular => {}
+            _ if cell.level < FOLD_LEVELS => stack.extend(cell.quarters()),
+            _ => return Ok(Shown::Not(cell.rect)),
+        }
+    }
+    Ok(Shown::Regular)
+}
+
 /// A tangent strength above 1 that folds the built surface is refused (see the module
 /// documentation for the derivation): [`NetworkSurfaceRefusal::StrengthFolds`] where the
 /// surface is shown to fold at the requested strengths and to be regular at strength 1, with
@@ -5517,23 +6001,10 @@ fn check_folds(
     // At the requested strengths alone: a surface shown regular on every cell builds.
     let patches = fold_patches(&made.su, &made.sv, &made.net, 0.0)?;
     work.left = work.left.saturating_add(patches.len());
-    let mut stack = first_cells(patches, None)?;
-    let mut shown = true;
-    while let Some(cell) = stack.pop() {
-        if !work.spend()? {
-            return not_proved(first, 1.0);
-        }
-        match cell_sign(&cell.d, &orients, cell.h, &b)? {
-            FoldSign::Regular => {}
-            _ if cell.level < FOLD_LEVELS => stack.extend(cell.quarters()),
-            _ => {
-                shown = false;
-                break;
-            }
-        }
-    }
-    if shown {
-        return Ok(());
+    match first_cells_shown(&mut work, patches, &orients)? {
+        Shown::Regular => return Ok(()),
+        Shown::Spent => return not_proved(first, 1.0),
+        Shown::Not(_) => {}
     }
     // Against strength 1, both surfaces in one space so that their patches are the same.
     let one = compared_with(at_one(), first)?;
@@ -5764,6 +6235,44 @@ fn nearest_on_ring(t: &mut Track, p: Vec3) -> Step<f64> {
     Ok((0.5 * (lo + hi)).rem_euclid(1.0))
 }
 
+/// The crossings `x` with the two directions exchanged: `x[i][j]` at `[j][i]`, each read along
+/// the other curve first, so that what is done to the u-curves and their rows can be done to the
+/// v-curves and their columns.
+fn crossed_over(x: &[Vec<Crossing>]) -> Vec<Vec<Crossing>> {
+    let count = x.first().map_or(0, Vec::len);
+    (0..count)
+        .map(|j| {
+            x.iter()
+                .filter_map(|row| row.get(j))
+                .map(|c| Crossing {
+                    s: c.r,
+                    r: c.s,
+                    at: c.at,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Which way round each ring of `ts` runs, with `across` curves across it, in their order round
+/// the first ring. A ring's crossings `x` run from its seam (the first curve across, at 0) round
+/// it: three or more give its direction, and are refused in another order; fewer do not
+/// ([`ring_directions`], and [`ring_ways`] in a network closed both ways).
+fn ring_senses(ts: &mut [Track], x: &mut [Vec<Crossing>], across: usize) -> Step<()> {
+    if across < 3 {
+        return ring_directions(ts, x);
+    }
+    for (t, row) in ts.iter_mut().zip(x.iter_mut()).filter(|(t, _)| !t.point) {
+        let ss: Vec<f64> = row.iter().skip(1).map(|c| c.s).collect();
+        match direction(&ss) {
+            Some(true) => {}
+            Some(false) => flip_ring(t, row),
+            None => return refuse(NetworkSurfaceRefusal::OutOfOrder { curve: t.id }),
+        }
+    }
+    Ok(())
+}
+
 /// Turn the ring `t` round the other way about its seam, with its crossings `row` (its seam's,
 /// first, stays at 0).
 fn flip_ring(t: &mut Track, row: &mut [Crossing]) {
@@ -5773,8 +6282,106 @@ fn flip_ring(t: &mut Track, row: &mut [Crossing]) {
     }
 }
 
-/// With fewer than three curves across, which way round each ring runs is not read from its
-/// crossings (two crossings, or one, are in order either way): each runs the way of the one
+/// Turns round the rings `turned` of `ts`, by index, with their crossings ([`flip_ring`]).
+fn turn_rings(ts: &mut [Track], x: &mut [Vec<Crossing>], turned: &[usize]) {
+    for (i, (t, row)) in ts.iter_mut().zip(x.iter_mut()).enumerate() {
+        if turned.contains(&i) {
+            flip_ring(t, row);
+        }
+    }
+}
+
+/// A way the closed curves of one direction may run round: the ones turned round against how they
+/// now run, by index, and how much less the curves agree that way than in the likeliest one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RingWay {
+    loss: f64,
+    turned: Vec<usize>,
+}
+
+/// The likeliest ways round of the curves `ts` of a network closed both ways that two curves
+/// cross, at the crossings `x`: at most [`RING_WAYS`], the likeliest first.
+///
+/// How far two neighbours agree to run the same way is [`runs_alike`], positive where they do. Of
+/// a way, the sum of it over the pairs of neighbours all the way round counts, a pair that runs
+/// opposite ways taken with its sign turned. Each curve after the first is turned to agree with
+/// the one before it. Only the last pair, back to the first, can then disagree; any other way
+/// turns a run of the curves between two pairs, and loses twice what those two give. So the
+/// likeliest way is found with no regard to which curve is the first.
+fn ring_ways(ts: &mut [Track], x: &[Vec<Crossing>]) -> Step<Vec<RingWay>> {
+    let n = ts.len();
+    let mut turned = vec![false; n];
+    let mut agree = Vec::new();
+    let mut way = false;
+    for i in 0..n {
+        let next = if i + 1 < n { i + 1 } else { 0 };
+        let alike = runs_alike(ts, x, i, next)?;
+        if next == 0 {
+            // back to the first, which is not turned
+            agree.push(if way { -alike } else { alike });
+        } else {
+            way ^= alike < 0.0;
+            agree.push(alike.abs());
+            if let Some(slot) = turned.get_mut(next) {
+                *slot = way;
+            }
+        }
+    }
+    // the run turned: the curves after the first of the two pairs, to the second's
+    let mut runs: Vec<(f64, [usize; 2])> = vec![(0.0, [0, 0])];
+    for (i, a) in agree.iter().enumerate() {
+        for (j, b) in agree.iter().enumerate().skip(i + 1) {
+            runs.push((2.0 * (a + b), [i, j]));
+        }
+    }
+    runs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    runs.truncate(RING_WAYS);
+    let least = runs.first().map_or(0.0, |r| r.0);
+    Ok(runs
+        .into_iter()
+        .map(|(loss, [from, to])| RingWay {
+            loss: loss - least,
+            turned: turned
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| **t != (*i > from && *i <= to))
+                .map(|(i, _)| i)
+                .collect(),
+        })
+        .collect())
+}
+
+/// How far the closed curves `i` and `j` of `ts` agree that they run the same way round, from -2
+/// (they run opposite ways) to 2: the sum of two shares, each from -1 to 1 and neither hanging on
+/// which of the two curves across is the seam, nor on which of `i` and `j` comes first.
+///
+/// - Where the second curve across crosses them, at `a` and `b` of the way round from the first:
+///   on two sections alike of a ring `a` is `b` if they run the same way and `1 - b` if they don't.
+///   It tells nothing where both are halfway.
+/// - How near they run, over points the same way on from a crossing both have, from either
+///   crossing. That tells two long curves beside each other, and little of two sections on
+///   opposite sides of the ring.
+fn runs_alike(ts: &mut [Track], x: &[Vec<Crossing>], i: usize, j: usize) -> Step<f64> {
+    const SAMPLES: u32 = 32;
+    let (a, b) = (cross_at(x, i, 1)?.s, cross_at(x, j, 1)?.s);
+    let place = (1.0 - a - b).abs() - (a - b).abs();
+    let (mut same, mut other) = (0.0, 0.0);
+    for (a, b) in [(0.0, 0.0), (a, b)] {
+        for k in 0..SAMPLES {
+            let on = f64::from(k) / f64::from(SAMPLES);
+            let p = track(ts, i)?.point(a + on)?;
+            let t = track(ts, j)?;
+            same += t.point(b + on)?.distance(p);
+            other += t.point(b - on)?.distance(p);
+        }
+    }
+    let sum: f64 = same + other;
+    let near = if sum > 0.0 { (other - same) / sum } else { 0.0 };
+    Ok(place + near)
+}
+
+/// With fewer than three curves across, which way round each ring of a tube runs is not read from
+/// its crossings (two crossings, or one, are in order either way): each runs the way of the one
 /// before it, the way whose points at the same arc length from their seams are nearer (the
 /// rule an open loft's curves follow at their ends, taken all round).
 fn ring_directions(us: &mut [Track], x: &mut [Vec<Crossing>]) -> Step<()> {
@@ -5899,6 +6506,25 @@ fn sorted_breaks(mut b: Vec<f64>, knots: &[f64]) -> Vec<f64> {
     }
     b.dedup();
     b
+}
+
+/// [`network_params`] of curves that are `closed` or not: round closed ones and back to their
+/// seam, the first curve across is crossed again at 1, and the parameters are those before it.
+fn direction_params(
+    mut rows: Vec<Vec<f64>>,
+    count: usize,
+    across: &[CurveId],
+    closed: bool,
+) -> Step<Vec<f64>> {
+    if !closed || count == 0 {
+        return network_params(&rows, count, across);
+    }
+    for r in &mut rows {
+        r.push(1.0);
+    }
+    let mut round = network_params(&rows, count + 1, across)?;
+    round.pop();
+    Ok(round)
 }
 
 /// The network parameters of the crossings along one direction: `rows[i][j]` is where curve `j`
@@ -6030,7 +6656,6 @@ fn surface(su: &Space, sv: &Space, net: &[Vec<Vec3>]) -> Step<BSplineSurface> {
 mod tests {
     use super::*;
     use crate::kernel::CancelToken;
-    use crate::nurbs::knots::Side;
 
     /// A curve given by a function of its parameter.
     struct F<G: FnMut(f64) -> Vec3>(G);
@@ -6256,11 +6881,29 @@ mod tests {
         worst
     }
 
+    /// How far the derivatives of order `order` at the two ends of a closed direction, one of them
+    /// `x`, may lie apart by rounding: 1e-9 of their size, and for the second at least 16 ulps of
+    /// the point `at` times `6 / h²`, with `h` the shorter of the knot spans at the ends. That is
+    /// the factor by which a cubic's second derivative takes up a change of a control point. Spans
+    /// of 8e-4, where a curve starts near a crossing, make 6 ulps of the points 1.1e-9 of it.
+    fn seam_rounding(order: usize, x: Vec3, at: Vec3, knots: &[f64]) -> f64 {
+        let near = 1e-9 * (1.0 + x.length());
+        if order < 2 {
+            return near;
+        }
+        let spans = || {
+            knots
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .filter(|span| *span > 0.0)
+        };
+        let h = spans().next().unwrap().min(spans().next_back().unwrap());
+        near.max(16.0 * f64::EPSILON * at.length() * 6.0 / (h * h))
+    }
+
     /// The surface closes on itself across its seam in u: its first and last columns are one
     /// curve, and its first and second u-derivatives agree there (a periodic C2 cubic), at
-    /// eleven heights. The seam rows equal the end values to rounding: an LU solve of a system
-    /// of a few hundred unknowns, its entries the basis values (at most 1), off by a few
-    /// hundred ulps of the derivative's size, far below 1e-9 of it.
+    /// eleven heights, to rounding ([`seam_rounding`]).
     fn closes_round_in_u(s: &Surface) {
         let (du, dv) = domain(s);
         for k in 0..=10 {
@@ -6270,9 +6913,8 @@ mod tests {
             let (a, b) = (at(du[0], false), at(du[1], true));
             for order in 0..=2 {
                 let (x, y) = (a[order][0], b[order][0]);
-                let scale = 1.0 + x.length();
                 assert!(
-                    x.distance(y) <= 1e-9 * scale,
+                    x.distance(y) <= seam_rounding(order, x, a[0][0], s.u_knots()),
                     "order {order} at v = {w}: {x:?} against {y:?}"
                 );
             }
@@ -6342,7 +6984,8 @@ mod tests {
         assert_eq!(
             sides(rings(), lines()),
             NetworkSides {
-                closed: true,
+                closed: [true, false],
+                widest: None,
                 u_ends: [u_id(0), u_id(1)],
                 v_ends: Some([v_id(0), v_id(0)]),
             }
@@ -6350,7 +6993,8 @@ mod tests {
         assert_eq!(
             sides(lines(), rings()),
             NetworkSides {
-                closed: true,
+                closed: [true, false],
+                widest: None,
                 u_ends: [v_id(0), v_id(1)],
                 v_ends: Some([u_id(0), u_id(0)]),
             }
@@ -6368,7 +7012,8 @@ mod tests {
         assert_eq!(
             open,
             NetworkSides {
-                closed: false,
+                closed: [false; 2],
+                widest: None,
                 u_ends: [u_id(0), u_id(1)],
                 v_ends: Some([v_id(0), v_id(1)]),
             }
@@ -6384,7 +7029,8 @@ mod tests {
             assert_eq!(
                 one,
                 NetworkSides {
-                    closed: false,
+                    closed: [false; 2],
+                    widest: None,
                     u_ends: [u_id(0), u_id(1)],
                     v_ends,
                 },
@@ -6398,7 +7044,8 @@ mod tests {
         assert_eq!(
             loft,
             NetworkSides {
-                closed: true,
+                closed: [true, false],
+                widest: None,
                 u_ends: [u_id(0), u_id(1)],
                 v_ends: None,
             }
@@ -6624,9 +7271,10 @@ mod tests {
         closes_round_in_u(&s);
     }
 
-    /// What a closed network does not build: closed curves both ways (a torus's network), a
+    /// What a closed network does not build: one closed curve across closed curves, a
     /// ring and an open curve in one direction, a condition on a ring, and one on a curve
-    /// across a tube (it lies inside the network).
+    /// across a tube (it lies inside the network). Of closed curves both ways also: a condition
+    /// on any (every curve lies inside), a point, and an open curve beside closed ones.
     #[test]
     fn closed_networks_that_are_not_built_are_refused_by_name() {
         // a meridian of the torus whose tube is centred on the circle of radius 11 in z = 0:
@@ -6640,9 +7288,40 @@ mod tests {
                 vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)],
                 vec![meridian]
             ),
-            NetworkSurfaceRefusal::ClosedBothWays {
-                u: u_id(0),
-                v: v_id(0)
+            NetworkSurfaceRefusal::ClosedBothWaysOneCurve { curve: v_id(0) }
+        );
+        let torus = || {
+            (
+                parallels(1.0, &[0.0, 90.0, 180.0, 270.0]),
+                meridians(1.0, &[0.0, 90.0, 180.0, 270.0]),
+            )
+        };
+        let g1 = || Some(Condition::new(Continuity::G1, Box::new(Plane)));
+        let (mut u, vs) = torus();
+        u[2].condition = g1();
+        assert_eq!(
+            refused(u, vs),
+            NetworkSurfaceRefusal::ConditionInside { curve: u_id(2) }
+        );
+        let (u, mut vs) = torus();
+        vs[0].condition = g1();
+        assert_eq!(
+            refused(u, vs),
+            NetworkSurfaceRefusal::ConditionInside { curve: v_id(0) }
+        );
+        let (mut u, vs) = torus();
+        u.push(apex(v(0.0, 0.0, 0.0)));
+        assert_eq!(
+            refused(u, vs),
+            NetworkSurfaceRefusal::PointOnRing { curve: u_id(4) }
+        );
+        let (u, mut vs) = torus();
+        vs.push(line(v(14.0, 0.0, 0.0), v(26.0, 0.0, 0.0)));
+        assert_eq!(
+            refused(u, vs),
+            NetworkSurfaceRefusal::ClosedAndOpen {
+                closed: v_id(0),
+                open: v_id(4)
             }
         );
         assert_eq!(
@@ -6677,6 +7356,699 @@ mod tests {
                 across
             ),
             NetworkSurfaceRefusal::ConditionInside { curve: v_id(1) }
+        );
+    }
+
+    /// The torus of [`parallels`] and [`meridians`]: a circle of radius 5 `k` carried round one
+    /// of radius 20 `k` about the z-axis, at the angle `a` round the axis and `b` round the tube
+    /// (from outside, upward).
+    fn on_torus(k: f64, a: f64, b: f64) -> Vec3 {
+        let r = k * (20.0 + 5.0 * det::cos(b));
+        v(r * det::cos(a), r * det::sin(a), k * 5.0 * det::sin(b))
+    }
+
+    /// A circle of that torus at `deg` (degrees) round the tube (`along`) or round the axis,
+    /// drawn from the angle `start` (radians), `turn` 1 or -1.
+    fn torus_circle<'a>(along: bool, k: f64, deg: f64, start: f64, turn: f64) -> NetworkCurve<'a> {
+        let at = deg.to_radians();
+        curve(move |t| {
+            let run = start + turn * std::f64::consts::TAU * t;
+            if along {
+                on_torus(k, run, at)
+            } else {
+                on_torus(k, at, run)
+            }
+        })
+    }
+
+    /// The torus's circles about the axis, at the angles `deg` round the tube.
+    fn parallels<'a>(k: f64, deg: &[f64]) -> Vec<NetworkCurve<'a>> {
+        deg.iter()
+            .map(|d| torus_circle(true, k, *d, 0.0, 1.0))
+            .collect()
+    }
+
+    /// The torus's tube circles, at the angles `deg` round the axis.
+    fn meridians<'a>(k: f64, deg: &[f64]) -> Vec<NetworkCurve<'a>> {
+        deg.iter()
+            .map(|d| torus_circle(false, k, *d, 0.0, 1.0))
+            .collect()
+    }
+
+    /// A network closed both ways closes as [`closes_round_in_u`] says in each direction, and
+    /// its control net's end rows and columns are one seam each, to the last bit, so its four
+    /// corners are one point.
+    fn closes_both_ways(s: &Surface) {
+        closes_round_in_u(s);
+        let (du, dv) = domain(s);
+        for k in 0..=10 {
+            let u = du[0] + (du[1] - du[0]) * f64::from(k) / 10.0;
+            let at =
+                |w: f64, upper: bool| s.derivs(u, w, Side::Left, Side::Left, upper, 0, 2).unwrap();
+            let (a, b) = (at(dv[0], false), at(dv[1], true));
+            for order in 0..=2 {
+                let (x, y) = (a[0][order], b[0][order]);
+                assert!(
+                    x.distance(y) <= seam_rounding(order, x, a[0][0], s.v_knots()),
+                    "order {order} at u = {u}: {x:?} against {y:?}"
+                );
+            }
+        }
+        let net: Vec<Vec<[u64; 3]>> = s
+            .cpts()
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+                    .collect()
+            })
+            .collect();
+        assert_eq!(net.first(), net.last(), "the seam in u");
+        assert!(net.iter().all(|c| c.first() == c.last()), "the seam in v");
+    }
+
+    /// How far the surface of four parallels and four meridians at the quarters is from the one
+    /// worked out by hand, over its 16 mid-places, each an eighth on from a crossing both ways
+    /// (`k` the torus's scale).
+    ///
+    /// The torus is `(20 cos a + 5 cos a cos b, 20 sin a + 5 sin a cos b, 5 sin b)`. Of each
+    /// product `f(a) g(b)` a Boolean sum leaves `(f - Pf)(g - Pg)`, with `P` the interpolation in
+    /// one direction, which is exact on constants: only the products with `cos b` are left off.
+    /// `P` is the periodic cubic spline through the quarters. Its second derivatives there are
+    /// `M cos`, with `h = π/2` and `h/6 (M₋ + 4 M₀ + M₊) = (f₋ - 2 f₀ + f₊)/h` at `cos = 1`:
+    /// `4 M h²/6 = -2`, so `M h² = -3`; at mid-places `P cos = (1 + 0)/2 - h² (M + 0)/16 = 11/16`
+    /// (to a sign) where `cos` is `√2/2`. So the point lies `5 √2 e²` nearer the tube's middle
+    /// circle in its distance from the axis than the torus's point, with `e = √2/2 - 11/16`
+    /// (0.0027 mm), at the torus's height:
+    /// 20 ± (5 √2/2 - 5 √2 e²) from the axis, ±5 √2/2 up.
+    fn off_four_by_four(s: &Surface, k: f64) -> f64 {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let e = half - 11.0 / 16.0;
+        let (out, up) = (5.0 * half - 10.0 * half * e * e, 5.0 * half);
+        assert!((20.0 + out - 23.532_815_6).abs() < 1e-7);
+        let (du, dv) = domain(s);
+        let place = |d: [f64; 2], i: i32| d[0] + (d[1] - d[0]) * (f64::from(i) / 4.0 + 0.125);
+        let mut worst = 0.0f64;
+        for i in 0..4 {
+            for j in 0..4 {
+                let p = eval(s, place(du, i), place(dv, j));
+                let from_axis = det::hypot(p.x, p.y) / k - 20.0;
+                worst = worst
+                    .max((from_axis.abs() - out).abs())
+                    .max(((p.z / k).abs() - up).abs());
+            }
+        }
+        worst
+    }
+
+    /// The area over the domain by the midpoint rule on `n × n` cells, from the surface's own
+    /// derivatives.
+    fn exact_area(s: &Surface, n: i32) -> f64 {
+        let (du, dv) = domain(s);
+        let (hu, hv) = (
+            (du[1] - du[0]) / f64::from(n),
+            (dv[1] - dv[0]) / f64::from(n),
+        );
+        let mut sum = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (
+                    du[0] + hu * (f64::from(i) + 0.5),
+                    dv[0] + hv * (f64::from(j) + 0.5),
+                );
+                let d = s.derivs(x, y, Side::Left, Side::Left, false, 1, 1).unwrap();
+                sum += d[1][0].cross(d[0][1]).length() * hu * hv;
+            }
+        }
+        sum
+    }
+
+    /// tangency-labs/solidcraft#35149: four parallels and four meridians of the torus of radii 20
+    /// and 5, the issue's example. The surface is closed both ways and passes its mid-places at
+    /// the points worked out by hand ([`off_four_by_four`]), not on the torus. The areas are
+    /// those of the same closed form, `|S_a × S_b|` over its domain by six-point Gauss
+    /// quadrature on 48 cells each way: 3947.429 for four each way, 3933.602 for two and
+    /// 3947.841 for eight (the torus: 4π² · 20 · 5 = 3947.842). The fit moves the surface by
+    /// 1e-5 at most, and the area by that times the integral of the curvatures' sum,
+    /// 4π² · 20 = 789.6: 0.008.
+    #[test]
+    fn closed_curves_both_ways_build_the_ring_through_them() {
+        for (deg, want) in [
+            (&[0.0, 180.0][..], 3_933.602_41),
+            (&[0.0, 90.0, 180.0, 270.0][..], 3_947.428_91),
+            (
+                &[0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0][..],
+                3_947.841_03,
+            ),
+        ] {
+            let s = built(parallels(1.0, deg), meridians(1.0, deg));
+            closes_both_ways(&s);
+            let area = exact_area(&s, 96);
+            assert!((area - want).abs() < 0.01, "{} each way: {area}", deg.len());
+            if deg.len() == 4 {
+                let off = off_four_by_four(&s, 1.0);
+                assert!(off < 3e-5, "{off}");
+            }
+        }
+    }
+
+    /// The same ring whatever order the curves are given in, which of them comes first, where
+    /// each was drawn from and which way round, and with the two directions exchanged; its seams
+    /// are the first curve given each way. And at a hundredth and a hundred times the size, to
+    /// tolerances of that size.
+    #[test]
+    fn a_ring_does_not_depend_on_how_its_curves_are_drawn() {
+        let drawn = |along: bool, list: &[(f64, f64, f64)]| -> Vec<NetworkCurve<'static>> {
+            list.iter()
+                .map(|(deg, start, turn)| torus_circle(along, 1.0, *deg, *start, *turn))
+                .collect()
+        };
+        let u = || {
+            drawn(
+                true,
+                &[
+                    (180.0, 0.785, 1.0),
+                    (0.0, -1.745, -1.0),
+                    (270.0, 3.0, 1.0),
+                    (90.0, 0.0, -1.0),
+                ],
+            )
+        };
+        let w = || {
+            drawn(
+                false,
+                &[
+                    (90.0, 2.0, -1.0),
+                    (270.0, 0.0, 1.0),
+                    (0.0, -0.3, -1.0),
+                    (180.0, 5.0, 1.0),
+                ],
+            )
+        };
+        for (a, b) in [(u(), w()), (w(), u())] {
+            let (s, sides) = network_surface_with_sides(&Kernel::default(), a, b, TOL)
+                .unwrap()
+                .unwrap();
+            let s = s.nurb.as_ref().unwrap().clone();
+            closes_both_ways(&s);
+            let off = off_four_by_four(&s, 1.0);
+            assert!(off < 3e-5, "{off}");
+            assert_eq!(
+                sides,
+                NetworkSides {
+                    closed: [true; 2],
+                    widest: Some([u_id(0), u_id(3)]),
+                    u_ends: [u_id(0); 2],
+                    v_ends: Some([v_id(0); 2]),
+                }
+            );
+            // the corner is where the first curves cross: 90° round the axis, inside the tube
+            let corner = eval(&s, domain(&s).0[0], domain(&s).1[0]);
+            assert!(corner.distance(v(0.0, 15.0, 0.0)) < 3e-5, "{corner:?}");
+        }
+        let quarters = [0.0, 90.0, 180.0, 270.0];
+        for k in [0.01, 100.0] {
+            let tol = Tolerances {
+                cross: TOL.cross * k,
+                fit: TOL.fit * k,
+            };
+            let s = network_surface(
+                &Kernel::default(),
+                parallels(k, &quarters),
+                meridians(k, &quarters),
+                tol,
+            )
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            let off = off_four_by_four(s.nurb.as_ref().unwrap(), k);
+            assert!(off < 3e-5, "{k}: {off}");
+        }
+    }
+
+    /// How much of the way round the torus the surface's normal `S_u × S_v` points out of the
+    /// torus, over the middles of 24 × 24 cells: 1 where it does everywhere, 0 nowhere.
+    fn share_outward(s: &Surface) -> f64 {
+        let (du, dv) = domain(s);
+        let place = |d: [f64; 2], i: i32| d[0] + (d[1] - d[0]) * (f64::from(i) + 0.5) / 24.0;
+        let mut out = 0;
+        for i in 0..24 {
+            for j in 0..24 {
+                let d = s
+                    .derivs(
+                        place(du, i),
+                        place(dv, j),
+                        Side::Left,
+                        Side::Left,
+                        false,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                let p = d[0][0];
+                let r = det::hypot(p.x, p.y);
+                let middle = v(20.0 * p.x / r, 20.0 * p.y / r, 0.0);
+                out += i32::from(d[1][0].cross(d[0][1]).dot(p - middle) > 0.0);
+            }
+        }
+        f64::from(out) / 576.0
+    }
+
+    /// The normal points out of the ring whichever curve of each direction comes first, whichever
+    /// way the curves of each direction run, and whichever direction is given as u.
+    #[test]
+    fn a_ring_faces_out_however_its_curves_are_given() {
+        let quarters = [0.0, 90.0, 180.0, 270.0];
+        for first in 0..4 {
+            for (along, round) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                let drawn = |which: bool, turn: f64| -> Vec<NetworkCurve<'static>> {
+                    (0..4)
+                        .map(|i| torus_circle(which, 1.0, quarters[(first + i) % 4], 0.4, turn))
+                        .collect()
+                };
+                for exchanged in [false, true] {
+                    let (u, w) = if exchanged {
+                        (drawn(false, round), drawn(true, along))
+                    } else {
+                        (drawn(true, along), drawn(false, round))
+                    };
+                    let s = built(u, w);
+                    closes_both_ways(&s);
+                    let out = share_outward(&s);
+                    assert_eq!(out, 1.0, "{first} {along} {round} {exchanged}");
+                }
+            }
+        }
+    }
+
+    /// Two curves a direction, or several close together, tell little of the way round. Where both
+    /// directions do, the surface pinches or turns over between them and is refused, naming the
+    /// two neighbours with the most of the way round between them; where one direction tells
+    /// enough, it builds. Of the torus's closed form ([`off_four_by_four`]), sections at `a` and
+    /// long curves at `b` leave off `5 (e - P e)(cos b - P cos b)`, `e = (cos a, sin a)`: with long
+    /// curves at the top and bottom `P cos b` is 0, so the section at `a` is the torus's height
+    /// by `5 P e cos b` across. Through sections at 0° and 180° alone `P sin a` is 0 and
+    /// `P cos a` is 0 at 90°: the section there is a line of no width, with no normal at its ends.
+    /// Through 0° and 90°, or 0°, 10° and 20°, `P e` never turns round, and is along the way
+    /// round somewhere. Evaluating the closed form at 180 × 180 places, the normal's length is
+    /// at least 0.42 times the torus's for every ring that builds here and comes to under 0.03
+    /// for every one refused.
+    ///
+    /// One more curve in the gap that is named makes each of the first three build.
+    #[test]
+    fn a_ring_pinched_or_turned_over_between_its_curves_is_refused() {
+        let (top, sides) = ([90.0, 270.0], [0.0, 180.0]);
+        let refused_between = |a: &[f64], b: &[f64], want: [CurveId; 2]| match refused(
+            meridians(1.0, a),
+            parallels(1.0, b),
+        ) {
+            NetworkSurfaceRefusal::RingFolds { between, .. } => {
+                assert_eq!(between, want, "{a:?} {b:?}");
+            }
+            other => panic!("{a:?} {b:?}: {other:?}"),
+        };
+        refused_between(&sides, &top, [u_id(0), u_id(1)]);
+        refused_between(&[0.0, 90.0], &top, [u_id(1), u_id(0)]);
+        refused_between(&[0.0, 10.0, 20.0], &top, [u_id(2), u_id(0)]);
+        refused_between(&[0.0, 10.0, 20.0], &[0.0, 10.0, 20.0], [u_id(2), u_id(0)]);
+        for (a, b) in [
+            (&[0.0, 90.0, 180.0][..], &top[..]),
+            (&[0.0, 90.0, 225.0][..], &top[..]),
+            (&[0.0, 10.0, 20.0, 190.0][..], &top[..]),
+            (&sides[..], &sides[..]),
+            (&sides[..], &[45.0, 225.0][..]),
+            (&sides[..], &[0.0, 120.0, 240.0][..]),
+            (&[0.0, 120.0, 240.0][..], &top[..]),
+            (&[0.0, 90.0][..], &sides[..]),
+            (&[0.0, 10.0, 20.0][..], &sides[..]),
+            (&[0.0, 10.0, 20.0][..], &[0.0, 90.0, 180.0, 270.0][..]),
+        ] {
+            let s = built(meridians(1.0, a), parallels(1.0, b));
+            closes_both_ways(&s);
+        }
+    }
+
+    /// A circle about `c` from `c + a`, by way of `c + b`.
+    fn circle<'a>(c: Vec3, a: Vec3, b: Vec3) -> NetworkCurve<'a> {
+        curve(move |t| {
+            let on = std::f64::consts::TAU * t;
+            c + a * det::cos(on) + b * det::sin(on)
+        })
+    }
+
+    /// The volume a closed surface encloses, `∫ S · (S_u × S_v) / 3`, positive where its normal
+    /// points out, by the midpoint rule on `n × n` cells.
+    fn enclosed(s: &Surface, n: i32) -> f64 {
+        let (du, dv) = domain(s);
+        let (hu, hv) = (
+            (du[1] - du[0]) / f64::from(n),
+            (dv[1] - dv[0]) / f64::from(n),
+        );
+        let mut sum = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let (x, y) = (
+                    du[0] + hu * (f64::from(i) + 0.5),
+                    dv[0] + hv * (f64::from(j) + 0.5),
+                );
+                let d = s.derivs(x, y, Side::Left, Side::Left, false, 1, 1).unwrap();
+                sum += d[0][0].dot(d[1][0].cross(d[0][1])) * hu * hv / 3.0;
+            }
+        }
+        sum
+    }
+
+    /// Two sections, at 0° and 180°, and two long circles: nothing in the order of the crossings
+    /// says which way round any of them runs. The same ring comes out whichever curve of each
+    /// direction is first, whichever way one of each is drawn and whichever direction is u:
+    ///
+    /// - the circles inside and on top, across which the sections are as near to each other one way
+    ///   round as the other when read from the top;
+    /// - the one inside and one 2.5 off the axis, crossing the sections at 120° and at 60°, across
+    ///   which they are nearer the wrong way round when read from it;
+    /// - the one outside and one tilted to cross them at 160° and at 200°: it is at 4/9 of the way
+    ///   round the one and 5/9 of the other, so the likeliest way is the wrong one. The ring that
+    ///   way is not regular, and the next way is the ring.
+    ///
+    /// The volumes are those of the construction's own formula, by quadrature. For circles of radii
+    /// `R_j` about the axis it comes down to one integral. With `ρ(v)` the periodic cubic through
+    /// the `R_j`, `h(v) = 20 + 5 cos b` the section's distance from the axis at its angle `b(v)`,
+    /// and `g` the cubic through 1 and -1 at the two sections (`1 - 6τ² + 4τ³` from one to the
+    /// other), the slice at the height `5 sin b` is `(ρ (cos u - g) + h g, ρ sin u)`. Its area is
+    /// `π ρ² + κ ρ (h - ρ)` with `κ = 2π ∫ g cos = 96/π³`, and the volume the integral of that over
+    /// the height, once round: 6406.741 for the radii 20 and 15. The fits of the two
+    /// directions, 1e-5 each, over some 3900 mm² are 0.08.
+    #[test]
+    fn two_sections_and_two_long_curves_are_one_ring_however_they_are_given() {
+        type Long<'l> = &'l dyn Fn(f64) -> NetworkCurve<'static>;
+        let up = |deg: f64| 5.0 * det::sin(deg.to_radians());
+        let out = |deg: f64| 20.0 + 5.0 * det::cos(deg.to_radians());
+        let about = |x: f64, r: f64, z: f64, turn: f64| {
+            circle(v(x, 0.0, z), v(r, 0.0, 0.0), v(0.0, r * turn, 0.0))
+        };
+        let inner: Long = &|turn| about(0.0, 15.0, 0.0, turn);
+        let outer: Long = &|turn| about(0.0, 25.0, 0.0, turn);
+        let top: Long = &|turn| about(0.0, 20.0, 5.0, turn);
+        let off: Long = &|turn| about(-2.5, 20.0, up(60.0), turn);
+        // its ends across are (out 160°, up 160°) and the same the other side of the axis
+        let tilted: Long = &|turn| {
+            let a = v(out(160.0), 0.0, up(160.0));
+            circle(Vec3::ZERO, a, v(0.0, a.length() * turn, 0.0))
+        };
+        for (name, first, second, want) in [
+            ("inner, top", inner, top, 6406.741),
+            ("inner, off the axis", inner, off, 6295.469),
+            ("outer, tilted", outer, tilted, 9554.566),
+        ] {
+            for way in 0..16 {
+                let set = |bit: i32| way & (1 << bit) != 0;
+                let turn = if set(0) { -1.0 } else { 1.0 };
+                let mut sections = vec![
+                    torus_circle(false, 1.0, 0.0, 0.3, 1.0),
+                    torus_circle(false, 1.0, 180.0, 2.0, turn),
+                ];
+                let mut long = vec![first(1.0), second(if set(1) { -1.0 } else { 1.0 })];
+                if set(2) {
+                    long.reverse();
+                }
+                if set(3) {
+                    sections.reverse();
+                }
+                // (each direction as u in half of the ways)
+                let s = if set(0) == set(2) {
+                    built(sections, long)
+                } else {
+                    built(long, sections)
+                };
+                closes_both_ways(&s);
+                let volume = enclosed(&s, 96);
+                assert!((volume - want).abs() < 0.08, "{name}, {way}: {volume}");
+            }
+        }
+    }
+
+    /// Two curves one way and three the other, from every curve of the three and with one of them
+    /// drawn the other way: the three say which way round the two run, and the two don't say it of
+    /// the three. Volumes of the construction's formula by quadrature, as above.
+    #[test]
+    fn two_curves_across_three_are_one_ring_from_every_start() {
+        let drawn = |along: bool, deg: &[f64], first: usize| -> Vec<NetworkCurve<'static>> {
+            (0..deg.len())
+                .map(|i| (first + i) % deg.len())
+                .map(|i| torus_circle(along, 1.0, deg[i], 0.4, if i == 1 { -1.0 } else { 1.0 }))
+                .collect()
+        };
+        for first in 0..6 {
+            let (i, j) = (first % 3, first % 2);
+            let s = built(
+                drawn(false, &[0.0, 180.0], j),
+                drawn(true, &[90.0, 180.0, 300.0], i),
+            );
+            let volume = enclosed(&s, 96);
+            assert!(
+                (volume - 9196.794).abs() < 0.08,
+                "3 long, {first}: {volume}"
+            );
+            let s = built(
+                drawn(false, &[0.0, 90.0, 225.0], i),
+                drawn(true, &[90.0, 180.0], j),
+            );
+            let volume = enclosed(&s, 96);
+            assert!(
+                (volume - 9349.659).abs() < 0.08,
+                "3 sections, {first}: {volume}"
+            );
+        }
+    }
+
+    /// Of ways round a ring, the first that is regular is taken, and the next only looked at where
+    /// it is as likely to rounding; two as likely and both regular are both given back, and where
+    /// all fold the refusal is the likeliest's. Only a fold moves on to the next way: a check that
+    /// ran out of work, or any other refusal, is given back from whichever way it comes, and no
+    /// way after it is made.
+    #[test]
+    fn of_two_ways_alike_neither_is_picked_by_rounding() {
+        let id = u_id(0);
+        let folds = |x: f64| {
+            refuse(NetworkSurfaceRefusal::RingFolds {
+                between: [id, id],
+                at: [x, 0.0, 0.0],
+            })
+        };
+        let run = |ways: &[(f64, usize)], regular: &[usize]| {
+            let mut tried = Vec::new();
+            let found = first_regular(ways, |way| {
+                tried.push(*way);
+                if regular.contains(way) {
+                    Ok(*way)
+                } else {
+                    folds(*way as f64)
+                }
+            });
+            let found = match found {
+                Ok(found) => Ok(found),
+                Err(Stop::Refused(r)) => Err(r),
+                Err(e) => panic!("{e:?}"),
+            };
+            (found, tried)
+        };
+        let apart = [(0.0, 7), (0.01, 8), (0.02, 9)];
+        assert_eq!(run(&apart, &[7, 8, 9]), (Ok(Found::One(7)), vec![7]));
+        assert_eq!(run(&apart, &[8, 9]), (Ok(Found::One(8)), vec![7, 8]));
+        let alike = [(0.0, 7), (1e-12, 8), (0.02, 9)];
+        assert_eq!(run(&alike, &[7, 8]), (Ok(Found::Two([7, 8])), vec![7, 8]));
+        assert_eq!(run(&alike, &[7]), (Ok(Found::One(7)), vec![7, 8]));
+        assert_eq!(run(&alike, &[8]), (Ok(Found::One(8)), vec![7, 8]));
+        let (none, tried) = run(&alike, &[]);
+        assert!(
+            matches!(none, Err(NetworkSurfaceRefusal::RingFolds { at, .. }) if at[0] == 7.0),
+            "{none:?}"
+        );
+        assert_eq!(tried, [7, 8, 9]);
+        // `at` stops with `why`, the ways in `regular` are made, the others fold
+        let stop = |ways: &[(f64, usize)], regular: &[usize], at: usize, why| {
+            let mut tried = Vec::new();
+            let found = first_regular(ways, |way| {
+                tried.push(*way);
+                if *way == at {
+                    refuse(why)
+                } else if regular.contains(way) {
+                    Ok(*way)
+                } else {
+                    folds(*way as f64)
+                }
+            });
+            match found {
+                Err(Stop::Refused(r)) => assert_eq!(r, why),
+                other => panic!("{other:?}"),
+            }
+            tried
+        };
+        let between = [id, id];
+        for why in [
+            NetworkSurfaceRefusal::RingUndecided { between },
+            NetworkSurfaceRefusal::SamePlace,
+        ] {
+            // the likeliest way, though the next would be made
+            assert_eq!(stop(&apart, &[8, 9], 7, why), [7]);
+            // the next, after a fold, though the third would be made
+            assert_eq!(stop(&apart, &[9], 8, why), [7, 8]);
+            // one of two alike, in either order, though the other is made
+            assert_eq!(stop(&alike, &[8], 7, why), [7]);
+            assert_eq!(stop(&alike, &[7], 8, why), [7, 8]);
+        }
+    }
+
+    /// Work that ran out shows no fold, and is told as undecided with no place.
+    #[test]
+    fn a_ring_not_decided_is_not_told_as_a_fold() {
+        let space = || Space::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let made = Made {
+            su: space(),
+            sv: space(),
+            net: vec![
+                vec![v(0.0, 0.0, 0.0), v(0.0, 2.0, 0.0)],
+                vec![v(2.0, 0.0, 0.0), v(2.0, 2.0, 0.0)],
+            ],
+            checks: Vec::new(),
+            loft: None,
+        };
+        let between = [u_id(0), u_id(1)];
+        let told = |shown: Shown| match ring_shown(&shown, &made, between) {
+            Ok(()) => None,
+            Err(Stop::Refused(r)) => Some(r),
+            Err(e) => panic!("{e:?}"),
+        };
+        assert_eq!(told(Shown::Regular), None);
+        assert_eq!(
+            told(Shown::Spent),
+            Some(NetworkSurfaceRefusal::RingUndecided { between })
+        );
+        assert_eq!(
+            told(Shown::Not([0.0, 1.0, 0.0, 1.0])),
+            Some(NetworkSurfaceRefusal::RingFolds {
+                between,
+                at: [1.0, 1.0, 0.0]
+            })
+        );
+    }
+
+    /// Many curves: 32 sections and 8 long circles build the torus. What they leave off it is the
+    /// product of what cubic interpolation leaves off a circle each way, `h⁴/384` of its radius:
+    /// 1e-3 at 8 places (`h = 2π/8`) times 4e-6 at 32, which is nothing beside the fits' 1e-5
+    /// each (the sections', the long curves' and the crossings' part). And showing it
+    /// regular takes one look at each patch: no patch is quartered, so the work grows with the
+    /// patches alone and [`FOLD_EXTRA_CELLS`] is not touched.
+    #[test]
+    fn a_ring_of_many_curves_is_shown_regular_patch_by_patch() {
+        let even = |n: i32| -> Vec<f64> {
+            (0..n)
+                .map(|i| 360.0 * f64::from(i) / f64::from(n))
+                .collect()
+        };
+        let s = built(meridians(1.0, &even(32)), parallels(1.0, &even(8)));
+        closes_both_ways(&s);
+        for p in grid(&s, 40) {
+            let off = (det::hypot(det::hypot(p.x, p.y) - 20.0, p.z) - 5.0).abs();
+            assert!(off < 5e-5, "{off} at {p:?}");
+        }
+        let (pu, pv) = s.degrees();
+        let net: Vec<Vec<Vec3>> = s
+            .cpts()
+            .iter()
+            .map(|c| c.iter().map(|p| v(p.x, p.y, p.z)).collect())
+            .collect();
+        let patches = fold_patches(
+            &Space::new(pu, s.u_knots().to_vec()).unwrap(),
+            &Space::new(pv, s.v_knots().to_vec()).unwrap(),
+            &net,
+            0.0,
+        )
+        .unwrap();
+        assert!(patches.len() >= 32 * 8, "{}", patches.len());
+        let k = Kernel::default();
+        let mut work = FoldWork {
+            k: &k,
+            left: patches.len(),
+        };
+        let shown = first_cells_shown(&mut work, patches, &[(true, 1e-5), (false, 1e-5)]).unwrap();
+        assert!(matches!(shown, Shown::Regular));
+        assert_eq!(work.left, 0);
+    }
+
+    /// Two long curves that meet, one along the outside and one that goes once round the tube as
+    /// it goes round the axis: no surface passes between them where they do, on the far side at
+    /// (-25, 0, 0), and no curve added between the sections would help. They are named.
+    #[test]
+    fn a_ring_whose_long_curves_meet_is_refused_naming_them() {
+        let round = std::f64::consts::TAU;
+        let winding = curve(move |t| on_torus(1.0, round * t, round * (t + 0.5)));
+        let mut long = parallels(1.0, &[0.0]);
+        long.push(winding);
+        let r = refused(meridians(1.0, &[0.0, 90.0, 270.0]), long);
+        let NetworkSurfaceRefusal::RingCurvesMeet { a, b, at } = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!((a, b), (v_id(0), v_id(1)));
+        assert!(Vec3::from(at).distance(v(-25.0, 0.0, 0.0)) < 1e-3, "{at:?}");
+    }
+
+    /// The two first curves cross a hair from where both are drawn to start, on either side of
+    /// each start, at the app's tolerances: the crossing is found held at an end of both curves
+    /// at once ([`round_the_end`]), and each start is a joint that near the corner
+    /// ([`joint_breaks`]). It is one crossing, and the ring is the one drawn from the corner.
+    /// `d` is the angle from the corner to the starts: 2.5e-11 mm to 0.25 mm along the larger
+    /// circle, past the crossing tolerance.
+    #[test]
+    fn a_ring_whose_curves_start_a_hair_from_its_corner_builds() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        let mut wrong = Vec::new();
+        for d in [1e-12, 1e-9, 1e-7, 1e-5, 4e-4, 1e-2] {
+            for (a, b) in [(d, d), (d, -d), (-d, d), (-d, -d)] {
+                let all = |along: bool, start: f64| -> Vec<NetworkCurve<'static>> {
+                    [0.0, 90.0, 180.0, 270.0]
+                        .iter()
+                        .map(|deg| torus_circle(along, 1.0, *deg, start, 1.0))
+                        .collect()
+                };
+                match network_surface(&Kernel::default(), all(true, a), all(false, b), app) {
+                    Ok(Ok(s)) => {
+                        let s = s.nurb.as_ref().unwrap().clone();
+                        closes_both_ways(&s);
+                        let off = off_four_by_four(&s, 1.0);
+                        if off > 3e-4 {
+                            wrong.push(format!("{a} {b}: off by {off}"));
+                        }
+                    }
+                    r => wrong.push(format!("{a} {b}: {:?}", r.map(std::result::Result::err))),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A closed curve that crosses the meridians in another order round than the others do (0°,
+    /// 180°, 90°, 270°) leaves no ring: refused, naming it. Each of its legs arches from one
+    /// meridian's top to another's, up to 10 above, so it meets each meridian there alone.
+    #[test]
+    fn a_ring_crossed_in_another_order_round_is_refused() {
+        let tops = [0.0f64, 180.0, 90.0, 270.0, 0.0].map(|deg| {
+            let a = deg.to_radians();
+            v(20.0 * det::cos(a), 20.0 * det::sin(a), 5.0)
+        });
+        let astray = curve(move |t| {
+            let i = ((4.0 * t) as usize).min(3);
+            let f = 4.0 * t - i as f64;
+            let up = 10.0 * det::sin(std::f64::consts::PI * f);
+            lerp(tops[i], tops[i + 1], f) + v(0.0, 0.0, up)
+        });
+        let mut u = parallels(1.0, &[0.0, 90.0, 180.0, 270.0]);
+        u[1] = astray;
+        assert_eq!(
+            refused(u, meridians(1.0, &[0.0, 90.0, 180.0, 270.0])),
+            NetworkSurfaceRefusal::OutOfOrder { curve: u_id(1) }
         );
     }
 

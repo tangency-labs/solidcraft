@@ -1495,6 +1495,17 @@ pub enum BoundaryNote {
     TurnsBack { label: String },
 }
 
+/// A boundary surface that built (`boundary_surface_noted`).
+#[derive(Clone, Debug)]
+pub struct BoundaryMade<B> {
+    pub body: B,
+    /// What the caller may want to say about it.
+    pub notes: Vec<BoundaryNote>,
+    /// It closes round in both directions, a torus's way: a surface body all the same, until
+    /// Stitch makes it a solid. Its own record can't say so, since its shell has no open edge.
+    pub closed_both_ways: bool,
+}
+
 /// The kind of surface a face lies on, as a person modelling would name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {

@@ -283,7 +283,7 @@ pub fn boundary_side_seams(
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
-pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<crate::BoundaryMade<Body>> {
     let _ = which(OpKind::Loft);
     crate::held_kernel::only_solidcore(&curve_bodies(u, v), OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
