@@ -7959,10 +7959,14 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     };
     let pkg = if kinematic {
         warnings.extend(held.iter().map(|name| held_warning(name)));
-        solidcraft_io::sdf_robot(&jointed, &jointed.painted(&st), &options, &robot)?
+        let painted = jointed.painted(&st);
+        warnings.extend(face_colour_note("SDF", &painted, &options.bodies));
+        solidcraft_io::sdf_robot(&jointed, &painted, &options, &robot)?
     } else {
-        let world = solidcraft_doc::world_state(&s.doc, &st)?;
-        solidcraft_io::sdf_model(&s.doc, &st, &s.doc.painted(&world), &options)?
+        // The one link holds the bodies as placed, and `bodies` names them so.
+        let painted = s.doc.painted(&solidcraft_doc::world_state(&s.doc, &st)?);
+        warnings.extend(face_colour_note("SDF", &painted, &options.bodies));
+        solidcraft_io::sdf_model(&s.doc, &st, &painted, &options)?
     };
     warnings.extend(pkg.warnings);
     let dir = folder.to_string_lossy().to_string();
@@ -8223,6 +8227,27 @@ fn write_package(path: &str, meshes: &[(String, Vec<u8>)], main: &[u8]) -> Resul
     Ok(written)
 }
 
+/// What a robot export (`format`: URDF, MJCF or SDF) says of painted faces it leaves out: it
+/// writes no colours of single faces. `painted` is the model as the export takes it, `chosen` the
+/// bodies it writes (empty: all of them). One warning names the first three bodies.
+fn face_colour_note(format: &str, painted: &solidcraft_doc::ModelState, chosen: &[String]) -> Option<String> {
+    let byte = |c: [f32; 3]| c.map(|v| (v * 255.0).round());
+    let names: Vec<String> = painted
+        .bodies
+        .iter()
+        .filter(|b| chosen.is_empty() || chosen.contains(&b.name))
+        .filter(|b| b.body.paint().is_some_and(|p| p.faces.iter().any(|f| b.body.color().map(byte) != Some(byte(f.color)))))
+        .map(|b| format!("`{}`", b.name))
+        .collect();
+    let (first, rest) = names.split_at(names.len().min(3));
+    if first.is_empty() {
+        return None;
+    }
+    let what = if names.len() == 1 { "1 body".to_string() } else { format!("{} bodies", names.len()) };
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    Some(format!("{format} keeps no colours of single faces, so face colours are left out for {what}: {}{more}", first.join(", ")))
+}
+
 /// The warning for occurrence `name`, moved without the move captured, written where its joints
 /// place it ([`jointed_document`]).
 fn held_warning(name: &str) -> String {
@@ -8329,8 +8354,10 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if images {
         options.decals = urdf_decals(&doc, &st, &mut decal_warnings);
     }
-    let mut pkg = solidcraft_io::urdf(&doc, &doc.painted(&st), &stem, &options)?;
+    let painted = doc.painted(&st);
+    let mut pkg = solidcraft_io::urdf(&doc, &painted, &stem, &options)?;
     pkg.warnings.extend(decal_warnings);
+    pkg.warnings.extend(face_colour_note("URDF", &painted, &[]));
     pkg.warnings.extend(held.iter().map(|name| held_warning(name)));
     let dir = file.parent().unwrap_or(std::path::Path::new(""));
     let (folder, name_start) = match mesh_place(&options.mesh_prefix, dir) {
@@ -8393,7 +8420,9 @@ fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let st = s.model.state();
     let (doc, held) = jointed_document(s);
-    let mut pkg = solidcraft_io::mjcf_with(&doc, &doc.painted(&st), &stem, &options)?;
+    let painted = doc.painted(&st);
+    let mut pkg = solidcraft_io::mjcf_with(&doc, &painted, &stem, &options)?;
+    pkg.warnings.extend(face_colour_note("MJCF", &painted, &[]));
     pkg.warnings.extend(held.iter().map(|n| held_warning(n)));
     let written = write_package(path, &pkg.meshes, pkg.xml.as_bytes())?;
     let mut reply = json!({

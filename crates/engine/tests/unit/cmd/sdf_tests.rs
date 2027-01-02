@@ -457,3 +457,53 @@ fn an_sdf_model_exports_a_components_decal_on_every_occurrence() {
     assert_eq!((r["bodies"].as_u64(), r["decals"].as_u64()), (Some(2), Some(2)), "{r}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A robot export writes one colour for a body, so a face painted another colour is left out:
+/// URDF, MJCF and SDF each say so and name the body. Before, their warnings were empty.
+#[test]
+fn a_robot_export_says_when_face_colours_are_left_out() {
+    let d = temp("face-colours");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#0000ff"}));
+    let said = |s: &mut Session, format: &str, command: &str, to: &str| -> Vec<String> {
+        let reply = run(s, command, json!({"path": d.join(to).to_string_lossy()}));
+        let warnings = reply["warnings"].as_array().cloned().unwrap_or_default();
+        warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("face colours")).map(|w| w.replace(format, "X")).collect()
+    };
+    let exports = [("URDF", "file.export_urdf", "p.urdf"), ("MJCF", "file.export_mjcf", "p.xml"), ("SDF", "file.export_sdf", "Plate")];
+    for (format, command, to) in exports {
+        assert_eq!(said(&mut s, format, command, to), Vec::<String>::new(), "{format}: the body's colour is kept");
+    }
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 10]], "color": "#ff0000"}));
+    for (format, command, to) in exports {
+        let note = "X keeps no colours of single faces, so face colours are left out for 1 body: `Plate`";
+        assert_eq!(said(&mut s, format, command, to), [note], "{format}");
+    }
+    // A model of chosen bodies names none it does not write.
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Plain"}));
+    let reply = run(&mut s, "file.export_sdf", json!({"path": d.join("Plain").to_string_lossy(), "bodies": ["Plain"]}));
+    let warnings = reply["warnings"].to_string();
+    assert!(!warnings.contains("face colours"), "{warnings}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A model of one link names its bodies as they are placed: choosing a second placement of a
+/// painted part by that name still warns, under that name.
+#[test]
+fn an_sdf_model_of_a_chosen_placement_says_when_face_colours_are_left_out() {
+    let d = temp("face-colours-placed");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[20, 15, 10]], "color": "#ff0000"}));
+    let part = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate"]}));
+    let component = s.doc.occurrences.last().map(|o| o.component).unwrap_or_else(|| panic!("no occurrence: {part}"));
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}));
+    let placed = s.world_state().unwrap();
+    let second = placed.bodies.last().unwrap().name.clone();
+    assert_ne!(second, "Plate", "the second placement has a name of its own");
+    let reply = run(&mut s, "file.export_sdf", json!({"path": d.join("Placed").to_string_lossy(), "bodies": [second]}));
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("face colours are left out for 1 body"), "{second}: {warnings}");
+    let _ = std::fs::remove_dir_all(&d);
+}
