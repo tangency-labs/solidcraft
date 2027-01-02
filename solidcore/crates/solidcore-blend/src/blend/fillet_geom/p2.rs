@@ -5096,7 +5096,7 @@ impl FilletBrep {
             .ok_or_else(|| no_corner(OP))?;
 
         // get original Brep vertex (or the side edge's near end)
-        let cp_vertex = match near {
+        let cp_vertex = match near.or(self.fillet_vertex(v)?.side_edge_near) {
             Some(near) => Some(near),
             None => corners.corner(corner)?.filleted_vertex(),
         };

@@ -141,6 +141,7 @@ pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
+pub mod outline_shapes;
 pub mod outline_side;
 pub mod over_face;
 pub mod panel_drill;
