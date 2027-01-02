@@ -5,6 +5,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
+use super::inspect;
 use crate::Session;
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
@@ -119,7 +120,14 @@ fn a_study_carries_the_centre_of_mass_over_the_polygon() {
         {"point": [-50.0, -50.0, 0.0]}, {"point": [50.0, -50.0, 0.0]},
         {"point": [50.0, 50.0, 0.0]}, {"point": [-50.0, 50.0, 0.0]},
     ]);
-    let r = run(&mut s, "assembly.stability", json!({"contacts": contacts, "study": "Swing"}));
+    let params = json!({"contacts": contacts, "study": "Swing"});
+    let r = run(&mut s, "assembly.stability", params.clone());
+    let original = s.doc.clone();
+    let view = inspect(&s, &params, Some(10)).unwrap();
+    assert!(view.frame.is_some() && !view.incomplete);
+    assert!((view.report.margin_mm - num(&r["samples"][10]["margin_mm"])).abs() < 1e-6);
+    assert!(inspect(&s, &params, Some(11)).is_err());
+    assert!(std::sync::Arc::ptr_eq(&original, &s.doc));
     let samples = r["samples"].as_array().expect("a sample per step");
     assert_eq!(samples.len(), 11, "{}", r["samples"]);
     let first = &samples[0];
@@ -185,4 +193,32 @@ fn hostile_parameters_are_refused() {
     ] {
         assert!(s.execute("assembly.stability", &p).is_err(), "{p} should be refused");
     }
+}
+
+#[test]
+fn inspection_keeps_the_crossed_edge_without_inventing_a_tilt() {
+    let mut s = crate::session();
+    chassis(&mut s);
+    let plain = inspect(&s, &json!({"contacts": contacts()}), None).unwrap();
+    let params = json!({"contacts": contacts(), "payload": {"mass_kg": plain.report.mass_kg, "point": [240, 0, 40]}});
+    let view = inspect(&s, &params, None).unwrap();
+    assert!(!view.incomplete && !view.report.stable && view.report.tip.is_none());
+    assert!((view.report.margin_mm + 20.0).abs() < 1e-6);
+    assert_eq!(view.edge, Some([[100.0, -50.0], [100.0, 50.0]]));
+    let [x, y] = view.foot.unwrap();
+    assert!((x - 100.0).abs() < 1e-6 && y.abs() < 1e-6);
+}
+
+#[test]
+fn inspection_does_not_certify_a_line_or_assume_the_feet_are_level() {
+    let mut s = crate::session();
+    chassis(&mut s);
+    let mut p = json!({"contacts": [{"point": [-100, 0, 0]}, {"point": [100, 0, 0]}]});
+    let line = inspect(&s, &p, None).unwrap();
+    assert!(line.incomplete && line.report.tip.is_none());
+    p["contacts"] = contacts();
+    p["contacts"][2]["point"][2] = json!(4);
+    let uneven = inspect(&s, &p, None).unwrap();
+    assert!(uneven.incomplete && (uneven.ground - 1.0).abs() < 1e-6);
+    assert!(!uneven.report.warnings.is_empty());
 }

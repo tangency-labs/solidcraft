@@ -122,7 +122,7 @@ fn xyz(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-fn frame_of(m: &Mat) -> MassFrame {
+pub(super) fn frame_of(m: &Mat) -> MassFrame {
     let axis = |k: usize| {
         let v = Vec3::new(m[k][0], m[k][1], m[k][2]);
         let len = v.len();
