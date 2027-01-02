@@ -435,17 +435,44 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     shell_noted(b, open, thickness).map(|(made, _)| made)
 }
 
+/// What a refused shell does about thinner walls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThinnerWalls {
+    /// It tries some, each a whole shell, and its message names one that builds.
+    Tried,
+    /// It is refused at once, for a caller that shows nobody the message.
+    Left,
+}
+
 /// A shell's refusal, with the kernel's own where the shell itself was refused.
 type ShellRefusal = Box<(KernelError, Option<SmError>)>;
 
 /// [`crate::shell`] through SMLib, with what it made otherwise than asked.
 pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
+    shell_and_thinner(b, open, thickness, ThinnerWalls::Tried)
+}
+
+/// [`shell_noted`], a refusal of it with or without the thinner walls it tries for its message.
+/// With [`ThinnerWalls::Left`] bars whose open ends part ([`crate::bar_ends`], which shells longer ones
+/// so) are refused as they are too. Where it fails on a body read on a written cylinder off the one
+/// its face's form gives, it is tried once more on the found ones (`smlib_boolean::cylinders_found`,
+/// #38997).
+pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner: ThinnerWalls) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
+    crate::smlib_boolean::cylinders_found(
+        &[b],
+        || shell_noted_as_read(b, open, thickness, thinner),
+        |r| r.as_ref().err().is_none_or(crate::smlib_boolean::stopped),
+    )
+}
+
+/// [`shell_and_thinner`] with the body's cylinders read as this thread reads them.
+fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: ThinnerWalls) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     let (sb, order) = smlib_operand_ordered(b)?;
-    let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
+    let PickedFaces { input: open_faces, smlib: opened } = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
@@ -587,6 +614,7 @@ pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Bo
             // rigor, left or tried, so the evaluation neither keeps nor settles that refusal
             // whatever its kind.
             let error = match failure {
+                _ if thinner == ThinnerWalls::Left => first,
                 // A fold the kernel bounds (the smallest radius the face curves at on the
                 // wall's side) is refused at once with that bound, as a fillet names the
                 // largest radius that fits: trying thinner walls instead cost a whole shell
@@ -603,6 +631,11 @@ pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Bo
                 Some(f) if gap_left_open(&f).is_some() => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
+                    }
+                    // Two round bars whose open ends part inside the wall (#41434).
+                    if let Some((made, history)) = crate::bar_ends::shell(b, &open_faces, thickness)? {
+                        let history = with_offsets(&made, b, history, thickness);
+                        return Ok((made.with_checked_history(history, &record::counts(&[b])), solidcraft_kernel_api::ShellNotes::default()));
                     }
                     gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
                 }
@@ -780,8 +813,10 @@ fn flat_ends_refusal(thickness: f64, at: &[Vec3]) -> KernelError {
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
 fn shell_may_be_thinner(e: &SmError) -> bool {
-    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. })
-        || e.is_generic_kernel_failure()
+    matches!(
+        e,
+        SmError::WallFolds { .. } | SmError::NotSolid | SmError::ResultRefused(_) | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. }
+    ) || e.is_generic_kernel_failure()
 }
 
 /// The walls tried under a refused one of `thickness`: from just under the wall the kernel
@@ -926,16 +961,18 @@ fn not_settled(failure: &SmError) -> Option<Option<usize>> {
 fn shell_refusal_cause(failure: &SmError) -> String {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
     const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+    const FAULTY: &str = "the walls offset from this body come out with a faulty face or edge";
     let refusal = match failure {
         SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
         SmError::NotSolid => return NOT_SOLID.into(),
+        SmError::ResultRefused(_) => return FAULTY.into(),
         SmError::Refused(r) | SmError::RefusedWithDiagnostic { refusal: r, .. } => r,
         _ => return "the kernel cannot offset this body's faces into that wall".into(),
     };
     let mm = crate::blend::trimmed_mm;
     match refusal {
         Ops::NotSolid => NOT_SOLID.into(),
-        r if r.not_solid_test().is_some() => NOT_SOLID.into(),
+        r if r.not_solid_test().is_some() => FAULTY.into(),
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
             Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),
@@ -970,6 +1007,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 mm(*below)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
+            Why::CutsTakeHollow { .. } => "the walls around the part's holes and cuts leave no room for a hollow".into(),
             // the kernel's statement only in words: its own, never a cause read into it
             Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),
             why => format!("the kernel refuses the offset: {why}"),
@@ -979,13 +1017,13 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 }
 
 /// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
-/// crosses another, or because the faces beside it came to no solid: what it says also where the
-/// face goes past one of them.
+/// crosses another, because the faces beside it came to no solid, or because its new surface and a
+/// neighbour's meet nowhere near their edge (#41831): what it says also where the face goes past one
+/// of them.
 fn went_past(e: &SmError) -> bool {
-    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    use solidcore_ops::Error as Ops;
     let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
-    let Ops::OffsetRefused { why, .. } = refusal else { return false };
-    matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
+    matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface

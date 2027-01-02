@@ -80,20 +80,20 @@ impl Pass {
 /// The light of a view looking along `-view_dir`: a key light above and beside the eye, a fill
 /// from the eye and a highlight. Its directions are worked out once, not for every pixel.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Light {
+pub struct Light {
     view_dir: Vec3,
     key: Vec3,
     half: Vec3,
 }
 
 impl Light {
-    pub(crate) fn new(view_dir: Vec3) -> Self {
+    pub fn new(view_dir: Vec3) -> Self {
         let key = (view_dir * 0.8 + Vec3::new(-0.3, 0.2, 0.6)).normalized().unwrap_or(view_dir);
         let half = (key + view_dir).normalized().unwrap_or(view_dir);
         Self { view_dir, key, half }
     }
 
-    pub(crate) fn shade(&self, n: Vec3, base: [f64; 3]) -> [f64; 3] {
+    pub fn shade(&self, n: Vec3, base: [f64; 3]) -> [f64; 3] {
         let n = if n.dot(self.view_dir) < 0.0 { -n } else { n };
         let diff = n.dot(self.key).max(0.0);
         let fill = n.dot(self.view_dir).max(0.0);
@@ -202,7 +202,8 @@ fn render_over<const DRAW: bool>(
     let mut slope = if DRAW { vec![0f32; samples] } else { Vec::new() };
     let cap_tint = scene.cap.unwrap_or(SECTION_CAP).f();
     // The cut's colour at canvas pixel (`x`, `y`) of a body `base`, on plane `k`, with its part's
-    // hatch (`tint`, `turned`): the body's colour tinted toward the hatch colour, hatched at its
+    // hatch (`tint`, `turned`): the body's colour (not a painted face's: which far face the view
+    // ray meets changes with the view) tinted toward the hatch colour, hatched at its
     // plane's angle, a quarter turn round for a turned part (as the viewport draws it); a plain
     // cap is the body's own colour.
     let cap_color = |x: usize, y: usize, base: [f64; 3], k: usize, (tint, turned): ([f64; 3], bool)| -> [f64; 3] {
@@ -368,7 +369,7 @@ fn render_over<const DRAW: bool>(
                             }
                             if let Some(h) = hole.get_mut(i).filter(|h| inside && h.is_none_or(|(d, ..)| z < d)) {
                                 let cz = cut_at(at).and_then(|(cz, _)| cz).map_or(z, |cz| cz.min(z));
-                                *h = Some((z, base, span.by.unwrap_or(0), cz, (tint, turned)));
+                                *h = Some((z, body, span.by.unwrap_or(0), cz, (tint, turned)));
                                 if !DRAW && let Some(tile) = coverage.as_deref_mut() {
                                     tile.cut(i, mesh_index);
                                 }
@@ -417,7 +418,7 @@ fn render_over<const DRAW: bool>(
                             }
                             let n = (ns[0] * p0 + ns[1] * p1 + ns[2] * p2).normalized().unwrap_or(Vec3::Z);
                             if cut {
-                                c.put(x, y, cap_color(x, y, base, exit.map_or(0, |(_, k)| k), (tint, turned)), 1.0);
+                                c.put(x, y, cap_color(x, y, body, exit.map_or(0, |(_, k)| k), (tint, turned)), 1.0);
                                 continue;
                             }
                             let mut col = light.shade(n, base);
@@ -807,6 +808,7 @@ mod tests {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity: front_opacity,
             shown: 1.0,
             closed: true,
@@ -1124,6 +1126,28 @@ mod tests {
     fn cut_block(clip: Vec<(Vec3, f64)>) -> Scene {
         let body = SceneMesh::solid(Arc::new(block(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 20.0))), Rgb(150, 160, 175));
         Scene { meshes: vec![body], radius: 40.0, clip, ..Default::default() }
+    }
+
+    /// #37734: the cut face is its body's colour, whatever the faces seen through it are painted.
+    /// The block spans x −20..20, z 0..20, cut at z = 10. From the cut's centre (0, 0, 10) the
+    /// view ray runs away from an eye at (±1, 0, 0.25): after 20 mm along x it is at
+    /// z = 10 − 20 · 0.25 = 5, so it leaves through the wall at x = ∓20, painted red on one side
+    /// and blue on the other. The painted block's cut is the unpainted block's, hatched or plain.
+    #[test]
+    fn a_cut_face_takes_its_bodys_colour_not_a_painted_faces() {
+        for side in [1.0, -1.0] {
+            let cam = Camera { distance: 120.0, fov: 0.0, ..Default::default() }.looking_from(Vec3::new(side, 0.0, 0.25));
+            for plain_cap in [true, false] {
+                let mut scene = cut_block(vec![(Vec3::Z, 10.0)]);
+                scene.plain_cap = plain_cap;
+                let centre = Vec3::new(0.0, 0.0, 10.0);
+                let unpainted = pixel_at(&render(&scene, &cam, 160, 160), &cam, centre);
+                // `block`'s face 0 is the wall at the low x, face 1 the wall at the high x.
+                scene.meshes[0].face_colors = vec![(0, Rgb(227, 61, 50), None), (1, Rgb(25, 99, 220), None)];
+                let painted = pixel_at(&render(&scene, &cam, 160, 160), &cam, centre);
+                assert_eq!(painted, unpainted, "side {side}, plain {plain_cap}");
+            }
+        }
     }
 
     #[test]

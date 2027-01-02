@@ -828,7 +828,6 @@ fn state() -> FilletExecutive<Handle> {
         passed_end_rim: false,
         keep_edges: true,
         rolled_past_a_rim: false,
-        split_ends_at_notches: false,
         tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
         ride_edges: false,
@@ -1877,6 +1876,38 @@ fn a_geometric_limit_does_not_require_a_working_radius() {
     assert_eq!(executive.fit_open_limit(), Some(0.5));
 }
 
+/// #36093 review: a blend is past a bound only when its own size, of the bound's kind, is over it
+/// by more than its edge's tolerance; a blend with no size of that kind is past none. The round
+/// of the review (1.792 where its rails stay on their faces up to 2.24) is within its bound.
+#[test]
+fn a_blend_is_past_a_bound_only_by_its_own_size() {
+    let fit = |offsets: Option<[f64; 2]>, chord: Option<f64>| SolverFit {
+        edge: Handle(10),
+        fit_margin: 0.01,
+        tolerance: 1e-5,
+        offsets,
+        chord,
+    };
+    let round = fit(Some([-1.792, 1.792]), None);
+    assert!(!round.is_past(2.24, FitKind::Radius));
+    assert!(!round.is_past(1.792, FitKind::Radius), "at its bound");
+    assert!(round.is_past(1.79, FitKind::Radius));
+    assert!(!round.is_past(1.0, FitKind::Chord), "a round has no chord");
+    // two offsets that differ are sized by a factor on both, their own size being 1
+    let chamfer = fit(Some([3.0, 1.0]), None);
+    assert!(chamfer.is_past(0.9, FitKind::Scale));
+    assert!(!chamfer.is_past(1.0, FitKind::Scale) && !chamfer.is_past(1.2, FitKind::Scale));
+    // within the tolerance of the larger offset, 1e-5 of 3
+    assert!(!chamfer.is_past(1.0 - 3e-6, FitKind::Scale));
+    let by_chord = fit(Some([2.0, 2.0]), Some(1.5));
+    assert!(by_chord.is_past(1.4, FitKind::Chord) && !by_chord.is_past(1.5, FitKind::Chord));
+    assert!(!fit(None, None).is_past(0.1, FitKind::Radius), "no offsets");
+    assert!(
+        !fit(None, None).is_past(0.1, FitKind::Scale),
+        "no offsets for a factor to scale"
+    );
+}
+
 /// Scripted `BrepCreationAccess` for `choose_cliff_overflow` corner-leaves-face checks.
 struct CliffCornerAccess {
     /// Solver -> `(edge, radius, fit_margin, overflows)`.
@@ -2140,6 +2171,7 @@ impl BrepCreationAccess<Handle> for CliffCornerAccess {
                 fit_margin: margin,
                 tolerance: margin / 1000.0,
                 offsets: Some([radius, radius]),
+                chord: None,
             }))
     }
     fn creation_corner_leaves_face(

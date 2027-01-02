@@ -258,7 +258,9 @@ impl PlaneCut {
 /// them to stand further than `dip` (mm) off it.
 #[must_use]
 pub fn flat_rows(radius: f64, long: f64, dip: f64) -> usize {
-    (long / (8.0 * radius * dip).sqrt()).ceil().max(1.0) as usize
+    // half a chord squared is `dip (2 radius - dip)`
+    let across = dip * (2.0 * radius - dip).max(radius);
+    (0.5 * long / across.sqrt()).ceil().max(1.0) as usize
 }
 
 #[cfg(test)]
@@ -323,5 +325,7 @@ mod tests {
     fn rows_keep_within_their_dip() {
         assert_eq!(flat_rows(50.0, 5.0, 0.01), 3);
         assert_eq!(flat_rows(5000.0, 5.0, 0.01), 1);
+        // 200 - sqrt(200^2 - 2^2) is 0.01000025: one row of 4 is just too long
+        assert_eq!(flat_rows(200.0, 4.0, 0.01), 2);
     }
 }

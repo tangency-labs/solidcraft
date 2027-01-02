@@ -1564,7 +1564,9 @@ fn precomputed_vertex(
 
 /// A rolled cap crosses the common seam of its old and new supports. For a planar
 /// end and a straight seam the crossing is a line/plane event, including a crossing
-/// in the interior of the seam (there need not be a target vertex there).
+/// in the interior of the seam (there need not be a target vertex there). Any other seam
+/// (#17221: the circle where a round post runs into the round of its top edge) crosses the
+/// end's plane where the exact curve does.
 fn rolled_cap_split(
     k: &Kernel,
     target: &mut Brep,
@@ -1607,6 +1609,10 @@ fn rolled_cap_split(
     )?;
     let at = target.vertex(vertex)?.point;
     let mut nearest: Option<(Point3, f64)> = None;
+    // The nearest crossing of a bent seam: a circle crosses the plane again on its far side. It
+    // runs across the cap, not along it, so the cap is split there whichever surfaces it parts,
+    // two bands of one cylinder too.
+    let mut bent: Option<(Point3, f64)> = None;
     for seam in crate::topology::face::p4::edges(target, old, None, false, None)? {
         if !edge::faces(target, seam, None)?.contains(&rolled) {
             continue;
@@ -1625,6 +1631,16 @@ fn rolled_cap_split(
             continue;
         };
         let Some((origin, direction)) = curve.is_line(k, 3, tol)? else {
+            let run = edge::interval(target, seam)?;
+            for t in
+                crate::intersect::api_intersectors::curve_plane_parameters(k, curve, &run, p, n)?
+            {
+                let point = curve.evaluate_point(k, t)?;
+                let distance = point.distance(at);
+                if distance > tol && bent.is_none_or(|(_, d)| distance < d) {
+                    bent = Some((point, distance));
+                }
+            }
             continue;
         };
         let denominator = n.dot(direction);
@@ -1641,7 +1657,7 @@ fn rolled_cap_split(
         // Split only if the old cap vertex is genuinely off the new support.
         // In particular, two patches of the same cylinder need no split, even
         // when the vertex is outside the new patch's angular trim interval.
-        if crate::blend::fillet_tangent_rollover::prismatic_support_contains_point(
+        if crate::blend::fillet_tangent_rollover::support_contains_point(
             k, target, rolled, point, direction, at,
         )? != Some(false)
         {
@@ -1656,6 +1672,13 @@ fn rolled_cap_split(
         let distance = point.distance(at);
         if distance > tol && nearest.is_none_or(|(_, d)| distance < d) {
             nearest = Some((point, distance));
+        }
+    }
+    if let Some((point, distance)) = bent {
+        if nearest.is_none_or(|(_, d)| distance < d)
+            && !cap_boundary_vertex_exists(target, rolled, end_face, point, tol)?
+        {
+            nearest = bent;
         }
     }
     Ok(nearest.map(|(point, _)| (point, old, rolled)))
@@ -1732,7 +1755,10 @@ fn split_rolled_cap(
 /// along N's line from S to the vertex ([`SeamEnd`] with the vertex as its seam point, F1 as
 /// its wall). S is where the round's surface meets that line: the ball's section through
 /// it, solved along the filleted edge ([`edge_section`]), with S on the section's arc between
-/// its contacts. Constant radius only; `None` wherever the geometry is not this one (the
+/// its contacts. N may also be curved, where F0 and F1 are planes, cylinders, cones, spheres or
+/// tori (two round walls crossing in a mitre): it runs on past the vertex as those surfaces'
+/// intersection ([`NotchLine`]), and the cap is split along that. A variable round's S is on
+/// the envelope of its balls. `None` wherever the geometry is not this one (the
 /// caller's picks then decide, as before). A concave round (#41234) ends the same way where N
 /// continued runs along the filleted edge, so the round crosses it within the edge's run: both
 /// end faces run on under the material it adds. Where N leaves in the vertex's normal section
@@ -1750,13 +1776,18 @@ fn notch_split(
     sides: [EdgeuseId; 2],
     tol: f64,
 ) -> Result<Option<(SeamEnd, FaceId, EdgeId)>> {
-    let SolverObject::ConstantRadius(cr) = solver else {
-        return Ok(None);
-    };
-    let linear = cr.solver.fillet_surface_generator().map(
+    let linear = solver.base().fillet_surface_generator().map(
         crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
     ) == Some(crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType::Linear);
-    let (a, b) = (cr.fillet_radius(0)?, cr.fillet_radius(1)?);
+    let variable = matches!(solver, SolverObject::VariableRadius(_));
+    let (a, b) = match &*solver {
+        SolverObject::ConstantRadius(cr) => (cr.fillet_radius(0)?, cr.fillet_radius(1)?),
+        SolverObject::VariableRadius(vr) if !linear => {
+            let r = variable_radius_at_vertex(target, filleted, vr, vertex)?;
+            (r, r)
+        }
+        _ => return Ok(None),
+    };
     let r = a.max(b);
     if (!linear && a.to_bits() != b.to_bits())
         || !(a > tol && b > tol && a.is_finite() && b.is_finite() && tol > 0.0)
@@ -1800,9 +1831,6 @@ fn notch_split(
         edge::curve(target, notch)?.map(Curve::kind),
         Some(CurveKind::Line(_))
     );
-    if !straight {
-        return Ok(None);
-    }
     let far = if edge::start_vertex(target, notch)? == Some(vertex) {
         edge::end_vertex(target, notch)?
     } else {
@@ -1812,9 +1840,24 @@ fn notch_split(
         return Ok(None);
     };
     let at = target.vertex(vertex)?.point;
-    let Ok(out) = (at - target.vertex(far)?.point).unitize() else {
+    let line = if straight {
+        (at - target.vertex(far)?.point)
+            .unitize()
+            .ok()
+            .map(|out| NotchLine {
+                at,
+                out,
+                walls: None,
+            })
+    } else {
+        NotchLine::curved(k, target, [f0, f1], notch, vertex, 4.0 * r, tol)?
+    };
+    let Some(line) = line else {
         return Ok(None);
     };
+    let out = line.out;
+    // whether N continued crosses the round past the edge's end at the vertex, not along it
+    let beyond = tangent_leaving(k, target, ef, vertex)?.is_some_and(|into| out.dot(into) < 0.0);
     // A concave blend's End, a round's or a chamfer's (#41791), keeps its cap on one face,
     // extended, unless N continued advances into the filleted edge's run: under an overhang it
     // does not (#3330)
@@ -1843,7 +1886,11 @@ fn notch_split(
     let Some(curve) = edge::curve(target, ef)?.cloned() else {
         return Ok(None);
     };
-    let ops: &mut dyn FilletSolverOps = cr.as_mut();
+    let ops: &mut dyn FilletSolverOps = match solver {
+        SolverObject::ConstantRadius(cr) => cr.as_mut(),
+        SolverObject::VariableRadius(vr) => vr.as_mut(),
+        _ => return Ok(None),
+    };
     let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
         return Ok(None);
     };
@@ -1872,7 +1919,12 @@ fn notch_split(
         let c = s0.surface.surface.evaluate_point(k, uv0)?;
         let p0 = s0.surface.base_surface().evaluate_point(k, uv0)?;
         let p1 = s1.surface.base_surface().evaluate_point(k, uv1)?;
-        let ball = (c.distance(p0) - a).abs() <= tol && (c.distance(p1) - b).abs() <= tol;
+        // (a variable round's ball there has its own radius)
+        let ball = if variable {
+            (c.distance(p0) - c.distance(p1)).abs() <= tol
+        } else {
+            (c.distance(p0) - a).abs() <= tol && (c.distance(p1) - b).abs() <= tol
+        };
         Ok(ball.then_some([c, p0, p1]))
     };
     // the start: u where N's line meets the cross-section (ball or chord) at the vertex
@@ -1910,9 +1962,8 @@ fn notch_split(
     };
     // F(t, u): N's point at u past the vertex in the section's plane at t, on the circle (round)
     // or on the chord between p0 and p1 (chamfer)
-    let residual = |[c, p0, p1]: [Point3; 3], u: f64| -> Option<[f64; 2]> {
+    let residual = |[c, p0, p1]: [Point3; 3], q: Point3| -> Option<[f64; 2]> {
         let m = (p0 - c).cross(p1 - c).unitize().ok()?;
-        let q = at + out * u;
         if linear {
             let chord_n = m.cross(p1 - p0).unitize().ok()?;
             Some([(q - p0).dot(m), (q - p0).dot(chord_n)])
@@ -1920,18 +1971,65 @@ fn notch_split(
             Some([(q - c).dot(m), q.distance(c) - r])
         }
     };
+    let scale = interval.max() - interval.min();
+    // a variable round is the envelope of its balls |q - c(t)| = r(t): q is on the ball at t and
+    // on the plane (q - c) . c' + r r' = 0, where the ball leaves its neighbours (c' and r' by
+    // central differences, exact between planes for a law linear along the edge)
+    let step = scale * 1e-4;
     let mut residual_at = |t: f64, u: f64| -> Result<Option<[f64; 2]>> {
-        Ok(section_at(t)?.and_then(|ball| residual(ball, u)))
+        let Some(q) = line.point(k, u)? else {
+            return Ok(None);
+        };
+        let Some(ball) = section_at(t)? else {
+            return Ok(None);
+        };
+        if !variable {
+            return Ok(residual(ball, q));
+        }
+        // (both samples on t's own side of the edge's end at the vertex, across which the rate
+        // may jump: past it the law runs on by its own rule)
+        let (mut lo, mut hi) = (t - step, t + step);
+        if t_v == interval.max() {
+            if beyond {
+                lo = lo.max(t_v);
+            } else {
+                hi = hi.min(t_v);
+            }
+        } else if beyond {
+            hi = hi.min(t_v);
+        } else {
+            lo = lo.max(t_v);
+        }
+        let (Some([c0, p0, _]), Some([c1, p1, _])) = (section_at(lo)?, section_at(hi)?) else {
+            return Ok(None);
+        };
+        let [c, p, _] = ball;
+        let rate = c1 - c0;
+        let length = rate.length();
+        if hi <= lo || length <= EFF_ZERO {
+            return Ok(None);
+        }
+        let rr = c.distance(p);
+        Ok(Some([
+            ((q - c).dot(rate) + rr * (c1.distance(p1) - c0.distance(p0))) / length,
+            q.distance(c) - rr,
+        ]))
     };
     let mut t = t_v;
-    let scale = interval.max() - interval.min();
     let (dt, du) = (scale.abs().max(r) * 1e-7, r * 1e-7);
     let mut converged = false;
     for _ in 0..30 {
         let Some(f) = residual_at(t, u)? else {
             return Ok(None);
         };
-        if f[0].abs() <= 1e-13 * r && f[1].abs() <= 1e-13 * r {
+        // (a curved notch's points and a variable round's rates are solved to rounding of the
+        // part's coordinates, not of the radius)
+        let small = if variable || line.walls.is_some() {
+            1e-3 * tol
+        } else {
+            1e-13 * r
+        };
+        if f[0].abs() <= small && f[1].abs() <= small {
             converged = true;
             break;
         }
@@ -1955,7 +2053,9 @@ fn notch_split(
     let Some([c, p0, p1]) = section_at(t)? else {
         return Ok(None);
     };
-    let split = at + out * u;
+    let Some(split) = line.point(k, u)? else {
+        return Ok(None);
+    };
     // past the vertex, within the section's reach, strictly between the contacts: at a contact
     // N's line runs on the blend's own face (a rib's slope meeting a block's front, the
     // Roll-over's notch), which is no crossing of two end faces
@@ -1971,10 +2071,15 @@ fn notch_split(
     } else {
         let (a0, a1, q) = (p0 - c, p1 - c, split - c);
         let n = a0.cross(a1);
-        a0.cross(q).dot(n) > 0.0
-            && q.cross(a1).dot(n) > 0.0
-            && split.distance(p0) > tol
-            && split.distance(p1) > tol
+        // (N on the blend's own face only touches the round, at the contact: an error `e` of the
+        // centre or of the solve moves S along the arc by sqrt(2 r e), microns for 1e-12. So S is
+        // told from the contact by its height over the face's tangent plane there, which that
+        // error does not magnify, and not by its distance from the contact)
+        let clear = |contact: Point3, arm: Vec3| -> bool {
+            arm.unitize()
+                .is_ok_and(|up| (contact - split).dot(up) > tol)
+        };
+        a0.cross(q).dot(n) > 0.0 && q.cross(a1).dot(n) > 0.0 && clear(p0, a0) && clear(p1, a1)
     };
     let reach = if linear {
         4.0 * r.max(p0.distance(p1))
@@ -2001,6 +2106,123 @@ fn notch_split(
         f0,
         e0,
     )))
+}
+
+/// The notch edge N of [`notch_split`] run on past its vertex.
+struct NotchLine {
+    /// The vertex.
+    at: Point3,
+    /// The unit direction N leaves the part in there.
+    out: Vec3,
+    /// The two end faces' surfaces continued, where N is not straight.
+    walls: Option<[Surface; 2]>,
+}
+
+impl NotchLine {
+    /// N curved, on the two `faces` continued as far as `reach` from the vertex. `None` where a
+    /// surface does not continue exactly, or the two touch at the vertex.
+    fn curved(
+        k: &Kernel,
+        target: &Brep,
+        faces: [FaceId; 2],
+        notch: EdgeId,
+        vertex: VertexId,
+        reach: f64,
+        tol: f64,
+    ) -> Result<Option<Self>> {
+        let at = target.vertex(vertex)?.point;
+        let Some(out) =
+            tangent_leaving(k, target, notch, vertex)?.and_then(|away| (-away).unitize().ok())
+        else {
+            return Ok(None);
+        };
+        let mut corners = vec![at];
+        for i in 0..8_u8 {
+            let side = |bit: u8| if i & bit == 0 { -reach } else { reach };
+            corners.push(at + Vec3::new(side(1), side(2), side(4)));
+        }
+        let mut walls = Vec::with_capacity(2);
+        for f in faces {
+            let plane = target
+                .face(f)?
+                .surface
+                .as_ref()
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+            let continued = continued_surface(k, target, f, &corners, tol)?;
+            if !(continued.exact || plane) {
+                return Ok(None);
+            }
+            walls.push(continued.surface);
+        }
+        let Ok(walls) = <[Surface; 2]>::try_from(walls) else {
+            return Ok(None);
+        };
+        let line = Self {
+            at,
+            out,
+            walls: Some(walls),
+        };
+        // (on both surfaces at the vertex, and crossing there)
+        Ok(line
+            .point(k, 0.0)?
+            .is_some_and(|p| p.distance(at) <= tol)
+            .then_some(line))
+    }
+
+    /// N's point at the height `u` past the vertex along `out`: on a curved N, Newton from the
+    /// tangent on the two surfaces' tangent planes at the point's feet. `None` where it does not
+    /// converge.
+    fn point(&self, k: &Kernel, u: f64) -> Result<Option<Point3>> {
+        let mut p = self.at + self.out * u;
+        let Some(walls) = &self.walls else {
+            return Ok(Some(p));
+        };
+        let size = p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
+        for _ in 0..30 {
+            let mut planes = [(Vec3::ZERO, 0.0); 2];
+            for (plane, wall) in planes.iter_mut().zip(walls) {
+                let drop = wall.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    p,
+                    &wall.natural_uv_domain_with_nurb(k)?,
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                )?;
+                if !drop.success {
+                    return Ok(None);
+                }
+                let foot = wall.evaluate_point(k, drop.result_uv)?;
+                let Ok(n) = wall
+                    .evaluate_normal(
+                        k,
+                        drop.result_uv,
+                        crate::nurbs::knots::Side::Left,
+                        crate::nurbs::knots::Side::Left,
+                    )?
+                    .unitize()
+                else {
+                    return Ok(None);
+                };
+                *plane = (n, (foot - p).dot(n));
+            }
+            let [(n0, d0), (n1, d1)] = planes;
+            let d2 = u - (p - self.at).dot(self.out);
+            let across = n0.cross(n1);
+            let det = across.dot(self.out);
+            if det.abs() <= 1e-6 {
+                return Ok(None);
+            }
+            let step =
+                (n1.cross(self.out) * d0 + self.out.cross(n0) * d1 + across * d2) * (1.0 / det);
+            p += step;
+            if step.length() <= 1e-12 * size {
+                return Ok(Some(p));
+            }
+            if !step.length().is_finite() {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The live objects of the end of `SmFilletNx1Corner::MakeCornerTopology`.
@@ -2567,8 +2789,8 @@ impl FilletCorner {
         };
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
-        // A concave End's one-face cap builds there too, over a notch in the other side's wall
-        // (#41234, #41791), so it is split at once, not only on the second try.
+        // A one-face cap often builds there too, over a notch in the other side's wall (#41234,
+        // #41791) or running one rail on past its own end face, so the End is split at once.
         let split_end = seam.is_none()
             && mixed
             && end_face.is_none()
@@ -2577,11 +2799,7 @@ impl FilletCorner {
             && !tangent_side.contains(&true)
             && !seam_side.contains(&true)
             && !same.contains(&true)
-            && turned_back.iter().all(Option::is_none)
-            && (self.split_at_notch || {
-                let edge = edge_of(target, filleted)?;
-                crate::blend::fillet_solver::p5::is_concave_edge(k, target, edge)?
-            });
+            && turned_back.iter().all(Option::is_none);
         let seam = match seam {
             Some(se) => Some(se),
             None if split_end => {
@@ -2649,7 +2867,8 @@ impl FilletCorner {
         let start = self.vertices.first().copied();
         let end = self.vertices.get(1).copied();
         // Not upstream (SolidCraft #15509): neither end face ends both rails, since they meet on
-        // a ridge that runs on into the blend: the rib and the cap are on both (`ridge`)
+        // a ridge or in a valley that runs on into the blend: the rib and the cap are on both
+        // (`ridge`)
         let ridge = if seam.is_none()
             && end_face.is_none()
             && total == 4

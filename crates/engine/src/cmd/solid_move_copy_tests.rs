@@ -1092,6 +1092,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
         if welded {
             s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
                 id: 900,
+                tests: Vec::new(),
                 number: 1,
                 label: None,
                 settings,
@@ -1099,6 +1100,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
                 symbol_place: None,
                 suppressed: false,
                 symbol_deleted: false,
+                review: None,
             });
         }
         let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
@@ -1135,6 +1137,7 @@ fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
         settings.picks.insert("line".into(), vec![pick(a), pick(b)]);
         s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
             id: 900,
+            tests: Vec::new(),
             number: 1,
             label: None,
             settings,
@@ -1142,6 +1145,7 @@ fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
         });
     };
     let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;
@@ -1295,4 +1299,27 @@ fn a_turn_given_no_origin_stays_about_where_its_lost_edge_was() {
     assert!(same_box(nub(&s), turned), "{:?} vs {turned:?}", nub(&s));
     let warning = move1_notes(&s).1.expect("the move says its edge was not found");
     assert!(warning.contains("the edge this turn was picked on was not found"), "{warning}");
+}
+
+/// A Move that gives no `translate`, `angle` or `matrix` (`from` and `to` are not parameters) was
+/// accepted and moved nothing without a word. It is still accepted, and says so.
+#[test]
+fn a_move_that_gives_no_movement_says_nothing_moved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    for p in [json!({"bodies": ["B"], "from": [0, 0, 0], "to": [50, 0, 0]}), json!({"bodies": ["B"], "axis": [0, 0, 1]})] {
+        let reply = run(&mut s, "solid.move", p.clone());
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("nothing moved: the call gives no `translate`, `angle` or `matrix`"), "{p}: {reply}");
+    }
+    for p in [
+        json!({"bodies": ["B"], "translate": [5, 0, 0]}),
+        json!({"bodies": ["B"], "translate": [0, 0, 0]}),
+        json!({"bodies": ["B"], "angle": "90 deg"}),
+        json!({"bodies": ["B"], "matrix": [[1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, 0]]}),
+        json!({"bodies": ["B"], "copy": true}),
+    ] {
+        let reply = run(&mut s, "solid.move", p.clone());
+        assert!(!reply["warning"].as_str().unwrap_or_default().contains("nothing moved"), "{p}: {reply}");
+    }
 }

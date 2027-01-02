@@ -596,6 +596,21 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &mut app.preferences.live_panel_drag_preview,
                 "live_panel_drag_preview",
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            layout_check(
+                ui,
+                tr!(app, "prefs.panel_window_title_bar"),
+                tr!(app, "prefs.panel_window_title_bar_help"),
+                &mut app.preferences.panel_window_title_bar,
+                "panel_window_title_bar",
+            );
+            layout_check(
+                ui,
+                tr!(app, "prefs.drawing_dimension_card"),
+                tr!(app, "prefs.drawing_dimension_card_help"),
+                &mut app.preferences.drawing_dimension_card,
+                "drawing_dimension_card",
+            );
             layout_check(
                 ui,
                 tr!(app, "prefs.history_in_browser"),
