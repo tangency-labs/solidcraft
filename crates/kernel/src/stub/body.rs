@@ -485,6 +485,12 @@ impl Body {
         unanswered("Body::nearest_face", None)
     }
 
+    /// [`Body::nearest_face`] for each of `points`: none (counted) in the stub build.
+    #[must_use]
+    pub fn nearest_face_each(&self, points: &[Vec3]) -> Vec<Option<(f64, usize)>> {
+        unanswered("Body::nearest_face_each", vec![None; points.len()])
+    }
+
     /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
     /// build, as the solidcore build's where none is answered.
     #[must_use]

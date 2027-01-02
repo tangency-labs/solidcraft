@@ -945,8 +945,19 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
 
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
-    let (d, f) = nearest_face(b, p)?;
+    let (d, f) = nearest_face(b, p, None)?;
     (d <= pick_tolerance(b)).then_some(f)
+}
+
+/// [`face_index_at`] for each of `points`, in order, asked of the kernel together: for a command
+/// that is given many picks on one body.
+pub fn face_indices_at(b: &crate::ModelBody, points: &[Vec3]) -> Vec<Option<usize>> {
+    if b.body.is_mesh() {
+        return points.iter().map(|p| face_index_at(b, *p)).collect();
+    }
+    let reach = pick_tolerance(b);
+    let exact = b.body.nearest_face_each(points);
+    points.iter().zip(exact).map(|(p, exact)| nearest_face(b, *p, Some(exact)).filter(|(d, _)| *d <= reach).map(|(_, f)| f)).collect()
 }
 
 /// The one face of `b` a pick names where it must name exactly one (a face edited in place):
@@ -1025,8 +1036,9 @@ thread_local! {
 /// The face of `b` nearest `p` and how far it is, however far. A click's point lies on a display
 /// triangle, inside a convex wall by the triangle's sag, so the exact far side of a thin wall can
 /// be nearer it or even hold it: the triangle under the point comes first and names its face, at
-/// no less than the body's tolerance. Any other point names the nearest exact face.
-pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
+/// no less than the body's tolerance. Any other point names the nearest exact face: `exact` where
+/// the kernel was asked already (for many points together), else asked here.
+pub fn nearest_face(b: &crate::ModelBody, p: Vec3, exact: Option<Option<(f64, usize)>>) -> Option<(f64, usize)> {
     let on_triangles = || {
         let m = b.mesh();
         let mut best: Option<(f64, usize)> = None;
@@ -1042,7 +1054,7 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
     if b.body.is_mesh() {
         return on_triangles();
     }
-    let exact = b.body.nearest_face(p);
+    let exact = exact.unwrap_or_else(|| b.body.nearest_face(p));
     let tolerance = b.body.tolerance();
     // No triangle lies as far off its face as a pick may, so a point further off is no click.
     if exact.is_some_and(|(d, _)| d > pick_tolerance(b)) {

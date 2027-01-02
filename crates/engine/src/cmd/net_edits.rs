@@ -134,7 +134,7 @@ pub(crate) fn face_near<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::Mod
     use solidcraft_doc::appearance::{faces_within, nearest_face, pick_tolerance};
     let near: Vec<(f64, &solidcraft_doc::ModelBody)> = bodies
         .filter_map(|b| {
-            let (d, _) = nearest_face(b, at)?;
+            let (d, _) = nearest_face(b, at, None)?;
             (d <= 2.0 * pick_tolerance(b)).then_some((d, b))
         })
         .collect();
@@ -223,7 +223,7 @@ fn no_face_near<'a>(cmd: &str, bodies: impl Iterator<Item = &'a solidcraft_doc::
     use solidcraft_doc::appearance::{nearest_face, pick_tolerance};
     let mesh = bodies
         .filter(|b| b.body.is_mesh())
-        .filter_map(|b| nearest_face(b, at).filter(|(d, _)| *d <= pick_tolerance(b)).map(|(d, _)| (d, b)))
+        .filter_map(|b| nearest_face(b, at, None).filter(|(d, _)| *d <= pick_tolerance(b)).map(|(d, _)| (d, b)))
         .min_by(|x, y| x.0.total_cmp(&y.0));
     let of = body.map_or_else(|| "a shown body".to_owned(), |name| format!("`{name}`"));
     match mesh {

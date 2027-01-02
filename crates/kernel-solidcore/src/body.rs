@@ -3140,6 +3140,12 @@ impl Body {
         self.nearest_faces(&[p], Some(self.full_reach())).ok()?.first().copied().flatten()
     }
 
+    /// [`Body::nearest_face`] for each of `points`, in order: the same face and distance as asked
+    /// one by one, the kernel asked for all of them together.
+    pub fn nearest_face_each(&self, points: &[Vec3]) -> Vec<Option<(f64, usize)>> {
+        self.nearest_faces(points, Some(self.full_reach())).unwrap_or_else(|_| vec![None; points.len()])
+    }
+
     /// [`Body::nearest_face`]'s distance for each of `points`, the kernel asked for all of them
     /// together (a call per point was most of a pipe groove's read). Infinite where none is
     /// answered: a mesh or empty body, or a point the kernel can't measure.

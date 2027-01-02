@@ -5470,6 +5470,54 @@ fn nearest_face_at_a_growing_reach_is_the_nearest_of_every_face() {
     }
 }
 
+/// #44782: the nearest faces of many points asked together are, to the bit, those asked one by one:
+/// on, near and off the faces, an edge and a corner, inside a hole and between two walls 0.4
+/// apart; on a drilled block as made, turned, and cut again. A mesh body has no exact face.
+#[test]
+fn nearest_faces_together_are_those_asked_one_by_one() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(33.0, 21.0, 7.0)).unwrap();
+    let slot = box_solid(Vec3::new(20.4, -1.0, -1.0), Vec3::new(32.6, 15.0, 8.0)).unwrap();
+    let mut drilled = boolean(&block, &slot, BoolOp::Cut).unwrap().unwrap();
+    for x in [4.0, 10.0, 16.0] {
+        let hole = cylinder(Vec3::new(x, 9.0, -2.0), Vec3::Z, 1.75, 11.0).unwrap();
+        drilled = boolean(&drilled, &hole, BoolOp::Cut).unwrap().unwrap();
+    }
+    let turn = |b: &Body| crate::transform(b, Vec3::new(12.0, -5.0, 40.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0), 0.7).unwrap();
+    let cut = |b: &Body| {
+        let step = box_solid(Vec3::new(-1.0, -1.0, 5.0), Vec3::new(2.0, 30.0, 9.0)).unwrap();
+        boolean(b, &step, BoolOp::Cut).unwrap().unwrap()
+    };
+    let points = [
+        Vec3::new(5.75, 9.0, 3.0),
+        Vec3::new(10.0, 10.75, 5.0),
+        Vec3::new(16.0, 9.0, 3.5),
+        Vec3::new(7.0, 3.0, 7.0),
+        Vec3::new(7.0, 3.0, 7.2),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(33.0, 18.0, 7.0),
+        Vec3::new(32.8, 5.0, 3.0),
+        Vec3::new(1.0, 5.0, 6.8),
+        Vec3::new(400.0, 9.0, 3.0),
+    ];
+    // (the turned block is asked where it is, near its own faces, by its faces' inner points)
+    let turned = turn(&drilled);
+    let mut near_turned: Vec<Vec3> = (0..turned.face_count()).filter_map(|f| turned.point_inside_face(f).ok()).collect();
+    near_turned.extend(near_turned.clone().into_iter().map(|p| p + Vec3::new(0.3, -0.2, 0.1)));
+    let stepped = cut(&drilled);
+    for (body, points) in [(&drilled, &points[..]), (&turned, &near_turned[..]), (&stepped, &points[..])] {
+        let bits = |near: Option<(f64, usize)>| near.map(|(d, f)| (d.to_bits(), f));
+        let alone: Vec<_> = points.iter().map(|p| bits(body.nearest_face(*p))).collect();
+        assert!(alone.iter().all(Option::is_some));
+        assert_eq!(body.nearest_face_each(points).into_iter().map(bits).collect::<Vec<_>>(), alone);
+    }
+    // One point the kernel refuses leaves the others their answers.
+    let mixed = [points[0], Vec3::new(f64::NAN, 0.0, 0.0), points[3]];
+    assert_eq!(drilled.nearest_face_each(&mixed), [drilled.nearest_face(mixed[0]), None, drilled.nearest_face(mixed[2])]);
+    assert!(drilled.nearest_face_each(&[]).is_empty());
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert_eq!(mesh.nearest_face_each(&points[..2]), [None, None]);
+}
+
 /// #39268: the faces within reach of many points at once: on one face, on an edge, on a corner,
 /// in the bore's opening (within the top's box, on no face), off the body, and at a longer reach.
 #[test]
