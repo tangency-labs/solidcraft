@@ -150,6 +150,7 @@ use crate::session::{
 use crate::tangent::Chain;
 use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable, UncertifiedWhy};
 
+mod apart_joined;
 mod apex_cone;
 mod attempt_features;
 mod ball_filled;
@@ -8045,6 +8046,17 @@ fn blend_routes(
         // on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.rounds_without_strips", || {
             strip_under_round::rounds_without_strips(body, asked, options)
+        })? {
+            return Ok(made);
+        }
+        // (not upstream, #42849) concave rounds on runs of edges apart from each other whose ends
+        // cross at an opening between the runs, an event of the geometry
+        // ([`apart_joined::rounds_crossing_at_an_opening`]: the kernel's decision). The executives
+        // lay each end out on the edges the body has, so neither round can end on the other: each
+        // run is rounded alone and the bodies are united, and nothing else is tried; on any other
+        // edges it does not apply and the blend goes on as before
+        if let Some(made) = crate::attempts::run_opt("ops.blend.ends_crossing", || {
+            apart_joined::rounds_crossing_at_an_opening(body, asked, options)
         })? {
             return Ok(made);
         }
