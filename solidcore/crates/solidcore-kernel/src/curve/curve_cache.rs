@@ -757,22 +757,7 @@ impl<O: Copy + PartialEq> CurveCache<O> {
 
         // 1. build a Bezier span for each unique-knot span
         let beziers = {
-            let nurb = match self.curve.kind() {
-                CurveKind::BSpline(b) => b.gw_nurb(),
-                CurveKind::Hyperbola(h) => h.base().gw_nurb(),
-                CurveKind::Ellipse(e) => e.base().gw_nurb(),
-                CurveKind::Parabola(p) => p.base().gw_nurb(),
-                CurveKind::Line(l) => l.base().gw_nurb(),
-                CurveKind::Hermite(_)
-                | CurveKind::Conic(_)
-                | CurveKind::Projected(_)
-                | CurveKind::Iso(_)
-                | CurveKind::Offset(_)
-                | CurveKind::CrvInVolume(_)
-                | CurveKind::CrvOnSurf(_)
-                | CurveKind::TangentField(_)
-                | CurveKind::Composite(_) => None,
-            };
+            let nurb = self.curve.b_spline_base().and_then(BSplineCurve::gw_nurb);
             create_bezier_segment_block(k, nurb, &self.curve)?
         };
 

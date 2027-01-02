@@ -158,7 +158,6 @@ use crate::geom::tree::{
 };
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
-use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BoundingBoxRequest, BoundingBoxes, SurfParamType,
 };
@@ -272,29 +271,10 @@ pub fn copy_as_bspline(curve: &Curve) -> Result<Curve> {
     if let CurveKind::Line(l) = curve.kind() {
         return Ok(Curve::from(l.base_with_nurb()?.into_owned()));
     }
-    bspline_curve_of(curve)
+    curve
+        .b_spline_base()
         .map(|b| Curve::from(b.clone()))
         .ok_or_else(|| SolidError::surface(OP_COPY, SurfaceFailure::CurveNotBSplineKind))
-}
-
-/// `SM_CAST_PTR(SmBSplineCurve, curve)`: the B-spline (base) of the B-spline kinds.
-const fn bspline_curve_of(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(b) => Some(b),
-        CurveKind::Hyperbola(h) => Some(h.base()),
-        CurveKind::Ellipse(e) => Some(e.base()),
-        CurveKind::Parabola(p) => Some(p.base()),
-        CurveKind::Line(l) => Some(l.base()),
-        CurveKind::Hermite(_)
-        | CurveKind::Conic(_)
-        | CurveKind::Projected(_)
-        | CurveKind::Iso(_)
-        | CurveKind::Offset(_)
-        | CurveKind::CrvInVolume(_)
-        | CurveKind::CrvOnSurf(_)
-        | CurveKind::TangentField(_)
-        | CurveKind::Composite(_) => None,
-    }
 }
 
 /// `SmSurface::CreateIsoParametricCurve(ctx, param, iso, tol, curve, domain)`, the
@@ -1530,7 +1510,7 @@ impl AltSrfCache {
             };
             let mut list = Vec::with_capacity(cached.len());
             for c in cached {
-                let Some(bsc) = bspline_curve_of(c) else {
+                let Some(bsc) = c.b_spline_base() else {
                     return (
                         out,
                         Err(SolidError::surface(
@@ -4830,7 +4810,7 @@ mod tests {
             (SurfParamType::V, domain.max().y),
         ];
         let curve_data = |curve: &Curve| {
-            let spline = bspline_curve_of(curve).unwrap();
+            let spline = curve.b_spline_base().unwrap();
             (
                 spline.control_points().unwrap().to_vec(),
                 spline.knots(None).unwrap(),

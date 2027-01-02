@@ -167,7 +167,7 @@ crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	curve::hermite_cu
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	curve::tangent_field	5
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	intersect::surface_drop_lib::p3	1
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	query::continuity	1
-crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	query::seam_bound	4
+crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	query::seam_bound	2
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	surface::surface::p1	4
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	surface::surface::p2	2
 crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	surface::surface::p4	1

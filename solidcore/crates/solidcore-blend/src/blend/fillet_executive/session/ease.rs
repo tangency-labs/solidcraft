@@ -37,7 +37,7 @@ use crate::blend::blend_setback::{ease_surface_of, interval_in, uv_at, EaseRamp}
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletVertexType, SurfaceHandle};
 use crate::blend::fillet_section::section::{GnFaces, GnSectionFsg};
 use crate::blend::fillet_solver::p1::{FilletSolverOps, FilletSurfaceGeneratorType};
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, EaseGeometry, EaseInput, EaseStop};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
@@ -102,19 +102,6 @@ const SOLVER_EDGES: &str = "a round solver lacks an edge use, or its edge use an
 /// Why a curve's evaluation gives its point and first derivative.
 const EVALUATED: &str = "the filleted edge's curve evaluated with one derivative gives no \
      point or tangent: a curve's evaluation returns its point and each derivative asked for";
-
-/// The B-spline part of a curve (`SM_CAST_PTR(SmBSplineCurve, ..)`): the kinds derived from
-/// `SmBSplineCurve`; `NULL` (`None`) for the others.
-fn bspline_curve(curve: &Curve) -> Option<&BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c),
-        CurveKind::Line(c) => Some(c.base()),
-        CurveKind::Ellipse(c) => Some(c.base()),
-        CurveKind::Hyperbola(c) => Some(c.base()),
-        CurveKind::Parabola(c) => Some(c.base()),
-        _ => None,
-    }
-}
 
 /// `FindParameterAtArcLength` under `SER` (`SM_ERR_NOT_CONVERGING` is an error), with the
 /// edge's tolerance as the curve owner's.
@@ -407,7 +394,8 @@ impl SessionObjects<'_> {
                 let rail = edge::curve(self.pseudo.brep(), rail_edge)?
                     .ok_or_else(|| missing(EaseInput::EdgeCurve))?
                     .clone();
-                let rail_bspline = bspline_curve(&rail)
+                let rail_bspline = rail
+                    .b_spline_base()
                     .ok_or_else(|| not_bspline(EaseGeometry::RailCurve))?
                     .clone();
                 // the face the rail rolls on (the solver's surface r is its offset)
@@ -421,7 +409,8 @@ impl SessionObjects<'_> {
                 // round, whose rails are lines) the rail dropped onto it, over the rail's
                 // own parameter
                 let uv = if let Some(curve) = self.pseudo.original_uv_curve(rail_edge)? {
-                    bspline_curve(curve)
+                    curve
+                        .b_spline_base()
                         .ok_or_else(|| not_bspline(EaseGeometry::TracedUvCurve))?
                         .clone()
                 } else {
@@ -440,7 +429,8 @@ impl SessionObjects<'_> {
                     let [first] = uv_curves.as_slice() else {
                         return Err(stop(EaseStop::RailNotOneUvCurve));
                     };
-                    bspline_curve(first)
+                    first
+                        .b_spline_base()
                         .ok_or_else(|| not_bspline(EaseGeometry::DroppedUvCurve))?
                         .clone()
                 };

@@ -1338,14 +1338,7 @@ impl Curve {
             // when LocalPoint solver failed to find a solution - try GlobalPoint Solver
             if !found {
                 // Note that borrowed NURBS are on the stack and can not do global operations.
-                let borrowed = match self.kind() {
-                    CurveKind::BSpline(c) => Some(c.is_nurb_borrowed()),
-                    CurveKind::Hyperbola(c) => Some(c.base().is_nurb_borrowed()),
-                    CurveKind::Ellipse(c) => Some(c.base().is_nurb_borrowed()),
-                    CurveKind::Parabola(c) => Some(c.base().is_nurb_borrowed()),
-                    CurveKind::Line(c) => Some(c.base.is_nurb_borrowed()),
-                    _ => None,
-                };
+                let borrowed = self.b_spline_base().map(BSplineCurve::is_nurb_borrowed);
                 if borrowed == Some(false) {
                     // look for ThisCurve nearest Point to sOtherCurvePoint using GlobalPoint solution
                     let opts = GlobalPointSolveOptions {
