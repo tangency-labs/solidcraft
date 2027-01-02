@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/cut-hole-clips-rod-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a small round rod on a block, just clipped by a slanted hole, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |

@@ -784,10 +784,24 @@ pub enum SearchRowPaint {
 /// Optional custom row painter for a searchable dropdown (for example, rendering font names in
 /// their own typeface). Invoked only for rows inside or near the scroll viewport.
 pub trait SearchRowPainter {
+    /// Does `query`, in lower case, find `option` by something other than its label (for example,
+    /// a font's name in another language)?
+    fn also_found(&self, _option: &SearchOption<'_>, _query: &str) -> bool {
+        false
+    }
+    /// Is `option` the one in use, where its label can't tell: two options may be shown by one
+    /// name. None: the one whose label is the text the closed control shows.
+    fn is_current(&self, _option: &SearchOption<'_>) -> Option<bool> {
+        None
+    }
     /// Called once per frame while the popup is open, before visible rows paint.
     fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
     /// Paint `option` inside `rect` using `ink`.
     fn paint_row(&mut self, ui: &mut Ui, rect: egui::Rect, option: &SearchOption<'_>, ink: egui::Color32) -> SearchRowPaint;
+    /// The heading `option` is under: shown above the first listed option of each run of one heading.
+    fn heading(&self, _option: &SearchOption<'_>) -> Option<&str> {
+        None
+    }
     /// Hint that an off-screen row just outside the viewport may scroll into view soon.
     fn prefetch(&mut self, _option: &SearchOption<'_>) {}
     /// Called once per frame after visible and overscan rows have been visited.
@@ -904,6 +918,16 @@ struct SearchMenu<'a> {
     painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
+/// Does `query`, in lower case, find `option` in a search list?
+fn search_finds(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, query: &str) -> bool {
+    option.label.to_lowercase().contains(query) || painter.is_some_and(|painter| painter.also_found(option, query))
+}
+
+/// Is `option` the one in use in a search list whose closed control shows `current`?
+fn is_current_option(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, current: &str) -> bool {
+    painter.and_then(|painter| painter.is_current(option)).unwrap_or(option.label == current)
+}
+
 fn searchable_dropdown_with(
     ui: &mut Ui,
     id: &str,
@@ -929,7 +953,7 @@ fn searchable_dropdown_with(
     let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("search_keyboard");
     if fit_contents {
         let query = filter.to_lowercase();
-        let layout = (options.iter().filter(|option| option.label.to_lowercase().contains(&query)).count(), pending.is_some());
+        let layout = (options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).count(), pending.is_some());
         let changed = ui.data_mut(|data| {
             let previous = data.get_temp::<(usize, bool)>(state.with("layout"));
             data.insert_temp(state.with("layout"), layout);
@@ -1014,9 +1038,9 @@ fn searchable_dropdown_with(
             return;
         }
         let query = filter.to_lowercase();
-        let visible: Vec<_> = options.iter().filter(|o| o.label.to_lowercase().contains(&query)).collect();
+        let visible: Vec<_> = options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).collect();
         let cursor_id = state.with("cursor");
-        let initial = if query.is_empty() { visible.iter().position(|option| option.label == current) } else { None };
+        let initial = if query.is_empty() { visible.iter().position(|option| is_current_option(painter.as_deref(), option, current)) } else { None };
         // Only deliberate arrow navigation is stored. Until then, discovery can add the
         // current value and update its automatic highlight without leaving a stale cursor.
         let mut cursor = initial;
@@ -1055,14 +1079,27 @@ fn searchable_dropdown_with(
             let spacing = ui.spacing().item_spacing.y;
             let stride = item_h + spacing;
             let trailing_pending = !fit_contents && pending.is_some();
-            let total_rows = visible.len() + usize::from(trailing_pending);
+            // The rows as listed: an option's place in `visible`, or the heading above the next one.
+            let mut lines: Vec<Result<usize, String>> = Vec::with_capacity(visible.len());
+            let mut under: Option<String> = None;
+            for (index, option) in visible.iter().enumerate() {
+                let heading = row_painter.heading(option).map(str::to_owned);
+                if heading != under
+                    && let Some(text) = &heading
+                {
+                    lines.push(Err(text.clone()));
+                }
+                under = heading;
+                lines.push(Ok(index));
+            }
+            let total_rows = lines.len() + usize::from(trailing_pending);
             let total_height = if total_rows == 0 { 0.0 } else { (total_rows as f32 * stride - spacing).max(0.0) };
             scroll_area.show_viewport(ui, |ui, viewport| {
                 let list_width = dimension(ui.available_width().max(popup_min_width));
                 ui.set_min_size(vec2(list_width, total_height));
                 let origin = ui.max_rect().min;
                 if (up || down)
-                    && let Some(cursor_idx) = cursor
+                    && let Some(cursor_idx) = cursor.and_then(|cursor| lines.iter().position(|line| *line == Ok(cursor)))
                 {
                     let cursor_rect =
                         egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + cursor_idx as f32 * stride), vec2(list_width, item_h));
@@ -1070,16 +1107,25 @@ fn searchable_dropdown_with(
                 }
                 let first = if stride > 0.0 { (viewport.min.y / stride).floor().max(0.0) as usize } else { 0 };
                 let last = if stride > 0.0 { ((viewport.max.y / stride).ceil().max(0.0) as usize + 1).min(total_rows) } else { total_rows };
-                let visible_end = last.min(visible.len());
+                let visible_end = last.min(lines.len());
                 let visible_start = first.min(visible_end);
                 let text_pad = ui.spacing().button_padding.x;
                 let text_width = (list_width - 2.0 * text_pad).max(0.0);
                 row_painter.begin(ui, vec2(text_width, item_h));
                 let button_font = egui::TextStyle::Button.resolve(ui.style());
-                for index in visible_start..visible_end {
+                for at in visible_start..visible_end {
+                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + at as f32 * stride), vec2(list_width, item_h));
+                    let index = match lines.get(at) {
+                        Some(Ok(index)) => *index,
+                        Some(Err(heading)) => {
+                            let rect = row_rect.shrink2(vec2(text_pad, 0.0));
+                            paint_text(ui, rect, heading, egui::FontId::proportional(t.font_small), t.form_dim, false);
+                            continue;
+                        }
+                        None => continue,
+                    };
                     let Some(option) = visible.get(index) else { continue };
-                    let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
-                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let selected = cursor.map_or_else(|| is_current_option(Some(&*row_painter), option, current), |cursor| cursor == index);
                     let row_id = ui.make_persistent_id(("search_row", index, option.value));
                     let response = ui.interact(row_rect, row_id, egui::Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));
@@ -1111,19 +1157,19 @@ fn searchable_dropdown_with(
                 }
                 const OVERSCAN: usize = 4;
                 let pre_start = visible_start.saturating_sub(OVERSCAN);
-                let post_end = (visible_end + OVERSCAN).min(visible.len());
+                let post_end = (visible_end + OVERSCAN).min(lines.len());
                 for index in (pre_start..visible_start).chain(visible_end..post_end) {
-                    if let Some(option) = visible.get(index) {
+                    if let Some(option) = lines.get(index).and_then(|line| line.as_ref().ok()).and_then(|index| visible.get(*index)) {
                         row_painter.prefetch(option);
                     }
                 }
                 row_painter.end(ui.ctx());
                 if trailing_pending
                     && let Some(pending) = pending
-                    && (first..last).contains(&visible.len())
+                    && (first..last).contains(&lines.len())
                 {
                     let pending_rect =
-                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + visible.len() as f32 * stride), vec2(list_width, item_h));
+                        egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + lines.len() as f32 * stride), vec2(list_width, item_h));
                     paint_text(ui, pending_rect, pending, egui::TextStyle::Body.resolve(ui.style()), t.form_dim, false);
                 }
             });
@@ -1731,6 +1777,7 @@ fn editor_with(
     if completion {
         super::note_numeric_edit(ui, &response, Some(value), edited, completed);
         super::note_value_focus(ui.ctx(), &response);
+        super::note_typed_expression(&response, value);
     }
     if completed {
         response.mark_changed();
@@ -1745,13 +1792,71 @@ fn dropdown_arrow(ui: &Ui, rect: egui::Rect, _visuals: &egui::style::WidgetVisua
 
 /// Native dropdown with kit arrow and scenario option handles. Tokens: `text_dim; scope control/font tokens`.
 pub fn dropdown(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, false)
+    dropdown_indexed(ui, id, selected, options, false, "")
 }
 
 /// Close after keyboard or accessibility selection, return focus to the trigger, and keep
 /// the Enter that picked the option from submitting the enclosing form.
 pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, true)
+    dropdown_indexed(ui, id, selected, options, true, "")
+}
+
+/// [`dropdown_with_keyboard_close`] whose box takes a typed value too: a double click, F2 or Enter turns it into an editor,
+/// Enter or leaving it takes the text, Escape leaves the value as it was. A typed option selects that option; any other text
+/// goes to `value` and `selected` goes past the options, where `value` is what the box shows. Also returns whether Escape
+/// was used up here. Tokens: `same as dropdown and field`.
+pub fn dropdown_typed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], value: &mut String, expression: bool) -> (Response, bool) {
+    let trigger = ui.make_persistent_id(egui::IdSalt::new(id));
+    let typing = trigger.with("typing");
+    let field = typing.with("field");
+    if let Some(mut draft) = ui.data(|data| data.get_temp::<String>(typing)) {
+        let mut response = buffered_field(ui, field, &mut draft, expression);
+        if response.has_focus() {
+            ui.data_mut(|data| data.insert_temp(typing, draft));
+            return (response, false);
+        }
+        ui.data_mut(|data| data.remove::<String>(typing));
+        ui.ctx().request_repaint();
+        // (the row went out of sight while typed in: that text belongs to no value any more)
+        if !response.lost_focus() {
+            return (response, false);
+        }
+        let escaped = ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        let text = draft.trim();
+        if escaped {
+            ui.memory_mut(|memory| memory.request_focus(trigger));
+        } else if !text.is_empty() {
+            let named = |option: &&str| option.eq_ignore_ascii_case(text) || solidcraft_ui_text::tr_label(option).eq_ignore_ascii_case(text);
+            *selected = options.iter().position(named).unwrap_or(options.len());
+            if *selected == options.len() {
+                *value = text.to_owned();
+            }
+            response.mark_changed();
+        }
+        return (response, escaped);
+    }
+    let shown = options.get(*selected).map_or(value.as_str(), |option| solidcraft_ui_text::tr_label(option)).to_owned();
+    // (before the list is drawn, which opens on Enter)
+    let ready = ui.is_enabled() && ui.memory(|memory| memory.has_focus(trigger)) && !egui::ComboBox::is_open(ui.ctx(), trigger);
+    let keyed = ready
+        && ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2) || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let response = dropdown_indexed(ui, id, selected, options, true, value);
+    if keyed || (ui.is_enabled() && response.double_clicked()) {
+        use egui::text::{CCursor, CCursorRange};
+        // (the first of the two clicks opened the list)
+        egui::Popup::close_id(ui.ctx(), trigger.with("popup"));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(shown.chars().count()))));
+        state.store(ui.ctx(), field);
+        ui.data_mut(|data| data.insert_temp(typing, shown));
+        ui.memory_mut(|memory| memory.request_focus(field));
+        ui.ctx().request_repaint();
+    }
+    (response, false)
 }
 
 /// In a card that grows ([`super::Panel::grow_label`]), record the width this dropdown needs to
@@ -1780,9 +1885,10 @@ fn note_choice_width<'a>(ui: &Ui, options: impl Iterator<Item = &'a str>, lead: 
     });
 }
 
-fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
+/// `other` is shown while `selected` is past the options.
+fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool, other: &str) -> Response {
     let before = *selected;
-    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or(other);
     let row = label(ui).to_string();
     let mut restore_focus = false;
     let mut trigger = dropdown_menu(ui, id, text, |ui| {
@@ -2867,10 +2973,10 @@ impl Default for Slider {
     }
 }
 
-/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
-/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
-/// `"100%"` for `1.0`).
-fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+/// The static display suffix a slider's formatter appends (such as `"×"`, `"pt"` or `"°"`), and
+/// how many times the value the number before it is: 100 for a value shown in percent (`"100%"`
+/// for `1.0`), else 1. `None` when the formatter has no suffix or scales the number otherwise.
+fn format_suffix(format: fn(f64) -> String) -> Option<(f64, String)> {
     let split = |v: f64| -> Option<(f64, String)> {
         let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
         let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
@@ -2880,15 +2986,25 @@ fn format_suffix(format: fn(f64) -> String) -> Option<String> {
     };
     let (n1, s1) = split(1.0)?;
     let (n2, s2) = split(2.0)?;
-    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+    let shown_as = |scale: f64| (n1 - scale).abs() < 1e-6 && (n2 - 2.0 * scale).abs() < 1e-6;
+    let scale = if shown_as(1.0) {
+        1.0
+    } else if s1 == "%" && shown_as(100.0) {
+        100.0
+    } else {
+        return None;
+    };
+    (!s1.is_empty() && s1 == s2).then_some((scale, s1))
 }
 
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
-/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
-fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
+/// ignored, "−" is a minus, and a display suffix (such as `"×"` or `"pt"`) is stripped. A value
+/// shown in percent is typed in percent, with or without the `%`: `150` is 1.5.
+fn typed_number(text: &str, suffix: Option<&(f64, String)>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
-    trimmed.parse().ok()
+    let trimmed = suffix.and_then(|(_, s)| text.strip_suffix(s.as_str())).unwrap_or(&text);
+    let typed: f64 = trimmed.parse().ok()?;
+    Some(typed / suffix.map_or(1.0, |(scale, _)| *scale))
 }
 
 /// Whether `event` changes the text of a focused editor.
@@ -2985,7 +3101,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                         }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
-                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    let mut parsed = typed_number(text, suffix.as_ref())?;
                     // Quantize to the stored representation (clamping, step grid, integer and `T`)
                     // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
                     // back on the next frame instead of clobbering typed text mid-edit on `f32`
@@ -3545,6 +3661,7 @@ pub fn canvas_value_field(ui: &mut Ui, id: egui::Id, value: &mut String, keep_ta
     super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
     t.input_bevel(ui, &response);
     super::note_value_focus(ui.ctx(), &response);
+    super::note_typed_expression(&response, value);
     let pass = ui.ctx().cumulative_pass_nr();
     let field = (response.id, value.chars().count());
     ui.ctx().data_mut(|data| {

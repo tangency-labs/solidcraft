@@ -112,14 +112,14 @@ use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
-use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
+use super::view::{MAX_BODY_BYTES, ResolvedView};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::annotations::LeaderEnd;
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{
-    AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, dimension_unit_mark, format_value,
-    unit_scale,
+    self, AlternateLengthText, AlternatePlacement, AlternateUnit, NumberFormat, Shown, alternate_length, decimal_text, dimension_unit_mark,
+    format_value, unit_scale,
 };
 use crate::expr;
 use crate::format::MAX_REAL;
@@ -138,8 +138,8 @@ pub use crate::model_ref::{
     AngleArm, AxisLine, BodyPoint, Candidate, CentrePoint, CrossingPoint, EdgeCrossing, EdgeEnd, Extreme, IntersectionPoint, LineIntersection,
     ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
-use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
-use crate::naming::{face_name_exact, face_names};
+use crate::name_lookup::{BodyEdges, EdgeMatch, edges_between_named_faces, face_has_name, faces_with_stem};
+use crate::naming::{face_name_exact, face_names, strip_piece};
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, MAX_NAME_LEN, Rounds};
 use crate::{
     DocError, Document, MAX_PLACEMENT_DEPTH, Mat, Model, ModelBody, ModelState, Result, apply_point, apply_vector, ids, map_plane, mat_inverse,
@@ -173,6 +173,28 @@ fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, conv
     }
 }
 
+/// A length this short, in model millimetres, is none: two places in line that the model's arithmetic
+/// or an imported file's tolerance leaves a hair apart. It reads as many zeros as it is asked for.
+const NO_LENGTH_MM: f64 = 1e-4;
+
+/// How many decimals a length of `mm` reads with in `units` when it is asked for `decimals`: as many,
+/// unless it would read 0 there. Then as many as show its first significant digit, up to `most`, as a
+/// hole callout does: 4 mm in metres at 2 reads `0.004`, never `0.00` (#43636).
+fn places_shown(mm: f64, units: &str, decimals: u8, most: u8) -> u8 {
+    let (scale, unit) = unit_scale(units);
+    let reads_zero = || format_value(mm, expr::Kind::Length, unit, decimals, &NumberFormat::default()).is_ok_and(|shown| shown.value == 0.0);
+    if mm.abs() <= NO_LENGTH_MM || !reads_zero() {
+        return decimals;
+    }
+    display_units::first_digit_decimals(mm * scale, decimals, most).unwrap_or(decimals)
+}
+
+/// The decimals beside which the tolerance of a length of `mm` is written: its own as shown
+/// ([`places_shown`]), or `decimals` where it is written as a fraction.
+fn nominal_places(mm: f64, units: &str, decimals: u8, format: LengthFormat) -> u8 {
+    if fraction_shown_mm(mm, units, format).is_some() { decimals } else { places_shown(mm, units, decimals, MAX_DECIMALS) }
+}
+
 /// Fractional inches when the drawing asks for them, or a decimal in the resolved units.
 /// Where a length of `mm` reads on paper when `format` writes it as fractional inches in `units`,
 /// in model millimetres: the fraction [`length_in_format`] shows, read back. `None` when it is
@@ -189,7 +211,8 @@ fn fraction_shown_mm(mm: f64, units: &str, format: LengthFormat) -> Option<f64> 
 fn length_shown_mm(mm: f64, units: &str, decimals: u8, format: LengthFormat, number: &NumberFormat) -> f64 {
     fraction_shown_mm(mm, units, format).unwrap_or_else(|| {
         let (scale, unit) = unit_scale(units);
-        format_value(mm, expr::Kind::Length, unit, decimals, number).map_or(mm, |shown| shown.value / scale)
+        let places = places_shown(mm, units, decimals, MAX_DECIMALS);
+        format_value(mm, expr::Kind::Length, unit, places, number).map_or(mm, |shown| shown.value / scale)
     })
 }
 
@@ -207,7 +230,6 @@ fn limits_shown_mm(
     // The tolerance's own numbers are always decimals, in the default style.
     let shown = |mm: f64, places: u8| length_shown_mm(mm, units, places, LengthFormat::Decimal, &NumberFormat::default());
     let scale = unit_scale(units).0;
-    let places = |numbers| tolerance_places(d.decimals, numbers, scale);
     // Every number shown has few decimals, so a sum of two has too: what the arithmetic adds past them goes,
     // or a limit near zero would keep the rounding of the larger numbers it is worked out from.
     let sum = |mm: f64| {
@@ -216,13 +238,14 @@ fn limits_shown_mm(
     };
     match tolerance? {
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let (nominal, places) = (length_shown_mm(value, units, d.decimals, format, number), places([*plus, *minus]));
+            let nominal = length_shown_mm(value, units, d.decimals, format, number);
+            let places = tolerance_places(nominal_places(value, units, d.decimals, format), [*plus, *minus], scale);
             // One printed after a ± is the upper one.
             let minus = if is_symmetric(*plus, *minus) { plus } else { minus };
             Some((sum(nominal - shown(*minus, places)), sum(nominal + shown(*plus, places))))
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let places = places([*upper, *lower]);
+            let places = tolerance_places(d.decimals, [*upper, *lower], scale);
             Some((shown(*lower, places), shown(*upper, places)))
         }
         DimensionTolerance::Fit { .. } => None,
@@ -254,7 +277,7 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat, nu
     {
         return text;
     }
-    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, value, number)
+    rounded_as_asked(mm, expr::Kind::Length, unit, places_shown(mm, units, decimals, MAX_DECIMALS), value, number)
 }
 
 /// What a drawing that shows its units ([`Drawing::show_units`]) writes after a length in `units` and
@@ -273,8 +296,9 @@ fn unit_after(drawing: &Drawing, units: &str, format: LengthFormat) -> String {
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
-/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that reads
-/// zero at those decimals reads `0`, never `-0`: an ordinate a hair before its origin is at it.
+/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that would
+/// read zero at those decimals takes the ones that show its first digit; one of nothing, or a hair
+/// before its origin, reads `0`, never `-0`.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
@@ -438,7 +462,7 @@ pub struct Dimension {
     /// which side.
     pub offset_mm: f64,
     pub text: TextPlace,
-    /// 0 to [`MAX_DECIMALS`].
+    /// 0 to [`MAX_DECIMALS`]. A length that would read 0 shows more: its first significant digit's.
     pub decimals: u8,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +516,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its extension lines start beside the round of a rounded corner, as before #44296, not past it:
+    /// set only on a dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_beside_round: bool,
 }
 
 impl Dimension {
@@ -517,13 +545,17 @@ pub enum SecondUnit {
 
 /// A length's second value in `alternate`'s unit (#22084), converted from the unrounded `mm` with
 /// the drawing's number rules: none in the first unit itself, or for a value no unit can write. A
-/// length before its origin that reads as zero is at it, as the first value is.
+/// small length takes the decimals that show its first digit, and one before its origin that reads
+/// as zero is at it, as the first value does.
 fn second_value(mm: f64, units: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Option<AlternateLengthText> {
     let scale = |unit: &str| expr::unit_info(unit).map(|(_, scale)| scale);
     if scale(units).is_some_and(|first| Some(first) == scale(&alternate.unit)) {
         return None;
     }
-    let at = |mm: f64| alternate_length(mm, units, alternate, number).ok();
+    let at = |mm: f64| {
+        let decimals = places_shown(mm, &alternate.unit, alternate.decimals, display_units::MAX_DECIMALS);
+        alternate_length(mm, units, &AlternateUnit { decimals, ..alternate.clone() }, number).ok()
+    };
     let shown = at(mm)?;
     if mm < 0.0 && at(-mm).zip(at(0.0)).is_some_and(|(away, zero)| away.number.text == zero.number.text) {
         return at(0.0);
@@ -1211,7 +1243,7 @@ impl Drawing {
             }
         }
         if let Some(body) = d.kind.flat_body() {
-            let flat_of_it = self.view(d.view).is_some_and(|view| matches!(&view.kind, ViewKind::Flat { body: of, .. } if of == body));
+            let flat_of_it = self.flat_body_of(d.view) == Some(body);
             require(flat_of_it, || format!("it measures the flat of `{body}`, so it is on a flat pattern view of that body"))?;
         }
         let off_paper = || format!("its offset and its text's place are at most {MAX_SIDE_MM} mm on paper");
@@ -1653,15 +1685,15 @@ impl Document {
 
     /// The straight edge `pick` names, found as [`Document::edge_reference`] finds it: its two ends in
     /// the design's frame, exactly, from the body's record (a line's two vertices), never from its
-    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't a
-    /// line is refused.
+    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't
+    /// straight, whatever curve the body keeps it as, is refused.
     pub fn edge_line(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<[Vec3; 2]> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+        if !is_straight(b, edge) {
             return Err(not_straight());
         }
         self.placed_ends(b, edge, path)?.ok_or_else(not_straight)
@@ -2027,14 +2059,110 @@ impl Document {
     /// `path`, or empty when it is the placement body `b` has without one (its component's first
     /// occurrence, through its parents' first ones), so that both ways to name it are one.
     fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
-        let mut component = self.model_body_component(b);
+        if self.in_own_place(self.model_body_component(b), path, 0) { Vec::new() } else { path.to_vec() }
+    }
+
+    /// Whether the placement `path` has the bodies of `component` where they are in component `within`
+    /// without a path: through `component`'s first occurrence and its parents' first ones, up to
+    /// `within`, wherever that is placed itself.
+    fn in_own_place(&self, mut component: u64, path: &[u64], within: u64) -> bool {
         for id in path.iter().rev() {
+            if component == within {
+                return true;
+            }
             match self.occurrence_of(component) {
                 Some(first) if first.id == *id => component = first.parent,
-                _ => return path.to_vec(),
+                _ => return false,
             }
         }
-        if component == 0 { Vec::new() } else { path.to_vec() }
+        component == within
+    }
+
+    /// Whether `part`, found for a reference that component `saved_in` saved without a placement, is
+    /// the face or edge `asked` (#36555). What is saved in a part is on each placement of it. What an
+    /// assembly saves for a part it places is on that place alone, wherever the assembly is placed.
+    pub fn is_part_at(&self, model: &Model, part: &ReferencePart, saved_in: u64, asked: &ReferencePart) -> bool {
+        let state = model.state();
+        (part.body, part.edge, part.index) == (asked.body, asked.edge, asked.index)
+            && (asked.path.is_empty()
+                || state.bodies.get(asked.body).is_some_and(|b| self.in_own_place(self.model_body_component(b), &asked.path, saved_in)))
+    }
+
+    /// Whether what component `saved_in` saved without a placement, on a body of component `owner`, is
+    /// at the placement `path` (#36555): [`Document::is_part_at`]'s rule, for a face or an edge the model
+    /// doesn't have any more. With the feature that made the body deleted no `owner` is known, and the
+    /// component that `path` places is taken for it. False for a path that is no placement now.
+    pub fn is_saved_at(&self, owner: Option<u64>, saved_in: u64, path: &[u64]) -> bool {
+        let Some(last) = path.last() else { return true };
+        let placed = self.occurrences.iter().find(|o| o.id == *last).map(|o| o.component);
+        self.placement_frame(path).is_ok()
+            && placed.is_some_and(|component| owner.is_none_or(|owner| owner == component) && self.in_own_place(component, path, saved_in))
+    }
+
+    /// Every face or edge `reference` finds on `model` (#36555): the one [`Document::reference_shape`]
+    /// gives, or each piece of a face or an edge that later features cut. Only a name without a number
+    /// has pieces, since a numbered one is one piece of several. Empty when nothing is found, and for a
+    /// point.
+    pub fn reference_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        if let Some((part, _)) = self.reference_shape(model, reference) {
+            return vec![part];
+        }
+        let (name, origin_feature, path) = match reference {
+            Reference::Face(face) => (&face.name, face.origin_feature, &face.path),
+            Reference::Edge(edge) => (&edge.name, edge.origin_feature, &edge.path),
+            Reference::Point(_) => return Vec::new(),
+        };
+        let lookup = Lookup::new(self, model);
+        let Ok((body, _)) = lookup.body(reference.body(), origin_feature, path) else { return Vec::new() };
+        let Some(b) = lookup.state.bodies.get(body) else { return Vec::new() };
+        let edge = matches!(reference, Reference::Edge(_));
+        let pieces = match edge {
+            true => edges_between_named_faces(b, name),
+            false if strip_piece(name) == name => faces_named(b, name).0,
+            false => Vec::new(),
+        };
+        pieces.into_iter().map(|index| ReferencePart { body, path: self.own_path(b, path), edge, index }).collect()
+    }
+
+    /// The faces and edges that stand for the same thing as the one `reference` finds on `model`, that
+    /// one with them, or each piece of it (#36555). Someone who asks about a hole's wall also means
+    /// what is saved on its rim, such as its diameter. Read off the body's exact surfaces, curves and
+    /// topology:
+    ///
+    /// - a cylinder or cone face, with the circles and arcs that bound it (a keyed bore's too);
+    /// - a circle or an arc, with the cylinder and cone faces it bounds and their other circles;
+    /// - a wall or a rim of one whole round hole or boss, with all its walls and rims
+    ///   ([`solidcraft_kernel::like_features`]);
+    /// - any other face or edge, alone: a hole's rim on a flat face is the hole's, not the face's.
+    ///
+    /// Empty when `reference` isn't found, and for a point.
+    pub fn feature_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        let pieces = self.reference_parts(model, reference);
+        let Some(asked) = pieces.first().cloned() else { return Vec::new() };
+        let state = model.state();
+        let Some(b) = state.bodies.get(asked.body) else { return pieces };
+        let picked: BTreeSet<usize> = pieces.iter().map(|piece| piece.index).collect();
+        let topology = b.body.topology();
+        let circle = |e: &usize| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. });
+        let round =
+            |f: &usize| matches!(face_surface_kind(&b.body, *f), FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
+        let mut faces: BTreeSet<usize> = match asked.edge {
+            true => picked.iter().copied().filter(circle).flat_map(|e| topology.edge_faces(e)).filter(round).collect(),
+            false => picked.iter().copied().filter(round).collect(),
+        };
+        let bounds = |f: &usize| topology.face_edge_loops(*f).into_iter().flatten().flatten().map(|(e, _)| e as usize).filter(circle);
+        let mut edges: BTreeSet<usize> = faces.iter().flat_map(bounds).collect();
+        // A body the kernel can't group keeps what its own faces and edges say.
+        for whole in solidcraft_kernel::like_features(&b.body).into_iter().flatten().flatten() {
+            let held = if asked.edge { &whole.rims } else { &whole.faces };
+            if held.iter().any(|index| picked.contains(index)) {
+                faces.extend(whole.faces);
+                edges.extend(whole.rims);
+            }
+        }
+        if asked.edge { &mut edges } else { &mut faces }.extend(picked);
+        let part = |edge: bool, index: usize| ReferencePart { body: asked.body, path: asked.path.clone(), edge, index };
+        faces.iter().map(|f| part(false, *f)).chain(edges.iter().map(|e| part(true, *e))).collect()
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -2055,7 +2183,7 @@ impl Document {
     /// Why no exact body called `body` is among `bodies` (#30345): a mesh body of that name has no
     /// exact faces; otherwise there is no body of that name, and the message names the bodies there
     /// are, and says so when `body` is the name of a feature rather than of a body.
-    fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
+    fn no_exact_body(&self, bodies: &crate::BodySlice, body: &str) -> DocError {
         if bodies.iter().any(|b| b.name == body) {
             return DocError::Invalid(format!(
                 "body `{body}` is a mesh body, which has no exact faces to measure; use Convert Mesh to make it a solid first"
@@ -2560,8 +2688,7 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight =
-                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
+                let straight = picker.state.bodies.get(body).is_some_and(|b| is_straight(b, edge));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
@@ -3090,6 +3217,18 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Its index among its body's edges, or faces.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The occurrences its body is placed through: none for the placement its component has first.
+    pub fn path(&self) -> &[u64] {
+        &self.path
+    }
+}
+
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgePoints {
@@ -3553,8 +3692,9 @@ impl<'a> Lookup<'a> {
             Err(why) => (None, Some(why)),
         };
         let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let tolerance_number = drawing.tolerance_number_format();
         let (mut text, mut tolerance, mut warnings) =
-            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format);
+            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format, tolerance_number);
         warnings.extend(unfollowed);
         if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
             && *theirs != shows
@@ -3664,21 +3804,21 @@ impl<'a> Lookup<'a> {
         {
             return Err(Status::Unmeasurable(format!("it measures the flat of `{body}`, and its view doesn't draw that flat")));
         }
+        // A detail shows only its region of the parent's plane. Check the named points before scaling
+        // them onto paper, on every read in case the region or model moved.
+        let in_detail = |points: [Vec3; 2]| match view.detail {
+            Some(region) if points.into_iter().any(|point| !region.contains(basis.to_local(point))) => Err(Status::Unmeasurable(
+                "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
+            )),
+            _ => Ok(()),
+        };
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
                 let (a_ref, b_ref) = (a, b);
                 let along = along_view(basis, *direction);
                 let a = self.point(a_ref, Some(basis), section, along)?;
                 let b = self.point(b_ref, Some(basis), section, along)?;
-                // A detail shows only its region of the parent's plane. Check the named points
-                // before scaling them onto paper, on every read in case the region or model moved.
-                if let Some(region) = view.detail
-                    && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
-                {
-                    return Err(Status::Unmeasurable(
-                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
-                    ));
-                }
+                in_detail([a.at, b.at])?;
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
@@ -3825,6 +3965,7 @@ impl<'a> Lookup<'a> {
                 let flat = self.flat(body)?;
                 let [p, q] = flat_ref::span(flat.find(a)?, flat.find(b)?)?;
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }
@@ -3833,6 +3974,7 @@ impl<'a> Lookup<'a> {
                     return Err(Status::Unmeasurable("a flat pattern length is a straight edge's or a bend line's".into()));
                 };
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }
@@ -5108,10 +5250,19 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
-/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// Whether edge `e` of `b` runs along one straight line, whatever curve the body keeps it as: the
+/// straight side of a loft's section is a spline there (#39050). The kernel's exact answer, from the
+/// curve's own control points, never its mesh. Every reference that takes a straight edge asks this.
+fn is_straight(b: &ModelBody, e: usize) -> bool {
+    // A body another kernel holds says that its edge is a line, but gives no record for the rest.
+    b.body.edge_exact(e).is_some_and(|edge| matches!(edge.curve, Curve::Line { .. }) || solidcraft_kernel::datum::edge_line(&b.body, e).is_ok())
+}
+
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is straight ([`is_straight`]):
+/// exactly, its record's two vertices, never its mesh. A line of a virtual sharp and a midpoint read
+/// it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    is_straight(b, e).then_some(())?;
     let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
     let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])
@@ -5428,7 +5579,8 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 /// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
 /// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`. `after` is what
 /// follows its `bare` number, the unit's sign ([`unit_after`]): it stands once, after a numeric
-/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`).
+/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`). A tolerance's own numbers are in
+/// `tolerance_number`.
 fn resolve_display(
     d: &Dimension,
     shown: Option<&DimensionTolerance>,
@@ -5438,6 +5590,7 @@ fn resolve_display(
     after: &str,
     units: &str,
     format: LengthFormat,
+    tolerance_number: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let number = bare.map(|bare| format!("{bare}{after}"));
     let number = number.as_deref();
@@ -5465,14 +5618,10 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = tolerance_places(d.decimals, [*plus, *minus], display_scale);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals: d.decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let decimals = if is_angle { d.decimals } else { nominal_places(m.value, units, d.decimals, format) };
+            let tol_decimals = tolerance_places(decimals, [*plus, *minus], display_scale);
+            let style =
+                DimensionStyle { unit: unit.into(), number: tolerance_number, decimals, tolerance_decimals: tol_decimals, repeat: Repeat::Times };
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
             } else {
@@ -5534,7 +5683,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,

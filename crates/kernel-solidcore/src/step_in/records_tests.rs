@@ -30,6 +30,7 @@ fn kept(text: &str) -> ImportRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         })
         .collect();
     let tree = vec![StepNode {
@@ -577,6 +578,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     let nan_raw = ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
     let nan_a = SharedRecords::new(nan_raw.clone());
@@ -625,6 +627,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
         copy_of: None,
         sheet: false,
         unchecked_faces: Vec::new(),
+        own_form: None,
     };
     records.bodies.push(copy);
     records.bodies.push(mesh);
@@ -876,6 +879,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
             copy_of: Some(orig_index),
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         });
         indices.push(copy_index);
     }
@@ -961,6 +965,7 @@ fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<Reco
             copy_of: None,
             sheet,
             unchecked_faces: unchecked,
+            own_form: None,
         });
         made.push(body);
     }
@@ -1244,4 +1249,123 @@ fn a_record_with_more_items_than_its_size_pays_for_is_refused() {
     let imp = records_import(&records).unwrap();
     assert!(imp.bodies.is_empty());
     assert!(imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
+}
+
+/// A body of a kernel that has a record to give, and whose own form can't be written: writing it
+/// panics, or is cancelled.
+#[derive(Debug)]
+struct Unwritable {
+    record: Brep,
+    cancelled: bool,
+}
+
+impl solidcraft_kernel_api::HeldBody for Unwritable {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+    fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+        Ok(solidcraft_kernel_api::Exported { record: self.record.clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn write_form(&self) -> Option<Result<solidcraft_kernel_api::KernelForm, solidcraft_kernel_api::BackendError>> {
+        assert!(self.cancelled, "this form can't be written");
+        Some(Err(solidcraft_kernel_api::BackendError::Cancelled("the form".into())))
+    }
+}
+
+#[derive(Debug)]
+struct UnwritableKernel;
+
+impl solidcraft_kernel_api::HeldKernel for UnwritableKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+}
+
+/// A body is kept in its kernel's own form only in work held to that kernel. On the program's route,
+/// and in work held to solidcore, it is kept as its record and its form is never asked for. A kernel
+/// that panics writing its form is an error naming the body; a Cancel stays a Cancel.
+#[test]
+fn a_body_is_kept_in_its_kernels_form_only_in_that_kernels_work() {
+    use solidcraft_kernel_api::asked::WorkKernel;
+    let block = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let held = |cancelled| crate::Body::held(std::sync::Arc::new(Unwritable { record: block.record().clone(), cancelled }));
+    let kept_as =
+        |body: &crate::Body| super::records_from_bodies("Part", &[super::NativeRecordBody { name: "Block".into(), body, issues: Vec::new() }]);
+    let (body, stopped) = (held(false), held(true));
+    let keep = || kept_as(&body);
+    for (what, kept) in [("the program's route", keep()), ("solidcore's work", WorkKernel::solidcore().run(keep))] {
+        let (records, _) = kept.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let kept = &records.bodies[0];
+        assert_eq!((kept.brep.as_ref().map(|brep| brep.faces.len()), kept.own_form.is_some()), (Some(6), false), "{what}");
+    }
+    let its = WorkKernel::only(std::sync::Arc::new(UnwritableKernel));
+    let cancelled = its.run(|| kept_as(&stopped)).err();
+    assert!(matches!(cancelled, Some(crate::KernelError::Stopped(_))), "{cancelled:?}");
+    let refused = its.run(keep).err().map(|e| e.to_string());
+    assert!(refused.as_ref().is_some_and(|why| why.contains("Block") && why.contains("keep a body")), "{refused:?}");
+}
+
+/// A body of a kernel that measures it, but can't say how well.
+#[derive(Debug)]
+struct Unbounded(Brep);
+
+impl solidcraft_kernel_api::HeldBody for Unbounded {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unbounded")
+    }
+    fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+        Ok(solidcraft_kernel_api::Exported { record: self.0.clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn write_form(&self) -> Option<Result<solidcraft_kernel_api::KernelForm, solidcraft_kernel_api::BackendError>> {
+        let form = solidcraft_kernel_api::KernelForm { kernel: "unbounded".into(), version: "1".into(), text: String::new(), measured: None };
+        Some(Ok(form))
+    }
+    fn measures(&self) -> Option<Result<solidcraft_kernel_api::FormMeasures, solidcraft_kernel_api::BackendError>> {
+        use solidcraft_kernel_api::{FormMeasures, Measured, MeasuredBox};
+        Some(Ok(FormMeasures {
+            volume: Some(Measured { value: 6.0, error: 0.0 }),
+            area: Some(Measured { value: 22.0, error: f64::INFINITY }),
+            bounds: Some(MeasuredBox { min: [0.0; 3], max: [1.0, 2.0, f64::NAN], error: 0.0 }),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct UnboundedKernel(Brep);
+
+impl solidcraft_kernel_api::HeldKernel for UnboundedKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unbounded")
+    }
+    fn read_form(
+        &self,
+        _form: &solidcraft_kernel_api::KernelForm,
+    ) -> Option<Result<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>> {
+        Some(Ok(std::sync::Arc::new(Unbounded(self.0.clone()))))
+    }
+}
+
+/// A measure without a finite value and error is not kept: the file could not hold it, and the body
+/// would not come back.
+#[test]
+fn a_measure_without_a_bound_is_not_kept_with_the_body() {
+    let block = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let body = crate::Body::held(std::sync::Arc::new(Unbounded(block.record().clone())));
+    let kernel = std::sync::Arc::new(UnboundedKernel(block.record().clone()));
+    solidcraft_kernel_api::asked::WorkKernel::only(kernel).run(|| {
+        let entry = [super::NativeRecordBody { name: "Block".into(), body: &body, issues: Vec::new() }];
+        let (kept, _) = super::records_from_bodies("Part", &entry).unwrap();
+        let text = serde_json::to_string(&*kept).unwrap();
+        let saved: ImportRecords = serde_json::from_str(&text).unwrap();
+        let measured = saved.bodies[0].own_form.as_ref().unwrap().measured.unwrap();
+        assert_eq!((measured.volume.map(|m| m.value), measured.area, measured.bounds), (Some(6.0), None, None));
+        let read = records_import(&saved).unwrap();
+        assert_eq!((read.bodies.len(), read.warnings.len()), (1, 0), "{:?}", read.warnings);
+    });
 }

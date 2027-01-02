@@ -16,6 +16,47 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// What tells one content of a regular file from another without reading it ([`version`]): its
+/// size and modification time, and what else the system keeps that a rewrite changes. On Unix
+/// that includes its device, inode and change time, which nothing sets back; on Windows the
+/// creation time is recorded too, though NTFS tunnels creation times when a file is replaced
+/// under the same name within 15 s (as `safe_write::write_atomic` does), so in practice the key
+/// on Windows comes down to `(size, modified)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    size: u64,
+    modified: std::time::SystemTime,
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileVersion {
+    /// The file's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// When the file was last written.
+    pub fn modified(&self) -> std::time::SystemTime {
+        self.modified
+    }
+}
+
+/// Kind of entry returned by [`list_dir`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DirEntryKind {
+    Folder,
+    File,
+}
+
+/// Metadata for a regular file or folder directly inside a directory listed by [`list_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: DirEntryKind,
+    pub size: Option<u64>,
+    pub modified_secs: Option<u64>,
+}
+
 /// Preserve the measured length for callers that know which limit applies.
 #[derive(Debug, thiserror::Error)]
 #[error("file too large")]
@@ -109,6 +150,31 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path)?;
         Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
+    }
+    /// The [`FileVersion`] of the regular file at `path`: `None` when the scope refuses it, it is
+    /// not a regular file or the system keeps no modification time. Nothing is opened.
+    pub fn version(path: &str) -> Option<FileVersion> {
+        check(path).ok()?;
+        touched();
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileVersion { size: meta.len(), modified: meta.modified().ok()?, identity: identity(&meta) })
+    }
+    #[cfg(unix)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    }
+    #[cfg(windows)]
+    fn identity(meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        use std::os::windows::fs::MetadataExt;
+        (meta.creation_time(), 0, 0, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn identity(_meta: &std::fs::Metadata) -> (u64, u64, i64, i64) {
+        (0, 0, 0, 0)
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -212,6 +278,46 @@ mod imp {
             Err(e) => Err(e),
         }
     }
+    /// Direct regular-file and folder children of `dir`, sorted folders-first then case-insensitively
+    /// by name. Symbolic links and hidden entries disallowed by the active [`PathScope`] are skipped.
+    /// Stops after scanning `max_scan` matching-kind entries (`truncated = true`).
+    pub fn list_dir(dir: &str, max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        check(dir)?;
+        touched();
+        if !std::fs::metadata(dir)?.is_dir() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a folder"));
+        }
+        let canonical = std::fs::canonicalize(dir)?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for (examined, entry) in std::fs::read_dir(dir)?.enumerate() {
+            let entry = entry?;
+            if examined >= max_scan {
+                truncated = true;
+                break;
+            }
+            let ft = entry.file_type()?;
+            let kind = if ft.is_dir() {
+                DirEntryKind::Folder
+            } else if ft.is_file() {
+                DirEntryKind::File
+            } else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            if SCOPE.with(|s| s.borrow().as_ref().is_some_and(|scope| scope.hides_name(&canonical, &file_name))) {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let size = (kind == DirEntryKind::File).then(|| meta.as_ref().map(|m| m.len())).flatten();
+            let modified_secs = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            out.push(DirEntry { name: file_name.to_string_lossy().into_owned(), kind, size, modified_secs });
+        }
+        out.sort_by(|a, b| {
+            a.kind.cmp(&b.kind).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok((out, truncated))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -299,6 +405,10 @@ mod imp {
     /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
     pub fn stat(path: &str) -> Result<FileStat> {
         FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
+    }
+    /// Browser storage keeps no modification times.
+    pub fn version(_path: &str) -> Option<FileVersion> {
+        None
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -390,6 +500,9 @@ mod imp {
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
+    pub fn list_dir(_dir: &str, _max_scan: usize) -> Result<(Vec<DirEntry>, bool)> {
+        Err(Error::new(ErrorKind::Unsupported, "Listing local folders requires the desktop app"))
+    }
 }
 
 pub use imp::*;
@@ -433,8 +546,33 @@ pub struct PathScope {
     /// folder of the scope that is not one of these.
     read_only: Vec<std::path::PathBuf>,
     /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
-    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
+    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names those (#34299).
     assistant: bool,
+    /// Whether the scope holds a plugin's approved folders in a run no agent asked for
+    /// ([`PathScope::for_plugin`]): a refusal then speaks of the plugin (#43666).
+    plugin: bool,
+}
+
+/// Whether `error` refuses a path for lying outside a scope's folders, an agent's or a plugin's.
+pub fn outside_scope(error: &Error) -> bool {
+    let text = error.to_string();
+    error.kind() == ErrorKind::PermissionDenied
+        && ["agent", "plugin"].iter().any(|who| text.contains(&format!("outside the folders this {who} may use")))
+}
+
+/// Whether `error` is an [`outside_scope`] refusal to a plugin a person runs, so that advice about
+/// an agent's folders does not fit.
+pub fn outside_plugin_scope(error: &Error) -> bool {
+    outside_scope(error) && error.to_string().contains("outside the folders this plugin may use")
+}
+
+/// A resolved folder as a person writes it: without the `\\?\` Windows puts before a drive.
+fn plain(folder: &std::path::Path) -> String {
+    let text = folder.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if cfg!(windows) && !rest.starts_with(r"UNC\") => rest.to_string(),
+        _ => text,
+    }
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -875,8 +1013,8 @@ impl PathScope {
         self.follow_open_design
     }
 
-    /// The same scope, serving the in-app Assistant: a refusal also names Preferences >
-    /// Assistant > Allowed folders, where the Assistant's user adds a folder (#34299). It
+    /// The same scope, serving the in-app Assistant: a refusal names Preferences > Assistant >
+    /// Allowed folders, where the Assistant's user adds a folder (#34299), not a server's flag. It
     /// changes nothing about which folders count.
     pub fn for_assistant(mut self) -> PathScope {
         self.assistant = true;
@@ -886,10 +1024,19 @@ impl PathScope {
     /// How the user of this scope lets the agent into another folder, in words for a refusal.
     pub fn how_to_allow(&self) -> &'static str {
         if self.assistant {
-            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+            "add the folder in Preferences > Assistant > Allowed folders"
         } else {
-            "allow another folder with `--allow-path DIR`"
+            "allow another folder with `--allow-path DIR` (a server started without any `--allow-path` has no limit)"
         }
+    }
+
+    /// The same scope, of a plugin a person runs: a refusal speaks of the plugin and says how to
+    /// choose another folder for it, not of an agent and `--allow-path` (#43666). It changes
+    /// nothing about which folders count. [`PathScope::intersect`] with an agent's scope is the
+    /// agent's again.
+    pub fn for_plugin(mut self) -> PathScope {
+        self.plugin = true;
+        self
     }
 
     /// The folders named for this scope that were left out, with the reason.
@@ -1056,8 +1203,25 @@ impl PathScope {
         judged
     }
 
+    /// The refusal of a path outside a plugin's folders: which they are, what became of one that is
+    /// gone, and how to choose another.
+    fn plugin_refusal(&self, path: &str) -> Error {
+        let folders: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| plain(r)).collect();
+        let folders = if folders.is_empty() { "none".into() } else { folders.join(", ") };
+        let gone: String = self.rejected.iter().map(|r| format!("; the folder {} was approved but {}", plain(&r.path), r.reason)).collect();
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{path}: outside the folders this plugin may use ({folders}){gone}; to choose another folder, install the plugin again in Preferences > Plugins"
+            ),
+        )
+    }
+
     fn judge_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
         let refused = || {
+            if self.plugin {
+                return self.plugin_refusal(path);
+            }
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
             // `exports` given relative also matches a request for `/work/exports/x.sc`.
@@ -1068,8 +1232,7 @@ impl PathScope {
             };
             let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
-                let named =
-                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
+                let named = if self.assistant { "in Preferences > Assistant > Allowed folders" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
                     format!(
@@ -1082,7 +1245,8 @@ impl PathScope {
             let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
-        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
+        let who = if self.plugin { "plugin" } else { "agent" };
+        let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this {who}: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
         // make Windows connect out, and a device name opens the device. Only a share that holds a
         // folder of the scope is connected to: the user named it.
@@ -1134,6 +1298,17 @@ impl PathScope {
         if verbatim && dots_in_verbatim(&rest) { Some(DOTS_IN_VERBATIM) } else { names_refusal(&rest) }
     }
 
+    /// Why nothing may be asked of `place`, one off this computer's drives: a share no folder of the
+    /// scope is on, or a device. The names below a share are not judged, as [`PathScope::text_refusal`]
+    /// judges them. Text only.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn place_refusal(&self, place: &str) -> Option<&'static str> {
+        match share_of(place) {
+            Some((server, share, _)) => (!self.opens_share(&server, &share)).then_some(OTHER_SHARE),
+            None => windows_refusal(place),
+        }
+    }
+
     /// Whether the user named a folder on this network share, in any case of its letters (the ones
     /// [`one_share_spelling`] folds).
     fn opens_share(&self, server: &str, share: &str) -> bool {
@@ -1160,6 +1335,12 @@ impl PathScope {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
         let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
+    }
+
+    /// Whether a direct child `name` under the already-authorized `dir_canonical` would be rejected
+    /// as hidden by [`Self::contains`].
+    fn hides_name(&self, dir_canonical: &std::path::Path, name: &std::ffi::OsStr) -> bool {
+        hidden(name) && !self.roots.iter().any(|r| !self.roots_skip_hidden && dir_canonical.strip_prefix(r).is_ok())
     }
 
     /// The "folder does not exist" error for a path whose folder is missing, but only when the
@@ -1351,6 +1532,12 @@ pub fn is_windows_device_name(name: &str) -> bool {
 pub fn name_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization as _;
     name.to_lowercase().nfc().collect()
+}
+
+/// Whether `c` is a mark that Unicode orders and composes with the letter before it (its canonical
+/// combining class is not zero), so [`name_key`] spells it only together with that letter.
+pub fn is_combining_mark(c: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(c) != 0
 }
 
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
@@ -1648,6 +1835,7 @@ pub fn install_checks() {
     #[cfg(target_arch = "wasm32")]
     solidcraft_doc::sketch::set_font_file_reader(read_font_file);
     solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+    solidcraft_doc::worker_scope::set_later_carrier(carry_on);
 }
 
 /// A font file kept here, at most `max` bytes (#35442). Only the browser reads fonts this way:
@@ -1665,6 +1853,14 @@ fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
     let hosts = current_allowed_hosts();
     let refusals = refusal_count();
     Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
+}
+
+/// This thread's scope alone, for work that goes on beside it and may outlast the action that
+/// started it: the servers allowed for that action are not allowed there, and a path refused there
+/// is not counted here, where another plugin may run by then ([`refused_paths`]).
+fn carry_on() -> solidcraft_doc::worker_scope::Carried {
+    let scope = current_scope();
+    Arc::new(move |f: &mut dyn FnMut()| counting_into(&Arc::default(), || scoped(scope.clone(), &mut *f)))
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -1796,16 +1992,17 @@ pub fn same_path_text(a: &str, b: &str) -> bool {
 /// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
 /// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
 /// not allowed, other than the host the other path is on, or a device) is never resolved: on
-/// Windows that connects to the host before any "network location" question. When either path
-/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
-/// file still matches its open editing session. In the browser it is [`same_path_text`].
+/// Windows that connects to the host before any "network location" question. Nor is one that is on
+/// a share an active scope doesn't open, or behind a link to one. When either path can't be resolved,
+/// a file that is gone included, the answer is [`same_path_text`]'s, so a deleted file still matches
+/// its open editing session. In the browser it is [`same_path_text`].
 pub fn same_file(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(std::path::Path::new(p));
         if reachable(a, b)
             && reachable(b, a)
             && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
@@ -1814,6 +2011,16 @@ pub fn same_file(a: &str, b: &str) -> bool {
         }
     }
     same_path_text(a, b)
+}
+
+/// Whether `path` is on a network share, or a link on its way leads to one, that the scope active on
+/// this thread doesn't open ([`link_refusal`]). Only that: the scope's other rules are for paths an
+/// agent reads or writes, and a file is compared with the open design wherever that is and however
+/// it is spelled, by a short name too. `false` without a scope, and off Windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn leaves_the_scope_by_a_share(path: &std::path::Path) -> bool {
+    let refused = |scope: &PathScope| link_refusal(path, |place| scope.place_refusal(place)).is_some();
+    cfg!(windows) && SCOPE.with(|s| s.borrow().as_ref().is_some_and(refused))
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -1833,14 +2040,18 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
-/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
-/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
-/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
-/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
-/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
-/// `None` without a scope: the user's own saves and the CLI are not judged.
+/// [`path_in_temp_dir`] when an agent's [`PathScope`] is active on this thread. `None` without a
+/// scope: the user's own saves and the CLI are not judged, and the MCP server judges those of an
+/// agent without a limit.
 pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+    if SCOPE.with(|s| s.borrow().is_some()) { path_in_temp_dir(path) } else { None }
+}
+
+/// The system's temporary folder, when `path` (an existing file, or one whose folder exists) lies
+/// inside it. A design an agent saved there is at risk: the system may empty the folder (Windows'
+/// Storage Sense and Disk Cleanup delete old files in it).
+pub fn path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
         return None;
     }
     let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
@@ -2200,6 +2411,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Work that goes on beside the action that started it keeps its folders, not the servers
+    /// allowed for it, and what is refused there does not count for the thread that started it.
+    #[test]
+    fn work_that_goes_on_keeps_the_folders_alone() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-goes-on-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = super::temp_dir().join("solidcraft-vfs-goes-on-outside.txt").to_string_lossy().into_owned();
+        let before = super::refused_paths();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hosts = ["server".to_string()];
+        let work = super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            super::allowing_hosts(&hosts, || {
+                solidcraft_doc::worker_scope::carrying(move || {
+                    let _ = tx.send((super::check(&outside).is_err(), super::current_allowed_hosts()));
+                })
+            })
+        });
+        assert!(super::current_scope().is_none(), "started after the action ended");
+        std::thread::spawn(work).join().unwrap();
+        assert_eq!(rx.recv().unwrap(), (true, Vec::new()));
+        assert_eq!(super::refused_paths(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A font in an installed-font folder outside the agent's folders is read without counting as
     /// a refused path, so a plugin's run is not ended over a read that was allowed; a font
     /// outside both counts once (#25682).
@@ -2408,14 +2643,24 @@ mod tests {
         assert!(scope.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = scope.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
         assert!(err.contains("--allow-path") && err.contains("doesn't exist") && err.contains("nonexistent"), "{err}");
-        // #34299: the in-app Assistant's scope also names the Preferences setting, and reaches the same folders.
+        // #34299: the in-app Assistant's scope names the Preferences setting instead, and reaches the same folders.
         let assistant = scope.clone().for_assistant();
         assert!(assistant.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = assistant.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
         let err = assistant.check(&s(out.join("secret.txt"))).unwrap_err().to_string();
-        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path DIR"), "{err}");
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && !err.contains("--allow-path"), "{err}");
         assert!(!scope.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("Preferences"));
+        // #43666: a plugin's scope reaches the same folders and speaks of the plugin.
+        let plugin = scope.clone().for_plugin();
+        assert!(plugin.check(&s(root.join("sub/a.txt"))).is_ok());
+        let refusal = plugin.check(&s(out.join("secret.txt"))).unwrap_err();
+        assert!(super::outside_scope(&refusal) && super::outside_scope(&scope.check(&s(out.join("secret.txt"))).unwrap_err()));
+        let err = refusal.to_string();
+        assert!(err.contains("this plugin may use") && err.contains("Preferences > Plugins") && err.contains("doesn't exist"), "{err}");
+        assert!(!err.contains("agent") && !err.contains("--allow-path"), "{err}");
+        let agents = plugin.intersect(&PathScope::new([root.clone()]));
+        assert!(agents.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("this agent may use"));
         // A relative rejected folder is also named for an absolute request under it.
         let cwd = std::env::current_dir().unwrap();
         let rel = PathScope::new_reporting([std::path::PathBuf::from("no-such-exports-16662")]).0;
@@ -2463,6 +2708,67 @@ mod tests {
             assert!(read_in_library(&s(library.join("a.wrl")), &[], &["wrl"], 64).is_none(), "no library, nothing served");
             // A file of the library that is too big for the cap is the caller's error, not a refusal.
             assert!(read_in_library(&a, &libraries, &["wrl"], 2).unwrap().is_err());
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_dir_respects_scope_hidden_symlinks_and_scan_limit() {
+        use super::{DirEntryKind, PathScope, list_dir, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-vfs-listdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(root.join("Zeta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(root.join("Beta.sc"), b"12345").unwrap();
+        std::fs::write(root.join("alpha.step"), b"step").unwrap();
+        std::fs::write(root.join(".hidden_file"), b"secret").unwrap();
+        std::fs::write(out.join("outside.sc"), b"out").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(out.join("outside.sc"), root.join("link.sc")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&out, root.join("link_dir")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+
+        let scope = PathScope::new([root.clone()]).without_hidden();
+        scoped(Some(scope), || {
+            let (entries, truncated) = list_dir(&s(root.clone()), 100).unwrap();
+            assert!(!truncated);
+            let names: Vec<(&str, DirEntryKind, Option<u64>)> = entries.iter().map(|e| (e.name.as_str(), e.kind, e.size)).collect();
+            assert_eq!(
+                names,
+                vec![
+                    ("alpha", DirEntryKind::Folder, None),
+                    ("Zeta", DirEntryKind::Folder, None),
+                    ("alpha.step", DirEntryKind::File, Some(4)),
+                    ("Beta.sc", DirEntryKind::File, Some(5)),
+                ]
+            );
+            let (capped, cap_trunc) = list_dir(&s(root.clone()), 2).unwrap();
+            assert!(capped.len() <= 2);
+            assert!(cap_trunc);
+            let out_err = list_dir(&s(out.clone()), 100).unwrap_err();
+            assert_eq!(out_err.kind(), std::io::ErrorKind::PermissionDenied);
+            let file_err = list_dir(&s(root.join("Beta.sc")), 100).unwrap_err();
+            assert_eq!(file_err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let cap_dir = root.join("alpha");
+            for i in 0..4 {
+                std::fs::write(cap_dir.join(format!("vis_{i}.sc")), b"v").unwrap();
+            }
+            let (vis_capped, vis_trunc) = list_dir(&s(cap_dir), 2).unwrap();
+            assert_eq!(vis_capped.len(), 2);
+            assert!(vis_trunc);
+
+            let hidden_only = root.join("Zeta");
+            for i in 0..4 {
+                std::fs::write(hidden_only.join(format!(".hidden_{i}")), b"h").unwrap();
+            }
+            let (hid_capped, hid_trunc) = list_dir(&s(hidden_only), 2).unwrap();
+            assert!(hid_capped.is_empty());
+            assert!(hid_trunc);
         });
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2638,6 +2944,20 @@ mod tests {
             "//?/UNC/nas/cad/jobs/./x.sc",
         ] {
             assert!(scope.text_refusal(elsewhere).is_some(), "{elsewhere}");
+        }
+        // To compare two paths, only which share it is counts, not how a name on it is spelled.
+        for (place, asked) in [
+            (r"\\nas\cad\jobs\x.sc", true),
+            (r"\\NAS\Cad\JOBS~1\x.sc", true),
+            (r"\\?\UNC\nas\cad\jobs\..\x.sc", true),
+            (r"\\nas\private\x.sc", false),
+            (r"\\other\cad\jobs\x.sc", false),
+            (r"\\nas", false),
+            (r"\\.\UNC\nas\cad\jobs\x.sc", false),
+            (r"\\.\pipe\x", false),
+            (r"\\?\GLOBALROOT\Device\Null", false),
+        ] {
+            assert_eq!(scope.place_refusal(place).is_none(), asked, "{place}");
         }
         // Without a folder on a share, no share at all.
         let local = super::PathScope { roots: vec![r"\\?\C:\work".into()], ..Default::default() };
@@ -3073,6 +3393,64 @@ mod tests {
         }
         // The same server named straight, for a design opened through the link.
         assert_eq!(design_path_refusal(&format!(r"{share}\a.sc"), Some(&text(r"far\host.sc"))), None);
+    }
+
+    /// Under a folder limit, two paths are compared on the disk only where the limit lets the disk be
+    /// asked: not on a share it doesn't open, nor behind a link to one. Files of this computer are
+    /// compared as without a limit, outside its folders and by a short name too, so the open design is
+    /// known however it is spelled. Comparing is no refusal of a path the agent asked for.
+    #[cfg(windows)]
+    #[test]
+    fn same_file_under_a_scope_follows_no_link_to_a_share() {
+        use super::{PathScope, file_calls, refused_paths, same_file, scoped};
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = super::long_names(temp.path());
+        let (mine, other) = (dir.join("the folder of the agent"), dir.join("the folder beside it"));
+        for folder in [&mine, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("a.sc"), b"a").unwrap();
+        }
+        let text = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
+        let own = text(mine.join("a.sc"));
+        let scope = PathScope::new([mine.clone()]);
+        let refused = refused_paths();
+        scoped(Some(scope.clone()), || {
+            for folder in [&mine, &other] {
+                let file = text(folder.join("a.sc"));
+                assert!(same_file(&file, &text(folder.join("A.SC"))), "{file}");
+                if let Some(short) = short_spelling(folder) {
+                    assert!(same_file(&file, &text(short.join("a.sc"))), "{file} by its short name");
+                }
+            }
+            assert!(!same_file(&own, &text(other.join("a.sc"))));
+        });
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(&mine, other.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        let share = r"\\files.invalid\cad";
+        for folder in [&mine, &other] {
+            symlink_dir(share, folder.join("far")).unwrap();
+            symlink_dir("far", folder.join("to-far")).unwrap();
+            symlink_file(format!(r"{share}\a.sc"), folder.join("far.sc")).unwrap();
+        }
+        scoped(Some(scope), || {
+            assert!(same_file(&own, &text(other.join(r"near\a.sc"))), "a link to a folder of this computer is followed");
+            let calls = file_calls();
+            for folder in [&mine, &other] {
+                for name in [r"far\a.sc", r"to-far\a.sc", "far.sc"] {
+                    let path = text(folder.join(name));
+                    assert!(!same_file(&path, &own) && !same_file(&own, &path), "{path}");
+                    assert!(same_file(&path, &text(folder.join(".").join(name))), "{path}: its text is still compared");
+                }
+            }
+            // Allowed to designs, the server is still none of the scope's.
+            super::allowing_hosts(&["files.invalid".to_string()], || assert!(!same_file(&format!(r"{share}\a.sc"), &own)));
+            assert_eq!(file_calls(), calls, "a path to a share was resolved");
+        });
+        assert_eq!(refused_paths(), refused);
     }
 
     /// The open design's folder counts only when it is safe (#205): strictly inside home (or the
@@ -3681,6 +4059,7 @@ mod tests {
             follow_open_design: false,
             read_only: Vec::new(),
             assistant: false,
+            plugin: false,
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);

@@ -153,6 +153,30 @@ pub fn patch_edges(at: &[Vec3]) -> Result<()> {
     Ok(())
 }
 
+/// A patch over the loop of edges picked at `at`, as `spec` asks: refused unless its inputs are ones
+/// solidcore takes.
+///
+/// # Errors
+/// [`KernelError::Invalid`] naming the input refused.
+pub fn patch_edges_with(at: &[Vec3], spec: &crate::PatchSpec) -> Result<()> {
+    use solidcraft_geom::fill_general::MAX_FILL_POINTS;
+    patch_edges(at)?;
+    // A range test also throws out NaN.
+    if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&spec.crown) {
+        return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
+    }
+    if spec.edges.len() > 10_000 || spec.edges.iter().any(|(p, _)| !p.is_finite()) {
+        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their continuity".into()));
+    }
+    if spec.mirrors.len() > 10_000 || spec.mirrors.iter().any(|(p, _)| !p.is_finite()) {
+        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their mirror plane".into()));
+    }
+    if spec.points.len() > MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
+    }
+    Ok(())
+}
+
 /// A cap over the rim picked at `at` on a support face, to `tolerance`: refused unless its inputs
 /// are ones solidcore takes.
 ///

@@ -643,6 +643,63 @@ fn floating_reference_fields_leave_hole_and_cylinder_placement_markers_clear() {
     }
 }
 
+/// With two Model tiles side by side, the hole's marker takes a drag inside the shown tile. Panned to
+/// where it would lie over the other tile, it is not painted there, and a press there is that tile's.
+#[test]
+fn a_hole_marker_takes_no_press_over_the_other_tile() {
+    let mut h = plate();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    h.app.preferences.placement_handles = true;
+    h.app.preferences.hole_moves = true;
+    // Placed in the single view, where the dialog is clear of the plate.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.step(&json!({"click": {"world": [20, 15, 10]}})).unwrap();
+    h.frames(4);
+    assert!(place(&h).dist(Vec3::new(20.0, 15.0, 10.0)) < 0.5, "the hole is placed where clicked: {:?}", place(&h));
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    let shown = h.app.viewport.rect.unwrap();
+    // The dialog goes to the tile's corner, clear of the marker in its middle.
+    let window = h.app.viewport.dialog_rect.expect("the dialog is open");
+    let title = crate::scenario::handle_at("dialog:title").expect("the dialog's title");
+    let to = title + (shown.min + egui::vec2(20.0, 40.0) - window.min);
+    h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": to.x, "y1": to.y, "steps": 8}));
+    // Past the double-click time.
+    h.frames(40);
+    let (other, card) = h.app.viewport.cards[0];
+    let pressed = |h: &Harness, at: egui::Pos2| h.ctx.widget_hits_at(at).drag.expect("something takes a drag there").rect;
+    let drag = |h: &mut Harness, at: egui::Pos2| {
+        h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y]], "steps": 6})).unwrap();
+        h.frames(40);
+    };
+
+    let marker = crate::scenario::handle_at("hole:0")
+        .unwrap_or_else(|| panic!("no marker; the hole is at {:?}, the tile is {shown:?}, the dialog {:?}", place(&h), h.app.viewport.dialog_rect));
+    assert!(shown.shrink(40.0).contains(marker), "the marker lies in the shown tile: {marker:?}, {shown:?}");
+    assert!(!crate::shell::covered(&h.app, marker), "no panel lies over it: {marker:?}");
+    assert_ne!(pressed(&h, marker), shown, "the marker takes the press, not the view behind it");
+    let before = place(&h);
+    drag(&mut h, marker);
+    let moved = place(&h);
+    assert!(moved.x > before.x + 1.0, "the drag moves the hole: {before:?} -> {moved:?}");
+
+    // Pan the shown tile until its marker projects onto the middle of the other one.
+    let marker = crate::scenario::handle_at("hole:0").unwrap();
+    let px = 2.0 * h.app.cam.half_height() / f64::from(shown.height());
+    h.app.cam.target += h.app.cam.basis().0 * (f64::from(marker.x - card.center().x) * px);
+    h.frames(24);
+    let marker = crate::scenario::handle_at("hole:0").unwrap();
+    // The middle of a tile is clear of its header, its compass and its navigation bar.
+    let middle = egui::Rect::from_center_size(card.center(), card.size() * 0.5);
+    assert!(middle.contains(marker), "the marker lies over the other tile: {marker:?}, {card:?}");
+    assert!(!shown.contains(marker) && !crate::shell::covered(&h.app, marker), "{marker:?}, {shown:?}");
+    assert_eq!(pressed(&h, marker), card, "the other tile takes the press");
+    drag(&mut h, marker);
+    assert_eq!(place(&h), moved, "the hidden marker does not move the hole");
+    assert_eq!(h.app.docs.views.active().id, other, "the press went to the other tile");
+}
+
 /// The open Hole dialog's circle offsets.
 fn offsets(h: &Harness) -> [String; 2] {
     match h.app.dialog.as_ref().map(|d| &d.kind) {
@@ -737,4 +794,94 @@ fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let f = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
     let FeatureKind::Hole { references, .. } = &f.kind else { panic!("a hole") };
     assert_eq!(references[0].circle.as_ref().map(|o| o.x.to_string()), Some("3.00 mm".into()), "{references:?}");
+}
+
+/// Whether `p` lies in an opening of the placed part: in the world, inside the box around a body
+/// and not in its material.
+fn drilled_at(h: &Harness, p: Vec3) -> bool {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let inside = |q: Vec3| st.bodies.iter().any(|b| b.body.classify_point(q).unwrap() == solidcraft_engine::kernel::PointClass::Inside);
+    // Material a hole's width away on every side: an opening in the part, not the space around it.
+    let around = [Vec3::X, Vec3::Y, Vec3::Z].iter().filter(|a| inside(p + **a * 4.0) && inside(p - **a * 4.0)).count();
+    !inside(p) && around >= 2
+}
+
+/// A hole in a component that stands moved, moved and turned, or tipped over reopens with its
+/// edges and their distances, a distance typed there moves it, and OK keeps it (#45602).
+#[test]
+fn a_hole_in_a_moved_component_reopens_with_its_edges() {
+    type World = fn(f64, f64, f64) -> Vec3;
+    let cases: [(&str, [f64; 3], f64, World); 3] = [
+        ("moved", [0.0, 0.0, 1.0], 0.0, |x, y, z| Vec3::new(200.0 + x, y, z)),
+        ("turned", [0.0, 0.0, 1.0], 90.0, |x, y, z| Vec3::new(200.0 - y, x, z)),
+        ("tipped", [1.0, 0.0, 0.0], 90.0, |x, y, z| Vec3::new(200.0 + x, -z, y)),
+    ];
+    for (case, axis, angle, world) in cases {
+        let at = |x: f64, y: f64, z: f64| {
+            let p = world(x, y, z);
+            json!([p.x, p.y, p.z])
+        };
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app
+            .run("occurrence.move", json!({"occurrence": "Part:1", "translate": [200, 0, 0], "axis": axis, "angle": format!("{angle} deg")}))
+            .unwrap();
+        // 20 mm from the edge x = 0 and 15 mm from the edge y = 0 of the part's top.
+        let references = json!([{"edge": at(0.0, 20.0, 10.0), "distance": 20}, {"edge": at(25.0, 0.0, 10.0), "distance": 15}]);
+        h.app.run("solid.hole", json!({"position": at(20.0, 15.0, 10.0), "diameter": 6, "references": references})).unwrap();
+        h.settle();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        assert!(drilled_at(&h, world(20.0, 15.0, 5.0)), "{case}: drilled");
+        for active in ["Part", "root"] {
+            h.app.run("component.activate", json!({"component": active})).unwrap();
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+            h.frames(4);
+            assert_eq!(distances(&h), ["20.00 mm", "15.00 mm"], "{case}, {active} active");
+            for (label, edge) in [("Reference 1", world(0.0, 20.0, 10.0)), ("Reference 2", world(25.0, 0.0, 10.0))] {
+                let picked = picked_edge(&h, label);
+                assert!(picked.is_some_and(|p| p.dist(edge) < 1e-6), "{case}, {active} active, {label}: {picked:?}");
+            }
+            assert!(place(&h).dist(world(20.0, 15.0, 10.0)) < 1e-6, "{case}, {active} active: {:?}", place(&h));
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{case}, {active} active: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert!(drilled_at(&h, world(20.0, 15.0, 5.0)), "{case}, {active} active: OK without an edit keeps the hole");
+        }
+        // Typed again, a distance moves the hole on the part.
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        type_into(&mut h, "dialog:Distance 1", "35 mm");
+        assert!(place(&h).dist(world(35.0, 15.0, 10.0)) < 1e-6, "{case}: {:?}", place(&h));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert!(drilled_at(&h, world(35.0, 15.0, 5.0)) && !drilled_at(&h, world(20.0, 15.0, 5.0)), "{case}: the edit moved the hole");
+    }
+}
+
+/// A hole on a reference circle in a turned component reopens with its circle and offset, and stays
+/// where it is: the offset runs along the component's axes (#45602).
+#[test]
+fn a_hole_on_a_circle_in_a_turned_component_reopens_where_it_is() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.app
+        .run("solid.hole", json!({"position": [23, 15, 15], "diameter": 5, "depth": 4, "references": [{"circle": [28, 15, 15], "offset": [3, 0]}]}))
+        .unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [200, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    h.settle();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let there = Vec3::new(185.0, 23.0, 15.0);
+    assert!(drilled_at(&h, there - Vec3::Z * 2.0), "drilled");
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+    assert!(picked_edge(&h, "Reference 1").is_some(), "the circle is picked");
+    assert_eq!(offsets(&h), ["3.00 mm", "0.00 mm"]);
+    assert!(place(&h).dist(there) < 1e-6, "{:?}", place(&h));
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(drilled_at(&h, there - Vec3::Z * 2.0), "OK without an edit keeps the hole");
 }

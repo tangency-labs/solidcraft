@@ -33,6 +33,7 @@ fn schemas_and_the_key_check_agree() {
             "offset_x",
             "offset_y",
             "quiet",
+            "reverse",
             "suppressed",
             "translate_world",
             "type",
@@ -49,11 +50,15 @@ fn schemas_and_the_key_check_agree() {
             "capture",
             "flip",
             "limits",
+            "match_planar_faces",
+            "match_round_faces",
+            "match_tangent_faces",
             "name",
             "offset",
             "offset_x",
             "offset_y",
             "quiet",
+            "reverse",
             "type",
             "value",
             "values",
@@ -554,14 +559,19 @@ fn the_types_read_each_key_as_the_handlers_do() {
         assert_eq!(issues("joint.create", json!({"type": t, "a": "A", "b": "B"})), none(), "{t}");
     }
     assert_eq!(issues("joint.create", json!({"type": "hinge", "a": "A", "b": "B"})).len(), 1);
-    // `value` is read only when `values` is not a list; `values` and `limits` only as lists.
+    // `value` is read only when `values` is not a list; `values` and `limits` only as lists, or a
+    // lone number or text as a list of one.
     assert_eq!(create(json!({"values": [1, "w / 2"], "value": true})), none());
     assert_eq!(create(json!({"value": true})), ["a joint value must be a number or an expression"]);
     assert_eq!(create(json!({"value": "5 mm"})), none());
     assert_eq!(create(json!({"values": null, "value": 4})), none());
     assert_eq!(create(json!({"values": [true]})), ["a joint value must be a number or an expression"]);
     assert_eq!(create(json!({"values": [1e12]})), ["a joint value must be a number between -1e9 and 1e9"]);
-    assert_eq!(create(json!({"values": 5})), ["`values` must be a list of joint values"]);
+    // A lone number or non-blank text is a list of one; a blank text or a boolean is not a value.
+    assert_eq!(create(json!({"values": 5})), none());
+    assert_eq!(create(json!({"values": "5 mm"})), none());
+    assert_eq!(create(json!({"values": ""})), ["`values` must be a list of joint values"]);
+    assert_eq!(create(json!({"values": true})), ["a joint value must be a number or an expression"]);
     for limits in [json!([[0, 90]]), json!([null, ["-1 mm", "w"]]), json!([[1]]), json!([[]]), json!([[0, 1, true]]), json!(null), json!([])] {
         assert_eq!(create(json!({"limits": limits})), none(), "{limits}");
     }
@@ -614,7 +624,7 @@ fn the_types_read_each_key_as_the_handlers_do() {
     assert_eq!(drive(json!({"index": 0, "value": true})), ["a joint value must be a number or an expression"]);
     assert_eq!(drive(json!({"value": null})), ["a joint value must be a number or an expression"]);
     assert_eq!(drive(json!({"values": [null]})), ["a joint value must be a number or an expression"]);
-    assert_eq!(drive(json!({"values": "x"})), ["`values` must be a list of joint values"]);
+    assert_eq!(drive(json!({"values": "x"})), none());
     assert_eq!(issues("joint.drive", json!({"value": 1})), none());
     assert_eq!(issues("joint.drive", json!({"joint": null, "value": 1})), ["`joint` must be an id or a name"]);
     assert_eq!(issues("joint.drive", json!({"joint": 3, "value": 1})), none());
@@ -689,6 +699,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (full.clone(), true),
             (with(json!({"values": [1, "w"], "limits": [[0, 90], null], "flip": true, "offset": "w", "angle": 5, "name": "J", "quiet": true})), true),
             (with(json!({"value": 3})), true),
+            (with(json!({"match_tangent_faces": true})), true),
+            (with(json!({"match_tangent_faces": "true"})), false),
             (
                 json!({"type": "revolute", "a": {"edge": {"x": 0, "y": 0, "z": 0}, "z": {"x": 0, "y": 0, "z": 1}}, "b": {"point": {"x": 1, "y": 2, "z": 3}}}),
                 true,

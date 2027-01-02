@@ -20,11 +20,17 @@ builds, which part of the sheet the face was made for. The central engine (`line
 `history_names.rs`, `name_lookup.rs`, `naming.rs`) turns that into names, exactly as it names an
 extrude's or a fillet's faces. One naming system, for every feature.
 
-Two things never decide a name, an ordinal, or which piece keeps an identity:
+Three things never decide a name, a pick, or which piece keeps an identity, not even as a
+tie-break:
 
-- **An index or an order.** Not a panel, joint, face or pick index, not creation order, not the
-  order a kernel or a boolean lists faces in. A timeline reorder or a cut that removes a panel must
-  rename nothing it did not touch.
+- **A number.** No index, count, order or ordinal: not a panel, joint, face or pick index, not
+  creation order, not the order a kernel or a boolean lists faces in, and not a number that a
+  feature's own definition gives. When an earlier one goes away, the number moves to the next one. A
+  timeline reorder or a cut that removes a panel must rename nothing it did not touch.
+- **A place.** No position, distance, direction, ray, nearest, first or largest. A place says where
+  something was, not what it is. When the part changes, it finds something else and nobody is told.
+  The side of a drawn line that a feature stores (see Folds) is part of its definition, not a
+  search.
 - **A base.** No panel, sheet or feature is special. Any sheet is a valid holder of information;
   features may join, split or destroy any arrangement of sheets. What must hold is that names stay
   stable and every flat develops valid. A question like "is this piece still joined to its base"
@@ -43,25 +49,23 @@ For each face, a structured part (never text):
 Panels are identified by a **recipe key**: the feature that made the panel plus what it was made
 on. A base flange's panel: its sketch profile. A contour flange's: its sketch line. A converted
 sheet's: the source body's face. A flange's, hem's or path flange's: the rim it was made on. A
-fold's moving piece: the panel folded and where the piece starts along the fold line's own
-direction.
+fold's moving piece: the panel folded and what bounds the piece.
 
-Where pieces could tie, the part carries an **ordinal from the feature's definition**: the
-parameter along the sketch curve where a hole wall's piece starts, the distance along a fold line
-or a bend's anchor. Never a build or kernel order (#7990 change 4).
+Pieces are told apart by the names of what bounds them. The line where the kernel starts a wall that
+goes all the way round, such as a hole's, is no boundary: pieces that only that line splits share
+one name, and a pick takes them all. A seam of the sheet, such as where a flat panel becomes a
+rolled one, is an edge of its own and does bound them. Two pieces that still can't be told apart are
+a question for the user, never a number and never the nearest one (sections 4 and 5 of the
+[naming plan](persistent-naming-proposal.md)).
 
 The engine compares the report with the previous build's. A face whose part existed before keeps
 its name; a face made for a new part is named by the feature that made it. That includes a face a
 later feature adds to a panel an earlier one made: it is the later feature's, named after the face
 of that panel it was made from (a rim past a bend's end after that bend end, a tab's cap after its
 bend's face on the same side). The feature whose build made a face decides; a feature number or
-creation order never does. Two small engine extensions carry this, both shaped like what the
-engine already has:
-
-- a **grown face**, `F<feature>:<role>:<face it was built on>`, the same shape as today's
-  `F<f>:inner:<face>` and `F<f>:blend:<edge>`: a flange's top is named after the rim it stands on;
-- an optional **definition ordinal** on a made face, which piece numbering uses before anything
-  else.
+creation order never does. One small engine extension carries this, shaped like what the engine
+already has: a **grown face**, `F<feature>:<role>:<face it was built on>`, the same shape as today's
+`F<f>:inner:<face>` and `F<f>:blend:<edge>`. A flange's top is named after the rim it stands on.
 
 ## The names a sheet's faces get
 
@@ -74,7 +78,7 @@ engine already has:
 | a bend zone | `F<f>:bend.inner:<rim>`, `F<f>:bend.outer:<rim>`, `F<f>:bend.end0:<rim>`, `bend.end1` |
 | a flange's rim past its bend's end, where a closed corner runs it on | `F<f>:past0:<rim>`, `past1` (`past0` at the joint's anchor origin) when its own feature closed the corner; `F<g>:past0:<bend end>` when a later feature `g` did |
 | a tab's caps (bend material riding with one panel) | `F<f>:tab.top:<rim>`, `tab.bottom` when the bend's own feature made the tab; `F<cut>:tab.top:<bend face on that side>` when a later cut freed it |
-| a hole or cut wall | `F<cut>:side:<curve>`, pieces told apart by the faces that bound them, else `#k` by where each starts along the curve; a profile flange's holes and slots are its own, `F<f>:side:<curve>` after its profile sketch's curves |
+| a hole or cut wall | `F<cut>:side:<curve>`, pieces told apart by the faces that bound them; a profile flange's holes and slots are its own, `F<f>:side:<curve>` after its profile sketch's curves |
 | a relief wall | `F<f>:relief(<edge between the two rims>)`, `<f>` the feature whose build cut it |
 | a converted sheet's faces | the source body's face names, carried |
 
@@ -118,7 +122,7 @@ Some of what we wrote on #6748 and in reviews was wrong. If your PR follows it, 
    panel a sketch made reports its rims' sketch curves as origins, and the engine names them.
    Code keyed to a base panel's curves (`base_curves`) goes.
 3. **`F<feature>.<k>` panel names, and pick or panel order in names.** Replaced by recipe keys and
-   definition ordinals.
+   by the names of what bounds a piece.
 4. **Sheet-specific face and edge names** (`sheet:<body>:…`, `<panel>:rim.<rim>:top`). They were a
    second naming system. Sheets report parts; the engine names.
 5. **The flat laid out in the first panel's plane** (`places.first()`, develop rooted at panel 0).
@@ -127,17 +131,18 @@ Some of what we wrote on #6748 and in reviews was wrong. If your PR follows it, 
 
 ## What the central engine still gets wrong, and why it waits
 
-The interface above is final: what a feature reports does not change when the engine is fixed.
-These are in how the engine stores, numbers and finds names, and sheets meet each of them:
+The interface above is final: what a feature reports does not change when the engine is fixed,
+except the numbers in item 8. These are in how the engine stores, numbers and finds names, and
+sheets meet each of them:
 
 1. **A merged face is named after its first origin by face index.** A join flush with a panel's
    cap names the result after whichever cap sorts first.
 2. **Pieces nothing around them tells apart are numbered by place on the display mesh**, or by
    origin face index for older features. A hole's two halves can swap `#1` and `#2` when the part
-   is mirrored. The definition ordinal above fixes this for faces that report one.
+   is mirrored. Pieces told apart by what bounds them need no number.
 3. **A split pick resolves to the nearest piece, or is refused.** A sketch on a flange's top that a
-   later slot cuts in two attaches to one piece by its stored point; #7990 change 5 resolves to
-   all pieces.
+   later slot cuts in two attaches to one piece by its stored point, which is banned above; #7990
+   change 5 resolves to all pieces.
 4. **Body identity follows the least face name.** A cut that parts a sheet into two bodies gives
    the first body's name to whichever piece's least face name sorts first.
 5. **A face with no history falls back to geometry on the display mesh** (`F<k>:face:<i>`), which
@@ -147,11 +152,16 @@ These are in how the engine stores, numbers and finds names, and sheets meet eac
    name a piece qualifier belongs to. #7990 change 3 (structured, one level deep) fixes both.
 7. **A reference to an alias finds nothing.** After a join merges a tab into a panel's cap, a
    sketch on the tab is lost rather than following the merged face.
+8. **Some faces are still told apart by a number or a place.** A made face can carry an `ordinal`
+   (`lineage.rs`), and tied pieces are sorted by it (`history_names.rs`). `end0`, `end1`,
+   `bend.end0`, `bend.end1`, `past0` and `past1` go by where the joint's anchor starts. Both break
+   the rule at the top of this page. Saved designs hold these names, so replacing them is a step of
+   its own.
 
 We are not fixing these in the sheet work. Each change touches every feature, one changes the save
 format, and others are working in the same code now (#5861, #11359, #11658, #13147). They get one
 pass, as their own pull request, in the proposal's order of work, after #9245 merges: first a count
-of how every reference resolves, then lineage fallback, ordinals, all-pieces picks, body identity,
-and structured names. Until then, feature code must not work around them: no local renumbering, no
-local fallbacks, no names built in feature code. A workaround in one feature is one more place the
-pass has to find.
+of how every reference resolves, then lineage fallback, removing the numbers, all-pieces picks, body
+identity, and structured names. Until then, feature code must not work around them: no local
+renumbering, no local fallbacks, no names built in feature code. A workaround in one feature is one
+more place the pass has to find.

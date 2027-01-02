@@ -1,0 +1,110 @@
+{
+  "en": {
+    "ui.save_mesh.threads": "Threads",
+    "ui.save_mesh.threads_break": "modeling it made {features} fail",
+    "ui.save_mesh.threads_cosmetic": "{thread} stays a cosmetic thread in the file: {reason}",
+    "ui.save_mesh.threads_design": "As in the design",
+    "ui.save_mesh.threads_failed": "modeling it failed ({error})",
+    "ui.save_mesh.threads_modeled": "Modeled in the file",
+    "ui.save_mesh.threads_note": "Cosmetic threads of the design to model for the file: {count}. The design keeps them cosmetic.",
+    "ui.save_mesh.threads_own_size": "{thread} is written at its own size, without the clearance: {reason}",
+    "ui.save_mesh.threads_tapped": "a tapped hole takes no clearance, so its thread is written at its own size: {holes}",
+    "ui.save_mesh.threads_written": "Threads of the design modeled for the file: {count}"
+  },
+  "ar": {
+    "ui.save_mesh.threads": "الأسنان",
+    "ui.save_mesh.threads_break": "بعد نمذجته تفشل: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: يبقى سنًا شكليًا في الملف: {reason}",
+    "ui.save_mesh.threads_design": "كما في التصميم",
+    "ui.save_mesh.threads_failed": "تعذرت نمذجته ({error})",
+    "ui.save_mesh.threads_modeled": "منمذجة في الملف",
+    "ui.save_mesh.threads_note": "أسنان التصميم الشكلية التي ستُنمذج من أجل الملف: {count}. تبقى شكلية في التصميم.",
+    "ui.save_mesh.threads_own_size": "{thread}: كُتب بمقاسه الأصلي من دون الخلوص: {reason}",
+    "ui.save_mesh.threads_tapped": "الثقب المسنن لا يأخذ خلوصًا، لذلك كُتبت أسنانه بمقاسها الأصلي: {holes}",
+    "ui.save_mesh.threads_written": "أسنان التصميم التي نُمذجت من أجل الملف: {count}"
+  },
+  "de": {
+    "ui.save_mesh.threads": "Gewinde",
+    "ui.save_mesh.threads_break": "mit dem modellierten Gewinde schlagen fehl: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: bleibt in der Datei ein kosmetisches Gewinde: {reason}",
+    "ui.save_mesh.threads_design": "Wie im Entwurf",
+    "ui.save_mesh.threads_failed": "das Modellieren ist fehlgeschlagen ({error})",
+    "ui.save_mesh.threads_modeled": "In der Datei modelliert",
+    "ui.save_mesh.threads_note": "Kosmetische Gewinde des Entwurfs, die für die Datei modelliert werden: {count}. Im Entwurf bleiben sie kosmetisch.",
+    "ui.save_mesh.threads_own_size": "{thread}: im eigenen Maß geschrieben, ohne das Spiel: {reason}",
+    "ui.save_mesh.threads_tapped": "Eine Gewindebohrung bekommt kein Spiel, ihr Gewinde ist daher im eigenen Maß geschrieben: {holes}",
+    "ui.save_mesh.threads_written": "Für die Datei modellierte Gewinde des Entwurfs: {count}"
+  },
+  "he": {
+    "ui.save_mesh.threads": "תבריגים",
+    "ui.save_mesh.threads_break": "לאחר המידול שלו נכשלים: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: נשאר תבריג סמלי בקובץ: {reason}",
+    "ui.save_mesh.threads_design": "כמו בתכנון",
+    "ui.save_mesh.threads_failed": "המידול שלו נכשל ({error})",
+    "ui.save_mesh.threads_modeled": "ממודלים בקובץ",
+    "ui.save_mesh.threads_note": "תבריגים סמליים של התכנון שימודלו עבור הקובץ: {count}. בתכנון הם נשארים סמליים.",
+    "ui.save_mesh.threads_own_size": "{thread}: נכתב במידה שלו, ללא המרווח: {reason}",
+    "ui.save_mesh.threads_tapped": "קדח מתוברג אינו מקבל מרווח, ולכן התבריג שלו נכתב במידה שלו: {holes}",
+    "ui.save_mesh.threads_written": "תבריגים של התכנון שמודלו עבור הקובץ: {count}"
+  },
+  "ja": {
+    "ui.save_mesh.threads": "ねじ",
+    "ui.save_mesh.threads_break": "モデル化すると次のフィーチャが失敗します: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: ファイルでは簡略表示のねじのままです: {reason}",
+    "ui.save_mesh.threads_design": "デザインのまま",
+    "ui.save_mesh.threads_failed": "モデル化に失敗しました ({error})",
+    "ui.save_mesh.threads_modeled": "ファイル内でモデル化",
+    "ui.save_mesh.threads_note": "ファイル用にモデル化するデザインの簡略表示のねじ: {count}。デザインでは簡略表示のままです。",
+    "ui.save_mesh.threads_own_size": "{thread}: すきまなしの元の寸法で書き込みました: {reason}",
+    "ui.save_mesh.threads_tapped": "ねじ穴にはすきまを付けないため、ねじは元の寸法で書き込みました: {holes}",
+    "ui.save_mesh.threads_written": "ファイル用にモデル化したデザインのねじ: {count}"
+  },
+  "ko": {
+    "ui.save_mesh.threads": "나사산",
+    "ui.save_mesh.threads_break": "모델링하면 다음 피처가 실패합니다: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: 파일에서 표시용 나사산으로 남습니다: {reason}",
+    "ui.save_mesh.threads_design": "디자인과 같게",
+    "ui.save_mesh.threads_failed": "모델링하지 못했습니다 ({error})",
+    "ui.save_mesh.threads_modeled": "파일에서 모델링",
+    "ui.save_mesh.threads_note": "파일용으로 모델링할 디자인의 표시용 나사산: {count}. 디자인에는 표시용으로 남습니다.",
+    "ui.save_mesh.threads_own_size": "{thread}: 틈새 없이 원래 크기로 기록했습니다: {reason}",
+    "ui.save_mesh.threads_tapped": "탭 구멍에는 틈새를 적용하지 않으므로 나사산을 원래 크기로 기록했습니다: {holes}",
+    "ui.save_mesh.threads_written": "파일용으로 모델링된 디자인의 나사산: {count}"
+  },
+  "pl": {
+    "ui.save_mesh.threads": "Gwinty",
+    "ui.save_mesh.threads_break": "po jego wymodelowaniu nie działają: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: w pliku pozostaje gwintem kosmetycznym: {reason}",
+    "ui.save_mesh.threads_design": "Jak w projekcie",
+    "ui.save_mesh.threads_failed": "modelowanie nie powiodło się ({error})",
+    "ui.save_mesh.threads_modeled": "Modelowane w pliku",
+    "ui.save_mesh.threads_note": "Gwinty kosmetyczne projektu do wymodelowania na potrzeby pliku: {count}. W projekcie pozostają kosmetyczne.",
+    "ui.save_mesh.threads_own_size": "{thread}: zapisany w swoim wymiarze, bez luzu: {reason}",
+    "ui.save_mesh.threads_tapped": "Otwór gwintowany nie ma luzu, więc jego gwint zapisano w swoim wymiarze: {holes}",
+    "ui.save_mesh.threads_written": "Gwinty projektu wymodelowane na potrzeby pliku: {count}"
+  },
+  "vi": {
+    "ui.save_mesh.threads": "Ren",
+    "ui.save_mesh.threads_break": "khi dựng hình ren này, các tính năng sau bị lỗi: {features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}: vẫn là ren biểu diễn trong tệp: {reason}",
+    "ui.save_mesh.threads_design": "Như trong thiết kế",
+    "ui.save_mesh.threads_failed": "không dựng hình được ({error})",
+    "ui.save_mesh.threads_modeled": "Dựng hình trong tệp",
+    "ui.save_mesh.threads_note": "Ren biểu diễn của thiết kế sẽ được dựng hình cho tệp: {count}. Trong thiết kế chúng vẫn là ren biểu diễn.",
+    "ui.save_mesh.threads_own_size": "{thread}: được ghi theo kích thước của chính nó, không có khe hở: {reason}",
+    "ui.save_mesh.threads_tapped": "Lỗ ta rô không có khe hở, nên ren của nó được ghi theo kích thước của chính nó: {holes}",
+    "ui.save_mesh.threads_written": "Ren của thiết kế đã dựng hình cho tệp: {count}"
+  },
+  "zh": {
+    "ui.save_mesh.threads": "螺纹",
+    "ui.save_mesh.threads_break": "建模后以下特征失败：{features}",
+    "ui.save_mesh.threads_cosmetic": "{thread}：在文件中仍为装饰螺纹：{reason}",
+    "ui.save_mesh.threads_design": "与设计相同",
+    "ui.save_mesh.threads_failed": "建模失败（{error}）",
+    "ui.save_mesh.threads_modeled": "在文件中建模",
+    "ui.save_mesh.threads_note": "设计中将为文件建模的装饰螺纹：{count}。设计中仍为装饰螺纹。",
+    "ui.save_mesh.threads_own_size": "{thread}：按自身尺寸写入，未加间隙：{reason}",
+    "ui.save_mesh.threads_tapped": "螺纹孔不加间隙，因此其螺纹按自身尺寸写入：{holes}",
+    "ui.save_mesh.threads_written": "设计中已为文件建模的螺纹：{count}"
+  }
+}

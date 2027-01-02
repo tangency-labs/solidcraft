@@ -140,6 +140,7 @@ const NO_KERNEL: &[&str] = &[
     "of_body",
     "inertia_tensor",
     "is_valid",
+    "is_stopped",
     "failed_tests",
     "native",
     "arrays_keeping_splines",
@@ -181,6 +182,7 @@ const NO_KERNEL: &[&str] = &[
     "is_generic_kernel_failure",
     "is_axis_inside_face",
     "is_failed_operation",
+    "is_no_solid",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -235,7 +237,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
-    "shell_faces_with_walls",
+    "shell_faces_noted",
     "curved_wall_at_four_face_corner",
     "rest_of_flat_ends",
     "rounds_left_on_edges",
@@ -264,8 +266,10 @@ const ANSWERING: &[&str] = &[
     "extend_sheet",
     "extend_sheet_measured",
     "extend_sheet_keeping_splits",
+    "extend_flat_sheet",
     "extend_pick",
     "extend_distances_at_corners",
+    "shrink_sheet",
     "extend_room_to_a_turn",
     "face_points",
     "face_point",
@@ -285,6 +289,7 @@ const ANSWERING: &[&str] = &[
     "classify_points",
     "refuting_point",
     "right_at_every_point",
+    "has_sunk_cylinder",
     "mass_properties",
     "clearly_encloses_volume",
     "bounds",
@@ -460,7 +465,7 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
-    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+    says("shell_faces_noted", a.shell_faces_noted(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
     says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
     says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
@@ -496,15 +501,20 @@ fn every_entry_point_answers() {
     says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, Some(p(5.0, 5.0, 5.0)), &[]));
     says("trim_sheet_by_solid", sheet.trim_sheet_by_solid(&a, None, &[p(5.0, 5.0, 5.0)]));
     says("split_sheet", a.split_sheet(&sheet));
-    says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
+    assert!(sheet.untrim_face(usize::MAX, 0.1, Holes::All, true, false).is_err());
+    says("untrim_face", sheet.untrim_face(0, 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
+    says("extend_flat_sheet", sheet.extend_flat_sheet(&[p(5.0, 0.0, 5.0), p(10.0, 5.0, 5.0)], 0.1, 1.0));
     assert!(matches!(says("extend_pick", sheet.extend_pick(p(5.0, 0.0, 5.0), 0.1)), Some(Some(_))));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
+    says("shrink_sheet", sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, 1.0));
+    assert!(sheet.shrink_sheet(&[], 0.1, 1.0).is_err());
+    assert!(sheet.shrink_sheet(&[p(5.0, 0.0, 5.0)], 0.1, -1.0).is_err());
     says("face_points", a.face_points());
     says("face_point", a.face_point(0));
     says("trim_by_dropped_curves", sheet.trim_by_dropped_curves(std::slice::from_ref(&lines), &[p(5.0, 5.0, 5.0)], 1e-6));
@@ -529,6 +539,8 @@ fn every_entry_point_answers() {
         a.refuting_point(&t, BooleanOp::Union, a.boolean(&t, BooleanOp::Union).ok().flatten().as_ref(), &[[7.0, 7.0, 10.0], [f64::NAN; 3]], 0.0),
     );
     says("right_at_every_point", a.right_at_every_point(&t, BooleanOp::Union, None, &[[7.0, 7.0, 10.0], [f64::NAN; 3]]));
+    says("has_sunk_cylinder", a.has_sunk_cylinder(&t));
+    says("has_sunk_cylinder", a.has_sunk_cylinder(&a));
     says("mass_properties", a.mass_properties(1e-6));
     says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());

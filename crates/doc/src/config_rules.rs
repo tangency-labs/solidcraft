@@ -341,7 +341,25 @@ impl Document {
             let matched =
                 condition(self, &values, &rule.condition, rule.length_unit.as_deref()).map_err(|e| invalid(&format!("rule `{}`: {e}", rule.name)))?;
             if matched && !self.restriction_holds(&values, &rule.effect, rule.length_unit.as_deref())? {
-                return Err(invalid(&format!("rule `{}` restricts the final value", rule.name)));
+                let parameter = match &rule.effect {
+                    RuleEffect::ParameterRange { parameter, .. } | RuleEffect::AllowParameterValues { parameter, .. } => parameter,
+                    _ => continue,
+                };
+                let detail = values
+                    .get(parameter)
+                    .and_then(|value| {
+                        let kind = value.kind()?;
+                        let unit = self
+                            .param(parameter)
+                            .map(|p| p.unit.as_str())
+                            .filter(|unit| expr::unit_info(unit).is_some_and(|(unit_kind, _)| unit_kind == kind))
+                            .unwrap_or_else(|| kind.default_unit());
+                        let (_, scale) = expr::unit_info(unit)?;
+                        let suffix = if kind == expr::Kind::Unitless { String::new() } else { format!(" {unit}") };
+                        Some(format!(": {parameter} = {}{suffix}", value.v / scale))
+                    })
+                    .unwrap_or_default();
+                return Err(invalid(&format!("rule `{}` restricts the final value{detail}", rule.name)));
             }
         }
         Ok(())
@@ -638,6 +656,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edit_limit_error_reports_evaluated_values_in_parameter_units() {
+        let mut doc = design();
+        doc.set_param("count", "2 * 3", Some("none"), None).unwrap();
+        let mut allowed =
+            rule("allowed", RuleCondition::Always, RuleEffect::AllowParameterValues { parameter: "count".into(), expressions: vec!["2".into()] });
+        allowed.enforce_on_edit = true;
+        doc.configs.rules = vec![allowed];
+        let message = doc.check_edit_limits().unwrap_err().to_string();
+        assert!(message.ends_with("count = 6"), "{message}");
+
+        doc.set_param("length", "50.8 mm", Some("in"), None).unwrap();
+        let mut range = rule(
+            "range",
+            RuleCondition::Always,
+            RuleEffect::ParameterRange { parameter: "length".into(), minimum: "0 in".into(), maximum: "1 in".into() },
+        );
+        range.enforce_on_edit = true;
+        doc.configs.rules = vec![range];
+        let message = doc.check_edit_limits().unwrap_err().to_string();
+        assert!(message.ends_with("length = 2 in"), "{message}");
+    }
     #[test]
     fn suppression_without_column_depends_only_on_new_row() {
         let mut doc = design();

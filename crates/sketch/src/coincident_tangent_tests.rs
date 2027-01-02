@@ -474,11 +474,16 @@ fn point_on_circle_with_tangent_distance_x_is_fully_constrained() {
     let rep = solve(&mut sk);
     assert!(rep.ok(), "{rep:?}");
     assert_eq!(rep.dof, 0, "{rep:?}");
+    // #43692: held by the touch alone, and firmly once its height is given too.
+    assert_eq!(rep.touching, 1, "{rep:?}");
     assert!(rep.point_determined[p], "{rep:?}");
     assert!(rep.redundant.is_empty(), "{rep:?}");
     for ci in 0..sk.constraints.len() {
         assert!(determined_by(&sk, ci).is_empty(), "constraint {ci} should not be redundant");
     }
+    sk.add_constraint(ConstraintKind::DistanceY { p: origin, q: p, value: 0.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.touching == 0, "{rep:?}");
 }
 
 #[test]

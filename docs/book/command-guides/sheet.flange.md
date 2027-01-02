@@ -44,10 +44,19 @@ solid edge does not become a sheet metal edge just by selecting Flange.
   cut back square, with the rule's gap between them, whether one feature or
   separate features made them. Pick **Overlap** in the corner's card to have one
   wall cover the other instead. To
-  keep a flange off a corner, set its **Start Set-back** or **End Set-back**
-  (`start_setback`/`end_setback`) under Advanced.
+  keep a flange off a corner, give each edge a flange feature of its own and
+  set its **Start Set-back** or **End Set-back**
+  (`start_setback`/`end_setback`) under Advanced. Look at the corner
+  afterwards: where the bend reliefs of two set-back flanges cross, they part
+  the corner from the base, and a longer set-back keeps them clear of each
+  other. Where two edges of one feature meet, the corner closes as without
+  set-backs; a feature warns when its set-backs or extensions apply at none
+  of its ends.
 - **Do** inspect warnings and the flat pattern; a relief that cannot fit may be
   left out with a warning.
+- **Do** give every line of a contour room for the bends at its ends: a line that
+  is too short is refused, with the length it needs. Draw it longer or use a
+  smaller bend radius.
 - **Don't** confuse height with sheet thickness. The rule owns thickness.
 - **Don't** select a sketch point for an edge flange: choose an edge of the
   sheet. For a base flange, select a closed sketch region instead.

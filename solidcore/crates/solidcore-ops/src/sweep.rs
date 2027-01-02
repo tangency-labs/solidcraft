@@ -37,6 +37,9 @@ use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::{
+    brep_mass_properties_estimated, MassPropertyRequest,
+};
 use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_surface::{
@@ -56,9 +59,8 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
-    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends,
-    refuse_folded_wall, SkinSources,
+    create_loft_primitive, create_skin_primitive, create_skin_primitive_with_sources,
+    create_skin_primitive_with_sources_and_ends, refuse_folded_wall, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -116,6 +118,7 @@ pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
 use crate::error::status;
+use crate::measure::centroidal_properties;
 use crate::order::{self, Order};
 use crate::session::{read_body, run, with_body};
 use crate::{Error, Result};
@@ -2058,6 +2061,19 @@ pub fn loft_section_closed(chain: &[solidcore_record::Seg2], tol: f64) -> bool {
         })
 }
 
+/// Whether two segments of an already checked chain travel in the same tangent direction at
+/// their join.
+#[must_use]
+pub fn loft_section_tangent_join(
+    previous: &solidcore_record::Seg2,
+    current: &solidcore_record::Seg2,
+) -> bool {
+    solidcore::sweep::loft_sections::section_tangent_join(
+        &convert::seg2(previous),
+        &convert::seg2(current),
+    )
+}
+
 /// Whether an ordered sketch chain spans a plane of its own: it has a segment that is not a line,
 /// or lines that do not all lie on one line (to `1e-9` of its size). A loft's square end
 /// ([`LoftEnd::Square`]) takes its section's plane from the section itself, so a straight
@@ -3730,7 +3746,11 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
-/// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// plane, walls that cross or meet in one point between two sections); [`Error::Refused`] for
+/// walls that fold; [`Error::Empty`], [`Error::NotSolid`]. With a capped loft and a square or
+/// drafted end whose weight differs from 1, [`Error::Refused`] too for a crossing found between
+/// its trimmed faces or within a face, and for a result with no volume. Unit weights keep the
+/// existing acceptance unchanged.
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
@@ -3751,11 +3771,75 @@ pub fn loft_with_ends(
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
+}
+
+/// Whether an end's non-default strength needs the finished solid checked. Unit strengths
+/// retain the construction and acceptance of saved lofts, including closely spaced sections.
+fn strengthened_end(end: LoftEnd) -> bool {
+    match end {
+        LoftEnd::Free => false,
+        LoftEnd::Square { weight, .. } | LoftEnd::Drafted { weight, .. } => weight != 1.0,
+    }
+}
+
+/// The accuracy [`has_volume`] asks for: the application's own measure's, so a loft it passes
+/// has a volume there too.
+const LOFT_VOLUME_ACCURACY: f64 = 1e-8;
+
+/// Whether the closed body `b` measures a volume above 0. A region the kernel is not sure is
+/// material, no volume, and an integral that does not converge are all "no"; stopped work and
+/// a call the kernel has not got are errors.
+fn has_volume(k: &Kernel, b: &mut Brep) -> solidcore::Result<bool> {
+    let request = MassPropertyRequest::centroidal();
+    match centroidal_properties(|attributes| {
+        brep_mass_properties_estimated(k, b, LOFT_VOLUME_ACCURACY, &request, attributes)
+    }) {
+        Ok(measured) => Ok(measured.volume > 0.0),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Finish a solid with strengthened ends only after checking its trimmed faces for crossings.
+/// Shared edges are not crossings, but an adjacent wall can cross the interior of its cap.
+/// The queries return positive witnesses, not a certificate that every pair is disjoint, so a
+/// closed result that measures no volume is refused too. A cancellation is never a refusal.
+pub(crate) fn finish_strengthened_loft(
+    k: &mut Kernel,
+    b: Brep,
+    cap: bool,
+    ends: [LoftEnd; 2],
+) -> solidcore::Result<Out<Brep>> {
+    use solidcore::topology::brep::validation::crossing::first_loft_crossing;
+
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    let changed = ends.map(strengthened_end);
+    if !cap || changed == [false; 2] {
+        return finish_closed(k, b, expect);
+    }
+    if first_loft_crossing(k, &b)?.is_none() {
+        let mut made = match finish_closed(k, b, expect)? {
+            Ok(b) => b,
+            Err(e) => return Ok(Err(e)),
+        };
+        if has_volume(k, &mut made)? {
+            return Ok(Ok(made));
+        }
+    }
+    let reason = match changed {
+        [true, true] => "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart",
+        [true, false] => "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+        _ => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+    };
+    Ok(Err(Error::Refused {
+        operation: "loft",
+        reason,
+    }))
 }
 
 /// The skin of [`loft_with_ends`] on the caller's kernel `k`, as the kernel made it (not yet
@@ -3764,7 +3848,8 @@ pub fn loft_with_ends(
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// The kernel's, as it reports them, a skin whose walls cross or meet in one point between two
+/// sections among them; inside, [`Error::Argument`] for both ends free, a weight
 /// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
 /// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
@@ -3779,7 +3864,7 @@ pub fn skin_with_ends(
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_skin_primitive_with_ends(
+    create_loft_primitive(
         k,
         counts,
         curves,
@@ -5226,6 +5311,7 @@ mod tests {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::geom::tol::ANG_TOL_DEG;
     use solidcore::surface::surface::Surface as KSurface;
+    use solidcore::sweep::api_surfaces::create_skin_primitive_with_ends;
     use solidcore_record::profile::Seg2;
 
     #[test]

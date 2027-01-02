@@ -1713,6 +1713,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("text", "dialog:report:gallery", Some("dialog:report:gallery"), |ui, _| {
         text(ui, "Validation report with retained units: 10 mm", Text::Report("gallery", false));
     }),
+    element!("line_picker", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
+        // Its fill reaches into the margin a card has around its lines.
+        egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| line_picker(ui, "gallery", "R  2.00 mm", true));
+    }),
     element!("shell_search_field", |ui, s| {
         shell_search_field(ui, ui.scope_id().with("shell_search"), &mut s.value, "Search");
     }),
@@ -1724,6 +1728,10 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
+    }),
+    element!("copy_values", "dialog:cell:10 × 20 mm", Some("dialog:value:Width: 10 mm"), |ui, _| {
+        let size = Values::default().number("10", "mm", "Width").text(" × ").number("20", "mm", "Height").text(" mm");
+        copy_values(ui, &size, "Size");
     }),
     element!("search_field", |ui, s| {
         search_field(ui, ui.scope_id().with("search"), &mut s.value, "Search");
