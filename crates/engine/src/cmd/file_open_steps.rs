@@ -155,7 +155,7 @@ impl OpenSteps {
         // model taken: it is read only otherwise (#29815).
         // Or for the names it has the pieces of the design's joins under (#37253), and for which steps
         // it says enough of (#19163).
-        if !reused || doc.pieces_named_before || doc.rounds_named_before || !doc.unsure_picks.is_empty() {
+        if !reused || doc.pieces_named_before || doc.rounds_named_before || doc.has_active_unsettled_unstitch() || !doc.unsure_picks.is_empty() {
             super::read_stale(&mut file.stale, &mut unread);
         }
         let names = if reused { file.stale.take() } else { None };
@@ -304,6 +304,9 @@ impl OpenSteps {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
+            if super::super::piece_names::drop_unfit_pieces(&mut self.doc, &self.model) {
+                self.model.evaluate_shared(&self.doc);
+            }
         }
         // A model taken as saved that holds a body in another component than the design records
         // (#33535) is evaluated now: these steps run outside `Session::execute`, so no refresh

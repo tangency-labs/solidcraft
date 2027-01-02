@@ -559,6 +559,10 @@ pub struct Assembly<'t> {
     pub(crate) edges_turned: usize,
     /// Spline surfaces whose first and last control lines met within the tolerance, closed.
     pub(crate) splines_closed: usize,
+    /// Sphere faces bounded by a vertex on them and the rims of their holes: completed as the
+    /// outside of those ([`Assembly::complete_outsides`]), and given a seam ([`Assembly::add_seams`]).
+    stated_outsides: usize,
+    stated_seams: usize,
     seam_repair_beyond_tolerance: f64,
     /// Control points of spline curves and surfaces whose polygon turned back on itself within
     /// the tolerance, moved to take the turn out ([`crate::topology::unfolded_curve`],
@@ -630,6 +634,8 @@ impl<'t> Assembly<'t> {
             completed_either_way: Vec::new(),
             edges_turned: 0,
             splines_closed: 0,
+            stated_outsides: 0,
+            stated_seams: 0,
             seam_repair_beyond_tolerance: 0.0,
             points_unfolded: 0,
             poles_made_exact: 0,
@@ -708,7 +714,14 @@ impl<'t> Assembly<'t> {
     /// whose producer wrote it the other way round is turned (noted); each vertex then gets its
     /// gap (with margin) as its tolerance, and one too far off refuses the edge, named
     /// `edge #origin`.
+    ///
+    /// Refused where it runs more than once round a closed conic, as in a record
+    /// ([`brep::check_interval`]).
     pub fn add_edge(&mut self, origin: u64, curve: BCurve, interval: [f64; 2], ends: [u32; 2]) -> R<(u32, bool)> {
+        // An end beside a spline's knots and an edge of no length are left to the record's own check.
+        if matches!(curve.natural(), brep::Natural::Periodic) && interval[0] < interval[1] {
+            brep::check_interval(&interval, brep::Natural::Periodic).map_err(|e| format!("edge #{origin}: {e}"))?;
+        }
         // A control polygon that turns back on itself within the tolerance is a wiggle of the
         // file's, taken out before anything is measured on the curve.
         let curve = match crate::topology::unfolded_curve(&curve, self.tol) {
@@ -1726,8 +1739,8 @@ impl<'t> Assembly<'t> {
     /// Notes in `reading` the faces that could be read either way, in shells of a solid whose
     /// volume has the certified sign its place rules out: positive for a void, negative for any
     /// other. A sign that is not certified (a volume near zero) says nothing. The estimate
-    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it leaves out the sides of a
-    /// completed face at its poles.
+    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it has no bound, and only a proved
+    /// sign may say that a face was read the wrong way.
     fn note_inside_out(&self, brep: &Brep, shells: &[Vec<(u32, bool)>], kind: Kind, reading: &mut Reading) {
         for (k, shell) in shells.iter().enumerate() {
             let held: Vec<u64> = shell
@@ -1795,7 +1808,8 @@ impl<'t> Assembly<'t> {
         self.complete_slits()?;
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
-        let outsides = self.complete_outsides(&shells)?;
+        // Those the file bounds by a point on them too are told from it, and need no word.
+        let outsides = self.complete_outsides(&shells)?.saturating_sub(self.stated_outsides);
         reading.completed.clone_from(&self.completed_either_way);
         reading.inside_out.clear();
         if outsides > 0 {
@@ -1821,7 +1835,7 @@ impl<'t> Assembly<'t> {
         // with the faces that have none. Its seam is moved, not added, so it is not noted.
         let moved = self.open_bent_seams()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
-        let seams = seams.saturating_sub(moved);
+        let seams = seams.saturating_sub(moved.saturating_add(self.stated_seams));
         if split_bands > 0 {
             notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
         }
@@ -1893,26 +1907,27 @@ impl<'t> Assembly<'t> {
         self.turn_frames()?;
         // Each edge's label and NURBS form: a circle about a revolved face's axis labelled on that
         // face's frame, so its form lies on the face's quarter grid.
-        // A circle round a torus face's tube is labelled from its tube start likewise.
+        // A circle round a torus face's tube is labelled from its tube start likewise, and one
+        // along a sphere face's meridian from its equator.
         let mut frames: Vec<Vec<brep::Frame>> = vec![Vec::new(); self.edges.len()];
-        let mut tori: Vec<Vec<BSurface>> = vec![Vec::new(); self.edges.len()];
+        let mut rounds: Vec<Vec<BSurface>> = vec![Vec::new(); self.edges.len()];
         for f in &self.faces {
             let Some(frame) = crate::kernel::form::frame_of(&f.surface) else { continue };
-            let torus = matches!(f.surface, BSurface::Torus { .. });
+            let round = matches!(f.surface, BSurface::Torus { .. } | BSurface::Sphere { .. });
             for l in &f.loops {
                 if let Bound::Edges(es) = l {
                     for (e, _) in es {
                         if let Some(slot) = frames.get_mut(*e as usize) {
                             slot.push(frame.clone());
                         }
-                        if torus && let Some(slot) = tori.get_mut(*e as usize) {
+                        if round && let Some(slot) = rounds.get_mut(*e as usize) {
                             slot.push(f.surface.clone());
                         }
                     }
                 }
             }
         }
-        for ((edge, fr), tr) in self.edges.iter_mut().zip(&frames).zip(&tori) {
+        for ((edge, fr), tr) in self.edges.iter_mut().zip(&frames).zip(&rounds) {
             let (label, interval, form) = crate::kernel::form::edge_on(&edge.curve, edge.interval, fr, tr, self.tol)
                 .ok_or_else(|| unsupported("an arc of more than one turn"))?;
             (edge.curve, edge.interval, edge.form) = (label, interval, form);
@@ -3026,7 +3041,12 @@ impl<'t> Assembly<'t> {
                             "a face that winds {turns:.1} turns about its axis on a surface that is not a cylinder or a cone"
                         )));
                     }
-                    crate::kernel::form::wound_surface(&label, extent, tol).ok_or_else(|| {
+                    // The form ends where the boundary does to a tenth of the tolerance, as the
+                    // pcurves on it follow their edges ([`wound`]): on one that ends a whole
+                    // tolerance short, the edges past its end lie as far off it, and that is all
+                    // the tolerance they have. (All of it where the form has no quarter left.)
+                    let on_form = |reach: f64| crate::kernel::form::wound_surface(&label, extent, reach);
+                    on_form(wound::LIFT * tol).or_else(|| on_form(tol)).ok_or_else(|| {
                         unsupported(format!(
                             "a face that winds {turns:.1} turns about its axis, past the {} a form takes",
                             crate::kernel::form::MAX_WOUND_QUARTERS / 4
@@ -3219,7 +3239,14 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
+                Some(e) => match e.pole_if_certified(uv, reach) {
+                    Ok(p) => p.iter().any(|p| *p),
+                    // A use's end past the knot range by more than the certificate covers is
+                    // not shown to be at a pole: the loop is held to the stricter test below,
+                    // without one, instead of losing its face (#43650).
+                    Err(why) if why.contains("OffRangeBeyondReach") => false,
+                    Err(why) => return Err(why),
+                },
                 None => false,
             })
         };
@@ -3958,6 +3985,15 @@ fn seam_only(uses: &[(u32, bool)]) -> bool {
         }
     }
     !uses.is_empty() && ways.values().all(|n| *n == [1, 1])
+}
+
+/// `loops` is one loop going round two circular seams, `a b a⁻¹ b⁻¹`, each closed on the one
+/// vertex they share: on a surface closed both ways it leaves out nothing but those two circles.
+pub(crate) fn is_circle_seams(loops: &[Bound], asm: &Assembly) -> bool {
+    let [Bound::Edges(uses)] = loops else { return false };
+    let [(a, _), (b, _), (c, _), (d, _)] = uses.as_slice() else { return false };
+    let seam = |e: &u32| asm.edges.get(*e as usize).filter(|x| matches!(x.curve, BCurve::Circle { .. })).map(|x| x.vertices);
+    a == c && b == d && a != b && seam_only(uses) && seam(a).is_some_and(|[s, t]| s == t && seam(b) == Some([s, t]))
 }
 
 /// The loop run the other way.

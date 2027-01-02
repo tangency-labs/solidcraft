@@ -1205,6 +1205,20 @@ impl DialogFolder {
         setting.or_else(|| state.folder.clone())
     }
 
+    /// The folder an Open dialog opens in when the command asks for one of its own
+    /// (`Services::open_dialog_folder`, #23906): that one while it exists, else the folder last used.
+    fn folder_asked(&self, asked: &str, is_dir: impl Fn(&std::path::Path) -> bool) -> Option<std::path::PathBuf> {
+        folder_setting(asked).filter(|f| is_dir(f)).or_else(|| self.folder_for(DialogKind::Open, is_dir))
+    }
+
+    /// The Open dialog, opening in the folder `asked` for ([`Self::folder_asked`]).
+    fn start_open(&self, asked: &std::cell::RefCell<String>, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
+        match self.folder_asked(&asked.borrow(), std::path::Path::is_dir) {
+            Some(folder) => dialog.set_directory(folder),
+            None => dialog,
+        }
+    }
+
     /// The dialog, opening in the folder for its kind when there is one.
     fn start(&self, kind: DialogKind, dialog: rfd::AsyncFileDialog) -> rfd::AsyncFileDialog {
         match self.folder_for(kind, std::path::Path::is_dir) {
@@ -1378,11 +1392,14 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let (files_folder, folders_folder, ended_folder) = (folder.clone(), folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
+    let open_dialog_folder = std::rc::Rc::<std::cell::RefCell<String>>::default();
+    let (open_asked, many_asked) = (open_dialog_folder.clone(), open_dialog_folder.clone());
     Services {
+        open_dialog_folder,
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
             note_file_window();
             // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
-            let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
+            let dialog = with_open_filters(open_folder.start_open(&open_asked, open_parent.clone()), filters);
             let future = dialog.pick_file();
             let folder = open_folder.clone();
             Box::pin(async move { folder.answer(DialogKind::Open, future.await) })
@@ -1390,7 +1407,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Insert Mesh: the same dialog, with several files allowed.
         pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
             note_file_window();
-            let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
+            let dialog = with_open_filters(many_folder.start_open(&many_asked, many_parent.clone()), filters);
             let future = dialog.pick_files();
             let folder = many_folder.clone();
             Box::pin(async move { folder.answer_all(future.await) })
@@ -2997,6 +3014,7 @@ fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: con
 
 #[test]
 fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    solidcraft_engine_app::install();
     let h = solidcraft_ui_egui::scenario::Harness::new();
     let wake = control_server::Wake::default();
     let (tx, woken) = std::sync::mpsc::channel();
@@ -3618,6 +3636,7 @@ mod prefs_writer_tests {
     #[test]
     fn app_management_mcp_tools_reach_the_real_ui_without_dialogs() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3696,6 +3715,7 @@ mod prefs_writer_tests {
     #[test]
     fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3800,7 +3820,7 @@ mod prefs_writer_tests {
     }
 
     fn new_app() -> solidcraft_ui_egui::SolveApp {
-        solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
+        solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default())
     }
 
     #[test]
@@ -4108,6 +4128,20 @@ mod dialog_folder_tests {
         assert_eq!(folder.folder_for(DialogKind::Export, exists), Some(PathBuf::from("/home/sam/Prints")));
     }
 
+    /// #23906: Insert Design, STEP and Mesh open in the folder set for them, whatever was used last;
+    /// one that is gone, or none, leaves the dialog where it opened before.
+    #[test]
+    fn a_folder_asked_for_comes_before_the_folder_last_used() {
+        let folder = DialogFolder::default();
+        assert_eq!(folder.folder_asked("", |_| true), None, "the system decides");
+        folder.design(Some("/work/lid/lid.solidcraft"));
+        let exists = |f: &Path| !f.starts_with("/gone");
+        for (asked, opens_in) in [("", "/work/lid"), ("  ", "/work/lid"), ("/gone/parts", "/work/lid"), ("/home/sam/Parts", "/home/sam/Parts")] {
+            assert_eq!(folder.folder_asked(asked, exists), Some(PathBuf::from(opens_in)), "{asked:?}");
+        }
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work/lid")), "other dialogs open where they did");
+    }
+
     /// #36253: choosing where to save a design is not yet a save. The folder may refuse the file,
     /// so the next dialog still opens in the folder used before.
     #[test]
@@ -4181,7 +4215,7 @@ mod viewport_tests {
             let ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_bundled_fonts(&ctx);
             ctx.set_zoom_factor(zoom);
-            let mut app = super::SolveApp::new(super::Session::default(), Default::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), Default::default());
             app.integrated_titlebar = true;
             app.preferences.language = "en".into();
             for (command, params) in [
@@ -4299,6 +4333,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11"] {
             let mut h = Harness::new();
             let path = h.dir.join("graphics.json");
@@ -4338,6 +4373,7 @@ mod msaa_tests {
         use serde_json::json;
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         let path = h.dir.join("graphics.json");
         std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
@@ -4357,7 +4393,7 @@ mod msaa_tests {
         use serde_json::json;
 
         for saved in [None, Some(json!(null)), Some(json!({})), Some(json!({"window_system": 7})), Some(json!({"window_system": "unknown"}))] {
-            let mut app = super::SolveApp::new(super::Session::default(), super::Services::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), super::Services::default());
             app.preferences.window_system = "wayland".into();
             super::restore_graphics_preferences(&mut app, saved.as_ref());
             assert_eq!(app.preferences.window_system, "auto", "{saved:?}");
@@ -4371,6 +4407,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11", "auto", " wayland ", " x11 "] {
             for stale in [None, Some("auto"), Some("wayland"), Some("x11")] {
                 let mut h = Harness::new();
