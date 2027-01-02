@@ -1842,10 +1842,11 @@ pub enum FeatureKind {
         from: u64,
         to: u64,
         transform: crate::Mat,
-        /// What had been taken off `bodies` when the transfer was made: it stays where it is. Empty
-        /// for bodies moved whole: a piece split off them since (a slot made deeper cuts a bar in
-        /// two) was part of what was moved, and goes along (#46122). The transfer does not work on
-        /// these bodies, so they are no references. `None` in a design saved before this was kept:
+        /// What had been taken off `bodies` when the transfer was made, that stays where it is, and
+        /// of one that was a piece itself also the body it was taken off and the other pieces of
+        /// that. Empty for bodies moved whole: a piece split off them since (a slot made deeper cuts
+        /// a bar in two) was part of what was moved, and goes along (#46122). The transfer does not
+        /// work on these bodies, so they are no references. `None` in a design saved before this was kept:
         /// pieces stay behind, as they did ([`crate::pieces_left_notes`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pieces_left: Option<Vec<crate::PieceLeft>>,

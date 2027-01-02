@@ -2927,6 +2927,54 @@ fn each_half_of_a_split_body_goes_into_its_own_component() {
     is_shown(&s, &[("Bar", one, 0, 10_000), ("Bar (1)", two, 0, 4_000), ("Bar (1)'", 0, 0, 4_000)], "cut through");
 }
 
+/// A component made of the piece that was taken off a bar. A slot from before that, in that piece, is
+/// then cut through, and what it parts from the piece is one of the bar: it stays, and the step names
+/// it, also where the bar had been removed. In a bar of 100 x 20 x 10 mm:
+/// - halved at x = 50, a slot at x = 70 to 80 leaves 4000 mm³ on each side of it;
+/// - cut at x = 60 to 70, one at x = 88 to 92 leaves 18 x 20 x 10 = 3600 and 8 x 20 x 10 = 1600 mm³.
+///
+/// The pieces beside the moved one were left on purpose, and so was what a later slot parts of those.
+#[test]
+fn what_a_slot_parts_from_a_moved_piece_is_named() {
+    for (halved, removed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("halved: {halved}, the bar removed: {removed}");
+        let mut s = if halved { halved_bar() } else { bar(100, "5 mm") };
+        if !halved {
+            slot(&mut s, 88, 4, "depth");
+            slot(&mut s, 60, 10, "10 mm");
+        }
+        if removed {
+            run(&mut s, "solid.remove", json!({"bodies": ["Bar"]}));
+        }
+        let part = raised(&mut s, "Bar (1)");
+        let (rest, whole, moved, parted, name) =
+            if halved { (10_000, 9_000, 4_000, 4_000, "Bar (1)'") } else { (12_000, 5_600, 1_600, 3_600, "Bar (2)") };
+        let other = (!removed).then_some(("Bar", 0, 0, rest));
+        let stand = |pieces: &[(&'static str, u64, i64, i64)]| other.into_iter().chain(pieces.iter().copied()).collect::<Vec<_>>();
+        is_shown(&s, &stand(&[("Bar (1)", part, 100, whole)]), &what);
+        assert_eq!(pieces_left(&s), Some(vec!["Bar".to_string()]), "{what}");
+        let step = transfer_id(&s);
+        assert_eq!(note(&mut s, step), None, "{what}: it was meant");
+        set(&mut s, "depth", "10 mm");
+        is_shown(&s, &stand(&[("Bar (1)", part, 100, moved), (name, 0, 0, parted)]), &what);
+        is_said_to_leave(&mut s, &format!("`{name}`"));
+    }
+
+    let mut s = bar(100, "5 mm");
+    slot(&mut s, 20, 5, "10 mm");
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "count1": 2, "spacing1": 25, "dir1": [1, 0, 0]}));
+    slot(&mut s, 70, 10, "depth");
+    let part = raised(&mut s, "Bar (1)");
+    let (moved, beside) = (("Bar (1)", part, 100, 4_000), ("Bar (2)", 0, 0, 4_000));
+    is_shown(&s, &[("Bar", 0, 0, 9_000), moved, beside], "in three");
+    assert_eq!(pieces_left(&s), Some(["Bar", "Bar (2)"].map(str::to_string).to_vec()));
+    let step = transfer_id(&s);
+    assert_eq!(note(&mut s, step), None, "both were left on purpose");
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", 0, 0, 4_000), moved, beside, ("Bar (3)", 0, 0, 4_000)], "in four");
+    assert_eq!(note(&mut s, step), None, "it was part of one left on purpose");
+}
+
 /// What a cut keeps of the material it removes, from x = 60 on, is no part of the bar either.
 #[test]
 fn the_material_a_cut_kept_stays_out() {
@@ -3050,6 +3098,24 @@ fn a_slot_repeated_with_join_still_splits_the_bar() {
     let pattern = run(&mut s, "solid.pattern.rectangular", pattern)["feature"].as_u64().unwrap();
     let said = note(&mut s, pattern).unwrap();
     assert!(said.contains("the cut split `Bar` into 5 bodies"), "{said}");
+}
+
+/// A slot that a mirror repeats splits pieces off the bar too. `combine`, which joins mirrored bodies
+/// to those they are made of, makes no copies of them: also where a later cut has changed one, and
+/// taken 4 x 4 x 10 = 160 of its 4000 mm³.
+#[test]
+fn the_pieces_that_a_mirrored_slot_splits_off_go_along() {
+    let mut s = bar(100, "5 mm");
+    slot(&mut s, 20, 5, "depth");
+    let mirror = json!({"features": ["Slot"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}, "combine": true});
+    run(&mut s, "solid.mirror", mirror);
+    run(&mut s, "solid.box", json!({"corner": [88, 8, 0], "length": 4, "width": 4, "height": 10, "operation": "cut"}));
+    let part = raised(&mut s, "Bar");
+    is_shown(&s, &[("Bar", part, 100, 18_840)], "as made");
+    set(&mut s, "depth", "10 mm");
+    is_shown(&s, &[("Bar", part, 100, 10_000), ("Bar (1)", part, 100, 4_000), ("Bar (2)", part, 100, 3_840)], "cut through");
+    let step = transfer_id(&s);
+    assert_eq!(note(&mut s, step), None);
 }
 
 /// A component made of one piece of a bar: when a cut then leaves other pieces, their names are

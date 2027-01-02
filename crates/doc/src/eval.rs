@@ -5573,8 +5573,13 @@ impl ModelState {
             // step's by now, was one it left.
             let (changed, beside): (Vec<&str>, Vec<&str>) =
                 names.partition(|name| by_name.get(*name).is_some_and(|b| doc.feature_index(b.feature) < Some(at)));
-            for from in changed {
-                pieces.entry(from).or_default().extend(beside.iter().map(|name| (*name, f.id)));
+            // A Split Body still says which body it cut when that one is gone.
+            let gone = match &f.kind {
+                FeatureKind::Split { body, .. } => Some(body.0.as_str()).filter(|body| !by_name.contains_key(*body)),
+                _ => None,
+            };
+            for from in changed.into_iter().chain(gone) {
+                pieces.entry(from).or_default().extend(beside.iter().filter(|name| **name != from).map(|name| (*name, f.id)));
             }
         }
         pieces
@@ -44913,7 +44918,7 @@ fn cut_split_note(doc: &Document, before: &[String], st: &ModelState) -> Option<
 /// One that repeats only cuts and joins on a body makes no copy of it, and can split it.
 pub(crate) fn joins_copies(doc: &Document, f: &Feature) -> bool {
     match &f.kind {
-        FeatureKind::Mirror { combine, .. } => *combine,
+        FeatureKind::Mirror { combine: true, bodies, .. } => !bodies.is_empty(),
         FeatureKind::Pattern { join: true, features, bodies, .. } => {
             !bodies.is_empty() || replayed_sources(doc, features).into_iter().any(|g| feature_operation(g) == Some(Operation::NewBody))
         }

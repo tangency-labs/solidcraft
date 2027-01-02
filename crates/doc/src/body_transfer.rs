@@ -103,18 +103,41 @@ impl PieceLeft {
     }
 }
 
+/// The bodies that body `name` of `st` was taken off (`taken_off`: [`ModelState::taken_off_each`]),
+/// from the last one up to a whole one, each with the step that took the next off it. A copy that
+/// its pattern left apart was no part of the body it was made of, and has none.
+fn taken_from<'a>(doc: &Document, st: &ModelState, taken_off: &HashMap<&'a str, Vec<(&'a str, u64)>>, name: &'a str) -> BTreeSet<(&'a str, u64)> {
+    let copied = |by: u64| doc.feature(by).is_some_and(|f| crate::eval::joins_copies(doc, f));
+    let mut found = BTreeSet::new();
+    let mut open = vec![name];
+    while let Some(piece) = open.pop() {
+        // Of one that is gone, any step may have been the one that made it.
+        let made = st.body(piece).map(|body| st.split_by(body));
+        for (&of, pieces) in taken_off {
+            for &(_, by) in pieces.iter().filter(|(name, by)| *name == piece && made.is_none_or(|made| made == *by)) {
+                if of != name && !copied(by) && found.insert((of, by)) {
+                    open.push(of);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// What a transfer of body `name` of `st`, the model of `doc`, keeps as `pieces_left`
 /// ([`crate::FeatureKind::BodyTransfer`]): what was taken off it, and off those pieces
 /// ([`ModelState::taken_off_each`]). One that a step between used up counts too: with that step
 /// switched off it comes back where it was. Of a body that is a piece itself, also the one it was
-/// taken off. Empty for a body that nothing was taken off: it is moved whole.
+/// taken off, and the other pieces of that one. Empty for a body that nothing was taken off: it is
+/// moved whole.
 pub fn pieces_split_off(doc: &Document, st: &ModelState, name: &str) -> Vec<PieceLeft> {
     let taken_off = st.taken_off_each(doc);
-    let mut found: BTreeSet<(&str, u64)> = BTreeSet::new();
-    let mut open = vec![name];
+    let mut found = taken_from(doc, st, &taken_off, name);
+    let mut open: Vec<&str> = found.iter().map(|(of, _)| *of).chain([name]).collect();
+    let line: HashSet<&str> = open.iter().copied().collect();
     while let Some(of) = open.pop() {
         for &(piece, by) in taken_off.get(of).into_iter().flatten() {
-            if piece != name && found.insert((piece, by)) {
+            if !line.contains(piece) && found.insert((piece, by)) {
                 open.push(piece);
             }
         }
@@ -236,8 +259,10 @@ pub fn took_along(doc: &Document, st: &ModelState, body: &ModelBody) -> Vec<u64>
 
 /// What each transfer of the timeline says of the pieces of its bodies that are still where it
 /// moved those from in `st`, the finished model, when it does not list them all as left: it isn't
-/// known then which were part of what it moved ([`takes`]). By the transfer's id. Information, not
-/// a warning: such a piece is where it always was, and may be meant to be.
+/// known then which were part of what it moved ([`takes`]). Of a body that was a piece itself, so of
+/// the other pieces of the one it was split off: a cut made deeper can split them off that one and
+/// not off the piece. By the transfer's id. Information, not a warning: such a piece is where it
+/// always was, and may be meant to be.
 pub fn pieces_left_notes(doc: &Document, st: &ModelState) -> BTreeMap<u64, String> {
     let mut notes = BTreeMap::new();
     let transfers = doc.features.iter().enumerate().take(doc.marker.unwrap_or(usize::MAX));
@@ -250,19 +275,32 @@ pub fn pieces_left_notes(doc: &Document, st: &ModelState) -> BTreeMap<u64, Strin
     let by_name = st.bodies_by_name();
     for (i, step) in transfers {
         let crate::FeatureKind::BodyTransfer { bodies, from, pieces_left, .. } = &step.kind else { continue };
-        let mut open: Vec<(&str, bool)> = bodies.iter().map(|b| (b.0.as_str(), false)).collect();
-        let mut seen: HashSet<&str> = open.iter().map(|(name, _)| *name).collect();
+        let mut kept: HashMap<&str, Vec<&PieceLeft>> = HashMap::new();
+        for piece in pieces_left.iter().flatten() {
+            kept.entry(piece.body()).or_default().push(piece);
+        }
+        let kept = |name: &str| kept.get(name).into_iter().flatten();
+        // What a later step than the listed one split off a listed body was never part of the moved one.
+        let since = |of: &str, by: u64| {
+            let before = |id: u64| doc.feature_index(id) < doc.feature_index(by);
+            kept(of).any(|piece| matches!(piece, PieceLeft::Piece { split_by, .. } if before(*split_by)))
+        };
+        // Each body whose pieces to look at, whether those were meant to stay, and whether it is one
+        // that was moved or a piece of one. The others are the bodies that those were split off.
+        let above = bodies.iter().flat_map(|b| taken_from(doc, st, &taken_off, &b.0)).map(|(of, _)| (of, false, false));
+        let mut open: Vec<(&str, bool, bool)> = above.chain(bodies.iter().map(|b| (b.0.as_str(), false, true))).collect();
+        let mut seen: HashSet<&str> = open.iter().map(|(name, ..)| *name).collect();
         // Those left, whether all are listed, and whether an empty list would take them all along.
         let (mut left, mut listed, mut would_go) = (BTreeSet::new(), true, pieces_left.is_none());
-        while let Some((of, meant)) = open.pop() {
+        while let Some((of, meant, own)) = open.pop() {
             for &(name, by) in taken_off.get(of).into_iter().flatten() {
                 let Some(piece) = by_name.get(name).copied().filter(|piece| st.split_by(piece) == by) else { continue };
                 if !seen.insert(name) {
                     continue;
                 }
                 // A listed piece keeps its own pieces with it: those are not told of.
-                let meant = meant || pieces_left.iter().flatten().any(|kept| kept.is(name, by));
-                open.push((name, meant));
+                let meant = meant || kept(name).any(|kept| kept.is(name, by)) || (!own && since(of, by));
+                open.push((name, meant, own));
                 // (one split off after the transfer was not there to be taken)
                 if doc.model_body_component(piece) == *from
                     && doc.feature_index(by).is_some_and(|split| split < i)
@@ -270,7 +308,7 @@ pub fn pieces_left_notes(doc: &Document, st: &ModelState) -> BTreeMap<u64, Strin
                 {
                     left.insert(name);
                     listed &= meant;
-                    would_go &= st.split_off_from(doc, piece).is_some();
+                    would_go &= own && st.split_off_from(doc, piece).is_some();
                 }
             }
         }
@@ -760,7 +798,7 @@ mod tests {
         let piece = |body: &str, split_by: u64| PieceLeft::Piece { body: body.into(), split_by, used_up: false };
         assert_eq!(left("Bar"), [piece("Bar (1)", slot), piece("Bar (1) (1)", second)]);
         assert_eq!(left("Bar (1)"), [piece("Bar", slot), piece("Bar (1) (1)", second)]);
-        assert_eq!(left("Bar (1) (1)"), [piece("Bar (1)", second)]);
+        assert_eq!(left("Bar (1) (1)"), [piece("Bar", slot), piece("Bar (1)", second)]);
     }
 
     /// Moved on into another component, the bar takes the later piece along there too. One that
