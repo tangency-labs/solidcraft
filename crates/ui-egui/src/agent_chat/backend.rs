@@ -79,6 +79,23 @@ impl Usage {
     }
 }
 
+/// Outcome of trying to resume a persisted conversation when reconnecting a backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// Resumed natively (`session/load` on ACP, or restored message history on API endpoints).
+    Native,
+    /// Native resume was unavailable or rejected; the backend started a fresh session and the
+    /// panel should seed the next turn with saved context.
+    Fallback(String),
+}
+
+/// One historical text turn used to hydrate an API backend's message history on restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryTurn {
+    pub user: bool,
+    pub text: String,
+}
+
 /// What a backend reports to the panel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -91,6 +108,13 @@ pub enum Event {
         agent: String,
         images: bool,
     },
+    /// The backend's active ACP session id and working folder, persisted for later `session/load`.
+    SessionId {
+        id: String,
+        cwd: String,
+    },
+    /// Outcome of resuming a previously saved conversation.
+    Resumed(ResumeOutcome),
     /// Text it streams (`thought`: its reasoning, shown dimmed).
     Text {
         thought: bool,
