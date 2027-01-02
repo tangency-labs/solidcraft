@@ -27,7 +27,7 @@ New strings go in a new `assets/locales/pending/<slug>.json` (lowercase, dashes,
 ## Other sorted lists
 - Languages (`crates/ui-egui/src/i18n.rs`): one per line, English first, then by id (tested). A new one: a catalog and a registration there.
 - `mod` lines: one per line, in the sorted group they belong to.
-- `docs/features.md` and `THIRD-PARTY-LICENSES.txt` are generated on `main` after each merge: never edit or regenerate them in a PR.
+- `docs/features.md` and `THIRD-PARTY-LICENSES.txt` are generated on `main` once a night: never edit or regenerate them in a PR.
 
 ## Wording
 Follow [UI wording and hover help](../../../docs/localization.md#english-ui-text-by-role).
