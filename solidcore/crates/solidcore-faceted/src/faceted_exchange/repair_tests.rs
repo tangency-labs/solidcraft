@@ -407,22 +407,24 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
     }
 
     // A tetrahedron with three more on the sides of one of its faces, which has no other edge and
-    // faces one way: 290 mm³, and 587.5 came back.
+    // faces one way: 290 mm³, and 587.5 came back, also without that face.
     let tetra = |corners: [V3; 4]| {
         let facets = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]];
         (corners.to_vec(), facets)
     };
     let (a, b, c) = ([0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
-    let (points, triangles) = together(&[
+    let four = together(&[
         tetra([a, b, [0.0, 0.0, 10.0], c]),
         tetra([a, b, [5.0, -2.0, -5.0], [5.0, -5.0, -2.0]]),
         tetra([a, c, [-5.0, 5.0, -2.0], [-2.0, 5.0, -5.0]]),
         tetra([b, c, [7.0, 7.0, -5.0], [9.0, 9.0, -2.0]]),
     ]);
-    let r = repaired(&points, &triangles).report;
-    assert!(!r.closed(), "{r:?}");
-    assert_eq!((r.crowded_edges, r.open_edges), (3, 0), "{r:?}");
-    assert_eq!(r.triangles_after, 16, "{r:?}");
+    for (points, triangles) in [without(four.clone(), 2), four] {
+        let r = repaired(&points, &triangles).report;
+        assert!(!r.closed(), "{r:?}");
+        assert_eq!((r.crowded_edges, r.open_edges), (3, 0), "{r:?}");
+        assert_eq!(r.triangles_after, triangles.len(), "{r:?}");
+    }
 
     // Five cubes, two of which share the edge x = y = 10, z 10..20. Facets on it are on other edges
     // of four too, and stay there: taken off, 5166.667 mm³ came back for 5000.
@@ -495,6 +497,16 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
             "{name}: {r:?}"
         );
     }
+
+    // A cube with a wedge of 480 mm³ on each of two edges that meet, without the facet between
+    // them: two of its sides are shared edges, which keep three facets and are not open.
+    // 2326.667 mm³ came back for 1960.
+    let beside = upright([[10.0, 10.0], [20.0, 12.0], [12.0, 20.0]]);
+    let lying = beside.0.iter().map(|[x, y, z]| [*y, *z, *x]).collect();
+    let over = (lying, beside.1.clone());
+    let r = repaired_parts(&[without(cube([0; 3], &[3]), 7), beside, over]).report;
+    assert!(!r.closed(), "{r:?}");
+    assert_eq!((r.crowded_edges, r.facets_unhooked), (2, 0), "{r:?}");
 }
 
 #[test]

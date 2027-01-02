@@ -1277,27 +1277,33 @@ fn crowded_edges(
     at_edge
 }
 
-/// The facets that are missing one by one: where all sides of a hole of three, or two of them
-/// beside an edge of more than two facets with two that run one way in a row round it
-/// ([`round_edge`]), are open edges of `tris`. And those edges of more than two facets.
-fn missing_facets(
-    points: &[V3],
-    tris: &[Tri],
-    uses: &HashMap<(u32, u32), u32>,
-) -> (Vec<Tri>, BTreeSet<(u32, u32)>) {
+/// The facets that are missing one by one: where each side of a hole of three is an open edge of
+/// `tris`, or one of more than two facets with two that run one way in a row round it
+/// ([`round_edge`]).
+fn missing_facets(points: &[V3], tris: &[Tri], uses: &HashMap<(u32, u32), u32>) -> Vec<Tri> {
+    // The sides that lack a facet, each the way the facet runs that is there: open edges, and
+    // those of more than two facets.
     let all_sides = tris.iter().flat_map(|t| sides(*t));
     let open: Vec<(u32, u32)> = all_sides
         .filter(|(a, b)| uses.get(&key(*a, *b)) == Some(&1))
         .collect();
-    let mut left: BTreeSet<(u32, u32)> = open.iter().copied().collect();
-    // The corners that open sides run to from each corner, and those they come from.
+    let mut crowded: Vec<(u32, u32)> = Vec::new();
+    for (edge, facets) in crowded_edges(tris, uses) {
+        let round = round_edge(points, edge, &facets).unwrap_or_default();
+        let next = round.iter().cycle().skip(1);
+        if let Some((one, _)) = round.iter().zip(next).find(|(x, y)| x.1 == y.1) {
+            crowded.push(if one.1 { edge } else { (edge.1, edge.0) });
+        }
+    }
+    let mut left: BTreeSet<(u32, u32)> = open.iter().chain(&crowded).copied().collect();
+    // The corners that these sides run to from each corner, and those they come from.
     let mut after: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut before: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (a, b) in &open {
+    for (a, b) in open.iter().chain(&crowded) {
         after.entry(*a).or_default().push(*b);
         before.entry(*b).or_default().push(*a);
     }
-    // A corner `c` with open sides from `a` to `c` and from `c` to `b`.
+    // A corner `c` with such sides from `a` to `c` and from `c` to `b`, open ones first.
     let between = |left: &BTreeSet<(u32, u32)>, a: u32, b: u32| -> Option<u32> {
         let (from_a, to_b) = (after.get(&a)?, before.get(&b)?);
         let fewer = if from_a.len() < to_b.len() {
@@ -1308,23 +1314,8 @@ fn missing_facets(
         let both = |c: &u32| left.contains(&(a, *c)) && left.contains(&(*c, b));
         fewer.iter().copied().find(both)
     };
-    let (mut missing, mut lacking) = (Vec::new(), BTreeSet::new());
-    for (edge, facets) in crowded_edges(tris, uses) {
-        let round = round_edge(points, edge, &facets).unwrap_or_default();
-        let next = round.iter().cycle().skip(1);
-        let Some((one, _)) = round.iter().zip(next).find(|(x, y)| x.1 == y.1) else {
-            continue;
-        };
-        // It runs along this edge the other way than those two.
-        let (a, b) = if one.1 { (edge.1, edge.0) } else { edge };
-        if let Some(c) = between(&left, a, b) {
-            left.remove(&(a, c));
-            left.remove(&(c, b));
-            missing.push([a, b, c]);
-            lacking.insert(edge);
-        }
-    }
-    for (b, a) in &open {
+    let mut missing = Vec::new();
+    for (b, a) in crowded.iter().chain(&open) {
         if !left.contains(&(*b, *a)) {
             continue;
         }
@@ -1335,7 +1326,7 @@ fn missing_facets(
             missing.push([*a, *b, c]);
         }
     }
-    (missing, lacking)
+    missing
 }
 
 /// The edges along which solids only touch, each with its facets, the walls left out: more than
@@ -1364,7 +1355,9 @@ fn touching_edges(points: &[V3], tris: &[Tri]) -> BTreeMap<(u32, u32), Vec<usize
         return BTreeMap::new();
     }
     let mut tris = tris.to_vec();
-    let (missing, lacking) = missing_facets(points, &tris, &uses);
+    let missing = missing_facets(points, &tris, &uses);
+    let its_sides = missing.iter().flat_map(|t| sides(*t));
+    let lacking: BTreeSet<(u32, u32)> = its_sides.map(|(a, b)| key(a, b)).collect();
     if !missing.is_empty() {
         tris.extend(missing);
         uses = edge_uses(&tris);
