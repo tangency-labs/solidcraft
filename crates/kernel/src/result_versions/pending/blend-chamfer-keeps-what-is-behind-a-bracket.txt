@@ -1,0 +1,1 @@
+blend: a chamfer asked to keep edges that ends on a step's foot keeps what lies behind a bracket or a pin against the step's side, instead of leaving a gap there (#46291)

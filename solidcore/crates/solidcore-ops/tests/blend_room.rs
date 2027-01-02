@@ -5928,8 +5928,8 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
 /// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
 /// the strip changes nothing but the hole's share. A pocket 4 x 4 from x = 19.5, 1 deep, takes
 /// 80 / 3 of the strip and leaves 12 under its floor, 2 / 3 deep on average under a pin at 21.5.
-/// A peg on the step's side cannot be held: the chamfer goes the way of one rolled past, the same
-/// answer and body. Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
+/// A peg on the step's side, 11 to 12 high and 2 wide, keeps what is behind it up to the chamfer, 1.5
+/// for each 1 over the step's foot: `2 x 1.5 x (2^2 - 1^2) / 2 = 4.5` (#46313). Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
 /// leaves the top: 6 from the edge rolled past, `sqrt(36 - 4)` keeping the foot.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
@@ -5995,18 +5995,13 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
         let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
         assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
     }
-    // held by the step's side alone, which the chamfer takes whole
+    // on the step's side alone, which the chamfer takes whole
     let peg = union(
         step(),
         make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
     );
-    let (past, past_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
-    let (kept, kept_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
-    assert_eq!(kept, past, "peg");
-    assert!(
-        kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
-        "peg: not the body rolled past gives"
-    );
+    let got = took("peg", &peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert!((got - (full - 4.5)).abs() < 1e-6, "peg: {got}");
     for (overflow, reach) in [
         (EdgeOverflow::RollPast, 6.0),
         (EdgeOverflow::KeepEdges, 32.0_f64.sqrt()),

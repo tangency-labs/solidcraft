@@ -7855,6 +7855,7 @@ mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
+mod chamfer_on_a_pad_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
 mod chamfer_past_a_short_round_saved;
@@ -19416,6 +19417,167 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
             let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
             let said = usize::from(warns && overflow == "keep_edges");
             assert_eq!(warning.matches(past).count(), said, "{what} {overflow}: {warning:?}");
+        }
+    }
+}
+
+/// #46121: a step 3 high on a plate 40 x 30 x 10 (12000), its top edge chamfered 4 with Keep edges.
+/// The chamfer ends on the step's foot, 4 x 3 / 2 = 6 of the section, also where the foot meets
+/// another inside corner: on a pad 20 long (600), and on a step that starts at the plate's side and
+/// ends 25 along it (750). Cut past, it took 4 x 4 / 2 = 8, and said nothing.
+///
+/// It ends with its edge: where the step is 3 high for 24 and 1 high from there to the plate's side, the
+/// foot is one edge all along, and the chamfer went on through the lower part, silently.
+///
+/// Where it cannot end there it cuts past as `roll_past` does, and says so:
+/// - a step 30 long against a wall 5 x 30 x 8 (900 + 1200), its edge ending at the wall: 8 x 30;
+/// - a pad 20 long whose top slopes from 2 to 3 high (500), its foot askew to the edge: 8 x sqrt(401);
+/// - the rim of a pocket 20 x 10 and 3 deep (-600), its edge ending in the pocket's corners: 8 x 20.
+#[test]
+fn a_chamfer_keeps_the_foot_of_a_step_that_ends_on_its_plate() {
+    let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
+    let bx = |corner: [i32; 3], size: [i32; 3], operation: &str| {
+        ("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation}))
+    };
+    let sloping = vec![
+        ("sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.line", json!({"points": [[10, 10], [30, 10], [30, 13], [10, 12], [10, 10]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 10, "operation": "join"})),
+    ];
+    for (what, steps, edge, whole, kept, cut_past) in [
+        ("pad", vec![bx([10, 10, 10], [20, 10, 3], "join")], [20.0, 10.0, 13.0], 12_600.0, Some(120.0), 160.0),
+        ("ends partway", vec![bx([0, 10, 10], [25, 10, 3], "join")], [12.0, 10.0, 13.0], 12_750.0, Some(150.0), 200.0),
+        ("across the plate", vec![bx([0, 10, 10], [40, 10, 3], "join")], [20.0, 10.0, 13.0], 13_200.0, Some(240.0), 320.0),
+        (
+            "against a wall",
+            vec![bx([0, 10, 10], [30, 10, 3], "join"), bx([30, 0, 10], [5, 30, 8], "join")],
+            [20.0, 10.0, 13.0],
+            14_100.0,
+            None,
+            240.0,
+        ),
+        ("sloping top", sloping, [20.0, 10.0, 12.5], 12_500.0, None, 8.0 * 401_f64.sqrt()),
+        ("pocket", vec![bx([10, 10, 7], [20, 10, 3], "cut")], [20.0, 10.0, 10.0], 11_400.0, None, 160.0),
+    ] {
+        for overflow in ["keep_edges", "roll_past"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+            for (command, params) in &steps {
+                run(&mut s, command, params.clone());
+            }
+            assert!(rel(volume(&mut s), whole) < 1e-9, "{what}: {}", volume(&mut s));
+            run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": 4, "overflow": overflow}));
+            let asked = overflow == "keep_edges";
+            let taken = if asked { kept.unwrap_or(cut_past) } else { cut_past };
+            assert!(rel(volume(&mut s), whole - taken) < 1e-9, "{what} {overflow}: {}", volume(&mut s));
+            let bevel = s.doc.features.last().unwrap().id;
+            let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning, if asked && kept.is_none() { past } else { "" }, "{what} {overflow}");
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+    for (command, params) in [bx([0, 10, 10], [24, 10, 3], "join"), bx([24, 10, 10], [16, 10, 1], "join")] {
+        run(&mut s, command, params);
+    }
+    assert!(rel(volume(&mut s), 12_880.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "solid.chamfer", json!({"edges": [[12, 10, 13]], "distance": 4, "overflow": "keep_edges"}));
+    assert!(rel(volume(&mut s), 12_880.0 - 6.0 * 24.0) < 1e-9, "beside a lower part: {}", volume(&mut s));
+    let bevel = s.doc.features.last().unwrap().id;
+    assert_eq!(s.model.result(bevel).and_then(|r| r.warning.clone()), None, "beside a lower part");
+}
+
+/// #46291: a step 40 x 10 x 3 across a plate 40 x 30 x 10, and in front of it a bracket whose arm, 6
+/// wide, touches the step's side from 0.5 to 2 over the plate (13278 in all). A chamfer of the step's
+/// top edge that keeps the step's foot stops at the arm: of its `d 3 / 2 x 40`, what lies straight
+/// behind the arm stays, `6 (d / 3) (2^2 - 0.5^2) / 2`, as with two distances. It took the side whole
+/// and left the bracket with a gap behind it. Rolled past, the chamfer is refused.
+#[test]
+fn a_chamfer_that_keeps_a_step_s_foot_stops_at_a_bracket_in_front_of_it() {
+    let part = |x: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        for (corner, size) in [([0.0, 10.0, 10.0], [40.0, 10.0, 3.0]), ([x, 2.0, 10.0], [6.0, 2.0, 2.0]), ([x, 4.0, 10.5], [6.0, 6.0, 1.5])] {
+            run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "join"}));
+        }
+        assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "{}", volume(&mut s));
+        s
+    };
+    for (what, x, sizes, want) in [
+        ("keep edges, 4", 16.0, json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
+        ("keep edges, 3.01", 16.0, json!({"distance": 3.01, "overflow": "keep_edges"}), 13_108.687_5),
+        ("keep edges, as wide as the side", 16.0, json!({"distance": 3, "overflow": "keep_edges"}), 13_109.25),
+        ("keep edges, the arm at the plate's side", 0.0, json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
+        ("two distances", 16.0, json!({"distance": 4, "distance2": 3}), 13_053.0),
+    ] {
+        let mut s = part(x);
+        let mut params = sizes;
+        params["edges"] = json!([[30, 10, 13]]);
+        run(&mut s, "solid.chamfer", params);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{what}: {}", volume(&mut s));
+        let bevel = s.doc.features.last().unwrap().id;
+        let warning = s.model.result(bevel).and_then(|r| r.warning.clone());
+        assert_eq!(warning, None, "{what}");
+    }
+    let mut s = part(16.0);
+    let refused = s.execute("solid.chamfer", &json!({"edges": [[30, 10, 13]], "distance": 4, "overflow": "roll_past"}));
+    assert!(refused.is_err(), "rolled past: {refused:?}");
+    assert!(rel(volume(&mut s), 13_278.0) < 1e-9, "rolled past: {}", volume(&mut s));
+}
+
+/// A chamfer with Keep edges wider than one flat face beside its edge, where that face goes on with no
+/// corner to keep, is the plain one and says nothing: the front top edge (40 long) of a plate 40 x 30 x
+/// 10 (12000) whose top or side a line splits, `d^2 / 2` of the section, or whose bottom edge is
+/// rounded 7 (12000 - (1 - pi / 4) 49 x 40), where the chamfer ends on the round and takes 475.36148.
+///
+/// Where a corner lies behind the line or the round, the chamfer cuts past it and says so. The body is
+/// the one `roll_past` makes:
+/// - a line splits the side of a pad 20 x 10 x 3 (600), or of a step 40 long (1200), halfway down: the
+///   chamfer cuts past the foot behind it, 8 x 20 or 8 x 40;
+/// - the plate with the round is cut off at z = 5, and the round ends there in a sharp edge. The chamfer
+///   is the plane through y = 7 - sqrt(8) at z = 10, its slope 1 / sqrt(2), and would end on the round at
+///   z = 14 / 3. Behind it stays 30 - y over z from 5 to 10;
+/// - a wall 25.9 x 5 (5180) stands on the top 4.1 from the edge, and the chamfer starts 4.17 from it.
+#[test]
+fn a_chamfer_past_a_line_that_splits_a_face_says_only_what_it_cuts_past() {
+    let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
+    let split = |face: [f64; 3], origin: [f64; 3], normal: [f64; 3]| {
+        ("solid.split_face", json!({"faces": [face], "plane": {"origin": origin, "normal": normal}}))
+    };
+    let top = [20.0, 20.0, 10.0];
+    let pad = json!({"corner": [10, 10, 10], "length": 20, "width": 10, "height": 3, "operation": "join"});
+    let edge = [20.0, 0.0, 10.0];
+    let round = 12_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 49.0 * 40.0;
+    let on_round = 475.361_480_494_312_56;
+    let step = json!({"corner": [0, 10, 10], "length": 40, "width": 10, "height": 3, "operation": "join"});
+    let halfway = || split([20.0, 10.0, 11.0], [0.0, 0.0, 11.5], [0.0, 0.0, 1.0]);
+    let fillet = || ("solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 7}));
+    let below = json!({"corner": [-1, -1, -1], "length": 42, "width": 32, "height": 6, "operation": "cut"});
+    let wall = json!({"corner": [0, 4.1, 10], "length": 40, "width": 25.9, "height": 5, "operation": "join"});
+    let cut_off = 40.0 * (5.0 * (30.0 - 7.0 + 8_f64.sqrt()) + 12.5 / 2_f64.sqrt());
+    for (what, steps, edge, distance, want, warns) in [
+        ("a line on the top", vec![split(top, [0.0, 2.0, 0.0], [0.0, 1.0, 0.0])], edge, 4.0, 12_000.0 - 320.0, false),
+        ("a line askew", vec![split(top, [0.0, 1.0, 0.0], [-0.08, 1.0, 0.0])], edge, 4.5, 12_000.0 - 405.0, false),
+        ("a line on the side", vec![split([20.0, 0.0, 5.0], [0.0, 0.0, 8.0], [0.0, 0.0, 1.0])], edge, 4.0, 12_000.0 - 320.0, false),
+        ("a round under the side", vec![fillet()], edge, 4.0, round - on_round, false),
+        ("a line on a pad's side", vec![("solid.box", pad), halfway()], [20.0, 10.0, 13.0], 4.0, 12_600.0 - 160.0, true),
+        ("a line on a step's side", vec![("solid.box", step), halfway()], [20.0, 10.0, 13.0], 4.0, 13_200.0 - 320.0, true),
+        ("a round cut off", vec![fillet(), ("solid.box", below)], edge, 4.0, cut_off, true),
+        ("a wall on the top", vec![fillet(), ("solid.box", wall)], edge, 4.0, round + 5180.0 - on_round, true),
+    ] {
+        for overflow in ["keep_edges", "roll_past"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+            for (command, params) in &steps {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": distance, "overflow": overflow}));
+            assert!(rel(volume(&mut s), want) < 1e-9, "{what} {overflow}: {} vs {want}", volume(&mut s));
+            let bevel = s.doc.features.last().unwrap().id;
+            let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+            let said = warns && overflow == "keep_edges";
+            assert_eq!(warning, if said { past } else { "" }, "{what} {overflow}");
         }
     }
 }

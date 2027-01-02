@@ -16349,16 +16349,24 @@ fn build_run_out(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Ok(None) | Err(_) => {}
         }
-        if which == RunOutPlan::PastOverlappingStrips {
+        // the blends of overlapping strips, and a chamfer that keeps the foot of a step: what it
+        // takes ends with its edge
+        if p.knows_its_ends() {
+            let to_ends = if matches!(which, RunOutPlan::PastNarrowSide { .. }) {
+                p.stopped_at([prism.from, prism.to])
+            } else {
+                *p
+            };
             let mut within = true;
             for piece in &pieces {
-                within &= p.within_picks(&corners_of(piece)?);
+                within &= to_ends.within_picks(&corners_of(piece)?);
             }
             if !within {
                 // where the edge goes on past a notch, what it takes reaches under the notch
-                // through material the strip's other blends take there: this one ends with its
-                // edge, whatever they took of the part before it
-                let Some(span) = p.pick_span() else {
+                // through material the strip's other blends take there, or past a step's end a
+                // lower one goes on: this one ends with its edge, whatever they took of the part
+                // before it
+                let Some(span) = to_ends.pick_span() else {
                     return Ok(None);
                 };
                 [prism.from, prism.to] = span;
@@ -17743,7 +17751,7 @@ fn pieces_run_on(
 /// along its own lean ([`solidcore::blend::run_out::leaning_columns`],
 /// tangency-labs/solidcraft#41690), and only where that joins nothing more, or cannot be made,
 /// square to the face. A piece nothing can hold (a peg on a
-/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
+/// side wall a round takes whole) comes loose all the same. `None` where `cut` did not come
 /// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
 /// bridge's other foot holds it).

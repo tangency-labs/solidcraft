@@ -1608,9 +1608,30 @@ refused). A chamfer alone is not built this way. Test: `blend_chamfer_corner.rs`
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
-edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Rolled
-past (the default of saved designs and of chamfers SolidCraft makes), it is built as below. Test:
-`blend_room.rs` `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`.
+edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Where the
+far edge ends in another inside corner (a pad on a plate, a step that ends partway along it), this is
+built where the chamfered edge ends on a flat face at each end. A round is not built at such a foot.
+Rolled past (the default of saved designs and of chamfers SolidCraft makes), it is built as below.
+
+Such a chamfer ends with its edge: it takes nothing past a flat face that the edge ends on
+(`RunOut::knows_its_ends`). A lower part of the step past that face keeps its foot, and what stands at
+a pad's end stays whole. An end that is not flat, as on a round plate, ends with the part. What stands
+against the swallowed face keeps what lies behind it, as what stands on the wider one does
+(`RunOut::bands`).
+
+A chamfer that is wider than a face beside its edge and does not end on that face's far edge cuts
+past it, and is counted (`chamfers_cut_past`), so that SolidCraft can say so. What the face goes on
+into with no corner to keep counts with it (`run_out::chamfer_wider_than_a_face`): in its own plane,
+past a line that splits it, over the edge; or a round or a cove along the edge that the chamfer ends
+on. It ends where the ball that touches the other face and the round touches the round.
+
+Tests: `blend_room.rs`
+`a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`,
+`blend_chamfer_keeps_foot.rs` `a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`,
+`a_chamfer_keeping_a_step_s_foot_ends_with_its_edge_beside_a_lower_part`,
+`a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`,
+`a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing`, and with a corner behind the line or the
+round the engine's `a_chamfer_past_a_line_that_splits_a_face_says_only_what_it_cuts_past`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
