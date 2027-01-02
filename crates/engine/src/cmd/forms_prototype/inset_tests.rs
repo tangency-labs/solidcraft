@@ -110,7 +110,7 @@ fn a_box_with_an_inset_end_finishes_as_a_solid_that_is_fuller_there() {
         }
         s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
         let state = s.model.state();
-        let [body] = &state.bodies[..] else { panic!("one body") };
+        let [body] = state.bodies.as_slice() else { panic!("one body") };
         crate::kernel::measure(&body.body).unwrap().volume
     };
     let (soft, tight) = (volume(false), volume(true));

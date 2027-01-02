@@ -620,7 +620,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out: 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (Angle, mode `law`: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -680,11 +680,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out. One undo step.
+/// Push boundary edges of a surface body out, or (Angle, mode `law`) build a strip off edges
+/// between two faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name.
+    /// The surface body, by name (Angle, mode `law`, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with
@@ -692,7 +693,9 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    /// How far the edges move.
+    /// How far the edges move: outward past them, or, negative, back into their face along its
+    /// surface (the face trimmed along each edge's offset across it, its neighbouring edges cut
+    /// there; not in Angle mode, `law`).
     #[serde(default)]
     pub distance: Option<LengthExpr>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]
@@ -703,6 +706,8 @@ pub struct SurfaceExtendParams {
     /// to. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub face: Option<ExtendFace>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -722,6 +727,36 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Angle (mode `law`) only: a point on the face beside the edges that the strip leaves (#35407). The
+/// handler says when it is given in another mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::vec3(&Value::deserialize(d)?)
+            .map(ExtendFace)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be [x, y, z] on a face beside the edges")))
+    }
+}
+
+impl JsonSchema for ExtendFace {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendFace".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Point3>();
+        schema.insert(
+            "description".into(),
+            "Angle (mode `law`) only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges; where two tie, as a single edge's two faces do, one of them is taken and the feature's warning says which, with a point on the other.".into(),
+        );
+        schema
+    }
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.
@@ -1195,12 +1230,21 @@ pub struct SurfaceLoftParams {
     /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
+    /// Adapt the guide copy at planar G1/G2 ends. Default: false.
+    #[serde(default)]
+    pub adapt_guide: Option<bool>,
+    /// Align the guide at [first, last] in section order. Overrides legacy planar adaptation.
+    #[serde(default)]
+    pub guide_alignment: Option<[bool; 2]>,
     /// The walls follow this chain between closed planar sketch sections, as `solid.loft`'s
     /// centerline: the walls of that solid loft without its two ends. Omit for rails, open or 3D
     /// sections, body edges, connectors, `keep_between` or ends above g0.
     #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_centerline_schema")]
     pub centerline: Option<Value>,
+    /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
+    #[serde(default)]
+    pub merge_tangent: Option<bool>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned
@@ -1223,8 +1267,9 @@ pub struct SurfaceLoftParams {
     /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
     /// pieces, or a strip with no area) it is blended, with a warning saying why. Where every
     /// section is a sketch's, closed ones are always lofted exactly, whatever this says, and so is
-    /// a loft with `connectors`. A loft with a body's edges is always blended through sampled
-    /// points, open or closed, and may round its sections' corners.
+    /// a loft with `connectors`. A loft with a body's edges is blended through sampled points, open
+    /// or closed, and may round its sections' corners, unless it follows guide rails with both
+    /// ends g0.
     #[serde(default)]
     pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:

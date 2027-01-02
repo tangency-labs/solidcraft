@@ -42,6 +42,7 @@ mod certificate;
 
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::section::GnSectionFsg;
+use crate::blend::fillet_section::station::{as_b_spline, Nurbs};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, RibPoint};
@@ -1002,6 +1003,71 @@ type RibSolve<'a> = dyn Fn(f64, f64, Point2) -> Result<Option<(f64, Point2, Poin
 type RibSolveWith<'a> =
     dyn Fn(&RibSolve<'_>, f64, f64, Point2) -> Result<Option<(f64, Point2, Point3)>> + 'a;
 
+/// Whether the B-spline surface's derivative along the parameter `dir` (0 u, 1 v) jumps on a
+/// knot line strictly between `a` and `b`, read from its net: at a knot of multiplicity its
+/// degree the pieces share a row of control points, and the derivatives on its two sides are
+/// the steps to the rows beside it, over the spans' widths and with the weights' ratios. A
+/// surface without a net has no such line.
+fn changes_speed_between(k: &Kernel, s: &Surface, dir: usize, a: f64, b: f64) -> Result<bool> {
+    let Some(n) = as_b_spline(k, s)?.and_then(|bs| Nurbs::of(&bs).ok()) else {
+        return Ok(false);
+    };
+    let (knots, p, rows, across) = if dir == 0 {
+        (&n.u, n.p, n.nu, n.nv)
+    } else {
+        (&n.v, n.q, n.nv, n.nu)
+    };
+    let (lo, hi) = (a.min(b), a.max(b));
+    // the control point of `row` at `j` across: its point and weight
+    let point = |row: usize, j: usize| -> Option<(Vec3, f64)> {
+        let at = 4 * if dir == 0 {
+            row * n.nv + j
+        } else {
+            j * n.nv + row
+        };
+        let [x, y, z, w] = *n.pw.get(at..at + 4)? else {
+            return None;
+        };
+        Some((Vec3::new(x / w, y / w, z / w), w))
+    };
+    // the last index of each inner knot
+    for m in p + 1..rows {
+        let (Some(&kn), Some(&next)) = (knots.get(m), knots.get(m + 1)) else {
+            break;
+        };
+        if kn == next || kn <= lo || kn >= hi {
+            continue;
+        }
+        let multiplicity = knots.iter().filter(|&&x| x == kn).count();
+        if multiplicity < p {
+            continue;
+        }
+        let (Some(row), Some(&before)) = (
+            m.checked_sub(p).filter(|&r| r > 0),
+            m.checked_sub(multiplicity).and_then(|q| knots.get(q)),
+        ) else {
+            continue;
+        };
+        for j in 0..across {
+            let (Some((l, wl)), Some((c, wc)), Some((r, wr))) =
+                (point(row - 1, j), point(row, j), point(row + 1, j))
+            else {
+                continue;
+            };
+            let left = (c - l) * (wl / (wc * (kn - before)));
+            let right = (r - c) * (wr / (wc * (next - kn)));
+            if (left - right).length() > SPEED_JUMP * left.length().max(right.length()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The relative jump of a surface's derivative across a knot line past which
+/// [`changes_speed_between`] counts it: far above the rounding of a smooth net's rows.
+const SPEED_JUMP: f64 = 1.0e-6;
+
 /// [`rib_of`], each of its exact rib points (the stations', the midpoints' and the
 /// certificate's) taken through `solve_with`, its faces enclosed for the certificate only with
 /// `enclose` (otherwise as upstream builds the rib, on its spans' midpoints), given the routine's own solve and the point's
@@ -1200,7 +1266,13 @@ fn tangent_end_rib_with(
         };
         sigma0 + (sigma1 - sigma0) * s
     };
-    let adaptive = zero_speed || transverse.adaptive;
+    // a rib across a line where the fillet surface's sections change speed (a joint of two of
+    // its pieces, along a rail that passes from one curve to the next) turns there in alpha:
+    // evenly spaced stations close in on that turn only as fast as their spacing. Its spans
+    // are halved first; where that ends without a fit, evenly spaced stations are next
+    let mut adaptive = zero_speed || transverse.adaptive;
+    let mut even_next = !adaptive && changes_speed_between(k, fillet, 1 - section, alpha0, alpha1)?;
+    adaptive |= even_next;
     let (d2_x, d2_fil, d2_end) = if zero_speed {
         let (_, f_u, f_v) = first_derivs(k, fillet, fil0)?;
         let (_, e_u, e_v) = first_derivs(k, end, end0)?;
@@ -1339,7 +1411,19 @@ fn tangent_end_rib_with(
     // the last span count tried stopped at a station or a span's midpoint without its exact
     // point: no fit was built, or the one built was not measured against the tolerance
     let mut stations_stopped = false;
-    while spans <= max_spans {
+    loop {
+        if spans > max_spans {
+            if !even_next {
+                break;
+            }
+            // the spans halved across the joint gave no fit: evenly spaced stations
+            even_next = false;
+            adaptive = false;
+            stations = false;
+            stations_stopped = false;
+            spans = 8;
+            halvings = 0;
+        }
         if !stations {
             // stations t = j / spans, solved from the tangent end outward
             ts.clear();
@@ -1601,6 +1685,10 @@ fn tangent_end_rib_with(
         // adaptive refinement (zero-speed ribs and transverse curved crossings): each span off
         // the rib halved at its exact midpoint
         if !solved {
+            if even_next {
+                spans = max_spans + 1;
+                continue;
+            }
             if zero_speed {
                 unsolved = true;
             } else {
@@ -1615,6 +1703,10 @@ fn tangent_end_rib_with(
             )
         });
         if !can_split {
+            if even_next {
+                spans = max_spans + 1;
+                continue;
+            }
             break;
         }
         for &(jj, alpha, uv, exact) in off.iter().rev() {

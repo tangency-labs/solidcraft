@@ -2,11 +2,14 @@
 //! its report descriptor and ids under `/sys/class/hidraw/hidrawN/device/`. Reading them is plain
 //! file I/O, so no udev or hidapi library is needed.
 
-use std::io::Read;
+use std::cell::RefCell;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use solidcraft_space_mouse::{Descriptor, Layout};
+
+use super::{CalibrationOf, Candidate, Followed, Following, ReportSource};
 
 const SYSFS: &str = "/sys/class/hidraw";
 const DEV: &str = "/dev";
@@ -32,34 +35,69 @@ pub struct Device {
     pub ids: Option<(u16, u16)>,
 }
 
-/// The first hidraw interface that is a multi-axis controller with motion axes, whoever made it.
-pub fn find() -> Option<Device> {
-    let mut names: Vec<_> = std::fs::read_dir(SYSFS).ok()?.filter_map(Result::ok).map(|entry| entry.file_name()).collect();
-    names.sort();
-    names.into_iter().find_map(|name| probe(&Path::new(SYSFS).join(&name), Path::new(DEV).join(&name)))
+/// Every hidraw interface that is a multi-axis controller with motion axes, whoever made it, in
+/// node order. All of them: the first may be a Universal Receiver with nothing paired, which opens
+/// and never sends a thing, or one the user may not open.
+pub fn find() -> Vec<Device> {
+    find_in(Path::new(SYSFS), Path::new(DEV))
 }
 
-/// Hands every report to `publish` until the device is gone (end of file or an error) or `stop`
-/// says so. `source` is non-blocking: when it has nothing, `stop` is asked and the reader waits
-/// [`IDLE_POLL`]. Reports are read and handed over exactly as they were with blocking reads.
-pub fn read_reports(mut source: impl Read, mut publish: impl FnMut(&[u8]), mut stop: impl FnMut() -> bool) {
-    let mut report = [0_u8; super::REPORT_BUFFER_BYTES];
-    loop {
-        match source.read(&mut report) {
-            Ok(0) => return,
-            Ok(size) => publish(report.get(..size).unwrap_or_default()),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if stop() {
-                    return;
-                }
-                std::thread::sleep(IDLE_POLL);
-            }
-            Err(error) => {
-                log::info!("3D mouse disconnected: {error}");
-                return;
-            }
+fn find_in(sysfs: &Path, dev: &Path) -> Vec<Device> {
+    let Ok(entries) = std::fs::read_dir(sysfs) else { return Vec::new() };
+    let mut names: Vec<_> = entries.filter_map(Result::ok).map(|entry| entry.file_name()).collect();
+    // By node number, so hidraw2 comes before hidraw12.
+    names.sort_by_cached_key(|name| (name.to_str().and_then(|name| name.strip_prefix("hidraw")?.parse::<u32>().ok()), name.clone()));
+    names.into_iter().filter_map(|name| probe(&sysfs.join(&name), dev.join(&name))).collect()
+}
+
+/// An open hidraw node. It is non-blocking, so a read never waits, whatever timeout it is given.
+pub struct Node {
+    path: PathBuf,
+    file: RefCell<Box<dyn Read>>,
+}
+
+impl Node {
+    pub fn new(path: PathBuf, file: Box<dyn Read>) -> Self {
+        Self { path, file: RefCell::new(file) }
+    }
+}
+
+impl ReportSource for Node {
+    fn read_report(&self, report: &mut [u8], _timeout_ms: i32) -> Result<usize, String> {
+        let mut file = self.file.try_borrow_mut().map_err(|error| error.to_string())?;
+        match file.read(report) {
+            Ok(0) => Err("end of file".to_string()),
+            Ok(size) => Ok(size),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            Err(error) => Err(error.to_string()),
         }
+    }
+}
+
+/// Reads every node in `open` and follows the one in use ([`Following`]), until all are gone (end of
+/// file or an error) or `look` returns None. `look` is asked whenever no node has anything, with a
+/// test of whether a path is being read, and returns the nodes to read as well; the reader then
+/// waits [`IDLE_POLL`]. `calibration` says where each device rests.
+pub(super) fn follow_reports(
+    open: Vec<Candidate<Node>>,
+    calibration: CalibrationOf<'_>,
+    mut emit: impl FnMut(Followed<'_>),
+    mut look: impl FnMut(&dyn Fn(&Path) -> bool) -> Option<Vec<Candidate<Node>>>,
+) {
+    let mut following = Following::new();
+    for node in open {
+        following.add(node, &mut emit);
+    }
+    let mut report = [0_u8; super::REPORT_BUFFER_BYTES];
+    while !following.candidates.is_empty() {
+        if following.pass(&mut report, &Instant::now, calibration, &mut emit) || following.candidates.is_empty() {
+            continue;
+        }
+        let Some(new) = look(&|path| following.candidates.iter().any(|node| node.device.path == path)) else { return };
+        for node in new {
+            following.add(node, &mut emit);
+        }
+        std::thread::sleep(IDLE_POLL);
     }
 }
 
@@ -120,33 +158,65 @@ mod tests {
         assert_eq!(seen, 1);
     }
 
+    /// Reads one scripted node, giving what was published and how often the reader looked around;
+    /// `stop` is what it is told.
+    fn read_script(script: crate::space_mouse::fake::Script, stop: bool) -> (Vec<Vec<u8>>, u32) {
+        let node = Candidate { device: Node::new("hidraw0".into(), Box::new(script)), layout: Layout::default(), ids: None, strings: Vec::new() };
+        let (mut seen, mut asked) = (Vec::new(), 0);
+        follow_reports(
+            vec![node],
+            &|_| None,
+            |event| {
+                if let Followed::Report(_, report) = event {
+                    seen.push(report.to_vec());
+                }
+            },
+            |is_read| {
+                assert!(is_read(Path::new("hidraw0")) && !is_read(Path::new("hidraw1")));
+                asked += 1;
+                (!stop).then(Vec::new)
+            },
+        );
+        (seen, asked)
+    }
+
     #[test]
     fn reports_come_through_idle_gaps_until_the_device_ends_or_a_stop() {
         use crate::space_mouse::fake::Script;
         let mut script = Script::new();
-        script.timeout(std::io::ErrorKind::WouldBlock).data(&[1, 2, 3]).timeout(std::io::ErrorKind::WouldBlock).data(&[4]).end();
-        let (mut seen, mut asked) = (Vec::new(), 0);
-        read_reports(
-            script,
-            |report| seen.push(report.to_vec()),
-            || {
-                asked += 1;
-                false
-            },
-        );
-        assert_eq!(seen, [vec![1, 2, 3], vec![4]]);
-        assert_eq!(asked, 2);
+        script.timeout(ErrorKind::WouldBlock).data(&[1, 2, 3]).timeout(ErrorKind::WouldBlock).data(&[4]).end();
+        assert_eq!(read_script(script, false), (vec![vec![1, 2, 3], vec![4]], 2));
         let mut script = Script::new();
-        script.data(&[1]).timeout(std::io::ErrorKind::WouldBlock).data(&[2]);
-        let mut seen = Vec::new();
-        read_reports(script, |report| seen.push(report.to_vec()), || true);
-        assert_eq!(seen, [vec![1]], "a stop at an idle moment ends the read");
+        script.data(&[1]).timeout(ErrorKind::WouldBlock).data(&[2]);
+        assert_eq!(read_script(script, true).0, [vec![1]], "a stop at an idle moment ends the read");
         // An unplugged device is an error, which ends the read as before.
         let mut script = Script::new();
-        script.data(&[1]).fail(std::io::ErrorKind::BrokenPipe).data(&[2]);
-        let mut seen = Vec::new();
-        read_reports(script, |report| seen.push(report.to_vec()), || false);
-        assert_eq!(seen, [vec![1]]);
+        script.data(&[1]).fail(ErrorKind::BrokenPipe).data(&[2]);
+        assert_eq!(read_script(script, false).0, [vec![1]]);
+    }
+
+    /// Every 3D mouse is found, in node order, not only the first: an idle Universal Receiver before
+    /// the SpaceMouse kept it from being read.
+    #[test]
+    fn every_3d_mouse_is_found_in_node_order() {
+        // Generic Desktop, Multi-Axis Controller: report 1 with X, Y and Z as 16-bit values.
+        const MOUSE: &[u8] = &[
+            0x05, 0x01, 0x09, 0x08, 0xa1, 0x01, 0x85, 0x01, 0x16, 0xa2, 0xfe, 0x26, 0x5e, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x75, 0x10, 0x95,
+            0x03, 0x81, 0x02, 0xc0,
+        ];
+        // Generic Desktop, Keyboard.
+        const KEYBOARD: &[u8] = &[0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0xc0];
+        let dir = std::env::temp_dir().join(format!("sc-hidraw-find-{}", std::process::id()));
+        for (name, descriptor, product) in [("hidraw12", MOUSE, "C63A"), ("hidraw2", MOUSE, "C652"), ("hidraw1", KEYBOARD, "C31C")] {
+            let device = dir.join(name).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("report_descriptor"), descriptor).unwrap();
+            std::fs::write(device.join("uevent"), format!("HID_ID=0003:0000256F:0000{product}\n")).unwrap();
+        }
+        let found = find_in(&dir, Path::new("/dev"));
+        std::fs::remove_dir_all(&dir).ok();
+        let found: Vec<_> = found.iter().map(|device| (device.path.clone(), device.ids)).collect();
+        assert_eq!(found, [(PathBuf::from("/dev/hidraw2"), Some((0x256f, 0xc652))), (PathBuf::from("/dev/hidraw12"), Some((0x256f, 0xc63a)))]);
     }
 
     #[test]

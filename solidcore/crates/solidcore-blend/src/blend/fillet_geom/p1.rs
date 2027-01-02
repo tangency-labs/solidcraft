@@ -228,6 +228,7 @@ use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_corner::p3::{FilletCorner, FilletExecutiveData};
 use crate::blend::fillet_custom_solver::{ConstantRadiusAssistedFs, OffsetSurface};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
+use crate::blend::shared_section;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
@@ -715,6 +716,11 @@ pub struct FilletVertex {
     /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
     /// solves this end. Every [`FilletVertex::set_status`] clears it.
     pub stands_in: bool,
+    /// Not upstream (SolidCraft #42941): the end of the side edge the point is classified to
+    /// where the rail comes onto it, when that is not the corner's vertex: the rail rolled over
+    /// an edge that ends there, between this side edge and the corner's own. The search for the
+    /// rail's end starts from it. Every [`FilletVertex::set_point_class`] clears it.
+    pub side_edge_near: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -733,6 +739,7 @@ impl FilletVertex {
             end_face_run_on: None,
             facing_end: None,
             stands_in: false,
+            side_edge_near: None,
         }
     }
 
@@ -763,6 +770,7 @@ impl FilletVertex {
     /// `CopyPointClass`.
     pub fn copy_point_class(&mut self, pc: &PointClassification<EntityRef>) {
         self.point_class = *pc;
+        self.side_edge_near = None;
     }
 
     /// `GetMate(lIndex)`; `None` for an index past the two mates (upstream reads out
@@ -873,6 +881,7 @@ impl FilletVertex {
     /// `SetPointClass`.
     pub fn set_point_class(&mut self, point_class: PointClassType, object: Option<EntityRef>) {
         self.point_class.set_class_object(point_class, object);
+        self.side_edge_near = None;
     }
 }
 
@@ -4291,7 +4300,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
         });
     }
     if !adjust0 && !adjust1 {
-        // Nothing need to be adjusted
+        // Nothing need to be adjusted at the ends
+        if crossed.is_none() && geom1 != geom2 {
+            share_end_section(
+                fb,
+                (geom1, at_start_of_geom1),
+                (geom2, at_start_of_geom2),
+                orient,
+                dist_tol,
+            )?;
+        }
         return Ok(crossed);
     }
     if adjust0 && adjust1 {
@@ -4400,6 +4418,43 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Not upstream (#17390): one end section for two blends that end at one ball, each on its own
+/// circle of it through the same two feet: the second is led over the sliver of the ball between
+/// them ([`shared_section::lead_in`]). Ends that are not so are left as they are.
+fn share_end_section(
+    fb: &mut FilletBrep,
+    (from_geom, from_at_start): (FilletGeomId, bool),
+    (to_geom, to_at_start): (FilletGeomId, bool),
+    [orient0, orient1]: [OrientType; 2],
+    dist_tol: f64,
+) -> Result<()> {
+    let mut section = {
+        let Some(SurfaceKind::BSpline(bs)) = fb
+            .geom_mut(from_geom)?
+            .fillet_surface_mut(None)?
+            .map(Surface::kind_mut)
+        else {
+            return Ok(());
+        };
+        let net = bs.get_or_create_gw_nurb()?;
+        net.row(if from_at_start { 0 } else { net.n() })?.to_vec()
+    };
+    if orient0 != orient1 {
+        section.reverse();
+    }
+    if let Some(SurfaceKind::BSpline(bs)) = fb
+        .geom_mut(to_geom)?
+        .fillet_surface_mut(None)?
+        .map(Surface::kind_mut)
+    {
+        let net = bs.get_or_create_gw_nurb()?;
+        if let Some(led) = shared_section::lead_in(net, &section, to_at_start, dist_tol)? {
+            *net = led;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters

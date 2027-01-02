@@ -14,6 +14,7 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use super::optional_flag;
 use crate::params::{
     UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, name_or_id_values, opt_vec3, pattern_skip, req_expr, str_, string_list,
     string_list_or_default, vec2, vec3,
@@ -419,6 +420,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
+            "min_wall?: length over 0 (the least material the hole must leave beside it, under a blind one and between its own holes, e.g. 1.6 mm for a heat-set insert; measured on every rebuild, the hole warns when there is less and is cut all the same; default: not measured); ",
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
             "series?: the series the thread is of, by its key (iso_metric_coarse, iso_metric_fine, mj, unc, unf, unef, un_constant_pitch, uns, unj, npt, nptf, npsm, npsl, npsh, bspp_g, bspt_r, pg, acme, stub_acme, trapezoidal, square, buttress_metric, buttress_inch, whitworth_bsw, whitworth_bsf, ba, knuckle, sti_inch, sti_metric, camera_filter, custom) or the catalogue's name for it (\"UNC\", \"Whitworth BSW\", \"Custom\"); with it the designation must name a thread of that series; needs thread; ",
             "hand?: right|left (the tapped thread's hand; default right; needs thread); ",
@@ -1661,26 +1663,27 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Resu
     add_feature_in(s, p, kind, true)
 }
 
-/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
-/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
-/// `old`, already has, which stays as it was there: the one at its point, else one whose name
-/// finds it there now (where `timeline.redefine` moves the point a window sends back), else one
-/// with its name. Two pieces of an end can share a name, so a name alone comes last.
-pub(super) fn flange_open_picks(
+/// For each of an edge flange's `edges`, named `names` in the model `st` before it, which edge of
+/// the flange being edited, `old`, it is (see [`FeatureKind::SheetFlange`]); `None` for a new
+/// pick. The one at its point, else one whose name finds it there now (where `timeline.redefine`
+/// moves the point a window sends back), else, `by_name`, one with its name. Two pieces of an end
+/// can share a name, so a name alone comes last.
+fn flange_edges_it_had(
     st: &solidcraft_doc::ModelState,
     old: Option<&solidcraft_doc::Feature>,
     edges: &[solidcraft_doc::FlangeEdge],
     names: &[String],
-) -> Vec<bool> {
+    by_name: bool,
+) -> Vec<Option<usize>> {
     let had = old.and_then(|f| match &f.kind {
-        FeatureKind::SheetFlange { edges, open_picks, .. } => Some((edges, open_picks, &f.edge_names)),
+        FeatureKind::SheetFlange { edges, .. } => Some((edges, &f.edge_names)),
         _ => None,
     });
-    let open: Vec<bool> = edges
+    edges
         .iter()
         .enumerate()
         .map(|(k, e)| {
-            let Some((was, open, was_named)) = had else { return true };
+            let (was, was_named) = had?;
             let point = e.point.0;
             let named = |j: usize| was_named.get(j).filter(|n| !n.is_empty());
             let found_here = |(j, o): (usize, &solidcraft_doc::FlangeEdge)| {
@@ -1688,16 +1691,55 @@ pub(super) fn flange_open_picks(
                     st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.point.0).is_ok_and(|at| at.dist(point) < 1e-6))
                 })
             };
-            let same = was
-                .iter()
+            was.iter()
                 .position(|o| o.point.0.dist(point) < 1e-9)
                 .or_else(|| was.iter().enumerate().position(found_here))
-                .or_else(|| (0..was.len()).find(|j| named(*j).is_some_and(|n| names.get(k) == Some(n))));
-            same.is_none_or(|j| open.get(j) == Some(&true))
+                .or_else(|| (0..was.len()).find(|j| by_name && named(*j).is_some_and(|n| names.get(k) == Some(n))))
         })
-        .collect();
+        .collect()
+}
+
+/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
+/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
+/// `old`, already has, which stays as it was there ([`flange_edges_it_had`]).
+pub(super) fn flange_open_picks(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<bool> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { open_picks, .. } => Some(open_picks),
+        _ => None,
+    });
+    let same = flange_edges_it_had(st, old, edges, names, true);
+    let open: Vec<bool> = same.into_iter().map(|j| j.is_none_or(|j| had.is_some_and(|open| open.get(j) == Some(&true)))).collect();
     // All read as before is saved as nothing, so an edit of an older flange adds no key.
     if open.contains(&true) { open } else { Vec::new() }
+}
+
+/// An edge flange's `setback_from` for its `edges`, as [`flange_open_picks`] has its `open_picks`:
+/// an edge the flange already had keeps what it says, and a new pick says what it is measured from
+/// now ([`solidcraft_doc::new_setback_from`], #46502). The same edge picked at another place is a
+/// new pick: that is how a flange that ran into the other one before is put right.
+pub(super) fn flange_setback_from(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<[solidcraft_doc::SetbackFrom; 2]> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { setback_from, .. } => Some(setback_from),
+        _ => None,
+    });
+    let same = flange_edges_it_had(st, old, edges, names, false);
+    let from: Vec<_> = (edges.iter().zip(same).enumerate())
+        .map(|(k, (e, same))| match same {
+            Some(j) => had.and_then(|from| from.get(j)).copied().unwrap_or_default(),
+            None => solidcraft_doc::new_setback_from(st, names.get(k), e.point.0),
+        })
+        .collect();
+    if from.iter().flatten().all(|from| *from == solidcraft_doc::SetbackFrom::AsSaved) { Vec::new() } else { from }
 }
 
 /// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before
@@ -1843,7 +1885,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let points: Vec<_> = edges.iter().map(|e| e.point).collect();
             (
                 Vec::new(),
-                solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
+                solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
             )
         }
         FeatureKind::SheetHem { edges, body, .. } => (
@@ -1900,8 +1942,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let new = solidcraft_doc::Feature { kind: kind.clone(), edge_names: names.clone(), component: s.active_component, ..(*old).clone() };
             flange_stays_on_sheet(s, &st, old, &new)
         });
-        if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
+        if let FeatureKind::SheetFlange { edges, open_picks, setback_from, .. } = &mut kind {
             *open_picks = flange_open_picks(&st, edited, edges, &names);
+            *setback_from = flange_setback_from(&st, edited, edges, &names);
         }
     }
     let face_names = {
@@ -1933,7 +1976,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         } else if matches!(kind, FeatureKind::Hole { .. }) {
             hole_face_names(s, p, &kind)?
         } else {
-            solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?
+            let mut names = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?;
+            super::face::name_on_picked_bodies(&s.model.state(), &kind, p.get("faces"), &mut names);
+            names
         }
     };
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
@@ -2283,6 +2328,12 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
     let picks = if existing { Vec::new() } else { edge_picks(s, id) };
     let warning = [warning, off_edge_warning(&picks)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
+    // A join is asked to add to its target, so an extra body beside it is one to look at, not only
+    // to know of as a cut's pieces are: a script that goes on with the target alone leaves it out,
+    // and `run` prints warnings and no notes (#45011).
+    let joins = s.doc.feature(id).and_then(solidcraft_doc::feature_operation) == Some(solidcraft_doc::Operation::Join);
+    let extra = split.as_ref().filter(|_| joins).map(|split| format!("the join left more than one body. {split}"));
+    let warning = [warning, extra].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
     let picks = picks
         .into_iter()
         .map(|p| crate::schema::features::PickedEdge {
@@ -2311,6 +2362,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         sides,
         broken: None,
         error: failure,
+        material: s.doc.feature(id).and_then(super::step_material::text),
+        entry: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -2526,6 +2579,7 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .filter(|(_, from)| now.get(from) > had.get(from))
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
+    s.note_body_origins();
     let design = s.doc.clone();
     // One a feature had stored the name of is back, not new: its rule may have been taken off.
     let new: Vec<_> = pieces.iter().filter(|(piece, _)| !doc.features.iter().any(|f| f.stored_body_names().any(|n| n == piece))).cloned().collect();
@@ -2550,9 +2604,15 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
     pieces
 }
 
-/// The physical material a piece of body `from` takes, if any.
+/// The physical material a piece of body `from` takes, if any: one of the body's own or of a body it
+/// is a copy of, not one its frame gives it.
 fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
-    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+    use solidcraft_doc::MaterialSource::{Copy, Own};
+    let own = matches!(doc.material_source(from), Some(Own | Copy(_)));
+    // `Default` says something only where the piece would follow its frame without it. The frame may
+    // be rolled back: a Break or Trim gives its pieces their material while the sketch is open.
+    let says = |m: &&str| own && (*m != solidcraft_doc::DEFAULT_MATERIAL || doc.keeps_default(from));
+    doc.resolved_body_material(from).filter(says).map(str::to_string)
 }
 
 /// Whether a cell of the active configuration says what the piece is made of, Default and none included.
@@ -2571,8 +2631,10 @@ fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was, and whether it adds
 /// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
-/// that already has its own (kept under its name from before) keeps it.
+/// that already has its own (kept under its name from before) keeps it. A material a frame gives the
+/// body is not copied: the piece has it from the frame too, and follows it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+    s.note_body_origins();
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
@@ -2847,7 +2909,10 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
         // A pasted Pattern's or Mirror's copy has these from the body it is a copy of, unless the
         // original has others of its own, or none.
         let material = from.resolved_body_material(original).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
-        if doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
+        // A body of a pasted frame or connector follows that step, which has the material it was
+        // copied with, unless the original has one of its own or of a body it is a copy of.
+        let own = matches!(from.material_source(original), Some(solidcraft_doc::MaterialSource::Own | solidcraft_doc::MaterialSource::Copy(_)));
+        if (own || !doc.body_origins.contains_key(body)) && doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
             doc.materials.insert(body.clone(), material.to_string());
         }
         match from.appearances.bodies.get(original) {
@@ -3049,6 +3114,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    append_shared_point_advice(s, params, feature, reply);
     // Advice about the profile choice is for a call that made none; the flat-profile warning below
     // is about what is extruded, so it also follows an explicit choice, and looks at the picked profiles only.
     let chose_profiles = params.get("profiles").is_some();
@@ -3075,6 +3141,23 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
             "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
              Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
         );
+    }
+}
+
+/// A To / From Object point of this call on faces of two bodies takes one of them; say which
+/// (#40867), as a face pick on two touching parts does (#12385).
+fn append_shared_point_advice(s: &Session, params: &Value, feature: &solidcraft_doc::Feature, reply: &mut Value) {
+    use solidcraft_doc::ObjectPick;
+    let picks = [("to", ObjectPick::To), ("from", ObjectPick::From), ("to2", ObjectPick::SecondTo)];
+    let given: Vec<_> = picks.into_iter().filter_map(|(key, pick)| Some((key, pick, params.get(key).and_then(vec3)?))).collect();
+    if given.is_empty() {
+        return;
+    }
+    let st = s.model.state_before(feature.id);
+    for (key, pick, point) in given {
+        if let Some((taken, held)) = solidcraft_doc::object_point_bodies(&s.doc, &st, feature, pick) {
+            append_reply_warning(reply, &super::face::shared_point_note(key, point, &held, &taken));
+        }
     }
 }
 
@@ -3458,7 +3541,7 @@ fn hole_face_names(s: &Session, p: &Value, kind: &FeatureKind) -> Result<Vec<Str
         return Ok(all);
     }
     let mut scoped = solidcraft_doc::ModelState::default();
-    scoped.bodies = st.bodies.iter().filter(|b| drilled.contains(&b.name)).cloned().collect();
+    scoped.bodies = st.bodies.only(|b| drilled.contains(&b.name));
     let own = solidcraft_doc::face_point_names(&s.doc, &scoped, kind, s.active_component)?;
     Ok(own.into_iter().zip(all).map(|(own, any)| if own.is_empty() { any } else { own }).collect())
 }
@@ -4622,7 +4705,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // (#24659). A variable or spline radius runs from the picked edge on a closed chain, where
     // the edge does matter.
     let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
-        && bool_(p, "tangent_chain").unwrap_or(true)
+        && optional_flag(p, "tangent_chain", true, cmd)?
         && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
@@ -5582,7 +5665,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
+    let tangent_chain = optional_flag(p, "tangent_chain", !full_round && !between, cmd)?;
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
@@ -6335,10 +6418,31 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
 /// every body welded to them along, in the same feature, and its reply's `note` names them.
 fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
-    let Some((p, note)) = with_welded(s, p, "moved") else { return move_bodies_as_given(s, p) };
-    let mut reply = move_bodies_as_given(s, &p)?;
-    add_note(&mut reply, &note);
+    let mut reply = match with_welded(s, p, "moved") {
+        Some((welded, note)) => {
+            let mut reply = move_bodies_as_given(s, &welded)?;
+            add_note(&mut reply, &note);
+            reply
+        }
+        None => move_bodies_as_given(s, p)?,
+    };
+    // Accepted as before, but said: a misspelt key (`to` for `translate`) reads as no movement.
+    if p.get("copy").and_then(Value::as_bool) != Some(true)
+        && ["translate", "angle", "matrix"].iter().all(|key| p.get(key).is_none_or(Value::is_null))
+    {
+        add_warning(&mut reply, "nothing moved: the call gives no `translate`, `angle` or `matrix`");
+    }
     Ok(reply)
+}
+
+/// Adds `warning` to a feature reply's `warning`, after any it has.
+fn add_warning(reply: &mut Value, warning: &str) {
+    let Some(out) = reply.as_object_mut() else { return };
+    let warning = match out.get("warning").and_then(Value::as_str) {
+        Some(had) if !had.is_empty() => format!("{had}; {warning}"),
+        _ => warning.to_owned(),
+    };
+    out.insert("warning".into(), Value::from(warning));
 }
 
 /// The bodies a `solid.move` or `solid.align` of `p` moves, by name: those `bodies` lists and
@@ -10654,6 +10758,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         (None, None | Some(Value::Null)) => None,
         (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
     };
+    // As `bridge`: a wall that was asked for and cannot be read is refused, never left unchecked.
+    let min_wall = match (expr(p, "min_wall"), p.get("min_wall")) {
+        (Some(w), _) => {
+            let v = built_length(s, w.as_str()).map_err(|why| bad(cmd, format!("min_wall: {why}")))?;
+            if !(v > 0.0) {
+                return Err(bad(cmd, "`min_wall` must be more than 0"));
+            }
+            Some(w)
+        }
+        (None, None | Some(Value::Null)) => None,
+        (None, v) => return Err(bad(cmd, format!("`min_wall` {}", expr_problem(v)))),
+    };
     // Given but unreadable (`true`, a list, an empty text): refused, never a plain countersink.
     let head_clearance = match (expr(p, "head_clearance"), p.get("head_clearance")) {
         (Some(hc), _) => Some(hc),
@@ -10894,6 +11010,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             hardware,
             far,
             clearance,
+            min_wall,
             allowance,
         },
     )?;
@@ -11347,6 +11464,7 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 /// bodies touching flush ([`super::face::FacesBody::warn`]), and a refusal that lost the face
 /// because of that says so ([`super::face::FacesBody::explain`]).
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
+    picked.refuse_hidden(&kind)?;
     match add_feature(s, p, kind) {
         Ok(out) => Ok(picked.warn(out)),
         Err(e) => Err(picked.explain(s, e)),

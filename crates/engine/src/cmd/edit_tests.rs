@@ -10167,6 +10167,27 @@ fn a_later_body_of_the_same_name_keeps_the_steps_that_name_it() {
     }
 }
 
+/// #43075: a later cut can store the name of the body it cuts as its own, from a script. It makes no body of that
+/// name, so it and the material follow the body the edit renames.
+#[test]
+fn a_cut_that_stores_the_name_of_its_target_follows_the_renamed_body() {
+    for (picks, names) in [(vec![0], json!({"body_name": "Pad"})), (vec![0, 40], json!({"body_names": ["Pad", "Other"]}))] {
+        let mut s = feet(&picks, json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        let slot = json!({"length": 5, "width": 30, "height": 30, "corner": [0, -5, -5], "operation": "cut", "targets": ["Foot"], "body_name": "Foot", "name": "Slot"});
+        run(&mut s, "solid.box", slot);
+        assert_eq!(s.doc.find_feature("Slot").unwrap().body_names, ["Foot"]);
+        let before = placed(&s);
+        assert_eq!(before[0], ([5, 0, 0], 3000, "Steel".to_string()), "cut");
+        let reply = edit_feet(&mut s, &picks, names.clone());
+        assert!(reply.get("note").is_none(), "{names}: {reply}");
+        assert_eq!(placed(&s), before, "{names}");
+        assert_eq!(made_of(&s)[0], ("Pad".to_string(), 5, "Steel".to_string()), "{names}");
+        assert_eq!(s.doc.find_feature("Slot").unwrap().participants, ["Pad"], "{names}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{names}");
+    }
+}
+
 /// #42755: a pattern's renamed copies keep the material set on them.
 #[test]
 fn copies_renamed_in_their_pattern_keep_their_own_material() {
