@@ -670,6 +670,8 @@ pub struct ViewportState {
     /// Where the view-centre orbit pivot (the camera's target while that is `None`) was on screen
     /// when the orbit chose it; the pivot is kept while it stays there (#16091).
     pub orbit_pivot_at: Option<egui::Pos2>,
+    /// A view-centre turn that brought the model's midpoint on screen (#34648).
+    pub(crate) previous_orbit: Option<crate::navigation::PreviousOrbit>,
     /// The model point a trackpad twist turns around (Orbit around: the cursor), kept while the
     /// twist goes on (see [`crate::navigation::twist_turn`]).
     pub twist_pivot: Option<Vec3>,

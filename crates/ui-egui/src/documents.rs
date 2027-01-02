@@ -1329,6 +1329,7 @@ struct ViewMotion {
     right_drag: bool,
     orbit_pivot: Option<cad_values::Vec3>,
     orbit_pivot_at: Option<egui::Pos2>,
+    previous_orbit: Option<crate::navigation::PreviousOrbit>,
     twist_pivot: Option<cad_values::Vec3>,
     twist_last: Option<f64>,
     orbit_from: Option<crate::navigation::OrbitFrom>,
@@ -1373,6 +1374,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.right_drag, &mut app.viewport.right_drag);
         std::mem::swap(&mut self.orbit_pivot, &mut app.viewport.orbit_pivot);
         std::mem::swap(&mut self.orbit_pivot_at, &mut app.viewport.orbit_pivot_at);
+        std::mem::swap(&mut self.previous_orbit, &mut app.viewport.previous_orbit);
         std::mem::swap(&mut self.twist_pivot, &mut app.viewport.twist_pivot);
         std::mem::swap(&mut self.twist_last, &mut app.viewport.twist_last);
         std::mem::swap(&mut self.orbit_from, &mut app.viewport.orbit_from);
