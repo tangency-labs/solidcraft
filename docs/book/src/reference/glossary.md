@@ -163,6 +163,22 @@ offset moves the bend in.
 - **Elsewhere:** offset (of a flange position).
 - **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
+### Bevel edge
+
+A Form edit that lays a band two faces wide along selected cage edges, so that the surface turns
+there in a tight round whose size the band's width sets.
+
+Every point keeps its place. Along a straight chain the new points stand beside the edge, on the edges that cross it; where selected edges meet in a corner, a new point can also lie inside a face.
+Compare a crease, which makes the edge sharp, and Chamfer and Fillet, which cut the edge of an
+exact solid.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "bevel_edges"`, `edges` and the width
+  in mm as `distance`; **Bevel edge** in the topology section of the Forms panel.
+- **Don't use:** chamfer, fillet (those shape the edge of a solid); edge weight.
+- **Elsewhere:** bevel, edge bevel, support loops, holding edges.
+- **For translators:** not Chamfer and not Fillet; the edge is one of a Form's cage, and the
+  result is a round on the surface, not a flat slope.
+
 ### bill of materials
 
 The list of the components placed in a design or in one component, with the quantity of each.
@@ -698,6 +714,16 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### groove depth
+
+How deep the edges of the parts are cut away to make room for a groove weld.
+
+- **In SolidCraft:** `groove_depth_mm` on a side of a welding symbol, which AWS writes left of the
+  weld size: `10(16)`.
+- **Don't use:** penetration, weld size (how deep the weld itself reaches).
+- **Elsewhere:** depth of groove, depth of bevel, depth of preparation.
+- **For translators:** a depth of the cut, not of the weld.
 
 ### grow selection, shrink selection
 
@@ -1547,7 +1573,8 @@ A named set of input and interface preferences that can be switched, exported an
 one.
 
 A settings profile holds the Interface, Navigation and Sketch preferences, the interface
-language, keyboard shortcuts, the toolbar and the S box favourites. Settings that belong to one
+language, keyboard shortcuts, the toolbar, the S box favourites and the personal weld presets.
+Settings that belong to one
 computer (the 3D mouse, graphics, units) stay out. It is an app setting, not part of a design.
 
 - **In SolidCraft:** `settings.profile.list`, `settings.profile.save`, `settings.profile.apply`,
@@ -1613,6 +1640,19 @@ group.
 - **For translators:** "group", as for the Browser and timeline *group*, but of sketch
   curves; not a body, a component or a Rigid Group joint. A sketch group is not a shared
   definition with instances: copies are independent.
+
+### Slide edge
+
+A Form edit that moves the points of selected cage edges along the cage edges beside them, toward
+the next edges on one side. The cage keeps its faces, points and creases; only the place of the
+edge changes.
+
+- **In SolidCraft:** `form.prototype.slide_edge` with `edges`, `fraction` or `distance`, `path`
+  (`curved`, `straight`) and `points`.
+- **Don't use:** move edge (a move goes any way; a slide stays on the cage), offset edge, shift.
+- **Elsewhere:** edge slide, slide loop.
+- **For translators:** the edge travels across the faces next to it and stays on the cage; not
+  Even out, which other programs also call slide, and not a slider control.
 
 ### small icons
 
@@ -1895,6 +1935,14 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld-on part
+
+A stud, weld nut, weld screw, earthing part or pin that is placed on a flat face together with its weld.
+
+- **In SolidCraft:** `weld.part.place`, `weld.part.edit` and `weld.part.library`; the design-file key `weld_parts`.
+- **Don't use:** fastener, which is a part put in without a weld; stud for the whole group.
+- **For translators:** the part, not the weld. The panel's title names the tool that places it.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.
@@ -1976,9 +2024,9 @@ Normal line type as "normal vector".
 
 ## Weld graphic
 
-A saved record of a weld's manufacturing settings and optional manual symbol.
-It is separate from timeline features and bodies; creating it does not add a
-solid bead or change mass properties.
+A saved weld: its settings, its picks and its symbol. It is separate from timeline features and bodies.
+Where its picks place it, its bead is built and drawn; the bead is not a body and does not change mass
+properties until it is converted to one. See [Welds](../guide/welds.md).
 
 ## Mounting plate
 

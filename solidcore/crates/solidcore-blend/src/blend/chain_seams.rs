@@ -47,6 +47,8 @@
 //! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
+//! | [`turn_seams_for_good`]   | those turns made on a body that keeps them                 |
+//! | [`seam_ends_at_a_corner`] | whether a cylinder's seam ends at a corner of the chain (solidcraft#14549) |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
 //! | [`spline_seam_in_gap`]    | a closed B-spline's or extrusion's, by the chain's trim curves' certified boxes ([`spline_seam_at`]); for `seam_pieces` |
@@ -95,6 +97,7 @@ use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p3;
 use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
@@ -741,6 +744,39 @@ fn on_an_edge_of(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> {
     Ok(vertex::edges(b, v, None)?.iter().any(|e| edges.contains(e)))
 }
 
+/// Whether a cylinder's seam ends at a vertex of the chain `chain` where more than the pieces of one
+/// edge meet ([`only_a_seam_makes`]): the seam is then one more edge the corner there has to take
+/// (solidcraft#14549, the ear of a mug whose seam lies on the line where the two touch).
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+pub fn seam_ends_at_a_corner(k: &Kernel, b: &mut Brep, chain: &[EdgeId]) -> Result<bool> {
+    let mut seen = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            for e in vertex::edges(b, v, None)? {
+                let faces = edge::faces(b, e, None)?;
+                let &[f] = faces.as_slice() else {
+                    continue;
+                };
+                let cylinder = matches!(
+                    b.face(f)?.surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Cone(c)) if c.is_cylinder()
+                );
+                if cylinder && edge::is_seam(k, b, e)? && !only_a_seam_makes(k, b, v)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a seam ends at `v` and all else that does is two edges between the same faces, or one
 /// closed edge: the pieces of one edge there, or the ends of one.
 ///
@@ -918,6 +954,25 @@ pub fn turn_seams(
         made.push(t);
     }
     Ok(made)
+}
+
+/// [`turn_seams`] for a body whose seams stay turned. A part that only touches a turned cylinder
+/// along its old seam's ruling shares an edge with it there; with the seam gone, that edge is a loop
+/// of the cylinder's face that bounds nothing. It is taken off the face, as a boolean takes it off
+/// where the seam lies elsewhere ([`p3::remove_slit_loops_where_solids_touch`]); it stays the other
+/// part's edge (the lower end of the ear of solidcraft#14549).
+///
+/// # Errors
+/// Those of [`turn_seams`] and of taking such a loop off.
+pub fn turn_seams_for_good(
+    k: &mut Kernel,
+    b: &mut Brep,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> Result<()> {
+    turn_seams(k, b, turns)?;
+    p3::edit_brep(k, b, |k, b, scope| {
+        p3::remove_slit_loops_where_solids_touch(k, b, scope.env).map(|_| ())
+    })
 }
 
 /// The seams `turned` put back once the blend has built: every face of `b` on a turned

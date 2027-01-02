@@ -800,6 +800,78 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn checking_a_damaged_mesh_previews_fills_without_consuming_the_source() {
+    let mut s = damaged_box();
+    s.selection = vec![crate::Sel::Body { name: "Mesh".into() }];
+    let before = s.doc.to_json();
+    let recomputed = s.model.recomputed;
+    let r = run(&mut s, "mesh.check", json!({}));
+    assert_eq!(r["body"], "Mesh");
+    assert_eq!(r["closed"], false);
+    assert_eq!(r["triangles"], r["repair"]["triangles_before"]);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["open_edges"], 0);
+    assert_eq!(r["repair"]["crowded_edges"], 0);
+    assert!(r["repair"]["holes_filled"].as_u64().unwrap() >= 1);
+    assert!(r["repair"]["triangles_added"].as_u64().unwrap() >= 2);
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.model.recomputed, recomputed);
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_closed_mesh());
+}
+
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn mesh_check_reports_a_closed_source_and_keeps_cancellation_distinct_from_damage() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    let p = json!({"body":"Mesh"});
+    let r = run(&mut s, "mesh.check", p.clone());
+    assert_eq!(r["closed"], true);
+    assert_eq!(r["repair"]["closed"], true);
+    assert_eq!(r["repair"]["holes_filled"], 0);
+    assert_eq!(r["repair"]["triangles_added"], 0);
+    for invalid in [json!({"body":"Missing"}), json!({"body":false})] {
+        assert!(s.execute("mesh.check", &invalid).is_err());
+    }
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("mesh.check", &p)).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The window's `mesh.check` takes the report of the copy that repaired the mesh beside it. A mesh
+/// that moved is another mesh. A refusal is taken once, as the repair can also be refused for want
+/// of memory: the check after it tries again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_mesh_checked_on_a_copy_is_not_repaired_again() {
+    let mut s = damaged_box();
+    let p = json!({"body": "Mesh"});
+    let repairs = |s: &Session| s.mesh_checks.lock().unwrap().repairs;
+    let beside = run(&mut s.scratch(), "mesh.check", p.clone());
+    assert_eq!(beside["repair"]["closed"], true);
+    assert!(s.has_mesh_check("Mesh"));
+    assert_eq!(run(&mut s, "mesh.check", p.clone()), beside);
+    assert_eq!(repairs(&s), 1, "the copy's repair alone");
+
+    run(&mut s, "solid.move", json!({"bodies": ["Mesh"], "translate": [5, 0, 0]}));
+    assert!(!s.has_mesh_check("Mesh"));
+    run(&mut s, "mesh.check", p.clone());
+    assert_eq!(repairs(&s), 2, "the mesh where it stands now");
+
+    let mut s = damaged_box();
+    let key = s.model.state().body("Mesh").unwrap().geometry_key().unwrap();
+    s.mesh_checks.lock().unwrap().keep(key, &Err("no memory".into()), true);
+    let refused = s.execute("mesh.check", &p).unwrap_err().to_string();
+    assert!(refused.contains("no memory"), "{refused}");
+    assert_eq!(repairs(&s), 0, "the copy's refusal, not another try");
+    assert_eq!(run(&mut s, "mesh.check", p)["repair"]["closed"], true);
+    assert_eq!(repairs(&s), 1);
+}
+
 /// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
 /// mesh cannot close it either, so the refusal does not send the user to that option: it is
 /// refused unchanged, and the repair on is refused too.
@@ -823,6 +895,13 @@ fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
         let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
         assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
     }
+    let before = s.doc.to_json();
+    let checked = run(&mut s, "mesh.check", json!({"body":"Sheet"}));
+    assert_eq!(checked["closed"], false);
+    assert_eq!(checked["repair"]["closed"], false);
+    assert_eq!(checked["repair"]["open_edges"], 4);
+    assert_eq!(checked["repair"]["holes_filled"], 0);
+    assert_eq!(s.doc.to_json(), before);
     assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 

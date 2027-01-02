@@ -78,6 +78,14 @@ curve the profile segment lies on exactly; nothing is sampled.
   solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
   the ids and face names of the copied features. A cut or a join pasted without the feature that made
   the body chooses the largest piece anew.
+- **Pieces of an Unstitch.** An Unstitch of a whole body makes a body of every face. Each piece has the
+  name kept for its face (`Feature::pieces_by_face`, #46046), so it stays the same piece when a feature
+  before the Unstitch is switched off, added or moved. The list keeps the pieces whose face is gone: they
+  have their names when it is back, and until then a step on one says that the face it was made from is
+  gone, cut into several or part of another. A face of its own that is not in the list gets a name no
+  piece had. Faces that have only a number are counted among themselves, as every piece was before. The
+  session stores the list with an edit, never when a design opens; a list that does not give the pieces
+  the names stored in `body_names` was saved by a version that counts them, and is dropped.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 
@@ -101,8 +109,8 @@ name. For a name the design uses that no face of the body has or answers to any 
 looks on the same body for the one face that lies on the same surface, is bounded by the same edges
 and covers a point inside the old face, facing the same way there (a face whose box does not meet
 the old face's, or on another kind of surface, is turned away first); when there is exactly one,
-and the body had no face of its name before, the design's features, named selections and drawings
-that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+and the body had no face of its name before, the design's features, named selections, drawings
+and welds that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
 only what a copy of it would remap as a face or edge name changes, never a name a person gave a
 feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
 face: what names it still says it is lost. Joints and sketches on a linked
@@ -140,7 +148,9 @@ The feature on which a solid loses its history says so too, on its own row in th
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
 Where the feature's history names its other faces, such a face is named after the faces it lies
-on of the bodies the feature made it from (the body it changes, its targets and tools), never
+on of the bodies the feature made it from (the body it changes, its targets and tools, also
+those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries, and the
+plates of a Tab Slot), never
 after another body that stands in the same place: a body built the same way as another there
 would take that body's names, and lose the references on them when that body is deleted. Builds
 before named it after any body it lay on, so it also answers to the name it had then while that

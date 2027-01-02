@@ -42,13 +42,14 @@
 
 use solidcore::blend::open_limit::{open_limit, OpenLimit};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::topology::face::p2::interior_line_samples;
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 use solidcore::Vec3;
 
 use super::{
     blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, ChamferCorner, Contract,
-    Corners, EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
+    Corners, EdgeOverflow, Expect, InTurn, LeftWithout,
 };
 use crate::session::{read_body, with_body};
 use crate::{Body, BooleanOp, Error, Result};
@@ -318,7 +319,6 @@ fn apart(
                 Corners::Filled,
                 inner,
                 InTurn::Yes,
-                SplitEnds::No,
             )
         });
         let made = match alone_made {
@@ -356,9 +356,10 @@ fn apart(
 /// upright at its end both rounded at 3.5 keeps 269.975402 of its 300, where the top edge's round
 /// alone leaves 273.770982. `body` takes the result; the faces all the blends made, by index in its
 /// face list (`made` are those it has now). `None`, `body` untouched, where one alone is refused
-/// or an intersection gives nothing, or where the blends `body` has took more off than each of them
-/// takes alone: two rounds wider than the face between them can run through each other and come out
-/// wrong (tangency-labs/solidcraft#40783), and taking more off would put the part further off.
+/// or an intersection gives nothing or leaves the blend out ([`runs_through`]), or where the blends
+/// `body` has took more off than each of them takes alone: two rounds wider than the face between
+/// them can run through each other and come out wrong (tangency-labs/solidcraft#40783), and taking
+/// more off would put the part further off.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, a kernel failure of the
@@ -396,7 +397,6 @@ pub(super) fn with_taken_edges(
                 Corners::Filled,
                 inner,
                 InTurn::Yes,
-                SplitEnds::No,
             )
         })?;
         Ok((alone, blended))
@@ -411,8 +411,13 @@ pub(super) fn with_taken_edges(
             return Ok(None);
         }
     }
+    let mut blends = Vec::new();
     for (_, edge, size) in left.edges {
         let (alone, blended) = alone_at(edge, size)?;
+        blends.push((
+            points_of(&alone, &blended.made)?,
+            super::on_the_boundary(size),
+        ));
         mark_made(&alone, &blended.made)?;
         out = match intersected(out, alone)? {
             Some(both) => both,
@@ -422,10 +427,51 @@ pub(super) fn with_taken_edges(
     let Some(made) = finished(&out, expect, options.contract)? else {
         return Ok(None);
     };
+    for (points, near) in blends {
+        if runs_through(&out, points, near)? {
+            return Ok(None);
+        }
+    }
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Points inside the faces of `body` at `faces` in its list.
+fn points_of(body: &Body, faces: &[usize]) -> Result<Vec<[f64; 3]>> {
+    let copy = body.copy()?;
+    with_body("taken_edge_points", &copy, |k, b| {
+        let list = b.face_list().to_vec();
+        let mut points = Vec::new();
+        for &f in faces.iter().filter_map(|&i| list.get(i)) {
+            for at in super::OWN_BLEND_SAMPLES {
+                for p in interior_line_samples(k, b, f, at)? {
+                    points.push([p.x, p.y, p.z]);
+                }
+            }
+        }
+        Ok(Ok::<_, Error>(points))
+    })?
+}
+
+/// Whether one of `points` is inside the material of `body`, further than `near` from its boundary.
+/// Of a blend's points none is, once the part is intersected with the one that has the blend: where
+/// one is, the intersection left the blend out (tangency-labs/solidcraft#45899).
+fn runs_through(body: &Body, points: Vec<[f64; 3]>, near: f64) -> Result<bool> {
+    let points: Vec<([f64; 3], f64)> = points.into_iter().map(|p| (p, near)).collect();
+    read_body("taken_edge_left_out", body, |k, b| {
+        let placed = crate::measure::locate_points_with_tolerances(k, b, &points);
+        Ok(placed.into_iter().any(|at| {
+            matches!(
+                at,
+                Ok(crate::measure::Located::InRegion {
+                    material: Some(true),
+                    ..
+                })
+            )
+        }))
+    })
 }
 
 /// The relative accuracy [`with_taken_edges`] measures its volumes to.

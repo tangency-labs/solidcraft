@@ -1448,6 +1448,12 @@ fn box_faces_measure_by_point_only() {
     ] {
         assert!(s.execute("inspect.measure", &json!({"items": [pick]})).is_err());
     }
+    // A face number the box doesn't have is no face, whatever point comes with it.
+    for point in [json!([100, 100, 100]), json!([5, 5, 20])] {
+        let pick = json!({"type": "face", "body": "Box", "index": 99, "point": point});
+        let err = s.execute("inspect.measure", &json!({"items": [pick]})).map(|r| r.to_string()).unwrap_err().to_string();
+        assert!(err.contains("'Box' has no face 99"), "{err}");
+    }
 }
 
 #[test]
@@ -1459,9 +1465,18 @@ fn box_edges_measure_by_point_only() {
         let r = measure(&mut s, vec![pick]);
         assert!(close(&r["items"][0]["length_mm"], length, 1e-9), "{r}");
     }
-    for pick in [json!({"type": "edge", "body": "Missing", "point": [5, 0, 0]}), json!({"type": "edge", "body": "Box", "point": [100, 100, 100]})] {
-        assert!(s.execute("inspect.measure", &json!({"items": [pick]})).is_err());
+    for pick in [
+        json!({"type": "edge", "body": "Missing", "point": [5, 0, 0]}),
+        json!({"type": "edge", "body": "Box", "point": [100, 100, 100]}),
+        // An edge number the box doesn't have, at a point no edge runs through: not the nearest edge.
+        json!({"type": "edge", "body": "Box", "index": 99, "point": [100, 100, 100]}),
+    ] {
+        let r = s.execute("inspect.measure", &json!({"items": [pick.clone()]}));
+        assert!(r.is_err(), "{pick}: {r:?}");
     }
+    // The point still finds the edge when the number that came with it is stale.
+    let r = measure(&mut s, vec![json!({"type": "edge", "body": "Box", "index": 99, "point": [5, 0, 0]})]);
+    assert!(close(&r["items"][0]["length_mm"], 10.0, 1e-9), "{r}");
 }
 
 fn open_revolve(s: &mut Session) {
