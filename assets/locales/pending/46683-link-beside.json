@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.link_beside": "A file named {name} is in this design’s folder: right-click to use it.",
+    "ui.link_use_beside": "Use “{name}” from This Folder"
+  },
+  "ar": {
+    "ui.link_beside": "يوجد ملف باسم {name} في مجلد هذا التصميم: انقر بالزر الأيمن لاستخدامه.",
+    "ui.link_use_beside": "استخدام “{name}” من هذا المجلد"
+  },
+  "de": {
+    "ui.link_beside": "Im Ordner dieser Konstruktion liegt eine Datei namens {name}: Rechtsklick, um sie zu verwenden.",
+    "ui.link_use_beside": "„{name}“ aus diesem Ordner verwenden"
+  },
+  "he": {
+    "ui.link_beside": "קובץ בשם {name} נמצא בתיקיית העיצוב הזה: לחץ לחיצה ימנית כדי להשתמש בו.",
+    "ui.link_use_beside": "השתמש ב-“{name}” מתיקייה זו"
+  },
+  "ja": {
+    "ui.link_beside": "このデザインのフォルダーに {name} という名前のファイルがあります。右クリックして使用できます。",
+    "ui.link_use_beside": "このフォルダーの「{name}」を使用"
+  },
+  "ko": {
+    "ui.link_beside": "이 디자인의 폴더에 {name} 파일이 있습니다. 사용하려면 마우스 오른쪽 버튼을 클릭하세요.",
+    "ui.link_use_beside": "이 폴더의 “{name}” 사용"
+  },
+  "vi": {
+    "ui.link_beside": "Có tệp tên {name} trong thư mục của thiết kế này: nhấp chuột phải để dùng tệp đó.",
+    "ui.link_use_beside": "Dùng “{name}” trong thư mục này"
+  },
+  "zh": {
+    "ui.link_beside": "此设计所在的文件夹中有名为 {name} 的文件：右键单击即可使用。",
+    "ui.link_use_beside": "使用此文件夹中的“{name}”"
+  }
+}

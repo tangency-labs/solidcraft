@@ -3398,6 +3398,8 @@ fn a_linked_components_row_shows_the_state_of_its_file() {
     assert_eq!((missing.state, missing.note), (LinkState::Missing, Some("ui.link_missing")));
     assert_eq!(missing.icon_badge().glyph, "link_broken", "a file that is not there breaks the chain");
 
+    assert_eq!(missing.beside, None, "nothing of its name is there");
+
     // A file that was not looked at may be fine: an outlined badge, and the note says why.
     let not_allowed = json!({"component": 7, "file": "//server/share/a.solidcraft", "found": null, "host": "server", "reason": "not allowed"});
     let (id, network) = crate::browser_links::badge_of(&not_allowed).unwrap();

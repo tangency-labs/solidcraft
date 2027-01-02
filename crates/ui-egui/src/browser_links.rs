@@ -66,15 +66,28 @@ pub(crate) struct LinkBadge {
     /// The message id of what is wrong or unknown about the file.
     pub(crate) note: Option<&'static str>,
     pub(crate) file: String,
+    /// For a missing design: the file of its name in this design's folder, which the component's
+    /// menu offers.
+    pub(crate) beside: Option<String>,
 }
 
 impl LinkBadge {
     pub(crate) fn tooltip(&self) -> String {
         let source = format!("{} {}", tr!("ui.link_source"), self.file);
-        match self.note {
+        let mut text = match self.note {
             Some(note) => format!("{source}\n{}", solidcraft_ui_text::tr_by_id(note)),
             None => source,
+        };
+        if let Some(name) = self.beside_name() {
+            text.push('\n');
+            text.push_str(&tr!("ui.link_beside", name = name));
         }
+        text
+    }
+
+    /// The name of the file [`Self::beside`] holds, without its folder.
+    pub(crate) fn beside_name(&self) -> Option<&str> {
+        std::path::Path::new(self.beside.as_deref()?).file_name()?.to_str()
     }
 
     /// The badge on the component icon at the start of its row.
@@ -185,5 +198,6 @@ pub(crate) fn badge_of(link: &Value) -> Option<(u64, LinkBadge)> {
         (None, _) if link.get("host").is_some() => (LinkState::Unchecked, Some("ui.link_not_checked_network")),
         (None, _) => (LinkState::Unchecked, Some("ui.link_not_checked")),
     };
-    Some((component, LinkBadge { state, note, file }))
+    let beside = link["beside"].as_str().map(str::to_string);
+    Some((component, LinkBadge { state, note, file, beside }))
 }

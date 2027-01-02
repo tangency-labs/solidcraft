@@ -37,6 +37,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::start(app, component, id_of(p, "occurrence"));
             }
         }
+        "ui.useFileBeside" => {
+            if let (Some(component), Some(path)) = (id_of(p, "component"), p.get("path").and_then(Value::as_str)) {
+                crate::linked_source::relink(app, component, None, false, path);
+            }
+        }
         "ui.relinkSourceNames" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::start_with(app, component, None, true);

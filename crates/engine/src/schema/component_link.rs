@@ -917,6 +917,10 @@ pub enum LinkInfo {
         /// What to show about it. Left out with `state`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// For a missing design: a design file of the same name in this design's own folder or
+        /// below it, which may be another version. `component.relink` takes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside: Option<String>,
     },
     /// The file is on a network location that is not allowed.
     Network {
