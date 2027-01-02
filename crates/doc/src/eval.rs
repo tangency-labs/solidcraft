@@ -508,6 +508,8 @@ impl ModelBody {
             && (validation != kernel::Validation::EachFeature
                 || c.left.as_ref().is_some_and(|b| kernel::failing_check(&b.body).is_ok_and(|check| check.passed())))
         {
+            // The feature's result rests on that cut as if it had cut now, and its saved tag says so.
+            kernel::result_versions::mark_family(kernel::result_versions::Family::Boolean);
             return Ok(c.left);
         }
         let mut left = Some(self.traced());

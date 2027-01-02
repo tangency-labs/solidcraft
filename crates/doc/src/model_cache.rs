@@ -3990,6 +3990,76 @@ mod tests {
         assert_eq!(Model::adopt(&doc, &fresh.up_to_first_changed(&doc).unwrap()).unwrap().last_recomputed, 0);
     }
 
+    /// Block of 20 mm, a cut of `size` mm into its corner, and with `row` a pattern of that cut with one
+    /// copy beside it.
+    fn cut_block(size: &str, row: Option<bool>) -> Document {
+        let mut doc = Document::new("remembered cut");
+        for (corner, size, operation) in [("0", "20", Operation::NewBody), ("15", size, Operation::Cut)] {
+            let kind = FeatureKind::Box {
+                corner: std::array::from_fn(|_| crate::Expr::from(corner)),
+                length: size.into(),
+                width: size.into(),
+                height: size.into(),
+                centred: false,
+                operation,
+                turn: None,
+            };
+            doc.add_feature(kind, None).unwrap();
+        }
+        if let Some(together) = row {
+            let grid = json!({"type": "rectangular", "dir1": [-1.0, 0.0, 0.0], "count1": "2", "spacing1": "12"});
+            let row = json!({"type": "pattern", "features": [2], "pattern": grid, "blend_copies_together": together});
+            doc.add_feature(serde_json::from_value(row).unwrap(), None).unwrap();
+        }
+        doc
+    }
+
+    /// What opening `model`'s file evaluates again in a build whose booleans have another number.
+    fn made_again_by_other_booleans(doc: &Document, model: &Model) -> usize {
+        use kernel::result_versions::{Family, version};
+        let mut saved = model.saved(doc).unwrap();
+        for r in saved.records["features"].as_array_mut().unwrap() {
+            if let Some(number) = r["results"].get_mut("boolean") {
+                *number = json!(version(Family::Boolean) - 1);
+            }
+        }
+        Model::adopt(doc, &saved.up_to_first_changed(doc).unwrap()).unwrap().last_recomputed
+    }
+
+    /// A body remembers its last cuts. A cut taken from there is saved with the boolean number as one
+    /// the kernel makes is, so a build that cuts otherwise makes it again and doesn't keep the old one.
+    #[test]
+    fn a_remembered_cut_is_saved_with_the_boolean_number() {
+        let (ten, eleven) = (cut_block("10", None), cut_block("11", None));
+        let mut model = Model::new();
+        model.evaluate(&ten);
+        let (made, tag) = (model.state().bodies[0].body.clone(), model.results[1].result_tag());
+        assert!(tag.as_ref().is_some_and(|tag| tag.iter().any(|(family, _)| *family == "boolean")), "{tag:?}");
+        model.evaluate(&eleven);
+        // (the first cut's result is gone from the cache, as in a design too large for it)
+        model.cache = Arc::new(std::sync::Mutex::new(crate::eval::EvalCache::default()));
+        model.evaluate(&ten);
+        assert!(model.state().bodies[0].body.same_shape(&made), "the block remembers the first cut");
+        assert_eq!(made_again_by_other_booleans(&ten, &model), 1, "the cut is made again, the block is kept");
+        assert_eq!(model.results[1].result_tag(), tag);
+    }
+
+    /// The same for a pattern evaluated twice, as an edit of one does: the second time it takes the cut
+    /// the first one made. (The two differ only in how they would blend copied rounds.)
+    #[test]
+    fn a_pattern_s_remembered_cut_is_saved_with_the_boolean_number() {
+        let (first, second) = (cut_block("10", Some(false)), cut_block("10", Some(true)));
+        let (mut model, mut fresh) = (Model::new(), Model::new());
+        model.evaluate(&first);
+        let made = model.state().bodies[0].body.clone();
+        model.evaluate(&second);
+        fresh.evaluate(&second);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        assert!(model.state().bodies[0].body.same_shape(&made), "the block remembers the cut");
+        assert_eq!(made_again_by_other_booleans(&second, &model), 2, "the cut and its pattern");
+        assert_eq!(model.results[2].result_tag(), fresh.results[2].result_tag());
+    }
+
     /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
     fn box_and_extruded_sketch(doc: &mut Document) -> u64 {
         doc.add_feature(
