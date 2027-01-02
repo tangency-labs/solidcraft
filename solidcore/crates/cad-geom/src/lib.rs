@@ -147,6 +147,7 @@ pub mod opposite_rounds;
 pub mod outline_shapes;
 pub mod outline_side;
 pub mod over_face;
+pub mod pair_by_place;
 pub mod panel_drill;
 pub mod paper_snap;
 pub mod parted;
