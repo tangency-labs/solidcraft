@@ -33,7 +33,8 @@ pub(super) fn chart(ui: &mut egui::Ui, xs: &[f64], ys: &[f64], unit: &str, total
     crate::scenario::publish_rect("motion:chart", r);
     let p = ui.painter_at(r);
     p.rect(r, t.radius_sm.saturating_sub(1), t.field, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-    let plot = Rect::from_min_max(r.min + vec2(6.0, 16.0), r.max - vec2(6.0, 16.0));
+    let pad_x = 6.0_f32.min(r.width() * 0.5);
+    let plot = Rect::from_min_max(r.min + vec2(pad_x, 16.0), r.max - vec2(pad_x, 16.0));
     let total = f64::from(total.max(1));
     let x = |s: f64| plot.left() + plot.width() * (s / total).clamp(0.0, 1.0) as f32;
     for [a, b] in bands {
@@ -106,10 +107,13 @@ pub(super) fn transport(ui: &mut egui::Ui, what: Transport, tip: &str) -> egui::
 }
 
 pub(super) fn key_strip(ui: &mut egui::Ui, keys: &[u32], total: u32, now: u32, t: &Tokens) {
-    let (r, _) = ui.allocate_exact_size(vec2(240.0, 16.0), Sense::hover());
-    let p = ui.painter();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1.0, 240.0), 16.0), Sense::hover());
+    let p = ui.painter_at(r);
     p.rect_filled(r, t.radius_sm.saturating_sub(1), t.field);
-    let x = |s: u32| r.left() + 6.0 + (r.width() - 12.0) * s as f32 / total.max(1) as f32;
+    let pad = 6.0_f32.min(r.width() * 0.5);
+    let span = (r.width() - 2.0 * pad).max(0.0);
+    let denom = f64::from(total.max(1));
+    let x = |s: u32| r.left() + pad + span * (f64::from(s) / denom).clamp(0.0, 1.0) as f32;
     // Keys joined by a line (the motion between them): one straight line from the first to the last.
     let (first, last) = (keys.iter().min(), keys.iter().max());
     if let (Some(a), Some(b)) = (first, last)

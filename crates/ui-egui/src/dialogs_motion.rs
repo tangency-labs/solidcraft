@@ -302,7 +302,7 @@ enum Next {
 
 impl StepPoses {
     fn new(total: u32, ahead: u32, shown: u32) -> Self {
-        let listed = ListedSteps { shown, playing: false, filling: false, poses: BTreeMap::new(), warm: None };
+        let listed = ListedSteps { shown: shown.min(total), playing: false, filling: false, poses: BTreeMap::new(), warm: None };
         Self { listed: std::sync::Mutex::new(listed), shown_moved: std::sync::Condvar::new(), steps: total.saturating_add(1), ahead }
     }
 
@@ -312,8 +312,9 @@ impl StepPoses {
 
     /// Whether `step` is in the window that starts at `shown`.
     fn in_window(&self, shown: u32, step: u32) -> bool {
-        let n = u64::from(self.steps);
-        (u64::from(step) + n - u64::from(shown)) % n < u64::from(self.ahead)
+        let n = u64::from(self.steps).max(1);
+        let (step, shown) = (u64::from(step).min(n - 1), u64::from(shown).min(n - 1));
+        (step + n - shown) % n < u64::from(self.ahead)
     }
 
     #[cfg(test)]
@@ -879,6 +880,9 @@ pub fn study_params(
     model_params: &[solidcraft_engine::doc::motion::StudyParamKey],
 ) -> Result<Value, String> {
     let steps: u32 = steps.trim().parse().map_err(|_| "steps must be a whole number".to_string())?;
+    if !(1..=100_000).contains(&steps) {
+        return Err("steps must be 1…100000".to_string());
+    }
     let keys: Vec<Value> = tracks
         .iter()
         .filter(|t| !t.points.is_empty())
@@ -1617,6 +1621,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         ],
     )]);
     let last = f64::from(total);
+    *step = if step.is_finite() { step.clamp(0.0, last) } else { 0.0 };
     if let Some(action) = action {
         *step = match action {
             Transport::Start => 0.0,
@@ -3486,5 +3491,24 @@ mod tests {
         let (restored_count, restored_max_x) = world_bounds(&h.app);
         assert_eq!(restored_count, 3);
         assert!((restored_max_x - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn step_poses_in_window_does_not_underflow_when_shown_exceeds_steps() {
+        let poses = StepPoses::new(10, 4, 5000);
+        assert!(poses.in_window(5000, 0));
+        assert!(poses.in_window(10, 0));
+        assert!(!poses.in_window(0, 8));
+    }
+
+    #[test]
+    fn study_params_rejects_steps_outside_engine_bounds() {
+        let s = Session::default();
+        let cfg = [solidcraft_engine::doc::motion::StudyConfigKey { step: 0, config: "Default".into() }];
+        let err0 = study_params(&s, "S", None, "0", &[], &cfg, &[]).unwrap_err();
+        assert!(err0.contains("1…100000"), "{err0}");
+        let err_hi = study_params(&s, "S", None, "100001", &[], &cfg, &[]).unwrap_err();
+        assert!(err_hi.contains("1…100000"), "{err_hi}");
+        assert!(study_params(&s, "S", None, "100000", &[], &cfg, &[]).is_ok());
     }
 }
