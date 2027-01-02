@@ -2278,6 +2278,43 @@ fn another_configuration_with_a_plain_part_for_a_threaded_one_is_told_of_with_th
     }
 }
 
+/// A configuration with another thread of the same size on the same length of its rod is read with it cut (#43638): as
+/// symbols they are listed alike. `Default` has T, which stops square, `Listed` the cosmetic C and `Runout` S, which
+/// fades out. U is on a second rod.
+#[test]
+fn another_configuration_with_another_thread_of_the_same_size_has_its_mass_given_with_thread_symbols() {
+    let mut s = Session::default();
+    for (name, x) in [("Rod", 0), ("Rod U", 100)] {
+        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Rod", "Rod U"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"name": "U", "face": [132, 0, 12], "designation": "M64x6", "modeled": true}));
+    for (name, modeled) in [("S", true), ("C", false), ("T", true)] {
+        let mut thread =
+            json!({"name": name, "face": [32, 0, 12], "designation": "M64x6", "modeled": modeled, "length": "18 mm", "from": [32, 0, 24]});
+        if name == "S" {
+            thread["ease_out"] = json!("standard");
+        }
+        run(&mut s, "solid.thread", thread);
+        if name != "T" {
+            run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+        }
+    }
+    run(&mut s, "config.configure", json!({"features": ["T", "C", "S"]}));
+    for (name, other) in [("Listed", "suppress:C"), ("Runout", "suppress:S")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"suppress:T": true, other: false}}));
+    }
+    let (mut s, views, sheet) = drawn_twice(s, "Listed");
+    for (shows, mass) in [("Listed", "1.15 kg"), ("Runout", "1.08 kg")] {
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, _) = others_on(&s, &sheet);
+        let [Some(block), Some(_)] = &cut else { panic!("{shows}: {cut:?}") };
+        assert!(block.starts_with("its mass is \"1.10 kg\"") && block.contains(&format!("where it is \"{mass}\":")), "{block}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet), (cut, 3), "{shows}: with the symbols, and then with its threads cut");
+    }
+}
+
 /// A parts list that picks its rows by their mass is told of a quantity that is different in another configuration
 /// shown only with thread symbols (#43638): of two threaded bolts `One` has one, and the filter lets the bolt
 /// through with its thread cut and without.

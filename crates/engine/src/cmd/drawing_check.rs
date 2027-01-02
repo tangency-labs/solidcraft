@@ -770,9 +770,9 @@ fn is_of_mass(table: &Table, filter: &TextFilter) -> bool {
 }
 
 /// The threads the bodies of `from`'s design have, each by what its groove takes from a mass: where it is on
-/// its body isn't told. `from` has its modelled threads as symbols, which lists them with the others, and how
-/// long each fades out is its feature's. Each counts as often as its part is placed: a configuration can leave
-/// the part out, and the part keeps its threads.
+/// its body isn't told. Each counts as often as its part is placed: a configuration can leave the part out, and
+/// the part keeps its threads. `from` has its modelled threads as symbols, which are listed as cosmetic ones are,
+/// so the features that cut one are listed too, each with the length its thread fades out over.
 fn threads_of(from: &Session) -> Vec<String> {
     let state = from.model.state();
     let mut placements: HashMap<u64, usize> = HashMap::new();
@@ -787,14 +787,17 @@ fn threads_of(from: &Session) -> Vec<String> {
         format!("{times:?} {:?} {} {:?} {} {} {sizes:?}", t.body, t.designation, t.class, t.internal, t.starts)
     };
     let values = from.doc.param_values().0;
-    let fades = from.doc.features.iter().filter(|f| !f.suppressed).filter_map(|f| match &f.kind {
-        FeatureKind::Thread { ease_out: Some(ThreadRunout::Length { length }), .. }
-        | FeatureKind::Hole { ease_out: Some(ThreadRunout::Length { length }), .. } => {
-            Some(format!("{} {:?}", f.id, Document::eval_in(&values, length.as_str(), ValueKind::Length).ok()))
+    let cut = from.doc.features.iter().filter(|f| !f.suppressed).filter_map(|f| match &f.kind {
+        FeatureKind::Thread { modeled: true, ease_out, .. } | FeatureKind::Hole { modeled: true, ease_out, .. } => {
+            let fades = match ease_out {
+                Some(ThreadRunout::Length { length }) => Document::eval_in(&values, length.as_str(), ValueKind::Length).ok(),
+                _ => None,
+            };
+            Some(format!("{} {fades:?}", f.id))
         }
         _ => None,
     });
-    let mut threads: Vec<String> = state.threads.iter().map(one).chain(fades).collect();
+    let mut threads: Vec<String> = state.threads.iter().map(one).chain(cut).collect();
     threads.sort_unstable();
     threads
 }
