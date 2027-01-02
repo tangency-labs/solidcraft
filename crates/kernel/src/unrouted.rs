@@ -793,7 +793,8 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// warning names a trim at the kept side the match could not keep, and a face of the sheet no
 /// longer joined to the rebuilt one or crossed by it. `keep_others` off gives the rebuilt face
 /// alone, for a match saved before the others were kept. `seam` is an order, or a mirror plane the
-/// seam lies in, which the face leaves square (#40202).
+/// seam lies in, which the face leaves square (#40202). `edge_middle` off goes on from the face that
+/// 0.80.0 found, for a match saved by it or before (#46635).
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(
     body: &Body,
@@ -803,11 +804,12 @@ pub fn match_surface(
     seam: MatchSeam,
     turned_side: bool,
     keep_others: bool,
+    edge_middle: bool,
 ) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);
     crate::held_kernel::only_solidcore(&[body, target], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Split);
-    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others)
+    solidcraft_kernel_solidcore::match_surface_with_warning(body, faces, target, target_pick, seam, turned_side, keep_others, edge_middle)
 }
 
 /// [`solidcraft_kernel_solidcore::thicken_opposite_sides`], marking the Thicken operation's family used.
