@@ -14,6 +14,7 @@ use solidcraft_doc::metadata::{BOM_QUANTITY, VIRTUAL};
 use solidcraft_doc::{CapturedJoint, CapturedOccurrenceMove, Document, Expr, Feature, FeatureKind, Mat, MoveSpace, Occurrence};
 
 use super::CommandSpec;
+use super::optional_flag;
 use crate::params::{bad, bool_, name_or_id_values, str_, string_list, vec3};
 use crate::schema::component::{
     ActivateParams, ActivateParentParams, ActivateResult, CapturePositionParams, CapturePositionResult, ChildEntry, CompactPlacement, ComponentNode,
@@ -195,7 +196,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("mass_properties").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
-        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
+        .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant, or path beside it, the placement's occurrence ids, which stay its own when another one is deleted; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
     CommandSpec::new("body.collision", "Collision Shape", crate::checked!("body.collision", properties::body_collision))
         .icon("body")
         .contract(&properties::BODY_COLLISION_CONTRACT)
@@ -278,11 +279,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         "component?: where it goes (default: the active one); component_path?: its placement (default: the active one, else its \
          only one); placement?: `world` (default) or `origin`, where copied components go: at the same world coordinates, or \
          with the first one's origin on the target's origin, the others kept where they are from it (bodies always keep \
-         their world coordinates). Pastes what was copied in another design: its bodies as imported bodies \
+         their world coordinates, and so do components cut together with bodies). Pastes what was copied in another design: its bodies as imported bodies \
          (no history) in one Import feature, or its components as independent copies with their history, appearances, \
-         joints and motion (as `component.paste_new`); the user parameters they use come along, renamed `w_2` when taken. \
+         joints and motion (as `component.paste_new`), or both when bodies and components were cut together; the user parameters they use come along, renamed `w_2` when taken. \
          A component that uses what isn't in it (another body, sketch or parameter) is refused, saying what. Returns \
-         `bodies` and `feature`, or the pasted components' `paths` (and `notices` naming what could not come across, such as a part's move typed in another design's units)",
+         `bodies` and `feature` for bodies, and the pasted components' `paths` (and `notices` naming what could not come across, such as a part's move typed in another design's units)",
     ),
     CommandSpec::new("component.move_sketches", "Move Sketches to Component", crate::checked!("component.move_sketches", move_sketches)).begins_edit()
         .icon("move")
@@ -1737,7 +1738,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "space must be local or world"));
     }
     let move_space = if space == "world" { MoveSpace::World } else { MoveSpace::Local };
-    let capture = bool_(p, "capture").unwrap_or(true);
+    let capture = optional_flag(p, "capture", true, cmd)?;
     let target = absolute_target(s, p, cmd)?;
     // Expressions in `translate`, `origin` or the translation column of `matrix` that name
     // parameters: the occurrence keeps them and follows them.
@@ -1873,7 +1874,7 @@ fn move_until_contact(s: &mut Session, p: &Value, id: u64, cmd: &str) -> Result<
     {
         return Err(bad(cmd, format!("`until_contact` moves along `translate` only, not with `{k}`")));
     }
-    if bool_(p, "capture") == Some(false) {
+    if !optional_flag(p, "capture", true, cmd)? {
         return Err(bad(cmd, "`until_contact` captures the move: leave out `capture: false`"));
     }
     if p.get("translate").is_none_or(Value::is_null) {
@@ -2000,7 +2001,7 @@ fn place_occurrence(
     if !valid_position(&next) {
         return Err(bad(cmd, "move transform exceeds supported numeric range"));
     }
-    let capture = bool_(p, "capture").unwrap_or(true);
+    let capture = optional_flag(p, "capture", true, cmd)?;
     let mut warning = None;
     // `keep_joints` (#24112): the rigid joints holding the occurrence take the new relative pose
     // before it moves, so the solve agrees with the move instead of putting it back.
@@ -2286,7 +2287,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "feature name is too long"));
     }
     let feature_name = params.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-    let entry = bool_(p, "timeline").unwrap_or(true);
+    let entry = optional_flag(p, "timeline", true, cmd)?;
     if !entry && (explicit || feature_name.is_some()) {
         return Err(bad(cmd, "`moves`, `joints` and `name` are for a timeline entry, and `timeline: false` makes none"));
     }

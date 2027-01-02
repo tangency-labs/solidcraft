@@ -128,6 +128,9 @@ pub struct UndoResult {
     /// `edit.redo` puts them all back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -147,6 +150,9 @@ pub struct RedoResult {
     /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redone_steps: Option<usize>,
+    /// The features that fail now and did not fail before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -816,6 +822,10 @@ pub struct TimelineMarkerResult {
     pub marker: usize,
     /// How many features the timeline holds.
     pub features: usize,
+    /// The features that fail now and did not fail before: one that was after the marker, and so not
+    /// built, counts as one that did not. Never set when the marker moves back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2155,6 +2165,13 @@ pub struct TimelineRedefined {
     /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges
@@ -2732,6 +2749,140 @@ mod tests {
         let both = json!({"feature": 1, "suppressed": true, "warnings": [{"feature": "Wall", "warning": null}, "Plate is kept as it was saved"]});
         matches(suppress(), "timeline.suppress", &both);
         assert!(!conforms(suppress().as_value(), suppress().as_value(), &json!({"feature": 1, "suppressed": true, "warnings": [5]})));
+    }
+
+    /// The part of #30933: a 40 x 30 x 10 plate with a pocket, `Box2`, and a round on its floor, `Fillet1`.
+    fn plate_with_a_rounded_pocket() -> Session {
+        let mut s = Session::default();
+        for (id, p) in [
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})),
+            ("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]})),
+            ("solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        s
+    }
+
+    fn floor_round_fails() -> Value {
+        json!([{"feature": "Fillet1", "error": "nothing to blend: `Box2` is suppressed"}])
+    }
+
+    /// #30933, redo.json: what Suppress says it breaks, Redo says again, and so does an Undo that brings the
+    /// failure back. A step that repairs it, or finds it failing already, names nothing.
+    #[test]
+    fn undo_and_redo_name_the_features_they_make_fail() {
+        let mut s = plate_with_a_rounded_pocket();
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails());
+        assert_eq!(run("edit.undo", json!({})), json!({"undone": "Suppress Feature"}));
+        let redone = run("edit.redo", json!({}));
+        assert_eq!(redone, json!({"redone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<RedoResult>(), "edit.redo", &redone);
+
+        run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"}));
+        assert!(run("edit.undo", json!({})).get("failing").is_none(), "it failed before");
+        assert!(run("edit.redo", json!({})).get("failing").is_none(), "it failed before");
+
+        run("timeline.suppress", json!({"feature": "Box2", "suppressed": false}));
+        let undone = run("edit.undo", json!({}));
+        assert_eq!(undone, json!({"undone": "Suppress Feature", "failing": floor_round_fails()}));
+        matches(output_schema_for::<UndoResult>(), "edit.undo", &undone);
+    }
+
+    /// #30933, rollback.json: each command that moves the marker forward names a feature that fails now that it is
+    /// built, whether the change that broke it came before or after the marker went back. Moved back, or where it
+    /// is already, it names nothing.
+    #[test]
+    fn moving_the_marker_forward_names_the_features_that_fail() {
+        for (id, p) in [
+            ("timeline.rollback", json!({"position": "end"})),
+            ("timeline.roll_to", json!({"position": "end"})),
+            ("timeline.roll_to_end", json!({})),
+            ("timeline.step_forward", json!({})),
+        ] {
+            for rolled_back_first in [true, false] {
+                let mut s = plate_with_a_rounded_pocket();
+                let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+                let back = json!({"features": 3, "marker": 2});
+                if rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                assert_eq!(run("timeline.suppress", json!({"feature": "Box2"}))["failing"], floor_round_fails(), "{id}");
+                if !rolled_back_first {
+                    assert_eq!(run("timeline.rollback", json!({"position": 2})), back);
+                }
+                let forward = run(id, p.clone());
+                assert_eq!(forward, json!({"features": 3, "marker": 3, "failing": floor_round_fails()}), "{id}, back first: {rolled_back_first}");
+                matches(output_schema_for::<TimelineMarkerResult>(), id, &forward);
+                assert_eq!(run(id, p.clone()), json!({"features": 3, "marker": 3}), "{id} again");
+            }
+        }
+    }
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// The plate as an extrude of the sketch `Outline`, with the pocket `Box1` suppressed, so that `Fillet1` fails.
+    fn plate_from_a_sketch_whose_round_fails() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Plate"}));
+        let pocket = json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.box", pocket);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2}));
+        assert_eq!(run(&mut s, "timeline.suppress", json!({"feature": "Box1"}))["failing"][0]["feature"], "Fillet1");
+        s
+    }
+
+    fn failing_now(s: &Session) -> Vec<&str> {
+        s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect()
+    }
+
+    /// While a sketch is open the features after it are not built. An Undo that closes it builds them again and
+    /// names none that failed when the sketch was opened.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_nothing_that_failed_before() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        assert_eq!(run(&mut s, "edit.undo", json!({})), json!({"undone": "Edit Sketch"}));
+        assert_eq!(failing_now(&s), ["Fillet1"]);
+    }
+
+    /// The round was after the marker when the sketch was opened, so it was not built. An Undo that closes the
+    /// sketch and puts the marker at the end builds it, and names it.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_what_was_after_the_marker() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline", "restore_marker": null}));
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&undone["undone"], &undone["failing"][0]["feature"]), (&json!("Edit Sketch"), &json!("Fillet1")), "{undone}");
+        assert_eq!(undone["failing"].as_array().map(Vec::len), Some(1), "{undone}");
+    }
+
+    /// Closing the view a sketch is edited in finishes it, and the features after it wait for the next
+    /// evaluation. An Undo that comes first names what it breaks, not what failed when the sketch was opened.
+    #[test]
+    fn an_undo_right_after_a_sketchs_view_closed_names_nothing_that_failed_before() {
+        for (step, breaks) in [
+            (("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"})), false),
+            (("timeline.suppress", json!({"feature": "Box1", "suppressed": false})), true),
+        ] {
+            let mut s = plate_from_a_sketch_whose_round_fails();
+            run(&mut s, step.0, step.1);
+            run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+            let view = s.sketching_view.unwrap_or(1) + 99;
+            s.sketching_view = Some(view);
+            assert!(s.prepare_view_close(view).unwrap().is_some() && s.needs_sketch_finish_evaluation());
+            assert!(failing_now(&s).is_empty(), "the round waits");
+            let undone = run(&mut s, "edit.undo", json!({}));
+            assert_eq!(undone.get("failing").is_some(), breaks, "{undone}");
+            assert_eq!(failing_now(&s), ["Fillet1"]);
+        }
     }
 
     #[test]

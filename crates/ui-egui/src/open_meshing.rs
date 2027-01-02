@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use solidcraft_engine::doc::{ModelBody, ModelState};
+use solidcraft_engine::doc::{BodyList, ModelBody, ModelState};
 
 use crate::SolveApp;
 use crate::viewport::ShadedEdges;
@@ -115,7 +115,7 @@ impl Meshing {
         }
         first.extend(rest);
         let shown = (!already.is_empty()).then(|| {
-            let st = world.with_bodies(already.iter().filter_map(|&i| world.bodies.get(i).cloned()).collect());
+            let st = world.with_bodies(already.iter().filter_map(|&i| world.bodies.as_slice().get(i).cloned()).collect::<BodyList>());
             (already.len(), Arc::new(st))
         });
         let seeded = already.len();
@@ -345,7 +345,7 @@ pub(crate) fn active(app: &SolveApp) -> bool {
 }
 
 /// Whether the view is framed from outlines: bodies being meshed, or about to be.
-pub(crate) fn framing(app: &SolveApp) -> bool {
+pub fn framing(app: &SolveApp) -> bool {
     active(app) || app.open_meshing_next
 }
 
@@ -524,10 +524,12 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     let before = m.shown.take().and_then(|(n, st)| Arc::try_unwrap(st).ok().map(|st| (n, st)));
     let st = match before {
         Some((n, mut st)) if n <= done && st.bodies.len() == n => {
-            st.bodies.extend(order.get(n..).unwrap_or_default().iter().filter_map(|&i| m.world.bodies.get(i).cloned()));
+            for body in order.get(n..).unwrap_or_default().iter().filter_map(|&i| m.world.bodies.as_slice().get(i)) {
+                st.bodies.push_shared(body.clone());
+            }
             st
         }
-        _ => m.world.with_bodies(order.iter().filter_map(|&i| m.world.bodies.get(i).cloned()).collect()),
+        _ => m.world.with_bodies(order.iter().filter_map(|&i| m.world.bodies.as_slice().get(i).cloned()).collect::<BodyList>()),
     };
     if !m.first_shown && !st.bodies.is_empty() {
         m.first_shown = true;
@@ -618,7 +620,7 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn show_only(app: &mut SolveApp, shown: &[usize]) {
     let Some(m) = app.open_meshing.as_mut() else { return };
-    let st = m.world.with_bodies(shown.iter().filter_map(|&i| m.world.bodies.get(i).cloned()).collect());
+    let st = m.world.with_bodies(shown.iter().filter_map(|&i| m.world.bodies.get(i).cloned()).collect::<Vec<_>>());
     m.shown = Some((shown.len(), Arc::new(st)));
 }
 

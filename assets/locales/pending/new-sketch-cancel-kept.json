@@ -1,0 +1,26 @@
+{
+  "en": {
+    "dialog.new_sketch_kept": "Other changes were made after New Sketch, so Cancel kept the design as it is. Use Undo to take them back."
+  },
+  "ar": {
+    "dialog.new_sketch_kept": "أُجريت تغييرات أخرى بعد «مخطط جديد»، لذا أبقى الإلغاء التصميم كما هو. استخدم التراجع لإزالتها."
+  },
+  "de": {
+    "dialog.new_sketch_kept": "Nach „Neue Skizze“ gab es weitere Änderungen, daher hat Abbrechen die Konstruktion so belassen. Mit Rückgängig nehmen Sie sie zurück."
+  },
+  "he": {
+    "dialog.new_sketch_kept": "לאחר „סקיצה חדשה” בוצעו שינויים נוספים, ולכן הביטול השאיר את העיצוב כפי שהוא. אפשר להסיר אותם באמצעות ביטול פעולה."
+  },
+  "ja": {
+    "dialog.new_sketch_kept": "「新規スケッチ」の後に別の変更があったため、キャンセルしても設計はそのまま残ります。元に戻すで取り消せます。"
+  },
+  "ko": {
+    "dialog.new_sketch_kept": "새 스케치 뒤에 다른 변경이 있어 취소해도 설계가 그대로 남습니다. 실행 취소로 되돌릴 수 있습니다."
+  },
+  "vi": {
+    "dialog.new_sketch_kept": "Đã có thay đổi khác sau Phác thảo mới nên Hủy giữ nguyên thiết kế. Dùng Hoàn tác để bỏ chúng."
+  },
+  "zh": {
+    "dialog.new_sketch_kept": "“新建草图”之后还有其他更改，因此取消后设计保持原样。可用撤销将其去掉。"
+  }
+}

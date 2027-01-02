@@ -410,6 +410,8 @@ pub struct MenuState {
     /// What the Properties window measured (command, params, title) and the design it measured:
     /// the design changing measures it again.
     pub props_of: Option<crate::design_properties::Asked>,
+    /// What its moment of inertia is about, when that is not the centre of mass (#10998).
+    pub props_about: crate::inertia_about_row::About,
     /// The viewport menu opened over something: it offers Select Other.
     pub over_geometry: bool,
     /// The plane under the cursor when the viewport menu opened: it offers a sketch on it.
@@ -1866,8 +1868,15 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         // A locked body's face is not moved from here, as the body's own Move/Copy is off.
         let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
-        // The row moves the face itself; the ring's Move/Copy moves its body.
-        v.push(cmd(app, "solid.move", "Move/Copy").with(json!({ "face": true })).on(!locked));
+        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        // The row moves the face itself when only faces of one non-mesh body are selected;
+        // otherwise (and from the ring) Move/Copy moves the bodies.
+        let move_label = if sel.iter().all(|s| matches!(s, Sel::Face { body, .. } if body == &face)) && !sel.iter().any(on_mesh) {
+            tr!(app, "ui.menu.move_copy_face")
+        } else {
+            "Move/Copy"
+        };
+        v.push(cmd(app, "solid.move", move_label).with(json!({ "face": true })).on(!locked));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1879,7 +1888,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
-            v.push(cmd(app, "occurrence.move", "Move/Copy"));
+            v.push(cmd(app, "occurrence.move", tr!(app, "ui.menu.move_copy_occurrence")));
         }
         // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
         // of the face right-clicked, as a double-click there opens it (#4986), not on the
@@ -1946,7 +1955,6 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
-        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
         v.push(cmd(app, "select.region", "Select Region"));
@@ -4107,6 +4115,8 @@ pub fn toggle_visibility(app: &mut SolveApp) {
         let item = crate::browser::weld_eye_item(app, folder, &welds);
         return run_item(app, &item, Pos2::ZERO);
     }
+    // Placements, other items, joints and canvases take a command each: one key press, one undo step.
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let paths: Vec<Vec<u64>> =
         app.session.selection.iter().filter_map(|s| if let Sel::Occurrence { path } = s { Some(path.clone()) } else { None }).collect();
     if !paths.is_empty() {
@@ -4180,6 +4190,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     for c in canvases {
         let _ = app.run("canvas.edit", json!({ "canvas": c, "visible": !hide }));
     }
+    start.fold(&mut app.session.undo);
 }
 
 /// Rename what is selected (F2): one body, sketch or feature, construction plane, component,

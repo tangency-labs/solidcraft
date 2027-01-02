@@ -863,6 +863,46 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
+/// Loft edge section.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_edge_section(body: &Body, picks: &[Vec3]) -> Result<SpaceLoftSection> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&[body], OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::loft_edge_section(body, picks)
+}
+
+/// Loft sheet merge tangent.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn loft_sheet_merge_tangent(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], faced: bool, shape: &LoftShape) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::loft_sheet_merge_tangent(sections, joins, faced, shape)
+}
+
+/// Adapt boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve]) -> Result<PointPath> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&curve_bodies(sections, &[]), OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::adapt_boundary_guide(path, sections)
+}
+
+/// Align boundary guide.
+///
+/// # Errors
+/// Returns the kernel refusal for unsupported inputs or an unavailable backend.
+pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve], selected: [bool; 2]) -> Result<PointPath> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&curve_bodies(sections, &[]), OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::align_boundary_guide(path, sections, selected)
+}
+
 /// What the refusal of a Form's sheet calls it.
 const FORM_SHEET: &str = "form sheet";
 

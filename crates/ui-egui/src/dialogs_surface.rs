@@ -199,12 +199,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// rail fits).
             Loft {
                 rail_fit: usize,
-                /// Whether the rail row holds guide rails or the centerline the walls follow
-                /// (#7754): an index into the sweep dialog's rail types, as Loft's.
                 rail_type: usize,
+                merge_tangent: bool,
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
+                crown: [f64; 2],
+                adapt_guide: bool,
+                guide_alignment: Option<[bool; 2]>,
                 /// The two sections, counted from 0, the loft is kept between (#36116); `None`
                 /// keeps the whole loft.
                 keep_between: Option<[usize; 2]>,
@@ -268,11 +270,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `holes`: an index into [`UNTRIM_HOLES`].
             /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit and
             /// sent only while `outer` is on ([`untrim_rows`]).
+            /// `kept`: the feature's faces as Edit Feature shows them, to send each back as it was
+            /// saved while it stays picked.
             Untrim {
                 holes: usize,
                 outer: bool,
                 in_place: bool,
                 full: bool,
+                kept: Vec<UntrimKept>,
             },
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
@@ -449,6 +454,22 @@ pub struct PatchEdge {
     pub body: String,
     pub point: Vec3,
     pub g: Continuity,
+}
+
+/// A face of an edited Untrim. The dialog shows it on its body, where that is shown now; the
+/// feature keeps the point it was picked at, and in which frame, and a later move of a part takes
+/// the two apart. While the pick stays as it is shown, the command gets the saved one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimKept {
+    /// The pick as the Face box holds it.
+    body: String,
+    shown: Vec3,
+    /// The feature untrims the face where it is, not a copy: what the pick stands for.
+    on_body: bool,
+    /// The saved point as the command takes it.
+    saved: Vec3,
+    /// Takes a hole's point from where the body is shown to where the command takes it with `saved`.
+    holes: Mat,
 }
 
 /// A Surface Loft section as the edited feature stores it, where its picks alone would not send it
@@ -813,7 +834,12 @@ fn extrude_tapers(direction: usize) -> bool {
 /// The ways a ruled surface leaves its edges (labels, and the `mode` parameter).
 const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tangent"), ("Angle", "angle"), ("Direction", "direction")];
 
+/// Thicken's box for faces of solids.
+pub(crate) const THICKEN_FACES: &str = "Faces";
+
 fn inputs(k: &Surf) -> Vec<SelInput> {
+    // The points on the pieces to keep: several on one face count one by one.
+    let keep = |label| SelInput { accept: FACES, multi: true, ..SelInput::face_place(label) }.places();
     match k {
         Surf::Extrude { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true)],
         Surf::Revolve { .. } => vec![SelInput::new("Profiles or curves", PROFILES | CURVES, true), SelInput::axis("Axis")],
@@ -852,6 +878,12 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
                 SelInput::new("Pass through", VERTICES | FACES | SNAP_POINTS, true),
             ]
         }
+        // Whole surfaces, and faces of solids in a box of their own (#15322): a click on a surface
+        // goes on standing for all of it in the first.
+        Surf::Thicken { .. } => vec![
+            SelInput::new("Surfaces", crate::selection::BODY_OR_FEATURE, true),
+            SelInput::new(THICKEN_FACES, FACES, true).tip("ui.thicken_faces_tip"),
+        ],
         Surf::RefinedWeld => vec![SelInput::new("forms.weld.sources", BODIES, true).tip("forms.weld.pick_help")],
         Surf::Unstitch => vec![SelInput::new("ui.unstitch_picks", BODIES | FACES | EDGES, true).tip("ui.unstitch_picks_tip")],
         Surf::ReverseNormal => vec![SelInput::new("Surface, or faces to turn over", BODIES | FACES, true)],
@@ -861,11 +893,12 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Trim { .. } => vec![
             SelInput::new("Surface", BODIES, false),
             SelInput::new("ui.trim_tool", BODIES | PLANES | FACES | CURVES, true).tip("ui.trim_tool_tip"),
-            SelInput::new("Keep (points on it)", FACES, true).places(),
+            keep("Keep (points on it)"),
             SelInput::new("Other surface (mutual trim)", BODIES, false),
-            SelInput::new("Keep of the other surface", FACES, true).places(),
+            keep("Keep of the other surface"),
         ],
-        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
+        // Several faces untrim alike in one feature (#34052).
+        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, true), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
@@ -896,7 +929,17 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], keep_between: None, stored: Vec::new() },
+        "surface.loft" => Surf::Loft {
+            rail_fit: 0,
+            stored: Vec::new(),
+            rail_type: 0,
+            merge_tangent: false,
+            continuity: [Continuity::G0; 2],
+            crown: [0.0; 2],
+            adapt_guide: false,
+            guide_alignment: None,
+            keep_between: None,
+        },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
@@ -914,7 +957,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
-        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
+        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false, kept: Vec::new() },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
@@ -1267,15 +1310,53 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, crate::dialogs_sweep::Picks { inputs, active, drafts }, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, keep_between, .. } => {
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
-            // A centerline carries the sections as they are: it has no fit.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
-                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
-            }
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
             loft_continuity_rows(host, "sl", continuity, Some(tr!("ui.surface_loft_continuity_tip")));
-            // A loft along a centerline is not cut at its sections.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+            let [from, to] = continuity;
+            let guided = !centerline && inputs.iter().skip(1).any(|input| !input.items.is_empty());
+            if guided {
+                let initial = guide_alignment.unwrap_or([*adapt_guide; 2]);
+                let [mut start, mut end] = initial;
+                if matches!(from, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_start_guide", "ui.surface_loft_align_start_guide", &mut start)]);
+                }
+                if matches!(to, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_end_guide", "ui.surface_loft_align_end_guide", &mut end)]);
+                }
+                if [start, end] != initial {
+                    *guide_alignment = Some([start, end]);
+                }
+            }
+            if !centerline {
+                let [from_crown, to_crown] = crown;
+                for (id, leaving, amount, weight_label, bulge_label) in [
+                    ("sl_from_bulge", *from, from_crown, "ui.surface_loft_start_tangent_weight", "Start bulge"),
+                    ("sl_to_bulge", *to, to_crown, "ui.surface_loft_end_tangent_weight", "End bulge"),
+                ] {
+                    if leaving == Continuity::G0 {
+                        continue;
+                    }
+                    if guided {
+                        let initial = 1.0 + *amount;
+                        let mut weight = initial;
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(weight_label, &mut weight, 0.1..=3.0, 0.01, ""))]);
+                        if weight != initial {
+                            *amount = weight - 1.0;
+                        }
+                    } else {
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(bulge_label, amount, -0.9..=3.0, 0.01, ""))]);
+                    }
+                }
+                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+                if !guided
+                    && *continuity == [Continuity::G0; 2]
+                    && inputs.first().is_none_or(|input| input.items.iter().all(|pick| !matches!(pick, Sel::Edge { .. })))
+                {
+                    render(host, [Field::toggle("sl_merge_tangent", "ui.surface_loft_merge_tangent", merge_tangent)]);
+                }
+                // A loft along a centerline is not cut at its sections.
                 let picks = inputs.first().map_or(0, |sections| sections.items.len());
                 enter |= loft_keep_rows(host, keep_between, picks);
             }
@@ -1319,7 +1400,7 @@ pub(crate) fn rows(
 /// a face that turns round an axis, the only ones it changes. Turned on, it stays shown for any
 /// face, so it can be turned off. It is the last row, so that none moves when it comes or goes.
 pub(crate) fn untrim_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
-    let Surf::Untrim { holes, outer, in_place, full } = k else { return false };
+    let Surf::Untrim { holes, outer, in_place, full, .. } = k else { return false };
     let enter = render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
     let offers_full = *outer && (*full || turns_round(&app.session, items(inputs, 0)));
     let mut options = vec![Field::toggle("outer", "Restore outer boundary", outer), Field::toggle("in_place", "In place (surfaces)", in_place)];
@@ -1941,7 +2022,7 @@ pub(crate) fn commands_in(
             crate::dialogs_sweep::params(app, opts, inputs, &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, keep_between, stored } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1964,14 +2045,34 @@ pub(crate) fn commands_in(
             }
             let count = sections.len();
             let mut p = json!({ "sections": sections });
+            if *continuity != [Continuity::G0; 2] {
+                p["continuity"] = json!(continuity.map(Continuity::as_str));
+            }
+            if *crown != [0.0; 2] {
+                p["crown"] = json!(crown);
+            }
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
-            crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
-            // The rail row's one chain is the centerline the walls follow (#7754).
-            if crate::dialogs_sweep::is_centerline(*rail_type) {
-                // A loft along a centerline takes no connectors or end leaves, and the canvas
-                // offers no handles for them: the ones the dialog holds (an edited loft's, or
-                // ones dragged before the type was set) are left out, so the loft builds.
+            let guided = crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            if centerline {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            } else if *merge_tangent
+                && !guided
+                && *continuity == [Continuity::G0; 2]
+                && items(inputs, 0).iter().all(|pick| !matches!(pick, Sel::Edge { .. }))
+            {
+                p["merge_tangent"] = json!(true);
+            }
+            if guided && !centerline && *continuity != [Continuity::G0; 2] {
+                if let Some([first, last]) = *guide_alignment {
+                    let [start, end] = *continuity;
+                    p["guide_alignment"] =
+                        json!([first && matches!(start, Continuity::G1 | Continuity::G2), last && matches!(end, Continuity::G1 | Continuity::G2)]);
+                } else if *adapt_guide {
+                    p["adapt_guide"] = json!(true);
+                }
+            }
+            if centerline {
                 crate::loft_handles::no_shape_params(extra, &mut p);
             } else {
                 // Connectors and end leaves set with the canvas handles (#16528).
@@ -2298,9 +2399,19 @@ pub(crate) fn commands_in(
             ("form.refined_weld", json!({"features":features}))
         }
         Surf::Thicken { .. } => {
-            need(0, "the surfaces to thicken")?;
+            let faces = inputs.iter().find(|i| i.label == THICKEN_FACES).map(|i| i.items.as_slice()).unwrap_or_default();
+            if faces.is_empty() {
+                need(0, "the surfaces to thicken")?;
+            }
             let mut p = json!({});
             crate::dialogs::put_bodies_and_features(&mut p, items(inputs, 0), "bodies", "body_features", None);
+            let faces: Vec<Value> = faces
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"face": pt(*point), "body": body})) } else { None })
+                .collect();
+            if !faces.is_empty() {
+                p["faces"] = json!(faces);
+            }
             ("surface.thicken", p)
         }
         Surf::Extend { to_object, each_other, bounds, extend_target, .. } => {
@@ -2415,17 +2526,35 @@ pub(crate) fn commands_in(
             }
             ("surface.trim", Value::Object(p))
         }
-        Surf::Untrim { holes, outer, in_place, full } => {
+        Surf::Untrim { holes, outer, in_place, full, kept } => {
             need(0, "the face to untrim")?;
-            let (body, point) = items(inputs, 0)
-                .first()
-                .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), pt(*point))) } else { None })
-                .ok_or("pick the face to untrim")?;
-            let mut p = json!({"face": {"body": body, "point": point}});
+            let st = app.session.model.state();
+            // The saved face a pick still is, untrimmed the way it was (in place, or a copy).
+            let saved = |body: &str, point: Vec3| {
+                let on_body = *in_place && st.body(body).is_some_and(|b| b.body.is_surface());
+                kept.iter().find(|k| k.body == body && k.shown == point && k.on_body == on_body)
+            };
+            let picks: Vec<(&str, Vec3)> = items(inputs, 0)
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some((body.as_str(), *point)) } else { None })
+                .collect();
+            let faces: Vec<Value> =
+                picks.iter().map(|&(body, point)| json!({"body": body, "point": pt(saved(body, point).map_or(point, |k| k.saved))})).collect();
+            // One face as `face`, as before; several as `faces` (#34052).
+            let multi = faces.len() > 1;
+            let mut p = match faces.as_slice() {
+                [] => return Err("pick the face to untrim".into()),
+                [face] => json!({"face": face}),
+                _ => json!({"faces": faces}),
+            };
             match holes {
                 0 => p["holes"] = json!("all"),
+                1 if multi => return Err("picked holes take one face: with several faces, take away every hole or none".into()),
                 1 => {
-                    let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(pt).collect();
+                    // With the face, in the frame it is given in.
+                    let with_face = picks.first().and_then(|&(body, point)| saved(body, point)).map(|k| k.holes);
+                    let given = |p: Vec3| pt(with_face.map_or(p, |m| solidcraft_engine::doc::apply_point(&m, p)));
+                    let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(given).collect();
                     if picked.is_empty() {
                         return Err("pick edges of the holes to remove".into());
                     }
@@ -2550,6 +2679,10 @@ pub(crate) fn commands_in(
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // An extension's kept reference face goes with the law mode only (#35407).
+        if cmd == "surface.extend" && m.get("mode").and_then(Value::as_str) != Some("law") {
+            m.remove("face");
+        }
         // Hidden for one face alone, Corners and the tolerance neither stop it nor change what the
         // feature has saved: a redefine that names neither keeps them.
         if let Surf::Offset { chain, .. } = k
@@ -2633,7 +2766,7 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Optio
 
 /// The frame body `name` is shown in, with the moves not captured yet; `frame` (the feature's
 /// component's) when no body has that name.
-fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
     let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
     found.map_or(*frame, |(.., m)| *m)
@@ -2644,6 +2777,82 @@ fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let st = s.model.state();
     s.placed_document().body_frames(&st).into_iter().find(|(world, ..)| world == name).map_or(*frame, |(.., m)| m)
+}
+
+/// The dialog for editing the Untrim `f`, its faces and holes on the bodies where they are shown
+/// now, wherever they were picked. Every face or none: one not found again leaves the box empty, to
+/// be picked again, rather than an edit that quietly drops it.
+/// `frame` maps the feature's component frame to the world.
+pub fn untrim_for_feature(app: &SolveApp, f: &solidcraft_engine::doc::Feature, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+    use solidcraft_engine::doc::{IDENTITY, apply_point, mat_inverse, mat_mul};
+    let FeatureKind::SurfaceUntrim { holes, outer, full, in_place, .. } = &f.kind else { return None };
+    let s = &app.session;
+    let st = s.model.state();
+    let placed = s.placed_document().body_frames(&st);
+    let world = crate::open_meshing::session_world(s);
+    // Each face with the way from its saved frame to where its body is shown.
+    let found = || -> Option<Vec<(Sel, UntrimKept, Mat)>> {
+        let faces = solidcraft_engine::doc::untrim_faces_now(&s.doc, &st, f);
+        let show = |(face, now): (solidcraft_engine::doc::UntrimFace, Vec3)| {
+            // Only ever on the face's own body: a body that is gone finds nothing.
+            let name: &str = face.body.as_ref();
+            let drawn = world.body(name)?;
+            let own = st.body(name)?;
+            let to_world = placed.iter().find(|(world, ..)| world == name).map_or(IDENTITY, |(.., m)| *m);
+            let on_body = *in_place && own.body.is_surface();
+            // From the body as modelled to the frame the pick is kept in, as the evaluation reads it:
+            // the body's own where the pick is kept on it (#41126).
+            let on_source = face.picks_on_bodies && !on_body;
+            let read_in = if face.shown_pick && !on_source && !on_body {
+                solidcraft_engine::doc::shown_in_frame(&s.doc, f.component, own).ok()?
+            } else {
+                IDENTITY
+            };
+            let on_model = mat_inverse(&read_in)?;
+            let at = apply_point(&on_model, now);
+            let shown = apply_point(&to_world, at);
+            let index = solidcraft_engine::doc::appearance::face_index_at(drawn, shown)?;
+            // The command takes a pick kept on its body where the body is shown from the component's
+            // first placement.
+            let given = if on_body {
+                to_world
+            } else if on_source {
+                let first = s.placed_document().component_transform(f.component);
+                mat_mul(frame, &mat_mul(&mat_inverse(&first)?, &to_world))
+            } else {
+                *frame
+            };
+            let kept = UntrimKept {
+                body: name.to_string(),
+                shown,
+                on_body,
+                saved: apply_point(&given, face.point.0),
+                holes: mat_mul(&given, &mat_mul(&read_in, &mat_inverse(&to_world)?)),
+            };
+            Some((Sel::Face { body: name.to_string(), index, point: shown }, kept, mat_mul(&to_world, &on_model)))
+        };
+        faces.into_iter().map(show).collect()
+    };
+    let found = found().unwrap_or_default();
+    let (index, picked) = match holes {
+        None => (0, Vec::new()),
+        Some(points) if points.is_empty() => (2, Vec::new()),
+        // The holes are the one face's, on its body and in its frame.
+        Some(points) => {
+            let edge = |p: &Position| match found.first() {
+                Some((_, face, to_shown)) => crate::dialogs::nearest_edge_shown_on(s, &face.body, apply_point(to_shown, p.0)),
+                None => crate::dialogs::edge_sel(s, p.0),
+            };
+            (1, points.iter().filter_map(edge).collect())
+        }
+    };
+    let (faces, kept): (Vec<Sel>, Vec<UntrimKept>) = found.into_iter().map(|(sel, kept, _)| (sel, kept)).unzip();
+    let k = Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full, kept };
+    let mut ins = inputs(&k);
+    for (input, picks) in ins.iter_mut().zip([faces, picked]) {
+        input.items = picks;
+    }
+    Some((Kind::Surface(k), ins, Map::new()))
 }
 
 /// `kind` with an extension's picks where their edges are in the model the window shows, before the
@@ -2853,22 +3062,22 @@ pub fn for_feature(
             sections,
             rails,
             rail_fit,
-            centerline,
             continuity,
             crown,
+            adapt_guide,
+            guide_alignment,
+            centerline,
+            merge_tangent,
             connectors,
             leave,
             sampled_sections,
             keep_between,
             ..
         } => {
-            // What the dialog does not show is kept as it was: each end's crown, a loft saved
-            // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
-            // surface as it was), and the connectors and end leaves the canvas handles edit
-            // (#16528). Each end's continuity is the dialog's own (#20545).
-            if *crown != [0.0, 0.0] {
-                kept.insert("crown".into(), json!(crown));
-            }
+            // What the dialog does not show is kept as it was: a loft saved before #32055 sampling
+            // its 3D sketch sections (so an edit, a rename too, leaves its surface as it was), and
+            // the connectors and end leaves the canvas handles edit (#16528). Each end's continuity
+            // (#20545) and crown are the dialog's own.
             if *sampled_sections {
                 kept.insert("sampled_sections".into(), json!(true));
             }
@@ -2894,7 +3103,11 @@ pub fn for_feature(
                 Surf::Loft {
                     rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
                     rail_type,
+                    merge_tangent: *merge_tangent,
                     continuity: *continuity,
+                    crown: *crown,
+                    adapt_guide: *adapt_guide,
+                    guide_alignment: *guide_alignment,
                     keep_between: *keep_between,
                     stored,
                 },
@@ -3195,7 +3408,7 @@ pub fn for_feature(
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, face, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -3205,9 +3418,21 @@ pub fn for_feature(
             if !*neighbours {
                 extra.insert("neighbours".into(), json!(false));
             }
+            // A law strip's reference face (#35407) has no pick in the window: kept, by a point on
+            // the face where it is now, shown where its edges are; dropped with the law mode
+            // (`commands`).
+            if let Some(p) = face {
+                let now = face_names
+                    .first()
+                    .filter(|n| !n.is_empty())
+                    .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
+                let p = now.map_or(p.0, |(_, on)| on);
+                extra.insert("face".into(), pt(solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p)));
+            }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.
-            let to_name = face_names.first().filter(|name| !name.is_empty());
+            // (its name comes after the reference face's)
+            let to_name = kind.extend_target_slot().and_then(|slot| face_names.get(slot)).filter(|name| !name.is_empty());
             let to_pick = match (up_to, to_name) {
                 (Some(ExtendTo::Face(t)), Some(name)) => {
                     let saved = (!*picks_on_bodies).then_some(frame);
@@ -3386,17 +3611,6 @@ pub fn for_feature(
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, picks_on_bodies, .. } => {
-            let (index, picked) = match holes {
-                None => (0, Vec::new()),
-                Some(points) if points.is_empty() => (2, Vec::new()),
-                Some(points) => (1, points.iter().filter_map(|p| if *picks_on_bodies { edge_on(&face.body, p) } else { edge(p) }).collect()),
-            };
-            (
-                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
-                vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
-            )
-        }
         FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {
             // The splitting tool: a plane, a face, the sketch whose curves divide the face
             // (#17555), or the sketch's 3D curves that do, each picked (#22414). A sketch that is
@@ -3428,6 +3642,9 @@ pub fn for_feature(
                     kept.insert("sketch".into(), json!(sketch.0));
                 }
             }
+            // A fixed plane and the tool's point are kept in the frame of the body that is split, and
+            // in the feature's component where there are several.
+            let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
             // A fixed plane is kept as given (origin and normal), not swapped for a pick. A face
             // tool of a split across bodies reopens on its own body, by its saved name if it has one.
             let tool_items: Vec<Sel> = match (tool, plane) {
@@ -3442,14 +3659,10 @@ pub fn for_feature(
                     .collect()
                 }
                 (None, PlaneRef::Custom { plane }) if sketch.is_none() => {
-                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                    kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&saved, plane));
                     Vec::new()
                 }
-                _ => {
-                    // The tool's point is kept in the frame of the body that is split.
-                    let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
-                    tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect()
-                }
+                _ => tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect(),
             };
             keep_tool_face(&mut kept, tool.as_ref(), &tool_items);
             // The saved direction in world axes, as a picked direction is: Edit Feature maps both
@@ -3505,6 +3718,21 @@ pub fn for_feature(
         sync_split_tool(s, &mut ins);
     }
     Some((Kind::Surface(k), ins, kept))
+}
+
+/// The guide actually used by the current loft preview, in the same coordinates as the preview body.
+pub(crate) fn loft_guides(app: &crate::SolveApp) -> &[Vec<Vec3>] {
+    if matches!(app.dialog.as_ref().map(|d| &d.kind),
+        Some(Kind::Surface(Surf::Loft { adapt_guide, guide_alignment, .. }))
+            if guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)))
+        && app.preview.active
+        && !app.preview.busy
+        && !app.preview.rolled_back
+    {
+        &app.preview.loft_guides
+    } else {
+        &[]
+    }
 }
 
 #[cfg(test)]

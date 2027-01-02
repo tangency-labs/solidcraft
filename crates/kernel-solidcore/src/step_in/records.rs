@@ -215,6 +215,19 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
                 continue;
             }
         };
+        if let Some(note) = part.body.import_note.as_deref().filter(|_| r.own_form.is_some()) {
+            let detail = format!("{label}: {note}");
+            report.issues.push(ImportIssue {
+                kind: IssueKind::File,
+                item: Some(k as u64),
+                part: r.name.clone(),
+                paths: paths_of(r),
+                faces: 0,
+                times: 1,
+                detail: detail.clone(),
+            });
+            warnings.push(detail);
+        }
         // Each face known by its record body and its face in the file (from 1: a certificate
         // takes no 0), as a STEP import knows its faces by their entities.
         let item = source as u64 + 1;
@@ -774,15 +787,40 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
 /// read the body back.
 fn write_own_form(body: &Body) -> Result<Option<KernelForm>> {
     let Some(held) = body.held_body().filter(|_| body.its_kernels_alone()) else { return Ok(None) };
-    crate::guard("keep a body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose()?))
+    let form = crate::guard("keep a body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose()?))?;
+    let Some(form) = form else { return Ok(None) };
+    let measured = measures_of(held)?;
+    Ok(Some(KernelForm { measured, ..form }))
+}
+
+/// What the kernel holding `held` measures of it. A body it can't measure is kept without; only a
+/// Cancel is an error.
+fn measures_of(held: &dyn solidcraft_kernel_api::HeldBody) -> Result<Option<solidcraft_kernel_api::FormMeasures>> {
+    match crate::guard("measure a kept body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.measures()).transpose()?)) {
+        Err(e) if !matches!(e, KernelError::Stopped(_)) => {
+            log::info!("a kept body is not measured: {e}");
+            Ok(None)
+        }
+        measured => Ok(measured?.map(solidcraft_kernel_api::FormMeasures::sound)),
+    }
+}
+
+/// What `body`, read back from `form`, measures otherwise than when it was saved.
+fn otherwise_than_saved(form: &KernelForm, body: &Body) -> std::result::Result<Option<String>, String> {
+    let (Some(was), Some(held)) = (&form.measured, body.held_body()) else { return Ok(None) };
+    let now = measures_of(held).map_err(|e| e.to_string())?;
+    Ok(now.and_then(|now| was.otherwise_than(&now)))
+}
+
+/// A kernel's name or version from a file, which may name anything.
+fn short(name: &str) -> String {
+    name.chars().take(40).collect()
 }
 
 /// The body another kernel wrote as `form`, held by that kernel again. Only the kernel this thread
 /// asks is asked: a design never gets a body its own kernel can't take.
 fn read_own_form(form: &KernelForm) -> std::result::Result<Body, String> {
     let KernelForm { kernel, version, .. } = form;
-    // Both are from a file, which may name anything.
-    let short = |name: &str| name.chars().take(40).collect::<String>();
     let kept = format!("it is kept in the form of the kernel {} ({})", short(kernel), short(version));
     let Some(asked) = solidcraft_kernel_api::asked::active().filter(|k| k.backend().0 == *kernel) else {
         return Err(format!("{kept}, which this design does not run on"));
@@ -799,6 +837,10 @@ fn read_own_form(form: &KernelForm) -> std::result::Result<Body, String> {
 /// kernel's, so there are as many.
 fn own_part_of(r: &RecordBody, form: &KernelForm) -> std::result::Result<Part, String> {
     let body = read_own_form(form)?;
+    let body = match otherwise_than_saved(form, &body)? {
+        Some(note) => body.with_import_note(format!("kept by {} ({}), it now reads with {note}", short(&form.kernel), short(&form.version))),
+        None => body,
+    };
     let faces = body.face_count();
     if r.face_origin.len() != faces {
         return Err(format!("a body of {faces} faces that names {}", r.face_origin.len()));

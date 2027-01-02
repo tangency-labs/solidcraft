@@ -431,7 +431,7 @@ fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, Strin
     // Rounding left by a tilted frame is no part of the direction.
     let direction = Vec3::from(<[f64; 3]>::from(direction).map(|c| if c.abs() < 1e-12 { 0.0 } else { c }));
     if solidcraft_engine::doc::expr::references(distance).is_empty() {
-        return Ok(json!(<[f64; 3]>::from(direction * v).map(|c| format!("{} mm", c + 0.0))));
+        return Ok(json!(cad_geom::vector::scaled(direction.into(), v).map(|c| format!("{} mm", c + 0.0))));
     }
     let mut onto = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 0.0);
     onto[0] = [direction.x, direction.y, direction.z, 0.0];
@@ -516,13 +516,14 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
     // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
     // goes about the bodies as they stood, then the offset, as in Free Move from the start.
+    // A distance along a picked direction goes on the same way when it names a parameter, as X, Y
+    // and Z lengths that still follow it.
     let carried = match (m, &d.kind) {
-        _ if coordinates::active(d) => None,
+        // At contact keep the distance reached, not the distance typed.
+        _ if coordinates::active(d) || contact::active(app, d) => None,
+        (TRANSLATE | FREE, _) if along_picked(&d.kind, &d.inputs) => picked_translation(app, d),
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        // Stopped at contact, the move made so far is as far as it went, not the distances typed.
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !contact::active(app, d) && !along_picked(&d.kind, &d.inputs) => {
-            Some([x.clone(), y.clone(), z.clone()])
-        }
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -572,6 +573,26 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+}
+
+/// The X, Y and Z lengths of a Translate along a picked direction whose distance names a parameter.
+fn picked_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
+    let Kind::Move { x, .. } = &d.kind else { return None };
+    if solidcraft_engine::doc::expr::references(x).is_empty() {
+        return None;
+    }
+    serde_json::from_value(along(app, picked_direction(app, d)?, x).ok()?).ok()
+}
+
+/// Refuses OK for a distance typed along a direction that is not picked yet. After an earlier
+/// type's move, OK would make that move alone and drop the distance without a word.
+fn check_direction_picked(app: &SolveApp, d: &Dialog) -> Result<(), String> {
+    let Kind::Move { x, .. } = &d.kind else { return Ok(()) };
+    let typed = !x.trim().is_empty() && !(solidcraft_engine::doc::expr::references(x).is_empty() && len(app, x).is_ok_and(|v| v == 0.0));
+    if typed && along_picked(&d.kind, &d.inputs) && picked_direction(app, d).is_none() {
+        return Err(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned());
+    }
+    Ok(())
 }
 
 /// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
@@ -770,7 +791,11 @@ pub(crate) fn drawn_as_layer(app: &SolveApp) -> bool {
 
 /// Whether the triad is being dragged in a Move dialog (`drag` keeps the values it began from).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.extra.contains_key("drag0") || coordinates::dragging(d)))
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && under_way(d))
+}
+
+fn under_way(d: &Dialog) -> bool {
+    d.extra.contains_key("drag0") || coordinates::dragging(d)
 }
 
 /// The current type's own move, when its picks and values make one. Stopped at contact, it is the
@@ -1333,6 +1358,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     // Keep showing the last angle while picking.
     if !preview {
         validate_directions(app, d)?;
+        check_direction_picked(app, d)?;
     }
     if d.extra.contains_key(FROM_PIVOT) {
         if stale_pivot(app, d) || items(d, 1).len() > 1 || items(d, to_index(d)).len() > 1 {
@@ -1413,11 +1439,12 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, &p)? };
         let capture = captures(d);
         let chained = chain(d).is_some();
-        let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
+        let has_expr = ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
         let turns = p.get("angle").is_some_and(has_param_ref);
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
-            let matrix = chained.then(|| matrix_rows(&m));
+            // A matrix is numbers alone: lengths that follow a parameter go as they are.
+            let matrix = (chained && !has_expr).then(|| matrix_rows(&m));
             let mut expanded = app.session.without_carried_copies(expanded_placements(app, &places));
             if coordinates::active(d) {
                 // A joint may add a child before its selected ancestor. Set the
@@ -2234,8 +2261,11 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
         (Step::Made(p), Some(c)) => {
             let made = transform(app, &p)?;
             let total = mat_mul(&made, &c);
+            let lengths = p.get("angle").is_none().then(|| moved_on(app, &c, p.get("translate")?)).flatten();
             let mut result = with_transform(p, &total);
-            if d.extra.contains_key(FROM_PIVOT) {
+            if let Some(lengths) = lengths {
+                result["translate"] = lengths;
+            } else if d.extra.contains_key(FROM_PIVOT) {
                 // Keep picked coordinates at the same precision as an unchained point move.
                 result["translate"] = json!([0, 1, 2].map(|i| format!("{} mm", total[3][i])));
             }
@@ -2374,6 +2404,26 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
         p["angle"] = json!(saved_deg(th));
     }
     p
+}
+
+/// The lengths of a translation made after the earlier types' move `c`, `c`'s own translation
+/// included, when one names a parameter: the whole move then still follows it.
+fn moved_on(app: &SolveApp, c: &Mat, translate: &Value) -> Option<Value> {
+    if !has_param_ref(translate) {
+        return None;
+    }
+    let typed: [String; 3] = serde_json::from_value(translate.clone()).ok()?;
+    let mut lengths = [const { String::new() }; 3].map(solidcraft_engine::doc::Expr::new);
+    for (length, text) in lengths.iter_mut().zip(&typed) {
+        // Added to another length, a definition (`w = 30`) could not be read.
+        crate::length_input::no_definition(text, "Distance").ok()?;
+        let follows = !solidcraft_engine::doc::expr::references(text).is_empty();
+        // A number alone counts as millimetres here.
+        *length = solidcraft_engine::doc::Expr::new(if follows { text.clone() } else { len(app, text).ok()?.to_string() });
+    }
+    let shift = rigid(Vec3::new(c[3][0], c[3][1], c[3][2]), Vec3::ZERO, Vec3::Z, 0.0);
+    solidcraft_engine::doc::map_point_expr(&shift, &mut lengths);
+    Some(json!(lengths.map(String::from)))
 }
 
 /// The current type's own move, from where the earlier types leave the bodies.
@@ -2754,13 +2804,21 @@ pub(crate) fn optional_pivot(k: &Kind, index: usize) -> bool {
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
 /// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
-/// on a moved body, where the earlier types' move puts it.
+/// on a moved body, or of a moved component's origin, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
     match chain(d) {
-        Some(c) if on_moved(&bodies_of(app, d), s) => Some((apply_point(&c, o), apply_vector(&c, a))),
+        Some(c) if on_moved(&bodies_of(app, d), s) || of_moved_origin(app, d, s) => Some((apply_point(&c, o), apply_vector(&c, a))),
         _ => Some((o, a)),
     }
+}
+
+/// Whether `s` is an axis of the origin of a component being moved, which goes with the move made
+/// so far as its origin point does ([`sel_point`]).
+fn of_moved_origin(app: &SolveApp, d: &Dialog, s: &Sel) -> bool {
+    let Sel::Axis { name, feature: None } = s else { return false };
+    app.session.doc.find_feature(name).is_none()
+        && solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)))
 }
 
 /// A picked body edge or face as the reference a Rotate's `about` keeps (#17974).
@@ -2880,8 +2938,9 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
         MoveConstraint::Free if along_picked(&d.kind, &d.inputs) => {
             let direction = picked_direction(app, d)?;
             let [side, across, _] = cad_geom::frame::z_frame(direction.into(), None).ok()?.map(Vec3::from);
+            let offset = cad_geom::vector::scaled(direction.into(), len(app, x).unwrap_or(0.0));
             Some(gizmo::Triad {
-                center: bodies_center(app, d)? + direction * len(app, x).unwrap_or(0.0),
+                center: cad_geom::affine::translated_point(bodies_center(app, d)?.into(), offset).into(),
                 translate: true,
                 rotate: false,
                 frame: [direction, side, across],
@@ -2938,6 +2997,17 @@ fn fields(d: &Dialog) -> &'static [usize] {
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => &[0, 1, 5],
         _ => &[0],
     }
+}
+
+/// Which of the form's `editors` value fields, in the order they are drawn, holds the value a move's
+/// box shows: its rows stand in the box's Tab order. None where a joint holds some of them, as those
+/// take no text and are not counted, and for any other command.
+pub(crate) fn value_editor(d: &Dialog, editors: usize) -> Option<usize> {
+    let fields = fields(d);
+    if fields.len() < 2 || editors < fields.len() {
+        return None;
+    }
+    fields.iter().position(|f| *f == value_field(d))
 }
 
 /// Show the next (`step` 1) or previous (`step` -1) value in the box, round the type's values.
@@ -3057,6 +3127,10 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     if !move_constraint.allows_values() {
         return;
     }
+    // With no start, this is the rest of a drag that began in a dialog since closed.
+    if !g.started && !under_way(d) {
+        return;
+    }
     show_handle_value(app, d, g.handle);
     if coordinates::active(d) {
         coordinates::drag(app, d, g);
@@ -3068,7 +3142,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         d.extra.insert("drag0".into(), json!(v));
         d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
-    if g.started || !d.extra.contains_key("drag0") {
+    if g.started {
         snapshot(d);
         d.extra.remove("ring_set");
     }
@@ -3169,9 +3243,16 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     }
     if g.done {
-        for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
-            d.extra.remove(key);
-        }
+        end_drag(d);
+    }
+}
+
+/// End the triad drag in progress where it is: on its release, or when the handles are gone and
+/// the release never comes.
+pub(crate) fn end_drag(d: &mut Dialog) {
+    coordinates::end_drag(d);
+    for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
+        d.extra.remove(key);
     }
 }
 

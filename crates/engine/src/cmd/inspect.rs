@@ -61,6 +61,8 @@ pub(super) mod appearance_gestures;
 #[path = "body_features.rs"]
 mod body_features;
 
+mod body_page;
+
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.classify_points", "Classify Points", crate::checked!("inspect.classify_points", classify_points))
         .icon("inspect")
@@ -139,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders, diameter and radius of a flat face bounded by one circle; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); unfiltered count_only and names_only with limit can include placements beyond the geometry walk; large name pages can be shortened to limit memory use (advance offset by the returned length); warnings? also says when the geometry walk can leave bodies out of measurements, or the count itself is incomplete; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders, diameter and radius of a flat face bounded by one circle; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -228,7 +230,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("material")
         .contract(&MATERIAL_ASSIGN_CONTRACT)
         .output(output_schema_for::<MaterialAssignResult>)
-        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) → entry?, reused?"),
+        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) | follow: true (take the bodies' own material away, so each has the one of the Frame Member, Endplate Connector or copied body it comes from again; refused for a body that comes from none) → material (the first body's with follow), entry?, reused?"),
     CommandSpec::new("appearance.identification_color", "Identification Color", crate::checked!("appearance.identification_color", set_identification_color))
         .icon("colored_components")
         .contract(&IDENTIFICATION_COLOR_CONTRACT)
@@ -465,6 +467,14 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
     let offset = read_offset(p.get("offset")).map_err(|e| bad(cmd, e))?;
     let want = measured_names(p, cmd)?;
+    let count_only = bool_(p, "count_only").unwrap_or(false);
+    let names_only = bool_(p, "names_only").unwrap_or(false);
+    // The number and names of placed bodies need neither transformed geometry nor a full list
+    // of placements. A box or a specific world name still needs the world we can measure.
+    if !s.doc.occurrences.is_empty() && want.is_empty() && region.is_none() && (count_only || (names_only && limit.is_some())) {
+        let measured = body_page::measure(&s.doc, &s.model.state(), if count_only { None } else { limit }, offset.unwrap_or(0));
+        return typed_reply(cmd, MeasureResult { measured, param_warnings: Vec::new() });
+    }
     // The world has the bodies of the placements the walk reaches: in a design placing more than
     // it walks (#34440), all of them, or all within a box, are not every body the design has.
     // Said, so that the count and totals are not taken for the whole design's. Bodies named one
@@ -503,7 +513,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         }
         selected = matches;
     }
-    if bool_(p, "count_only").unwrap_or(false) {
+    if count_only {
         return typed_reply(
             cmd,
             MeasureResult {
@@ -523,7 +533,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let page = &selected[start..end];
     let page_offset = paged.then_some(req_offset);
     let truncated = paged.then_some(end < total_bodies);
-    if bool_(p, "names_only").unwrap_or(false) {
+    if names_only {
         let bodies: Vec<_> = page.iter().map(|b| BodyName { name: b.name.clone(), definition: b.definition_name().to_string() }).collect();
         let measured = Measured::Names(BodyNames { body_count: total_bodies, bodies, offset: page_offset, truncated, warnings: walk_warnings });
         return typed_reply(cmd, MeasureResult { measured, param_warnings: Vec::new() });
@@ -1130,7 +1140,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         // Only bodies given in full are measured; names alone never need their geometry measured.
         let with_measure = bool_(p, "measure").unwrap_or(false) && bodies_detail == BodiesDetail::Full;
         let mut measured =
-            if with_measure { solidcraft_kernel::map_on_threads(page, 16, |b| measure_sheet(b, Some(&definitions))) } else { Vec::new() }.into_iter();
+            if with_measure { solidcraft_kernel::map_on_threads(page.as_slice(), 16, |b| measure_sheet(b, Some(&definitions))) } else { Vec::new() }
+                .into_iter();
         let list = match bodies_detail {
             BodiesDetail::Full => {
                 let bodies: Vec<DocumentBody> = page
@@ -1337,7 +1348,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
-    use solidcraft_kernel::{Members, PointClass, point_closest};
+    use solidcraft_kernel::{PointClass, points_closest};
 
     let cmd = "inspect.distance_to_body";
     let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -1358,13 +1369,19 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
     // Measure against the boundary even in material, where distance to the solid itself is zero.
     let faces: Vec<usize> = (0..body.face_count()).collect();
     let names = solidcraft_doc::naming::face_names(b);
-    let mut results = Vec::with_capacity(points.len());
-    for (point, class) in points.into_iter().zip(classes) {
-        let hit = point_closest(point, body, Members::Faces(&faces))?
-            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
-            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
-        let face = body
-            .face_at_point(hit.to)?
+    // Every point in one kernel call each: a call a point copies the whole body for each of them.
+    let hits = points_closest(&points, body, &faces)?
+        .filter(|hits| {
+            hits.len() == points.len() && hits.iter().all(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+        })
+        .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+    let on = body.faces_at_points(&hits.iter().map(|hit| hit.to).collect::<Vec<_>>())?;
+    if on.len() != hits.len() {
+        return Err(EngineError::Other(format!("{cmd}: finding the closest faces gave the wrong number of answers")));
+    }
+    let mut results = Vec::with_capacity(hits.len());
+    for ((hit, index), class) in hits.into_iter().zip(on).zip(classes) {
+        let face = index
             .and_then(|index| names.get(index))
             .filter(|name| !name.is_empty())
             .cloned()
@@ -1673,10 +1690,41 @@ fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
+/// `material.assign` with `follow`: takes away the bodies' own material, so each has the one of the
+/// frame, connector or body it comes from again.
+fn follow_material(s: &mut Session, cmd: &str, bodies: Vec<String>) -> Result<Value> {
+    let st = s.model.state();
+    if bodies.is_empty() || bodies.iter().any(|b| st.body(b).is_none()) {
+        return Err(bad(cmd, "`bodies` must list existing bodies"));
+    }
+    let alone: Vec<String> = bodies.iter().filter(|b| !s.doc.follows_a_material(b)).take(10).map(|b| format!("`{b}`")).collect();
+    if !alone.is_empty() {
+        return Err(bad(cmd, format!("no frame, connector or copied body to follow: {}", alone.join(", "))));
+    }
+    if bodies.iter().any(|b| s.doc.materials.contains_key(b)) {
+        let doc = s.doc_mut();
+        for b in &bodies {
+            doc.materials.remove(b);
+        }
+    }
+    let material = bodies.first().map(|b| s.doc.body_material(b)).unwrap_or_default();
+    typed_reply(cmd, MaterialAssignResult { bodies, material, entry: None, reused: None, param_warnings: Vec::new() })
+}
+
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.assign";
     let bodies = string_list(cmd, p, "bodies")?;
     let entry = super::library_copy::entry_param(cmd, p)?;
+    let follow = match p.get("follow") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`follow` must be true or false"))?,
+    };
+    if follow {
+        if str_(p, "material").is_some() || entry.is_some() {
+            return Err(bad(cmd, "give `material`, `entry` or `follow`, not several"));
+        }
+        return follow_material(s, cmd, bodies);
+    }
     let named = match (str_(p, "material"), entry) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `material` or `entry`, not both")),
         (None, None) => return Err(bad(cmd, "`material` must be a material name")),
@@ -1701,7 +1749,7 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         if doc.copy_material_sources_covered_by(b, &assigned) {
             doc.materials.remove(b);
             deferred_copies.push(b.as_str());
-        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
+        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.follows_a_material(b) {
             doc.materials.remove(b);
         } else {
             doc.materials.insert(b.clone(), canonical.clone());
@@ -2063,7 +2111,7 @@ fn face_at(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> bool {
 /// Each body's exact box grown by twice its pick tolerance; `None` when the box is not known. The
 /// reference mesh a pick reads lies on the body's faces, inside that box, so a point outside the
 /// grown box is farther than the tolerance from every triangle (the second tolerance is margin).
-fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geom::Aabb3>> {
+fn pick_reach(bodies: &solidcraft_doc::BodySlice) -> Vec<Option<solidcraft_geom::Aabb3>> {
     bodies
         .iter()
         .map(|b| {
@@ -2076,7 +2124,7 @@ fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geo
 
 /// The body with a face at `p` nearest to it, the first of them on a tie. Only a body whose
 /// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested.
-fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
+fn body_at(bodies: &solidcraft_doc::BodySlice, reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
     let near = |i: usize| !p.is_finite() || reach.get(i).copied().flatten().is_none_or(|bb| bb.contains(p));
     bodies
         .iter()
@@ -2558,7 +2606,7 @@ mod appearance_pick_tests {
     }
 
     /// The search before #29370: every body is tested for a face at the point.
-    fn every_body(bodies: &[solidcraft_doc::ModelBody], p: Vec3) -> Option<String> {
+    fn every_body(bodies: &solidcraft_doc::BodySlice, p: Vec3) -> Option<String> {
         bodies
             .iter()
             .filter(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some())

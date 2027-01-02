@@ -264,6 +264,89 @@ fn a_root_round_on_a_bar_swept_without_turning_comes_off() {
     assert!((v - want).abs() < 1e-6 * want, "{v}, want {want}");
 }
 
+/// The bar above with other sizes, its path bending each way by 1 and 3 degrees, in the plane of
+/// either leg: up and down (XZ, whose second sketch coordinate is -z) and sideways (XY). The bend
+/// away from the round was refused: the leg's straight rows run against the path's arc there. The
+/// section only moves along the path, so the volume is its area times the path's reach in x,
+/// 48 + 33 sin a + 54 cos a. The sharp L is 26 x 4 + 28 x 4 = 216, and the round of 6 adds
+/// 6^2 (1 - pi/4).
+#[test]
+fn a_root_round_on_a_bar_bent_either_way_comes_off() {
+    for (plane, degrees) in [("XZ", -3.0_f64), ("XZ", -1.0), ("XZ", 1.0), ("XZ", 3.0), ("XY", -3.0), ("XY", 3.0)] {
+        let mut s = crate::session();
+        let (angle, side) = (degrees.abs().to_radians(), degrees.signum());
+        let on_arc = |a: f64| [48.0 + 33.0 * a.det_sin(), side * 33.0 * (1.0 - a.det_cos())];
+        let (bend, end) = (on_arc(angle / 2.0), on_arc(angle));
+        let finish = [end[0] + 54.0 * angle.det_cos(), end[1] + side * 54.0 * angle.det_sin()];
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sec"}));
+        run(&mut s, "sketch.line", json!({"points": [[4, 10], [4, 32], [0, 32], [0, 0], [26, 0], [26, 4], [10, 4]]}));
+        let middle = 10.0 - 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, 4], "through": [middle, middle], "end": [4, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [48, 0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [48, 0], "through": bend, "end": end}));
+        run(&mut s, "sketch.line", json!({"points": [end, finish]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let path = json!({"sketch": "Sec", "path_sketch": "Path", "path": ["l1", "a1", "l2"], "body_name": "Part", "orientation": "parallel"});
+        run(&mut s, "solid.sweep", path);
+        let (reach, sharp) = (finish[0], 216.0);
+        let rounded = (sharp + 36.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+        let before = volume(&mut s, "Part");
+        assert!((before - rounded).abs() < 1e-6 * rounded, "{plane} {degrees}: {before}, want {rounded}");
+        // Halfway round the round, moved with the path: on each line and in the bend.
+        let at = |[x, off]: [f64; 2]| if plane == "XZ" { [x, middle, middle - off] } else { [x, middle + off, middle] };
+        let picks = [at([24.0, 0.0]), at(bend), at([(end[0] + finish[0]) / 2.0, (end[1] + finish[1]) / 2.0])];
+        run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+        let (v, want) = (volume(&mut s, "Part"), sharp * reach);
+        assert!((v - want).abs() < 1e-6 * want, "{plane} {degrees}: {v}, want {want}");
+    }
+}
+
+/// The same section on a path that bends 3 degrees down and 3 degrees back, so that one removal
+/// meets a bend away from the round and a bend towards it. The path ends as it starts, along x: it
+/// reaches 48 + 33 sin 3 + 20 cos 3 + 33 sin 3 + 30, and the volume is the section's area times that.
+#[test]
+fn a_root_round_on_a_bar_bent_away_and_back_comes_off() {
+    let mut s = crate::session();
+    let angle = 3.0_f64.to_radians();
+    let (sin, cos) = (angle.det_sin(), angle.det_cos());
+    let (half_sin, half_cos) = ((angle / 2.0).det_sin(), (angle / 2.0).det_cos());
+    let bend = [48.0 + 33.0 * half_sin, 33.0 * (1.0 - half_cos)];
+    let low = [48.0 + 33.0 * sin, 33.0 * (1.0 - cos)];
+    let next = [low[0] + 20.0 * cos, low[1] + 20.0 * sin];
+    // The second arc starts at 3 degrees and ends at none: halfway it has turned to 1.5 degrees.
+    let back = [next[0] + 33.0 * (sin - half_sin), next[1] + 33.0 * (half_cos - cos)];
+    let level = [next[0] + 33.0 * sin, next[1] + 33.0 * (1.0 - cos)];
+    let finish = [level[0] + 30.0, level[1]];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sec"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 10], [4, 32], [0, 32], [0, 0], [26, 0], [26, 4], [10, 4]]}));
+    let middle = 10.0 - 6.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 4], "through": [middle, middle], "end": [4, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [48, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [48, 0], "through": bend, "end": low}));
+    run(&mut s, "sketch.line", json!({"points": [low, next]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": next, "through": back, "end": level}));
+    run(&mut s, "sketch.line", json!({"points": [level, finish]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path =
+        json!({"sketch": "Sec", "path_sketch": "Path", "path": ["l1", "a1", "l2", "a2", "l3"], "body_name": "Part", "orientation": "parallel"});
+    run(&mut s, "solid.sweep", path);
+    let (reach, sharp) = (finish[0], 216.0);
+    let rounded = (sharp + 36.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+    let before = volume(&mut s, "Part");
+    assert!((before - rounded).abs() < 1e-6 * rounded, "{before}, want {rounded}");
+    // Halfway round the round on each of the five pieces: XZ's second coordinate is -z.
+    let at = |[x, down]: [f64; 2]| [x, middle, middle - down];
+    let between = |a: [f64; 2], b: [f64; 2]| at([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    let picks = [at([24.0, 0.0]), at(bend), between(low, next), at(back), between(level, finish)];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let (v, want) = (volume(&mut s, "Part"), sharp * reach);
+    assert!((v - want).abs() < 1e-6 * want, "{v}, want {want}");
+}
+
 /// #39963: three upright corners of a pocket, or of a boss, rounded, then a smaller round all the
 /// way round the pocket's floor or the boss's top. The three uprights come off together and the
 /// later round stays, mitred at the four sharp corners. At a height where a round of `r` stands `d`
@@ -1388,5 +1471,142 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         assert_eq!(said.as_deref(), grew.then_some(rest), "{turns:?}");
         let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
         assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
+    }
+}
+
+/// #46681: a 48 x 78 boss 20 high on a 108 x 138 x 30 plate, or a pocket as deep in a block with 30
+/// (or 10) under its floor, with its top or floor edges, its upright corners or its foot chamfered.
+/// Its walls and its top or floor picked, or what of them and the corners leaves nothing but
+/// chamfers, take the whole of it: the plate, 108 * 138 * 30 = 447120, or the block, 745200 (or
+/// 447120), with 6 faces, and the pick says that more went along. The boss came out as a roof of its
+/// four chamfers (589444.667 for the first), the pocket as the same roof upside down, without a
+/// word; the picks with corners, a foot or a thin floor were refused.
+#[test]
+fn the_walls_and_top_of_a_chamfered_boss_take_all_of_it() {
+    let inside = |p: [f64; 3]| (-1e-6..=48.0 + 1e-6).contains(&p[0]) && (-1e-6..=78.0 + 1e-6).contains(&p[1]);
+    let (walls_and_end, corners_and_end, walls) = ([true, false, true], [false, true, true], [true, false, false]);
+    // (what, boss, under it, chamfers: corners, top or floor, foot, picked: walls, corners, top or floor)
+    for (what, boss, under, [corners, rim, foot], picked) in [
+        ("a boss's walls and top", true, 30, [0, 3, 0], walls_and_end),
+        ("the same, chamfered wider", true, 30, [0, 10, 0], walls_and_end),
+        ("the same with a chamfered foot", true, 30, [0, 2, 2], walls_and_end),
+        ("the same with chamfered corners", true, 30, [6, 3, 0], walls_and_end),
+        ("a pocket's walls and floor", false, 30, [0, 3, 0], walls_and_end),
+        ("the same over a thin floor", false, 10, [0, 3, 0], walls_and_end),
+        ("the same with a chamfered rim", false, 30, [0, 1, 3], walls_and_end),
+        ("a pocket's floor and corners", false, 30, [6, 3, 0], corners_and_end),
+        ("a pocket's four walls", false, 30, [6, 0, 0], walls),
+    ] {
+        let mut s = crate::session();
+        // The plate's or block's height and its underside; its top is the boss's foot, the pocket's rim.
+        let (high, low, op, top) = if boss { (under, -20 - under, "join", -20) } else { (under + 20, -under, "cut", 20) };
+        run(&mut s, "solid.box", json!({"length": 108, "width": 138, "height": high, "corner": [-30, -30, low], "body_name": "Part"}));
+        let corner = json!([0, 0, top.min(0)]);
+        run(&mut s, "solid.box", json!({"length": 48, "width": 78, "height": 20, "corner": corner, "operation": op, "targets": ["Part"]}));
+        if corners > 0 {
+            let edges: Vec<[i32; 3]> = [[0, 0], [48, 0], [48, 78], [0, 78]].map(|[x, y]| [x, y, top / 2]).to_vec();
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": corners, "body": "Part"}));
+        }
+        for (distance, z) in [(rim, 0), (foot, top)] {
+            if distance == 0 {
+                continue;
+            }
+            let mut edges = vec![[48, 39, z], [0, 39, z], [24, 0, z], [24, 78, z]];
+            if corners > 0 {
+                let c = corners / 2;
+                edges.extend([[c, c, z], [48 - c, c, z], [48 - c, 78 - c, z], [c, 78 - c, z]]);
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": distance, "body": "Part"}));
+        }
+        let listed = run(&mut s, "model.faces", json!({"body": "Part"}));
+        let xyz = |v: &Value| [0, 1, 2].map(|k| v[k].as_f64().unwrap_or(f64::NAN));
+        let kind = |p: [f64; 3], n: [f64; 3]| match (n[2].abs() < 1e-9, n.iter().any(|c| c.abs() > 1.0 - 1e-9)) {
+            (true, true) => Some(0),
+            (true, false) => Some(1),
+            (false, true) => (p[2].abs() < 1e-9).then_some(2),
+            (false, false) => None,
+        };
+        let pick = |f: &&Value| {
+            let (p, n) = (xyz(&f["point"]), xyz(&f["plane_normal"]));
+            inside(p) && kind(p, n).is_some_and(|k| picked[k])
+        };
+        let picks: Vec<Value> = listed["faces"].as_array().into_iter().flatten().filter(pick).map(|f| f["point"].clone()).collect();
+        assert_eq!(picks.len(), if picked == walls { 4 } else { 5 }, "{what}: the faces picked");
+        let r = run(&mut s, "face.delete", json!({"body": "Part", "faces": picks}));
+        let want = 108.0 * 138.0 * f64::from(high);
+        let got = volume(&mut s, "Part");
+        assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, want {want}");
+        assert_eq!(faces(&s, "Part"), 6, "{what}");
+        let id = r["feature"].as_u64().unwrap();
+        let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|g| g.notice())).unwrap_or_default();
+        assert!(said.starts_with("Delete Face: also removed") && said.ends_with("(the rest of this boss or pocket)"), "{what}: {said}");
+    }
+}
+
+/// #46681: picks on a plate 120 x 80 x 30 that no single boss or pocket holds stay refused, where
+/// more faces went along than the chamfers of it, without a word:
+/// - a pocket's walls and floor with a boss's four walls, its top left out, and two walls and the
+///   top of one boss with three walls of another: the plate rose to the boss whose top stayed;
+/// - only the walls of two bosses, one with chamfered corners and one with a chamfered top: the
+///   first went with its top, the second became a roof;
+/// - a rib's two walls with the plate's long sides and the land beside the rib: the plate's own top
+///   went, and its sides leaned;
+/// - a slot's walls with the plate's side and the land between: the slot's floor went.
+#[test]
+fn a_pick_on_two_bosses_or_on_the_plate_takes_nothing_else_along() {
+    let mid = |x: [f64; 2], y: [f64; 2], z: f64| {
+        let (a, b) = ((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0);
+        json!([[a, y[0], z], [a, y[1], z], [x[0], b, z], [x[1], b, z]])
+    };
+    let plate = json!({"corner": [0, 0, 0], "length": 120, "width": 80, "height": 30, "body_name": "P"});
+    let chamfer = |edges: Value, d: f64| ("solid.chamfer", json!({"body": "P", "edges": edges, "distance": d}));
+    let add = |x: f64, y: f64, z: f64, w: f64, h: f64, op: &str| {
+        ("solid.box", json!({"corner": [x, y, z], "length": 40, "width": w, "height": h, "operation": op, "targets": ["P"]}))
+    };
+    let first = vec![
+        add(10.0, 27.5, 22.0, 37.0, 9.0, "cut"),
+        chamfer(mid([10.0, 50.0], [27.5, 64.5], 22.0), 0.9),
+        add(54.0, 30.5, 30.0, 37.0, 8.0, "join"),
+        chamfer(mid([54.0, 94.0], [30.5, 67.5], 38.0), 0.9),
+        chamfer(mid([54.0, 94.0], [30.5, 67.5], 30.0), 0.7),
+    ];
+    let walls =
+        json!([[30, 27.5, 26], [30, 64.5, 26], [10, 46, 26], [50, 46, 26], [74, 30.5, 34], [74, 67.5, 34], [54, 49, 34], [94, 49, 34], [30, 46, 22]]);
+    let second = vec![
+        add(10.0, 17.0, 30.0, 50.0, 15.6, "join"),
+        chamfer(mid([10.0, 50.0], [17.0, 67.0], 45.6), 4.2),
+        chamfer(mid([10.0, 50.0], [17.0, 67.0], 30.0), 3.4),
+        add(54.5, 20.0, 30.0, 50.0, 11.0, "join"),
+        chamfer(json!([[54.5, 20, 35.5], [54.5, 70, 35.5], [94.5, 20, 35.5], [94.5, 70, 35.5]]), 1.3),
+    ];
+    let some = json!([[30, 17, 37], [30, 67, 37], [54.5, 45, 35.5], [94.5, 45, 35.5], [74.5, 70, 35.5], [30, 42, 45.6]]);
+    let third = vec![
+        add(10.0, 9.0, 30.0, 32.0, 10.2, "join"),
+        chamfer(json!([[10, 9, 35], [10, 41, 35], [50, 9, 35], [50, 41, 35]]), 2.5),
+        add(54.5, 12.0, 30.0, 32.0, 7.2, "join"),
+        chamfer(mid([54.5, 94.5], [12.0, 44.0], 37.2), 0.6),
+    ];
+    let both = json!([[74.5, 12, 33], [74.5, 44, 33], [54.5, 28, 33], [94.5, 28, 33], [30, 9, 35], [30, 41, 35], [10, 25, 35], [50, 25, 35]]);
+    let rib = json!({"corner": [0, 11, 30], "length": 120, "width": 17, "height": 7.3, "operation": "join", "targets": ["P"]});
+    let fourth = vec![("solid.box", rib), chamfer(json!([[60, 11, 37.3], [60, 28, 37.3]]), 1.0), chamfer(json!([[60, 11, 30], [60, 28, 30]]), 0.8)];
+    let sides = json!([[60, 11, 33.5], [60, 28, 33.5], [60, 0, 13], [60, 80, 13], [60, 5, 30]]);
+    let slot = json!({"corner": [-1, 9, 15.4], "length": 122, "width": 24.5, "height": 15.6, "operation": "cut", "targets": ["P"]});
+    let fifth = vec![("solid.box", slot), chamfer(json!([[60, 9, 15.4], [60, 33.5, 15.4]]), 3.9), chamfer(json!([[60, 9, 30], [60, 33.5, 30]]), 3.1)];
+    let land = json!([[60, 33.5, 23], [60, 9, 23], [60, 80, 13], [60, 55, 30]]);
+    for (what, steps, picks) in [
+        ("a pocket and a boss's walls", first, walls),
+        ("two bosses in part", second, some),
+        ("the walls of two bosses", third, both),
+        ("a rib and the plate's sides", fourth, sides),
+        ("a slot, the plate's side and the land between", fifth, land),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", plate.clone());
+        for (command, params) in steps {
+            run(&mut s, command, params);
+        }
+        let before = volume(&mut s, "P");
+        let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks}));
+        assert!(refused.is_err(), "{what}: {before} became {}", volume(&mut s, "P"));
     }
 }

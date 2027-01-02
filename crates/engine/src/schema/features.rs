@@ -2025,6 +2025,9 @@ pub enum MoveResult {
         placements: Vec<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bodies: Option<FeatureResult>,
+        /// That the call gave no movement, so nothing moved.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
 }
 
@@ -3103,7 +3106,7 @@ pub struct FeatureResult {
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
     /// A warning from the evaluation (a Boolean that needed a retry, a reference found again
-    /// elsewhere), or `null`.
+    /// elsewhere), or that a join left more than one body (as `note` says it too), or `null`.
     pub warning: Option<String>,
     /// The component a feature made with `operation: new_component`. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3137,6 +3140,13 @@ pub struct FeatureResult {
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
     /// broke; empty when it broke none. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

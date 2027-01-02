@@ -62,6 +62,7 @@ pub(crate) mod annotation_check;
 pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_query;
+pub(crate) mod annotation_rebind;
 mod annotation_review;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
@@ -160,6 +161,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -224,6 +227,7 @@ pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
+pub(crate) use features::ShownScope;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
 pub(crate) use features::append_reply_warning;
@@ -292,6 +296,8 @@ pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::staged_step_body_index;
+pub use file::threads::cosmetic_thread_count;
+pub use file::threads::{ThreadNote, ThreadReason, thread_note, thread_warnings};
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
@@ -496,7 +502,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -597,6 +603,7 @@ mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
 pub mod state;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -655,14 +662,39 @@ pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
 }
 
 pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
-    s.model
-        .results
-        .iter()
-        .filter_map(|r| {
-            let error = r.error.as_ref()?;
-            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
-        })
-        .collect()
+    failing_where(s, |id| worked.contains(&id))
+}
+
+/// The features that fail now, for [`failing_except`]. What the last evaluation found; nothing is evaluated.
+pub(crate) fn failed_features(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
+}
+
+/// [`failed_features`] before Undo or Redo. While a sketch is open for an edit the features after it are not
+/// built, nor are they after another edit or its closed view finished it, until the next evaluation: one of
+/// them that failed when the sketch was opened counts as failed. One that was after the marker then does not.
+/// Any other design not evaluated yet is compared with the last one that was.
+pub(crate) fn failed_before_history_step(s: &Session) -> BTreeSet<u64> {
+    let mut failed = failed_features(s);
+    let open = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && entry.restore_marker.is_some());
+    let finished = s.sketch_finish_pending.then_some(&s.sketch_finish_failed);
+    if let Some(older) = open.map(|entry| &entry.failed_features).or(finished) {
+        let waiting = |id: u64| s.doc.feature(id).is_some_and(|f| !f.suppressed);
+        let results = s.model.results.iter().filter(|r| r.skipped && waiting(r.id));
+        failed.extend(results.map(|r| r.id).filter(|id| older.contains(id)));
+    }
+    failed
+}
+
+/// The features that fail now, `failed` left out: those that failed before a step of the history or a move of
+/// its marker. One that was not built then, as it was after the marker or not there, is named (#30933).
+pub(crate) fn failing_except(s: &Session, failed: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    failing_where(s, |id| !failed.contains(&id))
+}
+
+fn failing_where(s: &Session, named: impl Fn(u64) -> bool) -> Vec<FailingFeature> {
+    let failing = s.model.results.iter().filter(|r| named(r.id));
+    failing.filter_map(|r| Some(FailingFeature { feature: r.name.clone(), error: r.error.clone()? })).collect()
 }
 
 /// Add to the `warnings` of a command's reply the features whose warning is not the one they had
@@ -1232,6 +1264,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_query::COMMANDS.iter());
+    v.extend(annotation_rebind::COMMANDS.iter());
     v.extend(annotation_review::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(annotation_zone_check::COMMANDS.iter());
@@ -1440,6 +1473,16 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// An optional true/false under `key`: `default` when absent or null; any other value (such as
+/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
+pub(crate) fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(crate::params::bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternAlignment> {
