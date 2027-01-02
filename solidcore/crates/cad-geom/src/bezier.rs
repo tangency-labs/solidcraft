@@ -11,6 +11,7 @@
 
 use std::ops::{Add, AddAssign, Mul, Sub};
 
+use crate::interval::Ivl;
 use crate::vec_geom::Vec3Geom as _;
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Vec3};
 
@@ -473,6 +474,72 @@ impl SpaceBezier {
             .filter(|v| v.is_finite())
     }
 
+    /// The curvature `|r′ × r″| / |r′|³` at every parameter from `from` to `to` (0…1), enclosed;
+    /// at one parameter (`from == to`) it is the curvature there, to rounding. `None` where the
+    /// enclosure of the direction of travel holds zero, a weight is not positive, or a number is
+    /// not finite.
+    ///
+    /// From the homogeneous curve `(P, w)`, its control points' weighted coordinates and weights:
+    /// `r′ = M / w²` and `r′ × r″ = N / w³`, with `M = w P′ − w′ P` and
+    /// `N = w P′ × P″ − w′ P × P″ + w″ P × P′`, so the curvature is `|N| w³ / |M|³` (for a span of
+    /// weight one, `|P′ × P″| / |P′|³`). `P`, `w` and their first two derivatives are enclosed over
+    /// the parameters by de Casteljau's steps on their Bernstein coefficients, the control points'
+    /// and the hodographs', with the parameters as an interval and every step rounded outward
+    /// ([`Ivl`]): the rounding is in the enclosure.
+    pub fn curvature_between(&self, from: f64, to: f64) -> Option<Ivl> {
+        let t = Ivl::new(from.min(to), from.max(to));
+        if !t.is_finite() {
+            return None;
+        }
+        let n = self.degree() as f64;
+        // Each coordinate's Bernstein coefficients, then its hodograph's, then that one's.
+        let rate = |c: &[Ivl], k: f64| -> Vec<Ivl> {
+            c.iter()
+                .zip(c.iter().skip(1))
+                .map(|(a, b)| (*b - *a) * Ivl::from(k))
+                .collect()
+        };
+        let at = |c: &[Ivl]| -> Ivl {
+            let mut level = c.to_vec();
+            while level.len() > 1 {
+                level = level
+                    .iter()
+                    .zip(level.iter().skip(1))
+                    .map(|(a, b)| *a + t * (*b - *a))
+                    .collect();
+            }
+            level.first().copied().unwrap_or_default()
+        };
+        let coordinates: [fn(&HPoint) -> f64; 4] = [|q| q.x, |q| q.y, |q| q.z, |q| q.w];
+        let [x, y, z, w] = coordinates.map(|of| {
+            let c: Vec<Ivl> = self.ctrl().iter().map(|q| Ivl::from(of(q))).collect();
+            let d1 = rate(&c, n);
+            let d2 = rate(&d1, n - 1.0);
+            [at(&c), at(&d1), at(&d2)]
+        });
+        let ([x0, x1, x2], [y0, y1, y2], [z0, z1, z2]) = (x, y, z);
+        let (p, p1, p2) = ([x0, y0, z0], [x1, y1, z1], [x2, y2, z2]);
+        let [w0, w1, w2] = w;
+        let cross = |[a0, a1, a2]: [Ivl; 3], [b0, b1, b2]: [Ivl; 3]| {
+            [a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0]
+        };
+        let times = |s: Ivl, a: [Ivl; 3]| a.map(|c| s * c);
+        let plus = |[a0, a1, a2]: [Ivl; 3], [b0, b1, b2]: [Ivl; 3]| [a0 + b0, a1 + b1, a2 + b2];
+        let less = |[a0, a1, a2]: [Ivl; 3], [b0, b1, b2]: [Ivl; 3]| [a0 - b0, a1 - b1, a2 - b2];
+        let length = |[a0, a1, a2]: [Ivl; 3]| (a0.square() + a1.square() + a2.square()).sqrt();
+        let bend = plus(
+            less(times(w0, cross(p1, p2)), times(w1, cross(p, p2))),
+            times(w2, cross(p, p1)),
+        );
+        let travel = length(less(times(w0, p1), times(w1, p)));
+        if !w0.is_positive() || !travel.is_positive() {
+            return None;
+        }
+        let cube = |v: Ivl| v * v * v;
+        let k = length(bend) * cube(w0) / cube(travel);
+        k.is_finite().then_some(k)
+    }
+
     /// The span the other way round.
     #[must_use]
     pub fn reversed(&self) -> SpaceBezier {
@@ -870,5 +937,64 @@ mod tests {
             assert_eq!(s.reversed().length().unwrap().to_bits(), pin.reversed);
             assert_eq!(m.length().unwrap().to_bits(), pin.mapped);
         }
+    }
+
+    /// The quarter circle of radius 2 as a rational quadratic, (2, 0, 0), (2, 2, 0) of weight √½ and
+    /// (0, 2, 0), bends by 1/2 all along. The twisted cubic 10 (t, t², t³), over (0, 0, 0),
+    /// (10/3, 0, 0), (20/3, 10/3, 0), (10, 10, 10), has r′ = 10 (1, 2t, 3t²) and r″ = 10 (0, 2, 6t),
+    /// so |r′ × r″| / |r′|³ = 2 √(9t⁴ + 9t² + 1) / (10 (1 + 4t² + 9t⁴)^1.5). Each enclosure holds the
+    /// closed form: tightly at a parameter, and all along a stretch.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own expected values
+    fn the_curvature_is_enclosed_at_a_parameter_and_along_a_stretch() {
+        let w = 0.5f64.sqrt();
+        let quarter = SpaceBezier::new(&[
+            HPoint::weighted(Vec3::new(2.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 2.0, 0.0), w),
+            HPoint::weighted(Vec3::new(0.0, 2.0, 0.0), 1.0),
+        ])
+        .unwrap();
+        let twisted = SpaceBezier::cubic([
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0 / 3.0, 0.0, 0.0),
+            Vec3::new(20.0 / 3.0, 10.0 / 3.0, 0.0),
+            Vec3::new(10.0, 10.0, 10.0),
+        ])
+        .unwrap();
+        let bends = |t: f64| {
+            let (t2, t4) = (t * t, t * t * t * t);
+            2.0 * (9.0 * t4 + 9.0 * t2 + 1.0).sqrt()
+                / (10.0 * (1.0 + 4.0 * t2 + 9.0 * t4).powf(1.5))
+        };
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            for (span, k) in [(&quarter, 0.5), (&twisted, bends(t))] {
+                let at = span.curvature_between(t, t).unwrap();
+                assert!(at.lo <= k && k <= at.hi, "{t}: {at:?} vs {k}");
+                assert!(at.hi - at.lo <= 1e-13 * k, "{t}: {at:?}");
+            }
+        }
+        for (from, to) in [(0.0, 0.25), (0.3, 0.4), (0.9, 0.9 + 1.0 / 256.0)] {
+            for (span, k) in [
+                (&quarter, &(|_| 0.5) as &dyn Fn(f64) -> f64),
+                (&twisted, &bends),
+            ] {
+                let along = span.curvature_between(from, to).unwrap();
+                for i in 0..=16 {
+                    let t = from + (to - from) * f64::from(i) / 16.0;
+                    assert!(
+                        along.lo <= k(t) && k(t) <= along.hi,
+                        "{t}: {along:?} vs {}",
+                        k(t)
+                    );
+                }
+            }
+        }
+        // A stretch a hundredth long is held within a few per cent of the curvature there.
+        let near = twisted.curvature_between(0.3, 0.31).unwrap();
+        assert!(
+            near.hi < 1.05 * bends(0.3) && near.lo > 0.95 * bends(0.31),
+            "{near:?}"
+        );
     }
 }

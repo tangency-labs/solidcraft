@@ -907,6 +907,29 @@ fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
     close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
 }
 
+#[test]
+fn a_sweep_wider_than_a_bend_of_a_path_leaving_its_plane_is_refused_with_the_place_and_sizes() {
+    // #46722. The drawn 3D spline through (0, 0, 0), (0, 0, 20), (8, 0, 30), (14, 8, 32) and
+    // (14, 20, 40) leaves every plane. Its tightest bend is where its third span starts, at
+    // (8, 0, 30): radius 4.0122363 there, worked from the Catmull–Rom pyramid in exact arithmetic
+    // (the curvature jumps at a fit point: the span before ends at radius 4.6976). It sets off
+    // along z, so a disc on the plane z = 0 centred on the path is square to it, and reaches its
+    // radius from the path in every direction.
+    let fit = [[0.0, 0.0, 0.0], [0.0, 0.0, 20.0], [8.0, 0.0, 30.0], [14.0, 8.0, 32.0], [14.0, 20.0, 40.0]];
+    let piece = crate::point_path::PointPiece::Spline { fit: fit.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect(), reversed: false };
+    let path = crate::point_path::piece_spans(&piece).unwrap().unwrap();
+    let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
+    // As an evaluation runs it: the check is left to the feature's end.
+    let (swept, _) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&Plane::XY, &pieces_of(&disc(9.0)), &path, false));
+    let e = swept.and_then(|b| crate::check_kept(&b)).unwrap_err().to_string();
+    let reason = "at (8, 0, 30) the path's radius is 4.012236 mm and the profile reaches at least 9 mm from the path in every direction";
+    assert!(e.contains(reason), "{e}");
+    // A disc within the radius builds: V = pi r² L (Pappus), the length L = 58.139544 by a polyline
+    // of 200000 steps a span on the pyramid.
+    let b = smlib_sweeps::sweep(&Plane::XY, &pieces_of(&disc(3.0)), &path, false).unwrap();
+    close(volume(&b), PI * 9.0 * 58.139544, 1e-3, "disc within every bend");
+}
+
 /// #38767. The disc of radius 6 along the parabola above, still unchecked when it is moved and
 /// joined: the notes of the tool give the reason its own check gives, and so does the check of
 /// what a boolean made of it. A disc that fits has none.
