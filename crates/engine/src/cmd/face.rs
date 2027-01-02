@@ -621,10 +621,16 @@ fn profile_edge_count(cmd: &str, edges: usize) -> Result<()> {
 }
 
 /// The refusal `e` of a face's own sketch: one that the outline's points, an arc's centre among them,
-/// do not fit in says that it is the face.
+/// do not fit in says that it is the face. It stays [`EngineError::Other`](crate::EngineError), which
+/// the engine tries once more where the body was saved by another build.
 fn outline_refused(cmd: &str, edges: usize, e: crate::EngineError) -> crate::EngineError {
     let full = solidcraft_sketch::SketchError::TooLarge.to_string();
-    if e.to_string() == full { bad(cmd, format!("the outline of the face, with {edges} edges, does not fit: {full}")) } else { e }
+    // (the number in the message follows the preferences, so only its start is compared)
+    if e.to_string().split(" (").next() == full.split(" (").next() {
+        crate::EngineError::Other(format!("{cmd}: the outline of the face, with {edges} edges, does not fit: {full}"))
+    } else {
+        e
+    }
 }
 
 /// Start a sketch on the planar face at `point` holding a copy of the face boundary. Returns

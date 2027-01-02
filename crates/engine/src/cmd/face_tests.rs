@@ -1360,8 +1360,10 @@ fn a_face_with_too_many_edges_is_refused_with_its_count_and_the_limit() {
     assert!(many.contains("the face has 16001 edges; a face used as a profile can have at most 16000"), "{many}");
     assert!(super::profile_edge_count("solid.extrude", 16_000).is_ok());
     // arcs and circles need their centres too, which only the sketch can count
-    let full = super::outline_refused("solid.extrude", 15_000, solidcraft_sketch::SketchError::TooLarge.into()).to_string();
-    assert!(full.contains("the outline of the face, with 15000 edges, does not fit: sketch is too large (at most 20000 points"), "{full}");
+    let full = super::outline_refused("solid.extrude", 15_000, solidcraft_sketch::SketchError::TooLarge.into());
+    assert!(matches!(full, crate::EngineError::Other(_)), "no second try on a design of another build: {full:?}");
+    let full = full.to_string();
+    assert!(full.contains("the outline of the face, with 15000 edges, does not fit: sketch is too large (at most "), "{full}");
     let other = super::outline_refused("solid.extrude", 4, solidcraft_sketch::SketchError::Invalid("x".into()).into()).to_string();
     assert_eq!(other, solidcraft_sketch::SketchError::Invalid("x".into()).to_string());
     let none = super::profile_edge_count("solid.revolve", 0).unwrap_err().to_string();

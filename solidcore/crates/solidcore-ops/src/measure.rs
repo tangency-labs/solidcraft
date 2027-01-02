@@ -439,15 +439,17 @@ const POINTS_BESIDE: usize = 64;
 /// [`POINTS_BESIDE`] however many points there are cost the square of the body's size (#18061).
 const MOST_LOTS: usize = 16;
 
-/// How many of `points` points one classifier of [`locate_points_beside`] takes. Made from their
-/// number alone, never from that of the threads: a classifier can give its copy of the body UV trim
-/// curves for one point and read them for the next, so which points share one must not depend on
-/// the machine.
-fn lot_size(points: usize) -> usize {
-    points.div_ceil(MOST_LOTS).max(POINTS_BESIDE)
+/// The lots of `points` that [`locate_points_beside`] gives a classifier each. Made from the number
+/// of points alone, never from that of the threads: a classifier can give its copy of the body UV
+/// trim curves for one point and read them for the next, so which points share one must not depend
+/// on the machine.
+fn lots(points: &[([f64; 3], f64)]) -> Vec<&[([f64; 3], f64)]> {
+    points
+        .chunks(points.len().div_ceil(MOST_LOTS).max(POINTS_BESIDE))
+        .collect()
 }
 
-/// [`locate_points_with_tolerances`] for a check of many points: in lots ([`lot_size`]) beside
+/// [`locate_points_with_tolerances`] for a check of many points: in lots ([`lots`]) beside
 /// each other ([`crate::session::run_parallel`]), each through a classifier of its own.
 ///
 /// # Errors
@@ -461,8 +463,7 @@ pub(crate) fn locate_points_beside(
     if points.len() <= POINTS_BESIDE {
         return unless_stopped(locate_points_with_tolerances(k, b, points));
     }
-    let lots = points.chunks(lot_size(points.len())).collect();
-    let located = crate::session::run_parallel(k, lots, |wk, lot| {
+    let located = crate::session::run_parallel(k, lots(points), |wk, lot| {
         unless_stopped(locate_points_with_tolerances(wk, b, lot))
     })?;
     Ok(located.into_iter().flatten().collect())
@@ -5558,15 +5559,18 @@ pub(crate) mod tests {
     /// for each 64 of its points (#18061).
     #[test]
     fn a_check_of_many_points_makes_sixteen_copies_of_the_body_at_most() {
-        for (points, size, lots) in [
+        for (count, size, most) in [
             (65, 64, 2),
             (1024, 64, 16),
             (1025, 65, 16),
             (4000, 250, 16),
             (100_001, 6251, 16),
         ] {
-            assert_eq!(lot_size(points), size, "{points} points");
-            assert_eq!(points.div_ceil(size), lots, "{points} points");
+            let points = vec![([0.0; 3], 0.0); count];
+            let lots = lots(&points);
+            assert_eq!(lots.len(), most, "{count} points");
+            assert_eq!(lots[0].len(), size, "{count} points");
+            assert_eq!(lots.iter().map(|l| l.len()).sum::<usize>(), count);
         }
     }
 
