@@ -22,7 +22,7 @@ fn node(path: &str) -> Result<NodeId, String> {
     NodeId::new(path).map_err(|e| format!("{path}: {e}"))
 }
 
-fn set(parameter: &str, route: Route<'static>) -> Input<'_> {
+fn set<'a>(parameter: &'a str, route: Route<'static>) -> Input<'a> {
     Input { parameter: Some(parameter), route }
 }
 
