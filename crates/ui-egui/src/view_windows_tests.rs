@@ -332,12 +332,22 @@ fn child_camera(h: &Harness) -> solidcraft_viewport::Camera {
 fn a_popped_out_browser_and_the_main_window_each_keep_their_own_keys() {
     let (mut h, browser) = popped_out_browser();
     h.app.preferences.navigation.look_at_anim = false;
+    h.app.tree.expanded.insert("origin".into());
     h.call("ui.prefs", json!({"open": "General"}));
     for _ in 0..3 {
         frame(&mut h, Vec::new());
     }
-    let on_xy = |h: &Harness| h.app.tree.content.keyboard_in(browser).is_some() && format!("{:?}", h.app.session.selection).contains("XY");
-    assert!(click_a_row(&mut h, browser, 80.0, on_xy), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    // One click on the plane's row where it is drawn: "Precision" above it closes Preferences.
+    let rows = crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).rows;
+    let xy = rows.into_iter().find(|(name, ..)| name == "XY").expect("the popped-out Browser shows the XY plane's row").1.center();
+    for events in [click(xy, egui::PointerButton::Primary), release(xy, egui::PointerButton::Primary), Vec::new()] {
+        send(browser, events);
+        frame(&mut h, Vec::new());
+    }
+    assert!(h.app.tree.content.keyboard_in(browser).is_some(), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    let selected = format!("{:?}", h.app.session.selection);
+    assert!(selected.contains("XY"), "and selects the plane: {selected}");
+    assert!(h.app.prefs_window.shell.open, "and leaves Preferences open");
     let before = h.app.cam;
     arrow_in(&mut h, browser, egui::Key::ArrowDown, egui::Modifiers::NONE);
     assert!(h.app.prefs_window.shell.open);
@@ -650,15 +660,18 @@ fn find_in_timeline_from_the_popped_out_browser_shows_the_history_tab() {
     let body_menu = |h: &Harness| matches!(h.app.menu.target, crate::context_menu::Target::Body { .. });
     assert!(right_click_rows(&mut h, browser, body_menu), "a body row opens its menu");
     let target = h.app.menu.target.clone();
-    let rows = crate::context_menu::items(&h.app, &target);
-    let row = rows.iter().position(|item| item.id == "ui.findTimeline").expect("the body menu offers Find in Timeline");
+    let rows = crate::context_menu::shown(&h.app, &target);
+    let row = rows.iter().position(|item| item.id == "ui.menu.find_in").expect("the body menu has Find in");
     let steps = rows[..row].iter().filter(|item| item.enabled && !item.is_sep() && !item.is_heading()).count();
+    assert_eq!(rows[row].children.first().map(|item| item.id.as_str()), Some("ui.findTimeline"), "a Browser row is already found there");
     send(browser, type_key(egui::Key::Home, ""));
     frame(&mut h, Vec::new());
     for _ in 0..steps {
         send(browser, type_key(egui::Key::ArrowDown, ""));
         frame(&mut h, Vec::new());
     }
+    send(browser, type_key(egui::Key::ArrowRight, ""));
+    frame(&mut h, Vec::new());
     send(browser, type_key(egui::Key::Enter, ""));
     frame(&mut h, Vec::new());
     frame(&mut h, Vec::new());

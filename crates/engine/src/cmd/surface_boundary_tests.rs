@@ -3,6 +3,7 @@
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -553,6 +554,7 @@ fn a_curve_with_a_corner_is_refused_naming_the_corner() {
         Err(e) => e.to_string(),
     };
     assert!(e.contains("can't be fitted closely enough; its curves meet at (10, 0, 0) turning by 135.0°"), "{e}");
+    assert!(e.contains("give the curves on either side of it as separate curves"), "{e}");
 }
 
 /// #17053: a boundary surface through two curves that meet at one end (a quarter arc on the
@@ -1396,4 +1398,829 @@ fn a_loft_goes_on_below_the_corner_of_a_wall_only_straight_on() {
     let sewn = run(&mut s, "inspect.measure", json!({}));
     let kernel = &sewn["bodies"][0]["kernel"];
     assert_eq!((&kernel["faces"], &kernel["edges"]), (&json!(4), &json!(12)), "{sewn}");
+}
+
+/// The cylinder of the mirror-plane checks (#40202): the sheet `Side`, radius 20 about the y axis,
+/// 30 long, from x = 20 up to 45° (x = z = 10√2), its upper edge open.
+fn side_of_a_mirrored_cap(s: &mut Session) {
+    let at = |deg: f64| [20.0 * deg.to_radians().det_sin(), 20.0 * deg.to_radians().det_cos()];
+    // sketch x is z, sketch y is x, so the sketch's normal is +y
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "Arc"}));
+    let arc = first(&run(s, "sketch.arc.three_point", json!({"start": at(0.0), "end": at(45.0), "through": at(22.5)}))["created"]["curves"]);
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 30, "body_name": "Side"}));
+}
+
+/// A sketch `Middle` on the plane x = `x`, its sketch x along y and its sketch y along z.
+fn middle_sketch(s: &mut Session, x: f64) {
+    let plane = json!({"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    run(s, "sketch.create", json!({"plane": plane, "name": "Middle"}));
+}
+
+/// The upper edge of `Side`, with a continuity.
+fn side_edge(g: &str) -> Value {
+    let d = 10.0 * 2.0f64.sqrt();
+    json!({"body": "Side", "edges": [[d, 15.0, d]], "continuity": g})
+}
+
+/// `body` and its mirror image in the plane x = 0 stitched into one body, and
+/// `inspect.continuity` of the seam at `at`: (normal angle in degrees, curvature jump per mm).
+fn mirrored_seam(s: &mut Session, body: &str, at: [f64; 3]) -> (f64, f64) {
+    let image = first(&run(s, "solid.mirror", json!({"bodies": [body], "plane": "YZ"}))["created_bodies"]);
+    run(s, "surface.stitch", json!({"bodies": [body, image], "allow_open": true}));
+    seam_at(s, body, at)
+}
+
+/// `inspect.continuity` of the one edge of `body` at `at`.
+fn seam_at(s: &mut Session, body: &str, at: [f64; 3]) -> (f64, f64) {
+    let v = run(s, "inspect.continuity", json!({"body": body, "edges": [at], "samples": 65}));
+    let edges = v["bodies"][0]["edges"].as_array().cloned().unwrap_or_default();
+    assert_eq!(edges.len(), 1, "one shared edge at {at:?}: {v}");
+    let of = |k: &str| edges[0][k]["value"].as_f64().unwrap_or(f64::NAN);
+    (of("normal_angle_deg"), of("curvature_jump_per_mm"))
+}
+
+/// The farthest a vertex of `body`'s mesh is from the cap's section, swept along y. A loft of two
+/// straight G1 edges is the cubic with their tangents, each as long as the step between them
+/// (`a_tangent_strength_is_built_saved_and_reloaded`, strength 1): from (x, z) = (10√2, 10√2) along the cylinder's tangent
+/// (−1, 1)/√2 to (0, 20) along (−1, 0), square to the mirror plane.
+fn off_the_cap(s: &Session, body: &str) -> f64 {
+    let d = 10.0 * 2.0f64.sqrt();
+    let (p, q) = ([d, d], [0.0, 20.0]);
+    let a = (d * d + (20.0 - d) * (20.0 - d)).sqrt();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (t0, t1) = ([-a * h, a * h], [-a, 0.0]);
+    let at = |v: f64| -> [f64; 2] {
+        let (w, v2, v3) = (1.0 - v, v * v, v * v * v);
+        std::array::from_fn(|i| p[i] * (1.0 + 2.0 * v) * w * w + t0[i] * v * w * w + q[i] * (3.0 * v2 - 2.0 * v3) + t1[i] * (v3 - v2))
+    };
+    let section: Vec<[f64; 2]> = (0..=20_000).map(|i| at(f64::from(i) / 20_000.0)).collect();
+    let st = s.world_state().unwrap();
+    let mesh = st.body(body).map(|b| b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01))).and_then(Result::ok).unwrap_or_default();
+    assert!(mesh.positions.len() > 8, "{body} has a mesh");
+    let off = |x: f64, z: f64| section.iter().map(|[a, b]| (a - x) * (a - x) + (b - z) * (b - z)).fold(f64::INFINITY, f64::min).sqrt();
+    mesh.positions.iter().map(|p| off(p.x, p.z)).fold(0.0, f64::max)
+}
+
+/// The table of #40202: the cap from the cylinder's edge at 45° to the straight line at x = 0,
+/// z = 20, mirrored in x = 0 and stitched. A flat cap rises 20 − 10√2 over 10√2, atan(√2 − 1) =
+/// 22.5°, so the two halves meet at 45°. With Tangent at the side and the mirror plane in the middle
+/// they meet at 0°, with the same curvature, and the cap is the one a flat helper strip square to
+/// the plane gives.
+#[test]
+fn a_cap_leaves_its_mirror_plane_square_and_meets_its_image_smoothly() {
+    let mut s = Session::default();
+    side_of_a_mirrored_cap(&mut s);
+    middle_sketch(&mut s, 0.0);
+    let middle = line(&mut s, [0.0, 20.0], [30.0, 20.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = |continuity: Value| {
+        let mut c = json!({"sketch": "Middle", "curves": [middle]});
+        for (k, v) in continuity.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    run(&mut s, "surface.boundary", json!({"u": [side_edge("g0"), curve(json!({}))], "body_name": "Flat"}));
+    let (angle, _) = mirrored_seam(&mut s, "Flat", [0.0, 15.0, 20.0]);
+    assert!((angle - 45.0).abs() < 0.01, "flat halves: {angle}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    // The helper strip in place of the plane, and the plane given each way a plane can be.
+    run(&mut s, "surface.extrude", json!({"sketch": "Middle", "curves": [middle], "distance": -5, "body_name": "Strip"}));
+    let strip = json!({"body": "Strip", "edges": [[0, 15, 20]], "continuity": "g1"});
+    run(&mut s, "surface.boundary", json!({"u": [side_edge("g1"), strip], "body_name": "ByStrip"}));
+    let off = off_the_cap(&s, "ByStrip");
+    assert!(off < 5e-4, "the helper strip's cap is {off} mm off");
+    let planes = [json!("YZ"), json!({"origin": [0, 0, 0], "normal": [1, 0, 0]}), json!({"origin": [0, 7, 1], "normal": [-3, 0, 0]})];
+    for plane in planes {
+        run(&mut s, "surface.boundary", json!({"u": [side_edge("g1"), curve(json!({"continuity": "mirror", "plane": plane}))], "body_name": "Cap"}));
+        let off = off_the_cap(&s, "Cap");
+        assert!(off < 5e-4, "{plane}: the cap is {off} mm off");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "surface.boundary", json!({"u": [side_edge("g1"), curve(json!({"continuity": "mirror", "plane": "YZ"}))], "body_name": "Cap"}));
+    let (angle, jump) = mirrored_seam(&mut s, "Cap", [0.0, 15.0, 20.0]);
+    assert!(angle < 0.01 && jump < 0.01, "the halves meet at {angle}°, their curvature {jump} /mm apart");
+
+    // The edge moves in its sketch: the cap follows and still leaves the plane square.
+    run(&mut s, "sketch.edit", json!({"sketch": "Middle"}));
+    run(&mut s, "sketch.move", json!({"entities": [middle], "translate": [0, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (angle, jump) = seam_at(&mut s, "Cap", [0.0, 15.0, 23.0]);
+    assert!(angle < 0.01 && jump < 0.01, "moved: the halves meet at {angle}°, their curvature {jump} /mm apart");
+
+    // Saved and opened again it is the same design.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let again = seam_at(&mut reopened, "Cap", [0.0, 15.0, 23.0]);
+    assert_eq!(again, (angle, jump), "reopened");
+}
+
+/// A curved middle fixes its own plane, so it needs none picked; with crossing curves (arcs that
+/// meet the plane at a right angle) at its ends too. The halves meet smoothly either way.
+#[test]
+fn a_curved_edge_finds_its_own_mirror_plane() {
+    let mut s = Session::default();
+    side_of_a_mirrored_cap(&mut s);
+    middle_sketch(&mut s, 0.0);
+    let points = json!([[0, 20], [10, 23], [20, 18], [30, 20]]);
+    let middle = first(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror"});
+    run(&mut s, "surface.boundary", json!({"u": [side_edge("g1"), mirrored], "body_name": "Cap"}));
+    let (angle, jump) = mirrored_seam(&mut s, "Cap", [0.0, 10.0, 23.0]);
+    assert!(angle < 0.01 && jump < 0.01, "the halves meet at {angle}°, their curvature {jump} /mm apart");
+    // the cylinder's own arc across at each end
+    let mut s = Session::default();
+    side_of_a_mirrored_cap(&mut s);
+    middle_sketch(&mut s, 0.0);
+    let points = json!([[0, 20], [15, 22], [30, 20]]);
+    let middle = first(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"]);
+    run(&mut s, "sketch.finish", json!({}));
+    let at = |deg: f64| [20.0 * deg.to_radians().det_sin(), 20.0 * deg.to_radians().det_cos()];
+    let mut ends = Vec::new();
+    for (name, y) in [("Near", 0), ("Far", 30)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": name}));
+        let arc = json!({"start": at(45.0), "end": at(90.0), "through": at(67.5)});
+        let arc = first(&run(&mut s, "sketch.arc.three_point", arc)["created"]["curves"]);
+        run(&mut s, "sketch.finish", json!({}));
+        ends.push(json!({"sketch": name, "curves": [arc]}));
+    }
+    let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror"});
+    run(&mut s, "surface.boundary", json!({"u": [side_edge("g1"), mirrored], "v": ends, "body_name": "Cap"}));
+    let (angle, jump) = mirrored_seam(&mut s, "Cap", [0.0, 15.0, 22.0]);
+    assert!(angle < 0.01 && jump < 0.01, "crossed: the halves meet at {angle}°, their curvature {jump} /mm apart");
+}
+
+/// What a mirror plane cannot be: each refusal names the curve and what is wrong, and builds
+/// nothing. The curve 0.25 mm beside the plane is 0.250 mm off it.
+#[test]
+fn a_curve_off_its_mirror_plane_is_refused_with_the_distance() {
+    let mut s = Session::default();
+    side_of_a_mirrored_cap(&mut s);
+    middle_sketch(&mut s, 0.25);
+    let middle = line(&mut s, [0.0, 20.0], [30.0, 20.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    // straight across from the cylinder's corner, so 22.5° off a right angle at the plane x = 0.25
+    let d = 10.0 * 2.0f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ends"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let near = line3d(&mut s, [d, 0.0, d], [0.25, 0.0, 20.0]);
+    let far = line3d(&mut s, [d, 30.0, d], [0.25, 30.0, 20.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    let bodies = s.world_state().unwrap().bodies.len();
+    let side = side_edge("g0");
+    let on = |extra: Value| {
+        let mut c = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror"});
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let own = json!({"origin": [0.25, 0, 0], "normal": [1, 0, 0]});
+    let ends = json!([{"sketch": "Ends", "curves": [near]}, {"sketch": "Ends", "curves": [far]}]);
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({"u": [side, on(json!({"plane": "YZ"}))]}), "U2 does not lie in its mirror plane: it is up to 0.250 mm off it"),
+        (json!({"u": [side, on(json!({}))]}), "U2 is straight, so it lies in many planes: pick the mirror plane"),
+        (json!({"u": [side, on(json!({"plane": "Nowhere"}))]}), "u[1].plane"),
+        (json!({"u": [side, on(json!({"plane": 1.5}))]}), "u[1].plane"),
+        (json!({"u": [side, on(json!({"continuity": "g0", "plane": "YZ"}))]}), "u[1]: `plane` goes with `continuity` mirror"),
+        (json!({"u": [side, {"point": [0, 15, 20], "continuity": "mirror", "plane": "YZ"}]}), "u[1] is a point"),
+        (json!({"u": [side, on(json!({"plane": own, "strength": 5}))]}), "u[1].strength must be from 0.1 to 3, not 5"),
+        (json!({"u": [side, on(json!({"plane": own}))], "v": ends}), "the curve must meet the plane at a right angle"),
+    ];
+    for (params, want) in cases {
+        let e = match s.execute("surface.boundary", &params) {
+            Ok(v) => panic!("{params} was built: {v}"),
+            Err(e) => e,
+        };
+        assert!(!matches!(e, crate::EngineError::Internal(..)), "{params}: {e}");
+        assert!(e.to_string().contains(want), "{params}: {e}");
+    }
+    assert_eq!(s.world_state().unwrap().bodies.len(), bodies, "a refused boundary surface left a body behind");
+}
+
+/// The patch's loop of #40202 as the edges of four sheets: `Side`'s upper edge, a curve from each
+/// of its ends to the mirror plane x = 0 (`near` at y = 0, `far` at y = 30, each through the point
+/// (x, z) given, an arc, or straight with none) and `middle` in the plane from one to the other
+/// (through (y, z) = (15, `rise`)). `Middle` stands in the plane, below its curve, so the face
+/// beside that edge runs square to what the patch is asked. The picks, `Middle`'s last: the region
+/// has a spline as an edge on each side of the fit point in its middle, so each of those is picked.
+fn mirrored_patch_loop(s: &mut Session, [near, far]: [Option<[f64; 2]>; 2], rise: f64) -> Vec<[f64; 3]> {
+    side_of_a_mirrored_cap(s);
+    let d = 10.0 * 2.0f64.sqrt();
+    let mut picks = vec![[d, 15.0, d]];
+    for (name, y, through, out) in [("Near", 0.0, near, -5), ("Far", 30.0, far, 5)] {
+        // sketch x is z, sketch y is x, so the sketch's normal is +y
+        run(s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": name}));
+        let curve = match through {
+            Some([x, z]) => {
+                first(&run(s, "sketch.arc.three_point", json!({"start": [d, d], "end": [20, 0], "through": [z, x]}))["created"]["curves"])
+            }
+            None => line(s, [d, d], [20.0, 0.0]),
+        };
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": name, "curves": [curve], "distance": out, "body_name": name}));
+        let [x, z] = through.unwrap_or([0.5 * d, 0.5 * (d + 20.0)]);
+        picks.push([x, y, z]);
+    }
+    middle_sketch(s, 0.0);
+    let points = json!([[0, 20], [15, rise], [30, 20]]);
+    let top = if rise == 20.0 {
+        line(s, [0.0, 20.0], [30.0, 20.0])
+    } else {
+        first(&run(s, "sketch.spline.fit_point", json!({"points": points}))["curves"])
+    };
+    let sides = [line(s, [0.0, 20.0], [0.0, 10.0]), line(s, [0.0, 10.0], [30.0, 10.0]), line(s, [30.0, 10.0], [30.0, 20.0])];
+    run(s, "sketch.finish", json!({}));
+    assert!(sides.iter().all(|c| *c != top), "four curves");
+    run(s, "surface.patch", json!({"sketch": "Middle", "body_name": "Middle"}));
+    if rise == 20.0 {
+        picks.push([0.0, 15.0, rise]);
+    } else {
+        picks.extend([7.5, 22.5].map(|y| [0.0, y, 20.0 + 0.75 * (rise - 20.0)]));
+    }
+    picks
+}
+
+/// The patch of #40202: a loop whose other edges reach the mirror plane x = 0 at a right angle,
+/// arcs of the cylinder itself. The patch and its mirror image meet at 0° with one curvature,
+/// with a straight middle in a picked plane and with a curved one that finds its own; saved and
+/// opened again it is the same.
+#[test]
+fn a_patch_leaves_its_mirror_plane_square_and_meets_its_image_smoothly() {
+    let arc = Some([20.0 * 22.5f64.to_radians().det_sin(), 20.0 * 22.5f64.to_radians().det_cos()]);
+    for (rise, plane) in [(20.0, Some("YZ")), (22.0, None)] {
+        let mut s = Session::default();
+        let picks = mirrored_patch_loop(&mut s, [arc, arc], rise);
+        let mut continuity = vec![json!({"edge": picks[0], "g": "g1"})];
+        for pick in &picks[3..] {
+            let mut mirror = json!({"edge": pick, "g": "mirror"});
+            if let Some(plane) = plane {
+                mirror["plane"] = json!(plane);
+            }
+            continuity.push(mirror);
+        }
+        let reply = run(&mut s, "surface.patch", json!({"edges": picks, "body": "Side", "continuity": continuity, "body_name": "Cap"}));
+        assert!(reply["continuity"]["edges"][1]["mirror"].is_object(), "{reply}");
+        let (angle, jump) = mirrored_seam(&mut s, "Cap", picks[3]);
+        assert!(angle < 0.01 && jump < 0.01, "rise {rise}: the halves meet at {angle}°, their curvature {jump} /mm apart");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(seam_at(&mut reopened, "Cap", picks[3]), (angle, jump), "rise {rise}: reopened");
+        for pick in &picks[4..] {
+            let (angle, jump) = seam_at(&mut s, "Cap", *pick);
+            assert!(angle < 0.01 && jump < 0.01, "rise {rise}: the halves meet at {angle}°, their curvature {jump} /mm apart");
+        }
+    }
+}
+
+/// A chord from the cylinder's corner to the plane falls 20 − 10√2 over 10√2, so it meets the
+/// plane atan(√2 − 1) = 22.5° off a right angle: the refusal names that corner, whichever end it is
+/// at. So are an edge off the plane (with the distance), a straight one with no plane, and a plane
+/// with another continuity; nothing is built.
+#[test]
+fn a_patch_that_cannot_leave_its_mirror_plane_square_names_the_corner() {
+    let arc = Some([20.0 * 22.5f64.to_radians().det_sin(), 20.0 * 22.5f64.to_radians().det_cos()]);
+    let refused = |s: &mut Session, params: Value, want: &[&str]| {
+        let e = match s.execute("surface.patch", &params) {
+            Ok(v) => panic!("{params} was built: {v}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(want.iter().all(|w| e.contains(w)), "{params}: {e}");
+    };
+    for (ends, corner) in [([None, arc], "(0.000, 0.000, 20.000)"), ([arc, None], "(0.000, 30.000, 20.000)")] {
+        let mut s = Session::default();
+        let picks = mirrored_patch_loop(&mut s, ends, 20.0);
+        let continuity = json!([{"edge": picks[3], "g": "mirror", "plane": "YZ"}]);
+        refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &[corner, "an edge", "22.500°"]);
+    }
+    // The faces beside the arcs are cylinders about y, and a spline through (0, 20), (15, 22),
+    // (30, 20) with free ends starts at the slope 3·2/(2·15) = 0.2: atan 0.2 = 11.310° out of them.
+    let mut s = Session::default();
+    let picks = mirrored_patch_loop(&mut s, [arc, arc], 22.0);
+    let mirrored: Vec<Value> = picks[3..].iter().map(|p| json!({"edge": p, "g": "mirror"})).collect();
+    let continuity = json!({"all": "g1", "edges": mirrored});
+    refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &["the face beside", "11.310°"]);
+    let mut s = Session::default();
+    let picks = mirrored_patch_loop(&mut s, [arc, arc], 20.0);
+    let bodies = s.world_state().unwrap().bodies.len();
+    let cases = [
+        (json!([{"edge": picks[3], "g": "mirror", "plane": {"origin": [0.25, 0, 0], "normal": [1, 0, 0]}}]), "it is up to 0.250 mm off it"),
+        (json!([{"edge": picks[3], "g": "mirror"}]), "is straight, so it lies in many planes"),
+        (json!([{"edge": picks[3], "g": "g1", "plane": "YZ"}]), "`plane` goes with `g` mirror"),
+        (json!("mirror"), "continuity"),
+        (json!({"all": "mirror"}), "continuity"),
+    ];
+    for (continuity, want) in cases {
+        refused(&mut s, json!({"edges": picks, "body": "Side", "continuity": continuity}), &[want]);
+    }
+    assert_eq!(s.world_state().unwrap().bodies.len(), bodies, "a refused patch left a body behind");
+}
+
+/// A planar face is a patch's mirror plane as a plane is, and the patch follows it (#40202): on the
+/// box's face at x = 0 the halves meet smoothly, and with that face at x = 0.25 the edge is said to
+/// lie off it, whether the box grew or the component it is in was moved.
+#[test]
+fn a_patch_takes_a_face_as_its_mirror_plane_and_follows_it() {
+    let arc = Some([20.0 * 22.5f64.to_radians().det_sin(), 20.0 * 22.5f64.to_radians().det_cos()]);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "5 mm"}));
+    run(&mut s, "component.create", json!({"name": "Rig", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, -30], "length": "reach", "width": 30, "height": 10, "body_name": "Stop"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let picks = mirrored_patch_loop(&mut s, [arc, arc], 20.0);
+    let continuity = json!([{"edge": picks[0], "g": "g1"}, {"edge": picks[3], "g": "mirror", "plane": {"face": [0, 15, -25]}}]);
+    run(&mut s, "surface.patch", json!({"edges": picks, "body": "Side", "continuity": continuity, "body_name": "Cap", "name": "Cap"}));
+    let saved = s.doc.to_json();
+    let (angle, jump) = mirrored_seam(&mut s, "Cap", picks[3]);
+    assert!(angle < 0.01 && jump < 0.01, "{angle}°, {jump} /mm");
+    for (cmd, change) in [
+        ("parameters.change", json!({"name": "reach", "expression": "5.25 mm"})),
+        ("occurrence.move", json!({"occurrence": "Rig:1", "translate": [0.25, 0, 0], "space": "world"})),
+    ] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!(s.world_state().unwrap().body("Cap").is_some(), "reopened");
+        run(&mut s, cmd, change);
+        let id = s.doc.find_feature("Cap").unwrap().id;
+        let error = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("0.250 mm off it"), "{cmd}: {error}");
+    }
+}
+
+/// In a component moved by (50, 0, 7) a plane given by coordinates is where the design shows it,
+/// x = 50, as the picks are, and so is a planar face picked for it; the plane's name is the
+/// component's own.
+#[test]
+fn a_mirror_plane_is_picked_where_a_moved_component_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [-5, 0, -30], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
+    side_of_a_mirrored_cap(&mut s);
+    middle_sketch(&mut s, 0.0);
+    let middle = line(&mut s, [0.0, 20.0], [30.0, 20.0]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 7], "space": "world"}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let d = 10.0 * 2.0f64.sqrt();
+    let side = json!({"body": "Side", "edges": [[50.0 + d, 15.0, 7.0 + d]], "continuity": "g1"});
+    let mut made = Vec::new();
+    for (name, plane) in
+        [("Shown", json!({"origin": [50, 0, 0], "normal": [1, 0, 0]})), ("Named", json!("YZ")), ("Picked", json!({"face": [50, 15, -18]}))]
+    {
+        let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror", "plane": plane});
+        run(&mut s, "surface.boundary", json!({"u": [side, mirrored], "body_name": name}));
+        made.push(run(&mut s, "model.faces", json!({"body": name}))["faces"][0]["area"].as_f64().unwrap());
+    }
+    assert!(made[0] > 0.0 && made.iter().all(|a| (a - made[0]).abs() < 1e-9 * made[0]), "one cap whichever way: {made:?}");
+    let mirrored = json!({"sketch": "Middle", "curves": [middle], "continuity": "mirror", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
+    let e = s.execute("surface.boundary", &json!({"u": [side, mirrored]})).unwrap_err().to_string();
+    assert!(e.contains("up to 50.000 mm off it"), "{e}");
+}
+
+/// A sheet 20 long and 10 tall on the XZ plane, `Body1`, and for a boundary surface over the part of
+/// its top edge from `a` to `b` the parameters: level, 8 wide, and joined into the sheet (#44508).
+fn on_a_top_edge(s: &mut Session, name: &str, [a, b]: [f64; 2]) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let far = line3d(s, [a, 8.0, 10.0], [b, 8.0, 10.0]);
+    let across = [a, b].map(|x| line3d(s, [x, 0.0, 10.0], [x, 8.0, 10.0]));
+    run(s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": name, "curves": [curve]});
+    let top = json!({"body": "Body1", "edges": [[0.5 * (a + b), 0, 10]]});
+    json!({"u": [top, on(&far)], "v": [on(&across[0]), on(&across[1])], "operation": "join"})
+}
+
+/// The sheet of [`on_a_top_edge`].
+fn upright_sheet(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    let base = line(s, [0.0, 0.0], [20.0, 0.0]);
+    run(s, "sketch.finish", json!({}));
+    let made = run(s, "surface.extrude", json!({"sketch": "Base", "curves": [base], "distance": 10}));
+    assert_eq!(first(&made["created_bodies"]), "Body1");
+}
+
+/// A joined surface goes into the sheet wherever along the edge it sits (#44508): at either end of
+/// it, in its middle, near an end and all along, as a new feature and when a feature is edited to
+/// it. At an end it was refused as sharing no edge. The one body has the sheet's 200 mm² and the
+/// surface's 8 (b - a), and an edge with both faces beside it, b - a long, square to each other.
+#[test]
+fn a_joined_surface_may_sit_anywhere_along_a_longer_edge() {
+    let places = [[0.0, 10.0], [10.0, 20.0], [5.0, 15.0], [0.5, 10.0], [0.0, 20.0]];
+    let joined = |s: &mut Session, [a, b]: [f64; 2], how: &str| {
+        let at = format!("{how}, {a} to {b}");
+        assert_eq!(s.model.state().bodies.len(), 1, "{at}");
+        let faces = run(s, "model.faces", json!({"body": "Body1"}));
+        let mut areas: Vec<f64> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["area"].as_f64()).collect();
+        areas.sort_by(f64::total_cmp);
+        let near = |i: usize, want: f64| areas.get(i).is_some_and(|x| (x - want).abs() < 1e-6);
+        assert!(areas.len() == 2 && near(0, 8.0 * (b - a)) && near(1, 200.0), "{at}: {areas:?}");
+        let seam = run(s, "inspect.continuity", json!({"body": "Body1", "edges": [[0.5 * (a + b), 0, 10]]}))["bodies"][0]["edges"][0].clone();
+        let (length, angle) = (seam["length_mm"].as_f64(), seam["normal_angle_deg"]["value"].as_f64());
+        assert!(length.is_some_and(|x| (x - (b - a)).abs() < 1e-6) && angle.is_some_and(|x| (x - 90.0).abs() < 1e-6), "{at}: {seam}");
+    };
+    for place in places {
+        let mut s = Session::default();
+        upright_sheet(&mut s);
+        let p = on_a_top_edge(&mut s, "Lines", place);
+        run(&mut s, "surface.boundary", p);
+        joined(&mut s, place, "new");
+    }
+    let mut s = Session::default();
+    upright_sheet(&mut s);
+    let params: Vec<Value> = places.iter().enumerate().map(|(i, place)| on_a_top_edge(&mut s, &format!("Lines {i}"), *place)).collect();
+    // From the place that always worked to each of the others.
+    let id = run(&mut s, "surface.boundary", params[2].clone())["feature"].clone();
+    for (place, p) in places.into_iter().zip(params) {
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.boundary", "params": p}));
+        joined(&mut s, place, "edited");
+    }
+}
+
+/// A surface that crosses the sheet's edge without ending on it, or that touches the sheet at one
+/// point only, shares no edge with it and is still refused (#44508).
+#[test]
+fn a_surface_that_shares_no_edge_is_not_joined() {
+    let refused = "the surface shares no edge with the body it joins";
+    let mut s = Session::default();
+    upright_sheet(&mut s);
+    // Level, from y = -8 to y = 8 through the sheet's top edge.
+    let mut p = on_a_top_edge(&mut s, "Lines", [0.0, 20.0]);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wide"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let near = line3d(&mut s, [0.0, -8.0, 10.0], [20.0, -8.0, 10.0]);
+    let across = [0.0, 20.0].map(|x| line3d(&mut s, [x, -8.0, 10.0], [x, 8.0, 10.0]));
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": "Wide", "curves": [curve]});
+    p["u"].as_array_mut().unwrap().insert(0, on(&near));
+    p["v"] = json!([on(&across[0]), on(&across[1])]);
+    let e = s.execute("surface.boundary", &p).unwrap_err().to_string();
+    assert!(e.contains(refused), "{e}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+
+    // Its corner (20, 0, 10) alone on the sheet's own. A curve on the sheet's edge would give the
+    // surface a side there, so the two are made apart and joined as the feature joins them.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Beside"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sides = [[[20.0, 0.0], [30.0, 0.0]], [[20.0, 8.0], [30.0, 8.0]], [[20.0, 0.0], [20.0, 8.0]], [[30.0, 0.0], [30.0, 8.0]]]
+        .map(|[[ax, ay], [bx, by]]| line3d(&mut s, [ax, ay, 10.0], [bx, by, 10.0]));
+    run(&mut s, "sketch.finish", json!({}));
+    let on = |curve: &String| json!({"sketch": "Beside", "curves": [curve]});
+    let made = run(&mut s, "surface.boundary", json!({"u": [on(&sides[0]), on(&sides[1])], "v": [on(&sides[2]), on(&sides[3])]}));
+    let state = s.model.state();
+    let body = |name: &str| &state.body(name).unwrap().body;
+    let e = solidcraft_kernel::boundary_join(body("Body1"), body(&first(&made["created_bodies"]))).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains(refused), "{e}");
+}
+
+/// Fields of the sheet `z = k (x² + y²)` over the square of half-width 30, as STEP: one B-spline
+/// surface of degree 2 × 2, cut into a 3 × 3 grid of 20 mm squares, of which `fields` (column and
+/// row, 0 to 2) are the faces of one open shell. With `tilt` (degrees) the whole is turned about the
+/// line `x = 10, z = 200 k`, through the corners of the middle field's side at x = 10.
+#[cfg(feature = "solidcore")]
+fn sheet_step(k: f64, fields: &[[usize; 2]], tilt: f64) -> String {
+    let mut text = String::new();
+    let mut count = 0usize;
+    let mut add = |entity: String| {
+        count += 1;
+        text += &format!("#{count}={entity};\n");
+        count
+    };
+    let (sin, cos) = tilt.to_radians().det_sin_cos();
+    let turned = |x: f64, y: f64, z: f64| {
+        let (dx, dz) = (x - 10.0, z - 200.0 * k);
+        format!("CARTESIAN_POINT('',({:?},{y:?},{:?}))", 10.0 + cos * dx + sin * dz, 200.0 * k - sin * dx + cos * dz)
+    };
+    let at = [-30.0, -10.0, 10.0, 30.0];
+    // Over the square of half-width 30, x² has the control values 900, -900, 900.
+    let net: Vec<String> = [(-30.0, 900.0), (0.0, -900.0), (30.0, 900.0)]
+        .iter()
+        .map(|(x, xx)| {
+            let row: Vec<String> =
+                [(-30.0, 900.0), (0.0, -900.0), (30.0, 900.0)].iter().map(|(y, yy)| format!("#{}", add(turned(*x, *y, k * (xx + yy))))).collect();
+            format!("({})", row.join(","))
+        })
+        .collect();
+    let surface =
+        add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)", net.join(",")));
+    let mut vertices = std::collections::BTreeMap::new();
+    let mut edges = std::collections::BTreeMap::new();
+    let mut faces = Vec::new();
+    for &[i, j] in fields {
+        let corners = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1], [i, j]];
+        let mut uses = Vec::new();
+        for w in corners.windows(2) {
+            let (from, to) = (w[0].min(w[1]), w[0].max(w[1]));
+            for c in [from, to] {
+                vertices.entry(c).or_insert_with(|| {
+                    let (x, y) = (at[c[0]], at[c[1]]);
+                    let p = add(turned(x, y, k * (x * x + y * y)));
+                    add(format!("VERTEX_POINT('',#{p})"))
+                });
+            }
+            let edge = *edges.entry((from, to)).or_insert_with(|| {
+                // A parabola: over a side from s to t the middle control value of x² is s t.
+                let ([x0, y0], [x1, y1]) = ([at[from[0]], at[from[1]]], [at[to[0]], at[to[1]]]);
+                let points = [
+                    turned(x0, y0, k * (x0 * x0 + y0 * y0)),
+                    turned(0.5 * (x0 + x1), 0.5 * (y0 + y1), k * (x0 * x1 + y0 * y1)),
+                    turned(x1, y1, k * (x1 * x1 + y1 * y1)),
+                ];
+                let ids: Vec<String> = points.into_iter().map(|p| format!("#{}", add(p))).collect();
+                let curve = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.)", ids.join(",")));
+                add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", vertices[&from], vertices[&to]))
+            });
+            let way = if w[0] == from { ".T." } else { ".F." };
+            uses.push(format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{edge},{way})"))));
+        }
+        let around = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{around},.T.)"));
+        faces.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"))));
+    }
+    let shell = add(format!("OPEN_SHELL('',({}))", faces.join(",")));
+    let model = add(format!("SHELL_BASED_SURFACE_MODEL('Sheet',(#{shell}))"));
+    let mm = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let radian = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let steradian = add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
+    let accuracy = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{mm},'distance_accuracy_value','')"));
+    let context = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{accuracy}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{radian},#{steradian}))REPRESENTATION_CONTEXT('',''))"
+    ));
+    add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{model}),#{context})"));
+    format!(
+        "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('sheet','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n{text}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// [`sheet_step`] imported: the body's name.
+#[cfg(feature = "solidcore")]
+fn sheet(s: &mut Session, k: f64, fields: &[[usize; 2]], tilt: f64) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("solidcraft-boundary-sheet-{}-{n}.step", std::process::id()));
+    std::fs::write(&path, sheet_step(k, fields, tilt)).unwrap();
+    let made = run(s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let name = first(&made["created_bodies"]);
+    assert!(s.model.state().body(&name).is_some_and(|b| b.body.is_surface()), "{made}");
+    name
+}
+
+/// The fields round the middle one, all but those in `without`.
+#[cfg(feature = "solidcore")]
+fn round_the_middle(without: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    (0..9).map(|n| [n % 3, n / 3]).filter(|f| *f != [1, 1] && !without.contains(f)).collect()
+}
+
+/// The middle field's four sides as a network on `on`'s edges (the side at x = 10 on `right`'s),
+/// each with the continuity `g`.
+#[cfg(feature = "solidcore")]
+fn four_sides(on: &str, right: &str, z: f64, g: &str) -> Value {
+    let side = |body: &str, x: f64, y: f64| json!({"body": body, "edges": [[x, y, z]], "continuity": g});
+    json!({"u": [side(on, 0.0, -10.0), side(on, 0.0, 10.0)], "v": [side(on, -10.0, 0.0), side(right, 10.0, 0.0)]})
+}
+
+/// The largest value of `metric` in the edge reports `edges`.
+#[cfg(feature = "solidcore")]
+fn largest(edges: &[Value], metric: &str) -> f64 {
+    edges.iter().map(|e| e[metric]["value"].as_f64().unwrap_or(f64::NAN)).fold(0.0, |a, b| if b.is_nan() { b } else { a.max(b) })
+}
+
+/// Curvature on all four sides (#40199): the middle field of `z = 0.01 (x² + y²)`, removed and
+/// filled again, and that of a level sheet. Every side meets the field beside it with a gap within
+/// 0.001 mm, an angle within 0.01° and a curvature difference within 0.0001 per mm (the
+/// neighbour bends across the seam by `0.02 / 1.04^1.5 = 0.01886` per mm at its middle), all G2 at
+/// `inspect.continuity`'s own tolerances. The reply says so per side, and `inspect.continuity`
+/// measures the same of the four seams once the patch is joined into the sheet. Its area is the
+/// field's, 405.285 mm² and 400 mm², within 0.1 %.
+#[cfg(feature = "solidcore")]
+#[test]
+fn curvature_on_all_four_sides_fills_a_hole_smoothly() {
+    for (k, area) in [(0.01, 405.285), (0.0, 400.0)] {
+        let z = 100.0 * k;
+        for operation in ["new", "join"] {
+            let mut s = Session::default();
+            let body = sheet(&mut s, k, &round_the_middle(&[]), 0.0);
+            let mut p = four_sides(&body, &body, z, "g2");
+            p["operation"] = json!(operation);
+            let made = run(&mut s, "surface.boundary", p);
+            assert_eq!(made["warning"], Value::Null, "{made}");
+            let sides = made["sides"].as_array().cloned().unwrap_or_default();
+            let named: Vec<&str> = sides.iter().filter_map(|x| x["curve"].as_str()).collect();
+            assert_eq!(named, ["U1", "U2", "V1", "V2"], "{made}");
+            let mut reports: Vec<Value> = Vec::new();
+            for side in &sides {
+                assert_eq!((&side["body"], &side["continuity"]), (&json!(body), &json!("g2")), "{side}");
+                assert_eq!((&side["skipped"], &side["unmeasured"]), (&json!(0), &json!(0)), "{side}");
+                let edges = side["edges"].as_array().cloned().unwrap_or_default();
+                assert_eq!(edges.len(), 1, "{side}");
+                reports.extend(edges);
+            }
+            if operation == "join" {
+                let picks = [[0.0, -10.0, z], [0.0, 10.0, z], [-10.0, 0.0, z], [10.0, 0.0, z]];
+                let seams = run(&mut s, "inspect.continuity", json!({"body": body, "edges": picks}));
+                let seams = seams["bodies"][0]["edges"].as_array().cloned().unwrap_or_default();
+                assert_eq!(seams.len(), 4, "{seams:?}");
+                assert!(seams.iter().all(|seam| reports.contains(seam)), "{seams:?} against {reports:?}");
+            } else {
+                let (face, _) = areas(&mut s, &first(&made["created_bodies"]));
+                assert!((face - area).abs() < 1e-3 * area, "{face} against {area}");
+            }
+            for report in &reports {
+                assert_eq!(report["verdict"], json!("smooth"), "{k}, {operation}: {report}");
+            }
+            assert!(largest(&reports, "gap_mm") <= 1e-3, "{k}, {operation}: {reports:?}");
+            assert!(largest(&reports, "normal_angle_deg") < 0.01, "{k}, {operation}: {reports:?}");
+            assert!(largest(&reports, "curvature_jump_per_mm") < 1e-4, "{k}, {operation}: {reports:?}");
+        }
+    }
+}
+
+/// The four sides with one neighbour turned by 2° about the line through its side's two corners
+/// (#40199): no surface is tangent to it and to the next field where they meet, and the patch is
+/// refused with the corner, both edges and the angle. The bowl's normal there is
+/// `(-0.2, ∓0.2, 1) / √1.08`, whose part square to the axis of the turn (y) is `√(1.04 / 1.08)`, so
+/// the normals part by `2 asin(√(1.04 / 1.08) sin 1°) = 1.96°`. The bodies there stay as they are.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_corner_without_a_common_tangent_plane_is_refused_by_name() {
+    let mut s = Session::default();
+    let body = sheet(&mut s, 0.01, &round_the_middle(&[[2, 1]]), 0.0);
+    let turned = sheet(&mut s, 0.01, &[[2, 1]], 2.0);
+    let mut p = four_sides(&body, &turned, 1.0, "g2");
+    // the turned side runs through its corners, 1 mm above its middle before the turn
+    let (sin, cos) = 2.0_f64.to_radians().det_sin_cos();
+    p["v"][1]["edges"] = json!([[10.0 - sin, 0.0, 2.0 - cos]]);
+    let before = s.model.state().bodies.len();
+    let e = s.execute("surface.boundary", &p).unwrap_err().to_string();
+    for part in ["U1", "V2", "1.96°", "(10, -10, 2)"] {
+        assert!(e.contains(part), "`{part}` is not in: {e}");
+    }
+    assert_eq!(s.model.state().bodies.len(), before);
+}
+
+/// Curvature on three sides and a mirror plane on the fourth (#40199, #40202), x = 10. Over a level
+/// sheet the patch is the level 20 mm square, and its report has the three sides that meet a face.
+/// In the bowl `z = 0.01 (x² + y²)` the field at y < -10 has the normal `(-0.2, 0.2, 1) / √1.08` in
+/// the corner (10, -10, 2), and a surface square to the plane there `(0, 0.2, 1) / √1.04`: they part
+/// by `acos √(1.04 / 1.08) = 11.10°`, so the patch is refused with the corner and both curves.
+#[cfg(feature = "solidcore")]
+#[test]
+fn curvature_both_ways_beside_a_mirror_plane_is_built_or_refused_by_name() {
+    let network = |body: &str, z: f64| {
+        let mut p = four_sides(body, body, z, "g2");
+        p["v"][1]["continuity"] = json!("mirror");
+        p["v"][1]["plane"] = json!({"origin": [10, 0, 0], "normal": [1, 0, 0]});
+        p
+    };
+    let mut s = Session::default();
+    let level = sheet(&mut s, 0.0, &round_the_middle(&[]), 0.0);
+    let made = run(&mut s, "surface.boundary", network(&level, 0.0));
+    assert_eq!(made["warning"], Value::Null, "{made}");
+    let sides = made["sides"].as_array().cloned().unwrap_or_default();
+    let named: Vec<&str> = sides.iter().filter_map(|x| x["curve"].as_str()).collect();
+    assert_eq!(named, ["U1", "U2", "V1"], "{made}");
+    for side in &sides {
+        assert_eq!(side["edges"][0]["verdict"], json!("smooth"), "{side}");
+    }
+    let (face, _) = areas(&mut s, &first(&made["created_bodies"]));
+    assert!((face - 400.0).abs() < 1e-3, "{face}");
+
+    let mut s = Session::default();
+    let bowl = sheet(&mut s, 0.01, &round_the_middle(&[]), 0.0);
+    let e = s.execute("surface.boundary", &network(&bowl, 1.0)).unwrap_err().to_string();
+    for part in ["U1", "V2", "mirror plane", "11.10°", "(10, -10, 2)"] {
+        assert!(e.contains(part), "`{part}` is not in: {e}");
+    }
+}
+
+/// The bowl's hole filled with Curvature on all four sides and one curve through the middle each
+/// way (#40199), the bowl's own sections `z = 0.01 x²` and `z = 0.01 y²` as sketch splines (degree
+/// 2, control values 1, −1, 1): the patch has both within 0.001 mm and all four sides stay G2.
+#[cfg(feature = "solidcore")]
+#[test]
+fn curvature_on_all_four_sides_keeps_a_curve_through_the_middle_each_way() {
+    let mut s = Session::default();
+    let body = sheet(&mut s, 0.01, &round_the_middle(&[]), 0.0);
+    let mut p = four_sides(&body, &body, 1.0, "g2");
+    // the XZ plane's second axis runs down, along -z
+    for (plane, key, up) in [("XZ", "u", -1), ("YZ", "v", 1)] {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": format!("Middle {key}")}));
+        let made = run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, up], [0, -up], [10, up]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let curve = json!({"sketch": format!("Middle {key}"), "curves": [first(&made["created"]["curves"])]});
+        p[key].as_array_mut().unwrap().insert(1, curve);
+    }
+    let made = run(&mut s, "surface.boundary", p);
+    let sides = made["sides"].as_array().cloned().unwrap_or_default();
+    let named: Vec<&str> = sides.iter().filter_map(|x| x["curve"].as_str()).collect();
+    assert_eq!(named, ["U1", "U3", "V1", "V3"], "{made}");
+    for side in &sides {
+        assert_eq!(side["edges"][0]["verdict"], json!("smooth"), "{side}");
+    }
+    let name = first(&made["created_bodies"]);
+    let points: Vec<Vec3> = (-20..=20)
+        .flat_map(|i| {
+            let t = 0.5 * f64::from(i);
+            [Vec3::new(t, 0.0, 0.01 * t * t), Vec3::new(0.0, t, 0.01 * t * t)]
+        })
+        .collect();
+    let state = s.model.state();
+    let off = state.body(&name).unwrap().body.nearest_distances(&points).into_iter().fold(0.0, f64::max);
+    assert!(off < 1e-3, "{off} mm off the curves");
+}
+
+/// Two flat sheets 30 tall in the XZ plane of the active component, whose open edges stand 10 apart
+/// at x = 10 and x = 20, moved by `x` in the world, and the boundary surface tangent to both between
+/// lines across at `z`: the reply. The lines are 10 long and the sheets run on past them.
+fn between_tall_sheets(s: &mut Session, x: f64, z: [f64; 2], operation: &str) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Pair"}));
+    let lines = [line(s, [0.0, 0.0], [10.0, 0.0]), line(s, [20.0, 0.0], [30.0, 0.0])];
+    run(s, "sketch.finish", json!({}));
+    let sheets = lines.map(|l| first(&run(s, "surface.extrude", json!({"sketch": "Pair", "curves": [l], "distance": 30}))["created_bodies"]));
+    // The XZ plane's second axis runs down, along -z.
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Across"}));
+    let across = z.map(|z| line(s, [10.0, -z], [20.0, -z]));
+    run(s, "sketch.finish", json!({}));
+    let side = |body: &str, at: f64| json!({"body": body, "edges": [[x + at, 0, 15]], "continuity": "g1"});
+    let v: Vec<Value> = across.iter().map(|c| json!({"sketch": "Across", "curves": [c]})).collect();
+    run(s, "surface.boundary", json!({"u": [side(&sheets[0], 10.0), side(&sheets[1], 20.0)], "v": v, "operation": operation}))
+}
+
+/// Picks on edges 30 long with the surface over 20 of them, or over the 10 from 18 to 28, which are
+/// not at the edges' middle (#40199 review): each side is measured along the surface, flat in one
+/// plane with both sheets. Past its corners the gap was up to the distance to the nearest.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_side_longer_than_the_surface_is_measured_between_the_corners() {
+    for z in [[4.0, 24.0], [18.0, 28.0]] {
+        for operation in ["new", "join"] {
+            let made = between_tall_sheets(&mut Session::default(), 0.0, z, operation);
+            let sides = made["sides"].as_array().cloned().unwrap_or_default();
+            assert_eq!(sides.len(), 2, "{z:?}, {operation}: {made}");
+            for side in &sides {
+                if operation == "join" && side["curve"] == json!("U2") {
+                    // The surface goes into the first sheet only: it has no seam with the second.
+                    continue;
+                }
+                assert_eq!((&side["skipped"], &side["unmeasured"]), (&json!(0), &json!(0)), "{z:?}, {operation}: {side}");
+                let edges = side["edges"].as_array().cloned().unwrap_or_default();
+                assert_eq!(edges.len(), 1, "{z:?}, {operation}: {side}");
+                let length = edges[0]["length_mm"].as_f64().unwrap_or(f64::NAN);
+                assert!((length - (z[1] - z[0])).abs() < 1e-6, "{z:?}, {operation}: {length}");
+                assert!(largest(&edges, "gap_mm") < 1e-6 && largest(&edges, "normal_angle_deg") < 1e-6, "{z:?}, {operation}: {side}");
+            }
+        }
+    }
+}
+
+/// In a component moved 100 mm along x the places in `sides` are in the world, as the picks are and
+/// as `inspect.continuity` gives them (#40199 review).
+#[cfg(feature = "solidcore")]
+#[test]
+fn the_sides_places_are_in_the_world_in_a_moved_component() {
+    let metrics = ["gap_mm", "normal_angle_deg", "curvature_jump_per_mm", "curvature_change_jump_per_mm2", "curvature_change_rate_jump_per_mm3"];
+    let at = |edge: &Value, metric: &str| -> Vec<f64> { edge[metric]["at"].as_array().unwrap().iter().filter_map(Value::as_f64).collect() };
+    for operation in ["new", "join"] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "space": "world"}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let made = between_tall_sheets(&mut s, 100.0, [0.0, 30.0], operation);
+        let side = made["sides"][0].clone();
+        let edge = side["edges"][0].clone();
+        for metric in metrics {
+            let p = at(&edge, metric);
+            assert!((p[0] - 110.0).abs() < 1e-6 && p[1].abs() < 1e-6 && (0.0..=30.0).contains(&p[2]), "{operation}, {metric}: {p:?}");
+        }
+        if operation == "join" {
+            let seams = run(&mut s, "inspect.continuity", json!({"body": side["body"], "edges": [[110, 0, 15]]}));
+            let seam = &seams["bodies"][0]["edges"][0];
+            assert_eq!(seam["length_mm"], edge["length_mm"]);
+            for metric in metrics {
+                // Which station has the largest value is a matter of rounding along a flat seam.
+                let apart = at(&edge, metric).into_iter().zip(at(seam, metric)).take(2).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(apart < 1e-9, "{metric}: {edge} against {seam}");
+            }
+        }
+    }
+}
+
+/// A joined boundary surface that is suppressed, or past the timeline marker, has no sides: the
+/// body it went into is still there, and what lies along its edges is not the surface (#40199 review).
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_boundary_that_is_not_built_has_no_sides() {
+    let mut s = Session::default();
+    let made = between_tall_sheets(&mut s, 0.0, [0.0, 30.0], "join");
+    let id = made["feature"].as_u64().unwrap();
+    let sides = |s: &Session| s.model.boundary_sides(&s.doc, id).unwrap().len();
+    assert_eq!(sides(&s), 2);
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    assert_eq!(sides(&s), 0, "suppressed");
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_eq!(sides(&s), 2);
+    run(&mut s, "timeline.step_back", json!({}));
+    assert_eq!(sides(&s), 0, "rolled back");
 }

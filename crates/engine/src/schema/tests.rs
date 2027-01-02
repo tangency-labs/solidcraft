@@ -1522,7 +1522,7 @@ fn step_and_component_link_schema_keys_and_replies() {
     );
     assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "keep_units", "linked_bodies"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
-    assert_keys(input_schema_for::<LinksParams>(), &[]);
+    assert_keys(input_schema_for::<LinksParams>(), &["component"]);
     let examples = [
         (
             "component.links",

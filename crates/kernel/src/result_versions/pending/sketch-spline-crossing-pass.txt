@@ -1,1 +1,0 @@
-sketch: a loop of a spline that crosses itself is picked as drawn where its chords cross within the tolerance of the curve's own crossing (#43806)

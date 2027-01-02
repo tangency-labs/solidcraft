@@ -15,7 +15,7 @@ use solidcore::math::det;
 use solidcore_ops::curve::{circle, offset_on_surface, offset_on_surface_over, OffsetSide};
 use solidcore_ops::sweep::{loft, Curve as Sweep};
 use solidcore_ops::Error;
-use solidcore_record::brep::{Brep, Curve, Natural};
+use solidcore_record::brep::{Brep, Curve, Frame, Natural};
 
 /// `n + 1` points at even steps of `piece`'s own range, by the kernel's evaluation.
 fn points_of(piece: &Curve, n: u32) -> Vec<[f64; 3]> {
@@ -224,4 +224,43 @@ fn a_corner_turns_in_only_where_the_loop_turns_right() {
         [det::cos(0.01), det::sin(0.01), 0.0],
         1e-4
     ));
+}
+
+/// Part or all of a circle round a cylinder offset along it, to a millionth of a millimetre: the
+/// same arc higher up, wherever in its quarters the arc starts and ends (#41333). The circle is
+/// four rational quadratics, whose parameter's second derivative jumps between them: one cubic
+/// across the joints was still 2e-6 off at its most stations and was refused. Across each joint
+/// the offset runs on in one direction.
+#[test]
+fn a_circles_offset_is_as_near_as_asked_across_its_quarters() {
+    let wall = sheet(turn(0.0), turn(100.0));
+    let rim = Curve::Circle {
+        frame: Frame {
+            origin: [0.0, 0.0, 50.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 50.0,
+    };
+    let tau = std::f64::consts::TAU;
+    for range in [
+        [0.0, tau],
+        [0.3, 5.9],
+        [1.0, 2.0],
+        [0.0, 0.5 * tau],
+        // a quarter within rounding of an end of the arc, and one a hundredth of it from an end
+        [0.25 * tau - 1e-9, 0.6 * tau],
+        [0.2, 0.25 * tau + 0.014],
+    ] {
+        for tolerance in [1e-3, 1e-6] {
+            let o = offset_on_surface_over(&rim, range, &wall, 30.0, OffsetSide::Left, tolerance)
+                .unwrap_or_else(|e| panic!("{range:?} to {tolerance}: {e}"));
+            assert!(o.deviation <= tolerance, "{range:?}: {}", o.deviation);
+            let pts = points_of(&o.curve, 4000);
+            for p in &pts {
+                let off = det::hypot(det::hypot(p[0], p[1]) - 50.0, (p[2] - 50.0).abs() - 30.0);
+                assert!(off <= tolerance, "{range:?} to {tolerance}: {off} at {p:?}");
+            }
+        }
+    }
 }

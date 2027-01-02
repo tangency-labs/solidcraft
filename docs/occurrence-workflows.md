@@ -2,6 +2,8 @@
 
 Each occurrence placement has a full path of occurrence IDs, from the design root to that placement. A child definition reused under several parent instances has a different full path in each parent. Names are labels; paths identify placements across rename and position capture.
 
+A placement named after its component (`Block:2`) follows the component's name. `occurrence.rename` gives one placement a name of its own, as a STEP import can: `component.rename` leaves that name alone, until the placement is named `Block:2` again. In the browser, **Rename** and F2 edit the name the row shows, so on such a row they rename the placement; **Rename Component** in its menu renames the component.
+
 Select a placement through `select.set`:
 
 ```json
@@ -49,6 +51,8 @@ Display opacity is a view setting too, for exact placements and for bodies. `bro
 ```
 
 A body's percentage, the percentage of each placement above it and the opacity of its appearance multiply. 100 removes the setting, and the body is drawn as its appearance says. The appearance, colour and material never change. At 0 the body is not drawn and clicks pass through it, but it is not hidden: the Browser shows it as shown and modelling commands use it. Edges fade as well, and more strongly than the faces, because the see-through faces are drawn over them. Renders and exports read appearances only. Display opacity is saved with the design, is an undo step of its own and adds no feature. In the app, use **Opacity** under **Show/Hide** in the menu of a body or component.
+
+`browser.see_through` switches the selection, or the `bodies` and `paths` it is given, between 40% and 100%. What is opaque becomes see-through first; once all of it is see-through, all of it goes back to 100%, with the placements above that made it so. In the app it is **Toggle See-Through**, in command search and for a key of your choice.
 
 Paths are checked for missing links, repeated IDs, component mismatches and a maximum depth of 64. Descendant expansion rejects more than 100,000 placements or bodies instead of returning incomplete results. Computed body names normally retain their readable occurrence labels; collisions use full occurrence IDs so visibility and body commands still address the correct source.
 

@@ -3054,7 +3054,7 @@ fn has_seam_problem_cached<O: LoopObject, M: CurveOnClassifyObjects<O>>(
     has_seam_problem_mut(
         k,
         f,
-        &mut SnapshotObjects::new(objects, b, cache.snapshot(b)),
+        &mut SnapshotObjects::new(objects, b, cache.snapshot(k, b)),
         opts,
     )
 }
@@ -3592,7 +3592,7 @@ impl<O: LoopObject, B: FaceBrep> ClassGeometry<O> for BrepSeamObjects<'_, O, B> 
             let gap = self.b.brep().vertexuse(vu).ok()?.vertex_face_gap;
             return gap.is_init().then_some(gap.gap_3d);
         };
-        let mut snapshot = self.b.brep().clone_sharing_surface_caches();
+        let mut snapshot = self.b.brep().clone_for_query();
         let gap = vertexuse::vertex_face_gap(k, &mut snapshot, vu, false).ok()?;
         Some(gap.map_or(0.0, |g| g.gap_3d))
     }

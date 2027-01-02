@@ -34,7 +34,7 @@ never `crate::`, so they work one level down unchanged, and its lint block stays
 To sync from a new upstream tag:
 
 1. Copy its `crates/untessellator-core/src/*` here, then rename `lib.rs` to `mod.rs`.
-2. Name the tag and its commit here and in `attribution/pending/mesh-convert-reconstruct.md`.
+2. Name the tag and its commit here and in its row in `ATTRIBUTION.md`.
 3. If upstream's dependencies changed, mirror them in `crates/feature-mesh-fit/Cargo.toml`.
 4. Run `cargo test -p solidcraft-feature-mesh-fit`.
 

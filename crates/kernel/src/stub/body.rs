@@ -8,6 +8,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::det::DetMath;
+use solidcraft_kernel_api::body_values::UseCurveInfo;
+use solidcraft_kernel_api::curves::Curve;
+use solidcraft_kernel_api::exchange::Surface;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
@@ -47,6 +50,9 @@ use super::form_services::form_clearance::{Clearance, FormCage, Raises, Want};
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
+
+/// Each edge's faces and polyline.
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
@@ -172,6 +178,20 @@ impl EdgeCurve {
     pub fn kind(&self) -> EdgeCurveKind {
         EdgeCurveKind::from_held(self.0.kind())
     }
+
+    /// The point of a curved edge that lies farthest along a direction, where the curve turns back
+    /// along it: this build has no kernel to find it.
+    #[must_use]
+    pub fn farthest_turn(&self, _way: Vec3) -> Option<Vec3> {
+        unanswered("farthest_turn", None)
+    }
+
+    /// Which of the curve's two turns along a direction is the one picked along another: this
+    /// build has no kernel to tell.
+    #[must_use]
+    pub fn turn_side(&self, _way: Vec3, _picked: Vec3) -> Option<std::cmp::Ordering> {
+        unanswered("turn_side", None)
+    }
 }
 
 impl Body {
@@ -284,6 +304,12 @@ impl Body {
         unanswered("Body::outline_prepared", None)
     }
 
+    /// The record prepared for the silhouettes of one face: only a kernel prepares one.
+    #[must_use]
+    pub fn outline_prepared_for(&self, _face: usize) -> Option<std::sync::Arc<crate::hlr::Prepared>> {
+        unanswered("Body::outline_prepared_for", None)
+    }
+
     /// Whether the body's kernel reads it as it will for measuring and every step after: a body
     /// another kernel holds is that kernel's to read, so there is nothing to read here.
     ///
@@ -345,6 +371,14 @@ impl Body {
             Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
             None => refused("the exact box of the body"),
         }
+    }
+
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
     }
 
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
@@ -499,6 +533,12 @@ impl Body {
         unanswered("Body::edge_faces_and_points", Vec::new())
     }
 
+    /// As [`Body::edge_faces_and_points`], within a limit of points; none (counted) in the stub build.
+    #[must_use]
+    pub fn bounded_edge_faces_and_points(&self, _left: usize, _cancelled: impl Fn() -> bool) -> Option<Arc<EdgeSamples>> {
+        unanswered("Body::bounded_edge_faces_and_points", None)
+    }
+
     /// The edge nearest `p` and how far it is.
     ///
     /// # Errors
@@ -584,6 +624,22 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
+    }
+
+    /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no edge.
+    pub fn edges_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
+        refused("the edges within reach of a point")
+    }
+
     /// The faces among `among` flush with face `face`: one plane, their outward sides the same way
     /// round.
     ///
@@ -614,6 +670,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it measures no face.
     pub fn face_area(&self, _face_index: usize) -> Result<Option<f64>> {
+        refused("the area of a face")
+    }
+
+    /// The area of face `face_index`, for work that may be told to stop.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn face_area_until_stopped(&self, _face_index: usize) -> Result<Option<f64>> {
         refused("the area of a face")
     }
 
@@ -678,6 +742,20 @@ impl Body {
     /// answers for a body another kernel holds.
     #[must_use]
     pub fn edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
         true
     }
 
@@ -779,6 +857,14 @@ impl Body {
         self.held.vertex_point(id)?.ok().map(Vec3::from)
     }
 
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
+    }
+
     /// Its pieces.
     ///
     /// # Errors
@@ -832,6 +918,14 @@ impl Body {
         _face: Option<solidcraft_kernel_api::points::PointNormalFace>,
     ) -> Result<Vec<ClassifiedPoint>> {
         refused("classifying points with their normals")
+    }
+
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
     }
 
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
@@ -1110,6 +1204,14 @@ impl Body {
     /// # Errors
     /// Always, in the stub build.
     pub fn closest_on_faces(&self, _pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest on faces")
+    }
+
+    /// The point of each pair's face nearest the pair's point, with the face's normal there.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces_with_normals(&self, _pairs: &[(usize, Vec3)]) -> Result<Vec<Option<(Vec3, Option<Vec3>)>>> {
         refused("closest on faces")
     }
 
@@ -1424,6 +1526,35 @@ impl Body {
         self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
     }
 
+    /// Inspect the curve, optional parameter form and interval given by the kernel.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        let exact = self.edge_exact(edge)?;
+        Some(read(&exact.curve, exact.form.as_ref(), exact.interval))
+    }
+
+    /// Inspect the surface and optional parameter form given by the kernel.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        let exact = self.face_exact(face)?;
+        Some(read(&exact.surface, exact.form.as_ref()))
+    }
+
+    /// The kernel's description of one UV curve in face topology order, if available.
+    #[must_use]
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use curve", || Ok(self.held.use_curve_info(id, loop_index, use_index))).ok()?
+    }
+
+    /// The kernel's UV point for this use at the supplied edge parameter, if available.
+    #[must_use]
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use UV", || Ok(self.held.use_curve_uv(id, loop_index, use_index, parameter))).ok()?
+    }
+
     /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
     /// refuses.
     ///
@@ -1532,6 +1663,14 @@ impl Body {
         refused("Body::point_inside_face")
     }
 
+    /// A point inside each of `faces`, with the outward normal there.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self, _faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        refused("Body::points_inside_faces")
+    }
+
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {
@@ -1572,6 +1711,10 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it intersects no bodies.
     pub fn meets(&self, _other: &Body) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
         refused("whether two bodies meet")
     }
 
@@ -1976,6 +2119,14 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_within(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize], _reach: f64) -> Result<Option<bool>> {
+    refused("whether faces come within a distance of each other")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).
@@ -2144,6 +2295,14 @@ pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) 
     refused("a face chain")
 }
 
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("a face chain")
+}
+
 /// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
 /// can't take.
 ///
@@ -2236,12 +2395,22 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of a solid whose gaps are measured at many placements.
+pub struct GapSolid;
+
+impl GapSolid {
+    pub fn new(_body: &Body) -> Self {
+        Self
+    }
+}
+
 /// Stub of the bounded gap query between placed B-rep bodies.
 pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
+    _a: (&GapSolid, &[[f64; 4]; 4]),
+    _b: (&GapSolid, &[[f64; 4]; 4]),
     _precision: f64,
     _cutoff: f64,
+    _settle: (f64, usize),
     _remaining: &mut usize,
 ) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
     refused("the gap between solids")
@@ -2794,6 +2963,12 @@ pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
     unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
 }
 
+/// The cones faces of `b` lie on: counted, since the stub reads no face's surface.
+#[must_use]
+pub fn face_cones(_b: &Body) -> Vec<(usize, cad_geom::UnitVec3, f64)> {
+    unanswered("face_cones", Vec::new())
+}
+
 /// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
 #[must_use]
 pub fn face_debug(_b: &Body, _face: usize) -> Option<FaceDebug> {
@@ -3197,6 +3372,7 @@ mod tests {
             limit: crate::ExtendLimit::UpToBody(&body),
             neighbours: false,
             angle: 0.0,
+            face: None,
         };
         assert!(crate::extend_surface_growing_target(&body, &[], &opts).is_err());
         assert!(crate::query::FaceSurface::of_body(&body, 0).is_err());
