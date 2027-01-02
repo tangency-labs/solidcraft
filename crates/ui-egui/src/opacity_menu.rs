@@ -171,19 +171,20 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let valid = typed(&prompt.text).is_some();
-    let (closed, action) =
-        ui_kit::Confirm::new(egui::Id::unique("sc_custom_opacity"), "style_translucent", solidcraft_ui_text::tr_label("Custom Opacity"))
-            .actions("OK", "Cancel", None)
-            .show(ctx, valid, |ui| {
-                ui_kit::row(ui, "Custom opacity %", |ui| ui_kit::focused_text_field(ui, &mut prompt.text, "0–100"));
-                // A percentage needs a few characters; anything longer is refused below in any case.
-                if let Some((end, _)) = prompt.text.char_indices().nth(16) {
-                    prompt.text.truncate(end);
-                }
-                if typed(&prompt.text).is_none() {
-                    ui_kit::text(ui, tr!("opacity.out_of_range"), ui_kit::Text::Report("opacity_error", true));
-                }
-            });
+    // (a view window may have its card open beside another's: each field keeps its own caret and undo)
+    let card = egui::Id::unique(("sc_custom_opacity", ctx.viewport_id()));
+    let (closed, action) = ui_kit::Confirm::new(card, "style_translucent", solidcraft_ui_text::tr_label("Custom Opacity"))
+        .actions("OK", "Cancel", None)
+        .show(ctx, valid, |ui| {
+            ui_kit::row(ui, "Custom opacity %", |ui| ui_kit::focused_text_field(ui, &mut prompt.text, "0–100"));
+            // A percentage needs a few characters; anything longer is refused below in any case.
+            if let Some((end, _)) = prompt.text.char_indices().nth(16) {
+                prompt.text.truncate(end);
+            }
+            if typed(&prompt.text).is_none() {
+                ui_kit::text(ui, tr!("opacity.out_of_range"), ui_kit::Text::Report("opacity_error", true));
+            }
+        });
     if !prompt.selected
         && let Some(id) = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_focused_editor"))).filter(|id| ctx.memory(|m| m.has_focus(*id)))
     {
