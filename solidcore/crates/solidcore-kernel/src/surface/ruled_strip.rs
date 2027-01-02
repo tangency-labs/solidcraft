@@ -14,6 +14,9 @@
 //! - Turning past: a strip along a fixed direction that is not flat ([`is_flat`]) overlaps
 //!   itself too, where its edge passes along the direction and runs back beside it
 //!   ([`turns_past`], proved on its Bernstein coefficients).
+//! - Passing over itself: a strip along a fixed direction crosses or covers itself where its edge
+//!   comes back to a place it passed, seen along the direction, nearer than the strip is long
+//!   ([`passes_over_itself`]).
 //! - Closeness: a free far edge is fitted to its rulings' ends; it strays when it passes more
 //!   than a tolerance ([`far_tolerance`]) from them at any of [`STRAY_SAMPLES`] parameters
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
@@ -46,10 +49,12 @@ use crate::prism::profile::{derivative, product};
 
 mod cut;
 mod face;
+mod itself;
 
 use cut::{spans, Cut};
 
 pub use face::{ruling_copies_face, Look, MOST_READS};
+pub use itself::{below_the_return, passes_over_itself, BELOW, FAR_APART, MOST_PAIRS};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within

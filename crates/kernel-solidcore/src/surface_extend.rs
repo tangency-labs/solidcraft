@@ -5531,6 +5531,7 @@ fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled
             }
         }
     })?;
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, opts.limit)?;
     strips_apart(&strips, matches!(rule.mode, RuledMode::Direction(_)))?;
     let several = match <[Body; 1]>::try_from(strips) {
         Ok([strip]) => return Ok(strip),
@@ -5583,6 +5584,7 @@ fn law_on_boundary(
             return Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()));
         }
     };
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, limit)?;
     strips_apart(&strips, along)?;
     if along {
         let faces = single_faces(body)?;
@@ -5621,6 +5623,71 @@ fn strip_of(body: &Body, out: &Body) -> Result<Body> {
 fn strip_piece(strip: &Body) -> Result<(brep::Brep, Vec<FaceProv>)> {
     let made = strip.history().map(|h| h.faces.clone()).ok_or_else(|| failed("sew", "the strip has no history"))?;
     Ok((strip.record().clone(), made))
+}
+
+/// How many places where its edge comes back over itself a strip up to a target is asked at
+/// ([`passes_no_place_twice`]).
+const PLACES_ASKED: usize = 64;
+
+/// [`passes_no_place_twice`] for the strip of each chain of `picks`, along a fixed direction; at an
+/// angle nothing is asked.
+fn strips_pass_no_place_twice(body: &Body, record: &brep::Brep, picks: &LawChains, strips: &[Body], rule: &Ruled, limit: ExtendLimit) -> Result<()> {
+    let RuledMode::Direction(along) = rule.mode else { return Ok(()) };
+    let length = if let ExtendLimit::Distance(d) = limit { Some(d) } else { None };
+    let mut strips = strips.iter();
+    each_chain(picks, |chain| strips.next().map_or(Ok(()), |strip| passes_no_place_twice(body, record, chain, strip, along, length))).map(|_| ())
+}
+
+/// Refuses `strip`, `along` a fixed direction off `chain` (edges of `record`, `body`'s), where it
+/// crosses or covers itself above one edge: where the edge comes back, seen along the direction, to
+/// a place it passed, nearer than the strip is long there
+/// ([`solidcore_ops::ruled_strip::passes_over_itself`]). `length` is the strip's, `None` for one
+/// that ends on a target: then the strip is asked just below the place the edge comes back at,
+/// clear of the edge. Two edges' strips are [`clear_of_itself`]'s. An edge that can't be read goes
+/// to the log: it is no proof of a crossing.
+fn passes_no_place_twice(body: &Body, record: &brep::Brep, chain: &Chain, strip: &Body, along: Vec3, length: Option<f64>) -> Result<()> {
+    let tol = on_tolerance(body, strip);
+    let direction = [along.x, along.y, along.z];
+    for &e in &chain.edges {
+        let curve = crate::surface_ruled::base_curve(record, e, true)?;
+        let (long, most) = length.map_or((f64::INFINITY, PLACES_ASKED), |d| (d, 1));
+        let Some(mut places) = solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, long, tol, most) else {
+            log::warn!("surface extend: an edge could not be checked for a strip that crosses itself");
+            continue;
+        };
+        if length.is_none() && !places.is_empty() {
+            places = reached_from_below(body, strip, e, &places, tol)?;
+        }
+        if let Some([low, high]) = places.first() {
+            let at = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+            return Err(KernelError::Invalid(format!(
+                "the strip along that direction would cross or cover itself: it starts at {} and reaches its edge again at {}. Use a shorter distance or another direction",
+                at(low),
+                at(high)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Those of `places`, where edge `e` of `body` comes back over itself (the lower point first), that
+/// `strip` reaches from below: it lies just below the upper point, clear of the edge.
+fn reached_from_below(body: &Body, strip: &Body, e: usize, places: &[[[f64; 3]; 2]], tol: f64) -> Result<Vec<[[f64; 3]; 2]>> {
+    let form = body.ops_body().ok_or_else(|| failed("Angle strip", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let mut asked = Vec::new();
+    let mut below = Vec::new();
+    for place in places {
+        let Some(p) = solidcore_ops::ruled_strip::below_the_return(*place, tol) else { continue };
+        let near = ops.edge_closest_point(order, e, p).map_err(|e| failed("Angle strip", e.to_string()))?;
+        if near.is_some_and(|c| c.distance > 2.0 * tol) {
+            asked.push(*place);
+            below.push(p);
+        }
+    }
+    let faces: Vec<usize> = (0..strip.face_count()).collect();
+    let found = strip.closest_to_points(&faces, &below)?;
+    Ok(asked.into_iter().zip(found).filter(|(_, c)| c.as_ref().is_some_and(|c| c.distance <= tol)).map(|(place, _)| place).collect())
 }
 
 /// Refuses strips that meet off the edges they share ([`meets_off_shared`], [`meet`]): sewn to one
@@ -11736,6 +11803,50 @@ mod tests {
         ] {
             let e = extend_surface(&square20(), &OPPOSITE, &opts).unwrap_err();
             assert!(e.to_string().contains("belong to an Angle extension"), "{e}");
+        }
+    }
+
+    /// The sheet 0.5 wide below the edge C(t) = (t² − 1, t³ − t, t), t from −1.5 to 1.5: seen along
+    /// z the edge passes (0, 0) at t = −1 and again at t = 1, 2 higher. And a point of the edge.
+    fn below_a_loop() -> (Body, Vec3) {
+        let edge = [(1.25, -1.875, -1.5), (-1.75, 3.875, -0.5), (-1.75, -3.875, 0.5), (1.25, 1.875, 1.5)];
+        let net: Vec<Vec3> = edge.iter().flat_map(|&(x, y, z)| [Vec3::new(x, y, z - 0.5), Vec3::new(x, y, z)]).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        (crate::nurbs_sheet(&NurbsSurface::new([3, 1], knots, &net, &[1.0; 8]).unwrap()).unwrap(), Vec3::new(-1.0, 0.0, 0.0))
+    }
+
+    /// Along z off [`below_a_loop`] the strip stands on the sheet, each 1 of it twice the sheet's
+    /// 0.5. 1 long it ends below the edge's second pass: it is built, and with the sheet has three
+    /// times the sheet's area. 3 long it runs through its own edge at (0, 0, 1), and so it does up to
+    /// a level plane over the whole edge, at z = 1.6, and up to one leaning over it: refused.
+    #[test]
+    fn a_strip_along_a_direction_that_crosses_itself_is_refused() {
+        let (sheet, at) = below_a_loop();
+        let along = |limit: ExtendLimit| extend_surface(&sheet, &[at], &law_along(Vec3::Z, limit));
+        let out = along(ExtendLimit::Distance(1.0)).unwrap();
+        assert!(rel(area(&out), 3.0 * area(&sheet)) < 1e-6, "{} of {}", area(&out), area(&sheet));
+        let why = "would cross or cover itself";
+        let e = along(ExtendLimit::Distance(3.0)).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        for normal in [Vec3::Z, Vec3::new(-0.9, 0.0, 1.0)] {
+            let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-1.0, 0.0, 1.6), normal).unwrap());
+            let e = along(ExtendLimit::UpTo(&tool)).unwrap_err();
+            assert!(e.to_string().contains(why), "{normal}: {e}");
+        }
+    }
+
+    /// Whether a strip whose length is not told reaches its edge again is read on the strip: one 1
+    /// long off [`below_a_loop`] ends 1 below the upper place, one 3 long passes it.
+    #[test]
+    fn a_strip_reaches_the_place_its_edge_comes_back_to_or_ends_below_it() {
+        let (sheet, at) = below_a_loop();
+        let (_, e) = nearest_record_edge(sheet.record(), at, 1e-6).unwrap();
+        let places = [[[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]]];
+        for (distance, reached) in [(1.0, 0), (1.9, 0), (3.0, 1)] {
+            let rule =
+                Ruled { distance, mode: RuledMode::Direction(Vec3::Z), flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
+            let strip = crate::ruled_surface(&sheet, &[at], &rule).unwrap();
+            assert_eq!(reached_from_below(&sheet, &strip, e, &places, 1e-6).unwrap().len(), reached, "{distance}");
         }
     }
 

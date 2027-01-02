@@ -70,6 +70,37 @@ pub fn turns_past(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Opti
     kernel::turns_past(knots, ctrl, vec(direction))
 }
 
+/// Where a strip along `direction`, `length` long, off the edge with homogeneous control points
+/// `ctrl` on `knots` crosses or covers itself within `tol`: at most `most` pairs of points of the
+/// edge, the one the strip starts lower at first ([`kernel::passes_over_itself`]). `None` for an
+/// edge that is no positive-weight spline, a direction of no length, or a length or tolerance that
+/// is not positive.
+#[must_use]
+pub fn passes_over_itself(
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    direction: [f64; 3],
+    length: f64,
+    tol: f64,
+    most: usize,
+) -> Option<Vec<[[f64; 3]; 2]>> {
+    let found = kernel::passes_over_itself(knots, ctrl, vec(direction), length, tol, most)?;
+    Some(
+        found
+            .into_iter()
+            .map(|pair| pair.map(Vec3::to_array))
+            .collect(),
+    )
+}
+
+/// The point just below `high`, clear of it, where a strip that starts at `low` is if it reaches
+/// `high` ([`kernel::below_the_return`]): two places [`passes_over_itself`] gives. `None` where they
+/// are too near each other to tell.
+#[must_use]
+pub fn below_the_return([low, high]: [[f64; 3]; 2], tol: f64) -> Option<[f64; 3]> {
+    kernel::below_the_return([vec(low), vec(high)], tol).map(Vec3::to_array)
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded
@@ -630,6 +661,22 @@ mod tests {
         let knots = [0.0, 0.0, 1.0, 1.0];
         assert_eq!(turns_past(&knots, &line, [0.0, 1.0, 0.0]), Some(false));
         assert_eq!(turns_past(&knots, &line, x), Some(true));
+        let bent = [
+            [0.0, 0.0, 0.0, 1.0],
+            [2.0, 2.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0, 1.0],
+            [0.0, 2.0, 1.0, 1.0],
+        ];
+        let over = |length: f64| {
+            let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+            passes_over_itself(&knots, &bent, [0.0, 0.0, 1.0], length, 1e-6, 1)
+        };
+        // The first and the last of the three lines cross over (1, 1), at heights 0 and 1.
+        assert_eq!(over(0.9), Some(Vec::new()));
+        let found = over(1.1).unwrap();
+        assert_eq!(found.len(), 1);
+        let below = below_the_return(found[0], 1e-3).unwrap();
+        assert!((below[2] - 0.968).abs() < 1e-5, "{below:?}");
         assert_eq!(is_flat(&line, [0.0, 1.0, 0.0], 1e-9), Some(true));
         assert_eq!(is_flat(&line, x, 1e-9), Some(false));
         assert_eq!(
