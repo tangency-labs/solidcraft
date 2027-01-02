@@ -64,7 +64,8 @@ fn the_dialog_reads_its_position_from_the_click() {
     assert_eq!(apply_commands(&app, &d).unwrap_err(), crate::face_knots::NO_POSITION);
 
     set(&mut d, 0, "");
-    d.inputs[0].items = vec![face_sel(&app.session, Vec3::new(40.0, 0.0, 20.0)).unwrap()];
+    // The crest is on the surface but off the facets drawn for it, which `face_sel` measures to.
+    d.inputs[0].items = vec![Sel::Face { body: "Sheet".into(), index: 0, point: Vec3::new(40.0, 0.0, 20.0) }];
     assert_eq!(apply_commands(&app, &d).unwrap()[0].1["value"], json!(2.0));
     d.inputs[0].items.clear();
     assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the face to split first");
