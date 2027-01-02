@@ -905,7 +905,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   than the tolerance, as where a hole's inset ends 0.002 under the opening, it can lie on the
   surface far past the face, in a wall. It is known by its distance from the trimmed face, and
   the next of the line points that lies on the face is taken
-  (`a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed`). So is a point its own
+  (`the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed`, on the body
+  SolidCraft hands over: the part built from the kernel's own calls does not show it). So is a
+  point its own
   face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
   `solidcore-ops/src/offset/tests.rs`). One cavity is not asked at all: the one

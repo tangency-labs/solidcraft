@@ -33166,8 +33166,11 @@ impl HoledCone {
             .unwrap()
     }
 
-    /// The same part as SolidCraft's commands make it (`solid.cone`, then `solid.cylinder` along x
-    /// as a cut), which puts the seams elsewhere than [`Self::body`]:
+    /// The same part as near as the kernel's own calls come to SolidCraft's commands (`solid.cone`,
+    /// then `solid.cylinder` along x as a cut), which puts the seams elsewhere than [`Self::body`].
+    /// It is not the body SolidCraft hands over in every respect: that one shows a fault this one
+    /// does not (solidcraft#43193's stray point).
+    ///
     ///
     /// - the cone is its half section in the xz plane, the edge on the axis with it, turned once
     ///   about -z (the side of the axis the section lies on turns the axis over), not
@@ -33262,35 +33265,11 @@ impl HoledCone {
     }
 }
 
-/// solidcraft#43193: a cone with a hole across it, open at the top, whose hole's inset ends 0.002
-/// under the opening: 141.68281731893487 + 16.458210406760475 + 49.17959033995042 =
-/// 207.32061806564577, under the top at 207.32262749821172. The part is built and shelled as
-/// SolidCraft does it ([`HoledCone::app_body`], then a copy in the body's own order shelled once
-/// by the usual rules under [`Contract::Closed`]), since the fault depends on where the hole's
-/// seam lies.
-///
-/// The hole's inset in the hollow is one face round the hole, ending on the cone's inset in a
-/// closed curve on either side, each farthest out under the hole, at (-+130.0003, 0, 76.0450).
-/// The kernel's point inside a face is taken on lines of one parameter over the face's box of
-/// parameters, the first of them along the box's own edge, here the line round the hole at
-/// x = -130.0003, which only touches the face at that tip. With the seam where SolidCraft puts
-/// it (at y 53.683, z 179.451 on the inset), the tip lies part way along that line, and a
-/// stretch of the line beside it read as inside the face: the point taken, (-130.0003,
-/// -50.0810, 184.1117), lay on the inset's surface 37.48 from the face, in the cone's wall
-/// 15.55 from its outside. The look for a hollow that runs into a wall took the hollow to
-/// reach there and refused a shell that is right ("the body built is not a manifold solid").
-/// The point is now one the trimmed face holds.
-///
-/// The same part from [`make_cone`](crate::make_cone) and [`make_cylinder`]
-/// ([`HoledCone::body`]) has the hole's seam under the hole, through both tips, so the first
-/// line starts and ends on the tip: it was shelled right before, and is kept to show that the
-/// new choice of point leaves it so.
-///
-/// What is right is the sum over thin slices of the cones next to this: 15 596 920.58 left of
-/// 19 578 502.04. SolidCraft 0.76.0 and main build the part with 15 596 920.25, 2e-8 from it.
-#[test]
-fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
-    all_fixes();
+/// The cone with a hole across it, and the wall, whose hole's inset ends 0.002 under the top:
+/// 141.68281731893487 + 16.458210406760475 + 49.17959033995042 = 207.32061806564577, under the
+/// top at 207.32262749821172. Open at the top, its hollow passes over the hole's inset in a
+/// sheet that thin.
+fn cone_with_the_hole_s_inset_just_under_the_top() -> (HoledCone, f64) {
     let holed = HoledCone {
         cone: [
             198.249_583_122_757_49,
@@ -33300,14 +33279,82 @@ fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
         hole: [0.0, 141.682_817_318_934_87, 16.458_210_406_760_475],
     };
     let t = 49.179_590_339_950_42;
-    let h = holed.cone[2];
     let crest = holed.hole[1] + holed.hole[2] + t;
-    assert!(h - crest > 0.002 && h - crest < 0.0021, "{crest}");
+    let under = holed.cone[2] - crest;
+    assert!(under > 0.002 && under < 0.0021, "{crest}");
+    (holed, t)
+}
+
+/// solidcraft#43193: the body SolidCraft hands the kernel for
+/// [`cone_with_the_hole_s_inset_just_under_the_top`]
+/// (`data/issue_43193_cone_with_a_hole_under_the_opening_from_the_app.smb`: `solid.cone`, then
+/// `solid.cylinder` along x from (-792.998, 0, 141.683) as a cut; the input of the shell call
+/// that failed, as the program dumped it), shelled as that call did: a copy in the body's own
+/// order, its top open, a wall of 49.17959033995042 inward, once by the usual rules under
+/// [`Contract::Closed`].
+///
+/// The hole's inset in the hollow is one face round the hole, ending on the cone's inset in a
+/// closed curve on either side, each farthest out under the hole, at (-+130.0003, 0, 76.0450).
+/// The kernel's point inside that face came out at (-130.0003, -50.0810, 184.1117): on the
+/// inset's surface, on the line round the hole through the tip at -x, but 37.48 from the face
+/// as it is trimmed, in the cone's wall 15.55 from its outside. The look for a hollow that runs
+/// into a wall measured the hollow there, took it to reach into the wall and refused a shell
+/// that is right ("the body built is not a manifold solid"). A point is now taken only where
+/// the trimmed face holds it, so the wall is measured from a point of the hollow.
+///
+/// The body is read, not built here: the same part built from the kernel's own calls is
+/// shelled right without that rule
+/// ([`a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed`]).
+///
+/// What is right is the sum over thin slices of the cones next to this: 15 596 920.58 left of
+/// 19 578 502.04. SolidCraft 0.76.0 and main build the part with 15 596 920.25, 2e-8 from it.
+#[test]
+fn the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed() {
+    all_fixes();
+    let (holed, t) = cone_with_the_hole_s_inset_just_under_the_top();
+    let h = holed.cone[2];
+    let solid = holed.inside(0.0, 0.0, h);
+    let hollow = holed.inside(t, t, h);
+    let body = Body::from_smb(
+        include_bytes!(
+            "../../tests/data/issue_43193_cone_with_a_hole_under_the_opening_from_the_app.smb"
+        )
+        .to_vec(),
+        false,
+    )
+    .unwrap();
+    // the bottom, the top, the cone and the hole
+    assert_eq!(body.counts().unwrap()[0], 4);
+    assert!(rel(volume(&body), solid) < 1e-6, "{solid}");
+    let (b, o) = body.copy_with_order(&body.own_order()).unwrap();
+    let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+    super::shell_with_walls(&b, &o, &[top], -t, Contract::Closed, ShellRules::Usual)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(b.is_manifold_solid().unwrap());
+    let got = volume(&b);
+    assert!(rel(got, solid - hollow) < 1e-6, "{got}, hollow {hollow}");
+}
+
+/// [`cone_with_the_hole_s_inset_just_under_the_top`] built here and shelled open at the top, in
+/// two layouts of its seams: as near as the kernel's calls come to SolidCraft's commands
+/// ([`HoledCone::app_body`], shelled as SolidCraft's call does it), and from
+/// [`make_cone`](crate::make_cone) and [`make_cylinder`] ([`HoledCone::body`]), the hole's seam
+/// under the hole. Both were shelled right before a hollow face's point had to lie on its
+/// trimmed face, and pass without that rule: they do not show solidcraft#43193's fault, which
+/// [`the_apps_cone_whose_hole_s_inset_ends_just_under_the_opening_is_hollowed`] does on the
+/// body SolidCraft hands over. They hold the result of this part where it is built from the
+/// kernel's own calls: the hollow that passes over the hole's inset in a sheet 0.002 thin, to
+/// the sum over thin slices of the cones next to this.
+#[test]
+fn a_cone_whose_hole_s_wall_ends_just_under_the_opening_is_hollowed() {
+    all_fixes();
+    let (holed, t) = cone_with_the_hole_s_inset_just_under_the_top();
+    let h = holed.cone[2];
     let solid = holed.inside(0.0, 0.0, h);
     let hollow = holed.inside(t, t, h);
     let is_top = |x: &Extent3d| (x.min.z - h).abs() < 1e-6;
 
-    // as SolidCraft hands it to the kernel and asks for the shell
+    // as SolidCraft asks for the shell
     let b = holed.app_body();
     assert!(rel(volume(&b), solid) < 1e-6, "{solid}");
     let (b, o) = b.copy_with_order(&b.own_order()).unwrap();
