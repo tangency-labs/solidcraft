@@ -650,6 +650,95 @@ fn rings_and_ovals_on_curved_sheets_follow_the_faces() {
     }
 }
 
+/// A sheet turned about Z over one radian between the two profile curves `inner` and `outer`, each
+/// given from its lower end up as the curve and its reverse, with its two ends (r, z).
+type Side = ([solidcraft_kernel::profiles::ProfileCurve; 2], [[f64; 2]; 2]);
+
+fn turned_sheet(inner: &Side, outer: &Side) -> Body {
+    let p = |[r, z]: [f64; 2]| [r, 0.0, z];
+    let line = |a: [f64; 2], b: [f64; 2]| solidcraft_kernel::profiles::ProfileCurve::Line { start: p(a), end: p(b) };
+    let loop_ = [line(inner.1[0], outer.1[0]), outer.0[0].clone(), line(outer.1[1], inner.1[1]), inner.0[1].clone()];
+    solidcraft_kernel::profiles::revolve_curves(&loop_, [0.0; 3], [0.0, 0.0, 1.0], 1.0, true, None).unwrap()
+}
+
+/// The straight side from (`low`, -15) to (`high`, 15): a cylinder's or a cone's.
+fn straight(low: f64, high: f64) -> Side {
+    let (a, b) = ([low, 0.0, -15.0], [high, 0.0, 15.0]);
+    let line = |start, end| solidcraft_kernel::profiles::ProfileCurve::Line { start, end };
+    ([line(a, b), line(b, a)], [[low, -15.0], [high, 15.0]])
+}
+
+/// A ball's side of radius `r` about the origin, up to `turn` radians each side of z = 0.
+fn round(r: f64, turn: f64) -> Side {
+    let arc = |y: f64| solidcraft_kernel::profiles::ProfileCurve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, y, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: -turn,
+        end: turn,
+    };
+    let (s, c) = turn.det_sin_cos();
+    ([arc(-1.0), arc(1.0)], [[r * c, -r * s], [r * c, r * s]])
+}
+
+/// A free-form side: a cubic that swings `swing` out and in about the radius `r`.
+fn wavy(r: f64, swing: f64) -> Side {
+    let up = [[r, -15.0], [r + swing, -5.0], [r - swing, 5.0], [r, 15.0]];
+    let curve = |points: Vec<[f64; 2]>| solidcraft_kernel::profiles::ProfileCurve::Nurbs {
+        degree: 3,
+        points: points.into_iter().map(|[r, z]| [r, 0.0, z, 1.0]).collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    ([curve(up.to_vec()), curve(up.into_iter().rev().collect())], [up[0], up[3]])
+}
+
+/// W15: a dimple follows other curved sheets than the wide cylinder too: a ring's on a free-form pair, and an oval's
+/// across a ball and across a cylinder of radius 13, where the sheet bends most under it (the curved marks are then up
+/// to 5.6 % larger or smaller than the flat weld's; 1 to 2 % elsewhere). Every mark is valid, outside both sheets and
+/// where the flat weld's is: a sheet of radius 13 bends 0.6 away from flat at the end of an oval 8 long.
+#[test]
+fn a_dimple_follows_a_free_form_a_ball_and_a_tight_cylinder() {
+    let across = [-HALF[1], HALF[0], 0.0];
+    let ring = (ProjectionShape::Ring { d1: 4.0, di: 2.0 }, 4.0);
+    let oval = (ProjectionShape::Elongated { b1: 4.0, l1: 8.0, along: across }, 8.0);
+    let cases = [
+        ("free form", [wavy(50.0, 4.0), wavy(51.5, 4.0), wavy(52.5, 4.0)], ring),
+        ("ball", [round(50.0, 0.3), round(51.5, 0.3), round(52.5, 0.3)], oval),
+        ("tight cylinder", [straight(10.5, 10.5), straight(12.0, 12.0), straight(13.0, 13.0)], oval),
+    ];
+    for (what, [near, middle, far], (shape, size)) in cases {
+        let (inner, outer) = (turned_sheet(&near, &middle), turned_sheet(&middle, &far));
+        let both: &[&Body] = &[&inner, &outer];
+        let hit = outer.face_hits_by_ray(on_shell(90.0, 0.0), [-HALF[0], -HALF[1], 0.0]).unwrap()[0];
+        let p = Projection { at: hit.point, shape };
+        let dimple = Some(SpotSide::Lower);
+        let got = projection_weld_on(both, 1, hit.face, &[p], dimple).unwrap().remove(0);
+        let s = spot_site_curved(both, 1, hit.face, p.at, size).unwrap();
+        let flat = ProjectionWeld {
+            projections: vec![Projection { at: s.at, ..p }],
+            normal: s.normal,
+            thicknesses: s.sheets.iter().map(|x| x.thickness).collect(),
+            dimple,
+        };
+        let want = projection_weld(&flat).unwrap().remove(0);
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (a, b) in got.iter().zip(&want) {
+            assert_eq!((a.zone, a.side), (b.zone, b.side), "{what}");
+            let (va, vb) = (volume(&a.body), volume(&b.body));
+            assert!((va - vb).abs() <= 6e-2 * vb, "{what}, {:?} {:?}: {va} for {vb}", a.side, a.zone);
+            check(&a.body, what);
+            let [p, q]: [[f64; 3]; 2] = [&a.body, &b.body].map(|m| m.exact_bounds().unwrap().center().into());
+            let off = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt();
+            assert!(off < 1.0, "{what}, {:?} {:?}: {off} from the flat weld's mark", a.side, a.zone);
+            for sheet in both {
+                let shared = solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect);
+                assert!(shared.unwrap().is_none(), "{what}: a mark inside a sheet");
+            }
+        }
+    }
+}
+
 /// W15, his "Time one dimple first" (21 Dec): what the dimple adds to a ring and to an oval on the curved shells, each built
 /// three times, the best of them.
 #[test]
