@@ -102,7 +102,7 @@ fn section() -> bool {
 
 /// A face follows the Distance until its card has a distance of its own. 2 and 4 make 460 mm²; the
 /// Distance made 3 moves the first wall alone, 470; the card emptied, both follow it, 460, and the
-/// feature has one distance again, also when it is opened anew.
+/// window has one distance again when it is opened anew.
 #[test]
 fn a_face_is_given_a_distance_of_its_own() {
     let mut h = walls();
@@ -140,7 +140,9 @@ fn a_face_is_given_a_distance_of_its_own() {
     assert_eq!(sent(&h)["distance"], json!(["3 mm", "3 mm"]), "said for each, or the saved 4 would come back");
     ok(&mut h);
     area_is(&h, 460.0, "3 for both");
-    assert!(saved(&h).get("face_distances").is_none());
+    // (an edit that gives the list keeps it, each distance its own face's)
+    let now = saved(&h);
+    assert_eq!(now["face_distances"], json!([now["distance"], now["distance"]]));
     edit_last(&mut h);
     assert!(values(&mut h).1.is_empty(), "emptied, it stays so");
     assert_eq!(sent(&h)["distance"], "3 mm");
