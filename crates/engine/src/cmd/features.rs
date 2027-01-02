@@ -2076,6 +2076,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let lacks_rim_anchors = s.model.lacks_rim_anchors();
+    let edited_split = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::Split { .. })).cloned();
+    let picked_piece = edited_split.and_then(|old| super::split_picks::of_edited(s, &old, &kind));
     let edited_fill = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. })).cloned();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
@@ -2088,7 +2090,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.plate_face_history = plate_face_history;
         f.network_face_history = network_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
-        f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
+        f.name_kept_by = picked_piece.or_else(|| solidcraft_doc::records_kept_piece(f).then(Vec::new));
         f.participants = participants;
         f.participant_features = participant_features;
         f.touching = touching;

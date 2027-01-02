@@ -7175,8 +7175,8 @@ pub(crate) mod tests {
             let (mesh, values) = (&m.mesh, &m.values);
             let _ = writeln!(
                 s,
-                "mesh {mesh:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
-                m.color, m.face_colors, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
+                "mesh {mesh:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
+                m.color, m.face_colors, m.face_opacity, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
             );
         }
         for (kind, lines) in [("line", &scene.lines), ("grid", &scene.grid)] {

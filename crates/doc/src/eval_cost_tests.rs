@@ -11501,6 +11501,103 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
+    use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot};
+    let block = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+    let mut known = block("known", 1.0);
+    known.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+    let unknown = block("unknown", 2.0);
+    let mut a = block("A", 3.0);
+    let mut b = block("B", 4.0);
+    a.names = crate::naming::NameCell::same(&known);
+    b.names = crate::naming::NameCell::same(&unknown);
+    let state = Arc::new(ModelState { bodies: vec![a, b].into(), ..Default::default() });
+    let pinned = unknown.body.retained_bytes();
+    assert!(pinned > 0);
+    let whole = CachedEval {
+        error: None,
+        error_code: None,
+        failed_itself: false,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        refused_faces: None,
+        tries_cut: false,
+        ms: 1.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let previous = Arc::new(ModelState::default());
+    let entry = || {
+        let change = whole.with(Change::Import(ImportChange { bodies: Arc::from([]), threads: Arc::from([]), blocked: Arc::from([]) }));
+        CacheEntry {
+            key: 1,
+            feature: 2,
+            whole: whole.clone(),
+            bytes: 1,
+            kept_bytes: 1,
+            charged_from: Arc::downgrade(&previous),
+            cache_whole: true,
+            change: Some((3, change)),
+        }
+    };
+    let cache = std::sync::Mutex::new(EvalCache::with_budget(pinned));
+    let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert_eq!(kept.0.as_ref().unwrap().len(), 1);
+    assert!(cache.lock().unwrap().change(3).is_some());
+    assert!(cache.lock().unwrap().state(1).is_none());
+    // A prior refused state can take even the last available byte. Its debt follows
+    // this refusal, and is charged just once to a state measured from it.
+    assert_eq!(super::take_owed(&mut cache.lock().unwrap().owed, &Arc::downgrade(&state)), 1);
+    cache.lock().unwrap().set_budget(pinned + 1);
+    cache.lock().unwrap().owed.push((Arc::downgrade(&previous), 1));
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert!(cache.lock().unwrap().state(1).is_none());
+    assert_eq!(super::take_owed(&mut cache.lock().unwrap().owed, &Arc::downgrade(&state)), 2);
+    assert!(cache.lock().unwrap().owed.is_empty());
+    entry().put(&cache, &kept);
+    let stored = cache.lock().unwrap().state(1).unwrap().state;
+    assert_eq!(super::pinned_ancestor_bytes(&stored), pinned);
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, pinned + 1);
+    assert_eq!(stored.bodies.len(), 2);
+    assert!(!stored.bodies[0].names.retains_ancestors());
+    assert!(stored.bodies[1].names.retains_ancestors());
+    assert!(state.bodies.iter().all(|body| body.names.retains_ancestors()));
+    for (before, after) in state.bodies.iter().zip(&stored.bodies) {
+        assert_eq!(before.name, after.name);
+        assert!(before.body.same_shape(&after.body));
+    }
+    assert_eq!(crate::naming::face_names(&state.bodies[0]), crate::naming::face_names(&stored.bodies[0]));
+
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    let again = cache.lock().unwrap().state(1).unwrap().state;
+    assert!(stored.bodies.shares(0, &again.bodies, 0));
+    assert!(stored.bodies.shares(1, &again.bodies, 1));
+    // Reusing both records adds no new shapes. This entry still needs the
+    // unresolved name's source even if the earlier snapshot is evicted.
+    assert_eq!(again.added_bytes(&stored), 0);
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, pinned + 1);
+
+    // Once the second body has names, its copy no longer needs the source.
+    let names = crate::naming::face_names(&state.bodies[1]);
+    cache.lock().unwrap().set_budget(1);
+    entry().put(&cache, &kept);
+    let detached = cache.lock().unwrap().state(1).unwrap().state;
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, 1);
+    assert!(stored.bodies.shares(0, &detached.bodies, 0));
+    assert!(!stored.bodies.shares(1, &detached.bodies, 1));
+    assert!(stored.bodies[1].names.retains_ancestors());
+    assert!(!detached.bodies[1].names.retains_ancestors());
+    assert_eq!(crate::naming::face_names(&detached.bodies[1]), names);
+}
+
+#[test]
 fn merged_side_candidates_keep_only_synonymous_sides_in_face_order() {
     use crate::history_names::{FaceInfo, Names};
     let alias = FaceInfo { synonyms: vec!["other".into()], ..Default::default() };
@@ -21561,6 +21658,12 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
     (walls, read)
 }
 
+/// The walls the hole finds now, with no gap reached across, without their bodies.
+fn tapped_wall_now(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> Vec<(f64, f64, Vec3)> {
+    let all = super::TapBodies { order: (0..st.bodies.len()).collect(), cut: st.bodies.len(), own: st.bodies.len() };
+    super::parallel_tapped_wall(st, &all, entry, inward, radius, reach, 0.0).into_iter().map(|(lo, hi, p, _)| (lo, hi, p)).collect()
+}
+
 /// The walls' numbers as bits, to compare them exactly.
 fn wall_bits(walls: &[(f64, f64, Vec3)]) -> Vec<[u64; 5]> {
     walls.iter().map(|(lo, hi, p)| [lo.to_bits(), hi.to_bits(), p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect()
@@ -21595,7 +21698,7 @@ fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (mut before, mut after) = (0, 0);
     for &(c, r) in &holes {
         let (entry, inward) = (c + Vec3::Z * 10.0, -Vec3::Z);
-        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0));
+        let (walls, work) = measure(|| tapped_wall_now(&st, entry, inward, r, 10.0));
         let (old, read) = tapped_wall_before(&st, entry, inward, r, 10.0);
         assert_eq!(wall_bits(&walls), wall_bits(&old), "the hole at {c:?}");
         assert!(!walls.is_empty(), "the hole at {c:?} finds its wall");
@@ -21662,7 +21765,7 @@ fn a_tapped_wall_is_found_as_before() {
     }
     let mut found = 0;
     for (entry, inward, radius, reach) in asks {
-        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
+        let walls = tapped_wall_now(&st, entry, inward, radius, reach);
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
@@ -21698,7 +21801,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
     let mut st = (*model.state()).clone();
     let (centre, radius) = holes[0];
     let entry = centre + Vec3::Z * 10.0;
-    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0);
+    let expected = tapped_wall_now(&st, entry, -Vec3::Z, radius, 10.0);
     assert_eq!(expected.len(), 1);
     assert_eq!((expected[0].0, expected[0].1), (3.0, 10.0));
     for body in &mut st.bodies {
@@ -21715,8 +21818,31 @@ fn tapped_wall_extent_ignores_reference_triangles() {
         mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
         *body = body.clone().with_reference_mesh_for_test(mesh);
     }
-    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
+    assert_eq!(wall_bits(&tapped_wall_now(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
     assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
+}
+
+/// #40892: the pieces of a wall do not depend on the order of its faces: a face held by another,
+/// two that overlap without that, and two halves of one length are one piece from end to end.
+/// Faces that only meet, or lie apart, stay two, but for a gap shorter than the length to reach
+/// across.
+#[test]
+fn a_walls_pieces_do_not_depend_on_the_order_of_its_faces() {
+    for (a, b, across, want) in [
+        ((0.0, 6.0), (2.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 4.0), (2.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 6.0), (0.0, 6.0), 0.0, vec![(0.0, 6.0)]),
+        ((0.0, 4.0), (4.0, 6.0), 0.0, vec![(0.0, 4.0), (4.0, 6.0)]),
+        ((0.0, 2.0), (4.0, 6.0), 0.0, vec![(0.0, 2.0), (4.0, 6.0)]),
+        ((0.0, 4.0), (4.0, 6.0), 1.5, vec![(0.0, 6.0)]),
+        ((0.0, 3.0), (4.0, 6.0), 1.5, vec![(0.0, 6.0)]),
+        ((0.0, 2.0), (4.0, 6.0), 1.5, vec![(0.0, 2.0), (4.0, 6.0)]),
+    ] {
+        for faces in [vec![(a.0, a.1, 0), (b.0, b.1, 1)], vec![(b.0, b.1, 0), (a.0, a.1, 1)]] {
+            let pieces: Vec<(f64, f64)> = super::joined_walls(faces.clone(), 1e-6, across).into_iter().map(|(lo, hi, _)| (lo, hi)).collect();
+            assert_eq!(pieces, want, "{faces:?} across {across}");
+        }
+    }
 }
 
 /// #33535: a body's component is stamped when its feature is built, so results kept across a
@@ -25934,6 +26060,59 @@ fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
     let rebuilt = built(&doc);
     assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
+}
+
+/// #34820: a tapped hole's wall probe now finds a wall that is only part of a cylinder, so a saved
+/// tapped Hole and a saved Pattern of it (whose copies 0.69.0 could leave unthreaded, with a
+/// "not threaded" warning) carry a new salt. A design saved under the old fingerprints is
+/// evaluated again once and comes back without the warning; an untapped hole keeps its key.
+#[test]
+fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
+    let mut doc = tapped_plate();
+    let hole = doc.add_feature(m8_hole(tapped_spots()[0], true), None).unwrap();
+    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
+    let model = built(&doc);
+    let hole_before = model.results.len() - 2;
+    let hole_old = {
+        let vals = super::evaluation_values(&doc).0;
+        let before = &model.results[hole_before - 1];
+        super::chain_fingerprint_unsalted(
+            &doc,
+            &vals,
+            doc.feature(hole).unwrap(),
+            before.fingerprint,
+            false,
+            &ImportDigests::default(),
+            Some(&before.state),
+            &super::construction_indices(&doc),
+            &super::FeatureComponents::new(&doc),
+        )
+    };
+    let hole_now = model.result(hole).unwrap().fingerprint;
+    assert_eq!(hole_now, hole_old ^ super::exact_face_lookup_salt() ^ super::tapped_wall_probe_salt());
+    // A pattern that replays a hole carries the salt of #6307 already.
+    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model) ^ super::copy_hole_salt();
+    let pattern_now = model.result(pattern).unwrap().fingerprint;
+    assert_eq!(pattern_now, pattern_old ^ super::tapped_wall_probe_salt());
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let n = features.len();
+    features[n - 2]["fingerprint"] = serde_json::json!(format!("{:016x}", hole_old ^ super::exact_face_lookup_salt()));
+    features[n - 1]["fingerprint"] = serde_json::json!(format!("{pattern_old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "a tapped hole and its pattern saved under the old fingerprints are evaluated again");
+    let rebuilt = built(&doc);
+    assert_eq!(rebuilt.result(pattern).unwrap().fingerprint, pattern_now);
+    assert!(rebuilt.results.iter().all(|r| r.warning.is_none()), "{:?}", rebuilt.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+    assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
+
+    // An untapped hole and its pattern carry no new salt, only that of #6307.
+    let mut plain = tapped_plate();
+    let hole = plain.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
+    let pattern = plain.add_feature(pattern_along_x(hole), None).unwrap();
+    let model = built(&plain);
+    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model) ^ super::copy_hole_salt());
 }
 
 /// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,
