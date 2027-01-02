@@ -10446,3 +10446,30 @@ fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
         assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
     }
 }
+
+// #46865: two edges 0.03 degrees apart meet some 47 m away, farther than an offset on paper goes, so
+// their angle's arc can't be dragged to them: the refusal says that, not the offset's limit.
+#[test]
+fn an_angle_between_nearly_parallel_edges_says_why_it_cannot_be_placed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for points in [[[0.0, 0.0], [73.0, 0.0]], [[73.0, 0.0], [73.0, 26.0]], [[73.0, 26.0], [0.0, 26.04]], [[0.0, 26.04], [0.0, 0.0]]] {
+        run(&mut s, "sketch.line", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [30, 10]}], "distance": 5}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "position_mm": [200, 150], "scale": "1:1"}));
+    let kind = json!({"angle": {"a": {"edge": [36, 0, 5]}, "b": {"edge": [36, 26.02, 5]}}});
+    let said = "the two lines are nearly parallel";
+    for drag in ["text_to_mm", "line_through_mm"] {
+        let mut params = json!({"view": view["view"], "kind": kind});
+        params[drag] = json!([200, 200]);
+        let refused = s.execute(ADD, &params).unwrap_err().to_string();
+        assert!(refused.contains(said), "{refused}");
+    }
+    // Added without a place, then dragged.
+    let added = run(&mut s, ADD, json!({"view": view["view"], "kind": kind}));
+    let refused = s.execute(EDIT, &json!({"dimension": added["dimension"], "set": {"text_to_mm": [200, 200]}})).unwrap_err().to_string();
+    assert!(refused.contains(said), "{refused}");
+}

@@ -30,7 +30,7 @@ use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
 use solidcraft_geom::paper::line::{LineKind, Pen, Pens};
 use solidcraft_geom::paper::text::{Font, TextRun};
-use solidcraft_geom::paper::{Group, Item, ObjectKind};
+use solidcraft_geom::paper::{Group, Item, MAX_SIDE_MM, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_sketch::{DimFrame, DimLayout, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
@@ -997,6 +997,9 @@ pub(crate) enum NotDragged {
     BetweenEnds,
     /// Between a set's outermost points on its two sides: its lines stand outside what it measures.
     WithinSet,
+    /// An angle's arc round a vertex so far from its lines (nearly parallel ones) that no offset on
+    /// paper reaches them.
+    VertexTooFar,
     /// Its text's size waits for a font to fall back to, and the drag needs it.
     TextWaits,
 }
@@ -1089,6 +1092,10 @@ pub(crate) fn dragged_with(
         // Its arc is the offset's size round the vertex, its text towards its place.
         (DimensionKind::Angle { .. } | DimensionKind::Cone { .. } | DimensionKind::CentreAngle { .. }, &[a0, a1, b0, b1], _) => {
             let vertex = meet([a0, a1], [b0, b1]).ok_or(NotDragged::NoPlace)?;
+            let (Drag::Text(p) | Drag::Line(p)) = drag;
+            if p.dist(vertex) > MAX_SIDE_MM && [a0, a1, b0, b1].iter().all(|end| end.dist(vertex) > MAX_SIDE_MM) {
+                return Err(NotDragged::VertexTooFar);
+            }
             Ok(match drag {
                 Drag::Text(p) => (p.dist(vertex).copysign(offset), TextPlace::At([p.x, p.y])),
                 Drag::Line(p) => (p.dist(vertex).copysign(offset), place),
