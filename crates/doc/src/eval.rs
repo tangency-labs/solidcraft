@@ -2139,6 +2139,47 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
     }
 }
 
+/// [`kernel::fillet_each`], with a refusal as too large that names a size only where a fillet
+/// with that radius on all of `edges` builds ([`on_all_edges`]).
+fn fillet_each_sized(body: &kernel::Body, edges: &[Vec3], radii: &[f64], turn: kernel::FilletTurn) -> kernel::Result<kernel::Body> {
+    let builds = |radius: f64| {
+        let all = vec![radius; edges.len()];
+        // (checked as each size the search for a fitting radius tries is)
+        let made = || kernel::validating(kernel::Validation::EachStep, || kernel::fillet_each(body, edges, &all, turn)).0;
+        as_the_design_builds(made).map(|_| ())
+    };
+    kernel::fillet_each(body, edges, radii, turn).map_err(|e| match e {
+        kernel::KernelError::TooLarge(why) => on_all_edges(why, radii, builds),
+        e => e,
+    })
+}
+
+/// The refusal `why` of a fillet whose edges have the radii `radii`. Where they differ, the size the
+/// kernel names is an estimate it never built, and reads as if it were for the one edge the
+/// refusal names. That edge alone at it was refused again in two of three tries, all the edges at it
+/// never (solidcraft#45899). So it is built on all of them (`builds`), and the refusal says so;
+/// where it does not build there, no size is named. Radii that are all the same keep `why`: the
+/// kernel builds that size itself.
+fn on_all_edges(why: String, radii: &[f64], builds: impl FnOnce(f64) -> kernel::Result<()>) -> kernel::KernelError {
+    let largest = radii.iter().copied().fold(0.0, f64::max);
+    if radii.iter().all(|r| *r == largest) || !kernel::names_largest_fit(&why) {
+        return kernel::KernelError::TooLarge(why);
+    }
+    if EVAL_VALIDATION.get() == kernel::Validation::Off {
+        kernel::not_recordable();
+        return kernel::KernelError::TooLarge(kernel::without_fit_note(&why));
+    }
+    match kernel::named_fit(&why).filter(|radius| *radius < largest).map(builds) {
+        Some(Ok(())) => kernel::KernelError::TooLarge(format!("{why}, used on all the edges of this fillet")),
+        Some(Err(e))
+            if kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() =>
+        {
+            e
+        }
+        Some(Err(_)) | None => kernel::KernelError::TooLarge(kernel::without_fit_note(&why)),
+    }
+}
+
 /// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
 /// size the search for a fitting radius tries is ([`kernel::fillet_max_each`]). `None` where they
 /// no longer build: the fillet is then reduced as a new one is, so keeping them refuses nothing.
@@ -19067,6 +19108,31 @@ mod largest_fit_tests {
         assert_eq!(without_unusable_fit(plain, f64::INFINITY), plain);
     }
 
+    /// The size named for edges with different radii is said to be for all of them where it builds
+    /// there, and is left out where it does not; the readers of the size still find it.
+    #[test]
+    fn a_fit_for_different_radii_is_named_where_all_the_edges_build_at_it() {
+        let text = |e: kernel::KernelError| match e {
+            kernel::KernelError::TooLarge(why) => why,
+            e => panic!("{e}"),
+        };
+        let reason = "the fillet is larger than the faces beside its edges allow";
+        let refused = || Err(kernel::KernelError::Failed("the trim leaks".into()));
+        let named = text(on_all_edges(WHY.to_owned(), &[2.0, 3.0], |radius| {
+            assert_eq!(radius, 1.6);
+            Ok(())
+        }));
+        assert_eq!(named, format!("{WHY}, used on all the edges of this fillet"));
+        assert_eq!(kernel::named_fit(&named), Some(1.6));
+        assert_eq!(kernel::named_blend_fit(&named), Some(kernel::BlendFit::Radius(1.6)));
+        assert_eq!(text(on_all_edges(WHY.to_owned(), &[2.0, 3.0], |_| refused())), reason);
+        // one radius, no size named, and a size no smaller than any asked: nothing is built
+        let never = |_: f64| -> kernel::Result<()> { panic!("nothing to build") };
+        assert_eq!(text(on_all_edges(WHY.to_owned(), &[2.0, 2.0], never)), WHY);
+        assert_eq!(text(on_all_edges(reason.to_owned(), &[2.0, 3.0], never)), reason);
+        assert_eq!(text(on_all_edges(WHY.to_owned(), &[1.0, 1.6], never)), reason);
+    }
+
     #[test]
     fn a_fit_at_or_above_the_refused_radius_is_not_named() {
         let why = "the fillet is larger than the faces beside its edges allow";
@@ -25261,7 +25327,7 @@ fn blend_body(
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+        let nb = fillet_each_sized(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
@@ -41290,7 +41356,7 @@ fn replay_planned(
                                 (moved, used)
                             };
                             mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &pts, &radii, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                                .then(fillet_each_sized(&mb.body, &pts, &radii, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
                         (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
@@ -41306,7 +41372,7 @@ fn replay_planned(
                             }
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
                             mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                                .then(fillet_each_sized(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's

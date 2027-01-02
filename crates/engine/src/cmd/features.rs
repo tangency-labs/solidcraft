@@ -13715,6 +13715,29 @@ mod corner_tests {
         assert_eq!(v.to_bits(), three(Some("mitre")).1.to_bits());
     }
 
+    /// #45899: a block with an upright edge rounded, the two top edges of the corner across from it each with a radius of its
+    /// own that is too large. The size the refusal names is for both edges, and it says so: at it on
+    /// both, the fillet builds.
+    #[test]
+    fn a_refused_fillet_with_two_radii_names_a_size_for_all_its_edges() {
+        let block = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 23.954, "width": 16.959, "height": 48.786, "body_name": "B"}));
+            run(&mut s, "solid.fillet", &json!({"edges": [[23.954, 16.959, 20]], "radius": 1.904}));
+            s
+        };
+        let picks = json!([[11.977, 0, 48.786], [0, 8.4795, 48.786]]);
+        let with = |a: f64, b: f64| json!({"edges": picks, "radius": a, "edge_radii": [a, b], "tangent_chain": false});
+        let all = "used on all the edges of this fillet";
+        let refused = block().execute("solid.fillet", &with(16.958, 23.953)).unwrap_err().to_string();
+        assert!(refused.ends_with(&format!(" mm, {all}")), "{refused}");
+        let fits = solidcraft_kernel::named_fit(&refused).unwrap_or_else(|| panic!("no radius named: {refused}"));
+        let mut s = block();
+        run(&mut s, "solid.fillet", &with(fits, fits));
+        let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+    }
+
     /// `solid.fillet edge_radii: [r, ...]`: each picked edge at its own radius in one blend. On a
     /// 40 x 30 x 10 box, the two long top edges at 1 and 3 each take the spandrel (1 - π/4) r²
     /// along their 40, exactly as two single fillets do; two top edges meeting at a corner at 1
