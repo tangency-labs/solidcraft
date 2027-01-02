@@ -96,6 +96,9 @@ macro_rules! sketch_preferences {
             select_hidden_edges: bool = false, PAGE_SKETCH;
             /// Include hidden geometry and a small pointer neighbourhood in Select Other.
             select_other_hidden: bool = true, PAGE_SKETCH;
+            /// How near the pointer must be to an edge or a sketch curve to pick it, in pixels at 100%
+            /// scaling (#42042). Points reach a little further and axes a little less, in proportion.
+            selection_distance: f32 = SELECTION_DISTANCE_DEFAULT, PAGE_SKETCH, accept(SELECTION_DISTANCE);
             /// When true: Shift+click adds without removing; Primary toggles.
             /// When false (default): Shift and Primary both toggle.
             selection_shift_add_only: bool = false, PAGE_SKETCH;

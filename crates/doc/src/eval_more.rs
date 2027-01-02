@@ -305,6 +305,8 @@ pub(super) fn eval(
                 }
             }
             st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
+            // A removed joint plate's weld runs go with it.
+            st.joint_welds.retain(|w| !resolved_bodies.iter().any(|t| *t == w.plate));
             // A body kept as it was saved comes back in the next feature, and its sheet stays for it.
             let saved = rebuilt_of_saved_body(doc, f);
             st.surface_sheets.retain(|s| saved == Some(s.body.as_str()) || !resolved_bodies.iter().any(|t| *t == s.body));
@@ -2804,7 +2806,7 @@ fn convert_to_sheet(
     match keep_body {
         // Recognize: the body becomes the sheet.
         None => {
-            if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
+            if let Some(b) = st.bodies.find_mut(|b| b.name == *body) {
                 replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
             }
         }
@@ -4206,7 +4208,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     }
     // Built from the sheet, the body is at the sheet's size again.
     sk.scaled = None;
-    let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
+    let b = st.bodies.find_mut(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
     sk.mirror_join = None;
@@ -6524,7 +6526,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             if !*groove {
                 match solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside) {
                     Ok(b) => {
-                        let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        let slot = st.bodies.find_mut(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
                         *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
                         return Ok(());
                     }

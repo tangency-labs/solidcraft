@@ -400,6 +400,8 @@ that names no parameter is the number it comes to. The same two commands refuse 
 not two numbers or expressions, a `height` or `angle` that is neither (or a `height` that is not positive) and an
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
+Both commands return the text's `size`, the `width` and `height` of its outlines in mm, so a script can fit
+a label into a gap. A turned text is measured along its own lines, a text on a path along the sketch's X and Y.
 
 To share a font across labels, create a text parameter called `LabelFont` and set its value to
 an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
@@ -784,6 +786,9 @@ turns into the next, and carry on. They are the active component's planes, so in
 turned they turn with it. The status bar and a label beside the cursor name the plane.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+Near the X, Y or Z line through the last point the next point snaps onto that line, and the segment
+is held along the axis. Bring the pointer to where the line meets a face and the point lands on the
+face; move on past it and the line goes through.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

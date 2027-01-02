@@ -4762,6 +4762,70 @@ fn a_selected_edge_stays_selected_when_a_feature_renumbers_the_edges() {
     assert!(after["point"][0].as_f64().is_some_and(|x| (x - 16.0).abs() < 1e-6), "{after}");
 }
 
+/// Suppressing or reordering holes renumbers the body's faces: a selected face stays that face, and
+/// one whose hole is gone is deselected rather than meaning another hole's.
+#[test]
+fn a_selected_face_stays_selected_when_features_renumber_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    let mut holes = Vec::new();
+    for (position, diameter, depth) in [([8, 8, 10], 4, 5), ([20, 20, 10], 6, 7), ([32, 8, 10], 8, 3)] {
+        let r = run(&mut s, "solid.hole", json!({"position": position, "diameter": diameter, "depth": depth}));
+        holes.push(r["feature"].as_u64().unwrap());
+    }
+    // The floor of the middle hole, 6 mm across.
+    let faces = run(&mut s, "model.faces", json!({"body": "A"}));
+    let name = format!("F{}:bore:base", holes[1]);
+    let floor = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name.as_str()).unwrap().clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "A", "index": floor["index"], "point": floor["point"]}]}));
+    let selected = |s: &mut Session| run(s, "selection.get", json!({}))["items"].as_array().unwrap().clone();
+    for (command, params) in [
+        ("timeline.suppress", json!({"feature": holes[0]})),
+        ("timeline.suppress", json!({"feature": holes[0]})),
+        ("timeline.reorder", json!({"feature": holes[2], "before": holes[0]})),
+    ] {
+        run(&mut s, command, params);
+        let now = selected(&mut s);
+        assert_eq!(now.len(), 1, "{command}: {now:?}");
+        assert_eq!(now[0]["name"], name.as_str(), "{command}: {now:?}");
+        assert!(close(&now[0]["area_mm2"], std::f64::consts::PI * 9.0), "{command}: {now:?}");
+    }
+    // A face split in two is still picked: the piece its point is on.
+    let top = json!({"type": "face", "body": "A", "point": [35, 25, 10]});
+    run(&mut s, "select.set", json!({"items": [top]}));
+    let split = run(&mut s, "solid.split_face", json!({"body": "A", "faces": ["F1:+z"], "plane": {"origin": [27, 0, 0], "normal": [1, 0, 0]}}));
+    let now = selected(&mut s);
+    assert!(now.len() == 1 && now[0]["name"].as_str().is_some_and(|n| n.starts_with("F1:+z")), "{now:?}");
+    assert!(now[0]["area_mm2"].as_f64().is_some_and(|a| a < 400.0), "{now:?}");
+    // Split again, which rewrites the piece's name, and take that split away.
+    let again =
+        run(&mut s, "solid.split_face", json!({"body": "A", "faces": [now[0]["name"]], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}}));
+    for step in [None, Some(again["feature"].clone())] {
+        if let Some(feature) = step {
+            run(&mut s, "timeline.suppress", json!({"feature": feature}));
+        }
+        let now = selected(&mut s);
+        assert!(now.len() == 1 && now[0]["name"].as_str().is_some_and(|n| n.starts_with("F1:+z")), "{now:?}");
+    }
+    // And the whole face again without the split.
+    run(&mut s, "timeline.suppress", json!({"feature": split["feature"]}));
+    let now = selected(&mut s);
+    assert!(now.len() == 1 && now[0]["name"] == "F1:+z", "{now:?}");
+    // The selected face's hole goes: nothing is left selected.
+    let faces = run(&mut s, "model.faces", json!({"body": "A"}));
+    let floor = faces["faces"].as_array().unwrap().iter().find(|f| f["name"] == name.as_str()).unwrap().clone();
+    run(&mut s, "select.set", json!({"items": [{"type": "face", "body": "A", "index": floor["index"], "point": floor["point"]}]}));
+    run(&mut s, "timeline.suppress", json!({"feature": holes[1]}));
+    let now = selected(&mut s);
+    assert!(now.is_empty(), "{now:?}");
+    // So is an edge: the rim of the third hole, 8 mm across.
+    run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [36, 8, 10]}]}));
+    assert_eq!(selected(&mut s).len(), 1);
+    run(&mut s, "timeline.suppress", json!({"feature": holes[2]}));
+    let now = selected(&mut s);
+    assert!(now.is_empty(), "{now:?}");
+}
+
 fn close(v: &Value, want: f64) -> bool {
     v.as_f64().is_some_and(|x| (x - want).abs() < 1e-6)
 }
@@ -10100,6 +10164,27 @@ fn a_later_body_of_the_same_name_keeps_the_steps_that_name_it() {
             let low = s.model.state().body(taken).unwrap().body.exact_bounds().unwrap().min;
             assert_eq!(low.z.round() as i64, 50, "{taken}, rolled back: {rolled_back}");
         }
+    }
+}
+
+/// #43075: a later cut can store the name of the body it cuts as its own, from a script. It makes no body of that
+/// name, so it and the material follow the body the edit renames.
+#[test]
+fn a_cut_that_stores_the_name_of_its_target_follows_the_renamed_body() {
+    for (picks, names) in [(vec![0], json!({"body_name": "Pad"})), (vec![0, 40], json!({"body_names": ["Pad", "Other"]}))] {
+        let mut s = feet(&picks, json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        let slot = json!({"length": 5, "width": 30, "height": 30, "corner": [0, -5, -5], "operation": "cut", "targets": ["Foot"], "body_name": "Foot", "name": "Slot"});
+        run(&mut s, "solid.box", slot);
+        assert_eq!(s.doc.find_feature("Slot").unwrap().body_names, ["Foot"]);
+        let before = placed(&s);
+        assert_eq!(before[0], ([5, 0, 0], 3000, "Steel".to_string()), "cut");
+        let reply = edit_feet(&mut s, &picks, names.clone());
+        assert!(reply.get("note").is_none(), "{names}: {reply}");
+        assert_eq!(placed(&s), before, "{names}");
+        assert_eq!(made_of(&s)[0], ("Pad".to_string(), 5, "Steel".to_string()), "{names}");
+        assert_eq!(s.doc.find_feature("Slot").unwrap().participants, ["Pad"], "{names}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{names}");
     }
 }
 
