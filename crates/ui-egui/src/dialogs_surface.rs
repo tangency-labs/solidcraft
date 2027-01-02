@@ -1561,10 +1561,10 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     Ok((body, faces))
 }
 
-/// A face saved in a feature that edits single faces (Insert Knot, Remove Knots), on its own body:
-/// the face its saved name finds, at the saved point while that still picks it, so OK on an
-/// unchanged window sends what was saved. Only a face saved without a name is found by its point:
-/// where a named face is gone, the face at its point is another one.
+/// A face saved in a feature that edits single faces, on its own body: the face its saved name
+/// finds, at the saved point while that still picks it, so OK on an unchanged window sends what was
+/// saved. Only a face saved without a name is found by its point: where a named face is gone, the
+/// face at its point is another one.
 fn saved_single_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
     match name.filter(|n| !n.is_empty()) {
         Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
