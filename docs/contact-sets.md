@@ -100,6 +100,11 @@ just short of contact as flat parts do, and stay there when driven at each other
 whose faces take too long to search, or one closed in on after the drive has used up its checks of
 such pairs, rests where it is, short of contact: the next drive may bring it nearer.
 
+The gap of a pair decided on its solids is measured between the solids, not on their display
+triangles, so such a pair comes to rest next to its contact as well, never past it. Where two curved
+faces run side by side with very little room between them (an oval pin in its hole), the search for
+the gap can take more steps than one measure may, and the pair then rests where it is, short of contact.
+
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the command
 returns an error and restores the document. Use smaller drive increments or a smaller contact set.
 `joint.drive` with `stop_at_budget`, and every drive of a drag (`joint.reach`), stop instead at the
