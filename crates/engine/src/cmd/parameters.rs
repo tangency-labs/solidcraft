@@ -473,6 +473,14 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
     })
 }
 
+fn allow_flip_flag(cmd: &str, p: &Value) -> Result<bool> {
+    match p.get("allow_flip") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(bad(cmd, "`allow_flip` must be true or false")),
+    }
+}
+
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     // The joints and the sketches as they were before the deferred edits this one evaluates too.
@@ -485,7 +493,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let defer = s.defers_change_refresh() && !driven;
     let solved = s.solved_sketches();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved, &sketches_before, &issues_before, defer);
+        let allow_flip = allow_flip_flag(cmd, p)?;
+        return change_many(s, changes, &solved, &sketches_before, &issues_before, defer && !allow_flip, allow_flip);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
@@ -502,6 +511,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             },
         );
     }
+    let allow_flip = allow_flip_flag(cmd, p)?;
     let mut name = param_name(cmd, p)?.to_string();
     let warned = WarnedFeature::before(&s.model.results);
     let mut renamed: Option<ParamRename> = None;
@@ -598,7 +608,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         keep_lines_at_rounds(s);
     }
     let plain_value = e.is_some() && renamed.is_none() && unit.is_none() && comment.is_none() && bool_(p, "favorite").is_none();
-    if defer && plain_value && switched.is_empty() && !param_change_needs_settle(s, &[name.as_str()]) {
+    if defer && !allow_flip && plain_value && switched.is_empty() && !param_change_needs_settle(s, &[name.as_str()]) {
         let (vals, _) = s.doc.param_values();
         let text = match text_now(s, cmd, &name, &vals) {
             Err(why) if e.is_some() => return Err(why),
@@ -630,7 +640,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             },
         );
     }
-    s.finish_deferred_edits(Some(&solved))?;
+    s.finish_deferred_edits_allowing_flip(Some(&solved), allow_flip)?;
     // After a rename or a comment too: it may evaluate the edits a run left to it.
     let sketch_notes = turned_corner_notes(&sketches_before, &s.model.results);
     let live_driven = s.model.state().driven_params();
@@ -830,7 +840,9 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let offsets = !(trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty());
         let hold = Hold { points, radii: Vec::new() };
-        let mut solved = !offsets && solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation();
+        let mut solved = !offsets
+            && solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            && solidcraft_sketch::flips_from_stored(&trial, stored).is_empty();
         if offsets || (solved && !joints_doubled_back(stored, &trial).is_empty()) {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
@@ -1005,6 +1017,7 @@ fn change_many(
     sketches_before: &HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>>,
     issues_before: &crate::JointIssues,
     defer: bool,
+    allow_flip: bool,
 ) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
@@ -1038,7 +1051,7 @@ fn change_many(
         keep_dimension_start(s, name);
     }
     keep_lines_at_rounds(s);
-    if defer && switched.is_empty() && !param_change_needs_settle(s, &names) {
+    if defer && !allow_flip && switched.is_empty() && !param_change_needs_settle(s, &names) {
         let (vals, _) = s.doc.param_values();
         let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
         s.defer_param_edit();
@@ -1053,7 +1066,7 @@ fn change_many(
         };
         return reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings: Vec::new(), lost_with_copies: Vec::new() });
     }
-    s.finish_deferred_edits(Some(solved))?;
+    s.finish_deferred_edits_allowing_flip(Some(solved), allow_flip)?;
     let sketch_notes = turned_corner_notes(sketches_before, &s.model.results);
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));

@@ -229,6 +229,12 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// True to accept the solved sketch when the new dimension value flips existing constraint
+    /// orientations (which is refused by default). Genuine constraint conflicts and collapsed
+    /// geometry remain refused. Default: false. Not read for a driven dimension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub allow_flip: Option<bool>,
 }
 
 fn entities_required(schema: &mut Schema) {
@@ -284,7 +290,7 @@ impl SketchDimensionParams {
         // handler, which looks the sketch up first (see `DimensionEntities::read`).
         let sketch = typed::<SketchTarget>(o, "sketch")?;
         let tolerance = typed::<ToleranceParam>(o, "tolerance")?;
-        let (mut value, mut scale_sketch, mut scale_about_origin, mut if_redundant) = (None, None, None, None);
+        let (mut value, mut scale_sketch, mut scale_about_origin, mut if_redundant, mut allow_flip) = (None, None, None, None, None);
         // A driven dimension measures: it has no value to read, nothing to scale and nothing it
         // could be redundant with.
         if driven != Some(true) {
@@ -292,6 +298,7 @@ impl SketchDimensionParams {
             scale_sketch = flag(o, "scale_sketch", None)?;
             scale_about_origin = flag(o, "scale_about_origin", None)?;
             if_redundant = text(o, "if_redundant")?;
+            allow_flip = flag(o, "allow_flip", None)?;
         }
         Ok(SketchDimensionParams {
             entities,
@@ -310,6 +317,7 @@ impl SketchDimensionParams {
             far,
             if_redundant,
             tolerance,
+            allow_flip,
         })
     }
 }

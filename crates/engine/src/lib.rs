@@ -5452,8 +5452,14 @@ impl Session {
     /// `parameters.change` edit (or refreshes the model) and checks any deferred feature edits
     /// for errors.
     pub(crate) fn finish_deferred_edits(&mut self, value_edit: Option<&SketchValues>) -> Result<()> {
+        self.finish_deferred_edits_allowing_flip(value_edit, false)
+    }
+
+    /// [`Self::finish_deferred_edits`], optionally allowing solved sketches whose constraint
+    /// orientations flipped (`allow_flip: true`) to be adopted when settling a value edit.
+    pub(crate) fn finish_deferred_edits_allowing_flip(&mut self, value_edit: Option<&SketchValues>, allow_flip: bool) -> Result<()> {
         match value_edit {
-            Some(before) => self.settle_value_edit(before)?,
+            Some(before) => self.settle_value_edit_allowing_flip(before, allow_flip)?,
             None => self.refresh(),
         }
         if let Some(e) = self.take_deferred_edit_error() {
@@ -7190,6 +7196,12 @@ impl Session {
         self.settle_value_edit_with_joints(solved_before).map(|_| ())
     }
 
+    /// [`Self::settle_value_edit`], optionally permitting solved sketches whose constraint
+    /// orientations flipped (`allow_flip: true`) to be adopted as the new canonical orientation.
+    pub(crate) fn settle_value_edit_allowing_flip(&mut self, solved_before: &SketchValues, allow_flip: bool) -> Result<()> {
+        self.settle_value_edit_with_options(solved_before, Unsolvable::Refuse, allow_flip).map(|_| ())
+    }
+
     /// A fingerprint of what each configuration row's last rebuild left wrong (`config.table`'s
     /// `failures`, `warnings`, `sketches` and `unchecked`): it changes when they do, without the design's
     /// revision changing, as after `config.rebuild_all` (#28994). For a view that keeps the
@@ -7368,6 +7380,7 @@ impl Session {
         &self,
         solved_before: &SketchValues,
         solved_geometry: &std::collections::BTreeMap<u64, solidcraft_sketch::Sketch>,
+        allow_flip: bool,
     ) -> Result<()> {
         if solved_before.is_empty() {
             return Ok(());
@@ -7440,7 +7453,7 @@ impl Session {
             if sk.validate_periodic_splines().is_err() || own_values(&sk) == *before {
                 continue;
             }
-            if !report.keeps_orientation() {
+            if !report.keeps_orientation() && !(allow_flip && report.ok() && !report.folded.is_empty()) {
                 return Err(sketch_conflict_error(&self.doc, &f.name, before, solved_geometry.get(&f.id), &sk, &report));
             }
             if let Some(before_sketch) = solved_geometry.get(&f.id)
@@ -7513,6 +7526,17 @@ impl Session {
         solved_before: &SketchValues,
         unsolvable: Unsolvable,
     ) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        self.settle_value_edit_with_options(solved_before, unsolvable, false)
+    }
+
+    /// [`Self::settle_value_edit_as`], with `allow_flip` permitting solved sketches whose only
+    /// issue is flipped constraint orientations (`report.ok() && !report.folded.is_empty()`).
+    fn settle_value_edit_with_options(
+        &mut self,
+        solved_before: &SketchValues,
+        unsolvable: Unsolvable,
+        allow_flip: bool,
+    ) -> Result<Option<solidcraft_doc::joints::Solution>> {
         let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         let previous_copies = self.snapshot_copy_bodies();
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
@@ -7561,7 +7585,7 @@ impl Session {
         }
         if unsolvable == Unsolvable::Refuse {
             self.keep_edited_offsets_clear(solved_before)?;
-            self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
+            self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry, allow_flip)?;
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -7578,6 +7602,7 @@ impl Session {
         let keep = unsolvable == Unsolvable::Keep;
         let mut kept = std::collections::BTreeSet::new();
         let mut kept_why = Vec::new();
+        let mut accepted_flips = std::collections::BTreeSet::new();
         for r in &self.model.results {
             // A value a 3D dimension or point of this sketch cannot take (#10608) is refused like
             // one that conflicts; an error from upstream is not the edit's to refuse.
@@ -7667,20 +7692,33 @@ impl Session {
                     Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
                     Ok(_) => {}
                 }
-                let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
-                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
+                // Expression-placed points can move across a side without changing driving
+                // dimension values. Accept the flip here too when the user opted in, then fall
+                // through to the shared held-wire and collapse checks below.
+                if allow_flip && r.error.is_none() && k.report.ok() && !k.report.folded.is_empty() {
+                    accepted_flips.insert(r.id);
+                } else {
+                    let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
+                    return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
+                }
             }
             if !k.report.keeps_orientation() {
-                // A configuration is switched to anyway (#28994): the sketch keeps the shape it
-                // had, since a sketch that didn't solve is never stored as solved
-                // (`Model::edited_sketches`), and is reported as not solved.
-                if keep {
-                    continue;
+                // When the user explicitly opted into flipping constraints, accept a solve whose
+                // only issue is flipped orientations; genuine conflicts remain refused.
+                if allow_flip && k.report.ok() && !k.report.folded.is_empty() {
+                    accepted_flips.insert(r.id);
+                } else {
+                    // A configuration is switched to anyway (#28994): the sketch keeps the shape it
+                    // had, since a sketch that didn't solve is never stored as solved
+                    // (`Model::edited_sketches`), and is reported as not solved.
+                    if keep {
+                        continue;
+                    }
+                    // The solve names the constraints it gave up on, which may take in ones the
+                    // conflict does not need: the dimensions the value changed, with the constraints
+                    // they conflict with (as a refused edit names them), when that set can be found.
+                    return Err(sketch_conflict_error(&self.doc, &r.name, before, solved_geometry.get(&r.id), &k.sketch, &k.report));
                 }
-                // The solve names the constraints it gave up on, which may take in ones the
-                // conflict does not need: the dimensions the value changed, with the constraints
-                // they conflict with (as a refused edit names them), when that set can be found.
-                return Err(sketch_conflict_error(&self.doc, &r.name, before, solved_geometry.get(&r.id), &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -7707,8 +7745,8 @@ impl Session {
         }
         self.kept_sketches = kept_why;
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
-        let refreshed_before = Arc::as_ptr(&self.doc) as usize;
-        let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
+        let mut refreshed_before = Arc::as_ptr(&self.doc) as usize;
+        let adopted = self.model.edited_sketches_with_flips(&self.doc, &accepted_flips).any(|s| !kept.contains(&s.feature));
         if adopted {
             if let Ok(mut index) = self.placement_index_cache.lock() {
                 *index = None;
@@ -7716,7 +7754,16 @@ impl Session {
             self.forget_consumed_sketches();
             self.forget_hardware_holes();
             self.forget_dirty_answer();
-            self.model.adopt_solved_sketches_shared_except(&mut self.doc, &kept);
+            self.model.adopt_solved_sketches_shared_except_with_flips(&mut self.doc, &kept, &accepted_flips);
+            if !accepted_flips.is_empty() {
+                // Re-evaluate once from the newly adopted flipped positions so `report.folded`
+                // and its feature warning clear cleanly and path texts relay on the new geometry.
+                refreshed_before = Arc::as_ptr(&self.doc) as usize;
+                solved = self.refresh_with_joint_report(true);
+                if token_current {
+                    self.follow_design_token();
+                }
+            }
         }
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);

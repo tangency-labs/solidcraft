@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "dialog.dimension_constraints_flipped": "القيود المعكوسة: {constraints}",
+    "dialog.dimension_flip_constraints": "عكس القيود",
+    "dialog.dimension_revert_flip": "التراجع عن العكس"
+  },
+  "de": {
+    "dialog.dimension_constraints_flipped": "Umgekehrte Abhängigkeiten: {constraints}",
+    "dialog.dimension_flip_constraints": "Abhängigkeiten umkehren",
+    "dialog.dimension_revert_flip": "Umkehrung rückgängig machen"
+  },
+  "en": {
+    "dialog.dimension_constraints_flipped": "Flipped constraints: {constraints}",
+    "dialog.dimension_flip_constraints": "Flip constraints",
+    "dialog.dimension_revert_flip": "Revert flip"
+  },
+  "he": {
+    "dialog.dimension_constraints_flipped": "אילוצים שהתהפכו: {constraints}",
+    "dialog.dimension_flip_constraints": "היפוך אילוצים",
+    "dialog.dimension_revert_flip": "ביטול היפוך"
+  },
+  "ja": {
+    "dialog.dimension_constraints_flipped": "反転した拘束: {constraints}",
+    "dialog.dimension_flip_constraints": "拘束を反転",
+    "dialog.dimension_revert_flip": "反転を元に戻す"
+  },
+  "ko": {
+    "dialog.dimension_constraints_flipped": "반전된 구속조건: {constraints}",
+    "dialog.dimension_flip_constraints": "구속조건 반전",
+    "dialog.dimension_revert_flip": "반전 되돌리기"
+  },
+  "vi": {
+    "dialog.dimension_constraints_flipped": "Các ràng buộc đã đảo chiều: {constraints}",
+    "dialog.dimension_flip_constraints": "Đảo chiều ràng buộc",
+    "dialog.dimension_revert_flip": "Hoàn tác đảo chiều"
+  },
+  "zh": {
+    "dialog.dimension_constraints_flipped": "已翻转的约束：{constraints}",
+    "dialog.dimension_flip_constraints": "翻转约束",
+    "dialog.dimension_revert_flip": "撤销翻转"
+  }
+}

@@ -15432,11 +15432,24 @@ impl Model {
     /// solved in a shape that must not become the one the next edit continues from, such as a
     /// curve squeezed away by a configuration's values (#28994).
     pub fn adopt_solved_sketches_except(&mut self, doc: &mut Document, kept: &std::collections::BTreeSet<u64>) -> usize {
-        let solved: Vec<SolvedSketch> = self.edited_sketches(doc).filter(|s| !kept.contains(&s.feature)).cloned().collect();
+        self.adopt_solved_sketches_except_with_flips(doc, kept, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Model::adopt_solved_sketches_except`], also adopting the specific sketches in
+    /// `allow_flips` whose solve flipped constraint orientations when the user explicitly opted in.
+    pub fn adopt_solved_sketches_except_with_flips(
+        &mut self,
+        doc: &mut Document,
+        kept: &std::collections::BTreeSet<u64>,
+        allow_flips: &std::collections::BTreeSet<u64>,
+    ) -> usize {
+        let solved: Vec<SolvedSketch> = self.edited_sketches_with_flips(doc, allow_flips).filter(|s| !kept.contains(&s.feature)).cloned().collect();
         let Some(first) = solved.iter().filter_map(|s| doc.features.iter().position(|f| f.id == s.feature)).min() else { return 0 };
         // A Pattern or Mirror of features before the sketch reads its definition wherever it is
         // in the timeline: fingerprint from the first one that replays an adopted sketch.
         let adopted: Vec<u64> = solved.iter().map(|s| s.feature).collect();
+        let flipped: std::collections::BTreeSet<u64> =
+            solved.iter().filter(|s| allow_flips.contains(&s.feature) && !s.report.folded.is_empty()).map(|s| s.feature).collect();
         let first = Self::first_replaying_before(doc, first, &adopted);
         self.placement_inputs = None;
         for s in &solved {
@@ -15486,7 +15499,13 @@ impl Model {
             let vals = step_vals.as_ref().unwrap_or(&base_vals);
             prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
-                r.refingerprint(prev_fp, &mut self.import_layouts);
+                if flipped.contains(&f.id) {
+                    // Force the follow-up refresh to re-evaluate from the newly adopted flipped
+                    // positions so `report.folded` and the feature warning clear cleanly.
+                    r.fingerprint = 0;
+                } else {
+                    r.refingerprint(prev_fp, &mut self.import_layouts);
+                }
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
                     if let Some(s) = stepper.as_mut() {
                         s.advance(&mut resolved_joints, vals, f, &prev_state, &r.state);
@@ -15509,7 +15528,18 @@ impl Model {
     /// stored ([`Self::adopt_solved_sketches_except`]). The results still are the document's: a
     /// kept sketch evaluates again from what it stores to the same solve.
     pub fn adopt_solved_sketches_shared_except(&mut self, doc: &mut Arc<Document>, kept: &std::collections::BTreeSet<u64>) -> usize {
-        let adopted = self.adopt_solved_sketches_except(Arc::make_mut(doc), kept);
+        self.adopt_solved_sketches_shared_except_with_flips(doc, kept, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::adopt_solved_sketches_shared_except`], also adopting the specific sketches in
+    /// `allow_flips` whose solve flipped constraint orientations.
+    pub fn adopt_solved_sketches_shared_except_with_flips(
+        &mut self,
+        doc: &mut Arc<Document>,
+        kept: &std::collections::BTreeSet<u64>,
+        allow_flips: &std::collections::BTreeSet<u64>,
+    ) -> usize {
+        let adopted = self.adopt_solved_sketches_except_with_flips(Arc::make_mut(doc), kept, allow_flips);
         if adopted > 0 {
             self.mark_fingerprinted(doc);
         }
@@ -15521,10 +15551,24 @@ impl Model {
     /// elsewhere (a value edit upstream moved what they project: stored, the next evaluation
     /// starts where this one ended instead of walking the links there again).
     pub fn edited_sketches<'a>(&'a self, doc: &'a Document) -> impl Iterator<Item = &'a SolvedSketch> + 'a {
-        self.results.iter().filter(|r| !r.skipped && r.error.is_none()).filter_map(|r| r.state.sketch(r.id)).filter(|s| {
-            s.report.keeps_orientation()
+        static EMPTY: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        self.edited_sketches_with_flips(doc, &EMPTY)
+    }
+
+    /// [`Self::edited_sketches`], also including the specific sketches in `allow_flips` whose
+    /// orientation flipped so only user-accepted flips are stored as the new canonical orientation.
+    pub fn edited_sketches_with_flips<'a>(
+        &'a self,
+        doc: &'a Document,
+        allow_flips: &'a std::collections::BTreeSet<u64>,
+    ) -> impl Iterator<Item = &'a SolvedSketch> + 'a {
+        self.results.iter().filter(|r| !r.skipped && r.error.is_none()).filter_map(|r| r.state.sketch(r.id)).filter(move |s| {
+            let accepted_flip = allow_flips.contains(&s.feature);
+            let solved = if accepted_flip { s.report.ok() } else { s.report.keeps_orientation() };
+            solved
                 && doc.sketch(s.feature).is_ok_and(|stored| {
-                    stored.driving_values() != s.sketch.driving_values()
+                    accepted_flip
+                        || stored.driving_values() != s.sketch.driving_values()
                         || stored.patterns != s.sketch.patterns
                         || stored.groups != s.sketch.groups
                         // 3D dimensions and 3D points placed by expressions (#10608).

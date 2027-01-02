@@ -198,6 +198,9 @@ pub(super) struct Edit {
     sheet: Option<SheetText>,
     /// An explicit variable definition offered after an unknown name is refused.
     create_variable: Option<VariableOffer>,
+    /// Only after a constraint-orientation flip refusal: a non-committing toggle between
+    /// "Flip constraints" and "Revert flip".
+    flip: Option<FlipOffer>,
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
     opened: u64,
@@ -219,6 +222,22 @@ struct VariableOffer {
     name: String,
     definition: String,
     error: String,
+}
+
+/// After a constraint-orientation flip refusal: lets the user opt into flipping constraints
+/// to preview the result, or revert the flip, without completing the dimension input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FlipOffer {
+    warning: String,
+    constraints: String,
+    allowed: bool,
+}
+
+impl Edit {
+    /// Whether the user has opted into flipping constraint orientations for this edit.
+    pub(super) fn allow_flip(&self) -> bool {
+        self.flip.as_ref().is_some_and(|offer| offer.allowed)
+    }
 }
 
 /// What on a drawing's sheet the inline editor's text belongs to.
@@ -308,6 +327,11 @@ struct DimensionDraft {
     measures: DimensionOrientation,
     /// The picked circles or arcs measured to their far edge (`sketch.dimension`'s `far`).
     far: Vec<String>,
+    /// True after the user clicks "Flip constraints" to preview and accept flipped orientations.
+    allow_flip: bool,
+    /// Snapshot of `(preview, preview_doc)` taken before enabling `allow_flip`, restored when
+    /// clicking "Revert flip" or editing the expression so the flipped preview never lingers.
+    unflipped_preview: Option<(Arc<solidcraft_engine::doc::ModelState>, Arc<solidcraft_engine::doc::Document>)>,
 }
 
 impl DimensionDraft {
@@ -350,6 +374,9 @@ impl DimensionDraft {
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
         with_far(&self.far, &mut params);
+        if self.allow_flip {
+            params["allow_flip"] = json!(true);
+        }
         params
     }
     fn evaluate(&self, app: &SolveApp, expr: &str) -> Result<solidcraft_engine::Session, String> {
@@ -732,6 +759,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -779,6 +807,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -1242,6 +1271,8 @@ fn draft_of_kind(
         orientation,
         measures,
         far,
+        allow_flip: false,
+        unflipped_preview: None,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -1642,6 +1673,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -1816,6 +1848,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden,
@@ -1848,6 +1881,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             params: Default::default(),
             sheet: Some(target),
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -1926,7 +1960,7 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
 /// The value typed for a driven dimension (`freed`): it becomes driving at its measured value
 /// (`sketch.toggle_driven`), then takes the value (`parameters.change`), in one undo step. When
 /// the value is refused the design goes back to the checkpoint taken first, so it stays driven.
-fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<serde_json::Value, String> {
+fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str, allow_flip: bool) -> Result<serde_json::Value, String> {
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let result = app
@@ -1938,7 +1972,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
                 .active_sketch
                 .and_then(|sketch| app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == constraint)?.param.clone())
                 .ok_or("The dimension value is unavailable")?;
-            change_value(app, &param, typed)
+            change_value(app, &param, typed, allow_flip)
         });
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
@@ -2002,13 +2036,18 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
-    let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|first| {
+    let allow_flip = e.allow_flip();
+    let mut batch = json!({"changes": changes});
+    if allow_flip {
+        batch["allow_flip"] = json!(true);
+    }
+    let result = app.run("parameters.change", batch).map_err(|err| shown_error("parameters.change", &err)).and_then(|first| {
         let next = if unchanged {
             Ok(json!({}))
         } else if let Some(constraint) = &e.driven {
-            make_driving(app, constraint, &e.expr)
+            make_driving(app, constraint, &e.expr, allow_flip)
         } else {
-            change_value(app, &e.param, &e.expr)
+            change_value(app, &e.param, &e.expr, allow_flip)
         };
         next.map(|mut reply| {
             if let Some(notes) = first.get("sketch_notes").filter(|n| n.as_array().is_some_and(|a| !a.is_empty()))
@@ -2056,15 +2095,98 @@ fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> b
     response.clicked()
 }
 
+/// Build a [`FlipOffer`] when `error` is a constraint-orientation flip refusal.
+fn flip_offer(error: &str) -> Option<FlipOffer> {
+    let constraints = solidcraft_engine::sketch::flipped_constraints_in_refusal(error)?;
+    Some(FlipOffer { warning: error.to_string(), constraints: constraints.to_string(), allowed: false })
+}
+
+/// Keep `e.flip` synchronized with a draft's latest evaluation outcome.
+fn sync_draft_flip(e: &mut Edit) {
+    let Some(draft) = e.draft.as_ref() else { return };
+    if draft.allow_flip {
+        return;
+    }
+    e.flip = draft.error.as_deref().and_then(flip_offer);
+}
+
+/// Clear any active flip opt-in and restore the pre-flip draft preview if one was saved.
+/// Invalidates `checked_expr` so replacing an expression with identical text still re-evaluates
+/// and restores the flip warning/offer on the next frame.
+fn clear_flip(e: &mut Edit) {
+    e.flip = None;
+    if let Some(draft) = e.draft.as_mut() {
+        let was_allowed = draft.allow_flip;
+        draft.allow_flip = false;
+        if let Some((preview, preview_doc)) = draft.unflipped_preview.take() {
+            draft.preview = preview;
+            draft.preview_doc = preview_doc;
+            draft.solve = next_solve();
+            draft.checked_expr.clear();
+        } else if was_allowed {
+            draft.checked_expr.clear();
+        }
+    }
+}
+
+/// Toggle between "Flip constraints" and "Revert flip" without completing the dimension input.
+/// When enabling, saves the pre-flip preview and re-evaluates with `allow_flip: true`.
+/// When reverting, clears the flag and restores the pre-flip preview immediately.
+fn toggle_flip(app: &SolveApp, e: &mut Edit) {
+    let Some(offer) = e.flip.as_mut() else { return };
+    offer.allowed = !offer.allowed;
+    let allowed = offer.allowed;
+    if let Some(draft) = e.draft.as_mut() {
+        if allowed {
+            draft.unflipped_preview = Some((draft.preview.clone(), draft.preview_doc.clone()));
+            draft.allow_flip = true;
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+        } else {
+            draft.allow_flip = false;
+            if let Some((preview, preview_doc)) = draft.unflipped_preview.take() {
+                draft.preview = preview;
+                draft.preview_doc = preview_doc;
+                draft.solve = next_solve();
+            }
+            let expr = e.expr.clone();
+            reevaluate(app, draft, &expr);
+            sync_draft_flip(e);
+        }
+    }
+}
+
+/// Warning text for a flip offer: the refusal message before opting in, or the list of
+/// flipped constraints once "Flip constraints" has been clicked.
+fn flip_warning_text(offer: &FlipOffer) -> String {
+    if offer.allowed { tr!("dialog.dimension_constraints_flipped", constraints = &offer.constraints) } else { offer.warning.clone() }
+}
+
+/// Same non-committing flip toggle for the inline and floating window editors.
+/// Returns `(clicked, pointer_on_button)` so focus loss from pressing or clicking the button
+/// never closes or commits the dimension editor.
+fn flip_constraints_button(ui: &mut egui::Ui, offer: Option<&FlipOffer>) -> (bool, bool) {
+    let Some(offer) = offer else { return (false, false) };
+    let label = if offer.allowed { tr!("dialog.dimension_revert_flip") } else { tr!("dialog.dimension_flip_constraints") };
+    let response = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+    crate::scenario::publish_target("dim:flip_constraints", response.rect);
+    let on_button = response.hovered()
+        || ui.input(|i| {
+            (i.pointer.any_down() || i.pointer.any_released())
+                && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| response.rect.contains(*p))
+        });
+    (response.clicked(), on_button)
+}
+
 /// Set dimension parameter `param` to the expression typed for it, in the parameter's unit.
-fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_json::Value, String> {
-    let change = value_change(app, param, typed);
+fn change_value(app: &mut SolveApp, param: &str, typed: &str, allow_flip: bool) -> Result<serde_json::Value, String> {
+    let change = value_change(app, param, typed, allow_flip);
     app.run("parameters.change", change).map_err(|err| shown_error("parameters.change", &err))
 }
 
 /// The `parameters.change` that sets dimension parameter `param` to the expression typed for it,
 /// in the parameter's unit.
-fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
+fn value_change(app: &SolveApp, param: &str, typed: &str, allow_flip: bool) -> serde_json::Value {
     let kind = app
         .session
         .doc
@@ -2073,7 +2195,11 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
         .map(|(k, _)| k)
         .unwrap_or(solidcraft_engine::doc::expr::Kind::Unitless);
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
-    json!({"name": param, "expression": expression})
+    let mut change = json!({"name": param, "expression": expression});
+    if allow_flip {
+        change["allow_flip"] = json!(true);
+    }
+    change
 }
 
 /// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
@@ -3065,6 +3191,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             keep
         });
         if model {
+            window::paint(app, painter, proj);
             edit_box(app, ui.ctx());
         }
         return;
@@ -3483,6 +3610,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             params: Default::default(),
             sheet: None,
             create_variable: None,
+            flip: None,
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
@@ -3530,6 +3658,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     let after: String = edit.expr.chars().skip(end).collect();
     edit.expr = format!("{before}{name}{after}");
     edit.create_variable = None;
+    clear_flip(edit);
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
@@ -3970,6 +4099,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     e.typed |= r.changed() || completed;
                     if r.changed() || completed {
                         e.create_variable = None;
+                        clear_flip(&mut e);
                     }
                     // Solved now, so the next frame draws the sketch at the new value from its start.
                     if (r.changed() || completed)
@@ -3978,13 +4108,25 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         let expr = e.expr.clone();
                         reevaluate(app, draft, &expr);
                     }
-                    if let Some(error) =
-                        e.create_variable.as_ref().map(|offer| &offer.error).or_else(|| e.draft.as_ref().and_then(|d| d.error.as_ref()))
+                    sync_draft_flip(&mut e);
+                    let existing_err = window::existing_preview_error(app, &e);
+                    let flip_msg = e.flip.as_ref().map(flip_warning_text);
+                    if let Some(error) = e
+                        .create_variable
+                        .as_ref()
+                        .map(|offer| offer.error.as_str())
+                        .or_else(|| e.draft.as_ref().and_then(|d| d.error.as_deref()))
+                        .or(existing_err.as_deref())
+                        .or(flip_msg.as_deref())
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
                     taper_hint(ui, app, &e);
                     let mut create = create_variable_button(ui, e.create_variable.as_ref());
+                    let (flip_clicked, on_flip_button) = flip_constraints_button(ui, e.flip.as_ref());
+                    if flip_clicked {
+                        toggle_flip(app, &mut e);
+                    }
                     let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -4025,6 +4167,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                             && r.lost_focus()
                             && in_viewport
                             && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_released()))
+                        || on_flip_button
+                        || flip_clicked
                         || (lost_or_outside_press && press_on_reference)
                         || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_row))
                         // More and Automatic placement keep it open only for a click on them: a
@@ -4122,6 +4266,7 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
         e.owned = true;
         e.typed = true;
         e.create_variable = None;
+        clear_flip(e);
         if let Some(live) = e.live.as_mut() {
             live.typed = true;
         }
@@ -4129,6 +4274,7 @@ fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id)
             let expr = e.expr.clone();
             reevaluate(app, draft, &expr);
         }
+        sync_draft_flip(e);
     }
     (key, on_pad)
 }
@@ -4169,12 +4315,12 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params) {
                 with_parameters(app, &e, changes)
             } else if let Some(constraint) = &e.driven {
-                make_driving(app, constraint, &submitted)
+                make_driving(app, constraint, &submitted, e.allow_flip())
             } else {
                 // The rebuild computes off the window thread when it takes a while, as the
                 // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
-                let change = value_change(app, &e.param, &submitted);
+                let change = value_change(app, &e.param, &submitted, e.allow_flip());
                 let result = app.run_heavy_as("parameters.change", change, serial);
                 if app.heavy_waiting(serial) {
                     app.dim_waiting.push(Waiting { serial, edit: e });
@@ -4330,6 +4476,10 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
     match result {
         Err(err) => {
             e.create_variable = variable_offer(app, &e, &err);
+            e.flip = flip_offer(&err);
+            if let Some(draft) = e.draft.as_mut() {
+                draft.allow_flip = false;
+            }
             app.set_status(err, true);
             // Keep the refused expression until the person corrects or opts in.
             EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
@@ -6024,6 +6174,189 @@ mod tests {
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(!editing(), "{:?}", h.app.status);
         cancel();
+    }
+
+    /// Flipping constraints from the dimension warning modal (both inline box and floating window):
+    /// - Shows the flip refusal warning and a "Flip constraints" button.
+    /// - Clicking "Flip constraints" updates the warning to list the flipped constraints, switches
+    ///   the button to "Revert flip", previews the flipped sketch, and does NOT complete input.
+    /// - Clicking "Revert flip" clears the flag, restores the unflipped preview and warning,
+    ///   switches back to "Flip constraints", and does NOT complete input.
+    /// - Re-clicking "Flip constraints" and pressing Enter commits the flipped dimension cleanly.
+    /// Build the 2-triangle linkage sketch with 8 of its 9 dimensions set to `FLIPPING[0..8]` so
+    /// placing or editing the 9th dimension (`c-f`) to `FLIPPING[8]` flips the top triangle (d-e-f).
+    fn setup_linkage_flip(h: &mut crate::scenario::Harness, place_ninth: bool) -> Option<String> {
+        const LAYOUT: [[f64; 2]; 6] = [[0.0, 0.0], [40.0, 0.0], [18.0, 30.0], [8.0, 55.0], [52.0, 48.0], [30.0, 80.0]];
+        const PAIRS: [(usize, usize); 9] = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (0, 3), (1, 4), (2, 5)];
+        const FLIPPING: [f64; 9] = [
+            26.483003374917082,
+            90.0253808040292,
+            84.67215428223084,
+            54.580784880976275,
+            68.12871394439186,
+            30.98508537669166,
+            116.94895853350752,
+            103.75535113133466,
+            32.83103173640168,
+        ];
+        let ids = ["a", "b", "c", "d", "e", "f"];
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        for (id, at) in ids.iter().zip(LAYOUT) {
+            h.app.run("sketch.point", json!({"point": at, "id": id})).unwrap();
+        }
+        h.app.run("sketch.constraint.horizontal_vertical", json!({"points": ["a", "b"], "mode": "horizontal"})).unwrap();
+        let mut prep = serde_json::Map::new();
+        for (&(i, j), &val) in PAIRS[..8].iter().zip(&FLIPPING[..8]) {
+            let p = h.app.run("sketch.dimension", json!({"entities": [ids[i], ids[j]]})).unwrap()["param"].as_str().unwrap().to_string();
+            prep.insert(p, json!(format!("{val} mm")));
+        }
+        h.app.run("parameters.change", json!({"changes": prep})).unwrap();
+        place_ninth.then(|| h.app.run("sketch.dimension", json!({"entities": ["c", "f"]})).unwrap()["param"].as_str().unwrap().to_string())
+    }
+
+    /// Whether `sk` has flipped any constraint orientation relative to the unflipped baseline `before`,
+    /// delegated to the sketch solver's own orientation check (no geometric math in the UI crate).
+    fn sketch_flipped(sk: &solidcraft_engine::sketch::Sketch, before: &solidcraft_engine::sketch::Sketch) -> bool {
+        let mut probe = before.clone();
+        for p in &mut probe.points {
+            if let Some(i) = sk.resolve_point(&p.id) {
+                p.pos = sk.points[i].pos;
+            }
+        }
+        !solidcraft_engine::sketch::flips_from_stored(&probe, before).is_empty()
+    }
+
+    #[test]
+    fn flip_constraints_button_toggles_preview_without_completing_input() {
+        const FLIP_CF: &str = "32.83103173640168";
+        for use_window in [false, true] {
+            cancel();
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.dimension_input = if use_window { crate::prefs::DimensionInput::Window } else { crate::prefs::DimensionInput::View };
+            setup_linkage_flip(&mut h, false);
+            let before = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+            assert!(!sketch_flipped(&before, &before), "top triangle starts unflipped");
+            h.call("ui.view", json!({"view": "top"}));
+
+            // Place the 9th aligned dimension between c and f with FLIP_CF (flips top triangle d-e-f).
+            begin_dimension(&mut h.app, vec!["c".into(), "f".into()], Vec2::new(15.0, 50.0), DimensionOrientation::Aligned).unwrap();
+            h.frames(2);
+            assert!(editing(), "use_window={use_window}: {:?}", h.app.status);
+            h.step(&json!({"text": FLIP_CF})).unwrap();
+            h.frames(3);
+
+            // Refusal warning and Flip constraints button are shown; not yet allowed.
+            let offer = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone()));
+            let offer = offer.expect("flip refusal must populate FlipOffer");
+            assert!(!offer.allowed, "starts unflipped");
+            assert!(!offer.constraints.is_empty(), "names flipped constraints");
+            assert!(crate::scenario::rect_of("dim:flip_constraints").is_some(), "Flip constraints button must be published");
+
+            // Clicking "Flip constraints" previews the flip, updates warning text, and keeps editor open.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing(), "clicking Flip constraints must NOT complete dimension input (use_window={use_window})");
+            let flipped_offer = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).expect("offer stays visible");
+            assert!(flipped_offer.allowed, "flag is set after clicking Flip constraints");
+            assert!(flip_warning_text(&flipped_offer).contains(&flipped_offer.constraints));
+            let preview_flipped = EDIT
+                .with(|e| {
+                    let e = e.borrow();
+                    let d = e.as_ref()?.draft.as_ref()?;
+                    Some(sketch_flipped(&d.preview.sketch(d.sketch)?.sketch, &before))
+                })
+                .expect("flipped draft preview");
+            assert!(preview_flipped, "preview should show flipped top triangle");
+
+            // Clicking "Revert flip" clears the flag, reverts preview, and keeps editor open.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing(), "clicking Revert flip must NOT complete dimension input (use_window={use_window})");
+            let reverted = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).expect("offer stays visible after revert");
+            assert!(!reverted.allowed, "Revert flip must clear the flag");
+            let reverted_flipped = EDIT
+                .with(|e| {
+                    let e = e.borrow();
+                    let d = e.as_ref()?.draft.as_ref()?;
+                    Some(sketch_flipped(&d.preview.sketch(d.sketch)?.sketch, &before))
+                })
+                .expect("reverted draft preview");
+            assert!(!reverted_flipped, "reverted preview should restore unflipped top triangle");
+
+            // Pressing Enter while reverted is still refused and keeps the editor open.
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            assert!(editing(), "Enter while reverted must still refuse the flip");
+
+            // Re-selecting "Flip constraints" and pressing Enter commits the flipped dimension.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing(), "re-clicking Flip constraints must NOT complete input");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(!editing(), "Enter after Flip constraints must complete input: {:?}", h.app.status);
+            let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            assert!(sketch_flipped(sk, &before), "committed top triangle should be flipped");
+            cancel();
+        }
+    }
+
+    /// Editing an existing dimension that flips constraints (both inline box and floating window):
+    /// toggling "Flip constraints" / "Revert flip" never completes input, and confirming after
+    /// opting in adopts the flipped sketch cleanly.
+    #[test]
+    fn existing_dimension_flip_constraints_button_toggles_without_completing_input() {
+        const FLIP_CF: &str = "32.83103173640168";
+        for use_window in [false, true] {
+            cancel();
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.dimension_input = if use_window { crate::prefs::DimensionInput::Window } else { crate::prefs::DimensionInput::View };
+            let param = setup_linkage_flip(&mut h, true).unwrap();
+            let before = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+            h.call("ui.view", json!({"view": "top"}));
+
+            // Open the existing c-f dimension for editing and type FLIP_CF (flips top triangle d-e-f).
+            edit_param(&h.app, &param);
+            h.frames(2);
+            assert!(editing(), "use_window={use_window}");
+            h.step(&json!({"text": FLIP_CF})).unwrap();
+            h.frames(3);
+            if !use_window {
+                // Inline existing dimension refuses on Enter and re-opens with the Flip constraints button.
+                h.step(&json!({"key": "Enter"})).unwrap();
+                h.frames(3);
+                assert!(editing(), "inline flip refusal must keep editor open");
+            }
+
+            let offer = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).expect("flip offer must appear");
+            assert!(!offer.allowed);
+            assert!(crate::scenario::rect_of("dim:flip_constraints").is_some(), "Flip constraints button must be shown");
+
+            // Click "Flip constraints" -> allowed, warning names flipped constraints, editor stays open.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing(), "Flip constraints must not complete edit (use_window={use_window})");
+            let flipped = EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).unwrap();
+            assert!(flipped.allowed);
+            assert!(flip_warning_text(&flipped).contains(&flipped.constraints));
+
+            // Click "Revert flip" -> cleared, editor stays open.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing(), "Revert flip must not complete edit (use_window={use_window})");
+            assert!(!EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.flip.clone())).unwrap().allowed);
+
+            // Re-select "Flip constraints" and press Enter -> commits cleanly.
+            h.step(&json!({"click": {"handle": "dim:flip_constraints"}})).unwrap();
+            h.frames(2);
+            assert!(editing());
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(!editing(), "Enter after Flip constraints must commit: {:?}", h.app.status);
+            let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            assert!(sketch_flipped(sk, &before), "committed top triangle should be flipped");
+            cancel();
+        }
     }
 
     #[test]
