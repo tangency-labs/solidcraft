@@ -528,7 +528,7 @@ fn a_closed_wall_goes_round() {
 #[test]
 #[ignore = "prints a time"]
 fn a_hundred_curves_on_a_wall_timed() {
-    assert!(W < 1.0);
+    const { assert!(W < 1.0) };
     let wall = oval_wall([30.0, 20.0], [0.0, 25.0]);
     let from = std::time::Instant::now();
     let anchor = anchored(&wall, [30.0, 0.0, 10.0], [1.0, 0.0, 0.0]);
