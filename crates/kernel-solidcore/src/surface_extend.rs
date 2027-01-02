@@ -5846,24 +5846,31 @@ fn strips_pass_no_place_twice(body: &Body, record: &brep::Brep, picks: &LawChain
 /// a place it passed, nearer than the strip is long there
 /// ([`solidcore_ops::ruled_strip::passes_over_itself`]). `length` is the strip's, `None` for one
 /// that ends on a target: then the strip is asked just below the place the edge comes back at,
-/// clear of the edge. Two edges' strips are [`clear_of_itself`]'s. An edge that can't be read goes
-/// to the log: it is no proof of a crossing.
+/// clear of the edge. Two edges' strips are [`clear_of_itself`]'s. Refused too where the search ran
+/// out before its end and showed no such place: nothing after it asks a strip of one face. An edge
+/// that can't be read goes to the log: it is no proof of a crossing.
 fn passes_no_place_twice(body: &Body, record: &brep::Brep, chain: &Chain, strip: &Body, along: Vec3, length: Option<f64>) -> Result<()> {
     let tol = on_tolerance(body, strip);
     let direction = [along.x, along.y, along.z];
     for &e in &chain.edges {
         let curve = crate::surface_ruled::base_curve(record, e, true)?;
         let (long, most) = length.map_or((f64::INFINITY, PLACES_ASKED), |d| (d, 1));
-        let Some(mut places) = solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, long, tol, most) else {
+        let Some(found) = solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, long, tol, most) else {
             log::warn!("surface extend: an edge could not be checked for a strip that crosses itself");
             continue;
         };
+        let mut places = found.places;
         if length.is_none() && !places.is_empty() {
             places = reached_from_below(body, strip, e, &places, tol)?;
         }
         if let Some([low, high]) = places.first() {
             let instead = if length.is_some() { "a shorter distance" } else { "a nearer target" };
             return Err(over_itself("would cross or cover itself", [low, high], instead));
+        }
+        if !found.settled {
+            return Err(KernelError::Invalid(
+                "the strip along that direction could not be checked for crossing itself: seen along it, one of its edges runs back and forth too many times. Use another direction".into(),
+            ));
         }
     }
     Ok(())
@@ -5892,7 +5899,7 @@ fn cut_failed(e: KernelError, body: &Body, record: &brep::Brep, chain: &Chain, r
     let (direction, tol) = ([along.x, along.y, along.z], on_tolerance(body, body));
     let passed = chain.edges.iter().find_map(|&edge| {
         let curve = crate::surface_ruled::base_curve(record, edge, true).ok()?;
-        solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, length, tol, 1)?.into_iter().next()
+        solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, length, tol, 1)?.places.into_iter().next()
     });
     let Some([low, high]) = &passed else { return e };
     let how = format!("can't be cut at its target: {length:.6} mm long, to reach right past it, it would cross or cover itself");
@@ -12277,6 +12284,32 @@ mod tests {
             let e = along(ExtendLimit::UpTo(&tool)).unwrap_err();
             assert!(e.to_string().contains(why), "{normal}: {e}");
         }
+    }
+
+    /// An edge the search for a crossing gives up on is refused in words of its own, not built: the
+    /// square's strip, asked with a zigzag of 1,000 strokes, 15 long and 0.01 apart, in the place of
+    /// its edge. With 100 strokes the search comes to its end, and nothing is refused.
+    #[test]
+    fn an_angle_strip_whose_edge_cannot_be_checked_is_refused() {
+        let sheet = square20();
+        let (_, e) = nearest_record_edge(sheet.record(), OPPOSITE[0], 1e-6).unwrap();
+        let chain = Chain { at: vec![OPPOSITE[0]], edges: BTreeSet::from([e]) };
+        let strip = extend_surface(&sheet, &OPPOSITE[..1], &law_along(Vec3::Z, ExtendLimit::Distance(5.0))).unwrap();
+        let asked = |strokes: u32| {
+            let at = |i: u32| {
+                let (x, y) = (f64::from(i % 2) * 15.0, f64::from(i) * 0.01);
+                [0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y, 0.0]
+            };
+            let mut record = sheet.record().clone();
+            let edge = &mut record.edges[e];
+            edge.curve = brep::Curve::Polyline { points: (0..=strokes).map(at).collect() };
+            edge.nurbs = None;
+            edge.interval = [0.0, f64::from(strokes)];
+            passes_no_place_twice(&sheet, &record, &chain, &strip, Vec3::Z, Some(5.0))
+        };
+        asked(100).unwrap();
+        let e = asked(1000).unwrap_err().to_string();
+        assert!(e.contains("could not be checked for crossing itself"), "{e}");
     }
 
     /// Whether a strip whose length is not told reaches its edge again is read on the strip: one 1

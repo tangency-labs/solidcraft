@@ -70,6 +70,15 @@ pub fn turns_past(knots: &[f64], ctrl: &[[f64; 4]], direction: [f64; 3]) -> Opti
     kernel::turns_past(knots, ctrl, vec(direction))
 }
 
+/// What [`passes_over_itself`] found ([`kernel::Passes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passes {
+    /// Two points of the edge for each place, the one the strip starts lower at first.
+    pub places: Vec<[[f64; 3]; 2]>,
+    /// Whether the search came to its end. Where not, there may be more places than these.
+    pub settled: bool,
+}
+
 /// Where a strip along `direction`, `length` long, off the edge with homogeneous control points
 /// `ctrl` on `knots` crosses or covers itself within `tol`: at most `most` pairs of points of the
 /// edge, the one the strip starts lower at first ([`kernel::passes_over_itself`]). `None` for an
@@ -83,14 +92,13 @@ pub fn passes_over_itself(
     length: f64,
     tol: f64,
     most: usize,
-) -> Option<Vec<[[f64; 3]; 2]>> {
+) -> Option<Passes> {
     let found = kernel::passes_over_itself(knots, ctrl, vec(direction), length, tol, most)?;
-    Some(
-        found
-            .into_iter()
-            .map(|pair| pair.map(Vec3::to_array))
-            .collect(),
-    )
+    let places = found.places.into_iter();
+    Some(Passes {
+        places: places.map(|pair| pair.map(Vec3::to_array)).collect(),
+        settled: found.settled,
+    })
 }
 
 /// The point just below `high`, clear of it, where a strip that starts at `low` is if it reaches
@@ -669,7 +677,8 @@ mod tests {
         ];
         let over = |length: f64| {
             let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
-            passes_over_itself(&knots, &bent, [0.0, 0.0, 1.0], length, 1e-6, 1)
+            let found = passes_over_itself(&knots, &bent, [0.0, 0.0, 1.0], length, 1e-6, 1);
+            found.filter(|f| f.settled).map(|f| f.places)
         };
         // The first and the last of the three lines cross over (1, 1), at heights 0 and 1.
         assert_eq!(over(0.9), Some(Vec::new()));

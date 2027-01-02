@@ -13967,8 +13967,9 @@ mod tests {
     /// is refused and stays, and with the angle given as null it goes straight up, 5 high. The other
     /// way round is the same. Both at once are refused on either. A design that holds both already
     /// goes by its angle and is edited as before: 10 long it is 10 sin 30° = 5 high, at 60° then
-    /// 10 sin 60° = 8.660, and only another direction beside that angle is refused. Each strip is
-    /// 10 wide, so the sheet is 100 + 10 times its length.
+    /// 10 sin 60° = 8.660, and only another direction beside that angle is refused: the saved one
+    /// sent along is no change, in whole numbers either. Each strip is 10 wide, so the sheet is
+    /// 100 + 10 times its length.
     #[test]
     fn editing_an_angle_strip_takes_an_angle_or_a_direction_not_both() {
         let up = json!([0, 0, 1]);
@@ -14009,7 +14010,7 @@ mod tests {
             k => panic!("{k:?}"),
         }
         let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
-        edit(&mut s, json!({"distance": 10}));
+        edit(&mut s, json!({"distance": 10, "direction": [0, 0, 1]}));
         is(&s, 10.0, 5.0);
         edit(&mut s, json!({"angle": "60 deg", "direction": [0.0, 0.0, 1.0]}));
         is(&s, 10.0, 10.0 * 60f64.to_radians().det_sin());
