@@ -3742,22 +3742,6 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     {
         crate::context_menu::toggle_for(app, rect, rect.left_bottom(), Target::Units);
     }
-    // one standard for every weld of the design (W42)
-    if solidcraft_engine::find_command("weld.standard").is_some() {
-        let label = tr!("ui.weld.standard");
-        let r = node_row(
-            rows,
-            Spec { key: "weld_standard", ..Default::default() },
-            Row { depth: depth + 1, icon: "settings", label, ..Default::default() },
-        );
-        if let Some(p) = r.secondary {
-            crate::context_menu::open_for(app, p, Target::WeldStandard);
-        } else if r.clicked
-            && let Some(rect) = r.rect
-        {
-            crate::context_menu::toggle_for(app, rect, rect.left_bottom(), Target::WeldStandard);
-        }
-    }
     let prec = format!(
         "Precision: {} {}, {}°",
         crate::prefs::show_mm_bare(app, 0.0),
@@ -3808,6 +3792,15 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
+        }
+    }
+    let row =
+        Row { depth: depth + 1, icon: "settings", label: tr!("cmd.document_standards"), tip: Some(tr!("ui.standards.tip")), ..Default::default() };
+    if node_row(rows, Spec { key: "standards", ..Default::default() }, row).clicked {
+        if app.standards_window.is_some() {
+            app.standards_window = None;
+        } else {
+            app.start("document.standards");
         }
     }
 }

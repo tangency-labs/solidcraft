@@ -599,6 +599,7 @@ mod socket_reach;
 mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
+mod standards;
 pub mod state;
 pub(crate) mod step_material;
 mod surface;
@@ -1260,6 +1261,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(board_import::COMMANDS.iter());
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
+    v.extend(standards::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
     v.extend(component_select::COMMANDS.iter());
