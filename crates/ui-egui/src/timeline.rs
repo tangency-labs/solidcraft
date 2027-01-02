@@ -5517,6 +5517,52 @@ mod tests {
         assert_eq!(h.app.session.doc.marker, None, "one Undo puts the marker back where the drag began");
     }
 
+    /// So it is when each roll is computed beside the window and taken from there finished, and a
+    /// roll after the drag is a step of its own.
+    #[test]
+    fn a_marker_drag_taken_finished_from_the_worker_is_one_undo_step() {
+        let (mut h, marker, second, first) = marker_drag_rig();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let labels = |h: &Harness| h.app.session.undo.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+        let before = labels(&h);
+        let land = |h: &mut Harness, at: Option<usize>| {
+            for _ in 0..500 {
+                if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                h.frames(1);
+            }
+            assert!(h.app.deferred.is_none() && h.app.deferred_queue.is_empty());
+            assert_eq!(h.app.session.doc.marker, at);
+        };
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        solidcraft_engine::doc::progress::watch(window.clone(), || {
+            h.frame_with(vec![egui::Event::PointerMoved(marker), button(true, marker)]);
+            for (to, at) in [(second, 1), (first, 0), (second, 1)] {
+                h.frame_with(vec![egui::Event::PointerMoved(to)]);
+                h.frame_with(vec![egui::Event::PointerMoved(to)]);
+                land(&mut h, Some(at));
+            }
+            h.frame_with(vec![egui::Event::PointerMoved(first), button(false, first)]);
+            land(&mut h, Some(0));
+        });
+        assert_eq!(window.features(), (0, 0), "the window took each roll finished");
+        h.frames(4);
+        let drag = [before.as_slice(), &["Roll History Marker".to_string()]].concat();
+        assert_eq!(labels(&h), drag, "the drag is one step");
+
+        h.app.run_heavy("timeline.roll_to", json!({"position": 1})).unwrap();
+        land(&mut h, Some(1));
+        assert_eq!(h.app.session.undo.len(), drag.len() + 1, "the next roll is its own");
+        for at in [Some(0), None] {
+            h.app.undo_or_redo("edit.undo");
+            land(&mut h, at);
+        }
+        assert_eq!(labels(&h), before);
+    }
+
     /// Three boxes in the History bar: the window, the marker, and the places before the second
     /// and the first feature.
     fn marker_drag_rig() -> (Harness, egui::Pos2, egui::Pos2, egui::Pos2) {
