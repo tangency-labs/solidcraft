@@ -691,6 +691,52 @@ fn a_motion_link_offset_follows_its_parameter() {
     assert_eq!(listed_offset(&mut old), (20.0, Value::Null));
 }
 
+/// In an inch design with `w` at 0.2 in, a link offset of `1 - w` is 0.8 in (20.32 mm), so the
+/// follower stands at 25.32 mm with the driver at 5 mm. A design saved when the offset read in
+/// millimetres (-4.08 mm) holds the follower at 0.92 mm: opening it moves the follower to 25.32
+/// mm and names it.
+#[test]
+fn an_inch_design_with_a_link_offset_beside_a_parameter_names_the_follower_it_moves_on_open() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for (part, joint) in [("Driver", "DriverSlide"), ("Follower", "FollowerSlide")] {
+        run(&mut s, "component.create", json!({"name": part, "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(
+            &mut s,
+            "joint.as_built",
+            json!({"type": "slider", "name": joint, "a": "Base", "b": part, "at": {"occurrence": "Base", "point": [0, 0, 0], "z": [1, 0, 0]}}),
+        );
+    }
+    run(&mut s, "joint.motion_link", json!({"a": "DriverSlide", "b": "FollowerSlide", "ratio": 1, "offset": "1 - w"}));
+    run(&mut s, "joint.drive", json!({"joint": "DriverSlide", "value": 5}));
+    assert!(close_to(shown(&mut s, "FollowerSlide"), 25.32), "{}", shown(&mut s, "FollowerSlide"));
+    let follower = s.doc.occurrences.iter().find(|o| o.name.starts_with("Follower")).map(|o| (o.id, o.name.clone())).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |doc: &solidcraft_doc::Document, file: &str| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, solidcraft_io::write_design_container(doc).unwrap()).unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap(), "reuse_import": false}));
+        let said = reply["warnings"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        (opened, said)
+    };
+    let (_, said) = open(&s.doc, "now.sc");
+    assert!(!said.contains("placed elsewhere"), "{said}");
+    // As saved before: the offset at -4.08 mm, the follower 24.4 mm back along x, at 0.92 mm.
+    let mut before = (*s.doc).clone();
+    before.assembly.links[0].offset = -4.08;
+    let slide = before.assembly.joints.iter_mut().find(|j| j.name == "FollowerSlide").unwrap();
+    slide.values[0] = 0.92;
+    before.occurrences.iter_mut().find(|o| o.id == follower.0).unwrap().transform[3][0] -= 24.4;
+    let (mut opened, said) = open(&before, "before.sc");
+    assert!(said.contains(&format!("{} is placed elsewhere than where the design was saved", follower.1)), "{said}");
+    assert!(close_to(shown(&mut opened, "FollowerSlide"), 25.32), "{}", shown(&mut opened, "FollowerSlide"));
+}
+
 /// Renaming the parameter a motion link's offset follows carries into the link, which then
 /// follows the new name, and deleting it is refused as in use (#34095).
 #[test]

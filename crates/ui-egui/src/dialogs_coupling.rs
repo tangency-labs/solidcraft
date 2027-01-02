@@ -114,7 +114,7 @@ fn picked_radius(s: &Session, inputs: &[SelInput], i: usize) -> Option<f64> {
 /// Size `i` in mm: the picked face's radius, or the typed one.
 fn size(s: &Session, f: &CouplingForm, inputs: &[SelInput], i: usize) -> Option<f64> {
     picked_radius(s, inputs, i)
-        .or_else(|| crate::length_input::eval(&s.doc, f.sizes.get(i)?, ValueKind::Length).ok())
+        .or_else(|| crate::length_input::eval_joint(&s.doc, f.sizes.get(i)?, ValueKind::Length).ok())
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 

@@ -3166,6 +3166,7 @@ fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &s
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
+    linked.extend(super::joints::moving_after_open(&opened.doc, &opened.model.state()));
     // Which steps the file's model says enough of is asked of that model also where it is compared
     // beside the window, or was before this build kept its own.
     if !opened.doc.unsure_picks.is_empty() {
