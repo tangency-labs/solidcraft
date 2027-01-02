@@ -60,6 +60,95 @@ impl FlatLoop {
             v_axis: arr(n.cross(u)),
         })
     }
+
+    /// Where the loop crosses itself, `drawn` being the loop as a polygon ([`draw`] of each of its
+    /// curves, in order); `None` where it doesn't. A loop that only touches itself, or comes no
+    /// farther past itself than its tolerance or the polygon's own error, is not one that crosses.
+    /// Of several places, one is given.
+    ///
+    /// A crossing within that distance of a corner of both stretches is not seen: this tells a loop
+    /// that crosses itself, and does not prove that one doesn't.
+    #[must_use]
+    pub fn crossing(&self, drawn: &[Vec3]) -> Option<Vec3> {
+        let (u, v) = self.axes()?;
+        let flat = |p: &Vec3| [(*p - self.mean).dot(u), (*p - self.mean).dot(v)];
+        let size = drawn
+            .iter()
+            .fold(0.0_f64, |r, p| r.max((*p - self.mean).len()))
+            * 2.0;
+        // Each of two stretches is drawn within 10⁻⁵ of its own size.
+        let slack = self.tol.max(size * 2e-5);
+        let corners = straightened(drawn.iter().map(flat).collect(), size * 1e-9);
+        let mut sides: Vec<Side> = Polygon { corners }.sides().collect();
+        // Two sides cross only where their spans along u overlap: in order of their lowest u, each
+        // against those still open there.
+        let span = |s: &Side, k: usize| (s.0[k].min(s.1[k]), s.0[k].max(s.1[k]));
+        sides.sort_by(|a, b| span(a, 0).0.total_cmp(&span(b, 0).0));
+        let mut open: Vec<Side> = Vec::new();
+        for side in sides {
+            let (from, (low, high)) = (span(&side, 0).0, span(&side, 1));
+            open.retain(|o| span(o, 0).1 >= from);
+            let met = open.iter().find_map(|o| {
+                let (l, h) = span(o, 1);
+                (l <= high && low <= h).then(|| sides_cross(o, &side, slack))?
+            });
+            if let Some([x, y]) = met {
+                return Some(self.mean + u * x + v * y);
+            }
+            open.push(side);
+        }
+        None
+    }
+
+    /// Two directions square to each other in the loop's plane.
+    fn axes(&self) -> Option<(Vec3, Vec3)> {
+        let n = self.normal;
+        let across = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let u = across.cross(n).normalized()?;
+        Some((u, n.cross(u)))
+    }
+}
+
+/// A polygon's side, from one corner to the next.
+type Side = ([f64; 2], [f64; 2]);
+
+/// Where the sides `s` and `t` cross, each with its ends farther than `slack` on either side of the
+/// other.
+fn sides_cross(s: &Side, t: &Side, slack: f64) -> Option<[f64; 2]> {
+    let off = |(a, z): &Side, p: [f64; 2]| {
+        let (dx, dy) = (z[0] - a[0], z[1] - a[1]);
+        (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / (dx * dx + dy * dy).sqrt()
+    };
+    let parted = |a: f64, z: f64| a.min(z) < -slack && a.max(z) > slack;
+    let (a, z) = (off(s, t.0), off(s, t.1));
+    if !parted(a, z) || !parted(off(t, s.0), off(t, s.1)) {
+        return None;
+    }
+    let k = a / (a - z);
+    Some([
+        t.0[0] + (t.1[0] - t.0[0]) * k,
+        t.0[1] + (t.1[1] - t.0[1]) * k,
+    ])
+}
+
+/// The closed polygon `corners` without those that lie on the line between the corner kept before
+/// them and the next, within `near`: a line drawn in pieces is one side.
+fn straightened(corners: Vec<[f64; 2]>, near: f64) -> Vec<[f64; 2]> {
+    let mut kept: Vec<[f64; 2]> = Vec::with_capacity(corners.len());
+    for (k, &p) in corners.iter().enumerate() {
+        let next = corners.get(k + 1).or(corners.first());
+        if let (Some(a), Some(z)) = (kept.last(), next) {
+            let (dx, dy) = (z[0] - a[0], z[1] - a[1]);
+            let (x, y) = (p[0] - a[0], p[1] - a[1]);
+            let (length, along) = ((dx * dx + dy * dy).sqrt(), x * dx + y * dy);
+            if (dx * y - dy * x).abs() <= near * length && along >= 0.0 && along <= length * length
+            {
+                continue;
+            }
+        }
+        kept.push(p);
+    }
+    kept
 }
 
 /// A flat loop with what tells which loops lie in it.
@@ -116,7 +205,7 @@ struct Polygon {
 }
 
 impl Polygon {
-    fn sides(&self) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    fn sides(&self) -> impl Iterator<Item = Side> + '_ {
         let next = self.corners.iter().cycle().skip(1);
         self.corners.iter().zip(next).map(|(a, z)| (*a, *z))
     }
@@ -263,12 +352,9 @@ pub fn holed_outlines(loops: &[LoopOutline<'_>]) -> Vec<HoledOutline> {
 /// Whether the polygon `inner` lies inside `outer`, neither crossing the other, both in the plane
 /// of `flat`.
 fn encloses(flat: &FlatLoop, outer: &[Vec3], inner: &[Vec3]) -> bool {
-    let n = flat.normal;
-    let across = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-    let Some(u) = across.cross(n).normalized() else {
+    let Some((u, v)) = flat.axes() else {
         return false;
     };
-    let v = n.cross(u);
     let polygon = |points: &[Vec3]| Polygon {
         corners: points
             .iter()
@@ -384,6 +470,92 @@ mod tests {
             y_axis: [0.0, 1.0, 0.0],
         };
         (Curve::Circle { frame, radius: r }, at)
+    }
+
+    /// Where the loop of lines through `corners`, on a plane leaning in space, crosses itself, in the
+    /// corners' own coordinates: each line drawn in sixteen pieces, as [`draw`] does.
+    fn crossing_of(corners: &[[f64; 2]], tol: f64) -> Option<[f64; 2]> {
+        let (u, v) = (Vec3::new(0.6, 0.0, 0.8), Vec3::new(0.0, 1.0, 0.0));
+        let origin = Vec3::new(3.0, -7.0, 11.0);
+        let place = |p: [f64; 2]| origin + u * p[0] + v * p[1];
+        let ends = corners.iter().zip(corners.iter().cycle().skip(1));
+        let drawn: Vec<Vec3> = ends
+            .flat_map(|(&a, &z)| draw(&mut |t| Some(place(a) + (place(z) - place(a)) * t)).unwrap())
+            .collect();
+        let mut closed: Vec<[f64; 3]> = corners
+            .iter()
+            .map(|&c| place(c))
+            .map(|p| [p.x, p.y, p.z])
+            .collect();
+        closed.push(closed[0]);
+        let curve = Curve::Polyline { points: closed };
+        let flat = FlatLoop::through(drawn.clone(), &[&curve], tol).unwrap();
+        let at = flat.crossing(&drawn)? - origin;
+        Some([at.dot(u), at.dot(v)])
+    }
+
+    /// A loop that crosses itself is told, with the place, wherever its sides' pieces end; one that
+    /// only comes near itself or touches itself is not.
+    #[test]
+    fn a_loop_that_crosses_itself_is_told_from_one_that_touches_itself() {
+        let notch = |tip: f64| {
+            crossing_of(
+                &[
+                    [0.0, 0.0],
+                    [40.0, 0.0],
+                    [40.0, 30.0],
+                    [20.0, tip],
+                    [0.0, 30.0],
+                ],
+                1e-6,
+            )
+        };
+        let near = |at: Option<[f64; 2]>, xs: &[f64], y: f64| {
+            let [x, z] = at.expect("it crosses itself");
+            assert!(
+                (z - y).abs() < 1e-9 && xs.iter().any(|w| (x - w).abs() < 1e-9),
+                "[{x}, {z}]"
+            );
+        };
+        near(notch(-10.0), &[15.0, 25.0], 0.0);
+        // The notch's side falls 30.1 over 20: its tip is 0.1 past the far side.
+        near(notch(-0.1), &[20.0 - 2.0 / 30.1, 20.0 + 2.0 / 30.1], 0.0);
+        near(
+            crossing_of(&[[0.0, 0.0], [40.0, 0.0], [10.0, 30.0], [30.0, 30.0]], 1e-6),
+            &[20.0],
+            20.0,
+        );
+        for tip in [5.0, 0.1, 0.0, -1e-7] {
+            assert_eq!(notch(tip), None, "the notch's tip at {tip}");
+        }
+    }
+
+    /// Curved stretches too: an arc and a wave over it that cross at the middle of both, and the wave
+    /// lifted clear of the arc.
+    #[test]
+    fn curves_that_cross_are_told() {
+        let half = std::f64::consts::PI;
+        let told = |lift: f64| {
+            // Out along y = 1.5 sin x and back along y = lift sin x + sin 2x from x = pi to 0.
+            let out = |t: f64| Some(Vec3::new(half * t, 1.5 * det::sin(half * t), 0.0));
+            let back = |t: f64| {
+                let x = half * (1.0 - t);
+                Some(Vec3::new(x, lift * det::sin(x) + det::sin(2.0 * x), 0.0))
+            };
+            let uneven = |t: f64| t * (1.0 + 0.07 * (1.0 - t));
+            let mut drawn = draw(&mut |t| out(uneven(t))).unwrap();
+            drawn.extend(draw(&mut |t| back(uneven(t))).unwrap());
+            let mut closed: Vec<[f64; 3]> = drawn.iter().map(|p| [p.x, p.y, p.z]).collect();
+            closed.push(closed[0]);
+            let curve = Curve::Polyline { points: closed };
+            FlatLoop::through(drawn.clone(), &[&curve], 1e-6)
+                .unwrap()
+                .crossing(&drawn)
+        };
+        // 1.5 sin x = lift sin x + 2 sin x cos x at cos x = (1.5 - lift) / 2.
+        let at = told(1.0).expect("they cross");
+        assert!((at.x - det::acos(0.25)).abs() < 1e-3, "{at:?}");
+        assert!(told(4.0).is_none(), "clear of each other");
     }
 
     /// The rims of a tube whose wall is a 10⁻⁴ of its radius, the inner one's seam turned.
