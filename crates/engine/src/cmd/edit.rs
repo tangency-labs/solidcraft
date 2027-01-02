@@ -3975,6 +3975,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
     }
+    if !sets_path(set, "extent.to_next_guessed_ends") {
+        keep_to_next_end_names(&f, &mut nf);
+    }
     if !sets_path(set, "extent.to_guessed_end") {
         keep_to_guessed_end(&f, &mut nf);
     }
@@ -6478,6 +6481,15 @@ fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) 
     }
 }
 
+/// Keep the names an older design's extrude To Next gave its end through edits that leave it To
+/// Next: the features after it hold them.
+fn keep_to_next_end_names(before: &Feature, after: &mut Feature) {
+    let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
+    if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
+        extent.to_next_guessed_ends = was.to_next_guessed_ends && extent.to_next;
+    }
+}
+
 /// Keep an older design's To Object without a name for its end through edits that leave it To Object:
 /// the features after it hold the names that gave the body's faces.
 fn keep_to_guessed_end(before: &Feature, after: &mut Feature) {
@@ -8426,6 +8438,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
+    keep_to_next_end_names(&old, &mut new);
     keep_to_guessed_end(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     solidcraft_doc::keep_ruled_chain_side(&s.doc, &s.model.state_before(old.id), &old, &mut new);

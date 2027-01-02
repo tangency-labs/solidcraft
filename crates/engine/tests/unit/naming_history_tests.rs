@@ -2622,6 +2622,74 @@ fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
     }
 }
 
+/// An extrude To Next keeps the history of every face of its result while another component stands
+/// moved (#37227): each face is named exactly, and a flat one takes an attached sketch. A boss
+/// joined down onto the base beside a moved rod it never meets: 40 x 20 x 10 (8000) and 20 x 10
+/// from z = 30 to z = 10 (4000). A post from z = 30 up to a moved lid's underside at z = 50: 4000.
+#[test]
+fn an_extrude_to_next_keeps_its_face_history_beside_a_moved_component() {
+    let scene = |other: (&str, Value)| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+        run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+        run(&mut s, other.0, other.1);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 50, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [30, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let check = |s: &mut Session, body: &str, faces: usize, volume: f64, at: [f64; 3]| {
+        let measured = volume_of(s, body);
+        assert!((measured - volume).abs() < 1e-6, "{body}: {measured}");
+        let named = names(s, body);
+        assert_eq!(named.len(), faces, "{named:?}");
+        assert!(named.iter().all(|(_, exact)| *exact), "{body}: {named:?}");
+        let made = run(s, "sketch.create", json!({"plane": {"face": at}, "name": "On"}));
+        assert_eq!(made["attachment"], "exact_face", "{body}: {made}");
+    };
+    let mut s = scene(("solid.cylinder", json!({"base": [100, 0, 0], "height": 60, "diameter": 6, "body_name": "Rod"})));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "direction": "negative", "operation": "join", "to_next": true}));
+    check(&mut s, "Base", 11, 12_000.0, [2.0, 2.0, 10.0]);
+    let mut s = scene(("solid.box", json!({"length": 30, "width": 30, "height": 5, "corner": [5, -50, 50], "body_name": "Lid"})));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"}));
+    check(&mut s, "Post", 6, 4000.0, [10.0, 10.0, 40.0]);
+}
+
+/// `extrude-to-next-moved-ball-offset-0.69.2.sc`, saved by the SolidCraft 0.69.2 release: a new
+/// 20 x 10 post goes up To Next from z = 30 to a ball of radius 30 about z = 80, in a component
+/// moved 50 mm, and its curved end is pushed 1 mm. That release guessed the names of the post's
+/// faces, so the push holds a guessed name. The design opens with the post named as it was
+/// (`format/pending/to-next-end-names.rs`), and the push finds its face when everything rebuilds.
+#[test]
+fn a_face_offset_on_an_extrude_to_next_saved_by_0_69_2_still_finds_its_curved_end() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-to-next-moved-ball-offset-0.69.2.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let check = |s: &Session, want: f64, when: &str| {
+        assert_eq!(error(s, "Push"), None, "{when}");
+        let v = volume_of(s, "Post");
+        assert!((v - want).abs() < 1e-5, "{when}: {v}, want {want}");
+        let up = id(s, "Up");
+        let named = names(s, "Post");
+        assert!(named.iter().any(|(n, exact)| !exact && n.starts_with(&format!("F{up}:"))), "{when}: {named:?}");
+    };
+    // What 0.69.2 measured.
+    let saved = 4346.561063566277;
+    check(&s, saved, "opened");
+    // The ball 1 mm higher makes the post 1 mm longer, 200 mm³. The push may ask to check its
+    // face, found by a guessed name, as it did in 0.69.2.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 0, 1]}));
+    check(&s, saved + 200.0, "ball moved up");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other", "translate": [0, 0, -1]}));
+    check(&s, saved, "ball moved back");
+    let up = id(&s, "Up");
+    let params = json!({"sketch": "S", "operation": "new", "to_next": true, "body_name": "Post"});
+    run(&mut s, "timeline.redefine", json!({"feature": up, "command": "solid.extrude", "params": params}));
+    check(&s, saved, "extrude edited");
+}
+
 /// #37227: the feature on which a solid's faces lose their exact history says so, and only that
 /// one: a cube split by a bar and a flat sheet together, and the issue's extrude To Next beside a
 /// moved component. Each says it exactly when no face of the result has its history any more, so

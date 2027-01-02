@@ -3902,6 +3902,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        to_next_guessed_ends: false,
         to_guessed_end: false,
         to_next: false,
         profile_offset,
