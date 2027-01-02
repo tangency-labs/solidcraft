@@ -1759,6 +1759,7 @@ fn build_scene(
             Rgb(r, g, b)
         });
         let mut all_faces_opaque: Option<bool> = None;
+        let mut face_opacity = Vec::new();
         let face_colors = if selected || checked.is_some() {
             Vec::new()
         } else if s.surface_types {
@@ -1779,6 +1780,7 @@ fn build_scene(
                 let surface = l.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?;
                 let surface = if l.opacity * f64::from(shown) >= f64::from(solidcraft_viewport::SEE_THROUGH) { surface } else { None };
                 out.push((f as u32, Rgb(l.color[0], l.color[1], l.color[2]), surface));
+                face_opacity.push((f as u32, l.opacity as f32));
             }
             all_faces_opaque = Some(opaque);
             out
@@ -1809,6 +1811,7 @@ fn build_scene(
             mesh: drawn_mesh,
             color,
             face_colors,
+            face_opacity,
             finish,
             turns,
             cones: face_cones(&body.body),

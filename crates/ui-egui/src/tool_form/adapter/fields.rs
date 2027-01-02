@@ -319,7 +319,8 @@ impl Panel {
                 | A::WeldTexture { label, note: s, .. }
                 | A::SavedChoice { label, display: s, .. }
                 | A::Removable { label, summary: s, .. }
-                | A::Catalog { label, current: s, .. },
+                | A::Catalog { label, current: s, .. }
+                | A::Grouped { label, current: s, .. },
             )
             | E::Control(K::Pick { label, text: s, .. }) => NodeKind::Readout { label: text(label), value: Text::User((*s).to_owned()) },
             E::Accessory(A::GeometryPick(p, ..)) => deferred(p.label),

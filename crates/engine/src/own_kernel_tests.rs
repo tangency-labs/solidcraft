@@ -472,6 +472,35 @@ fn a_kept_body_its_kernel_cant_read_is_left_out_by_name() {
     });
 }
 
+/// A kept body its kernel reads back otherwise than it was saved comes in with a warning that names it
+/// and says what differs. A form without measures says nothing.
+#[test]
+fn a_kept_body_that_reads_back_otherwise_warns() {
+    let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+    probe.run(|| {
+        let mut s = on_the_probe();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+        let state = s.model.state();
+        let entry = [solidcraft_kernel::NativeRecordBody { name: "Block".into(), body: &state.bodies[0].body, issues: Vec::new() }];
+        let mut kept = (*solidcraft_kernel::records_from_bodies("Kept", &entry).unwrap().0).clone();
+        let warned = |kept: &solidcraft_kernel::ImportRecords| {
+            let read = solidcraft_kernel::records_import(kept).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            read.warnings.clone()
+        };
+        assert_eq!(warned(&kept), Vec::<String>::new());
+        // 1 mm higher: 150 mm³ for 125, and 170 mm² for 150.
+        kept.bodies[0].own_form.as_mut().unwrap().text = "0 0 0 5 5 6".into();
+        let words = warned(&kept);
+        assert_eq!(
+            words,
+            ["Block: kept by probe (probe 1), it now reads with volume 150 mm³, saved with 125 mm³; area 170 mm², saved with 150 mm²; another extent than it was saved with"]
+        );
+        kept.bodies[0].own_form.as_mut().unwrap().measured = None;
+        assert_eq!(warned(&kept), Vec::<String>::new());
+    });
+}
+
 /// A design on solidcore that links one with a body kept in another kernel's form can't take that body:
 /// it takes the others and names the one it lacks, when it is linked and when the link is updated.
 #[test]

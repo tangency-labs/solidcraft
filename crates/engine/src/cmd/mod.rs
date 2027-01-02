@@ -295,6 +295,8 @@ pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::staged_step_body_index;
+pub use file::threads::cosmetic_thread_count;
+pub use file::threads::{ThreadNote, ThreadReason, thread_note, thread_warnings};
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
