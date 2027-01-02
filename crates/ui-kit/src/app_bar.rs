@@ -653,7 +653,7 @@ pub fn paint_control(ui: &mut egui::Ui, rect: Rect, control: Control<'_>, respon
                 }
                 let galley = p.layout_no_wrap(label.to_string(), FontId::proportional(t.font_button), t.app_bar_text);
                 p.galley(
-                    pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0),
+                    crate::text::centred_in(p, &galley, pos2(rect.left() + 8.0 + galley.size().x / 2.0, rect.center().y)),
                     galley,
                     if enabled { t.app_bar_text } else { t.app_bar_text.gamma_multiply(0.35) },
                 );
@@ -1036,7 +1036,13 @@ pub fn paint_brand(painter: &Painter, content: Rect, mark: &dyn Fn(&Painter, Pos
 
 fn paint_brand_name(painter: &Painter, at: Pos2, name: &str) -> f32 {
     let t = Tokens::get();
-    painter.text(at, Align2::LEFT_CENTER, name, crate::type_face::semibold(t.font_heading), t.app_bar_text).right()
+    let font = crate::type_face::semibold(t.font_heading);
+    let galley = painter.layout_no_wrap(name.to_owned(), font, t.app_bar_text);
+    let left = at.x;
+    let right = left + galley.size().x;
+    let pos = crate::text::centred_in(painter, &galley, pos2(left + galley.size().x / 2.0, at.y));
+    painter.galley(pos, galley, t.app_bar_text);
+    right
 }
 
 /// Draws the bar in `bar`, its controls within `content` (the title bar's room between the
