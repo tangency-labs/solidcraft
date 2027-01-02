@@ -171,6 +171,33 @@ impl Session {
         Some((support, frame))
     }
 
+    /// The pick that gives `support` by itself, where a saved section gave it so far
+    /// ([`SectionReference::Saved`]). `None` where the design has it no more, or not only once.
+    pub fn section_support_pick(&self, support: &SectionSupport) -> Option<SectionReference> {
+        let pick = match &support.geometry {
+            Geometry::Plane | Geometry::Axis => SectionReference::Construction { feature: support.feature, path: support.path.clone() },
+            Geometry::Face(name) | Geometry::Bore(name) | Geometry::Edge(name) => {
+                let st = self.model.state();
+                let (body, own, ..) =
+                    unique(self.placed_document().body_frames_with_source(&st).into_iter().filter(|(_, own, component, path, _)| {
+                        *component == support.component
+                            && *path == support.path
+                            && support.output.as_ref().is_none_or(|key| key == own)
+                            && st.body(own).is_some_and(|b| b.feature == support.feature)
+                    }))?;
+                let b = st.body(&own)?;
+                let at = |names: &[String]| unique(names.iter().enumerate().filter(|(_, n)| *n == name)).map(|(i, _)| i);
+                if matches!(support.geometry, Geometry::Edge(_)) {
+                    SectionReference::Edge { body, edge: at(&naming::edge_names(b))? }
+                } else {
+                    SectionReference::Face { body, face: at(&naming::face_names(b))? }
+                }
+            }
+        };
+        let (found, _) = self.section_support(&pick)?;
+        (found.geometry == support.geometry).then_some(pick)
+    }
+
     /// The support's frame with the parts placed as `doc` has them: the design itself, or the
     /// design as it is shown ([`Session::placed_document`]).
     fn section_support_frame(&self, doc: &Document, support: &SectionSupport) -> Option<Mat> {

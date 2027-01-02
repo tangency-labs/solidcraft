@@ -137,6 +137,10 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
+    /// The cone the face lies on: its axis's direction (either way) in the scene's frame and the
+    /// angle between axis and side in radians. Its outline is drawn only where the cone turns
+    /// away from the eye. Kept without a finish too (`pbr` false). `None`: the shader guesses.
+    pub cone: Option<([f32; 3], f32)>,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -155,13 +159,17 @@ impl Material {
             two_sided: false,
             turn: None,
             sphere: false,
+            cone: None,
         }
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction.
+    /// axis's point (w 1 when there is one) and direction, which is a cone's axis too (w its
+    /// half-angle, 0 for no cone).
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
-        let [at, along] = self.turn.unwrap_or_default();
+        let (axis, half_angle) = self.cone.unwrap_or_default();
+        // A cone's face is turned about the cone's axis: one direction serves both.
+        let [at, along] = self.turn.unwrap_or([[0.0; 3], axis]);
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
@@ -175,7 +183,7 @@ impl Material {
                     (true, true) => 2.0,
                 },
             ],
-            [along[0], along[1], along[2], 0.0],
+            [along[0], along[1], along[2], half_angle],
         ]
     }
 }
@@ -3922,9 +3930,13 @@ pub struct Renderer {
     overlay: wgpu::RenderPipeline,
     ink: wgpu::RenderPipeline,
     ink_fractional: Option<wgpu::RenderPipeline>,
-    /// Reference planes, axes and the ground shadow: as `trans` and `line`, but not cut by a section.
+    /// Reference planes and axes: as `trans` and `line`, but not cut by a section.
     guide_trans: wgpu::RenderPipeline,
     guide_line: wgpu::RenderPipeline,
+    /// The ground shadow's ellipse: as `guide_trans`, pushed back by [`GROUND_BIAS`].
+    ground_shadow: wgpu::RenderPipeline,
+    /// The projected ground shadow: as `image`, pushed back by [`GROUND_BIAS`].
+    ground_shadow_image: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     /// The layout of group 0 (the uniform and a palette), for per-scene bind groups.
     uniform_bgl: Group0,
@@ -4756,9 +4768,11 @@ impl Renderer {
             immediate_size: 0,
         });
         const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
-        let image = || {
+        let image_pipeline = |label: &str, ds: Option<wgpu::DepthStencilState>| {
+            let (ds, push) = split_push(ds);
+            let push = face_push(push);
             create_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("sc_image"),
+                label: Some(label),
                 layout: Some(&image_layout),
                 vertex: wgpu::VertexState {
                     module: &module,
@@ -4768,10 +4782,10 @@ impl Renderer {
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &IA,
                     })],
-                    compilation_options: Default::default(),
+                    compilation_options: push_options(&push),
                 },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-                depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
+                depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -4783,6 +4797,8 @@ impl Renderer {
                 cache: None,
             })
         };
+        let image = || image_pipeline("sc_image", depth(wgpu::CompareFunction::LessEqual, false));
+        let ground_shadow_image = || image_pipeline("sc_ground_shadow_image", pushed(wgpu::CompareFunction::LessEqual, false, GROUND_BIAS));
         let access_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sc_access"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -4804,6 +4820,8 @@ impl Renderer {
             immediate_size: 0,
         });
         let ground_ao = || {
+            let (ds, push) = split_push(pushed(wgpu::CompareFunction::LessEqual, false, GROUND_BIAS));
+            let push = face_push(push);
             create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ground_ao"),
                 layout: Some(&solid_layout),
@@ -4811,10 +4829,10 @@ impl Renderer {
                     module: &module,
                     entry_point: Some("vs_tri"),
                     buffers: &[Some(tri_layout())],
-                    compilation_options: Default::default(),
+                    compilation_options: push_options(&push),
                 },
                 primitive: wgpu::PrimitiveState { cull_mode: Some(wgpu::Face::Back), ..Default::default() },
-                depth_stencil: depth(wgpu::CompareFunction::LessEqual, false),
+                depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), ..Default::default() },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -5121,6 +5139,10 @@ impl Renderer {
         };
         let cloud_pipes = || clouds::CloudPipes::new(device, &module, &bgl, t, depth(wgpu::CompareFunction::Less, true));
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
+        let ground_shadow = || {
+            let behind = pushed(wgpu::CompareFunction::LessEqual, false, GROUND_BIAS);
+            pipeline("sc_ground_shadow", "vs_tri", "fs_tri_all", tri_layout(), behind, alpha)
+        };
         // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
         // as its pipeline is made, which took seconds one after another (#4860).
         let mut renderer = crate::concurrent::scope(device, |jobs| {
@@ -5137,6 +5159,8 @@ impl Renderer {
             let lines = jobs.spawn(lines);
             let lines_all = jobs.spawn(lines_all);
             let guide_trans = jobs.spawn(guide_trans);
+            let ground_shadow = jobs.spawn(ground_shadow);
+            let ground_shadow_image = jobs.spawn(ground_shadow_image);
             let cloud_pipes = jobs.spawn(cloud_pipes);
             let image = jobs.spawn(image);
             let ao = jobs.spawn(ao);
@@ -5313,6 +5337,8 @@ impl Renderer {
                 ink_fractional,
                 guide_trans: guide_trans.join(),
                 guide_line,
+                ground_shadow: ground_shadow.join(),
+                ground_shadow_image: ground_shadow_image.join(),
                 uniform,
                 uniform_bgl: Group0 {
                     layout: bgl.clone(),
@@ -5391,6 +5417,13 @@ const KEEP: wgpu::BlendComponent =
 /// The removed material of a preview, drawn translucent: behind the faces it shares with the new
 /// shape, so twice [`FACE_BIAS`].
 const GHOST_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FACE_STEPS, slope_scale: 2.0 * FACE_SLOPE, clamp: 0.0 };
+
+/// What is drawn on the ground (its shadow and its contact shading): the ground lies just under
+/// the lowest body, closer than [`FACE_BIAS`] pushes that body's faces back, so it goes back
+/// twice as far. That keeps it behind faces that lie along it, such as a sheet or the bottom of a
+/// bowl (#44977). A face much steeper to the view than the ground can still be covered along the
+/// edge where the two meet, for about a pixel: the face itself goes back by a pixel of its slope.
+const GROUND_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FACE_STEPS, slope_scale: 2.0 * FACE_SLOPE, clamp: 0.0 };
 
 /// A pipeline that sets the depth of the viewport in a pass of `t`'s kind back to the far plane,
 /// leaving colour and stencil as they are. None without a depth buffer.
@@ -6699,15 +6732,15 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         tris(pass, &res.ghost, &m.ghost);
         // The ground shadow is never cut by a section, like the reference planes (#10708).
-        tris(pass, &res.guide_trans, &m.shadow);
+        tris(pass, &res.ground_shadow, &m.shadow);
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
-        tris(pass, &res.guide_trans, &sk.shadow);
+        tris(pass, &res.ground_shadow, &sk.shadow);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         let shadow_source = if sk.projection.is_some() { sk } else { m };
         pass.set_bind_group(0, scene_bind(shadow_source, &res.bind), &[]);
         if shadow_source.projection.as_ref().is_some_and(|p| p.visible(cb.back)) {
             if let Some(shadow) = &res.pic.shadow {
-                pass.set_pipeline(&res.image);
+                pass.set_pipeline(&res.ground_shadow_image);
                 pass.set_bind_group(1, &shadow.bind, &[]);
                 if let Some(quad) = &shadow.quad {
                     for (buffer, count) in &quad.parts {
@@ -6717,7 +6750,7 @@ impl Renderer {
                     }
                 }
             } else {
-                tris(pass, &res.guide_trans, &shadow_source.shadow_fallback);
+                tris(pass, &res.ground_shadow, &shadow_source.shadow_fallback);
             }
         }
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -7115,6 +7148,9 @@ impl Renderer {
             &mut self.glass_far,
             &mut self.glass_near,
             &mut self.ghost,
+            &mut self.ground_shadow,
+            &mut self.ground_shadow_image,
+            &mut self.ground_ao,
             &mut self.preview_over,
             &mut self.line_depth,
             &mut self.glass_far_instanced.0,
@@ -8982,6 +9018,125 @@ mod glass_tests {
         }
     }
 
+    /// The ground of [`over_the_ground`], in mm: just under a sheet at Z = 0.
+    const GROUND: f32 = -0.05;
+
+    /// The six corners of a square's two triangles, `half` to each side of the origin.
+    fn ground_square(half: f32) -> [[f32; 2]; 6] {
+        [[-half, -half], [half, -half], [half, half], [-half, -half], [half, half], [-half, half]]
+    }
+
+    /// The box of a flat body on Z = 0, `half` to each side of the origin.
+    fn ground_bounds(half: f64) -> solidcraft_viewport::vec::Bounds {
+        solidcraft_viewport::vec::Bounds { min: Vec3::new(-half, -half, 0.0), max: Vec3::new(half, half, 0.0) }
+    }
+
+    /// A green sheet at Z = 0, 4 mm to each side of the origin.
+    fn sheet_on_the_ground() -> GpuScene {
+        let mut sc = GpuScene::default();
+        let green = sc.color([0, 200, 0, 255]);
+        for [x, y] in ground_square(4.0) {
+            sc.tri([x, y, 0.0], [0.0, 0.0, 1.0], green);
+        }
+        sc
+    }
+
+    /// Each scene drawn with its ambient occlusion radius, looking down at the ground at an angle:
+    /// the pixel in the middle of the sheet, and the one 6 mm beside its middle, past its edge. Once
+    /// with reversed float depth and once with the 24-bit fallback; empty without a GPU adapter.
+    ///
+    /// A pixel is 0.3125 mm and the view looks down at a sine of 0.6 (about 37°), so the sheet goes
+    /// back by 0.3125 * 0.8 / 0.6 = 0.42 mm ([`FACE_BIAS`]), past the 0.05 / 0.6 = 0.08 mm between
+    /// it and the ground along the view.
+    fn over_the_ground(scenes: &[(GpuScene, f32)]) -> Vec<(wgpu::TextureFormat, Vec<[[u8; 4]; 2]>)> {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return Vec::new();
+        };
+        let (sin, cos) = (0.6f32, 0.8f32);
+        // Drawn as the app draws: offscreen, into a window with no depth of its own.
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let formats = [wgpu::TextureFormat::Depth32Float, wgpu::TextureFormat::Depth24Plus];
+        let drawn = formats.map(|format| {
+            let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth: Some(format), ..window }, window, None);
+            let pixels = scenes.iter().zip(1u64..).map(|((scene, ao_radius), key)| {
+                let frame = Frame {
+                    key,
+                    ao_radius: *ao_radius,
+                    view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1 * sin, 0.01 * cos, 0.0], [0.0, 0.1 * cos, -0.01 * sin, 0.0], [0.0, 0.0, 0.5, 1.0]],
+                    back: [0.0, -cos, sin],
+                    ..test_frame(scene.clone(), 1.0)
+                };
+                let picture = render_frame(&mut renderer, &device, &queue, &frame, false);
+                [32usize, 51].map(|x| picture.as_chunks::<4>().0[32 * 64 + x])
+            });
+            (format, pixels.collect())
+        });
+        drawn.into()
+    }
+
+    /// The sheet's colour stays as it is with the shadow of `shadowed` on the ground under it, and
+    /// the shadow shows beside the sheet.
+    fn assert_shadow_stays_under_the_sheet(shadowed: GpuScene) {
+        for (format, pixels) in over_the_ground(&[(sheet_on_the_ground(), 0.0), (shadowed, 0.0)]) {
+            let [[sheet, background], [over, beside]] = pixels[..] else { panic!("two pictures") };
+            assert_eq!(background, [255; 4], "{format:?}: nothing beside the sheet without a shadow");
+            assert_eq!(over, sheet, "{format:?}: the shadow is not drawn over the sheet");
+            assert!(beside[..3].iter().all(|c| *c < 200), "{format:?}: the shadow shows beside the sheet: {beside:?}");
+        }
+    }
+
+    /// A sheet lying just above the ground keeps its colour, seen at an angle: opaque faces are
+    /// pushed back by their slope ([`FACE_BIAS`]) and the ground shadow was not, so it showed over a
+    /// surface where that touched Z = 0 (#44977).
+    #[test]
+    fn the_ground_shadow_stays_under_a_sheet_lying_on_the_ground() {
+        let mut sc = sheet_on_the_ground();
+        let dark = sc.color([0, 0, 0, 128]);
+        for [x, y] in ground_square(8.0) {
+            sc.shadow_tri([x, y, GROUND], dark);
+        }
+        assert_shadow_stays_under_the_sheet(sc);
+    }
+
+    /// As the ellipse does, for the projected shadow (#44977).
+    #[test]
+    fn the_projected_shadow_stays_under_a_sheet_lying_on_the_ground() {
+        let mut sc = sheet_on_the_ground();
+        // Wider than the sheet and far above the view: only its shadow is in the picture.
+        let grey = sc.color([128, 128, 128, 255]);
+        for [x, y] in ground_square(8.0) {
+            sc.tri([x, y, 40.0], [0.0, 0.0, 1.0], grey);
+        }
+        let camera = solidcraft_viewport::Camera::default();
+        let projection = ground_shadow::Projection::new(ground_bounds(8.0), f64::from(GROUND), &camera, 0.5, Vec::new());
+        sc.projected_shadow = Some(Arc::new(projection.expect("the shadow's projection")));
+        assert_shadow_stays_under_the_sheet(sc);
+    }
+
+    /// A wall standing on the sheet just behind its middle, and reaching past it, darkens the sheet
+    /// at its foot once, not again for the ground under the sheet (#44977). Beside the sheet it
+    /// darkens the ground.
+    #[test]
+    fn the_grounds_contact_shading_stays_under_a_sheet_lying_on_the_ground() {
+        let mut walled = sheet_on_the_ground();
+        let grey = walled.color([128, 128, 128, 255]);
+        for [x, z] in [[-8.0, 0.0], [8.0, 0.0], [8.0, 3.0], [-8.0, 0.0], [8.0, 3.0], [-8.0, 3.0]] {
+            walled.tri([x, 0.3, z], [0.0, -1.0, 0.0], grey);
+        }
+        let mut grounded = walled.clone();
+        let up = solidcraft_viewport::Camera::default().up;
+        grounded.ground_ao = GroundAo::new(ground_bounds(4.0), f64::from(GROUND), up, 2.0);
+        assert!(grounded.ground_ao.is_some(), "the ground the shading falls on");
+        for (format, pixels) in over_the_ground(&[(walled.clone(), 0.0), (walled, 2.0), (grounded, 2.0)]) {
+            let [[unshaded, _], [shaded, background], [over_ground, beside]] = pixels[..] else { panic!("three pictures") };
+            assert!(shaded[1] < unshaded[1], "{format:?}: the wall's foot is shaded: {shaded:?} against {unshaded:?}");
+            assert_eq!(over_ground, shaded, "{format:?}: the ground's shading is not drawn over the sheet");
+            assert_eq!(background, [255; 4], "{format:?}: nothing beside the sheet without the ground");
+            assert!(beside[0] < 250, "{format:?}: the wall's foot is shaded on the ground beside the sheet: {beside:?}");
+        }
+    }
+
     /// The open sketch's grid on the face it lies on (#6799): over that face, behind a body in front
     /// of it, and whole where a section takes the body away.
     #[test]
@@ -9830,6 +9985,7 @@ mod glass_tests {
             two_sided: false,
             turn: None,
             sphere: false,
+            cone: None,
         };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
