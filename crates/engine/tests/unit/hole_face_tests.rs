@@ -1672,6 +1672,61 @@ fn a_construction_point_is_not_a_hole_site_and_the_flag_is_saved() {
     assert_eq!(flip["construction"].as_bool(), Some(false), "{flip}");
 }
 
+/// However a construction point is copied, its copy is construction too, and a Hole from the whole
+/// sketch leaves both out (#46556). Three points in a row, the middle one construction: with their
+/// copies a row further down, four holes of 4 mm, 8 deep, 32 π each; two where only the copies are
+/// in the sketch the Hole is made from.
+#[test]
+fn a_copy_of_a_construction_point_is_not_a_hole_site_either() {
+    let plane = json!({"origin": [20, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let row = json!(["left", "guide", "right"]);
+    let drawn = || {
+        let mut s = crate::session();
+        box_part(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Pts"}));
+        for (id, x) in [("left", -10), ("guide", 0), ("right", 10)] {
+            run(&mut s, "sketch.point", json!({"point": [x, 10], "id": id}));
+        }
+        run(&mut s, "sketch.construction", json!({"points": ["guide"], "value": true}));
+        s
+    };
+    let check = |mut s: Session, sketch: &str, holes: f64, copied: f64, what: &str| {
+        run(&mut s, "solid.hole", json!({"sketch": sketch, "diameter": 4, "depth": 8, "name": "H"}));
+        let got = removed(&mut s);
+        assert!((got - holes * 32.0 * std::f64::consts::PI).abs() < 0.1, "{what}: {} holes", got / (32.0 * std::f64::consts::PI));
+        assert!(solid_at(&s, 20.0, copied, 4.0), "{what}: the construction point's copy is not drilled");
+        assert!(!solid_at(&s, 10.0, copied, 4.0) && !solid_at(&s, 30.0, copied, 4.0), "{what}: the other copies are");
+    };
+    for (cmd, params) in [
+        ("sketch.mirror", json!({"entities": row, "line": "x"})),
+        ("sketch.pattern.rectangular", json!({"entities": row, "count": 2, "spacing": 20, "dir": [0, -1]})),
+        ("sketch.pattern.circular", json!({"entities": row, "count": 2, "center": "origin"})),
+        ("sketch.move", json!({"entities": row, "translate": [0, -20], "copy": true})),
+        ("sketch.paste", json!({"translate": [0, -20]})),
+    ] {
+        let mut s = drawn();
+        run(&mut s, "sketch.copy", json!({"entities": row}));
+        run(&mut s, cmd, params);
+        run(&mut s, "sketch.finish", json!({}));
+        check(s, "Pts", 4.0, 10.0, cmd);
+    }
+    for cmd in ["sketch.paste", "sketch.replace"] {
+        let mut s = drawn();
+        run(&mut s, "sketch.copy", json!({"entities": row}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Other"}));
+        if cmd == "sketch.paste" {
+            run(&mut s, cmd, json!({}));
+            run(&mut s, "sketch.finish", json!({}));
+        } else {
+            run(&mut s, "sketch.point", json!({"point": [5, 5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, cmd, json!({"sketch": "Other", "from": "Pts"}));
+        }
+        check(s, "Other", 2.0, 30.0, cmd);
+    }
+}
+
 /// A counterbore drilled up from a sketch below the part into a face that slopes at 40° across the
 /// axis opens the whole slanted face (#20045). The face rises 11 tan 40° = 9.2 mm over the
 /// counterbore's radius above the point where the axis enters it; the tools ran on only about 1 mm

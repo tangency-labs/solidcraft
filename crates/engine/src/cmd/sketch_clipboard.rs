@@ -142,6 +142,8 @@ pub struct SketchClip {
     pub points: Vec<Vec2>,
     /// Each of [`Self::points`]' id in the sketch it was copied from.
     pub point_ids: Vec<String>,
+    /// Whether each of [`Self::points`] is construction.
+    pub point_construction: Vec<bool>,
     pub curves: Vec<ClipCurve>,
     pub constraints: Vec<ClipConstraint>,
     pub external_equals: Vec<ClipExternalEqual>,
@@ -360,6 +362,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
     if whole && let Some(o) = sk.points.iter().position(|q| q.id == ORIGIN) {
         clip.points.push(Vec2::ZERO);
         clip.point_ids.push(ORIGIN.to_string());
+        clip.point_construction.push(false);
         clip.origin = Some(0);
         pmap.insert(o, 0);
     }
@@ -367,6 +370,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         *pmap.entry(q).or_insert_with(|| {
             clip.points.push(sk.point(q).unwrap_or_default());
             clip.point_ids.push(sk.points.get(q).map(|x| x.id.clone()).unwrap_or_default());
+            clip.point_construction.push(sk.points.get(q).is_some_and(|x| x.construction));
             clip.points.len() - 1
         })
     };
@@ -834,6 +838,12 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             curve.infinite = c.infinite;
             curve.spline_handle_of = tangent;
             curve.spline_control_polygon_of = polygon;
+        }
+    }
+    // A construction point stays one, so a Hole from the sketch leaves its copy out too (#46556).
+    for (_, &i) in clip.point_construction.iter().zip(&pts).filter(|(construction, _)| **construction) {
+        if let Some(point) = sk.points.get_mut(i) {
+            point.construction = true;
         }
     }
     let mut ids = BTreeMap::new();

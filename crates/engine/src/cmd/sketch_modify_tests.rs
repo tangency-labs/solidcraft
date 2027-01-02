@@ -2231,6 +2231,34 @@ fn extend_does_not_treat_a_line_end_inside_a_circle_as_lying_on_it() {
     assert!(sk.point(end).is_some_and(|p| p.dist(Vec2::new(10.0, 5.0)) < 1e-6), "l1 stays put: {:?}", sk.point(end));
 }
 
+/// What Extend adds to a construction line, a centerline or a construction arc is of the same type
+/// (#46556). The lines end on a circle of radius 20, so the rest is a new line across it: solid, it
+/// would leave two half discs instead of the one of 400 π mm².
+#[test]
+fn what_extends_a_construction_curve_or_a_centerline_is_one_too() {
+    for cmd in ["sketch.construction", "sketch.centerline"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-60, 0], [-20, 0]], "ids": ["axis"]}));
+        run(&mut s, cmd, json!({"curves": ["axis"], "value": true}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.extend", json!({"curve": "axis", "at": [-21, 0]}));
+        let sk = sketch(&s);
+        let types: Vec<_> = sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Line { .. })).map(|c| (c.construction, c.centerline)).collect();
+        let want = (cmd == "sketch.construction", cmd == "sketch.centerline");
+        assert_eq!(types, [want, want], "{cmd}");
+        let areas = profiles(&s);
+        assert!(areas.len() == 1 && (areas[0] - 400.0 * std::f64::consts::PI).abs() < 0.01, "{cmd}: {areas:?}");
+    }
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,10],"connect":false}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points":[[0,10],[0,20]],"connect":true,"infer":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[12,0],"radius":10,"connect":false}));
+    run(&mut s, "sketch.construction", json!({"curves": [arc], "value": true}));
+    run(&mut s, "sketch.extend", json!({"curve": arc, "at": [0, 10]}));
+    let arcs: Vec<bool> = sketch(&s).curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).map(|c| c.construction).collect();
+    assert_eq!(arcs, [true, true], "the arc and the new one that carries it on");
+}
+
 #[test]
 fn extend_lengthens_a_line_whose_end_is_only_held_on_a_circle() {
     // #25266: a line from the centre ending coincident on a circle is itself lengthened to the
@@ -10469,6 +10497,33 @@ fn mirror_closed_rectangle_about_origin_y_preserves_both_profiles() {
             assert!(close(point.x, -5.0) || close(point.x, -10.0), "{point:?}");
             assert!(close(point.y, 0.0) || close(point.y, 10.0), "{point:?}");
         }
+    }
+}
+
+/// The copy of a centerline is a centerline (#46556): it does not split the area it crosses. A
+/// 40 x 30 mm rectangle with a centerline through it and its copy are two areas of 1200 mm².
+#[test]
+fn a_copied_centerline_stays_one_and_does_not_split_the_copied_area() {
+    for (cmd, params) in [
+        ("sketch.mirror", json!({"line": "y"})),
+        ("sketch.pattern.rectangular", json!({"count": 2, "spacing": 60, "dir": [-1, 0]})),
+        ("sketch.pattern.circular", json!({"count": 2, "center": "origin"})),
+        ("sketch.move", json!({"translate": [-60, 0], "copy": true})),
+    ] {
+        let mut s = new_sketch();
+        let mut all = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, -15], "p1": [50, 15]}))["curves"]);
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [55, 0]], "ids": ["axis"]}));
+        run(&mut s, "sketch.centerline", json!({"curves": ["axis"]}));
+        all.push("axis".into());
+        let mut params = params;
+        params["entities"] = json!(all);
+        let copies = ids(&run(&mut s, cmd, params)["curves"]);
+        let sk = sketch(&s);
+        let centerlines: Vec<&str> = sk.curves.iter().filter(|c| c.centerline).map(|c| c.id.as_str()).collect();
+        assert_eq!(centerlines.len(), 2, "{cmd}: {centerlines:?}");
+        assert!(copies.iter().any(|id| id == centerlines[1]), "{cmd}: {centerlines:?} of {copies:?}");
+        let areas = profiles(&s);
+        assert!(areas.len() == 2 && areas.iter().all(|area| close(*area, 1200.0)), "{cmd}: {areas:?}");
     }
 }
 

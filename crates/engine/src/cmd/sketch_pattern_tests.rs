@@ -2227,3 +2227,45 @@ fn a_deleted_curve_beside_a_sketch_pattern_is_named_when_an_extrude_goes_on_with
         assert!(warning.as_ref().is_some_and(|text| text.contains("(`gone` no longer on it)")), "{name}: {warning:?}");
     }
 }
+
+/// A patterned group's copies keep its centerline and its construction points, and take what was
+/// switched or drawn while the group was open (#46556). A 40 x 20 mm plate with a hole of radius 2
+/// and a centerline: two areas in each of the three.
+#[test]
+fn a_patterned_groups_copies_keep_its_centerline_and_construction_points() {
+    let mut s = new_sketch();
+    let mut all = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}))["curves"]);
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 5], "radius": 2, "id": "hole"}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, 10], [45, 10]], "ids": ["axis"]}));
+    run(&mut s, "sketch.centerline", json!({"curves": ["axis"]}));
+    all.extend(["hole".to_string(), "axis".to_string()]);
+    let switch = |s: &mut Session, circle: &str, to: bool| {
+        let sk = sketch(s);
+        let centre = sk.points[sk.resolve_point(&format!("{circle}.center")).unwrap()].id.clone();
+        run(s, "sketch.construction", json!({"points": [centre], "value": to}));
+    };
+    let check = |s: &Session, centres: &[(f64, bool)], areas: usize, what: &str| {
+        let sk = sketch(s);
+        for shift in [0.0, 60.0, 120.0] {
+            for (x, construction) in centres {
+                let at = Vec2::new(x + shift, 5.0);
+                let flags: Vec<bool> = sk.points.iter().filter(|p| p.pos.dist(at) < 1e-6).map(|p| p.construction).collect();
+                assert_eq!(flags, [*construction], "{what}: the centre at {at:?}");
+            }
+        }
+        assert_eq!(sk.curves.iter().filter(|c| c.centerline).count(), 3, "{what}: a centerline in each");
+        assert_eq!(profiles(s).len(), areas, "{what}: {:?}", profiles(s));
+        check_relations(s);
+    };
+    switch(&mut s, "hole", true);
+    let group = run(&mut s, "sketch.group.make", json!({"curves": all, "scale": "fixed"}))["group"].clone();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group], "count": 3, "spacing": 60}));
+    check(&s, &[(10.0, true)], 6, "patterned");
+
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    switch(&mut s, "hole", false);
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 5], "radius": 2, "id": "second"}));
+    switch(&mut s, "second", true);
+    run(&mut s, "sketch.group.close", json!({}));
+    check(&s, &[(10.0, false), (30.0, true)], 9, "edited");
+}

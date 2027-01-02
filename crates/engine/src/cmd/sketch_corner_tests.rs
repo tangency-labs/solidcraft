@@ -3027,6 +3027,35 @@ fn a_changed_seed_list_takes_a_copys_round_with_the_old_copy() {
     }
 }
 
+/// A copy added to a pattern whose original was rounded takes its shape from an earlier copy, but
+/// its line types from the original as it is now (#46556): a centerline made a plain line and a
+/// point made construction since the first copy are so in the new one.
+#[test]
+fn a_new_copy_of_a_rounded_original_takes_the_originals_line_types() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points":[[60,-8],[90,0],[60,8],[60,-8]],"ids":["al0","al1","al2"]}));
+    run(&mut s, "sketch.line", json!({"points":[[70,-20],[70,20]],"ids":["mid"],"connect":false,"infer":false}));
+    run(&mut s, "sketch.point", json!({"point":[65,0],"id":"dot"}));
+    run(&mut s, "sketch.centerline", json!({"curves":["mid"],"value":true}));
+    let entities = json!(["al0", "al1", "al2", "mid", "dot"]);
+    let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities":entities,"count":2,"spacing":"100 mm","dir":[1,0]}));
+    run(&mut s, "sketch.centerline", json!({"curves":["mid"],"value":false}));
+    run(&mut s, "sketch.construction", json!({"points":["dot"],"value":true}));
+    run(&mut s, "sketch.fillet", json!({"points":["al0.end"],"radius":2}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":made["pattern"],"count":3}));
+    assert!(solved(&s));
+    let sketch = sk(&s);
+    let types: Vec<(bool, bool)> = [170.0, 270.0]
+        .into_iter()
+        .map(|x| {
+            let line = sketch.curves.iter().enumerate().find(|(i, _)| sketch.shape(*i).is_some_and(|sh| sh.dist(Vec2::new(x, 20.0)) < 1e-6));
+            let dot = sketch.points.iter().find(|p| p.pos.dist(Vec2::new(x - 5.0, 0.0)) < 1e-6);
+            (line.unwrap().1.centerline, dot.unwrap().construction)
+        })
+        .collect();
+    assert_eq!(types, [(true, false), (false, true)], "the first copy stays, the new one is as the original is now");
+}
+
 /// A closed group keeps the shape of a pattern in it, the round of a copy included: it moves and
 /// scales with everything else in the group, and the pattern stays.
 #[test]

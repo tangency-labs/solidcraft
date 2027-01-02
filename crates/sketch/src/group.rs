@@ -2643,10 +2643,14 @@ impl Sketch {
                     reused_pts.insert(copy_o_id.clone());
                     reused_pts.insert(copy_x_id.clone());
                     for seed_pid in &seed_pt_ids {
-                        if pt_id_map.contains_key(seed_pid) {
+                        let Some(seed_pi) = self.point_index(seed_pid) else { continue };
+                        if let Some(shared) = pt_id_map.get(seed_pid) {
+                            if let Some(qi) = self.point_index(shared) {
+                                self.copy_construction(qi, seed_pi);
+                            }
                             continue;
                         }
-                        let Some(seed_pos) = self.point_index(seed_pid).and_then(|pi| self.point(pi)) else { continue };
+                        let Some(seed_pos) = self.point(seed_pi) else { continue };
                         let target = map_pos(seed_pos);
                         if !in_range(target) {
                             return Err(SketchError::Invalid("pattern point is out of range".into()));
@@ -2656,10 +2660,11 @@ impl Sketch {
                             && let Some(slot) = self.points.get_mut(qi)
                         {
                             slot.pos = target;
+                            self.copy_construction(qi, seed_pi);
                             pt_id_map.insert(seed_pid.clone(), copy_pid.clone());
                             reused_pts.insert(copy_pid.clone());
                         } else {
-                            let qi = self.add_point(target, None)?;
+                            let qi = self.add_point_copy(target, seed_pi)?;
                             let copy_pid = self.points.get(qi).map(|p| p.id.clone()).unwrap_or_default();
                             pt_id_map.insert(seed_pid.clone(), copy_pid);
                         }
@@ -2701,7 +2706,7 @@ impl Sketch {
                                     construction: sc.construction,
                                     reversed: sc.reversed,
                                     link: None,
-                                    centerline: false,
+                                    centerline: sc.centerline,
                                     fixed: false,
                                     infinite,
                                     spline_handle_of: sc.spline_handle_of,
@@ -2730,7 +2735,7 @@ impl Sketch {
                                 construction: sc.construction,
                                 reversed: sc.reversed,
                                 link: None,
-                                centerline: false,
+                                centerline: sc.centerline,
                                 fixed: false,
                                 infinite,
                                 spline_handle_of: sc.spline_handle_of,

@@ -7290,7 +7290,11 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
         expressions: Default::default(),
         groups: vec![made.group.clone()],
     });
+    // The member's end on the axis is switched to construction: the copies take that too (#46556).
+    let copy_end = sk.points[copy_ao].id.clone();
+    sk.points[ao].construction = true;
     sk.edit_group(&made.group, None, Some(Some("Renamed".into())), &[], &[]).unwrap();
+    assert!(sk.points[sk.point_index(&copy_end).unwrap()].construction, "the copy's end on its axis follows");
     let single = sk.patterns.iter().find(|p| p.id == single_pat_id).unwrap();
     assert!(single.entities.contains(&plain_id), "count-1 plain sibling must survive group edit: {:?}", single.entities);
 
