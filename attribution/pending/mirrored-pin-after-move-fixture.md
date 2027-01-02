@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/mirrored-pin-after-move-0.70.0.sc | SolidCraft contributors | original test part (a plate with a pin placed from one edge, moved, and the pin mirrored) saved by the command-line app of SolidCraft 0.70.0; no third-party geometry | MIT OR Apache-2.0 |
