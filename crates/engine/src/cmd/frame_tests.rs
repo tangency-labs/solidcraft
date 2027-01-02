@@ -374,6 +374,33 @@ fn members_follow_a_parameter_edit() {
     assert!(rel(v, tube_area() * 2400.0) < MEASURED, "{v} vs {}", tube_area() * 2400.0);
 }
 
+/// A frame member that fails keeps its bodies' names by line: Rename Body does not give one of them
+/// to another body meanwhile (#40709).
+#[test]
+fn renaming_a_body_to_the_name_of_a_failing_members_body_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bar = json!({"kind": "bar", "width": "W", "height": 20});
+    let id = run(&mut s, "frame.member", json!({"sketch": "Line", "profile": bar, "name": "Bars", "body_name": "Rail"}))["feature"].as_u64().unwrap();
+    run(&mut s, "body.rename", json!({"body": "Rail", "name": "Post"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 500, 0], "operation": "new", "body_name": "Q"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Q"], "translate": [0, 0, 0]}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s), ["Post", "Q"]);
+    // A bar of no width fails.
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "0 mm"}));
+    assert!(s.model.result(id).unwrap().error.is_some());
+    assert_eq!(names(&s), ["Q"]);
+    let error = s.execute("body.rename", &json!({"body": "Q", "name": "Post"})).unwrap_err().to_string();
+    assert!(error.contains("`Post`") && error.contains("`Bars`"), "{error}");
+    assert_eq!(run(&mut s, "body.rename", json!({"bodies": ["Q"], "name": "Post"}))["name"], "Post (2)");
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "40 mm"}));
+    assert_eq!(names(&s), ["Post", "Post (2)"]);
+}
+
 #[test]
 fn members_along_3d_sketch_lines() {
     let mut s = Session::default();

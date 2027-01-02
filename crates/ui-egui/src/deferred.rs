@@ -812,6 +812,7 @@ impl SolveApp {
 
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
+        crate::save_typed::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);

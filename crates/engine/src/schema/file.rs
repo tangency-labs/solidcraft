@@ -453,6 +453,12 @@ pub struct ExportMeshParams {
     /// Default: false.
     #[serde(default)]
     pub require_named_faces: Option<bool>,
+    /// Write exact non-seam B-rep creases (and, when grouped, boundary edges between distinct
+    /// exported face groups) as Wavefront OBJ `l` line segments referencing the shared 1-based `v`
+    /// vertices, so meshers such as OpenFOAM `snappyHexMesh` can use the same `.obj` file as both
+    /// `triSurfaceMesh` and `featureEdgeMesh`. Default: false.
+    #[serde(default)]
+    pub feature_edges: Option<bool>,
     /// Add the design's provenance stamp as leading `# solidcraft:<key>=<value>` comments, for
     /// `file.verify_export`. Default: false.
     #[serde(default)]
@@ -715,6 +721,17 @@ pub(crate) fn export_require_named_faces(value: Option<&Value>, format: Format) 
             Ok(Some(*b))
         }
         Some(_) => Err("`require_named_faces` must be true or false".into()),
+    }
+}
+
+/// `feature_edges` as `file.export` and `file.save_mesh` read it: Wavefront OBJ only.
+pub(crate) fn export_feature_edges(value: Option<&Value>, format: Format) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(false)),
+        Some(Value::Bool(true)) if format.takes("feature_edges") => Ok(Some(true)),
+        Some(Value::Bool(true)) => Err("`feature_edges` is for OBJ exports: STL and other formats hold no line elements".into()),
+        Some(_) => Err("`feature_edges` must be true or false".into()),
     }
 }
 
@@ -1157,6 +1174,11 @@ pub struct ExportParams {
     /// face lacks an assigned name. Default: false.
     #[serde(default)]
     pub require_named_faces: Option<bool>,
+    /// OBJ only: write exact non-seam B-rep creases (and, when grouped, boundary edges between
+    /// distinct exported face groups) as Wavefront OBJ `l` line segments referencing the shared
+    /// 1-based `v` table. Refused for the other formats. Default: false.
+    #[serde(default)]
+    pub feature_edges: Option<bool>,
     /// OpenUSD only: also write the joints, the grounded placements and each component's mass as
     /// OpenUSD physics, for a simulator. Default: false.
     #[serde(default)]
@@ -1485,6 +1507,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             face_names: solidcraft_io::FaceNames::new(),
             unnamed_solid: None,
             require_named_faces: None,
+            feature_edges: None,
             physics: None,
             render_setup: None,
             purpose: None,
@@ -1555,6 +1578,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.face_names = export_face_names(m.get("face_names"), format).map_err(refuse::<D::Error>)?;
         out.unnamed_solid = export_unnamed_solid(m.get("unnamed_solid"), format).map_err(refuse::<D::Error>)?;
         out.require_named_faces = export_require_named_faces(m.get("require_named_faces"), format).map_err(refuse::<D::Error>)?;
+        out.feature_edges = export_feature_edges(m.get("feature_edges"), format).map_err(refuse::<D::Error>)?;
         // Read before URDF and SDF read their own keys, as the handler reads it.
         out.physics = match m.get("physics") {
             None | Some(Value::Null) => None,
@@ -1788,6 +1812,9 @@ pub struct ExportResult {
     /// ASCII STL and OBJ with `solids: "face"` or `solids: "named"`: each solid or group written, with its facet count and area.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub solid_groups: Vec<SolidGroupReport>,
+    /// OBJ with `feature_edges: true`: count of Wavefront OBJ `l` feature-edge segments written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_edges: Option<usize>,
     /// With `lay_on_print_faces` or `side_by_side` only: the bodies that were written laid on their
     /// print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

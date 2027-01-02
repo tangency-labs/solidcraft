@@ -3929,6 +3929,14 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     } else if MENU_OVER_PLACEMENT.get() {
                         // The view's menu is open over the placement: the box stays as it is and
                         // leaves the keyboard focus to the menu.
+                    } else if crate::ui_kit::typed_left(ui.ctx()) {
+                        // A save takes a typed value, as a click outside does; a dimension still
+                        // being placed stays with its tool.
+                        if e.typed && e.live.is_none() {
+                            done = Some(true);
+                        } else {
+                            r.request_focus();
+                        }
                     } else if e.fresh > 0
                         || on_pad
                         // The click that places a value being typed lands where the value is to
