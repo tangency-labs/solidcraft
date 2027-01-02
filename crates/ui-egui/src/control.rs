@@ -1293,6 +1293,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
 /// at once runs here, as [`handle`] runs it. So is the save an agent's `engine.batch` ends with
 /// ([`batch_steps`]): the steps before it run here, and the batch is answered once it is taken up.
 pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    app.chat_jobs.prune_draining_saves(&mut app.session);
     let Some(command) = save_off_thread(app, req) else {
         app.batch_save_caller = batch_saves_off_thread(app, req).then(|| crate::save_job::BatchCaller::of(app, req)).flatten();
         let out = handle(app, ctx, req);
@@ -1329,6 +1330,7 @@ fn save_waits(app: &SolveApp) -> bool {
     app.file_load_holds()
         || app.file_picker.is_some()
         || app.saving.is_some()
+        || app.chat_jobs.is_saving()
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional

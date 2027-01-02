@@ -40,6 +40,8 @@ struct Job {
     writer: Option<&'static str>,
     flat_faces: Option<&'static str>,
     language: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    files: solidcraft_engine::io::vfs::ThreadContext,
 }
 
 /// Start the exports for a save that wrote `copy` (the session the save ran on, now its file's)
@@ -56,7 +58,15 @@ pub(crate) fn after_save(app: &mut SolveApp, copy: Session, params: Option<&Valu
     let writer = app.preferences.cadmpeg_export.then_some("cadmpeg");
     // STL and 3MF with the Flat faces last chosen in Save As Mesh; Shaped is the export's default.
     let flat_faces = (app.preferences.save_mesh_flat_faces == "compact").then_some("compact");
-    let job = Job { copy, formats, writer, flat_faces, language: app.preferences.language.clone() };
+    let job = Job {
+        copy,
+        formats,
+        writer,
+        flat_faces,
+        language: app.preferences.language.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        files: solidcraft_engine::io::vfs::ThreadContext::current(),
+    };
     // A newer save of the same design waits for the one still writing; it replaces any older
     // save that was waiting, which has nothing left to add.
     if let Some(running) = app.also_exports.iter_mut().find(|r| crate::documents::same_path(&r.path, &path)) {
@@ -73,9 +83,10 @@ fn start(path: String, job: Job) -> Running {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
         let started = crate::worker::spawn_job("also-export", (job, tx), move |(job, tx)| {
-            let Job { mut copy, formats, writer, flat_faces, language } = job;
+            let Job { mut copy, formats, writer, flat_faces, language, files } = job;
             let _language = solidcraft_ui_text::scope(&language);
-            let _ = tx.send(solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
+            let written = files.run(|| solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
+            let _ = tx.send(written);
         });
         if let Err(((job, tx), error)) = started {
             // Said like any failed export: the files beside the design are still the last save's.

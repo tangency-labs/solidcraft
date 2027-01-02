@@ -8138,10 +8138,14 @@ impl Session {
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
         // in during that write.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        // A successful Save or Save As already replaced the design file (e.g. while `also_export`
+        // writes STEP/STL/3MF beside it). Keep its reply so a cancelled background save still
+        // adopts the new path and disk stamp; a Cancel before the file is replaced returned `Err`.
+        let design_written = matches!(spec.id, "file.save" | "file.save_as") && r.is_ok();
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written && !design_written {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r

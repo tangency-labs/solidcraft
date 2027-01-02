@@ -843,7 +843,7 @@ fn work_left(session: &solidcraft_engine::Session, work: &Work) -> bool {
 /// Whether stopping `work` may still leave a file written by its worker thread.
 fn work_writes_file(work: &Work) -> bool {
     match work {
-        Work::Plugin { .. } | Work::Answer { writes_file: true, .. } => true,
+        Work::Plugin { .. } | Work::Save { .. } | Work::Answer { writes_file: true, .. } => true,
         #[cfg(not(target_arch = "wasm32"))]
         Work::ExtractComponent { .. } => true,
         _ => false,
@@ -922,6 +922,16 @@ enum Work {
         progress: Arc<Progress>,
         /// The plugin's name and the entry's, for the operations panel.
         names: (String, String),
+    },
+    /// A background tab's `file.save` or `file.save_as` written on the `save` worker (#35348).
+    /// Moves with `ChatJobs` if the user switches to that tab while the save is still running.
+    Save {
+        command: &'static str,
+        params: Value,
+        check: Option<solidcraft_engine::schema::ParamCheck>,
+        scope: Option<solidcraft_engine::io::vfs::PathScope>,
+        progress: Arc<Progress>,
+        outcome: Receiver<(solidcraft_engine::Session, solidcraft_engine::Result<Value>)>,
     },
 }
 
@@ -1018,16 +1028,45 @@ impl ControlJob {
         }
     }
 
+    /// Cancel any progress watch attached to this job's worker.
     fn cancel_progress(&self) {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
         match &self.work {
-            Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } => progress.cancel(),
+            Work::Plugin { progress, .. }
+            | Work::BreakLink { progress, .. }
+            | Work::BackgroundSketchBatch { progress, .. }
+            | Work::Save { progress, .. } => progress.cancel(),
             #[cfg(not(target_arch = "wasm32"))]
             Work::ExtractComponent { progress, .. } => progress.cancel(),
             _ => {}
         }
+    }
+
+    pub(crate) fn is_save(&self) -> bool {
+        matches!(self.work, Work::Save { .. })
+    }
+
+    pub(crate) fn save_path(&self) -> Option<&str> {
+        match &self.work {
+            Work::Save { params, .. } => params.get("path").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+
+    fn draining_save_from(work: Work, done: Receiver<Option<Value>>, finished: bool) -> Option<crate::deferred::DrainingSave> {
+        let Work::Save { params, progress, outcome, .. } = work else { return None };
+        progress.cancel();
+        let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+        Some(crate::deferred::DrainingSave { done, path, outcome, finished })
+    }
+
+    /// If this job is an off-thread `Work::Save`, cancel its progress watch and return a
+    /// [`crate::deferred::DrainingSave`] so its worker is tracked until exit and any completed
+    /// write is adopted into its owning tab.
+    pub(crate) fn into_draining_save(self) -> Option<crate::deferred::DrainingSave> {
+        Self::draining_save_from(self.work, self.done, false)
     }
 
     /// Return this job's request to a held queue if it was not cancelled meanwhile.
@@ -1053,7 +1092,7 @@ impl ControlJob {
         self.req.chat_turn.is_some()
     }
 
-    pub(crate) fn cancel_for_close(self) {
+    pub(crate) fn cancel_for_close(self) -> Option<crate::deferred::DrainingSave> {
         self.req.ticket.stop();
         self.cancel_progress();
         let writes_file = cfg!(not(target_arch = "wasm32")) && work_writes_file(&self.work);
@@ -1065,6 +1104,7 @@ impl ControlJob {
             json!({"ok": false, "error": "the design tab was closed"})
         };
         let _ = self.req.reply.send(reply);
+        self.into_draining_save()
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
@@ -2147,9 +2187,16 @@ impl SolveApp {
         crate::operations::ended(self, "agent", crate::operations::Outcome::Cancelled);
         let stopped = match self.control_job.take().or_else(|| self.chat_jobs.job.take()) {
             Some(job) => {
+                job.cancel_progress();
                 job.req.ticket.stop();
                 let writes_file = work_writes_file(&job.work);
-                Some((job.req.reply, job.label, writes_file))
+                let reply = job.req.reply;
+                let label = job.label;
+                if let Some(draining) = ControlJob::draining_save_from(job.work, job.done, false) {
+                    self.chat_jobs.draining_saves.push(draining);
+                    self.chat_jobs.prune_draining_saves(&mut self.session);
+                }
+                Some((reply, label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
         };
@@ -2664,13 +2711,28 @@ impl SolveApp {
                 } else {
                     let _ = job.req.refuse_cancelled_chat();
                 }
+                if let Some(draining) = job.into_draining_save() {
+                    self.chat_jobs.draining_saves.push(draining);
+                    if self.chat_jobs.prune_draining_saves(&mut self.session) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
             }
             return;
         }
         if crate::agent_chat::refuse_stale_review(&mut self.session, &job.req) {
-            match target {
-                JobTarget::App => self.control_job = None,
-                JobTarget::Chat => self.chat_jobs.job = None,
+            let taken = match target {
+                JobTarget::App => self.control_job.take(),
+                JobTarget::Chat => self.chat_jobs.job.take(),
+            };
+            if let Some(job) = taken {
+                job.cancel_progress();
+                if let Some(draining) = job.into_draining_save() {
+                    self.chat_jobs.draining_saves.push(draining);
+                    if self.chat_jobs.prune_draining_saves(&mut self.session) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
             }
             return;
         }
@@ -2689,7 +2751,8 @@ impl SolveApp {
             }
             return;
         }
-        if job.poll().is_none() && !job.req.ticket.is_cancelled() {
+        let worker_done = job.poll().is_some();
+        if !worker_done && !job.req.ticket.is_cancelled() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -2817,6 +2880,32 @@ impl SolveApp {
                 crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
             }
             let _ = job.req.reply.send(reply);
+            ctx.request_repaint();
+            return;
+        }
+        if let Work::Save { command, params, check, scope, progress, outcome } = job.work {
+            if !job.req.ticket.back() {
+                progress.cancel();
+                let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+                self.chat_jobs.draining_saves.push(crate::deferred::DrainingSave { done: job.done, path, outcome, finished: worker_done });
+                if self.chat_jobs.prune_draining_saves(&mut self.session) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                return;
+            }
+            self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+            let outcome = outcome.try_recv().ok();
+            let request = crate::save_job::ControlSave {
+                reply: job.req.reply,
+                params,
+                check,
+                scope,
+                chat_turn: job.req.chat_turn,
+                batch: None,
+                exported_with_save: true,
+            };
+            crate::save_job::finish_control_save(self, command, outcome, request, "agent");
             ctx.request_repaint();
             return;
         }
@@ -3097,6 +3186,9 @@ impl SolveApp {
         if !self.agent_replies.is_empty() {
             self.forward_agent_replies();
         }
+        if self.chat_jobs.prune_draining_saves(&mut self.session) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.poll_answering(ctx, JobTarget::App);
         self.poll_answering(ctx, JobTarget::Chat);
         self.poll_foreground_job(ctx, JobTarget::App);
@@ -3157,9 +3249,11 @@ impl SolveApp {
         }
     }
 
-    /// Poll off-thread `ChatJobs` (`answering` and `job`) on all background tabs.
+    /// Poll off-thread `ChatJobs` (`answering`, `job`, and `draining_saves`) on all background tabs.
     fn poll_background_chat_jobs(&mut self, ctx: &egui::Context) {
-        let any_active = self.docs.background_mut().any(|slot| slot.jobs.chat_jobs.job.is_some() || !slot.jobs.chat_jobs.answering.is_empty());
+        let any_active = self.docs.background_mut().any(|slot| {
+            slot.jobs.chat_jobs.job.is_some() || !slot.jobs.chat_jobs.answering.is_empty() || !slot.jobs.chat_jobs.draining_saves.is_empty()
+        });
         if !any_active {
             return;
         }
@@ -3178,6 +3272,7 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
+        let mut saved_followups = Vec::new();
         let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
             let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
@@ -3205,6 +3300,13 @@ impl SolveApp {
                 read_answers: None,
             };
             for slot in docs.background_mut() {
+                let had_draining = !slot.jobs.chat_jobs.draining_saves.is_empty();
+                if slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session) {
+                    need_poll_repaint = true;
+                } else if had_draining {
+                    need_repaint = true;
+                    check_idle_release = true;
+                }
                 if !slot.jobs.chat_jobs.answering.is_empty() {
                     let mut i = 0;
                     while i < slot.jobs.chat_jobs.answering.len() {
@@ -3237,12 +3339,26 @@ impl SolveApp {
                         } else {
                             let _ = job.req.refuse_cancelled_chat();
                         }
+                        if let Some(draining) = job.into_draining_save() {
+                            slot.jobs.chat_jobs.draining_saves.push(draining);
+                            if slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session) {
+                                need_poll_repaint = true;
+                            }
+                        }
                         check_idle_release = true;
                     }
                     continue;
                 }
                 if crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
-                    slot.jobs.chat_jobs.job = None;
+                    if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        job.cancel_progress();
+                        if let Some(draining) = job.into_draining_save() {
+                            slot.jobs.chat_jobs.draining_saves.push(draining);
+                            if slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session) {
+                                need_poll_repaint = true;
+                            }
+                        }
+                    }
                     check_idle_release = true;
                     continue;
                 }
@@ -3256,7 +3372,8 @@ impl SolveApp {
                     }
                     continue;
                 }
-                if job.poll().is_none() && !job.req.ticket.is_cancelled() {
+                let worker_done = job.poll().is_some();
+                if !worker_done && !job.req.ticket.is_cancelled() {
                     need_poll_repaint = true;
                     continue;
                 }
@@ -3377,6 +3494,39 @@ impl SolveApp {
                     let _ = job.req.reply.send(reply);
                     continue;
                 }
+                if let Work::Save { command, params, check, scope, progress, outcome } = job.work {
+                    if !job.req.ticket.back() {
+                        progress.cancel();
+                        let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                        let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+                        slot.jobs.chat_jobs.draining_saves.push(crate::deferred::DrainingSave {
+                            done: job.done,
+                            path,
+                            outcome,
+                            finished: worker_done,
+                        });
+                        if slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session) {
+                            need_poll_repaint = true;
+                        }
+                        continue;
+                    }
+                    slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                    let outcome = outcome.try_recv().ok();
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
+                    let request = crate::save_job::ControlSave {
+                        reply: job.req.reply,
+                        params,
+                        check,
+                        scope,
+                        chat_turn: job.req.chat_turn,
+                        batch: None,
+                        exported_with_save: true,
+                    };
+                    if let Some(followup) = crate::save_job::finish_background_control(slot, &mut bg, req_shared, command, outcome, request) {
+                        saved_followups.push(followup);
+                    }
+                    continue;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if matches!(&job.work, Work::ExtractComponent { .. }) {
                     let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
@@ -3432,6 +3582,9 @@ impl SolveApp {
             (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
         self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
+        for followup in saved_followups {
+            crate::save_job::run_background_followup(self, followup);
+        }
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -3531,7 +3684,8 @@ impl SolveApp {
                             check_idle_release = true;
                         }
                     }
-                    if slot.jobs.chat_jobs.job.is_some() {
+                    slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session);
+                    if slot.jobs.chat_jobs.job.is_some() || slot.jobs.chat_jobs.is_saving() {
                         break;
                     }
                     // A request cancelled while it waited is answered now: it does not wait for an
@@ -4263,6 +4417,49 @@ fn offload_background_chat_control(
         return None;
     }
     if !bg.preferences.agent_off_thread {
+        return Some(req);
+    }
+    if cfg!(not(target_arch = "wasm32"))
+        && !bg.persist_design_present
+        && matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some(command) = crate::control::save_command(&req.params)
+        && slot.session.forms_prototype.is_none()
+        && !slot.session.provisional
+        && !slot.session.rechecking()
+    {
+        slot.jobs.chat_jobs.prune_draining_saves(&mut slot.session);
+        if slot.jobs.chat_jobs.job.is_some() || slot.jobs.chat_jobs.is_saving() {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        let progress = progress_of(&req.ticket);
+        if let Some(save) = crate::save_job::start_background_control(
+            &mut slot.session,
+            bg.preferences,
+            command,
+            &req,
+            progress,
+            #[cfg(test)]
+            apply_gate.clone(),
+        ) {
+            req.ticket.computing(true);
+            slot.jobs.chat_jobs.job = Some(ControlJob {
+                label: label_for(&bg.preferences.language, command),
+                req,
+                work: Work::Save {
+                    command: save.command,
+                    params: save.params,
+                    check: save.check,
+                    scope: save.scope,
+                    progress: save.progress,
+                    outcome: save.outcome,
+                },
+                done: save.done,
+                started: crate::now_ms(),
+                steps: None,
+            });
+            return None;
+        }
         return Some(req);
     }
     if let Some((id, params)) = exporting(&req) {
