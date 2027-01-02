@@ -115,7 +115,7 @@ use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::cone::Cone;
 use crate::surface::plane::p2::PlaneOwner;
 use crate::surface::plane::Plane;
-use crate::surface::surface::p1::SurfaceIntersectContext;
+use crate::surface::surface::p1::GeneralSearch;
 use crate::surface::surface::p2::{
     base_global_surface_intersect_in, SurfaceIntersection, TsectCurveType, CONE_TYPE,
 };
@@ -527,7 +527,7 @@ impl SurfOfExtrusion {
         use_surface_edges: [bool; 2],
         approx_tol_3d: Option<f64>,
         ang_tol_rad: Option<f64>,
-        context: Option<SurfaceIntersectContext<'_, O>>,
+        general: GeneralSearch<'_, O>,
     ) -> Result<SurfaceIntersection> {
         let special = match other.kind_with_nurb(k)? {
             SurfaceKind::Plane(p) => Some(self.intersect_with_plane_on(
@@ -554,6 +554,9 @@ impl SurfOfExtrusion {
                 return Ok(SurfaceIntersection::from(r));
             }
         }
+        if !general.runs {
+            return Ok(SurfaceIntersection::default());
+        }
         // (SmSurfaceIntersector::DoIntersection resets the output arrays: the special
         // case's curves are dropped; the tolerance is the SmApproxTol3d upstream passes
         // on, already converted)
@@ -566,7 +569,7 @@ impl SurfOfExtrusion {
             use_surface_edges,
             approx_tol_3d.map(|t| approx_tol3d(k, t)),
             ang_tol_rad,
-            context,
+            general.context,
         )?;
         if r.curves_3d.is_empty() {
             if let SurfaceKind::Plane(p) = other.kind_with_nurb(k)? {
