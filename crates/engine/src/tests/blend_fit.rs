@@ -5336,6 +5336,55 @@ fn a_round_over_a_floor_with_a_blind_boss_hole_keeps_both_outer_rims() {
     }
 }
 
+/// #42464: a radius-10 ball cut flat at z = -6 and bored to radius 6 must build its upper rim
+/// chamfer cleanly across the unheld-offset gap (8 to 10 mm) as well as the surrounding sizes,
+/// for both equal distance and two equal distances (`distance2`), matching the exact zone minus
+/// bore minus cone volume.
+#[test]
+fn bored_ball_rim_chamfer_builds_across_unheld_offset_gap() {
+    let want_volume = |d: f64| {
+        let turn = 2.0 * (d / 20.0_f64).det_asin();
+        let (sin, cos) = (turn.det_sin(), turn.det_cos());
+        let (q, h) = (6.0 * cos + 8.0 * sin, 8.0 * cos - 6.0 * sin);
+        let p = 8.0 - d;
+        PI * (100.0 * (h + 6.0) - (h * h * h + 216.0) / 3.0 - 36.0 * (p + 6.0) - (h - p) * (36.0 + 6.0 * q + q * q) / 3.0)
+    };
+    let mut prev = PI * 1960.0 / 3.0;
+    for d in [4.0, 6.0, 8.0, 9.0, 10.0, 10.9, 12.0, 13.0] {
+        for two_dist in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "operation": "new", "body_name": "P"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 14, "operation": "cut", "targets": ["P"]}),
+            );
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [0, 0, -20], "radius": 6, "height": 40, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+            );
+            let params = if two_dist {
+                json!({"body": "P", "edges": [[0, 6, 8]], "distance": d, "distance2": d})
+            } else {
+                json!({"body": "P", "edges": [[0, 6, 8]], "distance": d})
+            };
+            run(&mut s, "solid.chamfer", params);
+            let got = volume(&mut s);
+            let want = want_volume(d);
+            assert!((got - want).abs() < 1e-4, "d={d}, two_dist={two_dist}: got {got}, want {want}");
+            let state = s.model.state();
+            let body = &state.body("P").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "d={d}, two_dist={two_dist}");
+            assert!(body.validity().is_empty(), "d={d}, two_dist={two_dist}: {:?}", body.validity());
+            if !two_dist {
+                assert!(got < prev, "d={d}: {got} >= {prev}");
+                prev = got;
+            }
+        }
+    }
+}
+
 /// `round-past-both-rims-ledge-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
 /// from the part above with the radius-8 round. The release kept the round on the floor's plane and cut
 /// it off at the floor's edge: its centre is (3.6, 8) in x,z, tangent to z = 0 and through (-1.2, 1.6),

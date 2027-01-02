@@ -5927,10 +5927,32 @@ fn blend_impl_tried(
                         size: ChamferSize::Distances([size; 2]),
                         contract: options.contract,
                     };
-                    (
-                        sized_cut::where_refused(asked)?,
-                        sized_cut::why_refused(asked, refused)?,
-                    )
+                    let sized = match sized_cut::where_refused(asked)? {
+                        Some(made) => Some(made),
+                        None => match crate::attempts::run_opt("ops.blend.through_bore", || {
+                            bore_cone::chamfer_through_bore(
+                                body,
+                                order,
+                                edges,
+                                bore_cone::Sizes::Equal(size),
+                                bore_cone::When::HeldPartial,
+                                options.contract,
+                            )
+                        }) {
+                            Ok(made) => made,
+                            Err(
+                                e @ (Error::Cancelled
+                                | Error::OutOfFuel { .. }
+                                | Error::ChangedMeanwhile),
+                            ) => return Err(e),
+                            Err(_) => None,
+                        },
+                    };
+                    let refused = match sized {
+                        Some(_) => refused,
+                        None => sized_cut::why_refused(asked, refused)?,
+                    };
+                    (sized, refused)
                 } else {
                     (None, refused)
                 };
@@ -8036,6 +8058,7 @@ fn blend_routes(
                         order,
                         edges,
                         bore_cone::Sizes::Equal(*d),
+                        bore_cone::When::WholeOrUnheld,
                         options.contract,
                     )
                 }) {
@@ -18741,6 +18764,32 @@ fn chamfer_sides_tried(
                 contract,
             };
             match sized_cut::at_the_size_asked(asked, executives) {
+                Err(refused)
+                    if matches!(refused, Error::TooLarge { .. }) || refused.is_no_room() =>
+                {
+                    match crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
+                        bore_cone::chamfer_through_bore(
+                            body,
+                            order,
+                            edges,
+                            bore_cone::Sizes::Sides {
+                                along,
+                                distance,
+                                second,
+                            },
+                            bore_cone::When::HeldPartial,
+                            contract,
+                        )
+                    }) {
+                        Ok(Some(_)) => Ok(()),
+                        Err(
+                            e @ (Error::Cancelled
+                            | Error::OutOfFuel { .. }
+                            | Error::ChangedMeanwhile),
+                        ) => Err(e),
+                        Ok(None) | Err(_) => Err(sized_cut::why_refused(asked, refused)?),
+                    }
+                }
                 Err(refused) => Err(sized_cut::why_refused(asked, refused)?),
                 made => made,
             }
@@ -19308,6 +19357,7 @@ fn chamfer_sides_once(
                 distance,
                 second,
             },
+            bore_cone::When::WholeOrUnheld,
             contract,
         )
     }) {

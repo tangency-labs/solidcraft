@@ -1,39 +1,45 @@
-//! The plan of a chamfer that runs the whole length of a bore through a ball: the rim where a
-//! cylindrical bore meets a ball, chamfered down the bore by the bore's whole length, so the
-//! bore is gone and the chamfer is the cone from the bore's far rim to the chamfer's foot on the
-//! ball (brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore`).
+//! The plan of a chamfer on the rim where a cylindrical bore meets a ball: either running down
+//! the bore's whole length (brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore`), or
+//! stopping partway along the bore where no offsets from the two faces hold the requested
+//! chamfer (`solidcraft#42464`).
 //!
-//! Not upstream (solidcore's). The bore's face shrinks to its far rim: the chamfer's line on it
-//! is that rim. The blend executives build a chamfer between its faces' offsets and need room on
-//! each face past the chamfer's line, and a face the chamfer takes whole has none, so they refuse
-//! it as larger than its faces allow. This plan lays the cone's section out for an application
-//! that cuts it, as [`crate::blend::rim_cone`] does for a threaded rim's.
+//! Not upstream (solidcore's). The blend executives build a chamfer between its faces' offsets
+//! and need room on each face past the chamfer's line. When the chamfer takes the bore whole,
+//! the bore leaves no room past its far rim; when a partial-bore chamfer passes through the
+//! region around the ball's equator where the two faces' normals meet past the ball's centre,
+//! become parallel, or put a straight-section setback behind the edge, no offsets hold it
+//! either. This plan lays the cone's section out for an application that cuts it, as
+//! [`crate::blend::rim_cone`] does for a threaded rim's.
 //!
 //! It applies to picked edges that are one whole loop of a cylindrical face with two loops (a
 //! bore: the material outside it), each edge between that cylinder and one sphere centred on
 //! the cylinder's axis; both loops are circles about the axis. The chamfer's size along the
-//! cylinder is the axial distance between the two loops (within the part's zone tolerance), and
-//! its size on the ball is the straight line from the rim to its foot, a chord of the ball's
-//! meridian (as every chamfer on a curved face measures it, `chamfer_section`), away from the
-//! bore.
+//! cylinder is either the axial distance between the two loops (within the part's zone
+//! tolerance, taking the bore whole) or strictly shorter (leaving the rest of the bore below
+//! the chamfer's foot), and its size on the ball is the straight line from the rim to its foot,
+//! a chord of the ball's meridian (as every chamfer on a curved face measures it,
+//! `chamfer_section`), away from the bore.
 //!
 //! The section, in the half plane of the axis `(ρ, h)` (`h` along the axis from the ball's
-//! centre, the picked rim at the larger `h`), is the region inside the line from the far rim
-//! through the foot: from the axis at the far rim's height out to the far rim, along the line past
-//! the ball to 1.2 times its radius, round the ball at that distance to the axis. What the cut
-//! takes off the part is its material within that section; [`BoreCone::takes_only_the_chamfer`]
-//! holds it to the chamfer's own volume ([`BoreCone::chamfer_volume`], in closed form) and
-//! [`BoreCone::bounds_the_chamfer`] every face of it to the bore, the ball or the cone, so a part
-//! with any other material there gets no cut.
+//! centre, the picked rim at the larger `h`), is the region inside the line from the bore's
+//! chamfer foot through the ball's foot: from the axis at the bore foot's height out to that
+//! foot (strictly inside the empty bore), along the line past the ball to 1.2 times its radius,
+//! round the ball at that distance to the axis. What the cut takes off the part is its material
+//! within that section; [`BoreCone::takes_only_the_chamfer`] holds it to the chamfer's own
+//! volume ([`BoreCone::chamfer_volume`], in closed form) and [`BoreCone::bounds_the_chamfer`]
+//! every face of it to the bore, the ball or the chamfer face, so a part with any other
+//! material there gets no cut.
 //!
 //! Deviations: none. No recursion.
 
+use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::outward;
 use crate::error::Result;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, PI};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
+use crate::surface::procedural_blend::chamfer::ChamferSize;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
@@ -63,9 +69,19 @@ pub enum BoreSizes {
         /// The second distance.
         second: f64,
     },
+    /// The distance along the face `first`, the chamfer's line at `angle` (radians) to that
+    /// face's tangent at its foot.
+    Angle {
+        /// The face the distance is along.
+        first: FaceId,
+        /// The distance along `first`.
+        distance: f64,
+        /// The angle from `first`'s tangent at its foot, in radians.
+        angle: f64,
+    },
 }
 
-/// The cone of a chamfer that takes a bore whole, in the half plane of the bore's axis.
+/// The cone of a chamfer on a bore's rim in a ball, in the half plane of the bore's axis.
 #[derive(Clone, Debug)]
 pub struct BoreCone {
     /// The ball's centre.
@@ -80,14 +96,19 @@ pub struct BoreCone {
     pub bore: f64,
     /// The picked rim's height up the axis from the ball's centre.
     pub top: f64,
-    /// The far rim's height.
+    /// The chamfer's foot height along the bore (`top - on_bore`; the far rim when
+    /// [`Self::whole_bore`] holds).
     pub bottom: f64,
     /// The chamfer's foot on the ball, `(ρ, h)`.
     pub foot: [f64; 2],
-    /// The section `(ρ, h)`, a closed polygon from the axis at the far rim's height.
+    /// The section `(ρ, h)`, a closed polygon from the axis at the bore foot's height.
     pub section: Vec<[f64; 2]>,
     /// The part's zone tolerance.
     pub zone: f64,
+    /// Whether the chamfer's exact meridian section has offsets from the two faces that hold it.
+    pub held: bool,
+    /// Whether the chamfer runs down the bore's entire length to its far rim.
+    pub whole_bore: bool,
 }
 
 impl BoreCone {
@@ -148,8 +169,9 @@ impl BoreCone {
         })
     }
 
-    /// Whether face `f` of `b` lies on the chamfer's cone: a cone about the axis, the bore's
-    /// radius at the far rim's height and the foot's at the foot's.
+    /// Whether face `f` of `b` lies on the chamfer's face: a cone about the axis with the
+    /// bore's radius at the bore foot's height and the ball foot's at the ball foot's, or a
+    /// plane square to the axis at that height when the two feet lie at the same height.
     ///
     /// # Errors
     /// The kernel's errors reading the face.
@@ -157,6 +179,14 @@ impl BoreCone {
         let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
             return Ok(false);
         };
+        if (self.foot[1] - self.bottom).abs() <= self.zone {
+            if let Some(Implicit::Plane { origin, normal }) =
+                AnalyticSupport::of(surface).map(|a| a.implicit())
+            {
+                return Ok(normal.cross(self.axis).length() <= SAME_AXIS
+                    && ((origin - self.centre).dot(self.axis) - self.bottom).abs() <= self.zone);
+            }
+        }
         let SurfaceKind::Cone(c) = surface.kind() else {
             return Ok(false);
         };
@@ -234,7 +264,11 @@ fn section_of(ball: f64, bore: f64, bottom: f64, foot: [f64; 2]) -> Option<Vec<[
     }
     let steps = ((to - from) / (0.25 * PI)).ceil().max(1.0);
     let n = steps as usize;
-    let mut section = vec![[0.0, bottom], [bore, bottom], start];
+    let mut section = if (foot[1] - bottom).abs() <= 1e-12 * ball {
+        vec![[0.0, bottom], start]
+    } else {
+        vec![[0.0, bottom], [bore, bottom], start]
+    };
     for i in 1..n {
         let (s, c) = det::sin_cos(from + (to - from) * (i as f64) / steps);
         section.push([far * c, far * s]);
@@ -530,7 +564,10 @@ pub fn plan(
             far.push(e);
         }
     }
-    if !edges.iter().all(|e| rim.contains(e)) || far.is_empty() {
+    if !edges.iter().all(|e| rim.contains(e))
+        || !rim.iter().all(|e| edges.contains(e))
+        || far.is_empty()
+    {
         return Ok(None);
     }
     for &e in &rim {
@@ -579,45 +616,117 @@ pub fn plan(
     if n_cyl.dot(middle - axis * middle.dot(axis)) >= 0.0 {
         return Ok(None);
     }
-    // the sizes: down the bore its whole length, on the ball a chord
-    let (on_bore, on_ball) = match sizes {
-        BoreSizes::Equal(d) => (d, d),
+    if top <= zone || !top.is_finite() {
+        return Ok(None);
+    }
+    let wedge = det::atan2(top, bore);
+    // the sizes: along the bore (whole length or partial) and on the ball
+    let (on_bore, foot, held) = match sizes {
+        BoreSizes::Equal(d) => {
+            if !(d > zone && d < 2.0 * ball) {
+                return Ok(None);
+            }
+            let foot_angle = wedge - 2.0 * det::asin(0.5 * d / ball);
+            if !(foot_angle > -0.5 * PI && foot_angle < 0.5 * PI) {
+                return Ok(None);
+            }
+            let (s, c) = det::sin_cos(foot_angle);
+            let held = matches!(
+                chamfer_section::offsets(wedge, [0.0, 1.0 / ball], ChamferSize::Distances([d, d]))?,
+                chamfer_section::Section::Fits(_)
+            );
+            (d, [ball * c, ball * s], held)
+        }
         BoreSizes::Sides {
             first,
             distance,
             second,
-        } if first == cyl => (distance, second),
-        BoreSizes::Sides {
+        } => {
+            let (on_bore, on_ball) = if first == cyl {
+                (distance, second)
+            } else if first == sph {
+                (second, distance)
+            } else {
+                return Ok(None);
+            };
+            if !(on_bore.is_finite() && on_ball > zone && on_ball < 2.0 * ball) {
+                return Ok(None);
+            }
+            let foot_angle = wedge - 2.0 * det::asin(0.5 * on_ball / ball);
+            if !(foot_angle > -0.5 * PI && foot_angle < 0.5 * PI) {
+                return Ok(None);
+            }
+            let (s, c) = det::sin_cos(foot_angle);
+            let held = matches!(
+                chamfer_section::offsets(
+                    wedge,
+                    [0.0, 1.0 / ball],
+                    ChamferSize::Distances([on_bore, on_ball]),
+                )?,
+                chamfer_section::Section::Fits(_)
+            );
+            (on_bore, [ball * c, ball * s], held)
+        }
+        BoreSizes::Angle {
             first,
             distance,
-            second,
-        } if first == sph => (second, distance),
-        BoreSizes::Sides { .. } => return Ok(None),
+            angle,
+        } => {
+            if !(distance > zone
+                && distance.is_finite()
+                && angle > 0.0
+                && angle < PI
+                && angle.is_finite())
+            {
+                return Ok(None);
+            }
+            let size = ChamferSize::DistanceAngle { distance, angle };
+            let (on_bore, foot, held) = if first == cyl {
+                let kappa = [0.0, 1.0 / ball];
+                let Some([p, q]) = chamfer_section::ends(wedge, kappa, size) else {
+                    return Ok(None);
+                };
+                let held = matches!(
+                    chamfer_section::offsets(wedge, kappa, size)?,
+                    chamfer_section::Section::Fits(_)
+                );
+                (p[0], [bore + q[1], top - q[0]], held)
+            } else if first == sph {
+                let kappa = [1.0 / ball, 0.0];
+                let Some([p, q]) = chamfer_section::ends(wedge, kappa, size) else {
+                    return Ok(None);
+                };
+                let held = matches!(
+                    chamfer_section::offsets(wedge, kappa, size)?,
+                    chamfer_section::Section::Fits(_)
+                );
+                let (u_rho, u_h) = (bore / ball, top / ball);
+                let (v_rho, v_h) = (u_h, -u_rho);
+                let foot = [
+                    (ball - p[1]) * u_rho + p[0] * v_rho,
+                    (ball - p[1]) * u_h + p[0] * v_h,
+                ];
+                (det::sqrt(q[0] * q[0] + q[1] * q[1]), foot, held)
+            } else {
+                return Ok(None);
+            };
+            let foot_angle = det::atan2(foot[1], foot[0]);
+            if !(foot_angle > -0.5 * PI && foot_angle < 0.5 * PI && foot[1] < top - zone) {
+                return Ok(None);
+            }
+            (on_bore, foot, held)
+        }
     };
-    if (on_bore - (top - bottom)).abs() > zone {
+    let whole_bore = (on_bore - (top - bottom)).abs() <= zone;
+    let partial_bore = on_bore > zone && on_bore < top - bottom - zone;
+    if !(whole_bore || partial_bore) {
         return Ok(None);
     }
-    if !(on_ball > zone && on_ball < 2.0 * ball) {
-        return Ok(None);
-    }
-    // the foot: the chord on_ball along the meridian from the rim, away from the bore (to the
-    // larger radius: towards the ball's middle)
-    let rim_angle = det::atan2(top, bore);
-    let turn = 2.0 * det::asin(0.5 * on_ball / ball);
-    let foot_angle = if rim_angle > 0.0 {
-        rim_angle - turn
-    } else {
-        rim_angle + turn
-    };
-    if !(foot_angle > -0.5 * PI && foot_angle < 0.5 * PI) {
-        return Ok(None);
-    }
-    let (s, c) = det::sin_cos(foot_angle);
-    let foot = [ball * c, ball * s];
+    let bore_foot = if whole_bore { bottom } else { top - on_bore };
     if !(foot[0] > bore + zone && foot[1] > bottom + zone) {
         return Ok(None);
     }
-    let Some(section) = section_of(ball, bore, bottom, foot) else {
+    let Some(section) = section_of(ball, bore, bore_foot, foot) else {
         return Ok(None);
     };
     Ok(Some(BoreCone {
@@ -627,10 +736,12 @@ pub fn plan(
         ball,
         bore,
         top,
-        bottom,
+        bottom: bore_foot,
         foot,
         section,
         zone,
+        held,
+        whole_bore,
     }))
 }
 
@@ -694,5 +805,32 @@ mod tests {
                 "{a:?} {b:?}"
             );
         }
+    }
+
+    /// Partial-bore chamfer volume and exact horizontal-section deduplication (#42464).
+    #[test]
+    fn partial_bore_volume_and_horizontal_section_match_closed_form() {
+        // R = 10, bore = 6, top = 8, equal d = 9: P = (6, -1), Q = (q, h)
+        let turn = 2.0 * det::asin(9.0 / 20.0);
+        let (s, c) = det::sin_cos(turn);
+        let foot = [6.0 * c + 8.0 * s, 8.0 * c - 6.0 * s];
+        let taken = chamfer_volume(10.0, 6.0, 8.0, -1.0, foot);
+        // Full bored ball cut at z = -6 has volume 1960 pi / 3; subtracting the remaining solid
+        // gives the chamfer volume independently.
+        let remaining = PI
+            * (100.0 * (foot[1] + 6.0)
+                - (foot[1] * foot[1] * foot[1] + 216.0) / 3.0
+                - 36.0 * (-1.0 + 6.0)
+                - (foot[1] - (-1.0)) * (36.0 + 6.0 * foot[0] + foot[0] * foot[0]) / 3.0);
+        let want = PI * 1960.0 / 3.0 - remaining;
+        assert!((taken - want).abs() < 1e-11 * want, "{taken} vs {want}");
+        // When foot[1] == bottom (horizontal chamfer), the collinear bore-foot vertex is omitted.
+        let horiz = section_of(10.0, 6.0, foot[1], foot).unwrap();
+        assert_eq!(horiz[0], [0.0, foot[1]]);
+        assert!(
+            horiz[1][0] > 10.0,
+            "second point reaches PAST_BALL directly: {:?}",
+            horiz[1]
+        );
     }
 }

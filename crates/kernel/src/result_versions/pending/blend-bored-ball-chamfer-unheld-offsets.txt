@@ -1,0 +1,1 @@
+blend: a bored ball's rim chamfer builds across the unheld-offset gap past the equator (#42464)
