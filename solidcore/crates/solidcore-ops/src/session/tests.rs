@@ -1,5 +1,6 @@
 //! The session's guards: each test fails without the guard it names.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use solidcore::SolidError;
@@ -2137,10 +2138,15 @@ fn a_sunk_cylinder_is_told_apart_once_and_starts_no_other_try() {
     assert!(!apart() && !later_try());
 }
 
+/// What the call of the judge in the test below holds: a judge is a plain function, which can only
+/// leave it here.
+static JUDGE_HOLDS: AtomicUsize = AtomicUsize::new(0);
+
 /// Work on memos of its own ([`with_memos_of_its_own`]) has them on the kernel of each call, on
-/// its workers' and on the threads it shares its items with, where the application named memos for
-/// every kernel. After it, also after an error and a panic, this thread's calls are on the
-/// application's again, and no kernel waiting for a call holds any other.
+/// its workers', on the threads it shares its items with and on the thread that judges a blend
+/// ([`crate::body::FinishJudge`]), where the application named memos for every kernel. After it,
+/// also after an error and a panic, this thread's calls are on the application's again, and no
+/// kernel waiting for a call holds any other.
 #[test]
 fn work_on_memos_of_its_own_leaves_the_applications_to_every_other_call() {
     in_own_process(
@@ -2161,10 +2167,23 @@ fn work_on_memos_of_its_own_leaves_the_applications_to_every_other_call() {
                 .unwrap()
             };
             let threads = || map_parallel((0..64).collect(), |_: i32| Ok(call())).unwrap();
+            let judge = || {
+                let judged = |_: Body| {
+                    let held = run("judge", |k| Ok(Arc::as_ptr(&k.certificates) as usize)).ok()?;
+                    JUDGE_HOLDS.store(held, Ordering::SeqCst);
+                    Some(true)
+                };
+                let body = make_box([0.0; 3], [1.0; 3]).unwrap();
+                let judge = crate::body::FinishJudge(judged);
+                let verdict = crate::body::judged_between_calls(body, judge);
+                assert_eq!(verdict, Ok(Some(true)));
+                JUDGE_HOLDS.load(Ordering::SeqCst)
+            };
             let only_the_apps = |when: &str| {
                 assert_eq!(call(), app, "{when}");
                 assert!(workers().iter().all(|&m| m == app), "{when}: workers");
                 assert!(threads().iter().all(|&m| m == app), "{when}: threads");
+                assert_eq!(judge(), app, "{when}: judge");
                 let idle = IDLE.lock().unwrap();
                 assert!(idle.iter().all(|k| held(k) == app), "{when}: idle kernels");
             };
@@ -2176,6 +2195,7 @@ fn work_on_memos_of_its_own_leaves_the_applications_to_every_other_call() {
                 assert_eq!(call(), own, "one set for all of the work");
                 assert!(workers().iter().all(|&m| m == own), "workers");
                 assert!(threads().iter().all(|&m| m == own), "threads");
+                assert_eq!(judge(), own, "judge");
                 let nested = with_memos_of_its_own(call);
                 assert!(nested != own && nested != app);
                 assert_eq!(call(), own, "after work inside it on others");

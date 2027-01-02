@@ -302,7 +302,7 @@ pub fn memos_of_its_own() -> Option<SharedMemos> {
 }
 
 /// [`with_memos_of_its_own`] with the memos of the thread that hands this one its work.
-fn with_own_memos<R>(memos: Option<SharedMemos>, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_own_memos<R>(memos: Option<SharedMemos>, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<SharedMemos>);
     impl Drop for Restore {
         fn drop(&mut self) {
