@@ -1271,6 +1271,10 @@ pub struct Dialog {
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
+    /// The sketch of the last Invert Profiles and its profiles picked before and after: inverting
+    /// again while they are still picked gives the first ones back. Its own sketch, since a pick
+    /// in another one moves `profile_invert_sketch` there.
+    profile_inverted: Option<(u64, [Vec<usize>; 2])>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
@@ -1816,6 +1820,7 @@ impl Dialog {
             started_from_sketch: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
+            profile_inverted: None,
             auto: None,
             reverse: false,
             auto_targets: AutoTargets::default(),
@@ -5172,17 +5177,14 @@ fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
         .or_else(|| s.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id))
 }
 
-/// Swap picked and unpicked drawn profiles of one sketch, including when no profile is picked.
-/// Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// Swap picked and unpicked areas of one sketch. An area inside another counts by itself (a hole's
+/// circle in a plate). With none picked, it takes what was drawn, its holes left open. A second
+/// swap gives the first selection back, whatever it was (#45188). Other input items (for example picked faces) are preserved. The sketch's existing hole and
 /// projection rules are shared with the Browser's "pick sketch" action (#18704).
 fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
     let state = crate::open_meshing::session_world(s);
     let Some(solved) = state.sketch(sketch) else { return false };
-    let candidates = drawn_profiles(solved);
-    if candidates.is_empty() {
-        return false;
-    }
     let Some(input) = d.inputs.first_mut() else { return false };
     let selected: Vec<usize> = input
         .items
@@ -5192,8 +5194,26 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
             _ => None,
         })
         .collect();
+    let sorted = |mut picked: Vec<usize>| {
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+    };
+    let selected = sorted(selected);
+    let again = d.profile_inverted.take().filter(|(of, [_, after])| *of == sketch && *after == selected);
+    let swapped = match again {
+        Some((_, [before, _])) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
+        None => {
+            let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
+            if candidates.is_empty() {
+                return false;
+            }
+            sorted(candidates.into_iter().filter(|index| !selected.contains(index)).collect())
+        }
+    };
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
-    input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
+    input.items.extend(swapped.iter().map(|&index| Sel::Profile { sketch, index }));
+    d.profile_inverted = Some((sketch, [selected, swapped]));
     d.profile_invert_sketch = Some(sketch);
     d.profile_selection_changed = true;
     d.active = 0;
@@ -5266,12 +5286,26 @@ fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
         return outermost_profiles(&ss.profiles).collect();
     }
     let outermost: Vec<&solidcraft_engine::sketch::Profile> = outermost_profiles(&drawn).filter_map(|i| drawn.get(i)).collect();
+    profiles_within(ss, &outermost)
+}
+
+/// As [`drawn_profiles`], with the areas that lie inside others too (a circle in a square).
+fn drawn_areas(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    let drawn = solidcraft_engine::sketch::find_drawn_profiles(&ss.sketch);
+    if drawn.is_empty() {
+        return (0..ss.profiles.len()).collect();
+    }
+    profiles_within(ss, &drawn.iter().collect::<Vec<_>>())
+}
+
+/// The profiles of `ss` that lie in one of `drawn`.
+fn profiles_within(ss: &solidcraft_engine::doc::SolvedSketch, drawn: &[&solidcraft_engine::sketch::Profile]) -> Vec<usize> {
     ss.profiles
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             let probe = p.region.interior_point();
-            outermost.iter().any(|d| d.contains(probe))
+            drawn.iter().any(|d| d.contains(probe))
         })
         .map(|(i, _)| i)
         .collect()
@@ -10695,10 +10729,37 @@ pub(crate) struct RememberedCommand {
     extra: serde_json::Map<String, Value>,
     /// The length unit of the design it was applied in.
     unit: String,
+    /// What each text that names parameters came to there, for a design that lacks one of them.
+    solved: std::collections::BTreeMap<String, String>,
+}
+
+/// Every value text of `kind`: its lengths, counts, angles and ratios.
+fn each_value(doc: &solidcraft_engine::doc::Document, kind: &mut Kind, mut f: impl FnMut(&mut String)) {
+    crate::length_input::fields(doc, kind).into_iter().for_each(&mut f);
+    crate::length_input::remembered_only(kind).into_iter().for_each(&mut f);
+    crate::length_input::numbers(kind).into_iter().for_each(&mut f);
+}
+
+/// Every string in `value`, as [`each_value`] visits a dialog's.
+fn each_string(value: &mut Value, f: &mut impl FnMut(&mut String)) {
+    match value {
+        Value::String(text) => f(text),
+        Value::Array(values) => values.iter_mut().for_each(|value| each_string(value, f)),
+        _ => {}
+    }
 }
 
 /// The extra values of a dialog that hold lengths.
 const REMEMBERED_LENGTHS: [&str; 4] = ["radius2", "mid", "radii", "coil_height"];
+
+/// The extra values that hold angles, which may name parameters too.
+const REMEMBERED_ANGLES: [&str; 2] = ["angle2", "start_angle"];
+
+/// Whether the extra value `key` is an expression. The others name options, and a parameter may
+/// share an option's name (`variable`).
+fn holds_expression(key: &str) -> bool {
+    REMEMBERED_LENGTHS.contains(&key) || REMEMBERED_ANGLES.contains(&key)
+}
 
 /// Every text in `value` (a radius, a list of radii, `[position, radius]` pairs) as
 /// [`crate::length_input::carried`] reads it.
@@ -10854,7 +10915,16 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
     let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
     let unit = crate::length_input::unit(&app.session.doc).into();
-    app.remembered_commands.push(RememberedCommand { kind, extra, unit });
+    let (params, _) = app.session.doc.param_values();
+    let mut solved = std::collections::BTreeMap::new();
+    let mut solve = |text: &mut String| {
+        if let Some(value) = crate::length_input::solved(&app.session.doc, &params, text) {
+            solved.insert(text.clone(), value);
+        }
+    };
+    each_value(&app.session.doc, &mut kind.clone(), &mut solve);
+    extra.iter().filter(|(key, _)| holds_expression(key)).for_each(|(_, value)| each_string(&mut value.clone(), &mut solve));
+    app.remembered_commands.push(RememberedCommand { kind, extra, unit, solved });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
@@ -10866,6 +10936,16 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
     let mut next = last.kind.clone();
+    // A value that names a parameter this design lacks comes back as what it came to.
+    let (params, _) = app.session.doc.param_values();
+    let resolve = |text: &mut String| {
+        if let Some(value) = last.solved.get(text.as_str())
+            && solidcraft_engine::doc::expr::references(text).iter().any(|name| !params.contains_key(name))
+        {
+            text.clone_from(value);
+        }
+    };
+    each_value(&app.session.doc, &mut next, resolve);
     // A length typed without a unit keeps its size where the design reads another one. This comes
     // first: what the match below takes from the new dialog is already in this design's unit.
     for length in crate::length_input::fields(&app.session.doc, &mut next) {
@@ -11043,6 +11123,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for key in remembered_extra_keys(&dialog.kind) {
         if let Some(value) = last.extra.get(*key) {
             let mut value = value.clone();
+            if holds_expression(key) {
+                each_string(&mut value, &mut { resolve });
+            }
             if REMEMBERED_LENGTHS.contains(key) {
                 carried_value(&app.session.doc, &last.unit, &mut value);
             }

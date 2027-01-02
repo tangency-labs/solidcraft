@@ -28048,6 +28048,50 @@ pub fn to_object_body(
     tst.bodies.get(body).map(|b| b.name.clone())
 }
 
+/// Which object point of an extrude: `to`, `from`, or the second side's `to2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectPick {
+    To,
+    From,
+    SecondTo,
+}
+
+/// Faces of two bodies can meet in one object point, and the extrude then takes one of them:
+/// the body it takes and every body with a face there, for a command to say (#40867). `st` is
+/// the model before the extrude `f`. None where only one body holds the point, or where the
+/// choice can't matter: an end at the point's own level (#12968), or, for a new body, flat faces
+/// that all lie at one level.
+pub fn object_point_bodies(doc: &Document, st: &ModelState, f: &Feature, pick: ObjectPick) -> Option<(String, Vec<String>)> {
+    let FeatureKind::Extrude { sketch, extent, operation, .. } = &f.kind else { return None };
+    let [to_named, from_named, _] = extent.named_picks();
+    let (p, reference, named_at) = match pick {
+        ObjectPick::To => (extent.to, &extent.to_ref, 0),
+        ObjectPick::From => (extent.from, &extent.from_ref, usize::from(to_named)),
+        ObjectPick::SecondTo => (extent.to2, &extent.to2_ref, usize::from(to_named) + usize::from(from_named)),
+    };
+    let p = p.filter(|_| reference.is_none())?.0;
+    let ss = sketch_in_feature_frame(doc, st.sketch(sketch.0)?, f.component).ok()?;
+    let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements).ok()?;
+    // Only faces the point lies on, not every face within the pick's tolerance.
+    let near = faces_near(&tst, p, 1e-3, &[]);
+    let nearest = near.first()?.0;
+    let held: std::collections::BTreeMap<usize, u32> =
+        near.iter().rev().filter(|face| face.0 <= nearest + 1e-8).map(|face| (face.1, face.2)).collect();
+    if held.len() < 2 {
+        return None;
+    }
+    let taken = object_face_at_level(&tst, f.face_names.get(named_at).map(String::as_str), p, &ss.plane)?;
+    if !held.contains_key(&taken.0) || (pick != ObjectPick::From && on_edge_without_cap(&tst, taken, p, ss.plane.normal())) {
+        return None;
+    }
+    let flat_at_point = |(&body, &face): (&usize, &u32)| square_face_level(&tst, (body, face as usize), &ss.plane).is_some();
+    if *operation == Operation::NewBody && held.iter().all(flat_at_point) {
+        return None;
+    }
+    let name = |i: &usize| tst.bodies.get(*i).map(|b| b.name.clone());
+    Some((name(&taken.0)?, held.keys().filter_map(name).collect()))
+}
+
 /// How far apart (mm) profiles must stay for their extruded tools to be cut as one.
 const APART_GAP: f64 = 1e-3;
 
