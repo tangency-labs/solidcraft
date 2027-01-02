@@ -1133,6 +1133,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plate_face_history = f.plate_face_history;
             // A copied Boundary Surface through a curve network names its face as its original does.
             nf.network_face_history = f.network_face_history;
+            // A copied Patch names its edges as its original does (#37049).
+            nf.edges_along = f.edges_along;
             // A copied Stitch keeps its original's face naming mode (#44858).
             nf.geometry_face_names = f.geometry_face_names;
             // A copied Import of a linked design names its faces after that design's, as its original

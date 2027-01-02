@@ -214,6 +214,17 @@ impl Profile {
         self.region.holes.iter().zip(&self.hole_seg_sources).map(|(lp, srcs)| loop_pieces(sk, lp, srcs)).collect()
     }
 
+    /// The id of the curve each segment of the region lies on: the outer loop's segments, then each
+    /// hole's, in the region's order. Empty when source provenance is unavailable, as for
+    /// [`Self::outer_pieces`].
+    pub(crate) fn segment_curves(&self) -> Vec<Vec<String>> {
+        let ids = |sources: &Vec<LoopSegSource>| -> Vec<String> { sources.iter().map(|source| source.id.clone()).collect() };
+        let curves: Vec<Vec<String>> = std::iter::once(&self.outer_seg_sources).chain(&self.hole_seg_sources).map(ids).collect();
+        let mut segments = self.region.loops().map(|lp| lp.segs.len());
+        let each = curves.iter().all(|ids| segments.next() == Some(ids.len())) && segments.next().is_none();
+        if each { curves } else { Vec::new() }
+    }
+
     /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
     /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {

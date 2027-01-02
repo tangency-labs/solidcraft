@@ -2957,6 +2957,7 @@ mod tests {
                 region: shape.region.clone(),
                 outer_curves: ids(l),
                 hole_curves: Vec::new(),
+                segment_curves: Vec::new(),
                 outer_whole: true,
                 holes_whole: Vec::new(),
                 area: shape.area,

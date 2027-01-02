@@ -34,6 +34,9 @@ pub struct Profile3D {
     pub outer_curves: Vec<String>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// The id of the curve each segment of `region` lies on: the outer loop's segments, then each
+    /// hole's, in the region's order. Empty where that isn't known.
+    pub segment_curves: Vec<Vec<String>>,
     /// Whether the outer loop runs along the whole of each of its curves. It does not where they
     /// cross each other or themselves (one lobe of a figure eight), run on past the loop or leave
     /// its plane: the whole curves of `outer_curves`, end to end, are then not this loop.
@@ -355,6 +358,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             if !seen.insert(key) {
                 continue;
             }
+            let segment_curves = p.segment_curves();
             let outer_whole = whole(&p.region.outer, &outer);
             let holes_whole = holes.iter().enumerate().map(|(k, ids)| p.region.holes.get(k).is_some_and(|h| whole(h, ids))).collect();
             out.push(Profile3D {
@@ -362,6 +366,7 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
                 region: p.region,
                 outer_curves: outer,
                 hole_curves: holes,
+                segment_curves,
                 outer_whole,
                 holes_whole,
                 area: p.area,

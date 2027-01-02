@@ -13,7 +13,7 @@ pub use solidcraft_kernel_solidcore::surfaces::*;
 pub use crate::{
     extrude_sheet_tapered, faces_crossed_from, loft_sheet_merge_tangent, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped,
     loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, patch_region,
-    rounded_parts, thicken, thicken_opposite_sides,
+    patch_region_from, rounded_parts, thicken, thicken_opposite_sides,
 };
 
 /// Not given out: the router has no facade for these, and the app needs none.

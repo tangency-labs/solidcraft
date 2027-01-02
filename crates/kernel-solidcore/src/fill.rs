@@ -41,7 +41,7 @@ pub use solidcraft_kernel_api::op_values::{PastHeights, PatchReport, PatchSpec};
 mod path;
 mod rechart;
 
-pub use path::patch_path;
+pub use path::{patch_path, patch_path_from};
 
 /// Rebuild one singular subdivision chart on its original exact rim. This is
 /// deliberately separate from exact generic NURBS sheet construction.

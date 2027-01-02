@@ -4123,6 +4123,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // An edit never changes how a Patch names its edges, but one given body edges numbers them (#37049).
+    nf.edges_along = f.edges_along && solidcraft_doc::names_edges_along(&nf.kind);
     refuse_construction_loop(&s.doc, &f, &nf.kind, cmd)?;
     refuse_later_face_plane(&s.doc, &f, &nf.kind, cmd)?;
     let worked = super::working_features(s);
@@ -8668,6 +8670,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         slot.sheet_by_order = new.sheet_by_order;
         // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
         slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
+        // An edit never changes how a Patch names its edges, but one given body edges numbers them (#37049).
+        slot.edges_along = old.edges_along && solidcraft_doc::names_edges_along(&slot.kind);
         if slot.exact_box_pick {
             let before = s.model.state_before(id);
             let (refs, names) = solidcraft_doc::surface_edge_picks(&s.doc, &before, slot.component, &slot.kind, true, Some(&old));

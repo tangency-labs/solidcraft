@@ -8437,6 +8437,13 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// The edges of a Patch of a sketch are named by the sketch curves they run along
+    /// (`F2:along:l3|F2:face:0`), and so are the walls Thicken makes on them (#37049): an edit of the
+    /// sketch can't give one the name of another. Set on such a Patch when it is made, and taken off
+    /// when it is given body edges instead ([`crate::names_edges_along`]). One without it (saved before
+    /// then) numbers its edges by where they lie, as older builds did, however it is edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edges_along: bool,
     /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
     /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
     /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
@@ -12559,6 +12566,7 @@ impl Document {
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            edges_along: false,
             geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,

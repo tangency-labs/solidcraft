@@ -734,6 +734,10 @@ impl Writer {
         if !lines.is_empty() {
             r["lines_under"] = json!(lines);
         }
+        // By edge, what the edges of a patch run along.
+        if let Some(along) = crate::naming::runs_along(b) {
+            r["runs_along"] = json!(*along);
+        }
         if b.names.chain() != b.names.depth().unwrap_or(1) {
             r["chain"] = json!(b.names.chain());
         }
@@ -1539,6 +1543,13 @@ impl SavedModel {
             .over_lines(r.get("lines_under").map(|s| decode(s).map_err(|_| bad("saved model: names"))).transpose()?.unwrap_or_default());
             if let Some(chain) = chain {
                 b.names = b.names.with_chain(chain);
+            }
+            if let Some(value) = r.get("runs_along") {
+                let along: Vec<Option<String>> = decode(value).map_err(|_| bad("saved model: patch edges"))?;
+                if along.len() != b.body.edge_count() || !along.iter().flatten().all(|part| crate::patch_edges::is_along(part)) {
+                    return Err(bad("saved model: patch edges"));
+                }
+                b.names = b.names.running_along(Some(Arc::new(along)));
             }
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
