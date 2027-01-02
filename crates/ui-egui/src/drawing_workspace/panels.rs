@@ -457,7 +457,7 @@ type MarksRead = (bool, bool, AutoKinds, AutoKinds);
 /// flat pattern, a broken view.
 fn marks_read(drawing: &Drawing, view: &solidcraft_engine::doc::drawing::view::View) -> Option<MarksRead> {
     use solidcraft_engine::drawing_view::{no_model_edges, unsupported_centre_view};
-    let readable = view.breaks.is_none() && no_model_edges(view).is_none() && unsupported_centre_view(drawing, view.id).is_none();
+    let readable = view.breaks.is_none() && no_model_edges(drawing, view.id).is_none() && unsupported_centre_view(drawing, view.id).is_none();
     let followed = view.kind.parent().map_or(drawing.auto_centres().kinds, |parent| drawing.auto_kinds(parent));
     let own = view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some());
     readable.then(|| (view.centre_marks.is_some(), own, drawing.auto_kinds(view.id), followed))
@@ -1085,6 +1085,18 @@ pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
     parse_number(typed.trim().trim_end_matches(suffix))
 }
 
+/// The upper and lower limit that Plus and Minus give, from the size and with the sign each is
+/// printed with: Minus is taken off, so a negative one there is above the size (#46009). Rounded to
+/// the six decimals a drawing prints at most, so a third reads 0.333333.
+fn limits_from_size(fields: &ToleranceFields, suffix: &str) -> Option<[String; 2]> {
+    let signed = |value: f64| match (value * 1e6).round() / 1e6 {
+        v if v > 0.0 => format!("+{v}"),
+        v if v < 0.0 => format!("\u{2212}{}", -v),
+        _ => "0".to_string(),
+    };
+    Some([signed(tolerance_number(&fields.first, suffix)?), signed(-tolerance_number(&fields.second, suffix)?)])
+}
+
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
 /// as typed: null for none, `None` while a field is not a number or the fit is empty.
 fn tolerance_param(fields: &ToleranceFields, suffix: &str) -> Option<Value> {
@@ -1218,6 +1230,10 @@ fn role_and_tolerance(ui: &mut egui::Ui, edit: &mut DimensionEdit, suffix: &str)
             1 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+                if let Some([upper, lower]) = limits_from_size(fields, suffix) {
+                    let text = tr!("ui.drawing_panel.tolerance_from_size", upper = &upper, lower = &lower);
+                    ui_kit::text(ui, &text, ui_kit::Text::Note("ui.drawing_panel.tolerance_from_size"));
+                }
             }
             2 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
@@ -2106,6 +2122,9 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         {
             change_sheet(app, sheet.id, "scale", json!(scale));
         }
+        if !typed.is_empty() && typed_scale(typed).is_none() {
+            ui_kit::refuse_typed(&context, "");
+        }
         context.data_mut(|data| data.remove::<String>(id));
     } else if response.changed() {
         context.data_mut(|data| data.insert_temp(id, text));
@@ -2188,6 +2207,9 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
             && value != sheet.dpi
         {
             change_sheet(app, sheet.id, "dpi", json!(value));
+        }
+        if picture_dpi(&dpi).is_none() {
+            ui_kit::refuse_typed(&context, "");
         }
         context.data_mut(|data| data.remove::<String>(dpi_id));
     } else if response.changed() {

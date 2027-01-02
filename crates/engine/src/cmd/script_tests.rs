@@ -1340,6 +1340,25 @@ fn a_standard_part_replays_with_its_seat_joint() {
     same(&mut s, &mut t);
 }
 
+/// #45023: a standard part whose body was named keeps that name in the script; one the design
+/// named itself is counted again by the replay.
+#[test]
+fn a_standard_part_replays_with_its_bodys_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5}));
+    run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [10, 10, 5], "body_name": "Lock nut"}));
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [30, 10, 5]}));
+    // Asked for, a name that looks counted, and one that another body has.
+    run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "point": [10, 30, 5], "body_name": "Body42"}));
+    run(&mut s, "parts.insert", json!({"family": "hex_nut", "size": "M6", "point": [30, 30, 5], "body_name": "Lock nut"}));
+    let script = script(&mut s);
+    let inserts: Vec<&Value> = script["commands"].as_array().unwrap().iter().filter(|c| c["command"] == "parts.insert").collect();
+    let names: Vec<Option<&str>> = inserts.iter().map(|c| c["params"]["body_name"].as_str()).collect();
+    assert_eq!(names, [Some("Lock nut"), None, Some("Body42"), Some("Lock nut")], "{script:#}");
+    let mut t = replay(&script);
+    same(&mut s, &mut t);
+}
+
 #[test]
 fn a_component_name_split_replays_with_its_authored_properties() {
     let mut s = Session::default();

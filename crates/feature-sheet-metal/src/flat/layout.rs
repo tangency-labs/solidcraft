@@ -1656,7 +1656,7 @@ fn add_zone(
                     out.narrow.push((j, side_no, end));
                 }
             }
-            for (no, (relief, u, end, run_on)) in [(&bend.relief.0, u0, lo, u0 - lo), (&bend.relief.1, u1, hi, hi - u1)].into_iter().enumerate() {
+            for (end_no, relief, u, end, run_on) in [(0, &bend.relief.0, u0, lo, u0 - lo), (1, &bend.relief.1, u1, hi, hi - u1)] {
                 let width = match *relief {
                     Relief::Slot { width, .. } | Relief::Obround { width, .. } => width,
                     Relief::Lean { width, .. } if depth > 0.0 => width,
@@ -1667,8 +1667,8 @@ fn add_zone(
                 }
                 // What the bend keeps there (see `goes`) the band leaves, as it ends below: no corner
                 // of its.
-                let out_dir = if no == 0 { -1.0 } else { 1.0 };
-                if narrow(relief, run_on) && !goes(no, relief, run_on) && supported(relief, u, out_dir) {
+                let out_dir = if end_no == 0 { -1.0 } else { 1.0 };
+                if narrow(relief, run_on) && !goes(end_no, relief, run_on) && supported(relief, u, out_dir) {
                     continue;
                 }
                 let stretch = |from: f64, to: f64| {

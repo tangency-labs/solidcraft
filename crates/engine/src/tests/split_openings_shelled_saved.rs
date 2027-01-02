@@ -121,6 +121,43 @@ fn a_shell_open_at_a_dome_with_its_rim_in_four_saved_by_0_78_0_gets_its_rim_back
     holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
 }
 
+/// #46115: `shell-dome-beside-hole-flat-rim-0.79.0.sc`, saved by SolidCraft 0.79.0, holds two pins of
+/// radius 20 and height 36 with a half ball on top and an upright hole of radius 4, 9 beside the
+/// axis, shelled open at the ball. 0.79.0 cut both rims flat where the ball begins.
+/// - Pin, wall 10: 48869.613705 as saved. The cavity is the pin within the radius 10 and above
+///   z = 10, less the cylinder of radius 14 about the hole, so 55622.684033 is left.
+/// - Thick, wall 14: 54260.586570 as saved. The cylinder of radius 18 about the hole holds all of
+///   the cavity, so there is none: the shell is refused, and the pin stays solid, 59299.638372.
+///
+/// The volumes are slices along z, each a disc less what it shares with the hole's, worked out
+/// without the kernel. The design opens as saved, the note names both, and Undo shows them rebuilt.
+#[test]
+fn pins_open_at_a_dome_beside_a_hole_saved_by_0_79_0_say_what_changed() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-dome-beside-hole-flat-rim-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shown = |s: &mut Session, when: &str, want: [(&str, f64); 2]| {
+        let m = run(s, "inspect.measure", json!({}));
+        for (name, volume) in want {
+            let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name);
+            let got = body.and_then(|b| b["volume_mm3"].as_f64()).unwrap_or_else(|| panic!("{when}: no {name} in {m}"));
+            assert!(rel(got, volume) < 1e-9, "{when}: {name} {got} against {volume}");
+        }
+    };
+    let saved = [("Pin", 48_869.613_705_024_6), ("Thick", 54_260.586_569_901_8)];
+    shown(&mut s, "shown as saved", saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Pin") && said.contains("Thick"), "{said}");
+    shown(&mut s, "kept as saved", saved);
+    run(&mut s, "edit.undo", json!({}));
+    let refused: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(
+        refused.len() == 1 && refused[0].contains("a wall of 14 mm: the walls around the part's holes and cuts leave no room for a hollow"),
+        "{refused:?}"
+    );
+    shown(&mut s, "rebuilt", [("Pin", 55_622.684_032_8), ("Thick", 59_299.638_372_4)]);
+}
+
 /// #38184: `shell-loft-seam-at-start-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a loft
 /// 7.4 high through two closed splines, shelled 1.56 inward and open at its top. A connector put
 /// the loft's seam at 5/6 of both splines, where 0.69.0 built the shell; it was then moved to
