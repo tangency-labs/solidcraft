@@ -80,7 +80,10 @@ fail-fast = false
 status-level = "pass"
 final-status-level = "slow"
 failure-output = "immediate-final"
-slow-timeout = { period = "60s" }
+# A test still running after 20 minutes is stopped and fails, so that one that became far slower fails in
+# its own pull request. The longest took about 12.5 minutes in the nightly runs of 30 December 2026 to
+# 1 January 2027.
+slow-timeout = { period = "60s", terminate-after = 20 }
 
 [profile.ci.junit]
 path = "junit.xml"
@@ -239,6 +242,8 @@ test-group = "gpu-path"
 # worker reservation and slow-test priorities above independent of this runner.
 [profile.local-ci]
 inherits = "ci"
+# No limit here: a slower computer may need longer for the same test.
+slow-timeout = { period = "60s" }
 
 [[profile.local-ci.overrides]]
 filter = "binary(action_matrix) & test(=action_matrix_sample)"
