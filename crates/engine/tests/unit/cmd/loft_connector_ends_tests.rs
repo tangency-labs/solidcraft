@@ -45,6 +45,18 @@ fn has_edge(s: &Session, a: [f64; 3], b: [f64; 3]) -> bool {
     ends.iter().any(|[p, q]| (near(*p, a) && near(*q, b)) || (near(*p, b) && near(*q, a)))
 }
 
+/// Whether the loft's edge from `a` to `b` passes through `mid`.
+fn edge_passes(s: &Session, a: [f64; 3], mid: [f64; 3], b: [f64; 3]) -> bool {
+    let st = s.model.state();
+    let body = &st.bodies.iter().find(|m| m.name == "Loft").unwrap().body;
+    let ends = body.edge_ends(1e-3).unwrap();
+    let near = |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-6);
+    body.edges_within(mid.into(), 1e-6).unwrap().iter().any(|(e, _)| {
+        let [p, q] = ends[*e].map(|p| [p.x, p.y, p.z]);
+        (near(p, a) && near(q, b)) || (near(p, b) && near(q, a))
+    })
+}
+
 /// The corners of a square of side 20, counter-clockwise; `l1` runs from the first to the second.
 const CORNERS: [[f64; 2]; 4] = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
 
@@ -268,7 +280,7 @@ fn connectors_run_through_an_inner_section_with_both_ends_above_g0() {
         loft(&mut s, command, sections.clone(), more.clone()).unwrap();
         bulges(&mut s, command, &sections, more);
         for i in 0..4 {
-            assert!(has_edge(&s, corner(i, 0.0), corner(i + 2, 40.0)), "{command}: corner {i}");
+            assert!(edge_passes(&s, corner(i, 0.0), corner(i + 1, 20.0), corner(i + 2, 40.0)), "{command}: corner {i}");
         }
     }
 }
@@ -345,7 +357,8 @@ fn loop_3d(s: &mut Session, name: &str, points: &[[f64; 3]]) {
     run(s, "sketch.finish", json!({}));
 }
 
-/// The squares drawn as loops of 3D sketches, both or one of them: with every corner joined to the
+/// The squares drawn as loops of 3D sketches, both or one of them, the planar one given by its
+/// sketch, its profile or its curves: with every corner joined to the
 /// next one round the ruled walls are the planar loft's, 4 ∫∫ |(20 (1 - v), 20 v, 20) x
 /// (20 (1 - u), 20 u, 0)| = 1441.1395.
 #[test]
@@ -365,6 +378,8 @@ fn connectors_turn_a_loft_between_closed_3d_sketch_loops() {
         (json!([flat("A"), flat("B")]), mixed("l", "l")),
         (json!([space("P"), space("Q")]), mixed("w", "w")),
         (json!([flat("A"), space("Q")]), mixed("l", "w")),
+        (json!([{"sketch": "A", "profiles": [0]}, space("Q")]), mixed("l", "w")),
+        (json!([{"sketch": "A", "curves": ["l1", "l2", "l3", "l4"]}, space("Q")]), mixed("l", "w")),
         (json!([space("P"), flat("B")]), mixed("w", "l")),
     ] {
         let mut s = s.scratch();
@@ -399,7 +414,9 @@ fn a_connector_part_way_along_an_arc_of_a_closed_3d_loop_is_at_its_angle() {
 }
 
 /// What connectors on closed 3D loops are refused with, as on planar sections: not one point a
-/// section, a curve the section does not have, and two that come round in another order.
+/// section, two that come round in another order, and a curve that is gone or not the section's: one
+/// its sketch has beside the loop (`w5`, `l5`), or none of that name (`w9`, `l9`), on a section in
+/// space and on a planar one given by its sketch.
 #[test]
 fn connectors_on_closed_3d_loops_are_refused_where_they_do_not_pair() {
     let mut s = Session::default();
@@ -416,6 +433,25 @@ fn connectors_on_closed_3d_loops_are_refused_where_they_do_not_pair() {
     ] {
         let why = loft(&mut s, "surface.loft", sections.clone(), json!({"connectors": connectors})).unwrap_err();
         assert!(why.contains(says), "{why}");
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "R"}));
+    run(&mut s, "sketch.line3d", json!({"points": [corner(0, 0.0), corner(1, 0.0), corner(2, 0.0), corner(3, 0.0), corner(0, 0.0)]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30, 0, 0], [40, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": CORNERS, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let planar = json!({"sketch": "A"});
+    // Each of them lofts with a connector on a curve it has.
+    for (first, own) in [(space("R"), "w1"), (planar.clone(), "l1")] {
+        let sections = json!([first, space("Q")]);
+        loft(&mut s.scratch(), "surface.loft", sections, json!({"connectors": [on(own, "w1")]})).unwrap();
+    }
+    for (first, curve) in [(space("R"), "w5"), (space("R"), "w9"), (planar.clone(), "l5"), (planar, "l9")] {
+        let sections = json!([first, space("Q")]);
+        let why = loft(&mut s, "surface.loft", sections, json!({"connectors": [on(curve, "w1")]})).unwrap_err();
+        assert!(why.contains("no point on section 1") && why.contains(curve), "{why}");
     }
 }
 

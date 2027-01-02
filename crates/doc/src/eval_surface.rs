@@ -5639,7 +5639,9 @@ fn space_connector_points(
             }
             let id = &point.curve;
             let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
-            if !sec.curves.iter().any(|k| k == id) {
+            // A planar section can name no curves (the sketch's one profile, or `profiles`): where
+            // the point is on it is asked below, as a planar loft asks.
+            if !sec.curves.is_empty() && !sec.curves.iter().any(|k| k == id) {
                 return Err(lost());
             }
             let raw = loft_section_sketch(doc, st, sec)?;
