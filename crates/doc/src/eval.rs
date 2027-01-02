@@ -54453,6 +54453,19 @@ mod cache_retention_tests {
         let mut cache = ancestry::Ancestry::default();
         assert_eq!(pinned_ancestor_bytes(&state), with_stock);
         assert_eq!(cache.pinned_after(&state, &detach), with_stock);
+        // A pair can repeat a solid. With joint stock the same pair can
+        // retain A, B, A, so comparing only neighbours would deduct A twice.
+        let mut a = sources[64].clone();
+        a.names = crate::naming::NameCell::same(&state.bodies[65]);
+        let mut pair = ModelState { bodies: vec![a.clone(), a.clone()].into(), ..Default::default() };
+        let spare = sources[65].body.retained_bytes();
+        assert_eq!(cache.pinned(&pair), spare);
+        assert_eq!(cache.pinned_after(&pair, &[true, false]), spare);
+        pair.bodies = vec![a, state.bodies[0].clone()].into();
+        assert_eq!(cache.pinned(&pair), spare);
+        pair.frame_members = state.frame_members.clone();
+        assert_eq!(pinned_ancestor_bytes(&pair), spare);
+        assert_eq!(cache.pinned(&pair), spare);
         state.frame_members.clear();
         assert_eq!(cache.pinned_after(&state, &detach), other);
     }

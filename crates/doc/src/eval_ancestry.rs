@@ -177,15 +177,25 @@ impl Ancestry {
             return 0;
         }
         let reach = self.union_of(&reached);
-        // Only numbered solids can be in reach. An address always maps to a
-        // single number for this walk. Mark it once even if two bodies or the
-        // joint stock share the same record.
-        let mut counted = vec![0u64; self.weights.len().div_ceil(64)];
+        // With at most two solids a repeat must match the previous one.
+        // Joint stock can add a third record even with two visible bodies.
+        let pair = state.bodies.len() <= 2 && !state.keeps_stock();
+        let mut previous = None;
+        // Only mark numbers in reach. Earlier walks can have numbered many
+        // more solids than the blocks kept by this state.
+        let words = self.weights.len().div_ceil(64).min(reach.blocks.len() * WORDS);
+        let mut counted = if pair { Vec::new() } else { vec![0u64; words] };
         let mut bytes = reach.bytes;
         for b in state.retained_bodies() {
             if let Some(&n) = self.numbers.get(&b.body.solid_id())
                 && reach.contains(n)
             {
+                if pair {
+                    if previous.replace(n) != Some(n) {
+                        bytes = bytes.saturating_sub(self.weights[n]);
+                    }
+                    continue;
+                }
                 let bit = 1u64 << (n % 64);
                 let word = &mut counted[n / 64];
                 if *word & bit == 0 {
