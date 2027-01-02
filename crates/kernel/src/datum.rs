@@ -300,6 +300,21 @@ pub fn surface_axis(s: FaceSurface) -> Result<Line> {
     }
 }
 
+/// The point of the line along which the tangent plane at `on` touches a cylinder or cone, level
+/// along the axis with `level`.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), another kind of surface, or a number not
+/// finite.
+pub fn contact_point_level(s: FaceSurface, on: Vec3, level: Vec3) -> Result<Vec3> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.contact_point_level(s, on, level)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("contact_point_level")),
+    }
+}
+
 /// The centre of a sphere or torus.
 ///
 /// # Errors

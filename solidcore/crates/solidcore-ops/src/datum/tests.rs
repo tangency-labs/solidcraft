@@ -428,6 +428,35 @@ fn the_tangent_of_a_sphere_at_a_point() {
 }
 
 #[test]
+fn the_line_of_contact_at_the_height_of_a_point() {
+    let cylinder = Analytic::Cylinder {
+        origin: [60.0, 0.0, 0.0],
+        axis: Z,
+        radius: 5.0,
+    };
+    // Only the point's height along the axis counts, not how far from the axis it lies.
+    let at = contact_point_level(&cylinder, [65.0, 0.0, 3.0], [0.0, 7.0, 15.0]).unwrap();
+    assert_close(at, [65.0, 0.0, 15.0], 1e-9);
+    // Radius 25 at z = 0 and 15 at z = 30, so 25 - z / 3: the apex is at z = 75.
+    let cone = Analytic::Cone {
+        apex: [0.0, 0.0, 75.0],
+        axis: [0.0, 0.0, -1.0],
+        half_angle: (1.0_f64 / 3.0).atan(),
+    };
+    let on = [25.0 - 5.0 / 3.0, 0.0, 5.0];
+    let at = contact_point_level(&cone, on, [0.0, 7.0, 13.75]).unwrap();
+    assert_close(at, [25.0 - 13.75 / 3.0, 0.0, 13.75], 1e-9);
+    let sphere = Analytic::Sphere {
+        centre: [0.0; 3],
+        radius: 5.0,
+    };
+    assert_eq!(
+        contact_point_level(&sphere, [5.0, 0.0, 0.0], [0.0; 3]),
+        Err(Error::Argument)
+    );
+}
+
+#[test]
 fn a_cylinder_has_its_axis_and_a_plane_none() {
     let cylinder = Analytic::Cylinder {
         origin: [60.0, 0.0, 0.0],
@@ -727,7 +756,7 @@ fn an_edge_runs_beside_a_point_past_its_end() {
 /// length gives no direction.
 #[test]
 fn an_edge_with_no_derivative_at_its_end_runs_the_way_it_leaves_it() {
-    use crate::sweep::{extrude, Curve as Section, DraftCorner};
+    use crate::sweep::{Curve as Section, DraftCorner, extrude};
     let points = [[0.0, 0.0], [0.0, 0.0], [6.0, 4.0], [10.0, 0.0]];
     let profile = [
         Section::Nurbs {

@@ -107,6 +107,9 @@ pub trait Datums: Backend {
     ) -> Result<([Vec3; 2], [bool; 2]), DatumRefused>;
     /// The axis of a cylinder, cone or torus.
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused>;
+    /// The point of the line along which the tangent plane at `on` touches a cylinder or cone,
+    /// level along the axis with `level`.
+    fn contact_point_level(&self, s: FaceSurface, on: Vec3, level: Vec3) -> Result<Vec3, DatumRefused>;
     /// The centre of a sphere or torus.
     fn surface_centre(&self, s: FaceSurface) -> Result<Vec3, DatumRefused>;
     /// The line edge `edge` of `record` is.

@@ -172,6 +172,10 @@ impl Datums for Solidcore {
         od::surface_axis(&analytic(s)).map(line_out).map_err(|e| err("surface_axis", e))
     }
 
+    fn contact_point_level(&self, s: FaceSurface, on: Vec3, level: Vec3) -> Result<Vec3, DatumRefused> {
+        od::contact_point_level(&analytic(s), arr(on), arr(level)).map(vec3).map_err(|e| err("contact_point_level", e))
+    }
+
     fn surface_centre(&self, s: FaceSurface) -> Result<Vec3, DatumRefused> {
         od::surface_centre(&analytic(s)).map(vec3).map_err(|e| err("surface_centre", e))
     }
