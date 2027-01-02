@@ -1,0 +1,1 @@
+blend: a chamfer of a circular rim that runs past its flat face onto a round at the flat's edge stays the cone it is on the flat, where it took off too much or was refused (#45171)
