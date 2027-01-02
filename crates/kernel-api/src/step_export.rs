@@ -7,7 +7,9 @@
 //! annotation becomes which record is decided above it.
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
+pub use solidcore_record::step::length_unit::LengthUnit;
 pub use solidcore_record::step::protocol::Ap242Edition;
+pub use solidcore_record::step::tables::TableSource;
 use std::collections::BTreeSet;
 
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
@@ -75,6 +77,8 @@ pub struct StepHeader {
     pub description: String,
     /// The AP242 edition a STEP file declares (IGES has none).
     pub edition: Ap242Edition,
+    /// The unit a STEP file states its lengths in (an IGES file is in millimetres).
+    pub length_unit: LengthUnit,
 }
 
 /// STEP text and the exact written identity of each input body's faces.
@@ -294,6 +298,8 @@ pub struct ReadPmi {
     pub pmi: StepPmi,
     /// Which of the file's datums the records of `pmi` establish and name.
     pub datum_ids: PmiDatumIds,
+    /// Table evidence from this exchange, independent of the annotations brought in.
+    pub table_sources: Vec<TableSource>,
     /// One line for each record left out, saying which and why.
     pub not_read: Vec<String>,
 }

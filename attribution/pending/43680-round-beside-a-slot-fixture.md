@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/fillet-foot-beside-a-slot-0.76.0.sc` | SolidCraft | a rib on a plate beside a slot with a 3.6 mm round at its foot, made from its numbers in the test and saved with SolidCraft 0.76.0 (#43680) | MIT OR Apache-2.0 |

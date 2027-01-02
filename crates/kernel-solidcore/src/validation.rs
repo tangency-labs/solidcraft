@@ -229,7 +229,7 @@ pub fn noted_folds<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> NotedFolds
 
 /// Whose check an [`Unchecked`] is: a record's, or a body another kernel holds (its record not
 /// read to say so).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Of {
     Record(std::sync::Weak<Record>),
     Held(std::sync::Weak<crate::held::HeldCell>),
@@ -238,14 +238,14 @@ enum Of {
 /// An operand of a step left unchecked: its record, or the body another kernel holds, whose
 /// record is read only should the step's result fail its check. With where its faces came from,
 /// to tell an imported edge from one made here ([`with_loose_edge_note`]).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Operand {
     form: OperandForm,
     sources: Option<Arc<Vec<Option<crate::FaceSource>>>>,
 }
 
 /// What an [`Operand`]'s record is read from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum OperandForm {
     Record(Arc<Record>),
     Held(Arc<crate::held::HeldCell>),
@@ -295,6 +295,19 @@ impl Unchecked {
         })
     }
 
+    /// This again, with operands of its own to take.
+    fn again(&self) -> Unchecked {
+        Unchecked {
+            of: self.of.clone(),
+            what: self.what.clone(),
+            cut_target: self.cut_target,
+            proved: self.proved,
+            operands: std::sync::Mutex::new(self.operands.lock().ok().and_then(|o| o.clone())),
+            fold: self.fold.clone(),
+            swept: self.swept.clone(),
+        }
+    }
+
     /// The step's operands, taken (once), when this is `record`'s.
     fn take(&self, record: &crate::body::RecordCell) -> Option<Vec<Operand>> {
         let mine = match (&self.of, record) {
@@ -341,7 +354,7 @@ fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<D
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    let check = if stitched { brep.check_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
+    let check = if stitched { brep.check_owned_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
     check.map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
@@ -353,7 +366,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
         return held;
     }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
-        Ok(copy) => copy.check_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Ok(copy) => copy.check_owned_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded_scoped(what, body.record(), true),
     }
 }
@@ -394,7 +407,7 @@ pub(crate) fn would_keep(what: &str, body: &Body, operands: &[&Body]) -> Result<
         };
         match &check {
             Ok(c) => know(o, |k| k.check = Some(c.clone())),
-            Err(solidcraft_smlib::Error::Cancelled(_)) => return check.map(|_| false).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+            Err(e) if crate::smlib_stopped(e) => return Err(crate::smlib_error(format!("{what}: check"), e)),
             Err(_) => {}
         }
         checks.push(check);
@@ -1000,15 +1013,14 @@ fn smlib_edge_of(order: Option<&solidcraft_smlib::history::Order>, e: usize) -> 
 /// of it: `Ok(Some(true))` when the curve fails one ([`CURVE_SHAPE_TESTS`]), `Ok(None)` when it
 /// passes them all, `Err` when the verdict cannot be had — the record's edge order cannot be
 /// proven ([`smlib_record_ordered`] failing, [`smlib_edge_of`] `None`), or the local check
-/// failed. A cancellation comes out as `Err(Some(..))` so it reaches the caller as one
-/// ([`solidcraft_smlib::Error::Cancelled`]); any other failure is `Err(None)`, a refusal rather
-/// than a pass.
+/// failed. Stopped work comes out as `Err(Some(..))` so it reaches the caller as that
+/// ([`crate::smlib_stopped`]); any other failure is `Err(None)`, a refusal rather than a pass.
 fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Option<bool>, Option<solidcraft_smlib::Error>> {
     let (brep, order) = crate::native::smlib_record_ordered(body.record()).map_err(|_| None)?;
     let at = smlib_edge_of(order.as_ref(), e).ok_or(None)?;
     match brep.check_local(&[], &[at], CheckLevel::All) {
         Ok(check) => Ok(has_curve_shape_failure(&check.text).then_some(true)),
-        Err(e @ solidcraft_smlib::Error::Cancelled(_)) => Err(Some(e)),
+        Err(e) if crate::smlib_stopped(&e) => Err(Some(e)),
         Err(_) => Err(None),
     }
 }
@@ -1052,7 +1064,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
             // a clean result edge has nothing to waive
             Ok(None) | Ok(Some(false)) => continue,
             Ok(Some(true)) => {}
-            Err(Some(cancelled)) => return Err(cancelled),
+            Err(Some(stopped)) => return Err(stopped),
             Err(None) => return Ok(false),
         }
         // The curve is the operands' own only where its history says an operand edge made it, and
@@ -1064,7 +1076,7 @@ pub(crate) fn carried_curve_faults_of_stitch(
             match edge_fails_curve_shape_test(operand, *edge) {
                 Ok(Some(true)) => carried = true,
                 Ok(None) | Ok(Some(false)) => {}
-                Err(Some(cancelled)) => return Err(cancelled),
+                Err(Some(stopped)) => return Err(stopped),
                 Err(None) => return Ok(false),
             }
         }
@@ -1081,6 +1093,18 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
     err.failed_words().is_some_and(|msg| msg.contains("SMLib's check refuses the result:"))
 }
 
+/// A mesh has no B-rep to check. A stitch that passed as made (#32959) has already had
+/// its feature-end check, whether that check runs here or on another thread (#38599).
+fn no_kept_check_needed(body: &Body) -> bool {
+    body.is_mesh() || (body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed))
+}
+
+/// A stitch left for the end of the feature keeps its own tolerance rules on either thread.
+fn check_kept_step(what: &str, body: &Body, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
+    let check = if what == "SMLib stitch" { check_imported_stitched(what, body) } else { check_imported(what, body) };
+    verdict(what, Some(body), check, operands, cut_target)
+}
+
 /// Whether `err` is a refusal by SMLib's check that found a near-kink in a curve (a radius of
 /// curvature near nothing) in the result, whatever else it found.
 pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
@@ -1093,22 +1117,12 @@ pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
 /// made is checked at the stitch's scope ([`check_imported_stitched`]). A mesh body has
 /// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
-    if body.is_mesh() {
-        return Ok(());
-    }
-    // A body its stitch passed as made (#32959) is kept on the stitch's verdict.
-    if body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed) {
+    if no_kept_check_needed(body) {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
-        Some((u, operands)) => {
-            // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
-            // tolerance pass to the stitch's scope, as the stitch's own check did, so a gap the
-            // stitch took is not refused only because its check moved to the feature's end.
-            let check = if u.what == "SMLib stitch" { check_imported_stitched(&u.what, body) } else { check_imported(&u.what, body) };
-            verdict(&u.what, Some(body), check, &operands, u.cut_target)
-        }
+        Some((u, operands)) => check_kept_step(&u.what, body, &operands, u.cut_target),
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
             "SMLib",
@@ -1244,7 +1258,21 @@ pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
 /// The check runs on a copy of the body's SMLib form, which it owns, so the token over this
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
 /// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
+///
+/// A body its design's own kernel holds is checked by that kernel, where it has a check
+/// ([`Body::its_kernels_alone`]).
 pub fn failing_check(body: &Body) -> Result<Checked> {
+    if body.its_kernels_alone()
+        && let Some(given) = held_check(body)
+    {
+        return given.map(|check| match check {
+            DecodedCheck::Refused(why) => {
+                let test = FailedTest { name: why, number: None, owners: Vec::new(), edges: Vec::new(), times: 1 };
+                Checked::Failed(CheckFailure { failures: 1, tests: vec![test] })
+            }
+            DecodedCheck::Valid => Checked::Passed,
+        });
+    }
     if let Some(not_run) = not_run(body) {
         return Ok(not_run);
     }
@@ -1469,7 +1497,7 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
 pub struct KeptCheck(Kept, Option<solidcraft_smlib::stop::Stop>);
 
 enum Kept {
-    /// A mesh body: nothing to check.
+    /// A mesh or a stitch that already passed ([`no_kept_check_needed`]).
     Nothing,
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
@@ -1485,7 +1513,7 @@ enum Kept {
 /// and check report with later operations, copying the SMLib form only if a check is needed.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
-    if body.is_mesh() {
+    if no_kept_check_needed(body) {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
@@ -1497,6 +1525,36 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
         return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
     KeptCheck(Kept::Native(Box::new(body.clone())), stop)
+}
+
+/// One of several results a step chooses from, made as an evaluation makes a feature's
+/// ([`Validation::EachFeature`]) in whatever mode the caller runs, so the choice is one in all modes.
+#[derive(Debug)]
+pub(crate) struct Candidate {
+    pub(crate) body: Body,
+    /// Its check was left to the feature's end.
+    deferred: bool,
+}
+
+impl Candidate {
+    pub(crate) fn of(step: impl FnOnce() -> Result<Body>) -> Result<Candidate> {
+        let (body, deferred) = validating(Validation::EachFeature, step);
+        Ok(Candidate { body: body?, deferred })
+    }
+
+    /// The check at the feature's end, still left to it. Detached ([`detach_kept`]), as on more than
+    /// one core: it holds a stitch to the rule for every body, the check in line to the stitch's own.
+    pub(crate) fn passes(&self) -> Result<()> {
+        let mut judged = self.body.clone();
+        judged.unchecked = judged.unchecked.map(|u| Arc::new(u.again()));
+        detach_kept(&judged).run()
+    }
+
+    /// The body as the step gives it in the caller's mode: its check left to the end of the
+    /// caller's feature where that mode leaves it, else none left, as it passed.
+    pub(crate) fn kept(self) -> Body {
+        if self.deferred && step() != Step::Defer { Body { unchecked: None, ..self.body } } else { self.body }
+    }
 }
 
 impl KeptCheck {
@@ -1512,7 +1570,7 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
+            Kept::Step { what, body, operands, cut_target } => check_kept_step(&what, &body, &operands, cut_target),
             Kept::Proved(step) => match *step {
                 Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
                 step => step.run(),
@@ -1991,6 +2049,35 @@ mod tests {
         );
     }
 
+    /// A result a step may choose ([`Candidate`]) is judged as at a feature's end in every mode, and
+    /// leaves the caller nothing. Kept, it is what the step itself gives the caller: its check left to
+    /// the feature's end, with the bodies it was made of, or none left.
+    #[test]
+    fn a_candidate_is_judged_alike_in_every_mode_and_kept_as_the_step_gives_it() {
+        use solidcore_record::Vec3;
+        let good = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        record.vertices[0].point[2] += 0.5;
+        let bad = Body::from_record(record).unwrap();
+        let round = |body: &Body| crate::fillet(body, &[Vec3::new(10.0, 5.0, 10.0)], 1.0);
+        for (mode, record) in [(Validation::EachFeature, false), (Validation::EachStep, false), (Validation::Off, false), (Validation::Off, true)] {
+            let when = format!("{mode:?}, recorded {record}");
+            let (refused, recorded) = validating_recorded(mode, record, || Candidate::of(|| round(&bad)).unwrap().passes());
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains("SMLib fillet: SMLib's check refuses the result (the input already fails it)"), "{when}: {refused}");
+            assert_eq!(recorded, Recorded::default(), "{when}: a candidate not kept");
+            let (step, by_step) = validating_recorded(mode, record, || round(&good));
+            let (kept, by_choice) = validating_recorded(mode, record, || {
+                let made = Candidate::of(|| round(&good))?;
+                made.passes().map(|()| made.kept())
+            });
+            let (step, kept) = (step.unwrap(), kept.unwrap());
+            assert_eq!((by_choice, kept.unchecked.is_some()), (by_step, step.unchecked.is_some()), "{when}");
+            assert!(kept_check_intact(&kept), "{when}: its judging took nothing from it");
+            check_kept(&kept).unwrap_or_else(|e| panic!("{when}: {e}"));
+        }
+    }
+
     /// The SMLib steps of shell, offset faces, draft and thicken (`crate::offset_backend::run`)
     /// follow the mode as a boolean does (#17601). Offset Faces first heals the body through it:
     /// on a body SMLib's check already refuses, that step is refused there under each_step,
@@ -2253,6 +2340,60 @@ mod tests {
         assert!(!carried_curve_faults(&detail(edge), &[Ok(report(edge))]));
         assert!(!carried_curve_faults(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}")))]));
         assert!(!carried_curve_faults(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Cancelled("check"))]));
+    }
+
+    /// Two flat rectangles 60 mm high share one side when the stitch spans their gap.
+    /// The feature's check gives the same verdict inline and detached (#38599).
+    #[test]
+    fn a_detached_check_keeps_the_stitchs_verdict_on_a_flat_gap() {
+        use crate::surfaces::{patch_region, stitch_at_requested_tolerance};
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let rectangle = |lo, hi| {
+            let outer = Loop2::polygon(&[Vec2::new(lo, 0.0), Vec2::new(hi, 0.0), Vec2::new(hi, 60.0), Vec2::new(lo, 60.0)]);
+            patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        for (gap, tol, joined) in [(0.02, 0.005, false), (0.0001, 0.0, true), (0.02, 0.05, true), (0.02, 0.1, true), (0.001, 0.0, false)] {
+            let (a, b) = (rectangle(0.0, 100.0), rectangle(100.0 + gap, 200.0));
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&a, &b], tol));
+            assert!(deferred);
+            let sewn = made.unwrap();
+            let counts = (sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap());
+            assert_eq!(counts, if joined { (2, 1, 7, 6) } else { (2, 2, 8, 8) });
+            check_kept(&sewn).unwrap();
+            detach_kept(&sewn).run().unwrap();
+            assert!(!known_now(&sewn).is_some_and(|c| c.is_valid()), "a stitch pass is local to the feature");
+
+            // With no pass recorded, check the stitch's own tolerances. Moving a corner
+            // 0.5 mm out of the plane exceeds even the largest gap the stitch could close.
+            let pending = |record| Body::from_record(record).unwrap().left_unchecked("SMLib stitch", &[&a, &b]);
+            check_kept(&pending(sewn.record().clone())).unwrap();
+            detach_kept(&pending(sewn.record().clone())).run().unwrap();
+            let stop = solidcraft_smlib::stop::Stop::new();
+            let stopped = stop.within(|| detach_kept(&pending(sewn.record().clone())));
+            stop.stop();
+            assert!(matches!(stopped.run(), Err(KernelError::Stopped(_))));
+            let mut bad = sewn.record().clone();
+            bad.vertices[0].point[2] += 0.5;
+            let error = detach_kept(&pending(bad)).run().unwrap_err();
+            assert!(is_result_only_check_refusal(&error), "{error}");
+        }
+        // Two squares meeting only at a corner across a 4e-5 mm gap (#38599 follow-up):
+        // their vertices merge into one shell with 8 open edges and pass both checks.
+        let square = |x0, y0, x1, y1| {
+            let outer = Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+            patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let (sa, sb) = (square(0.0, 0.0, 20.0, 20.0), square(-20.0, -20.0, -4e-5, 0.0));
+        for tol in [0.001, 0.05] {
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&sa, &sb], tol));
+            assert!(deferred);
+            let sewn = made.unwrap();
+            assert_eq!((sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (2, 1, 8, 8));
+            check_kept(&sewn).unwrap();
+            detach_kept(&sewn).run().unwrap();
+            let pending = Body::from_record(sewn.record().clone()).unwrap().left_unchecked("SMLib stitch", &[&sa, &sb]);
+            detach_kept(&pending).run().unwrap();
+        }
     }
 
     #[test]

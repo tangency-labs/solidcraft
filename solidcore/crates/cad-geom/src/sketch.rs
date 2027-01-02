@@ -5,6 +5,7 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
+use crate::rigid::Rigid2;
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
@@ -150,6 +151,44 @@ pub fn arc_bounds(center: Vec2, radius: f64, start: f64, sweep: f64) -> crate::A
         }
     }
     bounds
+}
+
+/// The exact box of a segment: a curve counts to its farthest point, not to its control points.
+/// `None` for a Bézier curve of its own degree, a conic without a positive weight, and a segment
+/// that is not finite.
+pub fn seg_bounds(s: &Seg2) -> Option<crate::Aabb2> {
+    // (a box leaves out points that are not finite, so they are looked for first)
+    let usable = match *s {
+        Seg2::Line { a, b } => a.is_finite() && b.is_finite(),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center.is_finite() && [radius, start, sweep].iter().all(|v| v.is_finite()),
+        Seg2::Conic { a, apex, b, w } => {
+            [a, apex, b].iter().all(|p| p.is_finite()) && w.is_finite() && w > 0.0
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => [p0, p1, p2, p3].iter().all(|p| p.is_finite()),
+        Seg2::Bezier { .. } => false,
+    };
+    if !usable {
+        return None;
+    }
+    let bounds = crate::profile::Seg2Geom::bounds(s);
+    (bounds.min.is_finite() && bounds.max.is_finite()).then_some(bounds)
+}
+
+/// The size of the segments together: along the direction at `angle` (radians) and square to it.
+/// `None` for no segments and for one without a box ([`seg_bounds`]).
+pub fn segs_size(segs: &[Seg2], angle: f64) -> Option<Vec2> {
+    let level = Rigid2::along_unit(from_angle(-angle), Vec2::ZERO);
+    let mut bounds = crate::Aabb2::default();
+    for s in segs {
+        let b = seg_bounds(&level.seg(s))?;
+        bounds.extend([b.min, b.max]);
+    }
+    (!bounds.is_empty()).then(|| bounds.max - bounds.min)
 }
 
 /// Where the segment starts.
@@ -897,6 +936,124 @@ pub fn loop_corners_onto_lines(
     with_junctions_at(segs, moves, on_line, Vec2Geom::dist)
 }
 
+/// Whether all of `s` lies within `reach` of its start: a curve by its controls, which it stays
+/// between, an arc by its far end or, past half a turn, its diameter.
+fn stays_within(s: &Seg2, reach: f64) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    let from = seg_start(s);
+    let near = |p: Vec2| p.dist(from) <= reach;
+    match *s {
+        Seg2::Line { b, .. } => near(b),
+        Seg2::Arc { radius, sweep, .. } => {
+            if sweep.abs() <= std::f64::consts::PI {
+                near(seg_end(s))
+            } else {
+                2.0 * radius <= reach
+            }
+        }
+        Seg2::Cubic { p1, p2, p3, .. } => near(p1) && near(p2) && near(p3),
+        // With a weight below zero it runs outside its controls.
+        Seg2::Conic { apex, b, w, .. } => w >= 0.0 && near(apex) && near(b),
+        Seg2::Bezier { n, p } => p.iter().take(n as usize + 1).all(|c| near(*c)),
+    }
+}
+
+/// `segs`, a closed loop, without the segments no longer than `reach` (their ends, and a curve's
+/// controls, within it of where they start): the one before or after such a segment runs on to its
+/// other end instead. Two walls of a cut that all but meet leave such an edge in its outline, and
+/// planar booleans that take points `reach` apart for one lost a piece of the sheet beside it
+/// (#41748). A segment stays between two arcs, which can't run on and keep their circles, and where
+/// the one before would run on more than `reach` in all or be left as short itself. A loop with fewer
+/// than two longer ones stays as it is.
+pub fn loop_without_short_pieces(segs: &[Seg2], reach: f64) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let short = |s: &Seg2| stays_within(s, reach);
+    if !segs.iter().any(short) || segs.iter().filter(|s| !short(s)).nth(1).is_none() {
+        return segs.to_vec();
+    }
+    // From a segment that stays, so that each short one has one before it.
+    let mut turned = segs.to_vec();
+    turned.rotate_left(segs.iter().position(|s| !short(s)).unwrap_or(0));
+    let arc = |s: &Seg2| matches!(s, Seg2::Arc { .. });
+    let mut out: Vec<Seg2> = Vec::with_capacity(turned.len());
+    let mut on_from: Option<Vec2> = None;
+    // Where the last segment laid ends as drawn.
+    let mut drawn_to = Vec2::ZERO;
+    let n = turned.len();
+    for (k, s) in turned.iter().enumerate() {
+        let from = on_from.take().unwrap_or_else(|| seg_start(s));
+        let next = turned.get((k + 1) % n);
+        if short(s) {
+            let near = drawn_to.dist(seg_end(s)) <= reach;
+            if let Some(before) = out.last_mut().filter(|b| near && !arc(b)) {
+                let on = seg_with_end_at(before, seg_end(s), false);
+                if !short(&on) {
+                    *before = on;
+                    continue;
+                }
+            }
+            // The next runs on back from its start: the loop's first is laid already.
+            let runs_back =
+                |t: &Seg2| !arc(t) && !short(t) && !short(&seg_with_end_at(t, from, true));
+            if k + 1 < n {
+                if next.is_some_and(runs_back) {
+                    on_from = Some(from);
+                    continue;
+                }
+            } else if let Some(first) = out.first_mut().filter(|t| runs_back(t)) {
+                *first = seg_with_end_at(first, from, true);
+                continue;
+            }
+        }
+        drawn_to = seg_end(s);
+        out.push(if from == seg_start(s) {
+            *s
+        } else {
+            seg_with_end_at(s, from, true)
+        });
+    }
+    out
+}
+
+/// `segs`, a closed loop, each starting where the one before ends: where two stand more than `met`
+/// apart and no more than `reach`, the next one's start moves to the end before it, or, where that
+/// one is an arc, which would leave its circle, or would be left no longer than `met`, the one
+/// before runs to its start. Two arcs stay, and so does a gap neither can close. Planar booleans
+/// that take points `reach` apart for one join two outlines there and leave their curves as they
+/// are (#41748).
+pub fn loop_with_ends_met(segs: &[Seg2], met: f64, reach: f64) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let mut out = segs.to_vec();
+    let n = out.len();
+    if n < 2 {
+        return out;
+    }
+    let arc = |s: &Seg2| matches!(s, Seg2::Arc { .. });
+    for k in 0..n {
+        let next = (k + 1) % n;
+        let (Some(before), Some(after)) = (out.get(k).copied(), out.get(next).copied()) else {
+            continue;
+        };
+        let (end, start) = (seg_end(&before), seg_start(&after));
+        let gap = end.dist(start);
+        if !(gap > met && gap <= reach) {
+            continue;
+        }
+        let on = |s: &Seg2, to: Vec2, back: bool| {
+            Some(seg_with_end_at(s, to, back)).filter(|on| !arc(s) && !stays_within(on, met))
+        };
+        let joined = on(&after, end, true)
+            .map(|s| (next, s))
+            .or_else(|| on(&before, start, false).map(|s| (k, s)));
+        if let Some((at, s)) = joined
+            && let Some(slot) = out.get_mut(at)
+        {
+            *slot = s;
+        }
+    }
+    out
+}
+
 /// `segs`, a closed loop, with the junction at each segment's end where `moves` has it, until no
 /// segment ends more than `near` from where it should by `off` (given the junction's place and the
 /// segment's end), turns back or shrinks to nothing: a segment that would leaves the junctions at
@@ -1509,6 +1666,7 @@ pub fn cut_leaves_line(corner: Vec2, far: Vec2, end: Vec2, other: Vec2) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vec_geom::Vec2Geom;
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
@@ -1770,6 +1928,134 @@ mod tests {
         assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
         let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
         assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A square whose third side starts 5e-6 past the second's end starts there instead, and
+    /// nothing else moves. A gap of 5e-8 (met) and one of 5e-5 (no joint) stay. A line before an
+    /// arc runs on to the arc's start; two arcs stay as they are.
+    #[test]
+    fn a_loops_ends_meet_where_a_hair_parts_them() {
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let square = |gap: f64| {
+            vec![
+                line(v(0.0, 0.0), v(4.0, 0.0)),
+                line(v(4.0, 0.0), v(4.0, 4.0)),
+                line(v(4.0 - gap, 4.0), v(0.0, 4.0)),
+                line(v(0.0, 4.0), v(0.0, 0.0)),
+            ]
+        };
+        let met = |segs: &[Seg2]| loop_with_ends_met(segs, 1e-7, 2e-5);
+        assert_eq!(met(&square(5e-6)), square(0.0));
+        for gap in [0.0, 5e-8, 5e-5] {
+            assert_eq!(met(&square(gap)), square(gap));
+        }
+        let half = |start: f64, y: f64| Seg2::Arc {
+            center: v(0.0, y),
+            radius: 2.0,
+            start,
+            sweep: std::f64::consts::PI,
+        };
+        let disc = [line(v(-2.0, 0.0), v(2.0 - 5e-6, 0.0)), half(0.0, 0.0)];
+        let got = met(&disc);
+        assert_eq!(got[1], disc[1]);
+        assert_eq!(seg_end(&got[0]), seg_start(&disc[1]));
+        let arcs = [half(0.0, 0.0), half(std::f64::consts::PI, 5e-6)];
+        assert_eq!(met(&arcs), arcs);
+        // A side as long as the gap before it would be left with no length: the side before runs on.
+        let mut short = square(5e-6);
+        short.insert(2, line(v(4.0 - 5e-6, 4.0), v(4.0, 4.0)));
+        short[3] = line(v(4.0, 4.0), v(0.0, 4.0));
+        let got = met(&short);
+        assert_eq!(got[1], line(v(4.0, 0.0), v(4.0 - 5e-6, 4.0)));
+        assert_eq!(got[2..], short[2..]);
+    }
+
+    /// A square with an edge 6e-7 long in a side loses it, the side before running on, wherever the
+    /// loop starts. One 3e-5 long stays. Of two of 1.5e-5 in a row the side before takes the first
+    /// and the one after the second, each running on 1.5e-5; of three, the middle one stays, with
+    /// the third in it. Between an arc and a line, the line runs back to the arc's end; between two
+    /// arcs, nothing changes.
+    #[test]
+    fn a_loops_shortest_pieces_go_and_their_neighbours_run_on() {
+        let v = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let polygon = |p: &[Vec2]| -> Vec<Seg2> {
+            (0..p.len())
+                .map(|i| line(p[i], p[(i + 1) % p.len()]))
+                .collect()
+        };
+        let bare = |segs: &[Seg2]| loop_without_short_pieces(segs, 2e-5);
+        let square = |notch: &[f64]| {
+            let mut p = vec![v(0.0, 0.0), v(4.0, 0.0), v(4.0, 4.0)];
+            p.extend(notch.iter().map(|x| v(4.0 - x, 4.0)));
+            p.push(v(0.0, 4.0));
+            polygon(&p)
+        };
+        let want = polygon(&[v(0.0, 0.0), v(4.0, 0.0), v(4.0 - 6e-7, 4.0), v(0.0, 4.0)]);
+        for turn in 0..5 {
+            let mut from = square(&[6e-7]);
+            from.rotate_left(turn);
+            let got = bare(&from);
+            assert_eq!(got.len(), 4);
+            assert!(got.iter().all(|s| want.contains(s)), "{turn}: {got:?}");
+        }
+        assert_eq!(bare(&square(&[3e-5])), square(&[3e-5]));
+        assert_eq!(bare(&square(&[1.5e-5, 3e-5])).len(), 4);
+        assert_eq!(bare(&square(&[1.5e-5, 3e-5, 4.5e-5])).len(), 5);
+        // A half disc whose chord starts with a piece 1e-6 long.
+        let arc = |start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 2.0,
+            start,
+            sweep,
+        };
+        let half = arc(0.0, std::f64::consts::PI);
+        let (from, to) = (seg_start(&half), seg_end(&half));
+        let on = to + v(1e-6, 0.0);
+        assert_eq!(
+            bare(&[half, line(to, on), line(on, from)]),
+            [half, line(to, from)]
+        );
+        // The same from the chord on, where the piece comes last and the chord is laid already.
+        assert_eq!(
+            bare(&[line(on, from), half, line(to, on)]),
+            [line(to, from), half]
+        );
+        // A piece beside an arc and a line that would be left as short itself stays.
+        let stub = [
+            half,
+            line(to, to + v(1.5e-5, 0.0)),
+            line(to + v(1.5e-5, 0.0), to - v(1e-5, 0.0)),
+            line(to - v(1e-5, 0.0), from),
+        ];
+        assert_eq!(bare(&stub), stub);
+        // A loop of a curve whose middle lies far off is no short piece, however near its ends.
+        let bow = Seg2::Cubic {
+            p0: to,
+            p1: to + v(-1e-3, 1e-3),
+            p2: to + v(-1e-3, -1e-3),
+            p3: on,
+        };
+        assert_eq!(bare(&[half, bow, line(on, from)]).len(), 3);
+        // Four points on this one, a quarter apart, all lie on its start.
+        let mut p = [to; MAX_BEZIER_CTRL];
+        for (i, c) in [0.0, 1.0, -13.0 / 6.0, 13.0 / 6.0, -1.0, 0.0]
+            .iter()
+            .enumerate()
+        {
+            p[i] = to + v(1e-2 * c, 0.0);
+        }
+        let wave = Seg2::Bezier { n: 5, p };
+        for t in [0.25, 0.5, 0.75, 1.0] {
+            assert!((seg_point_at(&wave, t).x - to.x).abs() < 1e-9, "{t}");
+        }
+        assert_eq!(bare(&[half, wave, line(to, from)]).len(), 3);
+        // Two arcs of one circle with a piece between them.
+        let (a, b) = (arc(0.0, 3.0), arc(3.0 + 5e-7, 3.0));
+        let ends = [seg_end(&a), seg_start(&b), seg_end(&b), seg_start(&a)];
+        let arcs = [a, line(ends[0], ends[1]), b, line(ends[2], ends[3])];
+        assert_eq!(bare(&arcs), arcs);
     }
 
     /// A cut's corner a hair off a line goes onto it, whatever meets there: the foot of the line
@@ -2559,5 +2845,99 @@ mod tests {
             radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]),
             None
         );
+    }
+
+    /// Curves count to their farthest point, which is neither an end nor a control point. The
+    /// box of every kind of segment holds the points along it and touches some on each side.
+    #[test]
+    fn a_segment_that_is_not_finite_has_no_box() {
+        let v = Vec2::new;
+        let (o, p) = (v(0.0, 0.0), v(2.0, 1.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let q = v(bad, 0.0);
+            let conic = |a, apex, b, w| Seg2::Conic { a, apex, b, w };
+            let cubic = |p0, p1, p2, p3| Seg2::Cubic { p0, p1, p2, p3 };
+            let arc = |center, radius, start, sweep| Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            };
+            for s in [
+                Seg2::Line { a: q, b: p },
+                Seg2::Line {
+                    a: p,
+                    b: v(0.0, bad),
+                },
+                conic(q, o, p, 1.0),
+                conic(o, q, p, 1.0),
+                conic(o, p, q, 1.0),
+                conic(o, v(1.0, 2.0), p, bad),
+                cubic(q, o, p, p),
+                cubic(o, q, p, p),
+                cubic(o, p, q, p),
+                cubic(o, p, p, q),
+                arc(q, 1.0, 0.0, 1.0),
+                arc(o, bad, 0.0, 1.0),
+                arc(o, 1.0, bad, 1.0),
+                arc(o, 1.0, 0.0, bad),
+            ] {
+                assert!(seg_bounds(&s).is_none(), "{s:?}");
+                assert!(segs_size(&[Seg2::Line { a: o, b: p }, s], 0.3).is_none());
+            }
+            assert!(segs_size(&[Seg2::Line { a: o, b: p }], bad).is_none());
+        }
+    }
+
+    #[test]
+    fn a_segments_box_is_exact() {
+        let v = Vec2::new;
+        let conic = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(1.0, 2.0),
+            b: v(2.0, 0.0),
+            w: 3.0,
+        };
+        // The top of a conic is at w / (1 + w) of its apex.
+        let b = seg_bounds(&conic).unwrap();
+        assert!(b.min.dist(v(0.0, 0.0)) < 1e-12 && b.max.dist(v(2.0, 1.5)) < 1e-12);
+        let cubic = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(5.0, 4.0),
+            p2: v(-3.0, 1.0),
+            p3: v(1.0, -2.0),
+        };
+        let arc = Seg2::Arc {
+            center: v(1.0, 1.0),
+            radius: 2.0,
+            start: 0.5,
+            sweep: 3.0,
+        };
+        for s in [conic, cubic, arc] {
+            let b = seg_bounds(&s).unwrap();
+            let sampled: crate::Aabb2 = (0..=100_000)
+                .map(|i| seg_point_at(&s, f64::from(i) / 100_000.0))
+                .collect();
+            assert!(b.min.dist(sampled.min) < 1e-8 && b.max.dist(sampled.max) < 1e-8);
+        }
+        let flat = Seg2::Conic {
+            a: v(0.0, 0.0),
+            apex: v(1.0, 2.0),
+            b: v(2.0, 0.0),
+            w: 0.0,
+        };
+        assert!(seg_bounds(&flat).is_none());
+    }
+
+    #[test]
+    fn segments_are_measured_along_an_angle() {
+        let v = Vec2::new;
+        let line = Seg2::Line {
+            a: v(1.0, 1.0),
+            b: v(4.0, 5.0),
+        };
+        let size = segs_size(&[line], crate::det::atan2(4.0, 3.0)).unwrap();
+        assert!(size.dist(v(5.0, 0.0)) < 1e-12);
+        assert!(segs_size(&[], 0.0).is_none());
     }
 }

@@ -12,13 +12,13 @@ const STEP: usize = 1 << 20;
 
 /// Whether a part of `length` bytes is worth deflating in pieces. A smaller one is one stream, as
 /// is one a plain ZIP entry has no room for (`u32::MAX`, which stands for a ZIP64 size, or more).
-pub(super) fn in_pieces(length: usize) -> bool {
+pub(crate) fn in_pieces(length: usize) -> bool {
     length > 2 * PIECE && u32::try_from(length).is_ok_and(|n| n < u32::MAX)
 }
 
 /// `bytes` as one raw Deflate stream at `level`, in pieces to be put one after another. The
 /// pieces do not depend on how many threads made them.
-pub(super) fn deflated(bytes: &[u8], level: u32) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn deflated(bytes: &[u8], level: u32) -> Result<Vec<Vec<u8>>> {
     let pieces: Vec<&[u8]> = bytes.chunks(PIECE).collect();
     let count = pieces.len();
     let work: Vec<(usize, &[u8])> = pieces.into_iter().enumerate().collect();

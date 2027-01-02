@@ -3,7 +3,7 @@
 
 use solidcore_ops::axial_section as ops;
 use solidcore_record::brep::Surface;
-use solidcore_record::{Plane, Vec3};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel_api::FaceExact;
 use solidcraft_kernel_api::axes::{AxialPiece, AxisSpread, CommonAxis, SurfaceAxes};
@@ -35,6 +35,10 @@ fn pieces(found: Result<Option<Vec<ops::AxialPiece>>>) -> Result<Option<Vec<Axia
 }
 
 impl SurfaceAxes for Solidcore {
+    fn spun_profile(&self, body: &Body, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+        body.spun_profile(origin, direction, plane, intervals)
+    }
+
     fn axial_face_section(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
         pieces(sk::axial_face_section(body, face, plane))
     }
@@ -67,6 +71,10 @@ impl SurfaceAxes for Solidcore {
     fn faces_about_axis(&self, body: &Body, faces: &[usize], on: Vec3, dir: Vec3) -> Result<AxisSpread> {
         let ops::AxisSpread { near, far, gap, lean } = sk::faces_about_axis(body, faces, on, dir)?;
         Ok(AxisSpread { near, far, gap, lean })
+    }
+
+    fn farthest_turn_about(&self, body: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+        sk::farthest_turn_about(body, on, axis, towards)
     }
 
     fn points_round_axis(&self, on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>> {

@@ -65,7 +65,7 @@ pub(crate) fn diagnostics_for_session(
         std::env::consts::OS,
         std::env::consts::ARCH,
         gpu.map(|g| format!(", {g}")).unwrap_or_default(),
-        solidcraft_kernel::kernel_route().line(),
+        session.doc.runs_on.run(solidcraft_kernel::kernel_route).line(),
         if custom_titlebar { "custom title bar" } else { "system title bar" },
         session.doc.name,
         count(session.doc.features.len(), "feature", "features"),
