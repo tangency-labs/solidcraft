@@ -100,8 +100,8 @@ fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
 }
 
 /// The open pieces of a dome are joined once before the tries at the joined body
-/// (tangency-labs/solidcraft#46240). A rim that join kept is kept in each of them, so that none is
-/// given up for want of it, and in no try after them (tangency-labs/solidcraft#46125).
+/// (tangency-labs/solidcraft#46240). A rim that join kept goes for kept in each of them, so that none
+/// is given up for want of it, and in no try after them (tangency-labs/solidcraft#46125).
 #[test]
 fn a_rim_kept_by_a_join_is_kept_in_each_try_at_the_joined_body() {
     let rims = solidcore::kernel::SplitRims::default();
@@ -115,10 +115,11 @@ fn a_rim_kept_by_a_join_is_kept_in_each_try_at_the_joined_body() {
         for _ in 0..2 {
             rims.next_try();
             assert_eq!(rims.given_up(), !kept);
+            assert_eq!(rims.kept_by_join(), kept);
         }
         rims.joined_first(false);
         rims.next_try();
-        assert!(rims.given_up());
+        assert!(rims.given_up() && !rims.kept_by_join());
     }
 }
 

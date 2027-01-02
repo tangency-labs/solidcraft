@@ -261,7 +261,9 @@ const HELD: &[Held] = &[Held::Clear, Held::CutOff, Held::BySplits];
 ///
 /// Those of [`kept_to_splits`]; [`not_kept`], before anything is built, where the shell is no answer
 /// by that way: it needs such a rim kept and is to have none, or cuts one off that an earlier try
-/// needed kept, or it is to keep one and has none to keep, as another way made it.
+/// needed kept, or it is to keep one and has none to keep, as another way made it. Nor is it one
+/// where the join before this try kept the rim and a seam turned since cuts it off: the ball's poles
+/// can have been moved off the wall's axis ([`crate::offset::shell_seams`]).
 pub(super) fn keep_to_splits(
     k: &Kernel,
     b: &Brep,
@@ -281,11 +283,17 @@ pub(super) fn keep_to_splits(
     if placed || !kept.is_empty() {
         rims.keep();
     }
-    let answers = if rims.taken() {
-        !rims.given_up() || !on_a_parted_dome(k, b, held.iter().map(|&(face, _)| face))?
+    let beside = held.iter().map(|&(face, _)| face);
+    let cut = held.iter().filter(|&&(_, how)| how == Held::No);
+    let cut = cut.map(|&(face, _)| face);
+    let answers = if !rims.taken() {
+        kept.is_empty() && !(rims.met() && on_a_parted_dome(k, b, cut)?)
+    } else if rims.kept_by_join() {
+        // (a part of the body without the dome has no rim to lose)
+        !on_a_parted_dome(k, b, cut)?
+            && (on_a_parted_dome(k, b, beside)? || !on_a_parted_dome(k, b, open.iter().copied())?)
     } else {
-        let cut = held.iter().filter(|&&(_, how)| how == Held::No);
-        kept.is_empty() && !(rims.met() && on_a_parted_dome(k, b, cut.map(|&(face, _)| face))?)
+        !rims.given_up() || !on_a_parted_dome(k, b, beside)?
     };
     if answers {
         return Ok(kept);
@@ -855,6 +863,46 @@ mod tests {
             piece(&splits, id(4)),
             (BTreeSet::from([id(4)]), BTreeSet::new())
         );
+    }
+
+    /// solidcraft#46125: a block with a ball's half standing on its side x = 30, which the ball's
+    /// own seam parts into two faces; one is open. A rim that a join kept before this try is
+    /// answered with where the try's own crossing beside the open face is held, and refused where it
+    /// is not, or is not there: a seam turned since has cut it off. A face with no dome has none to
+    /// lose. Without the join's mark the rim is the try's own to keep.
+    #[test]
+    fn a_rim_a_join_kept_is_refused_where_a_later_seam_cuts_it_off() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+
+        let mut k = Kernel::default();
+        let corner = Point3::new(-30.0, -20.0, 0.0);
+        let block = create_box(&mut k, corner, 60.0, 40.0, 30.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::new(30.0, 0.0, 15.0), 5.0).unwrap();
+        let mut b = boolean_union(&mut k, block, ball).unwrap();
+        b.refresh_cached_topology();
+        let (dome, flat): (Vec<_>, Vec<_>) = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .partition(|&f| is_sphere(&b, f).unwrap());
+        assert_eq!((dome.len(), flat.len()), (2, 6));
+
+        let answers = |open: FaceId, held: &[(FaceId, Held)]| {
+            k.split_rims.next_try();
+            keep_to_splits(&k, &b, &[open], held).is_ok()
+        };
+        k.split_rims.begin(SplitRim::AsItLies);
+        k.split_rims.next_try();
+        k.split_rims.keep();
+        k.split_rims.joined_first(true);
+        assert!(answers(dome[0], &[(dome[0], Held::Clear)]));
+        assert!(!answers(dome[0], &[(dome[0], Held::No)]));
+        assert!(!answers(dome[0], &[]));
+        assert!(answers(flat[0], &[]));
+        k.split_rims.joined_first(false);
+        assert!(!answers(dome[0], &[(dome[0], Held::Clear)]));
+        assert!(answers(dome[0], &[(dome[0], Held::BySplits)]));
     }
 
     /// Two walls beside one open face. A join that gives one of them its crossing is kept, one

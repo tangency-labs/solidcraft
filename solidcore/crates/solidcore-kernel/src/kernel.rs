@@ -2115,9 +2115,17 @@ impl SplitRims {
 
     /// Whether the tries from here on are at a body whose open pieces were made one face before its
     /// seams were turned (solidcraft#46240). The rim that join kept, noted just before this
-    /// ([`Self::keep`]), is then kept in each of them: no try joins the pieces again.
+    /// ([`Self::keep`]), then goes for kept in each of them, as no try joins the pieces again: see
+    /// [`Self::kept_by_join`].
     pub fn joined_first(&self, joined: bool) {
         self.joined.set(joined && self.kept.get());
+    }
+
+    /// Whether the try at hand goes for one that keeps a rim only as a join before it kept one
+    /// ([`Self::joined_first`]). The seams turned since can have cut that rim off.
+    #[must_use]
+    pub fn kept_by_join(&self) -> bool {
+        self.taken() && self.joined.get()
     }
 
     /// Whether the try at hand keeps none, where the shell is made to keep one. What it makes is no
