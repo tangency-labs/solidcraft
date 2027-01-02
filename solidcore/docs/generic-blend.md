@@ -92,6 +92,23 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
+  along it (a slanted cut through a cylinder or a cone, a cross hole), as equal distances are
+  (`prepare_sized_offsets`). Where a closed rim was held and can't be built so, it takes the offsets
+  of its sharpest wedge, and is noted as narrower than asked if a setback then falls under nine
+  tenths of its size there (`take_narrow_rim_chamfer`). A closed rim of one edge, or of edges with
+  one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
+  place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
+  can't be held.
+  A rim that is one section all round isn't held: a ball cut by a plane is a circle, and where the
+  ball's seams split it, its pieces' wedges differ only by the rounding of their ends. It is measured
+  on that section, as a rim in one piece is (`one_exact_section`). Held, its sizes would be read on
+  the tangent planes at the chamfer's edges, up to 28% off there.
+  The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
+  chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
+  built with them proved only where that builds (`tried_first`).
+  Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
+  held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
@@ -136,9 +153,19 @@ towards the bead between the edge and the toe it still lies under its tangent at
 other face (the inside of a cylinder, a cone or a sphere, a torus, a free-form face) a section that
 curves towards the bead more tightly near the toe than the arc does comes back into a concave arc
 between the toe and the edge, and beyond the toe it rises on the bead's side and can come back
-across the toe's normal into a convex one (a bore's section in an oblique plane, a trough), so an
-arced bead there is refused as not built yet (`FootBlend::arc_unproved`,
-`WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
+across the toe's normal into a convex one (a bore's section in an oblique plane, a trough). There
+the lines from the toe to every other point of the section round it are enclosed
+(`ProofSupport::section_turns`: by the mean value the partials over a box of the face's parameters
+give their slopes, with no curvature asked), and the angle at the toe is moved by as much as they
+turn: min βi less the turn towards the bead for a concave arc, max βi plus the turn away from it for
+a convex one. Below the bound of that angle the arc meets the section round the toe at the toe
+alone, and lies in the corner between the two toes, no farther from the edge than the longer leg;
+the rest of the face is proved to stay out of that corner, cell by cell (`FootBlend::sheets_clear`).
+A half of a face of two takes its own toe's angle moved so, and the other face's line at the angle
+there moved by that face's turns.
+Where either is not proved (a trough tighter than the leg, a face that folds back over the bead), an
+arced bead is refused as not built yet
+(`FootBlend::arc_unproved`, `WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
 check stations (on a plane it is the side the other face leaves the edge on) and enclosed away
 from the tangent plane between them, so it does not change along a span; a joint where it does not
 hold, such as a curved face that comes back through a plane's level within its leg, is refused the
@@ -383,7 +410,10 @@ rolling-ball blend, which it leaves unchanged.
   proved by Krawczyk's test (`FootBlend::root_box`), not over the line between the piece's
   two ends' roots, which a root that curves on the form leaves. Where the rise is not decided the
   refusal is its own and names no size, so it cannot move a leg's fit. On the T-joint (4 mm
-  legs) the whole joint takes 354 pieces, both sides counted, none halved. In a shaped end's
+  legs) the whole joint takes 354 pieces, both sides counted, none halved. Along a joint that curves
+  gently (a radius r over about five times the smaller leg z) the pieces are first tried up to
+  sqrt(0.75 z r) / 8 long, as long as the joint's rise over the piece's chord lets the chain to the
+  root start; one not proved is cut as above. In a shaped end's
   zone (below) the leg over a piece is enclosed between its ends' legs, the feet are proved only
   where both legs are at least a quarter of the full ones, and the chain to the root is not
   proved there (the leg changes over the piece): towards the tip the feet close on the root and
@@ -416,12 +446,30 @@ rolling-ball blend, which it leaves unchanged.
   raises them), so no station's leg is below the bead's own and the check stays ahead of the
   sagitta; a station whose leg is below the smallest the body builds is passed over (its toe is at
   the root). The leg a refusal names is searched the same way, each leg tried with its own zones.
+  On one part the toes are read at those stations only. Between them the strip from the root to each
+  toe, under the law in a zone, is asked for its proof once the bead is built
+  (`FootBlend::strip_unproved_on`); where it is not proved on its face the bead stays and
+  `BeadNotice::ToeNotProved` names its joint and each place, or no place where the proof stopped at
+  its limit of pairs (`STRIP_PAIRS`). A bead cut at a wall is asked too, but for the part the cut takes
+  away, and one carried on to a mitre along its own joint.
+  An opening under a toe (a notch, short or long, or the face's end over a part of the weld) keeps
+  the legs asked, on one part and between two, and its place is told the same way, under a tapered or
+  rounded end's toe too: a bead is refused with the leg that fits along all of the weld only where the
+  toe is off its face all along (at the whole legs in the tapers too), or runs
+  past an outer edge that lies at a slant to the joint and is on the face only inside that edge, which the
+  face's boundary crossing the toe's line decides and not the stations, where what lies in the strip
+  is not proved to fall away (a wall, a boss, a round the toe is carried over), and where the opening
+  cuts the joint itself, a cut-out flush with the web's side among them, closed (a hole) or not.
+  Where one part crosses a flat side of the other at an angle, the bead between the two with square
+  ends is cut along that side: carried on past the joint where it would stop short of it, and
+  taken off where it would hang over it (`side_cut`).
 - **Body.** The bead is a body of its own: per span the section face, a strip on each support
   between the root and its foot, and square end caps in the stations' planes (a shaped end has
   none: its faces close on the tip's point), stitched and oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
   on one, the span that ends at the joint's end and the span that starts at its start meet at
   the seam and are one piece, with no caps and no shaped ends there
-  (`FootBlend::meets_across_seam`). A strip on a
+  (`FootBlend::meets_across_seam`). The strips' root edge is the joint's own curve, not a fit
+  through the stations, so another bead that ends on the joint meets it there. A strip on a
   periodic support takes its parameters on one side of the support's seam. The part is only read:
   its file is the same, byte for byte, whether the bead is built or refused.
 
@@ -479,8 +527,8 @@ ends lie within the weld's fit tolerance of each other (ends linked through othe
 within it of each other are refused at the point, whatever the joints' order), a face is a part's
 face (two beads share a floor on the same face of the same part), and the corners are built and
 refused as below. Known limits there, as for the two-body bead: a bead between two parts is not
-checked for faces beyond its toes, and its strips are proved over the whole joint at the full
-legs, not narrowed to its spans, shaped ends or wall cuts (stricter than needed, never looser).
+checked for faces beyond its toes, and its strips are proved over its spans under its ends' leg
+laws, not narrowed to its wall cuts (stricter than needed, never looser).
 Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
 away from the vertex on the first one's side of that face makes an inside corner, on the other
 side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
@@ -503,9 +551,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   deep and twice that wide each way. Where the bead runs on smoothly into the next (a tube's foot
   split by its seam) the next is cut as well, from the bead's other end on, until their lengths
   together pass that part, along material that runs on (a weld in spans has a gap at a bead's
-  other end, and stops there). A run no longer than that part may lie wholly behind the wall and
-  is refused; the bound is a plane's, so a short bead against a cylinder can be refused although
-  its cut would leave some of it. Only the toes inside the block are excused from the toe check:
+  other end, and stops there). A run no longer than that part with no bead to run on into is
+  decided from the cut itself, as the bound is a plane's: the bead's root leaves the corner in
+  front of the wall, so a sliver along it always remains, and the last bead is built where a
+  point of it at its other end (its root or a foot there, a free end, square ends asked) lies
+  out of the cut by at least the least size the parts build (eight times the parts' tolerance
+  or the kernel's zone tolerance, the larger, as for a leg). Otherwise, or where the run reaches
+  a gap, it is refused. Only the toes inside the block are excused from the toe check:
   just what the cut removes, a face met farther along the toe's normal still counts. Each wall
   must be a plane or a cylinder holding its material inside, square to the floor where its bead
   meets it, to the weld's fit tolerance as at an outside corner: the block's size is a square
@@ -522,6 +574,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   reports `BeadNotice::WrapOnLeaningWalls` with the larger lean (Q287). A wall leaning away from
   its bead is refused. With the same profile at both ends the piece is a solid of revolution (a
   cone and planes for a flat bead; Pappus gives its volume).
+- **Outside corner between two beads laid apart:** `corner_between` gives that piece alone, as a
+  body, for two beads each with its own legs and its own face (an arc beside another arc or a
+  chord, or two halves beside two halves or a chord). Each arc is taken as one rational quadratic
+  piece, so two of different height blend with no crease. The corner may be rounded off by a
+  cylinder square to the floor that both walls run on into: the piece then turns about its axis
+  (the profile a radius out), and its wall is the cylinder exactly. Its flat ends are the beads'
+  own end sections, so it unites with them face to face.
 - **Outside corner, mitred:** asked for (`OutsideCorner::Mitre`, Q03), or the outside pair at a
   vertex of three or more beads (an L of sheets on a plate welded on both sides, its two beads
   on each sheet back to back): two beads of the same legs on each face, mitred to a sharp point,
@@ -553,7 +612,8 @@ plane there, a wall leaning away from its bead, a wall leaning out while either 
 flat, and for a mitre different legs or a wall off square to the floor; below 90 degrees, a
 wall off square to the floor or neither a plane nor a cylinder; two beads that share both faces
 without running on; two that share no face and leave the vertex the same way; and a bead no
-longer than the bound on its part behind the other's wall.
+longer than the bound on its part behind the other's wall that reaches a gap, or runs on into
+no other bead and keeps nothing the parts build out of the cut at its other end.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
@@ -568,7 +628,7 @@ longer than the bound on its part behind the other's wall.
 | the corner's rise not proved of one sign over a piece of the joint after its halvings | `NotCertified` | `NotWithinTolerance` | none |
 | the net does not hold the tolerance after its refinements | `SkinPastStationCap` | `NotWithinTolerance` | none |
 | beads meeting at a vertex in a corner not built yet (see Corners) | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
-| a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
+| a concave bead on a face where the bound at the toe is not proved enough: a face other than a plane and the outside of a cylinder, a cone or a sphere whose section turns too far round the toe or that folds back over the bead, or any with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead, on a joint that is not straight between two planes, with another face of the part over it beyond a toe: the face crosses a toe's normal between the toe and the point where the two toes' normals meet (at the check stations, §2) | `WeldNotBuilt(FaceBeyondToe)`, naming the edge, that face and the point | `Unsupported` | none |
 
@@ -581,7 +641,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 |---|---|---|
 | an end face's offset: the ball touches the end face E | End | the blend ends on E; its end curve is S ∩ E |
 | an end face tangent to F along a seam T | tangent end | the end curve built outward from P (§3.1) |
-| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose side passes onto another surface exactly once before the end, that surface a plane (smooth edges between two faces of one surface, before or after it, are passed as they come; a second passage onto another surface is not planned, whatever the last face is), and whose end face meets the ball section at each smooth edge once or not at all (§3.2). A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
+| a smooth edge of its face, before the blend's end: the ball reaches the face beyond | transfer | the round continues on the face it reaches, as a piece of its own between two ball sections, and the End beyond the edge holds the two rail ends, known before the trace (`fillet_executive/session/support_plan.rs`). Built for a constant-radius round of one chain whose fixed face and end face are planes, whose reached face is a plane, and whose end face is clear of the ball sections at the smooth edges. Both rails may end at one ball where the blend's edge ends on the smooth edge crossed. Both rails may end at one ball where the blend's edge ends on the smooth edge crossed. A hop onto a curved face is made after the trace by the rail recovery where it can express it; other cases are open work (§6) |
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | a smooth edge that only touches its edge, at a vertex both have (a pipe's foot on a dome touching the circle where the dome meets the tank's wall) | none | no corner, though more edges meet there than any corner kind takes: where the blend is refused with the vertex shared, the edge and the smooth edge get a vertex each at that point, and the round rolls over the smooth edge and back as beside it (`blend/chain_touches.rs`) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
@@ -639,7 +699,8 @@ simple root α* = ±√(2c/Δκ), so Newton converges quadratically down to P. T
 first class: curve-dropping and face orientation take the first non-zero derivative there, and the
 model check accepts the s^(−1/2) curvature growth at that vertex only. Where E osculates F (Δκ = 0),
 the end is refused. A round fading to nothing (its two contacts merging) is singular in the round's
-own system and is refused until its own chart is derived.
+own system there: its trace starts at that end, where the ball's contacts are known to be the one
+point, toward the round's next section, and is never marched into it.
 
 **A tangent end at a touch.** The seam T may be one the model holds as a touch within its
 tolerance: an end face a hair inside or outside F's tangent plane, joined to F along one line
@@ -691,7 +752,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 | event | when | construction |
 |---|---|---|
-| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
+| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. At a vertex of mixed convexity the rib and the cap lie on E's surface continued past its side edge there. Round an axis that continuation is first a quarter of the turn E leaves open on each side; once the rails are traced, it goes as far round as the rails' ends, each found on E's surface closed round its axis (the crossing nearest the vertex), and never laps E (`fillet_corner/topology/nx1_end/reach.rs`). Where the two side edges lie on two end faces that meet at the vertex, in a straight edge or a curved one (two cylinders crossing in a mitre), the cap is divided along those faces' intersection run on past the vertex to S, and each part lies on its own face (`notch_split` in `fillet_corner/topology/nx1_end.rs`). It stays on one face where a curved end face cannot be continued exactly past the vertex, and at a concave end where the intersection does not run on into the blended edge. When it is divided, a variable round's S there is on the envelope of its balls. Where E is itself a chamfer's face and a constant chamfer between two planes ends on it within E's own length, E is continued only along its chords (`nx1_end/chord_end.rs`). Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Nor does a face close there whose other edge leaves the vertex tangent to the blended edge and bends away from the face: the face goes all the way round the vertex (a plate's top at a post that touches the wall under its edge along a line, the air between wall and post closing to a point), and where the end face's edge is nearest the rail at the vertex, the round is cut square there. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | equal rounds of one convexity on every edge at a vertex without setback. Four or more rounds can share a ball on a ring of planes or a ring of spheres | the corner ball's sphere |
@@ -699,6 +760,25 @@ never returns "no kind": a configuration the table does not name is a Setback.
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
 | **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The notch (#23148) is a Roll-over too: the seam between the convex round's face and the face beyond it sharp and concave, and that face's edge with the end face sharp and convex (a rib whose slope starts at a block's front edge, or a wall flush with a plate's notch); there is no cliff, and the second pass is a plain pass of the chain, handed the first pass's faces. Where B1 and B2 continue each other G1 across V they meet end to end on F3; where they meet at a sharp angle, the second pass runs only where B1 left an end arc on E continuing B2 G1 whose free end meets a smooth seam on B1's face (`notch_chain_rolls_over`), its ball rolling over the convex round down to the seam. The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
 | **Setback** | every corner not named above: unequal radii, mixed convexity with every edge rounded, any corner where G2 is selected, and three equal constant rounds of one convexity between planes at a vertex set back by a given distance (marked set back with no distance, such a vertex stays the N x N corner; a marked corner of rounds the Setback does not take, such as variable rounds or G1 rounds of mixed convexity, keeps the N x N corner's uncertified patch. A marked corner beside a curved face keeps that patch too until the curved Setback is the default; the design makes it a Setback, and the curved Setback of `blend_setback/curved.rs` is that step) | the setback hole and its certified fill: convex at a corner of one convexity, a saddle with a certified normal at a mixed one |
+
+**An End on a ridge or in a valley.** Where four edges meet at the vertex, the blend's two side edges can lie on
+two end faces that meet along the fourth edge (a corner guard's inner edge between two walls whose
+ends are both chamfered). Each rail ends on its own end face. In the section square to the blended
+edge, with the vertex the origin and u the edge's direction out of the part it runs along, the plane
+of end face i stands at h_i(w) = −(n_i · w) / (n_i · u) over the point w. With b_0 and b_1 the unit
+rays the two side faces leave the edge along, and g_i = h_0(b_i) − h_1(b_i), neither plane alone
+ends both rails where g_0 and g_1 have opposite signs. On a ridge (g_0 < 0 < g_1) the end is the
+lower of the two planes, and in a valley (g_1 < 0 < g_0) the higher one; an overhanging block's
+corner over a box's is a valley as well, and so is the inside corner of a notch whose top edges are
+chamfered (the back chamfer above the edge, the back wall below it). One plane carried on over the whole end closes a solid all
+the same in a valley, of a slightly wrong volume. The end rib is two pieces, one on each end
+face, joined at S, where the fourth edge's line continued past the vertex meets the blend: the ray
+w* = |g_1| b_0 + |g_0| b_1, against the ball's circle or the chamfer's chord.
+The cap is two faces cut along the line from S to the vertex
+(`fillet_corner/topology/nx1_end/ridge.rs`). Built between planes, for a round of one radius and a
+chamfer; the same construction serves a blend that adds material and one that takes it away. Where
+one of the planes does end both rails (a side edge in the other end face's plane), the End stays on
+that face.
 
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
 surface before the End, the end is planned before the round is traced: every crossing and both
@@ -755,6 +835,22 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An End whose end face runs on into the next face.** A slot through a plate and the wall on it, the
+wall's upright edge rounded: the plate's top S closes to a point between the slot's rim and the foot
+of the upright's round F, and F runs on smoothly into the wall H. A round of the rim that is wide
+enough passes the far end W of F's foot on S, and its rail ends on H's foot, so no one face holds
+the End. F and H are one smooth surface along their seam. The rib runs on F from the tangent end
+(§3.1) to the point where the round cuts the seam's line run on past W, and on H from there to
+the rail's end; the cap is one face on each, split along that line. The point is in closed form: the
+round of a straight edge between two planes is a cylinder, which a line meets in a quadratic. Which
+End it is is read before the trace: W lies on the strip of S the round takes off, by more than the
+corner's tolerance (`fillet_corner/topology/nx1_end/run_on.rs`). At a cusp the Roll-over's second pass
+then runs on along both ribs. Not built: a round of a curved edge or on curved faces, a varying
+radius, a curved seam, and an End whose other rail passes an edge of its own face before it reaches
+the end face. Tests: `solidcore-ops/tests/blend.rs`
+`a_slot_rim_round_ends_on_the_upright_s_round_and_then_on_the_wall` and
+`a_foot_round_follows_a_slot_rim_round_that_ends_on_the_wall`.
+
 **An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
 the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
 its rail pass that corner twice, a whole turn apart and equally near it. An end there is not
@@ -793,9 +889,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
   The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
-  (between parallel faces, a box end's sides, the full round and the refusal past it stay the
-  executives'). Chamfers are tried so only after every other construction has refused. Rounds are
-  tried so first: between uneven corners the executives can build one of the two rounds and leave
+  (between parallel faces, the executives handle the full round and the refusal past it
+  while both rounds fit their other faces). Chamfers come here last. Rounds come here first
+  because between uneven corners the executives can build one of the two rounds and leave
   the other edge as it was, without a refusal. A prism runs on along its edge's line, so a boss
   within it would be left floating and a part of the edge nobody picked would be cut (#36478).
   Either is therefore planned only where both edges end on the same two flat faces and the part
@@ -818,6 +914,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (strips side by side, a strip a notch splits) is cut together too, each blend no further than
   the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
   plain notched edge's blend ends at the notch.
+  When a round runs off a face, building it first can put another round on its cylinder
+  or remove the other pick. For convex straight edges with square ends, compare each pair
+  of segments, including diagonally opposite picks. Cut the original sections together
+  when their reaches overlap and one overflows, or when a rail reaches the far end of a
+  meeting pick (`blend::run_out::plan_overlapping_rounds`), unless it ends there and the corner
+  still rounds smoothly (`taken_up_smoothly`). Where every edge of a face
+  is picked, the blend executives size its rim and close it where the rails meet, even
+  if a round runs past a neighbouring face. At a three-edge corner, equal rounds
+  still meet on the corner ball. Where two rounds there end at the far end of the third
+  edge, they roll on round its round, and the executives make that corner or refuse it
+  (`rolls_round_a_pick`): cut together, it would have a crease. If the cuts cannot be trimmed together, refuse
+  with `BandsOverlap`.
   A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
   of the edge that was not picked, it stops at the edge's end and that part stays sharp; where
@@ -829,6 +937,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   The executives come after these and can still build one of a strip's two rounds and drop the
   other pick, as with a boss on the strip or a pocket under the ball's contact. That is refused
   where the dropped edge's round would take more or one ball fits both (`leaves_sharp`).
+  At a corner, a dropped edge whose own round would still take something gets it afterwards
+  (`taken_whole::with_taken_edges`). Where that fails, or the result still holds
+  material the edge's round takes (`runs_through`), and no round beside the edge runs past it
+  (`rounds_end_within`), the blend is refused. An own round that does not build alone counts as failed.
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
@@ -869,6 +981,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   through both ends of that edge, the edge is the line on one round between them, taken only where
   it is proved to lie on the other within the tolerance (`line_on_both_fillets`). Test:
   `blend_crossing.rs` `rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round`.
+  The same line ends a blend on a side face it all but touches: a chamfer round a rim that meets an
+  older chamfer of its own size, or of one a rounding error away. There a rail's end placed to the
+  tolerance `t` can lie `sqrt(2 r t)` along the rim (`r` its radius) from the curve the intersector
+  finds (`side_face_intersection`). Test: `blend_chamfer_corner.rs`
+  `a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -881,9 +998,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   as far as the other's rail, and the mitre runs from that crossing to the side edge. Two
   equal chamfers `d` in a notch of angle `a` between planes cross `d / tan(a / 2)` behind
   the vertex. Faces that are not planes are continued along the edge as far as twice that
-  distance, taken between the rails' tangent lines at the vertex (`rails_crossing_behind`:
-  a face that ends there runs on along its tangent), not by a share of their own length,
-  which says nothing of where the rails cross.
+  distance, taken between the rails' tangent lines at the vertex
+  (`tangent_lines_crossing_behind`: a face that ends there runs on along its tangent), not by
+  a share of their own length, which says nothing of where the rails cross.
   Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
   an end face lies between them, bounded by the two side edges. The mitre is the same crease,
   from the rails' crossing on the shared face to where it meets the end face, and each round
@@ -921,6 +1038,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the ribs cross on that face. This construction also serves equal-distance chamfers.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
+  Two rounded edges in one line that share no face at the vertex, one convex and the other
+  concave, have no joint corner. `blend/run_on.rs` puts them in turns, each blend ending at the
+  vertex as it does alone.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. Where the face that closes is flat and what closes it
@@ -957,7 +1077,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. A column can hold a
+  beside a run of planes, too large beside a cylinder's foot. Beside a foot that closes into a
+  loop (a post's), the part given back reaches three sizes into the face's material, through a
+  thinner plate, so it would take back the round of an edge on the plate's far side under the
+  post. Such edges, with those they meet in corners, are rounded after the wall is given back;
+  where they meet the closing face's own rounded edges in corners, all are one round, and the
+  part given back ends midway between the two rounds (`round_into_wall::end_short`).
+  A column can hold a
   picked edge within it too (the next edge along, past a low step that leans), and the
   part given back there would undo its round. Where a sharp edge of the body built still runs
   along a picked edge, nothing is built: the round is refused as too large at that edge.
@@ -1111,6 +1237,16 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
+  the end face E carried on as far as the rails need. Where E stops at an inside edge short of a
+  rail and a flat face Q rises from there (an arm's top, level beside the corner and then sloping
+  up), the fill ended on E's plane beside Q, an open ledge between them. What is missing is the
+  blend's own section, along the edge, between E's plane and Q's: the section's prism within the
+  wedge the two planes make. It is planned before the blends and joined on after them
+  (`blend/fill_up_rise.rs`, #41953), only between flat faces, where three edges meet at both ends
+  of E's edge with the wall, Q's own edge with the wall runs on past the rail, Q stands over E at
+  that contact and not at the other, and nothing else of the part comes near. A top that falls
+  away instead trims the fill without this. Constant radius or equal distances only.
 - **A concave round's End on two flats.** An inside corner's edge whose walls' feet were chamfered
   ends on the two chamfers' flats, and its round leaves one wall onto one flat and the other wall
   onto the other. The End caps the round with one flat, extended, which rises towards the other
@@ -1142,8 +1278,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   are the rails' crossings of three chamfers as the third's size goes to 0, so it is the Facet's
   limit. Neither chamfer runs on over the other, so the order of the picks does not matter and
   two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
-  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`); faces
-  that are not planes are not built (SolidCraft #23136).
+  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`)
+  (SolidCraft #23136). The plane holds the sharp edge only where that edge is a line, whatever
+  its faces are (`a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_plane` in
+  `solidcore-ops/tests/blend_chamfer_corner.rs`). Where it is a curve (an arc where a step
+  meets a cylinder wall), the corner is the cone from X over that curve, from the point on its
+  continuation to the point on it (`create_cone_over_curve`): the sharp edge keeps its place,
+  each line from X to the curve's ends runs along a chamfer, and over a line the cone is that
+  plane (`a_mixed_chamfer_corner_whose_sharp_edge_is_an_arc_is_closed_by_a_cone` there). The
+  edge is a line by its whole curve, not by samples, which a narrow bend between them passes.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an
@@ -1282,6 +1425,14 @@ A variable round whose radius law has corners (§3.2) is built from its exact si
 crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
 Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
 
+An overflowing blend can end on more than one face, where two chamfers meet in a mitre: there the End
+has no end rib. The blend then runs on past that End, its rails not trimmed there, and the same crease
+trim cuts it on each end face it meets. Two blends that reach each other past such Ends, where no
+corner joins them, are refused: what lies under both would be taken off twice. So is such an overflow
+beside a blend cut square where its edge bends within the tangency tolerance: it leaves a
+sliver past the bend, which equal chamfers cut as their half-spaces take off. Tests:
+`round_over_a_cliff_beside_a_mitred_end.rs`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
@@ -1313,6 +1464,19 @@ bounding planes (at a crossing it lies in one: the ball touches the face too); a
 not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
 `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
 `a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
+The ride can also end where the round does. Where the face beside a concave round closes to a
+point V at the end of the round's edge E₀, its other edge E there sharp, convex and tangent to E₀,
+no ball rests on the face near V at any radius, but one that rides E fits up to V: the offset of the
+round's other face W and E's pipe meet at V + r n_W, tangent to each other there, so both contacts
+are V, the section shrinks to nothing and the round runs out in the point (§3.1). In the distance s
+from V, with κ the relative curvature of E and E₀ in the face, the ball's centre rises over the
+face by √(rκ) s to first order: the round's contact on W leaves V at that slope. The ride starts at
+the one ball that touches the face, E and W at once, found on E as the zero of the clearance from W
+of the ball resting on the face at E. The round's edge is split at that ball's section, a vertex and
+no geometry; the piece before rolls on the face, the piece after on E's pipe, and they share the
+section, a Join (`blend::ride_to_point`). A round rides so only where its caller asks, as above: a
+wall beyond E that carries on above the face ends the round itself, and keeps doing so. Test:
+`tangent_rollover.rs` `the_reported_cylinder_s_foot_is_rounded_to_both_its_points`.
 A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
 its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
 the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`
@@ -1378,6 +1542,25 @@ its section past the narrow side, kept at the far circle or rolled past it and t
 floor, turned a whole turn about the axis and cut from the part (`blend::rim_run_out`). Every
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
+
+A convex round wider than a face beside its edge can also run into the wall or floor past that face's
+concave far edge. Rolled past, it is the round on the faces carried on, trimmed at its crease with the
+wall's plane, so it takes the whole narrow face and ends on the wall (solidcraft#22150):
+
+- **A boss's top.** A round boss sticks out of a flat wall by less than the radius, and the arc round
+  its flat top is rounded. The ball's contact circle on the top's plane, `rho - r` about the axis, lies
+  wholly behind the wall. The round's section is turned about the axis, as a whole rim's is, and cut
+  off by the wall's plane (`blend::run_out::plan_past_narrow_side`, `RunOut::wall`). The boss's side must hold the ball's other contact, and
+  `r < rho`. Kept edges are not built here. Test: `blend_room.rs`
+  `an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`.
+- **A bore's wall above its floor.** The rim of a slot or groove in a bore is rounded wider than the
+  strip of the bore down to its flat floor. The bore is carried on below the floor, the round built
+  there, and the body's material below the floor given back (`blend::round_into_wall::plan_bores`,
+  `WallColumn::bore`), tried after the walls on flat faces, whether or not one was planned. Every
+  other picked edge is rounded after that (`blend::round_into_wall::turns`): the material given back
+  reaches past the round and would undo a round on the part's outside. Tests: `blend_room.rs`
+  `a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`,
+  `a_bore_round_past_its_floor_keeps_the_round_of_the_cup_s_outer_edge`.
 
 What stands on a face within the band of such a blend (a pin on the low step's top) keeps the
 material under it, so that it does not come loose: its sides run on to the blend's face
@@ -1467,6 +1650,11 @@ requires the Join section-gap bound `2 o tan(a/2)` to be below the body's inters
 where `o` is the solver's largest absolute support offset and `a` the tangent-plane angle. The
 angular budget is also capped by the solver's angle tolerance.
 
+Such a wall that goes right round its axis is continued past every corner of the blend, not only those at
+the notch: where the axis leans along the edge, those can all lie higher on it than the blend's foot. Of a
+wall that is part of a turn only the corners at that end count, since the far ones can make it grow round
+its axis. Test: `blend_room.rs` `a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`.
+
 For concave overflow the added material ends flush with the continued cliff face, keeping the
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
 rim tangentially where its planar support ends. Its strips share their section on the continued
@@ -1500,6 +1688,15 @@ are narrower than it. With no crease this is the plain chamfer, and it changes c
 the crease's turn. Where the flat meets the plane of the face beyond before the crease (in a corner
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
+
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
 
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
@@ -1591,12 +1788,17 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
-  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
-  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
-  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
-  closed edge keep the refusal
-  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
+  before keeps its result. Not every such rim builds so yet: some rims of revolved arcs, a revolved
+  spline wall's rim, and some steep laws of large radii on large rims (ends of 37 to 71 round rims
+  of radius 259 to 397) are still refused (#29647). A law with no corner inside the edge (a smooth
+  law) goes half a turn on. The round reads such a law along the rim's length where the law can be
+  held to it, and a law with a corner inside in the edge's parameter, so the law is first taken
+  along the rim's length as the round takes it (a law of the rim's own parameter) and that law is
+  read on, round the rim twice from half a turn back: the turned round has at each point of the
+  rim the radius the round as it closes would have, and its run-on past the turned vertex reads
+  the law as it goes on round. A smooth law the round does not hold to the rim's length runs in
+  the rim's parameter and is read on as a law with corners is. Any other closed edge keeps the
+  refusal (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
@@ -1652,6 +1854,10 @@ given.
   three quarters of the equal rounds' radius on at some drafts, where the check for a round that
   breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
   than the ball does, without a word.
+  Others are the uprights between two whole rims of unequal radii, square to both faces and rounded
+  no smaller than either rim: the uprights go first, and a rim of the upright's own radius closes
+  the corner with a ball, a smaller one with a torus. Holes in the two faces don't matter. All
+  the uprights picked have to be such, or none is built so.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
@@ -1661,6 +1867,11 @@ given.
   rails cross on the plane, and the smaller round runs on along it to that point, by its
   definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
   skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
+- **The rounds of a ball stay in one pass.** Where a round overflows, it normally goes first and the
+  others follow. A round that ends in a ball at its other end does not go alone: every round of that
+  ball goes with it, and every asked round further along the same chain. Where they do not build
+  together, the overflowing round goes first as before. A corner of unequal radii, or of convex and
+  concave edges, has no ball and keeps the usual order.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

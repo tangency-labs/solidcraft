@@ -25,6 +25,36 @@ are lists. Entries may declare named menu or ribbon slots; each app decides
 which slots exist and draws forms from the input schemas. Plugins ship no UI
 code. SolidCraft retains approval, cancellation and plugin preferences.
 
+## Command namespace permissions
+
+Declare `command-namespaces@0.1` alongside `commands@0.2` to use namespace
+patterns in `runtime.commands`, for example:
+
+```json
+"commands": ["drawing.*", "sketch.constraint.*", "model.faces"]
+```
+
+A pattern contains one or more nonempty command-name segments followed by `.*`.
+A bare `*`, an empty segment, or an asterisk elsewhere is refused. The limit of
+128 items counts patterns and exact names as written, rather than their expansion.
+Hosts without this capability refuse the package with the existing unsupported
+capability message.
+
+During install, including a dry run, the host expands each pattern against its
+registered command IDs, excluding commands plugins may never call. A pattern
+matching no commands is refused and the error names it. The install review shows
+each pattern and its command count, with a collapsed list of covered IDs. Exact
+names retain their existing presentation. The approval stores the expanded exact
+names: commands added in a later app version require reinstalling or updating the
+plugin. Updates expand again, and the review shows what the plugin can call that it
+could not before, and the reverse. Read entries still cannot run edit commands.
+
+A pattern doesn't ask for command groups. It leaves out the commands of a group that
+`runtime.permissions.command_groups` doesn't name, and the review lists them: `sketch.*`
+covers `sketch.export_dxf` only for a plugin that also asks for `file`. In the same way
+`storage.*` needs the storage capability. A pattern left with nothing is refused, and so
+is an exact name whose group isn't asked for.
+
 ## Design revisions and notifications
 
 Declare `design@0.1` alongside `commands@0.2` to import the optional
@@ -97,8 +127,10 @@ A listener can also opt in to linked-file observations:
 "listeners": [{"entry": "refresh", "on": ["design.changed", "design.links_changed"]}]
 ```
 
-`on` must be a nonempty list of distinct events from `design.changed` and
-`design.links_changed`; either event can be declared alone. Both use the existing
+`on` must be a nonempty list of distinct events from `design.changed`,
+`design.links_changed` and `view.changed`; each can be declared alone. `view.changed`
+needs `view@0.1` instead and is described in [Reading the view](plugin-panels.md#reading-the-view).
+The two design events use the existing
 `design@0.1` capability and read-only command entries. No WIT world or interface
 changes are needed. The separate event preserves the exact payload and delivery
 conditions of existing `design.changed` listeners.
@@ -188,6 +220,11 @@ otherwise the first containing face in `model.faces` order is used. Every `on`
 point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
+
+A point can lie on the boundary where no single normal exists, such as the tip of a
+drilled hole. To ask for the classes alone, send `"classes_only":true` without `face`. The
+reply is `{body, classes_only, results}` with one `{"class":"…"}` per point: `inside`,
+`outside`, `on`, or `undecided` where the kernel cannot tell a region's material.
 
 ## Measuring distance to a body
 
@@ -559,7 +596,10 @@ This gives one **Gears** ribbon button with a drop-down listing `spur`, `bevel` 
 that order, and an individual button for `inspect`. Clicking either the button or its arrow opens
 the menu; choosing an entry opens its usual input dialog. Opening the menu runs no plugin code.
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
-ribbon keep their own button as well as their place in the group menu.
+ribbon keep their own button as well as their place in the group menu. The user can take the
+group's button off the ribbon with the pin beside the group in the Plugins menu, or in Customize
+Toolbar; the group stays in the Plugins menu. That choice is kept under the group's `label`, so a
+group with a new label starts on the ribbon again.
 
 The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
 in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
@@ -1511,7 +1551,13 @@ Starting with SolidCraft 0.45.0, manifests may also declare:
   An older host refuses the package before unknown-field or capability errors, naming both the
   required and running host versions. Omit it to keep the existing behaviour with no minimum.
 - `optional_capabilities`: capabilities the plugin can do without. The host grants each requested
-  capability whose version it supports and ignores unknown or incompatible optional capabilities.
+  capability whose version it supports and leaves unknown or incompatible optional capabilities unavailable.
+  Missing optional interface calls return the typed `unsupported` error only for interfaces mapped
+  by the host to that capability, allowing a fallback. Unknown capability names have no interface
+  mapping; their static imports remain unresolved and cannot load. Live screens still import only
+  `log` and `source`, including when optional capabilities are declared.
+  Such calls must return a result with the `unsupported(string)` error variant, or nothing, in
+  which case they do nothing. The install confirmation distinguishes supported optional grants from unavailable requests in plain words.
   Malformed requests still fail validation. Both capability lists accept `name@major.minor` or
   `name@major.minor.patch`; patch numbers do not change capability compatibility. Each list has
   at most 16 entries, and a capability name may appear only once across both lists. Major versions
@@ -1959,17 +2005,18 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   and `{plugin, entry, refused_command}` for a read entry.
 - **An approved folder the agent can't reach is refused as that.** A run started by an agent or over
   MCP uses the plugin's approved folders only where the caller may go too (its `--allow-path` folders,
-  or **Preferences > Assistant > Allowed folders**). Outside them a plugin tool's error says that the
+  or **Preferences > Assistant > Allowed folders** for a model used through an API). Outside them a plugin tool's error says that the
   approval is there and how to allow the folder; approving the plugin again changes nothing. A direct
   `plugin.run` call (without `named`) is refused as well, but gives the plugin runtime's own error text.
 - **Marked as plugin tools.** Each definition has a `plugin` field
   (`{id, name, version, entry, kind, effect}`), and its description starts "Plugin tool" and puts
   the plugin's own description between `<plugin-text>` and `</plugin-text>`, as text to read, not
   instructions to follow.
-- **The assistant asks first.** In the assistant chat a plugin tool call goes through the same
-  approval as every other tool call, and it always asks, whatever the permission mode or an earlier
-  **Always allow**: running a plugin's code needs your go each time. An importer tool, and any
-`file.import` or `doc.open` that would run an importer plugin, asks the same way.
+- **The assistant asks first for a model used through an API.** In the assistant chat its plugin tool
+  calls always ask, whatever the permission mode or an earlier **Always allow**: running a plugin's
+  code needs your go each time. An importer tool, and any `file.import` or `doc.open` that would run
+  an importer plugin, asks the same way. An agent installed on your computer is asked only with
+  **Ask first**.
 
 - **Described like commands.** `engine.describe` (MCP `describe_command`) of `<plugin>.<entry>`
   returns the entry with the same schema as `tools/list` (`tool.input`): a command entry as the
@@ -2421,3 +2468,25 @@ Command discovery exposes each built-in command's default `ribbon` placements th
 placements to describe where a command lives; its legacy `panel` category and
 command label can differ from the ribbon's group and button caption. This is
 catalogue metadata and requires no new plugin capability or manifest field.
+
+### Reading your own grants
+
+A command or JSON-panel plugin may declare the read-only `plugin.own_grants`
+command. It needs no command group and accepts `{}` only. Its `grants` result
+contains `clock`, approved `command_groups`, `folders` (only `name`, `read`, and
+`write`), and supported requested `capabilities`, including optional capabilities.
+It never returns folder paths or another plugin's approvals. Outside a plugin run,
+`grants` is null. Each run reads the current approvals, including folders approved
+since installation. The result says what the user approved, not what this run may
+do: a read entry or workspace hook still sees `write: true` for a folder approved
+for writing, although that run cannot write.
+
+Wasm plugins declaring `host@0.1` may import `craft:host/grants@0.1.0` and call
+`get` for the same JSON object. Hosts without that interface refuse the import;
+existing plugins need no changes. The install review already lists `host@0.1`.
+
+Panel entries and static panel descriptions can use the same capability-gated
+Wasm grants import. Describing panels still grants no command, file, or clock
+access. Design listeners report their approved command groups even though their
+execution cannot use those groups. Dialog hooks, importers, and exporters read
+their own package's approvals, including when another plugin starts the call.

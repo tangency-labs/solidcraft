@@ -13,11 +13,12 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
-use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel};
+use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel, joint_plate};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, curves_sketch, profile_indices, put, shown_expr};
@@ -129,6 +130,13 @@ pub struct Member {
     pub all: bool,
     /// The picked curves, in pick order, make one continuous member along a tangent path.
     pub continuous: bool,
+    /// Pick a built-in standard steel section (`frame::sizes`) by family and size instead of
+    /// typing raw dimensions.
+    pub standard_size: bool,
+    /// Selected family index in `frame::sizes::Family::ALL` when `standard_size` is true.
+    pub size_family: usize,
+    /// Selected size index within each family of `frame::sizes::Family::ALL`.
+    pub size_by_family: Vec<usize>,
     /// The built-in profile (an index into `frame::profile_kinds`), used when no section is picked.
     pub kind: usize,
     /// Each built-in profile's dimensions, its required ones then its optional ones; kept per
@@ -209,6 +217,11 @@ pub struct Member {
     /// Whether the Corner Overrides rows show (the arrow on its line folds them; a new pick
     /// opens them). For this dialog only: not saved.
     pub overrides_open: bool,
+    /// The material every tube has, unless it has its own.
+    pub material: crate::material_picker::Setting,
+    /// Editing: the frame's bodies with a material of their own, and whether OK takes it off them.
+    pub own_material: Vec<String>,
+    pub put_back: bool,
     /// The last pick that completed a tube, until the live preview of the path it made is in ([`settle_pick`]).
     pub pending: Option<Box<Pending>>,
 }
@@ -270,6 +283,26 @@ const TUBE_PX: f32 = 8.0;
 /// replies name).
 pub(crate) fn centrelines(p: &solidcraft_engine::Preview) -> Vec<Centreline> {
     p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).flat_map(|id| feature_centrelines(p, id)).collect()
+}
+
+/// The checks of the Joint Plate that commands `cmds` make or redefine, as
+/// `frame.joint_plate.check {params}` gives them on session `s` before the commands (for an edit,
+/// the design its step runs in): a plate Enforce refuses still lists every break. None when no
+/// command makes one.
+pub fn joint_plate_checks(s: &solidcraft_engine::Session, cmds: &[(String, Value)]) -> Option<Vec<joint_plate::Check>> {
+    let (params, step) = cmds.iter().find_map(|(c, p)| match c.as_str() {
+        "frame.joint_plate" => Some((p, None)),
+        "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("frame.joint_plate") => {
+            Some((p.get("params")?, p.get("feature").and_then(Value::as_u64)))
+        }
+        _ => None,
+    })?;
+    let mut scratch = crate::dialogs_rotate_member::design_of(s, step);
+    let checks = scratch
+        .execute("frame.joint_plate.check", &serde_json::json!({ "params": params }))
+        .map_err(|e| e.to_string())
+        .and_then(|r| serde_json::from_value(r["checks"].clone()).map_err(|e| e.to_string()));
+    Some(checks.unwrap_or_else(|e| vec![joint_plate::Check::new(joint_plate::Level::Error, e)]))
 }
 
 /// The centrelines of Frame Member feature `id` among a preview's features, in member order:
@@ -569,6 +602,70 @@ fn carry_typed_dims(kinds: &[frame::ProfileKind], dims: &mut [Vec<String>], from
     }
 }
 
+struct StandardFamily {
+    family: frame::sizes::Family,
+    kind_label: &'static str,
+    sizes: Vec<frame::sizes::StandardSize>,
+    default_index: usize,
+}
+
+struct StandardCatalog {
+    families: Vec<StandardFamily>,
+    default_family: usize,
+}
+
+fn default_size_for(family: frame::sizes::Family) -> &'static str {
+    use frame::sizes::Family;
+    match family {
+        Family::Rsc => "RSC 203x89",
+        Family::Pfc => "PFC 200x90x30",
+        Family::Rsa => "RSA 50x50x5",
+        Family::Ua => "UA 100x50x8",
+        Family::Shs => "SHS 100x100x5",
+        Family::Rhs => "RHS 100x50x5",
+        Family::Chs => "CHS 60.3x3.2",
+        Family::Ipe => "IPE 200",
+        Family::Hea => "HEA 200",
+        Family::Heb => "HEB 200",
+        Family::Hem => "HEM 200",
+        Family::Upe => "UPE 200",
+        Family::Upn => "UPN 200",
+    }
+}
+
+/// Cached built-in steel section catalogue grouped by `Family::ALL` order, so drawing the Frame
+/// Member dialog never rebuilds the table on every frame.
+fn standard_catalog() -> &'static StandardCatalog {
+    static CATALOG: OnceLock<StandardCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let all = frame::sizes::standard_sizes();
+        let kinds = frame::profile_kinds();
+        let mut families = Vec::with_capacity(frame::sizes::Family::ALL.len());
+        for &family in frame::sizes::Family::ALL {
+            let sizes: Vec<frame::sizes::StandardSize> = all.iter().filter(|s| s.family == family).cloned().collect();
+            let kind_label = sizes.first().and_then(|s| kinds.iter().find(|k| k.kind == s.profile.kind())).map(|k| k.label).unwrap_or("");
+            let preferred = default_size_for(family);
+            let default_index = sizes.iter().position(|s| s.name == preferred).unwrap_or(0);
+            families.push(StandardFamily { family, kind_label, sizes, default_index });
+        }
+        let default_family = families.iter().position(|f| f.family == frame::sizes::Family::Ipe).unwrap_or(0);
+        StandardCatalog { families, default_family }
+    })
+}
+
+fn short_mm(v: f64) -> String {
+    let s = format!("{v:.1}");
+    s.strip_suffix(".0").unwrap_or(&s).to_string()
+}
+
+/// Compact summary of a standard section's bounding dimensions, published area and steel mass.
+fn format_size_summary(size: &frame::sizes::StandardSize) -> String {
+    let (w, h) = size.profile.size();
+    let area_cm2 = size.area / 100.0;
+    let kg_per_m = size.area * 7.85e-3;
+    format!("{} × {} mm · {area_cm2:.1} cm² · {kg_per_m:.1} kg/m", short_mm(h), short_mm(w))
+}
+
 impl Member {
     fn new() -> Member {
         let dims = frame::profile_kinds()
@@ -581,9 +678,13 @@ impl Member {
             .collect();
         // A rectangular tube is the most common member.
         let kind = frame::profile_kinds().iter().position(|k| k.kind == "rect_tube").unwrap_or(0);
+        let catalog = standard_catalog();
         Member {
             all: false,
             continuous: false,
+            standard_size: false,
+            size_family: catalog.default_family,
+            size_by_family: catalog.families.iter().map(|f| f.default_index).collect(),
             kind,
             dims,
             whole: None,
@@ -616,8 +717,52 @@ impl Member {
             next_pair: 0,
             turns: BTreeMap::new(),
             overrides_open: true,
+            material: Default::default(),
+            own_material: Vec::new(),
+            put_back: false,
             pending: None,
         }
+    }
+
+    /// The currently selected standard steel section, when `standard_size` is active.
+    pub fn selected_standard_size(&self) -> Option<&'static frame::sizes::StandardSize> {
+        let entry = standard_catalog().families.get(self.size_family)?;
+        let index = self.size_by_family.get(self.size_family).copied().unwrap_or(entry.default_index);
+        entry.sizes.get(index).or_else(|| entry.sizes.first())
+    }
+
+    /// Fill the Custom profile kind and dimension fields from a resolved [`frame::ProfileSpec`].
+    fn load_dims_from_spec(&mut self, profile: &frame::ProfileSpec) {
+        let kinds = frame::profile_kinds();
+        if let Some((index, k)) = kinds.iter().enumerate().find(|(_, k)| k.kind == profile.kind)
+            && let Some(values) = self.dims.get_mut(index)
+        {
+            self.kind = index;
+            for (name, v) in k.required.iter().chain(k.optional).zip(values.iter_mut()) {
+                *v = profile.dims.get(*name).map(|e| shown_expr(e, frame::dimension_kind(name))).unwrap_or_default();
+            }
+        }
+    }
+
+    /// Select a named standard steel section (including accepted aliases such as `HE 200 A` or
+    /// `L 60x6`) in the Family / Size pickers. Returns `false` if the name is unknown.
+    pub fn select_standard_size(&mut self, name: &str) -> bool {
+        let Some(found) = frame::sizes::find(name) else { return false };
+        let catalog = standard_catalog();
+        let Some((family_index, entry)) = catalog.families.iter().enumerate().find(|(_, f)| f.family == found.family) else {
+            return false;
+        };
+        let Some(size_index) = entry.sizes.iter().position(|s| s.name == found.name) else {
+            return false;
+        };
+        if self.size_by_family.len() < catalog.families.len() {
+            self.size_by_family.resize(catalog.families.len(), 0);
+        }
+        self.size_family = family_index;
+        if let Some(slot) = self.size_by_family.get_mut(family_index) {
+            *slot = size_index;
+        }
+        true
     }
 
     /// Realign `refs` and `pair_ids` to the path's `items` after they changed: each point keeps
@@ -746,7 +891,7 @@ const NEEDS_PARTNER: &str = "A point needs another point after it";
 const PICK_SECOND: &str = "Pick the second point";
 
 /// The dialog for Frame Member or Trim/Extend.
-pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     if id == "frame.trim" {
         return Some((
             Kind::FrameTrim(Trim::default()),
@@ -762,7 +907,8 @@ pub fn start(_app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             // sketch's instead).
             SelInput::new("Corner Overrides", EXTERNAL_POINTS, true),
         ];
-        (Kind::Frame(Member::new()), inputs)
+        let material = crate::material_picker::Setting::new_frame(&app.session.doc);
+        (Kind::Frame(Member { material, ..Member::new() }), inputs)
     })
 }
 
@@ -1544,6 +1690,20 @@ pub(super) fn group_rows(host: &mut impl ToolBody, dialog: &mut Dialog) {
     }
 }
 
+/// The frame's Material, and the tubes that have their own.
+fn material_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member) {
+    crate::material_picker::row(&app.session, host, "frame_material", &mut m.material, None);
+    if m.own_material.is_empty() {
+        return;
+    }
+    let count = m.own_material.len();
+    let note = if count == 1 { tr!("ui.material.own_one").to_string() } else { tr!("ui.material.own_many", number = &count.to_string()).to_string() };
+    host.show([
+        Field::hint("frame_own_material", &note),
+        Field::toggle("frame_put_back", tr!("ui.material.put_back"), &mut m.put_back).target("dialog:frame_put_back"),
+    ]);
+}
+
 /// The Frame Member rows proper: the section, its placement and the name.
 fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs: &mut [SelInput], extra: &Map<String, Value>) -> bool {
     let mut enter = false;
@@ -1599,13 +1759,77 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     match m.section_source {
         SectionSource::Builtin => {
             let kinds = frame::profile_kinds();
-            let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-            let was = m.kind;
-            render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
-            if m.kind != was {
-                carry_typed_dims(&kinds, &mut m.dims, was, m.kind);
+            let standard_option = tr!(app, "ui.frame_member.profile_standard").to_string();
+            let standard_index = kinds.len();
+            let mut labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
+            labels.push(&standard_option);
+            let was_standard = m.standard_size;
+            let was_kind = m.kind;
+            let mut chosen = if m.standard_size { standard_index } else { m.kind };
+            render(host, [Field::choice("frame_profile", "Profile", &mut chosen, &labels)]);
+            if chosen == standard_index {
+                m.standard_size = true;
+            } else {
+                m.standard_size = false;
+                if was_standard && let Some(size) = m.selected_standard_size() {
+                    m.load_dims_from_spec(&frame::ProfileSpec::of_size(size));
+                    let loaded_kind = m.kind;
+                    m.kind = chosen;
+                    if m.kind != loaded_kind {
+                        carry_typed_dims(&kinds, &mut m.dims, loaded_kind, m.kind);
+                    }
+                } else {
+                    m.kind = chosen;
+                    if m.kind != was_kind {
+                        carry_typed_dims(&kinds, &mut m.dims, was_kind, m.kind);
+                    }
+                }
             }
-            if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
+            if m.standard_size {
+                let catalog = standard_catalog();
+                if m.size_family >= catalog.families.len() {
+                    m.size_family = 0;
+                }
+                let family_label = tr!(app, "ui.frame_member.size_family").to_string();
+                let family_owned: Vec<String> = catalog
+                    .families
+                    .iter()
+                    .map(|f| {
+                        if f.kind_label.is_empty() {
+                            f.family.prefix().to_string()
+                        } else {
+                            format!("{} ({})", f.family.prefix(), solidcraft_ui_text::tr_label(f.kind_label))
+                        }
+                    })
+                    .collect();
+                let family_labels: Vec<&str> = family_owned.iter().map(String::as_str).collect();
+                render(host, [Field::choice("frame_size_family", &family_label, &mut m.size_family, &family_labels)]);
+                if let Some(entry) = catalog.families.get(m.size_family) {
+                    if m.size_by_family.len() < catalog.families.len() {
+                        m.size_by_family.resize(catalog.families.len(), 0);
+                    }
+                    if let Some(selected) = m.size_by_family.get_mut(m.size_family) {
+                        if *selected >= entry.sizes.len() {
+                            *selected = 0;
+                        }
+                        let size_label = tr!(app, "ui.frame_member.standard_size").to_string();
+                        let size_names: Vec<&str> = entry.sizes.iter().map(|s| s.name.as_str()).collect();
+                        render(host, [Field::choice("frame_size", &size_label, selected, &size_names)]);
+                        if let Some(size) = entry.sizes.get(*selected) {
+                            let ref_label = tr!(app, "ui.frame_member.standard_ref").to_string();
+                            let summary_label = tr!(app, "ui.frame_member.section_summary").to_string();
+                            let summary = format_size_summary(size);
+                            render(
+                                host,
+                                [
+                                    Field::value("frame_size_standard", &ref_label, entry.family.standard()),
+                                    Field::value("frame_size_summary", &summary_label, &summary),
+                                ],
+                            );
+                        }
+                    }
+                }
+            } else if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
                 for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
                     let id = format!("profile:{}:{name}", k.kind);
                     let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
@@ -1673,6 +1897,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             }
         }
     }
+    material_rows(app, host, m);
     let anchors: Vec<&str> = ANCHORS.iter().map(|a| a.1).collect();
     let [a, b] = &mut m.offset;
     if let Some(group) = m.groups.get(m.current) {
@@ -1862,6 +2087,14 @@ fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<S
 /// the corners and finishing are read once over every group's lines, since a corner override can
 /// name a line of each of two groups.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
+    let mut cmds = placed_commands(app, m, inputs, extra)?;
+    if let Some((_, params)) = cmds.first_mut() {
+        m.material.send(params);
+    }
+    Ok(cmds)
+}
+
+fn placed_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     // Offset A and B typed for the group shown are applied as the values are now.
     let applied;
     let m = match offset_mm(app, m)? {
@@ -2071,6 +2304,9 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
                 if !section.is_empty() {
                     p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
                 }
+            } else if m.standard_size {
+                let size = m.selected_standard_size().ok_or("choose a standard steel size")?;
+                p["profile"] = json!({"size": size.name});
             } else {
                 let kinds = frame::profile_kinds();
                 let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
@@ -2261,6 +2497,10 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     let (_, mut inputs) = start(app, "frame.member")?;
     let st = app.session.model.state();
     let mut m = Member::new();
+    m.material = crate::material_picker::Setting::saved(crate::material_picker::Choice::of(feature));
+    // The editor has rolled the design back to before the frame: its tubes are in the one it keeps.
+    let whole = app.editing_state.as_ref().map_or(&app.session, |e| &e.original);
+    m.own_material = crate::material_picker::own(&whole.doc, feature.id);
     m.all = lines.is_empty() && path_sketch.is_some();
     m.continuous = *continuous;
     // The sketch's lines (without the pairs' ids, which come after them, or an Auto frame's later pieces).
@@ -2287,14 +2527,12 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     }
     match profile {
         MemberProfile::Library { profile } => {
-            let kinds = frame::profile_kinds();
-            if let Some((index, k)) = kinds.iter().enumerate().find(|(_, k)| k.kind == profile.kind)
-                && let Some(values) = m.dims.get_mut(index)
+            m.load_dims_from_spec(profile);
+            if let Some(name) = profile.size.as_deref()
+                && frame::sizes::find(name).is_some_and(|size| frame::ProfileSpec::of_size(&size).dims == profile.dims)
+                && m.select_standard_size(name)
             {
-                m.kind = index;
-                for (name, v) in k.required.iter().chain(k.optional).zip(values.iter_mut()) {
-                    *v = profile.dims.get(*name).map(|e| shown_expr(e, frame::dimension_kind(name))).unwrap_or_default();
-                }
+                m.standard_size = true;
             }
         }
         MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => {

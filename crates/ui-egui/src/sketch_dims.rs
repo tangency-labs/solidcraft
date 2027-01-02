@@ -903,11 +903,21 @@ pub fn rounded_radius(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> f64 {
 
 /// The radius to send with the rounded rectangle: the typed expression (it becomes the radius
 /// parameter as written, "d1 / 2" included), or the default as a number.
+///
+/// The command reads a text without a unit in mm; typed here it is in the design's unit, as the
+/// preview draws it.
 pub fn rounded_radius_value(app: &SolveApp, t: &Tool, a: Vec2, b: Vec2) -> Value {
     match t.dims.iter().chain(&t.dim_history).find(|d| d.label == "Radius" && is_typed(d)) {
-        Some(d) => json!(d.value),
+        Some(d) => json!(sent_length(app, &d.value)),
         None => json!(rounded_radius(app, t, a, b)),
     }
+}
+
+/// A length typed in a box as its command takes it: `1/4` as `(1/4) * 1 in` in an inch design. One
+/// beside a parameter goes as typed: the command reads that in the design's unit. So does any on a
+/// drawing sheet, which is in mm.
+pub(crate) fn sent_length(app: &SolveApp, text: &str) -> String {
+    if app.session.sheet_sketching() { text.to_string() } else { crate::length_input::expression(&app.session.doc, text, ValueKind::Length) }
 }
 
 /// A locked box value by label (for the polygon side count).
@@ -1221,6 +1231,8 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         && !t.dims.is_empty()
         && source.is_none()
         && ui.ctx().memory(|m| m.focused().is_none())
+        // A save hands the keyboard back to the box it took it from.
+        && !crate::ui_kit::typed_left(ui.ctx())
         && !egui::Popup::is_any_open(ui.ctx())
         && !crate::ui_kit::Menu::any_open(ui.ctx())
         && app.viewport.context_menu.is_none()
@@ -1292,6 +1304,7 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
                             t.square = true;
                         }
                     }
+                    crate::ui_kit::note_typed_expression(&r, &b.value);
                     // Leaving a cleared box returns it to following the cursor, except for a
                     // construction Length where empty means infinite (#17052, #28157).
                     if r.lost_focus() && b.locked && b.value.trim().is_empty() && !(construction && b.label == "Length") {

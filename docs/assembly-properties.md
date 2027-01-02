@@ -15,6 +15,10 @@ every total leaves out, are named under the totals with the measurement's warnin
 whose inertia is unknown (a mesh body whose mesh does not close, or a body whose exact
 integration failed), which leave the moment of inertia unknown, are named under it.
 
+**About**, first under **Moment of inertia**, takes the values about the center of mass, or about an
+edge, a round face, an axis or a point picked in the view, as `about` below does. What was picked
+is marked in the view and kept while the window is open, not in the design.
+
 While the window is open it follows the selection: selecting another component placement shows
 that placement, and selecting bodies shows theirs, so two parts are compared without reopening
 it. Selecting nothing, or a face, an edge or a sketch, leaves the window as it is.
@@ -138,7 +142,10 @@ The reply has it in `total`, beside the other totals (left out here, and the rad
 A picked point is in world coordinates, where the design has the part; an exploded view does not
 move it. Of a part placed several times, the pick is on the placement it touches. Where two of
 them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
-(Block:2)`), says which. A sketch line or construction geometry
+(Block:2)`), says which. When a placement is deleted, another one can get its bodies' names;
+`"path"` beside the pick, the placement's occurrence ids from the top of the design (`[5]`, or
+`[2, 7]` inside an assembly), stays its own. A saved pick (`{"type", "at", "name"}`) with it follows
+the placement as it is moved and as the part changes size. A sketch line or construction geometry
 of the part measured is the one of the placement measured; of any other part it is where the
 view draws it. A 3D sketch line that an older design keeps in world coordinates stays there for
 every placement. A pick that finds no edge, face or vertex, or an edge with no axis, is

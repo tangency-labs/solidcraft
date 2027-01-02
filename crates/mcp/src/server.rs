@@ -249,7 +249,7 @@ fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Valu
 }
 
 /// The start of the app's error when no open tab matches a call's `document`.
-const NO_TAB_MATCHES: &str = "no open design matches `document`";
+pub(crate) const NO_TAB_MATCHES: &str = "no open design matches `document`";
 
 /// Tell a call that named no `document` why it was refused, when `own_args` gave it this client's
 /// own tab and the app found that tab closed.
@@ -428,11 +428,22 @@ The user's current selection comes with every reply when connected to the deskto
 /// (`doc.open`, `file.save`, `file.save_as`) through `execute` or as `batch` steps. Each reads or
 /// writes the file it names through the agent's scope.
 fn design_files(name: &str, args: &Value) -> Vec<String> {
+    files_of(name, args, &["open", "save", "doc.open", "file.save", "file.save_as"])
+}
+
+/// Those of [`design_files`] the call saves.
+fn saved_files(name: &str, args: &Value) -> Vec<String> {
+    files_of(name, args, &["save", "file.save", "file.save_as"])
+}
+
+/// The files named by a call's tools and commands in `ids`.
+fn files_of(name: &str, args: &Value, ids: &[&str]) -> Vec<String> {
+    let runs = |id: &Value| id.as_str().is_some_and(|id| id.contains('.') && ids.contains(&id));
     let step = |command: &str, params: &Value| {
         let params = match command {
-            "open" | "save" | "doc.open" | "file.save" | "file.save_as" => params,
-            "execute" if matches!(params["command"].as_str(), Some("doc.open" | "file.save" | "file.save_as")) => &params["params"],
-            "call_command" if matches!(params["id"].as_str(), Some("doc.open" | "file.save" | "file.save_as")) => &params["params"],
+            "execute" if runs(&params["command"]) => &params["params"],
+            "call_command" if runs(&params["id"]) => &params["params"],
+            command if ids.contains(&command) => params,
             _ => return None,
         };
         params["path"].as_str().map(str::to_owned)
@@ -893,6 +904,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel = flag;
+    }
+
     fn holds_work(&mut self) -> bool {
         self.backend.holds_work()
     }
@@ -1005,7 +1020,11 @@ impl Tools for Agent {
         self.backend.set_cancel_flag(None);
         let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+        // A refused `documents` call did nothing, so the client's tab stays what it was. A lost
+        // reply is an error too, and says nothing of what the app did.
+        let refused_documents =
+            name == "documents" && result["isError"] == true && self.backend.last_revisions() != crate::backend::Revisions::NoReply;
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
             // land behind the tab shown; a switch; a batch), a call still running, or an error
@@ -1048,6 +1067,16 @@ impl Tools for Agent {
         if result["isError"] != true && !dry_run_batch {
             for file in design_files(name, given).iter().filter(|f| std::path::Path::new(f).is_absolute()) {
                 self.scope = self.scope.take().map(|s| s.with_design_file(file));
+            }
+            // An agent with a limit hears this from the save itself, which knows it by its folders.
+            // Said only of a save that is done, and of a path that means the same file here.
+            let here = |file: &&String| self.backend.in_process() || std::path::Path::new(file).is_absolute();
+            if self.scope.is_none()
+                && !Self::result_unavailable(&result)
+                && let Some(temp) = saved_files(name, args).iter().filter(here).find_map(|file| vfs::path_in_temp_dir(file))
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": solidcraft_engine::recovery::saved_in_temp_dir_warning(&temp)}));
             }
         }
         if let Some(note) = self.backend.notice()
@@ -1411,7 +1440,7 @@ impl Server {
         self
     }
     /// Confine the files tool calls may reach to `scope` (`None`: anywhere). `solidcraft-cli mcp`
-    /// always sets one unless started with `--allow-any-path` (docs/mcp.md).
+    /// sets one when started with `--allow-path` (docs/mcp.md).
     pub fn with_path_scope(mut self, scope: Option<PathScope>) -> Self {
         self.inner.tools().scope = scope;
         self

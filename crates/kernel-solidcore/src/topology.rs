@@ -508,6 +508,14 @@ mod tests {
             }
             let near = |b: &crate::Body| crate::curvature_comb::comb_edge_near(b, probe).unwrap();
             assert_eq!(near(&held), near(&body), "{what}");
+            // Its edges within reach of a point on one of them: that edge, measured on the curves
+            // its kernel gives. A seam is an edge only solidcore's own search measures.
+            for e in (0..body.edge_count()).filter(|&e| crate::curvature_comb::edge_distance(&body, e, probe).unwrap().is_some()) {
+                let Some(on) = crate::curvature_comb::edge_middle(&body, e).unwrap() else { continue };
+                let found = held.edges_within(on, 1e-6).unwrap();
+                assert!(found.iter().any(|&(f, off)| f == e && off <= 1e-6), "{what}: edge {e}: {found:?}");
+                assert!(found.iter().all(|&(f, _)| body.edges_within(on, 1e-6).unwrap().iter().any(|&(g, _)| g == f)), "{what}: edge {e}: {found:?}");
+            }
             assert_eq!(held.tolerance().to_bits(), body.tolerance().to_bits(), "{what}");
             assert_eq!(held.material_region_count(), body.material_region_count(), "{what}");
             assert_eq!(held.material_region_count(), body.record().material_regions().len(), "{what}");
@@ -787,6 +795,25 @@ mod tests {
         let read = held();
         assert!(read.record().edges.is_empty());
         assert!(refused(&crate::curvature_comb::edge_middle(&read, 0)));
+    }
+
+    /// No check of a body answers from the empty record that stands in for one that cannot be
+    /// made: nothing narrow, loose or crossing is on that, and it is not valid either.
+    #[test]
+    fn a_check_of_a_body_whose_record_cannot_be_made_is_refused_with_why() {
+        use crate::validity::{crosses_between, crossing, loose_edges, narrow_faces, validity};
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        fn refused<T: std::fmt::Debug>(r: std::result::Result<T, String>) {
+            assert!(r.as_ref().is_err_and(|e| e.contains("no record here")), "{r:?}");
+        }
+        // Each on a body whose record was never made: the check's own read makes it, and fails.
+        let held = || crate::Body::held(std::sync::Arc::new(Unexported(boxed.record().clone())));
+        refused(validity(&held()).record);
+        refused(crossing(&held()));
+        refused(narrow_faces(&held(), 0.05));
+        refused(loose_edges(&held(), 0.01));
+        let ends = [0.0, 30.0].map(|z| solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y });
+        refused(crosses_between(&held(), &ends, 3));
     }
 
     #[test]

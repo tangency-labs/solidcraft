@@ -1,1 +1,0 @@
-boolean: where a point lies in a solid is settled only by a ray that crosses the inside of a face, so an edge just behind the wall it leaves by no longer decides (#42103)

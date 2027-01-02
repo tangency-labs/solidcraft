@@ -189,6 +189,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: true,
     };
     chosen.notes.add([Arc::new(note)]);
@@ -410,6 +411,7 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
         at: [10.0, 30.0],
         characteristic: Characteristic::Parallelism,
         zone,
+        tolerance_text: String::new(),
         datums,
     })]);
     let mark = d.allocate_id(&mut ids).unwrap();

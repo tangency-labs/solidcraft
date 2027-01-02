@@ -103,6 +103,10 @@ mod fast_tangency;
 mod fillet_sheets_long_run;
 #[path = "../heal.rs"]
 mod heal;
+#[path = "../hlr_cusp_of_a_round.rs"]
+mod hlr_cusp_of_a_round;
+#[path = "../hlr_edge_past_its_outline.rs"]
+mod hlr_edge_past_its_outline;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]
@@ -127,12 +131,16 @@ mod issue_2947_basin_mitre_creases;
 mod issue_2952_tee_equal;
 #[path = "../issue_2953_drafted_peg.rs"]
 mod issue_2953_drafted_peg;
+#[path = "../issue_3780_union_seam_record.rs"]
+mod issue_3780_union_seam_record;
 #[path = "../measure.rs"]
 mod measure;
 #[path = "../normal_drop.rs"]
 mod normal_drop;
 #[path = "../offset_bent_sheet.rs"]
 mod offset_bent_sheet;
+#[path = "../offset_face_sheet.rs"]
+mod offset_face_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_keeps_rounds.rs"]
@@ -177,6 +185,8 @@ mod round_end_across_a_smooth_run;
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
 mod round_on_noisy_cylinders;
+#[path = "../round_over_a_cliff_beside_a_mitred_end.rs"]
+mod round_over_a_cliff_beside_a_mitred_end;
 #[path = "../round_runs_out_past_its_side_edge.rs"]
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
