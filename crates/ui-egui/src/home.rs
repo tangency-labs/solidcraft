@@ -50,9 +50,21 @@ const SAMPLE_PICTURES: [&[u8]; 6] = [
 /// built design (opened at once when picked).
 type Made = (String, Option<PreviewImage>, Option<Session>);
 
+/// The web app's design link after the page ended while it opened it (#45882): it is not opened
+/// again by itself. The Start page says so with a Try again button; an embed says it over its view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeldLink {
+    #[default]
+    None,
+    Held,
+    /// Try again was pressed: the web app opens the link.
+    TryAgain,
+}
+
 #[derive(Default)]
 pub struct HomeState {
     section: Section,
+    pub held_link: HeldLink,
     pub open: bool,
     /// Recent design paths, newest first (kept in the preferences).
     pub recent: Vec<String>,
@@ -74,6 +86,8 @@ pub struct HomeState {
     queued: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<std::sync::mpsc::Receiver<Made>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
     /// Building a selected sample must not wait for a cold recent file.
     #[cfg(not(target_arch = "wasm32"))]
     sample_rx: Option<std::sync::mpsc::Receiver<Made>>,
@@ -107,6 +121,10 @@ pub struct HomeState {
     /// Bumped when a path's recent entry changes: an answer from an older presence/provenance
     /// request for the same path must not overwrite the newer one after a save.
     generation: HashMap<String, u64>,
+    /// The `generation` of each path when the running picture job was given it: a picture of the file
+    /// as it was before a save or a newer revision was opened is thrown away.
+    #[cfg(not(target_arch = "wasm32"))]
+    drawn_at: HashMap<String, u64>,
 }
 
 impl HomeState {
@@ -125,6 +143,12 @@ impl HomeState {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Whether the running picture job was given `key` before it was saved or opened anew.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn late(&self, key: &str) -> bool {
+        self.drawn_at.get(key).is_some_and(|at| *at != self.generation.get(key).copied().unwrap_or(0))
     }
 
     /// Keep the background check's answer for a recent design.
@@ -1112,14 +1136,17 @@ fn start_jobs(h: &mut HomeState) {
         return;
     }
     let keys = std::mem::take(&mut h.queued);
+    h.drawn_at = keys.iter().map(|key| (key.clone(), h.generation.get(key).copied().unwrap_or(0))).collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let (stop, budget) = (h.stop.clone(), h.cold.clone());
-    let spawned = solidcraft_engine::kernel::kernel_thread("thumbnails").spawn(move || {
+    let started = h.starter.start("thumbnails", keys, move |keys| {
         let Some(cold) = read_then_sweep(keys, &tx, clean_old_pictures) else { return };
         build_cold(cold, &tx, &stop, &budget);
     });
-    if spawned.is_ok() {
-        h.rx = Some(rx);
+    match started {
+        Ok(()) => h.rx = Some(rx),
+        // Asked for again once the starter has waited.
+        Err(keys) => h.queued = keys,
     }
 }
 
@@ -1253,6 +1280,8 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(rx) = &app.home.rx {
             loop {
                 match rx.try_recv() {
+                    // A picture of the file as it was cannot come in ahead of the new one either.
+                    Ok(m) if app.home.late(&m.0) => crate::view_work::add(&app.viewport.work.late_pictures, 1),
                     Ok(m) => {
                         // A cold job started before a save/open cannot overwrite its fresh picture.
                         if m.0.starts_with("sample:") || !app.home.thumbs.get(&m.0).is_some_and(Option::is_some) {
@@ -1270,6 +1299,8 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         done.append(&mut remembered);
         if app.home.rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if let Some(wait) = app.home.starter.wait() {
+            ctx.request_repaint_after(wait);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1426,6 +1457,8 @@ enum FileAction {
     Properties,
     Settings,
     ImportSettings,
+    /// Open the web app's held design link ([`HeldLink`]).
+    TryLinkAgain,
     Shortcuts,
     Crashes,
     About,
@@ -1548,16 +1581,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Section::Export => "home.export_hint",
             })
             .into(),
-        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
-            if let Some(text) = crate::prefs::import_limit_notice(app) {
-                start_page::PageError {
-                    message: text.into(),
-                    action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)),
-                }
-            } else {
-                start_page::PageError { message: message.as_str().into(), action: None }
-            }
-        }),
+        error: page_error(app),
         body: match app.home.section {
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
@@ -1573,6 +1597,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let t = solidcraft_theme::Tokens::get();
         let _ = crate::usage_stats::notice_toast(app, ui, ui.max_rect().shrink(t.space_16));
     }
+}
+
+/// What the page says under its hint: a design link waiting for Try again, with any error after it,
+/// else the error alone.
+fn page_error(app: &SolveApp) -> Option<start_page::PageError<'_, FileAction>> {
+    let error = app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str());
+    if app.home.held_link == HeldLink::Held {
+        let mut message = tr!(app, "web.link_ended_page").to_owned();
+        if let Some(error) = error {
+            message.push('\n');
+            message.push_str(error);
+        }
+        return Some(start_page::PageError {
+            message: message.into(),
+            action: Some((tr!(app, "web.link_try_again").into(), FileAction::TryLinkAgain)),
+        });
+    }
+    let message = error?;
+    Some(if let Some(text) = crate::prefs::import_limit_notice(app) {
+        start_page::PageError { message: text.into(), action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)) }
+    } else {
+        start_page::PageError { message: message.into(), action: None }
+    })
 }
 
 /// SolidCraft's rail: Start, New, Open, Recover; the design's own entries; the app's.
@@ -1964,6 +2011,10 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         }
         FileAction::Settings => crate::prefs::open_at(app, 0),
         FileAction::ImportSettings => crate::prefs::open_import_limit(app),
+        FileAction::TryLinkAgain => {
+            app.home.held_link = HeldLink::TryAgain;
+            app.home.open = false;
+        }
         FileAction::Shortcuts => {
             app.keymap.open = true;
         }
@@ -2588,6 +2639,23 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Cards whose picture thread did not start stay asked for and get their answer at a later try (#44490).
+    #[test]
+    fn pictures_whose_thread_did_not_start_are_asked_for_again() {
+        let mut h = HomeState::default();
+        want(&mut h, "samplepic:0");
+        crate::worker::refused(|| start_jobs(&mut h));
+        assert!(h.rx.is_none());
+        start_jobs(&mut h);
+        assert!(h.rx.is_none(), "it waits before it tries again");
+        assert_eq!(h.queued, ["samplepic:0"]);
+        h.starter.waited();
+        start_jobs(&mut h);
+        assert!(h.queued.is_empty());
+        let (key, ..) = h.rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert_eq!(key, "sample:0");
+    }
+
     /// Closing the app with cold recent files still being imported for their pictures stops
     /// them: it does not wait for each to be built, and nothing built part way is cached (#8398).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2658,6 +2726,40 @@ mod tests {
                 key
             })
             .collect()
+    }
+
+    /// #36651: a picture that was being drawn of a recent design when it was saved or opened anew is of the file as it
+    /// was. It is thrown away when it comes in, not shown until the new one is drawn.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_begun_before_a_newer_revision_was_opened_is_thrown_away() {
+        let key = cold_recents("late-picture", 1).remove(0);
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        let ctx = crate::fonts::test_context();
+        want(&mut app.home, &key);
+        start_jobs(&mut app.home);
+        assert!(app.home.rx.is_some() && app.home.queued.is_empty(), "the first picture is being drawn");
+        app.home.add_recent(&key);
+        want(&mut app.home, &key);
+        let late = |app: &SolveApp| app.viewport.work.late_pictures.load(std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.home.thumbs.get(&key).is_none_or(Option::is_none) {
+            assert!(std::time::Instant::now() < deadline, "the picture asked for since comes in");
+            assert!(!app.home.failed.contains(&key));
+            poll(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(late(&app), 1, "the first picture was not taken");
+        // Nothing newer: a picture is taken as it comes.
+        app.home.thumbs.remove(&key);
+        want(&mut app.home, &key);
+        while app.home.thumbs.get(&key).is_none_or(Option::is_none) {
+            assert!(std::time::Instant::now() < deadline, "a picture comes in");
+            poll(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(late(&app), 1);
+        std::fs::remove_file(key).unwrap();
     }
 
     /// #24402, #28021: a recent design that gives no picture (here nothing in it is shown) is built
@@ -3868,6 +3970,21 @@ mod tests {
         assert_eq!(h.app.recoverable.len(), 1);
         assert!(h.app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("save or discard")));
         assert!(crate::scenario::rect_of("dialog:report:home_status").is_some(), "the refusal is visible on File");
+    }
+
+    /// A design link that ended the web app's page waits on the Start page for Try again (#45882).
+    #[test]
+    fn a_design_link_that_ended_the_page_waits_for_try_again() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.show(0);
+        h.frames(3);
+        assert!(crate::scenario::handle_at("home:error_action").is_none(), "without a held link nothing is said");
+        h.app.home.held_link = HeldLink::Held;
+        h.frames(3);
+        assert!(crate::scenario::rect_of("dialog:report:home_status").is_some(), "the page says what happened");
+        click_file(&mut h, "home:error_action");
+        assert_eq!(h.app.home.held_link, HeldLink::TryAgain);
+        assert!(!h.app.home.open, "the design opens in the view, as from its link");
     }
 
     /// Several recovered designs: the banner offers Discard all (asking first) and a close (×)

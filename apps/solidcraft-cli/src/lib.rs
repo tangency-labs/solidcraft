@@ -94,7 +94,7 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]\n                     [--purpose interchange|distribution] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written for --out or --save; --allow-errors writes them\n       anyway. A file the script's own steps wrote, as file.save does, is already written: the error names it)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written for --out or --save, the\n       error names the files the steps before it reported, and --results gives {results: those of the steps before it,\n       error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--purpose distribution: an OpenUSD --out for viewers, such as a .usdz for AR Quick Look on an iPhone: meshes only,\n       the pictures shown on the model, Y up; interchange, the default, is for CAD: exact shapes beside the meshes, Z up;\n       as file.export's purpose; refused when no --out is OpenUSD)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]\n                     [--purpose interchange|distribution] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors; a script step that imports such a file\n       with a warning fails, so the run stops there)\n      (a timeline feature that fails fails the run and nothing is written for --out or --save; --allow-errors writes them\n       anyway. A file the script's own steps wrote, as file.save does, is already written: the error names it)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written for --out or --save, the\n       error names the files the steps before it reported, and --results gives {results: those of the steps before it,\n       error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--purpose distribution: an OpenUSD --out for viewers, such as a .usdz for AR Quick Look on an iPhone: meshes only,\n       the pictures shown on the model, Y up; interchange, the default, is for CAD: exact shapes beside the meshes, Z up;\n       as file.export's purpose; refused when no --out is OpenUSD)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
@@ -865,7 +865,7 @@ fn load_with(path: &str, options: InputOptions, next: Next, written: &mut Vec<St
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
     // ends only here, after the read: a part it fails is said with or without the option, and
     // with it a part it healed is an import warning too.
-    let warned = is_import_file(path) && print_import_check_warnings(path, &s, &said, options.fail_on_import_warnings);
+    let warned = is_import_file(path) && print_import_check_warnings(path, &s, None, &said, options.fail_on_import_warnings);
     if warned && options.fail_on_import_warnings {
         return Err(import_warnings_stop(path));
     }
@@ -995,7 +995,7 @@ fn read_input(
         s = Session::new_design("Untitled");
         s.param_check = check;
         s.set_validation(validation);
-        run_script_warning(&mut s, path, &script, written)?;
+        run_script_warning(&mut s, path, &script, written, fail_on_import_warnings)?;
     }
     Ok((s, None, Vec::new()))
 }
@@ -1044,11 +1044,12 @@ fn print_file_warnings(path: &str, reply: &Value) -> bool {
 /// ([`print_file_warnings`]): each part that needs repair and, with `repaired`, each that was
 /// repaired, but none the reader `said` already. [`read_input`] leaves this out of `doc.open`'s
 /// reply, for a file it read as for an import reused from an earlier run. Returns whether there
-/// was one.
-fn print_import_check_warnings(path: &str, s: &Session, said: &[String], repaired: bool) -> bool {
+/// was one. With `feature`, only what that feature's import found.
+fn print_import_check_warnings(path: &str, s: &Session, feature: Option<u64>, said: &[String], repaired: bool) -> bool {
     use solidcraft_engine::kernel::IssueKind;
     let mut warned = false;
-    for report in s.model.results.iter().filter_map(|r| r.import_report.as_ref()) {
+    let results = s.model.results.iter().filter(|r| feature.is_none_or(|id| r.id == id));
+    for report in results.filter_map(|r| r.import_report.as_ref()) {
         let told = |kind: IssueKind| kind == IssueKind::NeedsRepair || (repaired && kind == IssueKind::Repaired);
         for issue in report.current().issues.iter().filter(|issue| told(issue.kind) && !said.contains(&issue.detail)) {
             solidcraft_engine::note!("{path}: warning: {}", issue.detail);
@@ -1060,10 +1061,11 @@ fn print_import_check_warnings(path: &str, s: &Session, said: &[String], repaire
 
 /// Run `script`, read from `path`, on `s`. Each step's warnings go to stderr as the step
 /// completes (its `param_warnings` at the warn level), even when a later step fails (stdout stays the caller's).
-/// The files its steps wrote are added to `written`.
-fn run_script_warning(s: &mut Session, path: &str, script: &Value, written: &mut Vec<String>) -> Result<Vec<Value>, String> {
+/// The files its steps wrote are added to `written`. With `strict` (`--fail-on-import-warnings`), a step
+/// that imports a file with a warning fails.
+fn run_script_warning(s: &mut Session, path: &str, script: &Value, written: &mut Vec<String>, strict: bool) -> Result<Vec<Value>, String> {
     let mut notes = StepNotes::default();
-    let result = run_script_noting(s, path, script, &mut notes);
+    let result = run_script_noting(s, path, script, &mut notes, strict);
     written.append(&mut notes.written);
     result
 }
@@ -1152,20 +1154,46 @@ fn script_may_undo(script: &Value) -> bool {
 
 /// [`run_script_warning`], also keeping in `notes` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
-fn run_script_noting(s: &mut Session, path: &str, script: &Value, notes: &mut StepNotes) -> Result<Vec<Value>, String> {
+fn run_script_noting(s: &mut Session, path: &str, script: &Value, notes: &mut StepNotes, strict: bool) -> Result<Vec<Value>, String> {
     let prev = s.keep_step_evaluations();
     if !script_may_undo(script) {
         s.set_keep_step_evaluations(false);
     }
-    let result = s
-        .run_script_each(script, &mut |step, r| {
-            print_step_warnings(path, step, r);
-            note_lost_references(r, &mut notes.lost);
-            note_written_files(step_command(script, step), r, &mut notes.written);
-        })
-        .map_err(|e| e.to_string());
+    let run = s.run_script_checked(script, None, &mut |s, step, r| {
+        print_step_warnings(path, step, r);
+        note_lost_references(r, &mut notes.lost);
+        note_written_files(step_command(script, step), r, &mut notes.written);
+        if strict { stop_on_import_step(s, script, step, r) } else { Ok(()) }
+    });
     s.set_keep_step_evaluations(prev);
-    result
+    let run = run.map_err(|e| e.to_string())?;
+    match run.failure {
+        Some(f) => Err(f.into_error().to_string()),
+        None => Ok(run.results),
+    }
+}
+
+/// `--fail-on-import-warnings` for a step of a script that imported a STEP, mesh or point cloud
+/// file: its error when the reader warned (`r`, the step's reply, already on stderr) or the check
+/// of the parts it brought in found one to report, which is waited for and printed here (#45012).
+fn stop_on_import_step(s: &mut Session, script: &Value, step: usize, r: &Value) -> solidcraft_engine::Result<()> {
+    let Some(call) = solidcraft_engine::script_steps(script)?.get(step) else {
+        return Ok(());
+    };
+    let id = call.get("command").or_else(|| call.get("id")).and_then(Value::as_str).unwrap_or_default();
+    let imports = ["doc.open", "file.import", "file.insert_step", "file.insert_mesh"].iter().any(|c| c.eq_ignore_ascii_case(id));
+    let params = solidcraft_engine::script_step_params(script, call)?;
+    let Some(path) = params.get("path").and_then(Value::as_str).filter(|p| imports && is_import_file(p)) else {
+        return Ok(());
+    };
+    let said: Vec<String> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    settle_import_checks(s);
+    // An insert checks its own feature; `doc.open` replaced the design, so all of them are new.
+    let checked = print_import_check_warnings(path, s, r.get("feature").and_then(Value::as_u64), &said, true);
+    if checked || !said.is_empty() {
+        return Err(solidcraft_engine::EngineError::Other("stopping on import warnings (--fail-on-import-warnings)".into()));
+    }
+    Ok(())
 }
 
 /// The warnings of a `component.update_links` result that updated something, added to `lost`.
@@ -1545,10 +1573,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             s.set_keep_step_evaluations(false);
         }
         let run = s
-            .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
+            .run_script_checked(&v, timings.then_some(profile), &mut |s, step, r| {
                 print_step_warnings(script, step, r);
                 note_lost_references(r, &mut notes.lost);
                 note_written_files(step_command(&v, step), r, &mut notes.written);
+                if input.fail_on_import_warnings { stop_on_import_step(s, &v, step, r) } else { Ok(()) }
             })
             .map_err(|e| e.to_string());
         s.set_keep_step_evaluations(prev_keep);
@@ -1756,7 +1785,7 @@ fn open_overriding(
     let load = |p: &str, then_more: bool, written: &mut Vec<String>| {
         load_with(p, input, if then_more || !overrides.is_empty() { Next::Other } else { next }, written)
     };
-    let InputOptions { check, validation, .. } = input;
+    let InputOptions { check, validation, fail_on_import_warnings: strict } = input;
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
@@ -1765,7 +1794,7 @@ fn open_overriding(
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
-            run_script_noting(&mut s, p, &script, notes)?;
+            run_script_noting(&mut s, p, &script, notes, strict)?;
             Ok((s, differs))
         }
         (Some(b), None) => {
@@ -1781,7 +1810,7 @@ fn open_overriding(
             let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, "-", &script, notes)?;
+            run_script_noting(&mut s, "-", &script, notes, strict)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
@@ -1790,7 +1819,7 @@ fn open_overriding(
             let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, p, &script, notes)?;
+            run_script_noting(&mut s, p, &script, notes, strict)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) => {
@@ -3287,7 +3316,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let q = solidcraft_engine::doc::display_quality::DisplayQuality::parse(level).ok_or("--display: coarse, normal, fine or ultra")?;
     let plans = |st: &solidcraft_engine::doc::ModelState| {
         let t = std::time::Instant::now();
-        solidcraft_engine::kernel::for_each_on_threads(&st.bodies, 16, |b| {
+        solidcraft_engine::kernel::for_each_on_threads(st.bodies.as_slice(), 16, |b| {
             let _ = b.plan_mesh_at(q);
         });
         let triangles: usize = st.bodies.iter().filter_map(|b| b.plan_mesh_at(q)).map(|m| m.triangles.len()).sum();
@@ -3691,11 +3720,11 @@ mod tests {
             };
             end(kind.map(found).into_iter().collect());
             super::settle_import_checks(&mut s);
-            assert_eq!(super::print_import_check_warnings(&file, &s, &[], true), kind.is_some(), "{kind:?}");
+            assert_eq!(super::print_import_check_warnings(&file, &s, None, &[], true), kind.is_some(), "{kind:?}");
             // Without the option only a part that needs repair is said, and not twice.
             let needs_repair = kind == Some(IssueKind::NeedsRepair);
-            assert_eq!(super::print_import_check_warnings(&file, &s, &[], false), needs_repair, "{kind:?}");
-            assert!(!super::print_import_check_warnings(&file, &s, &["solid 'Box': found".to_string()], true), "{kind:?}");
+            assert_eq!(super::print_import_check_warnings(&file, &s, None, &[], false), needs_repair, "{kind:?}");
+            assert!(!super::print_import_check_warnings(&file, &s, None, &["solid 'Box': found".to_string()], true), "{kind:?}");
         }
     }
 

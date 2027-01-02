@@ -61,6 +61,10 @@ pub struct Canvas {
     /// until it is unlocked. Its opacity, visibility and name can still change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Shown whole although it lies on a face (#28785). Off, a picture on a face shows only on
+    /// that face, as designs saved before always do. One on a plane shows whole either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// The component it belongs to (its plane is in that component's frame, so it moves with
     /// the component's occurrence); 0 = the root.
     #[serde(default, skip_serializing_if = "is_root")]
@@ -641,6 +645,7 @@ mod tests {
             flip,
             visible: true,
             locked: false,
+            whole: false,
             component: 0,
             anchor: None,
         }

@@ -8,7 +8,7 @@ use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Plane, Vec3};
 
-use crate::params::{bad, bool_, string_list};
+use crate::params::{bad, string_list};
 use crate::schema::component::{MirrorComponentsResult, MirroredOccurrence};
 use crate::{EngineError, Result, Session};
 
@@ -58,7 +58,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         Some(v) => mirror_symmetry_form(v).map_err(|e| bad(cmd, e))?,
         None => None,
     };
-    let follow = bool_(p, "follow").unwrap_or(true);
+    let follow = super::optional_flag(p, "follow", true, cmd)?;
     let names = string_list(cmd, p, "components")?;
     if names.is_empty() || names.len() > 1000 {
         return Err(bad(cmd, "`components` must list 1…1000 component or occurrence names"));
@@ -201,11 +201,18 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         }
     }
     let independent = apart.into_iter().map(|a| a.said).collect();
+    // The welds between the parts mirrored together are mirrored with them (#24180 W59).
+    let path = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| [s.doc.first_path(o.parent), vec![id]].concat());
+    let copies: Vec<(Vec<u64>, Vec<u64>)> = mirrored.iter().filter_map(|m| Some((path(m.source)?, path(m.occurrence)?))).collect();
+    let bodies = super::super::weld_along::copied_bodies(s, &copies, Some(occurrence_mirror::reflection(&world)));
+    let along = super::super::weld_along::carry(s, &bodies);
     let reply = MirrorComponentsResult {
         occurrences: mirrored.iter().map(|m| m.occurrence).collect(),
         mirrored,
         independent,
         warnings,
+        welds: along.welds,
+        weld_notes: along.notes,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))

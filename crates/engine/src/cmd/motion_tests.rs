@@ -2378,17 +2378,18 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     };
     let dir = out_dir("explode");
     let gif = dir.join("apart.gif");
-    let frames = |p: Value| {
+    let render = |p: Value, width: usize, height: usize| {
         let mut p = p;
         p["path"] = json!(gif.to_string_lossy());
-        p["width"] = json!(24);
-        p["height"] = json!(16);
+        p["width"] = json!(width);
+        p["height"] = json!(height);
         let r = super::animation::export_with(&s, &p, Some(&record)).unwrap();
         let seen = std::mem::take(&mut *seen.lock().unwrap());
         assert_eq!(r["frames"].as_u64(), Some(seen.len() as u64), "{r}");
-        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (24, 16, seen.len()));
+        assert_eq!(gif_frames(&std::fs::read(&gif).unwrap()), (width, height, seen.len()));
         seen
     };
+    let frames = |p| render(p, 24, 16);
     let lows = |seen: &[(Vec<[i64; 2]>, solidcraft_viewport::Camera)]| seen.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>();
     // A at x 0, B at x 20: each moves 10 mm out, at a steady pace.
     let at = |x: i64| vec![[x * 1000, 0], [(20 - x) * 1000, 0]];
@@ -2402,6 +2403,16 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     let mut framed = solidcraft_viewport::Camera::default();
     framed.fit(&solidcraft_render::view_bounds(&solidcraft_geom::Aabb3 { min: Vec3::new(-10.0, 0.0, 0.0), max: Vec3::new(40.0, 10.0, 10.0) }));
     assert!(round[0].1.target.dist(framed.target) < 1e-9 && (round[0].1.distance - framed.distance).abs() < 1e-9, "{:?}", round[0].1);
+    // A tall image must fit the horizontal excursion too, even on the way back.
+    let portrait = render(json!({"view":"Apart","back":true,"samples":5}), 16, 64);
+    assert_eq!(lows(&portrait), lows(&round));
+    assert!(portrait.iter().all(|(_, c)| *c == portrait[0].1));
+    assert!(portrait[0].1.target.dist(framed.target) < 1e-9);
+    assert!((portrait[0].1.distance - framed.distance * 4.0).abs() < 1e-9);
+    let partial = render(json!({"view":"Apart","samples":3,"camera":{"yaw":0.5}}), 16, 64);
+    assert!(partial.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9 && (c.yaw - 0.5).abs() < 1e-9));
+    let keyed = render(json!({"view":"Apart","samples":3,"camera_keys":[{"at":0.0,"yaw":0.0},{"at":1.0,"yaw":1.0}]}), 16, 64);
+    assert!(keyed.iter().all(|(_, c)| (c.distance - framed.distance).abs() < 1e-9));
     // Without samples: 41 frames, or 81 with back (the middle one exploded).
     assert_eq!(frames(json!({"view": "Apart"})).len(), 41);
     let long = frames(json!({"view": "Up", "back": true}));
@@ -2419,6 +2430,30 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     );
     assert_eq!(r["frames"], 3, "{r}");
     assert_eq!((&*s.doc, &s.pending_moves, s.undo.len(), s.is_dirty()), (&*doc, &pending, undo, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exploded view whose moving parts are hidden, suppressed or deleted says that nothing moves.
+#[test]
+fn an_exploded_view_that_moves_no_shown_part_says_its_frames_stand_still() {
+    let dir = out_dir("explode-still");
+    let still = |s: &Session, name: &str, back: bool| {
+        let path = dir.join(name).to_string_lossy().to_string();
+        let p = json!({"view": "Away", "back": back, "path": path, "samples": 3, "width": 40, "height": 30});
+        let r = super::animation::export_with(s, &p, Some(&cpu)).unwrap();
+        r["warning"].as_str().is_some_and(|w| w.contains("moves no part that is shown"))
+    };
+    let mut s = rail();
+    run(&mut s, "explode.create", json!({"name": "Away", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+    assert!(!still(&s, "shown.gif", false), "B shows and moves");
+    assert!(!still(&s, "shown-back.gif", true), "B shows and moves there and back");
+    let body = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).next_back().unwrap();
+    run(&mut s, "browser.visibility", json!({"visible": false, "items": [body]}));
+    assert!(still(&s, "hidden.gif", false), "the moved part is hidden");
+    assert!(still(&s, "hidden", true), "the same as PNG frames");
+    run(&mut s, "browser.visibility", json!({"visible": true, "items": [body]}));
+    run(&mut s, "component.delete", json!({"component": "B"}));
+    assert!(still(&s, "deleted.apng", false), "the moved part is deleted");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7726,6 +7761,75 @@ fn moved_names_what_it_did_with_a_text_for_each_name() {
     }
 }
 
+/// [`hinged_plates`] with a study, beside `idle` parts that nothing moves, and the steps that turn the hinge: a drive, a
+/// quiet one, a reach and a study's step.
+fn hinge_beside_still_parts(idle: u64, contact: bool) -> (Session, [(&'static str, Value); 4]) {
+    let mut s = hinged_plates(20.0);
+    run(&mut s, "motion.study", json!({"name": "Open", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 100]]}]}));
+    let doc = s.doc_mut();
+    doc.assembly.contact_enabled = contact;
+    let (lid, from) = (doc.occurrences.iter().find(|o| o.name == "Lid:1").unwrap().clone(), doc.next_id);
+    doc.next_id += idle;
+    doc.occurrences.extend((0..idle).map(|k| {
+        let mut still = solidcraft_doc::Occurrence { id: from + k, name: format!("Still:{k}"), ..lid.clone() };
+        still.transform = solidcraft_doc::rigid(Vec3::new(100.0 * (k + 1) as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+        still
+    }));
+    let edge = super::world_point(&s, lid.id, Vec3::new(0.0, 40.0, 3.0));
+    let steps = [
+        ("joint.drive", json!({"joint": "Hinge", "value": 25})),
+        ("joint.drive", json!({"joint": "Hinge", "value": 30, "quiet": true, "continuous": true})),
+        ("joint.reach", json!({"occurrence": "Lid:1", "at": [edge.x, edge.y, edge.z], "point": [0, 0, 50], "quiet": true, "continuous": true})),
+        ("motion.play", json!({"study": "Open", "step": 6, "quiet": true})),
+    ];
+    (s, steps)
+}
+
+/// A step that moves one hinge lists where no part is, by a drive, a reach and a study's step, with contact sets on
+/// and off, however many parts stand beside the hinge. (That what moved is what the lists of every part say is
+/// checked at each of them, in every test.)
+#[test]
+fn a_step_lists_no_part_that_does_not_move() {
+    let listed = |idle: u64, contact: bool| {
+        let (mut s, steps) = hinge_beside_still_parts(idle, contact);
+        steps.map(|(command, p)| {
+            super::LISTED.with(|listed| listed.set(0));
+            let reply = run(&mut s, command, p);
+            assert_eq!(reply["moved"], true, "{command}: {reply}");
+            super::LISTED.with(std::cell::Cell::get)
+        })
+    };
+    for contact in [false, true] {
+        assert_eq!([5, 60].map(|idle| listed(idle, contact)), [[0; 4]; 2], "contact sets on: {contact}");
+    }
+}
+
+/// A step that moves one hinge copies the design once, for its undo step to keep the one it started from: the copy its
+/// values are stored in is the one its parts are placed in. So for a drive, a reach and a study's step.
+#[test]
+fn a_step_copies_the_design_once() {
+    use super::super::joints::solve_counts::take_copies;
+    use crate::tests::doc_copies;
+    let copied = |idle: u64| {
+        let (mut s, steps) = hinge_beside_still_parts(idle, false);
+        steps.map(|(command, p)| {
+            let (before, undo) = (s.doc.clone(), s.undo.len());
+            let was = before.to_json();
+            doc_copies::take();
+            take_copies();
+            let reply = run(&mut s, command, p);
+            let copies = doc_copies::take() + take_copies();
+            assert_eq!(reply["moved"], true, "{command}: {reply}");
+            assert_eq!(s.undo.len(), undo + 1, "{command}");
+            assert!(std::sync::Arc::ptr_eq(&s.undo[undo].doc, &before), "{command}: the undo step keeps the design it started from");
+            assert_eq!(before.to_json(), was, "{command}: as it was");
+            drop(before);
+            copies
+        })
+    };
+    assert_eq!([10, 1000].map(copied), [[1; 4]; 2]);
+}
+
 /// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
 /// where the search for each one did, to the bit.
 #[test]
@@ -8677,46 +8781,32 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert_eq!(s.pending_moves, moved);
 }
 
-/// #33064: refusing a sweep or interference check past the 256-body cap reports the total,
-/// largest-first per-member counts and limit, and only tells the caller to list `occurrences`
-/// when `occurrences` was not given.
+/// #45526, #33064: refusing a sweep or interference check with too many pairs of bodies near each
+/// other reports the total, largest-first per-member counts and limit, and only tells the caller to
+/// list `occurrences` when `occurrences` was not given.
 #[test]
-fn contact_sweep_too_many_bodies_reports_counts_limit_and_advice() {
+fn too_many_near_pairs_report_counts_limit_and_advice() {
     let mut s = Session::default();
-    run(&mut s, "component.create", json!({"name": "Base", "grounded": true}));
-    run(&mut s, "solid.box", json!({"length": 400, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Rail"}));
-    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [10, 5, 20], "operation": "new", "body_name": "BaseCube"}));
-    run(
-        &mut s,
-        "solid.pattern.rectangular",
-        json!({"bodies": ["BaseCube"], "dir1": [1, 0, 0], "count1": 16, "spacing1": 5, "dir2": [0, 1, 0], "count2": 10, "spacing2": 5}),
-    );
-
+    // 192 and 180 blocks of 50, each a millimetre on from the last: every box meets every other.
+    for (name, count1, count2) in [("Base", 16, 12), ("Carriage", 15, 12)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": name == "Base"}));
+        let seed = format!("{name}Cube");
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50, "corner": [0, 0, 0], "operation": "new", "body_name": seed}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": count1, "spacing1": 1, "dir2": [0, 1, 0], "count2": count2, "spacing2": 1}),
+        );
+    }
     run(&mut s, "component.activate", json!({"component": "root"}));
-    run(&mut s, "component.create", json!({"name": "Carriage"}));
-    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 100], "body_name": "Plate"}));
-    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [2, 2, 120], "operation": "new", "body_name": "CarriageCube"}));
-    run(
-        &mut s,
-        "solid.pattern.rectangular",
-        json!({"bodies": ["CarriageCube"], "dir1": [1, 0, 0], "count1": 10, "spacing1": 3, "dir2": [0, 1, 0], "count2": 10, "spacing2": 3}),
-    );
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    assert_eq!(s.model.state().bodies.len(), 262);
+    assert_eq!(s.model.state().bodies.len(), 372);
 
-    run(
-        &mut s,
-        "joint.create",
-        json!({
-            "type": "slider",
-            "name": "X",
-            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [1, 0, 0]},
-            "b": {"occurrence": "Carriage:1", "point": [0, 0, 100], "z": [1, 0, 0]}
-        }),
-    );
+    let at = json!({"point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Carriage:1", "at": at, "name": "X"}));
     run(&mut s, "motion.study", json!({"name": "Slide", "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, 50]]}]}));
 
-    let expected_counts = "too many bodies for a contact sweep: 262 (Base:1: 161, Carriage:1: 101), at most 256";
+    let expected_counts = "too many pairs of bodies near each other for a contact sweep: 34560 (Base:1: 34560, Carriage:1: 34560), at most 32640";
 
     // Explicit `occurrences` + `against`: counts largest first, limit, and advice about narrowing them (not "list the `occurrences`").
     let with_against = s
@@ -8759,11 +8849,45 @@ fn contact_sweep_too_many_bodies_reports_counts_limit_and_advice() {
     assert!(interf_all.contains("(check fewer parts: list the `occurrences`)"), "{interf_all}");
 }
 
-/// #33064: when more than five members contribute past the 256-body cap, only the five largest
-/// are named followed by a summary, `route.check` reports the same breakdown, and a listed subset
-/// within the cap is still accepted.
+/// #45526: the limit on near pairs holds where a check starts. A study of a design with a cable, whose
+/// pairs are read again at every sample, goes on where its bodies come near each other later.
 #[test]
-fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit() {
+fn a_study_with_a_cable_goes_on_where_many_bodies_come_near() {
+    let mut s = Session::default();
+    for (name, count1, x) in [("Base", 16, 0), ("Carriage", 15, 210)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": name == "Base"}));
+        let seed = format!("{name}Cube");
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50, "corner": [x, 0, 0], "operation": "new", "body_name": seed}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": count1, "spacing1": 1, "dir2": [0, 1, 0], "count2": 12, "spacing2": 1}),
+        );
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Carriage:1", "at": at, "name": "X"}));
+    // Clear of the blocks, and 20 mm long where the carriage has come all the way.
+    let anchors = json!([{"occurrence": "Base", "point": [0, -10, 0]}, {"occurrence": "Carriage", "point": [210, -30, 0]}]);
+    run(&mut s, "route.create", json!({"name": "Lead", "od": 2, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Lead", "body_name": "Wire"}));
+    // At the end all 192 blocks of one meet all 180 of the other: 34,560 pairs, past the limit.
+    run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, -210]]}]}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Close"}));
+    assert!(r["clear"] == false && r["truncated"] == false && r["samples"] == 5, "{r}");
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(1), "{r}");
+    // Started there, it is refused.
+    run(&mut s, "joint.drive", json!({"joint": "X", "value": -210}));
+    let err = s.execute("motion.interference", &json!({"study": "Close"})).unwrap_err().to_string();
+    assert!(err.contains("too many pairs of bodies near each other") && err.contains("at most 32640 (check fewer parts"), "{err}");
+}
+
+/// #45526: bodies far from each other do not count against the pairs a sweep measures, however many
+/// there are. #33064: when more than five members contribute past the 256 bodies of `route.check`,
+/// only the five largest are named followed by a summary.
+#[test]
+fn many_bodies_far_apart_are_swept_and_a_route_check_names_the_members_with_most() {
     let mut s = Session::default();
     let specs = [("P1", 30), ("P2", 50), ("P3", 40), ("P4", 35), ("P5", 45), ("P6", 60), ("P7", 20)];
     for (idx, (name, count)) in specs.iter().enumerate() {
@@ -8788,12 +8912,9 @@ fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit
         }),
     );
 
-    let err = s.execute("joint.sweep", &json!({"joint": "Slide", "from": 0, "to": 10, "step": 5})).unwrap_err().to_string();
-    assert!(
-        err.contains("too many bodies for a contact sweep: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
-        "{err}"
-    );
-    assert!(err.contains("(check fewer parts: list the `occurrences`)"), "{err}");
+    let all = run(&mut s, "joint.sweep", json!({"joint": "Slide", "from": 0, "to": 10, "step": 5}));
+    assert!(all["stopped_at"].is_null(), "{all}");
+    assert_eq!(all["pairs"], 21, "{all}");
 
     let route_err = s
         .execute(
@@ -8814,10 +8935,39 @@ fn contact_sweep_too_many_bodies_truncates_many_members_and_accepts_within_limit
         route_err.contains("too many bodies for a route check: 280 (P6:1: 60, P2:1: 50, P5:1: 45, P3:1: 40, P4:1: 35, ... (+2 more)), at most 256"),
         "{route_err}"
     );
+}
 
-    // Listing a subset within the 256-body cap (50 + 30 = 80 bodies) still succeeds.
-    let ok = run(&mut s, "joint.sweep", json!({"joint": "Slide", "from": 0, "to": 10, "step": 5, "occurrences": ["P2:1"], "against": ["P1:1"]}));
-    assert!(ok["stopped_at"].is_null(), "{ok}");
+/// #45526: a study of 301 bodies, 300 of them standing clear of each other, is checked whole, and
+/// the one block that runs into another is found. Past the bodies a sweep lists, it is refused.
+#[test]
+fn a_study_of_many_bodies_far_apart_is_checked_whole() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Field", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 50, "spacing1": 30, "dir2": [0, 1, 0], "count2": 6, "spacing2": 30}),
+    );
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Shuttle"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 10, "corner": [12, 0, 0], "operation": "new", "body_name": "Shuttle"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Field:1", "b": "Shuttle:1", "at": at, "name": "X"}));
+    for (name, to, clear) in [("Between", 12, true), ("Into", 16, false)] {
+        run(&mut s, "motion.study", json!({"name": name, "steps": 4, "keys": [{"joint": "X", "points": [[0, 0], [4, to]]}]}));
+        let r = run(&mut s, "motion.interference", json!({"study": name}));
+        assert!(r["clear"] == clear && r["truncated"] == false && r["samples"] == 5, "{r}");
+        assert_eq!(r["collisions"].as_array().map(Vec::len), Some(usize::from(!clear)), "{r}");
+    }
+
+    for i in 1..7 {
+        run(&mut s, "occurrence.copy", json!({"component": "Field", "translate": [0, 0, 100 * i]}));
+    }
+    let err = s.execute("motion.interference", &json!({"study": "Between"})).unwrap_err().to_string();
+    assert!(err.contains("too many bodies for a contact sweep: 2101 ("), "{err}");
+    assert!(err.contains("at most 2048 (check fewer parts: list the `occurrences`)"), "{err}");
 }
 
 /// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo

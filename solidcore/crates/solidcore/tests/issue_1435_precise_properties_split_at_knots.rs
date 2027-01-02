@@ -612,7 +612,8 @@ mod box_w_slot {
         // 1e-11 reference check above, which holds them as it held main's. With the planar
         // faces' straight trims integrated by one exact 3-point Gauss piece a level
         // (tangency-labs/solidcore#3325) in place of adaptive rules that were exact on them
-        // too, Pyz moved by 1 ulp, the rounding of another sum of the same integral.
+        // too, Pyz moved by 1 ulp, the rounding of another sum of the same integral. With
+        // the 15-point rule on a piece before it is halved (#3058), Pxy moved by 1 ulp.
         assert_eq!(
             row,
             [
@@ -627,7 +628,7 @@ mod box_w_slot {
                 3.0415735197486984,
                 -0.029630896962770825,
                 0.2699966591720852,
-                -0.2988359495457321,
+                -0.29883594954573217,
             ]
         );
     }

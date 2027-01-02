@@ -45,21 +45,11 @@ pub(crate) fn pieces<'a>(loops: impl IntoIterator<Item = &'a NumberedLoop>) -> V
         .collect()
 }
 
-/// The pieces of `joined` (`drawn` with collinear lines joined): outer loop, then holes, each
-/// joined line named by the first line drawn under it.
+/// The pieces of `joined` (`drawn` with its ends put together and collinear lines joined): outer
+/// loop, then holes, each named by the segment as drawn that it stands for, a joined line by the
+/// first line drawn under it.
 pub(crate) fn region_pieces(joined: &NumberedRegion, drawn: &NumberedRegion) -> Vec<Piece> {
-    let firsts: Vec<Seg2> = drawn.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
-    pieces(joined.loops())
-        .into_iter()
-        .map(|mut x| {
-            if x.numbers.len() > 1
-                && let Some(first) = firsts.iter().find(|d| d.start() == x.seg.start())
-            {
-                x.drawn = *first;
-            }
-            x
-        })
-        .collect()
+    pieces(joined.loops()).into_iter().zip(drawn.firsts(joined)).map(|(x, first)| Piece { drawn: first.unwrap_or(x.seg), ..x }).collect()
 }
 
 fn not_supported(what: &str) -> KernelError {
@@ -91,13 +81,13 @@ pub(crate) use imp::{
 
 pub(crate) use imp::extrude_box;
 
+#[cfg(test)]
+pub(crate) use imp::{at_path_start, loft_joined_turns_back, loft_piece_by_piece};
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
     section_curves,
 };
-#[cfg(test)]
-pub(crate) use imp::{loft_joined_turns_back, loft_piece_by_piece};
 pub(crate) use imp::{name_cylinder, name_revolved_primitive};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
@@ -2792,7 +2782,7 @@ mod imp {
     }
 
     /// The profile's `plane` where the sweep along `path` starts. A profile drawn part way along
-    /// the path (its plane missing the path's start but crossing the path) is carried back from
+    /// the path (even when the path's start also lies in the profile's plane) is carried back from
     /// the crossing nearest it to the start, the way the sweep would carry it forward (moved
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
@@ -2846,12 +2836,72 @@ mod imp {
         let start = path.first().map(crate::PathSeg::start)?;
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
-        if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
+        if !(total > 0.0 && total.is_finite()) {
             return None;
+        }
+        let tol = (total * 1e-9).max(1e-9);
+        let start_on_plane = plane.height(start).abs() <= tol;
+        if start_on_plane {
+            let start_tangent = path.iter().find_map(|s| s.tangents().map(|(t0, _)| t0));
+            if start_tangent.is_some_and(|t0| cad_geom::plane_geom::direction_in_plane(plane, t0, 1e-6)) {
+                return None;
+            }
+            let profile_segs: Vec<Seg2> = segs.copied().collect();
+            if profile_segs.is_empty() {
+                return None;
+            }
+            let centre = middle_of(plane, profile_segs.iter());
+            let start_dist = cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(start));
+            // Round a closed path only a crossing within the profile, or within a hole of it, says where
+            // it belongs: one clear of them all stays at the path's start (#38472).
+            let closed = is_closed(path);
+            let within = |q: Vec3| {
+                let mut rings = profile_segs.chunk_by(|a, b| a.end().dist(b.start()) <= 1e-5);
+                rings.any(|ring| cad_geom::profile::distance_to_segments(ring, plane.to_local(q)) <= tol)
+            };
+            if closed && within(start) {
+                return None;
+            }
+            let (at, along, at_pdist) = crossings(plane, path, &lens)
+                .into_iter()
+                .filter(|(q, _)| !closed || within(*q))
+                .map(|(q, along)| (q, along, cad_geom::profile::distance_to_segments(&profile_segs, plane.to_local(q))))
+                .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.dist(centre).total_cmp(&b.0.dist(centre))))?;
+            if along == 0.0 || (!closed && at_pdist + tol >= start_dist) {
+                return None;
+            }
+            // Which side of a closed path's corner it belongs to is [`profile_at_path_start`]'s to say,
+            // and a side along the profile's plane crosses nothing.
+            if on_a_closed_paths_corner(path, &lens, along) || on_a_closed_paths_side_in(plane, path, &lens, along) {
+                return None;
+            }
+            return Some((at, along));
         }
         let centre = middle_of(plane, segs);
         let nearest = crossings(plane, path, &lens).into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
         nearest.or_else(|| nearest_on_path(path, &lens, centre))
+    }
+
+    fn is_closed(path: &[crate::PathSeg]) -> bool {
+        path.first().zip(path.last()).is_some_and(|(first, last)| last.end().dist(first.start()) <= 1e-6)
+    }
+
+    /// Whether `path` (its segments `lens` long) is closed and runs along `plane` at the length `along`
+    /// of it: it does not cross the plane there, so no section can be carried back from there.
+    fn on_a_closed_paths_side_in(plane: &Plane, path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
+        let mut before = 0.0;
+        is_closed(path)
+            && path.iter().zip(lens).any(|(s, len)| {
+                let into = along - before;
+                before += len;
+                (0.0..=*len).contains(&into) && seg_at(s, into / len).is_some_and(|(_, t)| cad_geom::plane_geom::direction_in_plane(plane, t, 1e-6))
+            })
+    }
+
+    /// Whether `path` (its segments `lens` long) is closed and has a sharp corner `along` its length.
+    fn on_a_closed_paths_corner(path: &[crate::PathSeg], lens: &[f64], along: f64) -> bool {
+        let at = |run: &std::ops::Range<usize>| (lens.iter().take(run.start).sum::<f64>() - along).abs() <= 1e-6;
+        is_closed(path) && smooth_runs(path).is_ok_and(|(runs, _)| runs.iter().skip(1).any(at))
     }
 
     /// The segments of a profile's `pieces`.
@@ -2866,11 +2916,19 @@ mod imp {
     }
 
     /// Where `path` (its segments `lens` long) crosses or touches `plane`: each crossing as (its
-    /// point, the length along the path to it).
+    /// point, the length along the path to it). Endpoints within tolerance are recorded explicitly
+    /// because floating-point rounding can leave an endpoint slightly on one side of the plane
+    /// without a sign change.
     fn crossings(plane: &Plane, path: &[crate::PathSeg], lens: &[f64]) -> Vec<(Vec3, f64)> {
+        let total: f64 = lens.iter().sum();
+        let tol = if total > 0.0 && total.is_finite() { (total * 1e-9).max(1e-9) } else { 1e-9 };
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
         let mut before = 0.0;
         for (s, len) in path.iter().zip(lens) {
+            let seg_start = s.start();
+            if plane.height(seg_start).abs() <= tol {
+                crossings.push((seg_start, before));
+            }
             let height = |f: f64| seg_at(s, f).map(|(q, _)| plane.height(q));
             for i in 0..CROSSING_SAMPLES {
                 let (mut lo, mut hi) = (i as f64 / CROSSING_SAMPLES as f64, (i + 1) as f64 / CROSSING_SAMPLES as f64);
@@ -2891,6 +2949,10 @@ mod imp {
                 if let Some((q, _)) = seg_at(s, f) {
                     crossings.push((q, before + f * len));
                 }
+            }
+            let seg_end = s.end();
+            if plane.height(seg_end).abs() <= tol {
+                crossings.push((seg_end, before + len));
             }
             before += len;
         }

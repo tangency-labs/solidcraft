@@ -1,7 +1,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::form_clearance;
-use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::BodyQueries as _;
@@ -1108,6 +1108,19 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
     }
 }
 
+/// solidcore's location of a point, a region it is unsure of named as that and never read as
+/// material or as outside.
+pub(crate) fn point_location(l: solidcore_ops::PointLocation) -> solidcraft_kernel_api::points::PointLocation {
+    use solidcore_ops::PointLocation as Found;
+    use solidcraft_kernel_api::points::PointLocation;
+    match l {
+        Found::Inside => PointLocation::Inside,
+        Found::Outside => PointLocation::Outside,
+        Found::OnBoundary => PointLocation::On,
+        Found::Unsure { .. } => PointLocation::Undecided,
+    }
+}
+
 /// Refuses a point to classify with a coordinate that is not finite.
 fn finite_point(p: Vec3) -> Result<()> {
     if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
@@ -1168,6 +1181,12 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
                 .collect::<Result<_>>()?;
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
+        }
+        // a ray past the body's box meets no face of it: no exact form is made to say so (a spot's line
+        // through its stack is asked of every part of the model)
+        let usable = origin.iter().chain(&direction).all(|v| v.is_finite()) && direction.iter().any(|v| *v != 0.0);
+        if usable && !body.is_mesh() && !body.ray_meets_exact_bounds(Vec3::from(origin), Vec3::from(direction)) {
+            return Ok(Vec::new());
         }
         let (form, queries) = match &mut self.rays {
             Some(rays) => rays,
@@ -2404,6 +2423,13 @@ impl Body {
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
+        // An operation tried again on the cylinders found (#38997) reads the record again so,
+        // and does not keep that form: the body's own reading stays the written one.
+        if solidcore_ops::session::cylinders_as_found() {
+            return solidcraft_smlib::stop::unstoppable(|| self.smlib_import())
+                .map(std::sync::Arc::new)
+                .map_err(|e| refused(&refusal_of(&self.record, &e)));
+        }
         let kept = || match self.smlib.refusal() {
             Some(r) => Some(Err(refused(r))),
             None => self.smlib.get().map(Ok),
@@ -2433,6 +2459,11 @@ impl Body {
         }
     }
 
+    /// The body's SMLib form where it keeps one now; none is made.
+    pub(crate) fn kept_smlib(&self) -> Option<std::sync::Arc<solidcraft_smlib::Brep>> {
+        self.own().unwrap_or(self).smlib.get()
+    }
+
     /// [`Body::smlib`] for an operation that consumes the form: the form the body keeps, when it
     /// keeps one, else one made from the record now and not kept, so that the operation may take
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
@@ -2442,7 +2473,7 @@ impl Body {
             return own.smlib_to_consume();
         }
         self.require_brep("an SMLib operation")?;
-        if self.smlib.refusal().is_some() || self.smlib.get().is_some() {
+        if self.smlib.refusal().is_some() || self.smlib.get().is_some() || solidcore_ops::session::cylinders_as_found() {
             return self.smlib();
         }
         match solidcraft_smlib::stop::unstoppable(|| self.smlib_import()) {
@@ -3362,6 +3393,24 @@ impl Body {
             let (ops, order) = &**form.as_ref()?;
             let [lo, hi] = ops.face_tight_box(order, f).ok()?;
             Some(Aabb3 { min: v3(lo), max: v3(hi) }.inflated(reach))
+        })
+    }
+
+    /// The radial outline in the sketch plane. `None` asks the caller to use the
+    /// display mesh for a tilted body that exceeds the exact section budget.
+    pub(crate) fn spun_profile(&self, origin: Vec3, direction: Vec3, plane: &Plane, intervals: u16) -> Result<Option<Vec<Vec<Vec2>>>> {
+        let Some(place) = cad_geom::axis_geom::spun_in_plane(plane, origin, direction) else { return Ok(Some(Vec::new())) };
+        if let Some(mesh) = &self.mesh {
+            let points = cad_geom::axis_geom::spun_mesh_samples(&mesh.to_mesh(), origin, direction, intervals, crate::watch::stopped)
+                .ok_or_else(|| KernelError::Stopped("Spun Profile: cancelled".into()))?;
+            return Ok(Some(vec![points.into_iter().map(place).collect()]));
+        }
+        let form = self.exact_form("Spun Profile")?;
+        guard("Spun Profile", || {
+            let (body, _) = &*form;
+            let profile = crate::watch::under_stop(|| body.radial_profile(origin.into(), direction.into(), intervals, self.tolerance()))
+                .map_err(|e| ops_failure("Spun Profile", e))?;
+            Ok(profile.map(|runs| runs.into_iter().map(|run| run.into_iter().map(&place).collect()).collect()))
         })
     }
 
@@ -6040,12 +6089,34 @@ impl Body {
     ///
     /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
     pub fn face_area(&self, face_index: usize) -> Result<Option<f64>> {
+        self.face_area_by(face_index, |measure| measure())
+    }
+
+    /// [`Body::face_area`] for work whose answer nobody takes once it is told to stop, such as a
+    /// measurement: one face can take very long to integrate, and this ends inside it (#46269).
+    /// [`Body::face_area`] runs to its end, for callers that read a missing area as an answer.
+    /// What a kernel holding the body measures runs to its end here too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::face_area`], and [`KernelError::Stopped`] for work told to stop: not kept, so the
+    /// next call measures again.
+    pub fn face_area_until_stopped(&self, face_index: usize) -> Result<Option<f64>> {
+        self.face_area_by(face_index, |measure| crate::watch::under_stop(measure))
+    }
+
+    /// Face `face_index`'s area, read back or measured with solidcore's integral run by `run`.
+    fn face_area_by(
+        &self,
+        face_index: usize,
+        run: impl FnOnce(&dyn Fn() -> solidcore_ops::Result<f64>) -> solidcore_ops::Result<f64>,
+    ) -> Result<Option<f64>> {
         if let Some(area) = self.kept_face_area(face_index) {
             return Ok(Some(area));
         }
         let area = match self.held_area_of(face_index) {
             Some(given) => given,
-            None => self.own_face_area(face_index)?,
+            None => self.own_face_area(face_index, run)?,
         };
         if let Some(a) = area
             && let Ok(mut kept) = self.faces_measured.areas.lock()
@@ -6080,15 +6151,20 @@ impl Body {
 
     /// solidcore's area of face `face_index` on its own form of the body (the record's, for a
     /// body another kernel holds): `None` for a mesh body or an index out of range.
-    fn own_face_area(&self, face_index: usize) -> Result<Option<f64>> {
+    fn own_face_area(
+        &self,
+        face_index: usize,
+        run: impl FnOnce(&dyn Fn() -> solidcore_ops::Result<f64>) -> solidcore_ops::Result<f64>,
+    ) -> Result<Option<f64>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
+        guard("face area", || match run(&|| body.face_area(order, face_index, FACE_AREA_ACCURACY)) {
             Ok(a) => Ok(Some(a)),
             Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("face area", e)),
             Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
         })
     }
@@ -6237,13 +6313,38 @@ impl Body {
                 ClassifiedPoint::On { face, normal: UnitNormal { value: normal.value, bound: normal.bound } }
             }
         };
-        body.classify_points_with_normals(order, &points, face).map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
+        // (under the job's stop token: a direct ops call has none of its own)
+        let found = crate::watch::under_stop(|| body.classify_points_with_normals(order, &points, face));
+        found.map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
             solidcore_ops::Error::Argument => {
                 KernelError::Invalid("the point must lie on the selected face, or on an exact boundary face when face is omitted".into())
             }
-            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("classify points with normals: {message}")),
-            e => KernelError::Failed(format!("classify points with normals: {e}")),
+            solidcore_ops::Error::Degenerate => KernelError::Invalid(
+                "a point lies on the boundary where there is no single outward normal (the tip of a cone): ask for the classes alone".into(),
+            ),
+            e => ops_failure("classify points with normals", e),
         })
+    }
+
+    /// Where each of `points` lies against the body, in order, through one exact classification
+    /// ([`solidcore_ops::Body::locate_points`]) at the tolerance
+    /// [`Self::classify_points_with_normals`] uses. It reads no face and no normal, so a point at
+    /// the tip of a cone has an answer too, and a region the kernel cannot tell the material of is
+    /// named as that. The first point it cannot place fails them all; a stop comes before every
+    /// other failure.
+    pub fn locate_points(&self, points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        const WHAT: &str = "locate points";
+        for &p in points {
+            finite_point(p)?;
+        }
+        let form = self.ops_body_result(WHAT, || KernelError::Invalid("point classification needs an exact body".into()))?;
+        let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
+        // (under the job's stop token, as with normals)
+        let found = crate::watch::under_stop(|| form.0.locate_points(&points)).map_err(|e| ops_failure(WHAT, e))?;
+        if let Some(Err(stop)) = found.iter().find(|l| l.as_ref().is_err_and(ops_stopped)) {
+            return Err(KernelError::Stopped(format!("{WHAT}: {stop}")));
+        }
+        found.into_iter().map(|l| l.map(point_location).map_err(|e| ops_failure(WHAT, e))).collect()
     }
 
     /// Which sides of the plane through `p` with normal `normal` immediately enter material of
@@ -8388,6 +8489,17 @@ mod section_tests {
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
         let made = stop.within(|| body.area_samples(0.5, 1000, all));
+        assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
+    }
+
+    #[test]
+    fn spun_profile_stops_with_the_work_over_the_thread() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let ask = || body.spun_profile(Vec3::ZERO, Vec3::Z, &Plane::XZ, 240);
+        assert!(!ask().unwrap().unwrap().is_empty());
+        stop.stop();
+        let made = stop.within(ask);
         assert!(matches!(made, Err(KernelError::Stopped(_))), "{made:?}");
     }
 

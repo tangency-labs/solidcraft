@@ -78,9 +78,9 @@ Write-Output "SolidCraft $Version for Windows $Arch ($Target)"
 
 if (-not $SkipBuild -and $Phase -ne 'package') {
   # Static CRT: no VC++ redistributable needed. Scoped to the target so host build scripts and
-  # proc-macros are unaffected.
+  # proc-macros are unaffected. One optimisation step is off, as in packaging/env.sh.
   $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
-  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+  [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static -C no-vectorize-slp')
   # One invocation for the app, the real CLI and its launcher (solidcraft-cli-bundle). Cargo unifies
   # features per invocation, so the app's eframe turns on wgpu's GL backend in the CLI too; both
   # delay-load opengl32.dll (their build.rs), which the import check below holds them to. Building
@@ -214,7 +214,12 @@ if (-not $PortableOnly) {
   if (-not (Test-Path $Pdb)) { throw "Missing debug symbols: $Pdb" }
   $PdbZip = Join-Path $Dist "solidcraft-$Version-windows-$Arch.pdb.zip"
   Remove-Item -Force $PdbZip -ErrorAction SilentlyContinue
-  Compress-Archive -Path $Pdb -DestinationPath $PdbZip
+  # Not Compress-Archive: it holds the packed file's contents in memory and fails from 2 GiB on
+  # ("Stream was too long"). This copies from disk to disk.
+  Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+  $PdbArchive = [IO.Compression.ZipFile]::Open($PdbZip, 'Create')
+  try { $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($PdbArchive, $Pdb, 'solidcraft.pdb', 'Optimal') }
+  finally { $PdbArchive.Dispose() }
   $Outputs += $PdbZip
 }
 

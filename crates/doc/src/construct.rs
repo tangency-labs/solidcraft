@@ -20,7 +20,7 @@ use solidcraft_kernel::{self as kernel, FaceSurface};
 
 use crate::eval::{ModelBody, ModelState};
 use crate::expr::{Kind, Value};
-use crate::{DocError, Document, PlaneRef, Result};
+use crate::{DocError, Document, PlaneRef, Result, TangentSides};
 
 /// Something picked to build construction geometry from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -502,6 +502,12 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         (Asked::BestFit, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the points are on one line: pick one off it",
         (Asked::Tangent, DatumRefusal::ReferenceAlongAxis) => {
             "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"
+        }
+        (Asked::Tangent, DatumRefusal::AxesNotParallel) => {
+            "the two cylinders are not parallel: a plane touches both only when their axes run the same way"
+        }
+        (Asked::Tangent, DatumRefusal::NoSharedTangent) => {
+            "no plane touches both cylinders on the picked sides: they overlap, lie inside one another or share an axis"
         }
         (Asked::Tangent, DatumRefusal::NoAxis { .. }) => "a sphere has no axis to turn the plane about: leave the angle out",
         (Asked::Tangent, DatumRefusal::PointOnAxis) => "the point is on the face's axis",
@@ -1497,22 +1503,24 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 /// about a neighbour. An edge or face kept by its name that several bodies have (a part placed
 /// twice) is the one the point lies on and is nearest to, on its exact curve or trimmed surface too.
 /// Where the point lies on none, the body with the pick is taken only if it can't be another placement
-/// that got its name ([`name_may_have_passed`]).
-pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
+/// that got its name ([`name_may_have_passed`]). With `placement_known`, `st` has the bodies of the
+/// placement picked alone, and what the pick names is found there wherever its point is now.
+pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef, placement_known: bool) -> Result<(Vec3, Vec3)> {
     let at = match g {
         GeoRef::Edge { at, name: None } => at,
-        GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(doc, st, *at, name),
+        GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(doc, st, *at, name, placement_known),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
         GeoRef::Face { at, name: Some(name), body } => {
             // As for a feature: on the body it was saved on, else on the one that has the face now. There
             // the point must lie on it, or it can be the face of another placement than the one picked.
             let on = body.as_ref().map(|b| b.0.as_str());
             let named = |on: Option<&str>| crate::name_lookup::named_face_at(st, on, name, *at);
-            let lies_on = |body: &ModelBody, face: usize| {
-                crate::name_lookup::face_distance(body, face, *at).is_some_and(|distance| distance <= crate::name_lookup::pick_reach(body))
+            let is_picked = |body: &ModelBody, face: usize| {
+                placement_known
+                    || crate::name_lookup::face_distance(body, face, *at).is_some_and(|distance| distance <= crate::name_lookup::pick_reach(body))
             };
             if let Some((body, face)) = named(on) {
-                if name_may_have_passed(doc, body) && !lies_on(body, face) {
+                if !is_picked(body, face) && name_may_have_passed(doc, body) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1522,7 +1530,7 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
             let owner = bodies(st).find(|b| on == Some(b.name.as_str()) && crate::name_lookup::has_part_of_face(b, name));
             let elsewhere = on.and_then(|_| named(None)).filter(|(b, _)| owner.is_none() || crate::name_lookup::body_has_exact_face_named(b, name));
             if let Some((body, face)) = elsewhere {
-                if !lies_on(body, face) {
+                if !is_picked(body, face) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1534,7 +1542,7 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
                 };
                 let (body, face) =
                     crate::name_lookup::recovered_axis_face_at(st, on, name, *at).or_else(located).ok_or_else(|| DocError::reselect(name))?;
-                if name_may_have_passed(doc, body) && !lies_on(body, face) {
+                if !is_picked(body, face) && name_may_have_passed(doc, body) {
                     return Err(DocError::reselect(name));
                 }
                 return oriented_axis(line_of_face(body, face)?);
@@ -1564,14 +1572,14 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
 /// [`measured_axis`] for an edge kept by its name. A feature's lookup reads every edge of the name
 /// within its reach as holding the point, so it can't tell two placements that near apart
 /// ([`on_picked_body`]).
-fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, Vec3)> {
+fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str, placement_known: bool) -> Result<(Vec3, Vec3)> {
     let found: Vec<(&ModelBody, usize, f64)> = bodies(st)
         .filter_map(|b| {
             let edge = crate::name_lookup::locate_supporting_edge(b, name, at).ok()?.edge;
             Some((b, edge, kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(f64::INFINITY)))
         })
         .collect();
-    let (body, edge) = on_picked_body(doc, found).ok_or_else(|| DocError::reselect(name))?;
+    let (body, edge) = on_picked_body(doc, found, placement_known).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, edge)?)
 }
 
@@ -1579,11 +1587,12 @@ fn measured_named_edge(doc: &Document, st: &ModelState, at: Vec3, name: &str) ->
 /// one that was picked. The only one has it wherever the pick is now, unless it can be another
 /// placement than the one picked ([`name_may_have_passed`]). Of several it is the nearest, within
 /// [`crate::name_lookup::pick_reach`]: a pick on none of them was on a placement that is gone.
-fn on_picked_body<'a, T>(doc: &Document, found: Vec<(&'a ModelBody, T, f64)>) -> Option<(&'a ModelBody, T)> {
+/// With `placement_known` they are all of the placement picked.
+fn on_picked_body<'a, T>(doc: &Document, found: Vec<(&'a ModelBody, T, f64)>, placement_known: bool) -> Option<(&'a ModelBody, T)> {
     let several = found.len() > 1;
     found
         .into_iter()
-        .filter(|(b, _, distance)| *distance <= crate::name_lookup::pick_reach(b) || !(several || name_may_have_passed(doc, b)))
+        .filter(|(b, _, distance)| *distance <= crate::name_lookup::pick_reach(b) || !(several || !placement_known && name_may_have_passed(doc, b)))
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(b, what, _)| (b, what))
 }
@@ -1618,7 +1627,8 @@ fn measured_face_axis(st: &ModelState, at: Vec3) -> Result<(Vec3, Vec3)> {
 /// the vertex `at` lies on (within [`crate::name_lookup::pick_reach`]). Never another one
 /// near it, which a feature's vertex falls back to: a measurement whose vertex is gone says so.
 /// The edges meet to the body's own tolerance, however far from the origin the body is placed.
-pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<&[String]>) -> Result<Vec3> {
+/// `placement_known` is as [`measured_axis`] takes it.
+pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<&[String]>, placement_known: bool) -> Result<Vec3> {
     if let Some(names) = edges {
         let found: Vec<(&ModelBody, Vec3, f64)> = bodies(st)
             .filter_map(|b| {
@@ -1626,7 +1636,7 @@ pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<
                 Some((b, vertex, vertex.dist(at)))
             })
             .collect();
-        return on_picked_body(doc, found).map(|(_, vertex)| vertex).ok_or_else(|| DocError::reselect(names.join(", ")));
+        return on_picked_body(doc, found, placement_known).map(|(_, vertex)| vertex).ok_or_else(|| DocError::reselect(names.join(", ")));
     }
     bodies(st)
         .flat_map(|b| {
@@ -1635,6 +1645,36 @@ pub fn measured_vertex(doc: &Document, st: &ModelState, at: Vec3, edges: Option<
         })
         .min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)))
         .ok_or_else(|| bad(format!("no vertex at {at}")))
+}
+
+/// The vertex of `b` that a measurement picks at `at`, kept by the edges that meet in it as
+/// [`measured_vertex`] finds it again: those that end there to the body's own tolerance.
+/// [`GeoRef::name_picks_on`] takes every edge that ends near the pick, on a thin part those of the
+/// next corners too, and those have no vertex in common. Kept by its point alone where `at` is on no
+/// vertex, or where fewer than two edges with a name end there or more than [`MAX_VERTEX_EDGES`].
+pub fn measured_vertex_pick(b: &ModelBody, at: Vec3) -> GeoRef {
+    let reach = crate::name_lookup::pick_reach(b);
+    let count = if b.body.is_mesh() { 0 } else { b.body.topology().vertex_count() };
+    let corner = (0..count).filter_map(|v| b.body.vertex_point(v)).filter(|p| p.dist(at) <= reach).min_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
+    let meet = corner.map(|corner| edges_ending_at(b, corner, crate::name_lookup::on_tolerance(b)));
+    GeoRef::Vertex { at, edges: meet.filter(|names| (2..=MAX_VERTEX_EDGES).contains(&names.len())) }
+}
+
+/// The names of the edges of `b` that have an end within `tol` of `at`, sorted, each once. A side made
+/// from several sketch lines goes by the line under `at` ([`crate::merged_side_names::named_by_line_at`]).
+fn edges_ending_at(b: &ModelBody, at: Vec3, tol: f64) -> Vec<String> {
+    let topology = b.body.topology();
+    let ends_here =
+        |e: usize| topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(at) <= tol);
+    let edge_names = crate::naming::edge_name_index(b);
+    let mut meet: Vec<String> = (0..topology.edge_count())
+        .zip(&edge_names.names)
+        .filter(|(e, n)| !n.is_empty() && ends_here(*e))
+        .map(|(_, n)| crate::merged_side_names::named_by_line_at(b, n, at))
+        .collect();
+    meet.sort();
+    meet.dedup();
+    meet
 }
 
 /// [`model_axis_in`] for a plane turned about `g`: a sketch line runs the way it is drawn, or the
@@ -2355,6 +2395,40 @@ fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     Ok(touched_face(b, f))
 }
 
+/// The cylinder a tangent plane's reference lies on and where it was picked, found as the plane's
+/// own face is; `None` for any other reference, a flat face among them.
+fn reference_cylinder(ctx: &Ctx, g: &GeoRef) -> Option<(FaceSurface, Vec3)> {
+    let GeoRef::Face { at, .. } = g else { return None };
+    match touched_surface(ctx, g).ok()? {
+        Touched::Surface(s @ FaceSurface::Cylinder { .. }) => Some((s, *at)),
+        _ => None,
+    }
+}
+
+/// The plane at `at` on `face` that touches a second cylinder, `reference`, as the two are found in
+/// `st`: each cylinder's body, face and touching point, and the plane's sides. With `sides`, the
+/// plane on those; with none, the one nearest the two picks. `None` where they are not two
+/// cylinders that such a plane touches. The sides are saved with the plane, so it keeps them when a
+/// cylinder moves past the place it was picked at.
+pub fn two_cylinder_tangent<'a>(
+    st: &'a ModelState,
+    (face, at): (&GeoRef, Vec3),
+    reference: &GeoRef,
+    sides: Option<TangentSides>,
+) -> Option<([(&'a ModelBody, usize, Vec3); 2], TangentSides)> {
+    let cylinder = |g: &GeoRef| {
+        let GeoRef::Face { at, name, body } = g else { return None };
+        let (b, f) = tangent_face(st, *at, name, body).ok()?;
+        match touched_face(b, f) {
+            Touched::Surface(s @ FaceSurface::Cylinder { .. }) => Some((b, f, s, *at)),
+            _ => None,
+        }
+    };
+    let ((body_a, face_a, a, _), (body_b, face_b, b, picked)) = (cylinder(face)?, cylinder(reference)?);
+    let ([on_a, on_b], [between, left]) = kernel::datum::shared_tangent(a, at, b, picked, sides.map(|s| [s.between, s.left])).ok()?;
+    Some(([(body_a, face_a, on_a), (body_b, face_b, on_b)], TangentSides { between, left }))
+}
+
 /// What a tangent plane says when its face was found as the one face its stem names now
 /// ([`tangent_face`]): the saved piece is gone and the saved point lies off the face. A
 /// tangent under an offset, a flip or an angle is read from that base. `None` for any other
@@ -2814,7 +2888,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
         PlaneRef::Tangent { face, point: Some(at), .. } => tangent_at_point(ctx, face, at),
-        PlaneRef::Tangent { face, at, reference, angle, point: None } => {
+        PlaneRef::Tangent { face, at, reference, angle, point: None, sides } => {
             let s = match touched_surface(ctx, face)? {
                 Touched::Surface(s) => s,
                 // Any other curved face: where it is nearest the point, with its normal there.
@@ -2830,12 +2904,22 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             };
             let at = match reference {
                 Some(r) => {
-                    let towards = plane(ctx, r)?.normal();
                     let angle = angle.as_ref().map(|a| Document::eval_in(ctx.vals, a, Kind::Angle)).transpose()?.unwrap_or(0.0);
                     if !angle.is_finite() {
                         return Err(bad("the angle is not a number"));
                     }
-                    kernel::datum::facing_point(s, *at, towards, angle).map_err(|e| worded(Asked::Tangent, e))?
+                    match (s, reference_cylinder(ctx, r)) {
+                        // Another cylinder: the plane touches both, on the sides they were picked.
+                        (FaceSurface::Cylinder { .. }, Some((other, picked))) => {
+                            if angle != 0.0 {
+                                return Err(bad("a plane that touches two cylinders can't be turned: leave the angle at 0"));
+                            }
+                            let sides = sides.map(|s| [s.between, s.left]);
+                            kernel::datum::shared_tangent(s, *at, other, picked, sides).map(|([at, _], _)| at)
+                        }
+                        _ => kernel::datum::facing_point(s, *at, plane(ctx, r)?.normal(), angle),
+                    }
+                    .map_err(|e| worded(Asked::Tangent, e))?
                 }
                 None => *at,
             };
@@ -3017,22 +3101,10 @@ impl GeoRef {
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
-                    let tol = (b.body.size() * 1e-3).max(1e-3);
-                    let topology = b.body.topology();
-                    let ends_here = |e: usize| {
-                        topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(*at) <= tol)
-                    };
-                    let edge_names = crate::naming::edge_name_index(b);
-                    let mut meet: Vec<String> = (0..topology.edge_count())
-                        .zip(&edge_names.names)
-                        .filter(|(e, n)| !n.is_empty() && ends_here(*e))
-                        .map(|(_, n)| crate::merged_side_names::named_by_line_at(b, n, *at))
-                        .collect();
+                    let meet = edges_ending_at(b, *at, (b.body.size() * 1e-3).max(1e-3));
                     if meet.is_empty() {
                         continue;
                     }
-                    meet.sort();
-                    meet.dedup();
                     if (2..=MAX_VERTEX_EDGES).contains(&meet.len()) {
                         *edges = Some(meet);
                     }
@@ -3266,7 +3338,7 @@ mod words_tests {
     /// construct, or one with no words of its own, reads as ops says it).
     #[test]
     fn every_refusal_reads_as_its_construct_words() {
-        let rows: [(Asked, R, &str); 22] = [
+        let rows: [(Asked, R, &str); 24] = [
             (Asked::AxisEdge, R::NotStraight { edge: None }, "the edge is not straight"),
             (Asked::ModelLine, R::NotStraight { edge: None }, "the edge is neither straight nor circular"),
             (Asked::ModelLine, R::NotCircular { edge: None }, "the edge is neither straight nor circular"),
@@ -3299,6 +3371,12 @@ mod words_tests {
                 Asked::Tangent,
                 R::ReferenceAlongAxis,
                 "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle",
+            ),
+            (Asked::Tangent, R::AxesNotParallel, "the two cylinders are not parallel: a plane touches both only when their axes run the same way"),
+            (
+                Asked::Tangent,
+                R::NoSharedTangent,
+                "no plane touches both cylinders on the picked sides: they overlap, lie inside one another or share an axis",
             ),
             (
                 Asked::Perpendicular,

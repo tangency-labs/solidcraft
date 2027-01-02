@@ -13,6 +13,7 @@ use solidcraft_sketch::{
     solve_with, turns_a_corner,
 };
 
+use super::optional_flag;
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
@@ -62,7 +63,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
          restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
-         features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
+         features whose warning the change gave, changed or ended: the warning now, null when it ended), sketch_notes?: [text] (each sketch \
+         whose corners of lines this change turned the other way, with the dimensions and where: check that it is intended), \
+         switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
          activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds], lost_with_copies?: [{sketch, constraint, type}] (the sketch constraints and dimensions that were on copies a sketch pattern no longer makes: they went with the copies)",
     ),
@@ -144,13 +147,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&USERS_CONTRACT)
         .output(output_schema_for::<ParamUsersResult>)
-        .params("name → users (parameters, feature inputs, dimensions) and the features it drives"),
+        .params("name → users (parameters, feature inputs, dimensions, sketches on drawing sheets) and the features it drives"),
     CommandSpec::new("parameters.graph", "Parameter Graph", crate::checked!("parameters.graph", graph))
         .icon("graph")
         .noundo()
         .contract(&GRAPH_CONTRACT)
         .output(output_schema_for::<ParamGraphResult>)
-        .params("→ nodes, edges [user, used] (users include Feature:<name>), cycles, errors"),
+        .params("→ nodes, edges [user, used] (users include Feature:<name> and Drawing:<name>), cycles, errors"),
     CommandSpec::new("parameters.export", "Export Parameters", crate::checked!("parameters.export", export))
         .icon("export")
         .noundo()
@@ -165,7 +168,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
+        .params(
+            "text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing \
+             → imported: [name], errors, switched?: [{feature, name, suppressed}] (the configuration rules run, and their limits marked \
+             enforce_on_edit hold, as for parameters.change), mate_warnings?: [one line for each assembly joint that held before and no longer \
+             does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; \
+             left out when every joint holds]",
+        ),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -466,16 +475,17 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
-    // The joints as they were before the deferred edits this one evaluates too.
+    // The joints and the sketches as they were before the deferred edits this one evaluates too.
+    let sketches_before = solved_sketches_before(&s.model.results);
     let issues_before = s.joint_issues_before_a_change();
     let driven = has_driven_params(s);
-    if driven {
+    if driven || !s.doc.welds.is_empty() {
         s.flush_deferred_edits_checked()?;
     }
-    let defer = s.defers_edit_refresh() && !driven;
+    let defer = s.defers_change_refresh() && !driven;
     let solved = s.solved_sketches();
     if let Some(changes) = p.get("changes") {
-        return change_many(s, changes, &solved, &issues_before, defer);
+        return change_many(s, changes, &solved, &sketches_before, &issues_before, defer);
     }
     if let Some(n) = str_(p, "delete") {
         check_pending_move_delete(s, n.trim(), cmd)?;
@@ -605,6 +615,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: 0,
             restored: 0,
             errors: Vec::new(),
+            sketch_notes: Vec::new(),
             warnings: Vec::new(),
             name,
             expression: e,
@@ -620,6 +631,8 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     s.finish_deferred_edits(Some(&solved))?;
+    // After a rename or a comment too: it may evaluate the edits a run left to it.
+    let sketch_notes = turned_corner_notes(&sketches_before, &s.model.results);
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     // Only a new expression is refused for a text it can't make; a comment or a rename alone
@@ -638,6 +651,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        sketch_notes,
         warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
@@ -868,6 +882,44 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
     }
 }
 
+/// Each sketch solved cleanly before a parameter change, by feature id.
+fn solved_sketches_before(results: &[solidcraft_doc::FeatureResult]) -> HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>> {
+    results
+        .iter()
+        .filter(|r| !r.skipped && r.error.is_none())
+        .filter_map(|r| r.state.sketches.iter().find(|k| k.feature == r.id && k.report.keeps_orientation()).cloned().map(|k| (r.id, k)))
+        .collect()
+}
+
+/// Notes for sketches whose corners of lines this parameter change turned over, comparing each
+/// sketch as solved before the edit against its solved result after `settle_value_edit`.
+fn turned_corner_notes(
+    before: &HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>>,
+    results: &[solidcraft_doc::FeatureResult],
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for r in results {
+        if r.skipped || r.error.is_some() {
+            continue;
+        }
+        let Some(now) = r.state.sketches.iter().find(|k| k.feature == r.id && k.report.keeps_orientation()) else {
+            continue;
+        };
+        let Some(was) = before.get(&r.id) else {
+            continue;
+        };
+        if std::sync::Arc::ptr_eq(was, now) {
+            continue;
+        }
+        let paired = now.sketch.stored_with_rebuilt_texts(&was.sketch);
+        let baseline = paired.as_ref().unwrap_or(&was.sketch);
+        if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&now.sketch, baseline) {
+            notes.push(solidcraft_doc::turned_corners_note(&r.name, &dimensions, &corners));
+        }
+    }
+    notes
+}
+
 /// A rounded corner whose radius changes keeps the two lines beside it where they are: the arc and
 /// the line ends at it move, and nothing else (#40731). The solve alone shares the change out over
 /// every free point, which moves the lines, or turns them. The new places are stored here, before
@@ -946,7 +998,14 @@ fn arc_radii(sketch: &Sketch) -> Vec<(String, f64)> {
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
 /// rebuilt once for all of them instead of once per parameter.
-fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, issues_before: &crate::JointIssues, defer: bool) -> Result<Value> {
+fn change_many(
+    s: &mut Session,
+    changes: &Value,
+    solved: &crate::SketchValues,
+    sketches_before: &HashMap<u64, std::sync::Arc<solidcraft_doc::SolvedSketch>>,
+    issues_before: &crate::JointIssues,
+    defer: bool,
+) -> Result<Value> {
     let cmd = "parameters.change";
     let Some(map) = changes.as_object() else { return Err(bad(cmd, "`changes` must be an object of name: expression")) };
     if map.is_empty() {
@@ -983,10 +1042,19 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         let (vals, _) = s.doc.param_values();
         let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
         s.defer_param_edit();
-        let body = ParamChangedBody::Many { changed, recomputed: 0, restored: 0, errors: Vec::new(), warnings: Vec::new(), switched };
+        let body = ParamChangedBody::Many {
+            changed,
+            recomputed: 0,
+            restored: 0,
+            errors: Vec::new(),
+            sketch_notes: Vec::new(),
+            warnings: Vec::new(),
+            switched,
+        };
         return reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings: Vec::new(), lost_with_copies: Vec::new() });
     }
     s.finish_deferred_edits(Some(solved))?;
+    let sketch_notes = turned_corner_notes(sketches_before, &s.model.results);
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
@@ -996,6 +1064,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        sketch_notes,
         warnings,
         switched,
     };
@@ -1223,7 +1292,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.favorite";
     let name = param_name(cmd, p)?.to_string();
-    let favorite = bool_(p, "favorite").unwrap_or(true);
+    let favorite = optional_flag(p, "favorite", true, cmd)?;
     s.doc_mut().set_favorite(&name, favorite)?;
     reply(cmd, ParamFavorited { name, favorite, param_warnings: Vec::new() })
 }
@@ -1428,10 +1497,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    // The configuration rules apply to imported values as they do to `parameters.change`.
+    let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     move_sketches_as_a_change(s, &names, &before);
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), switched, param_warnings: Vec::new(), mate_warnings })
 }
 
 /// Two sketch steps `parameters.change` takes before the rebuild, for the imported parameters

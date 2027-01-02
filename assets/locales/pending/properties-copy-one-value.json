@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.copy_text": "Copy {text}",
+    "ui.copy_text_hint": "Click to copy {text}",
+    "ui.copy_text_more": "Right-click for more to copy"
+  },
+  "ar": {
+    "ui.copy_text": "نسخ {text}",
+    "ui.copy_text_hint": "انقر لنسخ {text}",
+    "ui.copy_text_more": "انقر بالزر الأيمن لمزيد من خيارات النسخ"
+  },
+  "he": {
+    "ui.copy_text": "העתקת {text}",
+    "ui.copy_text_hint": "לחצו כדי להעתיק {text}",
+    "ui.copy_text_more": "לחצו לחיצה ימנית לאפשרויות העתקה נוספות"
+  },
+  "ja": {
+    "ui.copy_text": "{text} をコピー",
+    "ui.copy_text_hint": "クリックして {text} をコピー",
+    "ui.copy_text_more": "右クリックでその他のコピー方法"
+  },
+  "vi": {
+    "ui.copy_text": "Sao chép {text}",
+    "ui.copy_text_hint": "Nhấp để sao chép {text}",
+    "ui.copy_text_more": "Nhấp chuột phải để có thêm cách sao chép"
+  },
+  "zh": {
+    "ui.copy_text": "复制 {text}",
+    "ui.copy_text_hint": "单击以复制 {text}",
+    "ui.copy_text_more": "右键单击可查看更多复制方式"
+  },
+  "de": {
+    "ui.copy_text": "{text} kopieren",
+    "ui.copy_text_hint": "Klicken, um {text} zu kopieren",
+    "ui.copy_text_more": "Rechtsklick für weitere Kopiermöglichkeiten"
+  },
+  "ko": {
+    "ui.copy_text": "{text} 복사",
+    "ui.copy_text_hint": "클릭하여 {text} 복사",
+    "ui.copy_text_more": "마우스 오른쪽 버튼을 클릭하면 더 많은 복사 방법 표시"
+  }
+}

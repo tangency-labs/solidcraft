@@ -1649,35 +1649,6 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
-    fn is_dropped_end(&self, original: Handle, vertex: Handle) -> bool {
-        matches!(
-            (original.object, vertex.object),
-            (
-                Object::Topology(Arena::Original, EntityRef::Edgeuse(u)),
-                Object::Topology(Arena::Original, EntityRef::Vertex(v)),
-            ) if self.inner.dropped_ends.contains(&(u, v))
-        )
-    }
-
-    fn closes_in_inset(&self, original: Handle) -> Option<Point3> {
-        match original.object {
-            Object::Topology(Arena::Original, EntityRef::Edgeuse(u))
-                if !self.is_local_operation() =>
-            {
-                self.inner.closed_edgeuses.get(&u).copied()
-            }
-            _ => None,
-        }
-    }
-
-    fn forget_closed_in_inset(&mut self, original: Handle) {
-        if let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = original.object {
-            if !self.is_local_operation() {
-                self.inner.closed_edgeuses.remove(&u);
-            }
-        }
-    }
-
     fn waits_for_far_corner(&mut self) -> bool {
         self.inner.far_corner_awaited |= !self.inner.takes_lone_branch;
         !self.inner.takes_lone_branch

@@ -952,6 +952,31 @@ fn bodies_cut_in_another_design_paste_as_copies() {
     assert!(!super::can_paste(&app), "Esc left nothing to paste");
 }
 
+/// A body and a component cut together both arrive in another design, selected, and the status line
+/// names both; the originals stay (#46195).
+#[test]
+fn a_body_and_a_component_cut_together_both_paste_into_another_design() {
+    let mut app = crate::SolveApp::new(design_with_cube("Bracket"), crate::Services::default());
+    let at = app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    app.run("solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Peg"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("select.set", json!({"items": [Sel::Body { name: "Cube".into() }, Sel::Occurrence { path: vec![at] }]})).unwrap();
+    assert!(super::cut(&mut app));
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+    assert!(super::paste(&mut app, None));
+    let bodies = |app: &crate::SolveApp| app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(bodies(&app), ["Cube", "Peg"]);
+    assert!(app.session.doc.components.iter().any(|c| c.name == "Part"));
+    let selected = &app.session.selection;
+    assert!(selected.len() == 2 && selected.contains(&Sel::Body { name: "Cube".into() }), "{selected:?}");
+    assert!(selected.iter().any(|s| matches!(s, Sel::Occurrence { .. })), "{selected:?}");
+    let (said, _, error) = app.status.clone().unwrap();
+    assert!(!error && said.contains("Cube as imported bodies") && said.contains("copies of the components"), "{said}");
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(bodies(&app), ["Cube", "Peg"], "the originals stay");
+    assert_eq!(app.session.doc.components.len(), 1);
+}
+
 /// Features never leave their design: a cut that holds one leaves another design nothing to paste,
 /// while its own design still pastes it.
 #[test]

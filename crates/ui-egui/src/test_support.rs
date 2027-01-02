@@ -104,6 +104,25 @@ pub(crate) fn sample_app() -> SolveApp {
     app_with_script(solidcraft_engine::sample::script())
 }
 
+/// The commands after which the sample's Fillet1 fails, and nothing else of it, whatever fillets the
+/// kernel can make: its radius is a formula, 6 mm as before at the sample's width, that divides by
+/// zero at 5 mm. The formula's long name is in the error, so that it takes more than one line.
+pub(crate) fn failing_fillet() -> Vec<(String, Value)> {
+    let radius = "corner_radius_with_no_value_once_the_plate_is_only_5_mm_wide";
+    vec![
+        ("parameters.change".into(), json!({"name": radius, "expression": "6 mm * (75 mm / (width - 5 mm))"})),
+        ("timeline.edit".into(), json!({"feature": "Fillet1", "set": {"radius": radius}})),
+        ("parameters.change".into(), json!({"name": "width", "expression": "5 mm"})),
+    ]
+}
+
+/// The sample with Fillet1 failing ([`failing_fillet`]).
+pub(crate) fn failing_sample() -> SolveApp {
+    let mut app = sample_app();
+    run_all(&mut app, failing_fillet());
+    app
+}
+
 pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     for (id, params) in commands {
         app.run(&id, params).unwrap();
@@ -204,12 +223,37 @@ pub(crate) fn lit_alike_around(h: &Harness, at: egui::Pos2, skip: impl Fn(egui::
 thread_local! {
     /// How far [`skip_wall_clock`] moved this test's wall clock on.
     static WALL_CLOCK_SKIPPED_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// When [`stop_wall_clock`] stopped this test's wall clock, in ms.
+    static WALL_CLOCK_STOPPED_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 /// Move the wall clock ([`crate::now_ms`]) on by `ms` for this test's thread, as a machine so
 /// loaded that `ms` go by between two frames.
 pub(crate) fn skip_wall_clock(ms: f64) {
     WALL_CLOCK_SKIPPED_MS.with(|s| s.set(s.get() + ms));
+}
+
+/// The wall clock stands still for this test's thread while this is held.
+#[must_use = "the clock runs again when this is dropped"]
+pub(crate) struct StoppedWallClock(());
+
+/// Stop the wall clock ([`crate::now_ms`]) for this test's thread, so that a slow machine lets no
+/// time go by between two frames. [`skip_wall_clock`] still moves it on.
+pub(crate) fn stop_wall_clock() -> StoppedWallClock {
+    let now = crate::now_ms() - wall_clock_skipped_ms();
+    WALL_CLOCK_STOPPED_MS.with(|s| s.set(Some(now)));
+    StoppedWallClock(())
+}
+
+impl Drop for StoppedWallClock {
+    fn drop(&mut self) {
+        WALL_CLOCK_STOPPED_MS.with(|s| s.set(None));
+    }
+}
+
+/// When this test's wall clock was stopped, if it stands still.
+pub(crate) fn wall_clock_stopped_at() -> Option<f64> {
+    WALL_CLOCK_STOPPED_MS.with(std::cell::Cell::get)
 }
 
 /// How far this test's wall clock was moved on ([`crate::now_ms`] adds it).

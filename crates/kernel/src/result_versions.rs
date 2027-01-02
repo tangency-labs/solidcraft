@@ -118,13 +118,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 406),
-    (Family::Boolean, 400),
-    (Family::Blend, 878),
-    (Family::Offset, 956),
-    (Family::Split, 329),
-    (Family::Exchange, 270),
-    (Family::Sketch, 76),
+    (Family::Make, 440),
+    (Family::Boolean, 427),
+    (Family::Blend, 945),
+    (Family::Offset, 1033),
+    (Family::Split, 349),
+    (Family::Exchange, 290),
+    (Family::Sketch, 89),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -338,7 +338,13 @@ mod tests {
         use solidcraft_kernel_api::record::Vec3;
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::Distance(1.0),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
@@ -365,8 +371,13 @@ mod tests {
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let target = crate::box_solid(Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
-        let opts =
-            crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::UpToBody(&target), neighbours: false, angle: 0.0 };
+        let opts = crate::ExtendOptions {
+            mode: crate::ExtendMode::Natural,
+            limit: crate::ExtendLimit::UpToBody(&target),
+            neighbours: false,
+            angle: 0.0,
+            face: None,
+        };
         let _ = crate::extend_surface_growing_target(&sheet, &[], &opts);
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }

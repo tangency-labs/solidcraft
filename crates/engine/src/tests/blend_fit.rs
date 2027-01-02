@@ -4613,6 +4613,26 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
+/// SolidCraft 0.72.0 saved `two-large-rounds-0.72.0.sc` from a 13.358 × 13.528 × 6.681 block with
+/// two meeting rounds of radii 8.144 and 8.309 mm (`tangent_chain: false`), where 0.72.0 built a
+/// wrong 1018.034 mm³ solid instead of 971.924 mm³. Opened here, the saved 1018.034 mm³ body is
+/// shown with the rebuilt-differently note, and Undo reveals the rebuilt 971.924 mm³ solid.
+#[test]
+fn two_large_rounds_saved_by_0_72_0_says_it_came_out_differently() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-large-rounds-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 1_018.033_95) < 1e-5, "shown as 0.72.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved rounds must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.72.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!(rel(rebuilt, 971.924) < 1e-4, "rebuilt volume: {rebuilt}");
+}
+
 #[test]
 fn a_ball_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
     let mut s = Session::default();
@@ -5235,6 +5255,43 @@ fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
 
+/// Reducing two large rounds on a block's top face keeps the same largest radius as before
+/// (50 mm on 100 x 60 x 25 across both 60 mm edges, 59.9 mm on meeting 60 mm and 100 mm edges,
+/// 39.9 mm on meeting 60 mm and 40 mm edges of 40 x 60 x 30).
+#[test]
+fn large_overlapping_rounds_reduced_to_fit_keep_their_previous_radii() {
+    for (name, [l, w, h], edges, want_radius) in [
+        ("100x60x25 opposite 60 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [100.0, 30.0, 25.0]], 50.0),
+        ("100x60x25 meeting 60 & 100 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [50.0, 0.0, 25.0]], 59.9),
+        ("40x60x30 meeting 60 & 40 mm", [40.0, 60.0, 30.0], [[0.0, 30.0, 30.0], [20.0, 0.0, 30.0]], 39.9),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "B"}));
+        let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 200, "tangent_chain": false, "body": "B", "fit": "reduce"}));
+        let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{name}: {out}"));
+        assert!((applied - want_radius).abs() < 1e-9, "{name}: expected {want_radius}, got {applied} ({out})");
+    }
+}
+
+/// Narrowing (`fit: taper`) two rounds on a 100 x 60 x 25 block's top 60 mm edges at radii that
+/// cut the block away (200 mm and 1000 mm) tapers to ~136,962.96 mm³ instead of failing.
+#[test]
+fn large_overlapping_rounds_tapered_to_fit_build_instead_of_refusing() {
+    for radius in [200.0, 1000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 25, "body_name": "B"}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 30, 25], [100, 30, 25]], "radius": radius, "tangent_chain": false, "body": "B", "fit": "taper"}),
+        );
+        let warning = out["warning"].as_str().unwrap_or("");
+        assert!(warning.contains("tapers"), "r={radius}: expected taper warning, got {out}");
+        let got = volume(&mut s);
+        assert!(rel(got, 136_962.96) < 1e-4, "r={radius}: got {got}");
+    }
+}
+
 /// #42565: the radius-8 round runs over both the 2 mm floor and the 2 mm leaning wall.
 /// In x,z their outer edges are E=(2,0), W=(-1.2,1.6). The circle's air-side centre is
 /// C=(0.4,0.8)+sqrt((64-3.2)/5)*(1,2), and theta=2*asin(sqrt(12.8)/16).
@@ -5428,4 +5485,235 @@ fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #40576: a shaft of radius 27.08 standing on a 70° slant, its rim chamfered 4.79403, 0.4 % more
+/// than the largest that fits all round. The chamfer held at that size all round only cut the
+/// shaft apart, with the chip left beside it and nothing taken off. The one with a single offset is
+/// built instead, and says how narrow it gets.
+///
+/// Worked out without the kernel as for the shaft in solidcore-ops'
+/// `a_chamfer_too_large_for_a_slanted_end_leaves_one_piece`, the ball's radius being
+/// `4.79403 tan 10° = 0.8453`: 253.54864 mm³ come off.
+#[test]
+fn a_chamfer_a_little_too_large_for_a_slanted_end_takes_its_chip_off() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 27.08, "height": 216.64, "operation": "new", "body_name": "P"}),
+    );
+    let below = [0.000_492_021_883_200_403_8, -0.939_692_491_974_877_6, -0.342_020_143_325_668_8];
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 108.32], "axis": below, "radius": 677, "height": 677, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    let rim = [-8.754_681_470_663_67, 25.625_806_374_575_18, 37.901_091_009_247_864];
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [rim], "body": "P", "distance": 4.79403}));
+    let off = before - volume(&mut s);
+    assert!((off - 253.548_64).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("at its narrowest")), "{made}");
+}
+
+/// #40576: a chamfer that really cuts a part in two stays one, however small its chip is beside
+/// the part. Two blocks of 2000 mm joined by a bar of 3 x 3 x 10, which a neck of 0.5 x 0.5 x 4 at
+/// its one edge holds together. That edge chamfered 1 mm takes the whole neck away.
+///
+/// By hand: the neck 0.5 x 0.5 x 4, and 1 x 1 / 2 along the bar's other 6 mm: 4 mm³, a
+/// 4,000,000,000th of the part.
+#[test]
+fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
+    let mut s = Session::default();
+    for (operation, corner, [length, width, height]) in [
+        ("new", [-2000, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("join", [0, 0, 0], [10.0, 3.0, 3.0]),
+        ("join", [10, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("cut", [3, -1, -1], [4.0, 3.5, 5.0]),
+        ("cut", [3, -1, -1], [4.0, 5.0, 3.5]),
+    ] {
+        let mut made = json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation});
+        if operation == "new" {
+            made["body_name"] = json!("P");
+        } else {
+            made["targets"] = json!(["P"]);
+        }
+        run(&mut s, "solid.box", made);
+    }
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 3, 3]], "body": "P", "distance": 1}));
+    let off = before - volume(&mut s);
+    assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
+}
+
+/// A cone 40 high, 11.085 wide at its foot and 8.617 at its top, with a leaning flat cut into it, turned
+/// about its axis: one long edge of the flat chamfered 2.0995 at 30 degrees. At the turns of 155 and 240
+/// degrees the strip cut off was kept and the cone thrown away: 60.8 mm³ were left of 9,586.
+///
+/// Worked out without the kernel, from sections square to the edge, 160 along it: 61.2 mm³ belong to the
+/// strip with the distance on the cone, 63.3 with it on the flat. Made with one setting for the whole
+/// edge, as in 0.79.0, 241.7 come off. This holds the cone itself: under 500 mm³ may go.
+#[test]
+fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
+    for (turn, base, axis, edge) in [
+        (
+            0,
+            [5.088_881_207_330_929, 0.0, 22.186_962_007_187_482],
+            [0.990_824_255_700_645_5, 0.0, -0.135_156_554_836_462_97],
+            [5.088_881_207_330_929, 8.276_786_595_090_929, 22.186_962_007_187_482],
+        ),
+        (
+            155,
+            [-4.612_092_665_508_49, 2.150_654_130_047_109_4, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.110_013_829_124_54, -5.350_662_012_724_359, 22.186_962_007_187_482],
+        ),
+        (
+            240,
+            [-2.544_440_603_665_466_8, -4.407_100_402_389_808, 22.186_962_007_187_482],
+            [-0.495_412_127_850_323_2, -0.858_078_976_122_567_1, -0.135_156_554_836_462_97],
+            [4.623_466_849_385_782, -8.545_493_699_935_276, 22.186_962_007_187_482],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": 11.085, "top_radius": 8.617, "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 332.55, "height": 332.55, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = run(&mut s, "solid.chamfer", json!({"edges": [edge], "body": "P", "distance": 2.0995, "angle": 30}));
+        let off = before - volume(&mut s);
+        assert!(off > 50.0 && off < 500.0, "turned {turn}: {off} off of {before}: {made}");
+    }
+}
+
+/// #46379: a shaft of radius 17.192, 22.548 high, with a flat leaning 5.45 degrees. One long edge of the
+/// flat is chamfered 0.1439, then the other 0.4797 at 88 degrees. The chamfer's second side is over ten
+/// times the distance at one end, and the most a strip may hold, worked out from the distance alone, was
+/// 21.3 mm³: the right chamfer was thrown away for one with a single setting, which takes 37.04.
+///
+/// Worked out without the kernel, from sections square to the edge, both sizes in the faces' tangent
+/// planes, the distance on the shaft: 22.6 mm³.
+#[test]
+fn a_steep_chamfer_by_an_angle_on_a_shafts_leaning_flat_has_its_size() {
+    let mut s = Session::default();
+    let edge = |side: f64| json!([-1.201_19, side * 17.149_985, 10.1466]);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 17.192, "height": 22.548, "operation": "new", "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-1.201_19, 0, 10.1466], "axis": [0.995_484_76, 0, -0.094_923_21], "radius": 515.76, "height": 515.76, "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [edge(-1.0)], "body": "P", "distance": 0.1439}));
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [edge(1.0)], "body": "P", "distance": 0.4797, "angle": 88}));
+    let off = before - volume(&mut s);
+    assert!((off / 22.6 - 1.0).abs() < 0.03, "{off} off of {before}: {made}");
+}
+
+/// The same with two distances, 2.0995 and 1.2122, on two cones 40 high turned by 155 degrees: 41.8 mm³ of
+/// 9,562 and 40.4 of 6,753 were left, in 0.79.0 too.
+///
+/// By hand: a section of the strip is at most the two distances' triangle with a right angle between them,
+/// `2.0995 x 1.2122 / 2 = 1.27` mm², and what the cone's face bulges past it, well under as much again. The
+/// edges are under 42 mm long, so less than 110 mm³ can belong to the strip. On the second cone the size
+/// may be refused instead, as it is unturned.
+#[test]
+fn a_chamfer_by_two_distances_on_a_cones_flat_keeps_the_cone() {
+    for (feet, base, axis, edge, may_refuse) in [
+        (
+            [11.085, 8.617],
+            [-4.578_987_329_846_273, 2.135_216_858_502_026, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.086_353_096_505_134, -5.386_353_300_856_213, 22.186_962_007_187_482],
+            false,
+        ),
+        (
+            [12.0, 4.0],
+            [-3.564_106_081_577_463, 1.661_969_960_316_375_3, 22.186_962_007_187_482],
+            [-0.906_307_787_036_649_9, 0.422_618_261_740_699_5, -0.0],
+            [-6.294_103_515_242_588, -4.192_528_429_151_819, 22.186_962_007_187_482],
+            true,
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": feet[0], "top_radius": feet[1], "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 330, "height": 330, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "body": "P", "distance": 2.0995, "distance2": 1.2122}));
+        let off = before - volume(&mut s);
+        match made {
+            Ok(made) => assert!(off > 30.0 && off < 110.0, "{feet:?}: {off} off of {before}: {made}"),
+            Err(e) => assert!(may_refuse && off == 0.0, "{feet:?}: {off} off of {before}: {e}"),
+        }
+    }
+}
+
+/// #43332: on a tapered shaft with a flat, a chamfer along one of the flat's edges left only the strip,
+/// 2.7 mm³ of part 1 and 27.7 of part 2. The volumes that are right are the issue's, worked out by hand.
+/// A result within 1.5 % of them passes: this holds that the shaft stays, not the chamfer's exact size.
+/// A refusal passes too.
+#[test]
+fn a_chamfer_on_a_tapered_shafts_flat_never_keeps_only_the_strip() {
+    for (cone, flat, edge, sizes, right) in [
+        ([8.34, 5.171, 12.19], 94.397_988, [4.945_53, -4.602_012, 6.095], [0.79, 0.7], 1579.494),
+        ([9.84, 5.707, 35.41], 93.977_664, [-5.933_249, -5.022_336, 17.705], [1.4, 1.4], 5962.701),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": cone[0], "top_radius": cone[1], "height": cone[2], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.box", json!({"corner": [-99, -99, -9], "length": 198, "width": flat, "height": cone[2] + 20.0, "operation": "cut"}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": sizes[0], "distance2": sizes[1]}));
+        let left = volume(&mut s);
+        match made {
+            Ok(made) => assert!((left / right - 1.0).abs() < 0.015, "{sizes:?}: {left} left of {before}: {made}"),
+            Err(e) => assert_eq!(left, before, "{sizes:?}: {e}"),
+        }
+    }
+}
+
+/// #43460: exact CLI command sequence for a boss's foot beside a slot whose fillet is wider than
+/// the flat strip. Previously added `12.6411 mm³` (carry-on ridge) when the boss's circle seam lay
+/// just beside the foot, versus `10.0040 mm³` with the seam at 270°. Both now add `10.004048 mm³`.
+#[test]
+fn boss_foot_beside_slot_keeps_exact_volume_with_seam_near_foot() {
+    let want_added = 10.004_048;
+    for (label, x_dir, y_dir) in [
+        ("seam near foot", [0.999_995_672_895_338_4, -0.002_941_800_570_947_003_7, 0.0], [0.002_941_800_570_947_003_7, 0.999_995_672_895_338_4, 0.0]),
+        ("seam at 270 deg", [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-19.821, -12.513, 0], "length": 38.965_877_911_211_18, "width": 12.513, "height": 14.443, "operation": "new", "body_name": "P"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [3.956_877_911_211_176_3, -3.253, -1], "length": 11.188, "width": 8, "height": 16.443, "operation": "cut", "targets": ["P"]}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.024, 0.0], "x_dir": x_dir, "y_dir": y_dir}, "name": "KB"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.359}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "KB", "distance": 14.443, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["B"], "operation": "join"}));
+        let before = volume(&mut s);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[2.358_877_911_211_176, 0.0, 7.2215]], "body": "P", "radius": 4.154}));
+        assert!(reply["warning"].is_null(), "{label}: {reply}");
+        let added = volume(&mut s) - before;
+        assert!((added - want_added).abs() < 1e-4, "{label}: added {added:.6} != {want_added:.6}");
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+    }
 }

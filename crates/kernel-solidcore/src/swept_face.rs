@@ -194,7 +194,8 @@ pub(crate) fn past_a_neighbour(body: &Body, faces: &[usize], along: f64) -> Resu
 /// goes is gone after the move, and what the kernel makes of its leftovers can be no solid. The
 /// faces round such a wall are carried on to meet without it, and new corners are allowed on the
 /// face's own plane only, so that nothing changes outside the space the face sweeps. `None` where
-/// there is no such wall or it cannot be taken out so.
+/// there is no such wall or it cannot be taken out so, and where that moved the face on a wall's
+/// other side ([`moves_with`]).
 ///
 /// # Errors
 /// A stop.
@@ -239,8 +240,32 @@ pub(crate) fn without_walls_taken_in(body: &Body, face: usize, along: f64) -> Re
             || before.contains(&bits(p))
             || record.vertices.iter().any(|v| (Vec3::from(v.point) - Vec3::from(p)).length() <= tol)
     };
-    let same = healed.shell_count() == body.shell_count() && healed.record().vertices.iter().all(|v| kept(v.point));
+    let same = healed.shell_count() == body.shell_count()
+        && healed.record().vertices.iter().all(|v| kept(v.point))
+        && !moves_with(body, (face, &plane), along, &taken, &healed);
     Ok(same.then_some(healed))
+}
+
+/// Whether a flat face that looks the same way as `face` (on `plane`) from the other side of one of
+/// the `walls`, or `face` itself, lies elsewhere in `healed`, `body` with those walls taken out. A
+/// wall between two such faces goes by levelling them, so the other one then moves along with `face`:
+/// a rib on the side of a block came down to the block's underside, and was gone when that went up
+/// to the rib's top. Right only where `face` moves by `along` to where the other one was.
+fn moves_with(body: &Body, (face, plane): (usize, &Plane), along: f64, walls: &[usize], healed: &Body) -> bool {
+    let tol = 10.0 * body.tolerance().max(healed.tolerance());
+    let stays = |f: usize, was: &Plane| {
+        let now = pieces(healed, f);
+        let there = |g: usize| healed.planar_face(g).is_some_and(|p| was.matches_oriented_face(p.origin, p.normal(), SAME_WAY, tol));
+        !now.is_empty() && now.into_iter().all(there)
+    };
+    let beside: BTreeSet<usize> = body.record().edges.iter().map(faces_of).filter(|f| f.iter().any(|f| walls.contains(f))).flatten().collect();
+    let moved = beside.into_iter().filter(|f| *f != face && !walls.contains(f)).any(|f| {
+        // (at any height)
+        let same_way = |p: &Plane| plane.matches_oriented_face(p.origin, p.normal(), SAME_WAY, f64::INFINITY);
+        let Some(other) = body.planar_face(f).filter(same_way) else { return false };
+        (plane.height(other.origin) - along).abs() > tol && !stays(f, &other)
+    });
+    moved || !stays(face, plane)
 }
 
 /// Whether each new corner of the flat face `face` lies on the faces it may lie on (#42523). `healed`
