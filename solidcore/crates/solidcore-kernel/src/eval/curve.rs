@@ -154,6 +154,16 @@ impl CurveEval {
         }
     }
 
+    /// The angle in `[0, PI/2]` between the lines this curve at `t` and `other` at `at` run
+    /// along there, whichever way each runs. `None` where either has no derivative
+    /// ([`Self::derivs`]) or one of no length.
+    pub fn line_angle(&self, t: f64, other: &Self, at: f64) -> Option<f64> {
+        let ((_, a), (_, b)) = self.derivs(t).zip(other.derivs(at))?;
+        let lengths = a.length() * b.length();
+        (lengths > 0.0 && lengths.is_finite())
+            .then(|| det::atan2(a.cross(b).length(), a.dot(b).abs()))
+    }
+
     /// Position and derivative in the original record parameter, including a
     /// traced intersection whose parameter is set by its leader's normal plane.
     pub fn parameter_derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {

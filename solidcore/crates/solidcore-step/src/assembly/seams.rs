@@ -217,9 +217,7 @@ impl<'a> SeamLine<'a> {
 
     /// Whether the curve runs along the line at `t`, `across` along the line.
     fn along(&self, c: &CurveEval, t: f64, across: f64) -> bool {
-        let Some(((_, a), (_, b))) = c.derivs(t).zip(self.line.derivs(across)) else { return false };
-        let lengths = a.len() * b.len();
-        lengths > 0.0 && a.cross(b).len() <= det::sin(Self::ALONG) * lengths
+        c.line_angle(t, &self.line, across).is_some_and(|angle| angle <= Self::ALONG)
     }
 }
 

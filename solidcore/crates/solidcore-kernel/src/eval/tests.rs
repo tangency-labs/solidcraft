@@ -3549,3 +3549,29 @@ fn a_spline_circles_centre_is_never_ruled_out_within_reach() {
         "{circles}, {short}, {left_out}"
     );
 }
+
+/// Two curves' lines at a point make the same angle whichever way each curve runs. A tenth of a
+/// degree is told from half a degree, and a curve with no direction there has no angle.
+#[test]
+fn the_angle_between_two_curves_lines_does_not_depend_on_which_way_they_run() {
+    let line = |to: [f64; 3]| CurveEval::Line {
+        start: Vec3::default(),
+        end: Vec3::from(to),
+    };
+    let along = line([4.0, 0.0, 0.0]);
+    for degrees in [0.0_f64, 0.1, 0.5, 30.0, 90.0] {
+        let angle = degrees.to_radians();
+        let (s, c) = det::sin_cos(angle);
+        for way in [1.0, -1.0] {
+            let other = line([way * 0.01 * c, way * 0.01 * s, 0.0]);
+            let got = along.line_angle(0.25, &other, 0.75).unwrap();
+            assert!(
+                (got - angle).abs() < 1e-14,
+                "{degrees} degrees, {way}: {got}"
+            );
+            assert!((other.line_angle(0.75, &along, 0.25).unwrap() - angle).abs() < 1e-14);
+        }
+    }
+    assert!(along.line_angle(0.5, &line([0.0; 3]), 0.5).is_none());
+    assert!(along.line_angle(f64::NAN, &along, 0.5).is_none());
+}
