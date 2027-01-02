@@ -885,12 +885,11 @@ impl ModelBody {
     /// of this geometry share it; a geometry edit makes a new body, which is measured anew. The
     /// last [`FACES_KEPT`] are kept. A measurement that was stopped can be tried again.
     pub fn faces_at(&self, tol: f64) -> kernel::Result<Arc<[kernel::FaceInfo]>> {
-        let key = tol.to_bits();
-        let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
-        let known = self.faces.lock().ok().and_then(|list| list.iter().find(|(k, body, _)| same(k, body)).map(|(_, _, found)| found.clone()));
-        if let Some(found) = known {
+        if let Some(found) = self.faces_at_ready(tol) {
             return found;
         }
+        let key = tol.to_bits();
+        let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
         #[cfg(test)]
         cost_tests::count(|c| c.faces_at += 1);
         let found: kernel::Result<Arc<[kernel::FaceInfo]>> = self.body.faces(tol).map(Arc::from);
@@ -903,6 +902,14 @@ impl ModelBody {
             list.truncate(FACES_KEPT);
         }
         found
+    }
+
+    /// [`ModelBody::faces_at`] when it is worked out already, else `None`. It measures nothing, so
+    /// the window can ask while it draws.
+    pub fn faces_at_ready(&self, tol: f64) -> Option<kernel::Result<Arc<[kernel::FaceInfo]>>> {
+        let key = tol.to_bits();
+        let list = self.faces.lock().ok()?;
+        list.iter().find(|(k, body, _)| *k == key && body.same(&self.body)).map(|(_, _, found)| found.clone())
     }
 
     /// The body's edges as `model.edges` lists them, at chord tolerance `tol`, worked out once
@@ -5908,6 +5915,11 @@ pub struct FeatureResult {
     /// certified preview or OK run may still build the feature (#29568).
     #[serde(skip)]
     pub unretried: bool,
+    /// A fast-preview refusal that no later run changes, but that left out the search for a size it
+    /// can name ([`kernel::rigor::SizesLeft`]): the preview at rest ([`Model::set_preview_at_rest`])
+    /// and OK search.
+    #[serde(skip)]
+    pub size_unsearched: bool,
     /// Its whole state was charged to the shared cache when it was built (a full walk's row, or a
     /// resumed pass's checkpoint): a full walk that reuses it continues the charges from it, and
     /// one that reuses any other row does not (#34422 review).
@@ -8017,6 +8029,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         pattern_names_in_order,
         pattern_names_by_place,
         names_by_pick,
+        pieces_by_face: _, // Only of an Unstitch.
         inactive_pattern_pieces: _,
         made_component,
         link_faces,
@@ -8923,6 +8936,9 @@ fn chain_fingerprint(
     // An Unstitch without picked faces orders its pieces by the pieces themselves, not by how the
     // kernel stored the faces (#42831), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && orders_unstitched_pieces(f) { fp ^ unstitch_order_salt() } else { fp };
+    // One that names its pieces by their faces (#46046) is built again after a version that counts them
+    // saved it: what that version made can have other names.
+    let fp = if f.pieces_by_face.is_empty() { fp } else { fp ^ piece_faces_salt() };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
@@ -8934,6 +8950,13 @@ fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
 /// Whether `f` is an Unstitch without picked faces: the only one whose pieces are put in order.
 fn orders_unstitched_pieces(f: &Feature) -> bool {
     matches!(&f.kind, FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// The salt an Unstitch with `Feature::pieces_by_face` adds to its fingerprint.
+fn piece_faces_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "unstitch-pieces-by-face-46046".hash(&mut h);
+    h.finish()
 }
 
 /// The salt an Unstitch without picked faces adds to its fingerprint (a saved model's old
@@ -14606,6 +14629,9 @@ enum PreviewRigor {
     /// Live preview's certified pass after a `FastOnly` unretried refusal (#29568): runs
     /// straight at `Rigor::Certified` without repeating the failed fast pass.
     CertifiedDirect,
+    /// Live preview's pass at rest after a `FastOnly` refusal that is final but for the size it can
+    /// name (#36093): runs as `Off` does, so that it says what OK says.
+    AtRest,
 }
 
 impl Model {
@@ -14647,6 +14673,18 @@ impl Model {
     /// Whether this model is configured for a live preview's certified pass (#29568).
     pub fn is_preview_certified(&self) -> bool {
         self.preview == PreviewRigor::CertifiedDirect
+    }
+
+    /// Evaluate a live preview as OK evaluates it, the search for a size a refusal can name included:
+    /// the pass once the inputs stand still, after a first pass that left that search out
+    /// ([`FeatureResult::size_unsearched`]).
+    pub fn set_preview_at_rest(&mut self, on: bool) {
+        self.preview = if on { PreviewRigor::AtRest } else { PreviewRigor::Off };
+    }
+
+    /// Whether this model is configured for a live preview's second pass, certified or at rest.
+    pub fn is_preview_second_pass(&self) -> bool {
+        matches!(self.preview, PreviewRigor::CertifiedDirect | PreviewRigor::AtRest)
     }
 
     /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
@@ -15990,7 +16028,7 @@ impl Model {
                         // (`an_evaluation_cancelled_while_opening_keeps_no_tail`).
                         && (!self.cut_short || !old.skipped || f.suppressed || rolled_back)
                         && posed
-                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                        && !((old.unretried || old.size_unsearched) && self.preview != PreviewRigor::FastOnly)
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -16101,6 +16139,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        size_unsearched: false,
                         charged: false,
                     });
                     continue;
@@ -16137,6 +16176,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        size_unsearched: false,
                         charged: false,
                     });
                     continue;
@@ -16310,6 +16350,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: c.unchecked,
                         unretried: false,
+                        size_unsearched: false,
                         charged: charged_here,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
@@ -16454,6 +16495,7 @@ impl Model {
                             state: state.clone(),
                             unchecked: None,
                             unretried: false,
+                            size_unsearched: false,
                             charged: charged_here,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
@@ -16642,6 +16684,7 @@ impl Model {
                 // A fast run's refusal a preview did not run again certified, or one worded without
                 // the tries it leaves to a later run (`surface::Wording`): not cached.
                 let mut unretried = false;
+                let mut size_unsearched = false;
                 let mut tries_cut = cached.as_ref().is_some_and(|c| c.tries_cut);
                 // A live preview recorded for an `each_feature` evaluation
                 // to take and only check ([`UncheckedBuild`]), and what its steps left.
@@ -16674,7 +16717,7 @@ impl Model {
                         // A fast preview shows the fast run's refusal ([`Model::set_preview`]);
                         // a certified preview skips the failed fast pass ([`Model::set_preview_certified`]).
                         let (retry, start_at) = match (first, self.preview) {
-                            (kernel::rigor::Rigor::Fast, PreviewRigor::Off) => (Some(warning.clone()), first),
+                            (kernel::rigor::Rigor::Fast, PreviewRigor::Off | PreviewRigor::AtRest) => (Some(warning.clone()), first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::FastOnly) => (None, first),
                             (kernel::rigor::Rigor::Fast, PreviewRigor::CertifiedDirect) => (None, kernel::rigor::Rigor::Certified),
                             (rigor, _) => (None, rigor),
@@ -16694,6 +16737,7 @@ impl Model {
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some() || at != feature_rigor(doc, f));
                             let wording = surface::Wording::left_to_a_later_run(self.preview == PreviewRigor::FastOnly);
+                            let sizes = kernel::rigor::SizesLeft::to_a_later_run(self.preview == PreviewRigor::FastOnly);
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
                             // The kernel stopped the run before it answered (`Stopped`: cancelled,
@@ -16842,8 +16886,9 @@ impl Model {
                             let settled = settled && !retried.worded_by_rigor();
                             drop(retried);
                             let left_out = r.is_err() && wording.left_out();
+                            let size_left = r.is_err() && sizes.left_out();
                             tries_cut |= r.is_err() && wording.cut_short();
-                            drop(wording);
+                            drop((wording, sizes));
                             let again = r.is_err()
                                 && !settled
                                 && at == kernel::rigor::Rigor::Fast
@@ -16875,6 +16920,7 @@ impl Model {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
                                     unretried = (unretried && !settled) || left_out;
+                                    size_unsearched = size_left && !unretried;
                                     // A certified run that fails without listing faces says less
                                     // than the fast run's refusal that listed them (a facts query
                                     // the proofs can't finish, C30): that refusal is the result.
@@ -17061,6 +17107,7 @@ impl Model {
                     }
                     Err(e) => Some(e.to_string().trim_start_matches("the operation failed: ").to_string()),
                 };
+                let error = error.map(|said| crate::piece_faces::why_gone(doc, f, &out, &said).unwrap_or(said));
                 if error.is_some()
                     && let Some(input_warning) = split_input_warning
                 {
@@ -17087,7 +17134,7 @@ impl Model {
                     && !watched.cancelled()
                     && !cut_short
                     && !internal
-                    && !(unretried && error.is_some())
+                    && !((unretried || size_unsearched) && error.is_some())
                     && (!replayed || self.kept.0.is_some())
                 {
                     let whole = CachedEval {
@@ -17143,6 +17190,7 @@ impl Model {
                 }
                 component_keys.insert(f.id, key.reached);
                 let unretried = unretried && error.is_some();
+                let size_unsearched = size_unsearched && error.is_some();
                 let tries_cut = tries_cut && error.is_some();
                 out.push(FeatureResult {
                     id: f.id,
@@ -17168,6 +17216,7 @@ impl Model {
                     state: state.clone(),
                     unchecked,
                     unretried,
+                    size_unsearched,
                     charged: charged_row,
                 });
             }
@@ -20140,26 +20189,56 @@ fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth:
     }
 }
 
-/// The start and end of the note [`note_cut_cavity`] gives; what the cut took stands between them.
-const CAVITY_NOTE_START: &str = "the cut leaves a closed cavity inside `";
-const CAVITY_NOTE_BODY_END: &str = "` that opens on no face";
-const CAVITY_NOTE_END: &str = " (extend the tool through the face to open it)";
+/// The start and end of a note of a closed cavity; what the cut took stands between them.
+struct CavityNote {
+    start: &'static str,
+    end: &'static str,
+}
 
-fn cavity_note_start(body: &str) -> String {
-    format!("{CAVITY_NOTE_START}{body}{CAVITY_NOTE_BODY_END}")
+/// The note [`note_cut_cavity`] gives.
+const CUT_CAVITY: CavityNote = CavityNote { start: "the cut leaves a closed cavity inside `", end: " (extend the tool through the face to open it)" };
+/// The note of a Deboss with no face picked whose sketch lies inside the material: the cut, sunk
+/// from the sketch's plane, reaches no face.
+const DEBOSS_CAVITY: CavityNote = CavityNote {
+    start: "the deboss leaves a closed cavity inside `",
+    end: ": its sketch lies inside the material (draw the sketch on the face, or pick a Target Face to sink it from)",
+};
+/// Every note of a closed cavity: [`Model::settle_cavity_notes`] takes each back alike.
+const CAVITY_NOTES: [CavityNote; 2] = [CUT_CAVITY, DEBOSS_CAVITY];
+const CAVITY_NOTE_BODY_END: &str = "` that opens on no face";
+
+impl CavityNote {
+    /// The note's words up to what the cut took, for `body`.
+    fn start_on(&self, body: &str) -> String {
+        format!("{}{body}{CAVITY_NOTE_BODY_END}", self.start)
+    }
+
+    /// The whole note for `body`; `taken` is what the cut took ([`taken_note`]).
+    fn on(&self, body: &str, taken: &str) -> String {
+        format!("{}{taken}{}", self.start_on(body), self.end)
+    }
+}
+
+/// Whether `warning` has a closed cavity note, on `body` when one is given.
+fn has_cavity_note(warning: &str, body: Option<&str>) -> bool {
+    CAVITY_NOTES.iter().any(|n| body.map_or_else(|| warning.contains(n.start), |b| warning.contains(&n.start_on(b))))
 }
 
 /// The bodies `warning` has a closed cavity note on.
 fn cavity_note_bodies(warning: &str) -> Vec<&str> {
-    warning.split(CAVITY_NOTE_START).skip(1).filter_map(|note| note.split_once(CAVITY_NOTE_BODY_END)).map(|(body, _)| body).collect()
+    let bodies = |n: &CavityNote| warning.split(n.start).skip(1).filter_map(|note| note.split_once(CAVITY_NOTE_BODY_END)).map(|(body, _)| body);
+    CAVITY_NOTES.iter().flat_map(bodies).collect()
 }
 
 /// `warning` without the closed cavity note on `body`.
 fn without_cavity_note(warning: &str, body: &str) -> Option<String> {
-    let start = cavity_note_start(body);
-    let found = warning.match_indices(&start).map(|(i, _)| i).find(|&i| i == 0 || warning.get(..i).is_some_and(|before| before.ends_with("; ")));
-    let Some((before, note)) = found.and_then(|i| warning.split_at_checked(i)) else { return Some(warning.to_string()) };
-    let Some((_, after)) = note.split_once(CAVITY_NOTE_END) else { return Some(warning.to_string()) };
+    let found = CAVITY_NOTES.iter().find_map(|n| {
+        let start = n.start_on(body);
+        let at = warning.match_indices(&start).map(|(i, _)| i).find(|&i| i == 0 || warning.get(..i).is_some_and(|before| before.ends_with("; ")))?;
+        let (before, note) = warning.split_at_checked(at)?;
+        note.split_once(n.end).map(|(_, after)| (before, after))
+    });
+    let Some((before, after)) = found else { return Some(warning.to_string()) };
     let kept = match before.strip_suffix("; ") {
         Some(before) => format!("{before}{after}"),
         None => after.strip_prefix("; ").unwrap_or(after).to_string(),
@@ -20218,7 +20297,7 @@ impl Model {
             }
         }
         let noted =
-            |r: &FeatureResult| r.error.is_none() && !(r.skipped || r.stale) && r.warning.as_deref().is_some_and(|w| w.contains(CAVITY_NOTE_START));
+            |r: &FeatureResult| r.error.is_none() && !(r.skipped || r.stale) && r.warning.as_deref().is_some_and(|w| has_cavity_note(w, None));
         // Nothing is known of the model as it is now while its last state is only stood in for.
         if !self.results.iter().any(noted) || self.results.iter().rev().find(|r| !r.skipped).is_none_or(|r| r.unkept || r.stale) {
             return;
@@ -20237,7 +20316,7 @@ impl Model {
                 cuts.push((i, was, r));
             }
         }
-        let on = |r: &FeatureResult, b: &ModelBody| r.warning.as_deref().is_some_and(|w| w.contains(&cavity_note_start(&b.name)));
+        let on = |r: &FeatureResult, b: &ModelBody| r.warning.as_deref().is_some_and(|w| has_cavity_note(w, Some(&b.name)));
         // Both worked out only for a cut whose body was changed since.
         let closed: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
         let told: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
@@ -20304,14 +20383,20 @@ impl Model {
 /// cuts with a tool body lying wholly inside its target is such a cut too.
 fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
     for (was, now) in sealed_by_cut(doc, before, after, f) {
-        // The exact volumes before and after: what the cut took, the cavity when it took nothing else.
-        let removed = match (kernel::measure_mass(&was.body), kernel::measure_mass(&now.body)) {
-            (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume > b.volume => {
-                format!(", taking {} mm³", show_mm(((a.volume - b.volume) * 100.0).round() / 100.0))
-            }
-            _ => String::new(),
-        };
-        append_warning(warning, format!("{}{removed}{CAVITY_NOTE_END}", cavity_note_start(&now.name)));
+        let removed = taken_note(&was.body, &now.body);
+        append_warning(warning, CUT_CAVITY.on(&now.name, &removed));
+    }
+}
+
+/// What a cut that left `now` of `was` took, for a note of the cavity it left: the exact volumes
+/// before and after, the cavity's own when the cut took nothing else. Empty where they cannot be
+/// measured, and where the figure would round to 0.
+fn taken_note(was: &Body, now: &Body) -> String {
+    match (kernel::measure_mass(was), kernel::measure_mass(now)) {
+        (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume - b.volume >= 0.005 => {
+            format!(", taking {} mm³", show_mm(((a.volume - b.volume) * 100.0).round() / 100.0))
+        }
+        _ => String::new(),
     }
 }
 
@@ -20358,11 +20443,15 @@ fn sealed_by_cut<'a>(doc: &Document, before: &'a ModelState, after: &'a ModelSta
     let after_by_name = after.bodies_by_name();
     let sealed = |was: &'a ModelBody| {
         let now = after_by_name.get(was.name.as_str()).copied()?;
-        // Only a body with more shells can have gained a void, and it is the cheap test.
-        let more = now.body.shell_count() > was.body.shell_count() && !now.body.same_shape(&was.body) && voids(&now.body) > voids(&was.body);
-        more.then_some((was, now))
+        gained_void(&was.body, &now.body).then_some((was, now))
     };
     before.bodies.iter().filter_map(sealed).collect()
+}
+
+/// Whether `now`, what a cut left of `was`, has more closed voids than it had.
+fn gained_void(was: &Body, now: &Body) -> bool {
+    // Only a body with more shells can have gained a void, and it is the cheap test.
+    now.shell_count() > was.shell_count() && !now.same_shape(was) && voids(now) > voids(was)
 }
 
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.
@@ -24872,6 +24961,8 @@ fn with_failing_edge_hint(
         _ => return DocError::Kernel(failed),
     };
     let deadline = now() + FAILING_PICK_BUDGET;
+    // The probes' refusals are thrown away, so they search for no size to name.
+    let _unsaid = kernel::rigor::SizesLeft::to_a_later_run(true);
     let found = bisect_failing_pick(
         picked_edges.len(),
         FAILING_PICK_MAX_PROBES,
@@ -45500,6 +45591,8 @@ fn eval_feature_on_any(
                     &sides,
                 )
             };
+            // Its refusal is thrown away, so it searches for no size to name.
+            let _unsaid = kernel::rigor::SizesLeft::to_a_later_run(true);
             let made = kernel::held_kernel::instead(attempt, Result::is_ok);
             made.ok().map(|()| (again_st, again_warning))
         };

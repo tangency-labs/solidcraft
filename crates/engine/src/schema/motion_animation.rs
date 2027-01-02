@@ -657,9 +657,10 @@ pub struct AnimationExported {
     pub bytes: usize,
     /// What drew the frames: `cpu` for the CPU rasterizer.
     pub renderer: &'static str,
-    /// What frames drawn by the CPU rasterizer lack. Absent otherwise.
+    /// What frames drawn by the CPU rasterizer lack, and that an exploded view moves no part
+    /// that is shown. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<&'static str>,
+    pub warning: Option<String>,
     #[serde(flatten)]
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped the motion, or `null`.

@@ -56,6 +56,7 @@ pub use pick::moved_past;
 pub use pick::nearest_drawn_point;
 pub use pick::nearest_on_screen_segment;
 pub use raster::Canvas;
+pub use raster::Light;
 pub use raster::MeshVisibility;
 pub use raster::mesh_visibility;
 pub use raster::render;
