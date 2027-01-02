@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct keeps two unevenly turning bands one sphere or torus where their circles are on one ball or go on smoothly from the face beside them (#38776)
