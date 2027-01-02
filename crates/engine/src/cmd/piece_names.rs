@@ -30,6 +30,7 @@ use crate::Session;
 /// saved. The record is no unsaved change and no undo step. The faces of rounds get their names of
 /// today after that ([`super::round_names`]).
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    super::mesh_parts::settle(s);
     super::cap_names::settle(s);
     settle_pieces(s, saved)
 }
@@ -227,7 +228,7 @@ pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
 
 /// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
 /// model it has, which is whole, and returns `false`.
-fn evaluate_afresh(s: &mut Session) -> bool {
+pub(super) fn evaluate_afresh(s: &mut Session) -> bool {
     let mut model = solidcraft_doc::Model::new();
     model.set_validation(s.validation());
     // A linked file that can't be read now keeps the shape it has.
@@ -545,7 +546,7 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     // The rounds' first: the caps' are taken for a step that differs from its settled one in them alone.
     let mut taken = super::round_names::take(doc, from);
-    taken |= super::cap_names::take(doc, from);
+    taken |= super::mesh_parts::take(doc, from) | super::cap_names::take(doc, from);
     for f in &from.features {
         // Dropped as they are not those of the saved names ([`drop_unfit_pieces`]).
         if matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })

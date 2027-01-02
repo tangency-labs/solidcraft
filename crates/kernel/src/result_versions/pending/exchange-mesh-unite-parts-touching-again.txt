@@ -1,0 +1,1 @@
+exchange: Convert Mesh unites overlapping parts of a mesh again where two of the parts meet along an edge alone; in a design from before the parts are united too where every face it uses is found on the united solid by the number it saved, and else keep the body they had (#33613)

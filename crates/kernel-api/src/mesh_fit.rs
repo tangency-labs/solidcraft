@@ -43,9 +43,34 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation the kernel certified.
     pub kind: ReconstructionKind,
+    /// The numbers of each face of `body`, by which applications name it. A face's number is its
+    /// place in `body` in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were
+    /// joined into one face or parts of the mesh were united: there the faces have the numbers of
+    /// the mesh's facets without either. A face made of several facets has all their numbers,
+    /// pieces of one facet share its number, and the number of a facet that is gone is on no face.
+    /// A curved face fitted to a united part has a number past the facets'.
+    pub face_numbers: Vec<Vec<u32>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
+    /// For a mesh whose parts were united, what SolidCraft 0.72.0 numbered its faces by.
+    pub united: Option<UnitedPlaces>,
+}
+
+/// The numbers SolidCraft 0.72.0 gave the faces of a mesh whose parts are united: their places in
+/// the solid it made, with both sides of every fold, or the numbers of the mesh's facets where it
+/// did not unite the parts. Designs it saved name the faces by them.
+#[derive(Clone, Debug)]
+pub struct UnitedPlaces {
+    /// The representation of that solid.
+    pub kind: ReconstructionKind,
+    /// 0.72.0 left the parts as shells of their own, their shared volume counted for each.
+    pub apart: bool,
+    /// The numbers of each face of [`MeshReconstruction::body`], in ascending order; none for a
+    /// face that solid had not.
+    pub places: Vec<Vec<u32>>,
 }
 
 /// A source mesh as it is handed to a kernel: its corners (mm), and its triangles over them.

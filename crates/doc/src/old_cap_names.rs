@@ -85,12 +85,12 @@ impl Document {
 
     /// Whether an open has names an older build gave to settle: of the pieces joins split bodies
     /// into, of the caps of two-sided extrudes, of the faces of rounds, or of active unstitched
-    /// pieces.
+    /// pieces, or whether a converted mesh's parts can be united.
     pub fn has_names_to_settle(&self) -> bool {
         self.pieces_named_before
             || self.rounds_named_before
             || self.has_active_unsettled_unstitch()
-            || self.features.iter().any(|f| !f.old_cap_names.is_empty())
+            || self.features.iter().any(|f| !f.old_cap_names.is_empty() || crate::mesh_parts::is_unsettled(f))
     }
 }
 

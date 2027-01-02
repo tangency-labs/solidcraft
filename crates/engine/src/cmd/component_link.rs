@@ -16770,7 +16770,8 @@ mod tests {
                     repair: false,
                     keep_mesh: false,
                     named_by_inputs: false,
-                    parts_apart: false,
+                    united_faces: None,
+                    parts_unsettled: false,
                 },
                 None,
             )

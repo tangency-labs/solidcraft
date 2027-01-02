@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, VecDeque};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{Vec2, Vec3};
 use solidcore_kernel::prism::profile::{Loop2, Region2, Seg2};
-use solidcore_kernel::{Brep, Result, SolidError};
+use solidcore_kernel::{Brep, FaceId, Result, SolidError};
 
+use self::faceted::Folds;
 use self::geometry::{
     MeshPlane, PlanarVector, circle, corners, distance_to_segment, nest_regions, normalize,
     polygon, ring_at_sharpest_corner, segment_length,
@@ -111,10 +112,39 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// Whether analytic reconstruction was certified or the source facets were retained.
     pub kind: ReconstructionKind,
+    /// The faces with their numbers, where those are not their places in the body's record (`None`):
+    /// where the sides of a fold were joined into one face, or parts of the mesh were united. The
+    /// numbers are those of the mesh's facets without either, in [`FACE_ORDER_VERSION`]'s order. A
+    /// face may have several, and pieces of one facet share its number; a facet that is gone has
+    /// no face.
+    pub face_numbers: Option<Vec<(FaceId, u32)>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`: they share material and
     /// could not be united, or were too many triangles to tell. Its volume may count the shared
     /// material twice.
     pub overlapping: bool,
+    /// For a mesh whose parts were united, the solid whose faces' places in its record name the
+    /// faces in designs SolidCraft 0.72.0 saved.
+    pub united: Option<PlacesIn>,
+}
+
+/// The solid 0.72.0 made of a mesh whose parts are united now. It named the faces of united parts
+/// by their places in the solid, kept both sides of a fold, and did not unite parts that meet
+/// along an edge alone.
+#[derive(Debug)]
+pub enum PlacesIn {
+    /// The solid itself.
+    Body,
+    /// The mesh's facets, whose places are [`MeshReconstruction::face_numbers`].
+    Facets,
+    /// The united parts with both sides of every fold.
+    Unfolded {
+        /// That solid.
+        body: Box<Brep>,
+        /// Its faces, each with the face of [`MeshReconstruction::body`] it is or is part of.
+        faces: Vec<(FaceId, FaceId)>,
+    },
 }
 
 /// Why [`reconstruct_with_diagnostics`] gave no solid: a kernel failure, or the faceted
@@ -263,43 +293,29 @@ pub fn convert(
         return Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
+            face_numbers: None,
+            numbered: ReconstructionKind::Analytic,
             overlapping: false,
+            united: None,
         });
     }
     // The fitted solids above hold the source's volume or are unions; only the source's own
     // facets keep parts that run through each other apart.
     let overlapping = match overlap::resolve(k, &mesh, tolerance, overlaps)? {
-        overlap::Shells::United(body, kind) => {
-            return Ok(MeshReconstruction {
-                body: *body,
-                kind,
-                overlapping: false,
-            });
-        }
+        overlap::Shells::United(made) => return Ok(*made),
         overlap::Shells::Apart => false,
         overlap::Shells::Overlapping => true,
     };
-    Ok(MeshReconstruction {
-        body: faceted::build(k, &mesh)?,
-        kind: ReconstructionKind::Faceted,
-        overlapping,
-    })
-}
-
-/// One solid of a mesh of several, fitted as a mesh of its own: analytic, or its own facets.
-fn fit(
-    k: &mut Kernel,
-    mesh: &TriMesh,
-    tolerance: f64,
-) -> std::result::Result<MeshReconstruction, ReconstructionError> {
-    let (body, kind) = match analytic(k, mesh, tolerance)? {
-        Some(body) => (body, ReconstructionKind::Analytic),
-        None => (faceted::build(k, mesh)?, ReconstructionKind::Faceted),
+    // Parts kept apart are kept as they were, with both sides of a fold.
+    let folds = if overlapping && overlaps == Overlaps::Keep {
+        Folds::Apart
+    } else {
+        Folds::Joined
     };
+    let (made, _) = faceted::build_traced(k, &mesh, folds)?;
     Ok(MeshReconstruction {
-        body,
-        kind,
-        overlapping: false,
+        overlapping,
+        ..made
     })
 }
 

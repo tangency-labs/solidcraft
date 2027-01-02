@@ -245,6 +245,7 @@ use serde_json::Value;
 mod stream;
 pub(crate) use stream::{deserialize_features, serialize_features, validate_columns_list, validate_profile_selection, validate_rules_list};
 
+use crate::document::UnitedFaces;
 use crate::{DocError, Document, Result};
 
 pub use solidcraft_format::{Alias, Newer};
@@ -704,7 +705,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         mark_unstitch_names(&mut d, header.version, header.applied.as_deref());
         tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
         d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
-        keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        mark_united_faces(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         keep_blended_toes(&mut d, header.version, header.applied.as_deref());
         keep_spots_apart(&mut d, header.version, header.applied.as_deref());
@@ -731,7 +732,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     mark_unstitch_names(&mut d, version, applied.as_deref());
     tell_rebuilt_welds(&mut d, version, applied.as_deref());
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
-    keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    mark_united_faces(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
     keep_blended_toes(&mut d, version, applied.as_deref());
     keep_spots_apart(&mut d, version, applied.as_deref());
@@ -1312,20 +1313,23 @@ fn keep_spots_apart(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
-/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
-/// this change was converted the old way.
-const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
+/// The change since which the faces of a mesh's united parts have names of their own.
+const UNITED_FACES_NAMED: &str = "mesh-united-facet-numbers";
+/// The format of 0.72.0, the first release that united a mesh's parts (#37394).
+const PARTS_UNITED: u32 = 101;
 
-/// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them
-/// apart: its later features name the body's faces by the facets they were (#40036).
-fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if !DESIGN.predates_change(version, applied, MESH_PARTS_UNITED) {
+/// Tell each mesh conversion of an older design what its names count where parts are united now:
+/// a step cannot, as it does not see which format the design had. One the step of that change marked
+/// says it already. Whether its parts can be united is looked at once it is open ([`crate::mesh_parts`]).
+fn mark_united_faces(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, UNITED_FACES_NAMED) {
         return;
     }
+    let saved = if version < PARTS_UNITED { UnitedFaces::Facets } else { UnitedFaces::Places };
     for f in &mut d.features {
-        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
-            *parts_apart = true;
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, united_faces, parts_unsettled, .. } = &mut f.kind {
+            united_faces.get_or_insert(saved);
+            *parts_unsettled = true;
         }
     }
 }

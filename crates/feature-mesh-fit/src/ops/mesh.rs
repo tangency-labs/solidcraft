@@ -6,7 +6,7 @@
 
 #[cfg(feature = "mesh-convert")]
 use solidcraft_kernel::api::record::Vec3;
-pub use solidcraft_kernel::mesh_fit::{ConvertedMesh, FACE_ORDER_VERSION, Overlaps, ReconstructionKind};
+pub use solidcraft_kernel::mesh_fit::{ConvertedMesh, FACE_ORDER_VERSION, Overlaps, ReconstructionKind, UnitedPlaces};
 #[cfg(feature = "mesh-convert")]
 pub use solidcraft_kernel::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport as RepairReport, SourceMesh};
 

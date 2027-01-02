@@ -17323,7 +17323,8 @@ fn a_mesh_is_converted_and_reduced_again_only_when_it_changes() {
                 repair: false,
                 keep_mesh,
                 named_by_inputs: true,
-                parts_apart: false,
+                united_faces: None,
+                parts_unsettled: false,
             },
         );
         add_named(

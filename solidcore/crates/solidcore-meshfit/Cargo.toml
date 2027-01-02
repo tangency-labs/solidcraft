@@ -15,6 +15,9 @@ profile = ["solidcore-kernel/profile"]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 # The winding-number volume a fitted part is checked against (`mesh_reduce::volume`).
 solidcore-faceted = { version = "1.0.1", path = "../solidcore-faceted" }
+# The proof that a planar region is simple (`simple_region`), on `cad-values`' loops.
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+cad-values = { version = "0.1.0", path = "../cad-values" }
 # The constrained triangulation that caps a fitted part's open ends.
 spade = { workspace = true, default-features = false, features = ["std"] }
 

@@ -639,7 +639,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let result = add_feature(
         s,
         p,
-        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false },
+        FeatureKind::MeshConvert {
+            body: body.clone().into(),
+            tolerance,
+            method,
+            repair,
+            keep_mesh,
+            named_by_inputs: true,
+            united_faces: None,
+            parts_unsettled: false,
+        },
     );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;
