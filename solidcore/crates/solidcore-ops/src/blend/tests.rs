@@ -1065,6 +1065,101 @@ fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
     });
 }
 
+/// A round's record whose net is a rounding off the one proved when it was built (a body's
+/// arrays divide its points by their weights, and the reader multiplies them back) is read
+/// without proving the round's spans again: their certificates are about its definition, and the
+/// net's own distance is taken again (tangency-labs/solidcraft#11848, a round proved three times
+/// over). A reader that shares no certificates proves every span, and a net that is not the
+/// definition's is refused by both.
+#[test]
+fn a_rounds_net_a_rounding_off_is_read_on_the_spans_proved_before() {
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::{Brep as Record, Surface};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let fixes = || crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    fixes();
+    let at = |x, y| Vec2::new(x, y);
+    let line = |a, b| Seg2::Line { a, b };
+    let wave = Seg2::Cubic {
+        p0: at(30.0, 12.0),
+        p1: at(20.0, 22.0),
+        p2: at(10.0, 6.0),
+        p3: at(0.0, 14.0),
+    };
+    let outline = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(at(0.0, 0.0), at(30.0, 0.0)),
+                line(at(30.0, 0.0), at(30.0, 12.0)),
+                wave,
+                line(at(0.0, 14.0), at(0.0, 0.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let part = crate::prism::extrude_planar_regions(&Plane::XY, &[outline], 0.0, 8.0).unwrap();
+    // the cubic's middle, on the top
+    let edge = crate::ball_corner_tests::edge_at(&part, [15.0, 13.75, 8.0]);
+    let record = crate::session::certifying(true, || {
+        blend(&part, Blend::Round, &[edge], &[1.5], &[], Corners::Filled).unwrap();
+        part.to_record().unwrap().0
+    });
+    // the round's net with `by` done to the first coordinate of one of its points in seven
+    let with = |by: fn(f64) -> f64| {
+        let mut out: Record = record.clone();
+        let mut moved = 0;
+        for f in &mut out.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            let Some(Surface::RationalSpline { homogeneous, .. }) = f.nurbs.as_deref_mut() else {
+                panic!("a circular round's net has weights");
+            };
+            for p in homogeneous.iter_mut().flatten().step_by(7) {
+                p[0] = by(p[0]);
+                moved += 1;
+            }
+        }
+        assert!(moved > 3, "{moved}");
+        out
+    };
+    // whether `r` is read, and how many of the round's spans that proves
+    let read_at = |r: &Record, certify: bool| {
+        crate::session::certifying(certify, || {
+            crate::session::counted(WorkCounters::blend_spans_recertified, || {
+                Body::from_record(r, true).is_ok()
+            })
+        })
+    };
+    let read = |r: &Record| read_at(r, true);
+    let nudged = with(|x| f64::from_bits(x.to_bits() ^ 1));
+    let far = with(|x| x + 1e-3);
+    let elsewhere_at = |r: &Record, certify: bool| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                fixes();
+                read_at(r, certify)
+            })
+            .join()
+            .unwrap()
+        })
+    };
+    let elsewhere = |r: &Record| elsewhere_at(r, true);
+    let (taken, whole) = elsewhere(&nudged);
+    assert!(taken && whole > 1, "{whole} spans");
+    // (the few spans proved on pieces of the longer one they are halves of are proved again)
+    let (taken, again) = read(&nudged);
+    assert!(taken && 4 * again < whole, "{again} of {whole} spans");
+    assert!(!read(&far).0);
+    assert!(!elsewhere(&far).0);
+    // with "Certify geometry" off the stated bound is taken as it is: nothing is proved, and so
+    // nothing refused, whether spans of the round are known or not
+    for r in [&nudged, &far] {
+        assert_eq!(read_at(r, false), (true, 0));
+        assert_eq!(elsewhere_at(r, false), (true, 0));
+    }
+}
+
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
 /// crease, the top edge is gone.
 #[test]
