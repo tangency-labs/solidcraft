@@ -50,6 +50,7 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "derive",
     "doc",
     "format",
+    "host-memory",
     "image-orientation",
     "feature-cell-grid",
     "feature-drawing",

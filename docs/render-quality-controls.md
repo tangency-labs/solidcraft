@@ -117,7 +117,9 @@ envelope; the UI does not silently resize legacy jobs on load.
 
 Native CPU and registered GPU hosts also share one process-wide reservation
 ledger with a 256 GiB software ceiling. Physical admission uses a separate
-available-RAM snapshot and, on Linux, the process cgroup's remaining capacity.
+available-RAM snapshot and, on Linux, the process cgroup's remaining capacity
+(cgroup v1 or v2). File cache counts as available in both, since the system
+gives it back when a program needs the memory.
 Each allocation epoch funds work from one such observation. The snapshot stays
 fixed while capture, prepared or queued jobs, running work, or reusable
 checkpoint credit can still require allocations.
