@@ -726,8 +726,8 @@ impl Choice {
         Choice { configuration, exploded: view.exploded.value, pose, study, study_evaluates: false, thread_symbols: view.thread_symbols.value }
     }
 
-    /// The same choice in position `pose` instead of its own: the key of the session an overlay of a
-    /// view drawing it draws from ([`overlays`]).
+    /// The same choice in position `pose` instead of its own. The key of the session an overlay draws from is
+    /// [`ViewSessions::choice_in`].
     pub fn with_pose(&self, pose: &Pose) -> Choice {
         let (pose, study) = pose_key(pose);
         Choice { pose, study, ..self.clone() }
@@ -792,20 +792,29 @@ impl<'a> ViewSessions<'a> {
         let own = |row: &u64| self.placed.doc.configs.active_row().is_some_and(|active| active.id == *row) && self.matches();
         let study_evaluates = choice.study.and_then(|at| at.drawn(&self.placed.doc.assembly.studies)).is_some_and(|(m, _)| m.has_model_keys());
         let configuration = choice.configuration.filter(|row| !own(row));
-        let thread_symbols = choice.thread_symbols && self.threads_in(configuration, choice.study.filter(|_| study_evaluates));
+        let thread_symbols = choice.thread_symbols && self.threads_in(configuration, choice.study);
         Choice { configuration, study_evaluates, thread_symbols, ..choice }
     }
 
+    /// The key of the session saved view `view` draws position `pose` from instead of its own, as an overlay
+    /// does ([`overlays`]): its own choice in that position. Whether thread symbols count is asked again, as
+    /// the position's motion study can switch to another configuration than the view shows (#46919).
+    pub fn choice_in(&self, view: &ResolvedView, pose: &Pose) -> Choice {
+        let choice = self.choice(view).with_pose(pose);
+        let thread_symbols = view.thread_symbols.value && self.threads_in(choice.configuration, choice.study);
+        Choice { thread_symbols, ..choice }
+    }
+
     /// Whether the design can have a modelled thread in row `configuration` of its table, or as it is, and at
-    /// step `study` of a motion study that changes the model: the study can switch to another row, and its
+    /// step `study` of a motion study: one that changes the model can switch to another row, and its
     /// parameters can turn a rule of the table.
     fn threads_in(&self, configuration: Option<u64>, study: Option<StudyStep>) -> bool {
         let doc = &self.placed.doc;
+        let study = study.and_then(|at| at.drawn(&doc.assembly.studies)).filter(|(study, _)| study.has_model_keys());
         if configuration.is_none() && study.is_none() {
             return doc.has_modelled_threads();
         }
         let switched = study
-            .and_then(|at| at.drawn(&doc.assembly.studies))
             .and_then(|(study, step)| study.active_config_at(f64::from(step)))
             .and_then(|name| doc.configs.row(RowKey::Name(name)))
             .map(|row| row.id);
@@ -976,11 +985,15 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
 
 /// Whether what saved view `view` of drawing `d` shows of its design, this one or a linked one that is read,
 /// has a modelled thread the view can draw as a symbol, whether or not it is set to: in the configuration it
-/// shows, by the rule its copy is made by ([`ViewSessions::choice`]).
+/// shows or one an overlay of it switches to, by the rule their copies are made by ([`ViewSessions::choice`]).
 pub fn has_modelled_threads(s: &Session, d: &Drawing, view: &ResolvedView) -> bool {
     let mut symbols = view.clone();
     symbols.thread_symbols.value = true;
-    s.drawn(d, view.source).is_ok_and(|from| ViewSessions::new(from).choice(&symbols).thread_symbols)
+    s.drawn(d, view.source).is_ok_and(|from| {
+        let sessions = ViewSessions::new(from);
+        let mut overlays = view.overlays.value.iter();
+        sessions.choice(&symbols).thread_symbols || overlays.any(|pose| sessions.choice_in(&symbols, pose).thread_symbols)
+    })
 }
 
 /// Each feature that fails in `now` with an error it doesn't have in `before`, as `name: error`.
@@ -1039,15 +1052,14 @@ pub fn state_reason(s: &Session, view: &ResolvedView, failing: &[String]) -> Opt
 
 /// Each of saved view `view`'s overlays (#13048), in its order, from `sessions`: the parts its position
 /// moves from where `own`, what the view itself shows ([`measured`]), places them ([`moved`]), or why
-/// it can't be drawn. Each is the view's own choice in another position ([`Choice::with_pose`]), so
+/// it can't be drawn. Each is the view's own choice in another position ([`ViewSessions::choice_in`]), so
 /// views drawing the same position share its copy, and an overlay of the view's own position moves
 /// nothing. Each copy keeps what `view` keeps of its own ([`ShownSet::of_view`]), the design's eyes
 /// included, so a body the view leaves out draws in no overlay either.
 pub fn overlays(sessions: &mut ViewSessions, view: &DrawnView, own: &ShownSet) -> Vec<(Choice, std::result::Result<ShownSet, Unmeasured>)> {
-    let base = sessions.choice(view);
     let mut out = Vec::with_capacity(view.overlays.value.len());
     for pose in view.overlays.value.iter() {
-        let choice = base.with_pose(pose);
+        let choice = sessions.choice_in(view, pose);
         let set = sessions.drawing(&choice).and_then(|(from, _)| shown(from)).map(|all| moved(own, all.of_view(view).into_owned()));
         out.push((choice, set));
     }
