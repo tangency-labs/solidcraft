@@ -253,6 +253,8 @@ mod tests {
             factor: "1.001".into(),
             factors: None,
             turn: None,
+            along: None,
+            along_axis: 0,
             keeps_thread_records: false,
         }
     }

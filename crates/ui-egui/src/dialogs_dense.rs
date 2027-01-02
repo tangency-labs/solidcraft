@@ -2422,6 +2422,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         if let Kind::Rib { direction, .. } = &d.kind {
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Axis", RIB_AXIS_PICKS, *direction == 2);
         }
+        if let Kind::Scale { by, .. } = &d.kind {
+            // The next click still goes to the bodies while there are none.
+            let active = d.active;
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, super::SCALE_ALONG, super::SCALE_ALONG_PICKS, *by == super::SCALE_PER_AXIS);
+            if selection::items(&d.inputs, 0).is_empty() {
+                d.active = active.min(d.inputs.len().saturating_sub(1));
+            }
+        }
         if matches!(d.kind, Kind::Pipe { .. }) {
             enter |= crate::dialogs_new_component::name_row(d, host);
         }

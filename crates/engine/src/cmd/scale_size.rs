@@ -135,10 +135,10 @@ fn with_unit(s: &Session, length: &str) -> Option<String> {
 
 /// The sizes Scale feature `id` can be edited as: the lengths its factors were made from, `None` for
 /// an axis that keeps its size. `None` where asking for those sizes again would not give the factors
-/// it has: plain ones, or ones made while its bodies had another size, which now are factors like any
-/// others.
+/// it has: plain ones, ones made while its bodies had another size, which now are factors like any
+/// others, or ones along a picked direction.
 pub fn saved_sizes(s: &Session, id: u64) -> Option<[Option<String>; 3]> {
-    let FeatureKind::Scale { bodies, body_features, factors: Some(factors), .. } = &s.doc.feature(id)?.kind else { return None };
+    let FeatureKind::Scale { bodies, body_features, factors: Some(factors), along: None, .. } = &s.doc.feature(id)?.kind else { return None };
     let made = made_from(factors)?;
     let bodies: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
     let now = present_size(s, &bodies, body_features, Some(id)).ok()?;
