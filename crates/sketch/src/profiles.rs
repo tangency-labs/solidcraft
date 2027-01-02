@@ -4401,13 +4401,6 @@ fn area_about_start(segs: &[Seg2]) -> f64 {
 /// Chord tolerance of the polylines free-form curves take part in the profile graph as.
 const SAMPLE_TOL: f64 = 1e-3;
 
-/// The points of the fewest even steps along `piece` that keep each chord within [`SAMPLE_TOL`] of
-/// it, one where one is enough, as many as a polyline takes at most.
-fn fewest_chords(piece: &Seg2) -> Vec<Vec2> {
-    let steps = (piece.chords(SAMPLE_TOL).ceil() as usize).clamp(1, 4096);
-    (0..=steps).map(|i| piece.point_at(i as f64 / steps as f64)).collect()
-}
-
 /// The line, arc or circle the curve `ci` is, as a shape; a `straight` conic is the line through
 /// its ends. `None` for a free-form curve, and for a line too short to be one.
 fn carrier_shape(sk: &Sketch, ci: usize, straight: bool) -> Option<Shape> {
@@ -4582,7 +4575,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], crossings: &[(f64, Vec2)], tol: f
     // or another crossing), it can run within `tol` of that curve all along: a joint in its middle
     // would meet it a third time, where the two don't meet, and the two would leave that joint the
     // same way with the bends telling the sides wrong (#46551).
-    let sample = |piece: &Seg2, fewest: bool| if fewest { fewest_chords(piece) } else { piece.polyline(SAMPLE_TOL) };
+    let sample = |piece: &Seg2, fewest: bool| cad_geom::sketch::seg_polyline_at_least(piece, SAMPLE_TOL, if fewest { 1 } else { 2 });
     let mut crossed = false;
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
