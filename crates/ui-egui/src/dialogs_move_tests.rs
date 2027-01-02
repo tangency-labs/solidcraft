@@ -3281,7 +3281,7 @@ fn an_item_that_offers_nothing_new_keeps_the_points() {
     crate::snap_wake::update(&mut h.app, &[], false, None);
     assert!(matches!(h.app.viewport.woken.item, Some(Sel::Face { .. })) && woken_has(&h, bottom), "{:?}", h.app.viewport.woken);
     let at = h.app.viewport.woken.points.iter().find(|w| w.at.dist(top) < 1e-6).map(|w| w.at).unwrap();
-    assert!(matches!(crate::snap_wake::snapped(&h.app, at), Some((Sel::Face { .. }, _))), "{:?}", h.app.viewport.snapped);
+    assert!(matches!(crate::snap_wake::snapped(&h.app, "Body1", at), Some((Sel::Face { .. }, _))), "{:?}", h.app.viewport.snapped);
 }
 
 /// On the way to a woken point (within reach of it, or inside a woken rim's circle), another edge

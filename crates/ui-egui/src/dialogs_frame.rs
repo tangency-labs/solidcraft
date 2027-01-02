@@ -2423,7 +2423,9 @@ fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
 fn point_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     match sel {
         Sel::Vertex { body, point }
-            if body.is_empty() && [point.x, point.y, point.z].iter().all(|v| v.abs() < 1e-9) && crate::snap_wake::snapped(app, *point).is_none() =>
+            if body.is_empty()
+                && [point.x, point.y, point.z].iter().all(|v| v.abs() < 1e-9)
+                && crate::snap_wake::snapped(app, "", *point).is_none() =>
         {
             Ok(json!({"type": "origin"}))
         }

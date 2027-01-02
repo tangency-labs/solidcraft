@@ -555,7 +555,7 @@ fn a_picked_middle_outlasts_the_points_woken_after_it() {
     hover(&mut h, Vec3::new(10.0, 30.0, 20.0));
     let next = h.app.viewport.woken.points.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
     assert!(next.dist(Vec3::new(20.0, 30.0, 20.0)) < 1e-9, "{next:?}");
-    assert!(crate::snap_wake::snapped(&h.app, next).is_some() && crate::snap_wake::snapped(&h.app, middle).is_some());
+    assert!(crate::snap_wake::snapped(&h.app, "Box", next).is_some() && crate::snap_wake::snapped(&h.app, "Box", middle).is_some());
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
@@ -608,6 +608,58 @@ fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
     d.active = d.inputs.iter().position(|i| i.label == "Pivot").unwrap();
     d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
     assert_eq!(sent(&h, &d)["pivot"], json!({"type": "origin"}));
+}
+
+/// A Pivot where points of two parts lie at one place keeps the part it was picked on. The middle
+/// of Box's top front edge is the centre of Ring's lower rim too, and a corner of Block lies in the
+/// middle of Box's lower front edge. Box gets longer: its middle moves, Block's corner stays.
+#[test]
+fn a_pivot_keeps_its_part_where_points_of_two_parts_coincide() {
+    let mut misses = Vec::new();
+    for (at, body, other, path, moved) in
+        [([20, 0, 20], "Box", "Ring", vec![[25, -10, 0], [20, -12, 20]], 40.0), ([20, 0, 0], "Block", "Box", vec![[5, 0, 0]], 20.0)]
+    {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+        for (command, params) in [
+            ("solid.box", json!({"length": "l", "width": 30, "height": 20, "operation": "new", "body_name": "Box"})),
+            ("solid.cylinder", json!({"base": [20, 0, 20], "radius": 12, "height": 1, "operation": "new", "body_name": "Ring"})),
+            ("solid.cylinder", json!({"base": [20, 0, 20], "radius": 8, "height": 1, "operation": "cut", "targets": ["Ring"]})),
+            ("solid.box", json!({"corner": [20, -10, -10], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+        h.frames(40);
+        let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+        d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+        // The pointer over Box's edge wakes its middle, and the click takes the point there.
+        h.step(&json!({"move": {"world": [5, 0, at[2]]}})).unwrap();
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        let picked = h.app.dialog.as_ref().unwrap().inputs[pivot].items.clone();
+        let place = Vec3::new(20.0, 0.0, f64::from(at[2]));
+        assert!(matches!(picked.as_slice(), [Sel::Vertex { body: b, point }] if b == body && point.dist(place) < 1e-6), "{body}: {picked:?}");
+        // Then the pointer goes to an edge of the other part, which wakes its point at the same
+        // place (Ring's rim has no other, so it wakes only once Box's points are gone).
+        for over in path {
+            h.step(&json!({"move": {"world": over}})).unwrap();
+        }
+        let woken = &h.app.viewport.woken.points;
+        assert!(woken.iter().any(|p| p.body == other && p.at.dist(place) < 1e-6), "{other}: {woken:?}");
+        let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().into_iter().next().unwrap();
+        let sent = params["pivot"].clone();
+        h.app.dialog = None;
+        let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+        let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
+        let off = (Vec3::new(moved, 0.0, 0.0) - plane.origin).dot(plane.normal()).abs();
+        if off > 1e-6 {
+            misses.push(format!("{body}: the plane misses x = {moved} by {off}: {sent}"));
+        }
+    }
+    assert!(misses.is_empty(), "{misses:#?}");
 }
 
 /// A Plane at Angle about a sketch line keeps its side as the line turns past 135 degrees

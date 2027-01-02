@@ -554,38 +554,42 @@ fn reach(app: &SolveApp) -> f32 {
 const REMEMBERED: usize = 256;
 
 /// Remember points woken by `item`, for [`snapped`]. A point the dialog holds as a pick stays,
-/// however many others wake after it: the pick is only its place, and without the item that woke
-/// it an edge's middle would be sent as a vertex, which is the nearest corner.
+/// however many others wake after it, at its place too: the pick is only its body and place, and
+/// without the item that woke it an edge's middle would be sent as a vertex, which is the nearest
+/// corner.
 fn remember(app: &mut SolveApp, item: &Sel, points: &[SnapPoint]) {
-    let seen = &mut app.viewport.snapped;
-    seen.retain(|(_, p)| !points.iter().any(|q| q.at == p.at));
-    seen.extend(points.iter().map(|p| (item.clone(), p.clone())));
-    if seen.len() <= REMEMBERED {
-        return;
-    }
-    let picks: Vec<Vec3> = app
+    let picks: Vec<(&String, Vec3)> = app
         .dialog
         .iter()
         .flat_map(|d| &d.inputs)
         .flat_map(|i| &i.items)
         .filter_map(|s| match s {
-            Sel::Vertex { point, .. } => Some(*point),
+            Sel::Vertex { body, point } => Some((body, *point)),
             _ => None,
         })
         .collect();
+    let picked = |p: &SnapPoint| picks.contains(&(&p.body, p.at));
+    let same = |p: &SnapPoint, q: &SnapPoint| p.at == q.at && p.body == q.body;
+    let seen = &mut app.viewport.snapped;
+    seen.retain(|(_, p)| picked(p) || !points.iter().any(|q| same(p, q)));
+    let new: Vec<_> = points.iter().filter(|q| !seen.iter().any(|(_, p)| same(p, q))).map(|p| (item.clone(), p.clone())).collect();
+    seen.extend(new);
+    if seen.len() <= REMEMBERED {
+        return;
+    }
     // The picks don't count: a field that holds more of them than this still remembers the points
     // just woken, which the next click can take.
-    let mut over = seen.iter().filter(|(_, p)| !picks.contains(&p.at)).count().saturating_sub(REMEMBERED);
+    let mut over = seen.iter().filter(|(_, p)| !picked(p)).count().saturating_sub(REMEMBERED);
     seen.retain(|(_, p)| {
-        let forget = over > 0 && !picks.contains(&p.at);
+        let forget = over > 0 && !picked(p);
         over -= usize::from(forget);
         !forget
     });
 }
 
-/// The snap point picked at `at` while this dialog was open, and the item that woke it.
-pub fn snapped(app: &SolveApp, at: Vec3) -> Option<&(Sel, SnapPoint)> {
-    app.viewport.snapped.iter().rev().find(|(_, p)| p.at == at)
+/// The snap point of `body` picked at `at` while this dialog was open, and the item that woke it.
+pub fn snapped<'a>(app: &'a SolveApp, body: &str, at: Vec3) -> Option<&'a (Sel, SnapPoint)> {
+    app.viewport.snapped.iter().rev().find(|(_, p)| p.at == at && p.body == body)
 }
 
 /// The woken points within reach of `pos`, nearest first, as vertex hits (with their distance
