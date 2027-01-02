@@ -8,9 +8,10 @@
 //! cancelled and when the design closes.
 //!
 //! A stopped operation is an error like any other, and the caller's bodies are as they were: only
-//! operations that build on copies stop. Calls that answer from a body itself ([`crate::core::with_body`],
-//! measuring, say) always run to their end, since solidcore may leave what a stopped call borrows
-//! half-changed.
+//! operations that build on copies stop. Calls that answer from a body itself ([`crate::core::with_body`])
+//! always run to their end, since solidcore may leave what a stopped call borrows half-changed. A
+//! measure can stop where it only reads the body, or where the body is put back after an error, as
+//! a face's area does (`Body::face_area_until_stopped` in kernel-solidcore).
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, Weak};

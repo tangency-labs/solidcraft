@@ -2130,6 +2130,8 @@ fn edit_joint_names_a_lost_alignment_until_it_is_picked_again_or_cleared() {
         h.settle();
         h.app.dialog = edit_joint(&h.app, id);
         h.settle();
+        // It opens at its top and scrolls to the line, in a few frames.
+        h.frames(30);
         names_the_alignment(errors(h), "opened");
         let mut d = h.app.dialog.take().unwrap();
         let row = (2..4).find(|row| alignment_side(&d.kind, *row) == Some(0)).unwrap();
@@ -6459,6 +6461,8 @@ fn measure_still_takes_sketch_curve_picks() {
 #[test]
 fn lateral_offset_controls_do_not_change_assembly_constraint_rules() {
     let mut harness = crate::scenario::Harness::new();
+    // Tall enough for the whole form with a message under it: a row scrolled out of view has no handle.
+    harness.call("ui.resize", json!({"width": 1280, "height": 1100}));
     *harness.app = two_boxes();
     harness.app.home.open = false;
     harness

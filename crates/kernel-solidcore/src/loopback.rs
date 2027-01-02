@@ -1536,7 +1536,7 @@ impl HeldBody for Loopback {
         let Ok(face) = usize::try_from(face) else {
             return Some(Err(BackendError::Invalid(format!("no face {face}"))));
         };
-        Some(Ok(self.body.own_face_area(face, accuracy).ok().flatten()))
+        Some(Ok(self.body.own_face_area(face, accuracy, |measure| measure()).ok().flatten()))
     }
 
     fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
