@@ -589,7 +589,8 @@ pub(crate) fn given_mass(doc: &Document, name: &str, weighed: BodyMass) -> BodyM
 
 /// The mass, centre of mass and inertia of `b` moved by `at`, at `density` (g/cm³): exact where
 /// the body has exact geometry, less the perforation holes `state`'s sheet has and its body does
-/// not. `None` for a body that is not a closed solid.
+/// not, or those it carries from the design it is linked from. `None` for a body that is not a
+/// closed solid.
 pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, at: &Mat, density: f64) -> Result<Option<BodyMass>> {
     if !b.is_closed() {
         return Ok(None);
@@ -597,16 +598,15 @@ pub(crate) fn weigh_body(state: &ModelState, b: &solidcraft_doc::ModelBody, at: 
     let Some(mut moments) = crate::inertia_properties(&b.body)? else {
         return Err(IoError::Invalid("inertia mesh does not close".into()));
     };
-    let (volume, centroid) =
-        if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty()) {
-            let mut measured = b.measure()?;
-            sheet.correct_perforation_properties(&mut measured, &IDENTITY)?;
-            sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY)?;
-            (measured.volume, measured.centroid)
-        } else {
-            let measured = solidcraft_kernel::measure_mass(&b.body)?;
-            (measured.volume, measured.centroid)
-        };
+    let (volume, centroid) = if let Some(holes) = state.perforation_holes(b) {
+        let mut measured = b.measure()?;
+        holes.correct_properties(&mut measured, &IDENTITY)?;
+        holes.correct_mass_properties(&mut moments, &IDENTITY)?;
+        (measured.volume, measured.centroid)
+    } else {
+        let measured = solidcraft_kernel::measure_mass(&b.body)?;
+        (measured.volume, measured.centroid)
+    };
     let gyration = moments.gyration().ok_or_else(|| IoError::Invalid("invalid body gyration".into()))?;
     let l = [0, 1, 2].map(|i| [0, 1, 2].map(|j| at[j][i]));
     let det = l[0][0] * (l[1][1] * l[2][2] - l[1][2] * l[2][1]) - l[0][1] * (l[1][0] * l[2][2] - l[1][2] * l[2][0])

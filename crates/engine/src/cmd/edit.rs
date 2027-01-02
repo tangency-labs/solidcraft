@@ -2673,6 +2673,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
             ("link_face_numbers", "the numbers a linked file's faces go by, by body (Update Links keeps them)"),
             ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
+            ("link_holes", "what a linked design's perforation holes take off its bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
