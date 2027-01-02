@@ -1501,6 +1501,14 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.note_blunt_end();
     }
 
+    fn left_on_smooth_edges(&self) -> f64 {
+        self.inner.left_on_smooth_edges()
+    }
+
+    fn note_opened_beside_smooth_edge(&mut self, apart: f64) {
+        self.inner.note_opened_beside_smooth_edge(apart);
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),

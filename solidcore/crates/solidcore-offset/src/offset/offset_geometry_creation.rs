@@ -445,6 +445,29 @@ struct OpeningCorner<O> {
     along: O,
 }
 
+/// An edge at a vertex with its two uses on one side of the body there.
+type EdgeWithUses<O> = (O, [O; 2]);
+
+/// The three other edges at a vertex of four faces, seen from the fourth
+/// ([`OffsetGeometryCreation::around_corner`]).
+struct AroundCorner<O> {
+    /// The edge beside each of its two faces, with that edge's use on its far face.
+    beside: [(O, O); 2],
+    /// The edge that shares no face with it.
+    across: O,
+}
+
+/// (solidcraft#46116) Where an edge ends at a vertex on a smooth edge that stays, once the vertex
+/// opens into two ([`OffsetGeometryCreation::end_beside_smooth_edge`]).
+struct BesideSmoothEdge<O> {
+    /// The offset face that cuts it there.
+    cut_by: O,
+    /// How far apart the two walls cut the smooth edge.
+    apart: f64,
+    /// One of the two faces that meet along the new edge is curved.
+    curved: bool,
+}
+
 /// (#22792) An SSI branch of [`OffsetGeometryCreation::mate_edges`] trimmed with periodic
 /// ends: its curve with its two UV curves and its trim.
 struct PeriodicClaim<O> {
@@ -1086,6 +1109,14 @@ pub trait OffsetExecutive<O> {
     }
     /// Notes that an edge was ended so; nothing unless the adapter keeps it.
     fn note_blunt_end(&mut self) {}
+    /// Not upstream (solidcraft#46116): the corner of two walls on a smooth edge that stays is left
+    /// on that edge where it would open by this much or less beside it
+    /// ([`OffsetGeometryCreation::end_beside_smooth_edge`]); 0 unless the adapter says more.
+    fn left_on_smooth_edges(&self) -> f64 {
+        0.0
+    }
+    /// Notes that one did, its two ends `apart` along that edge; nothing unless the adapter keeps it.
+    fn note_opened_beside_smooth_edge(&mut self, _apart: f64) {}
     /// Not upstream: whether original edge use `original`'s edge keeps its geometry in a
     /// local operation (its faces and every face at its vertices keep their surfaces):
     /// its offsets keep their faces' own curves, not mated again; `false` unless the
@@ -8048,7 +8079,13 @@ impl OffsetGeometryCreation {
             // a neighbour's offset is found only to the square root of the residual (0.076
             // off on a top turned 5 degrees over such a boss). The end is the curve's
             // crossing of that edge's curve, run on past its ends, which is transversal.
-            if executive.is_local_operation() {
+            // (solidcraft#46116) Of the edges at a corner of two walls there, only one still does.
+            let past_smooth_edge =
+                self.end_beside_smooth_edge(k, brep, executive, base_edgeuse, base_vertex)?;
+            if let Some(past) = &past_smooth_edge {
+                executive.note_opened_beside_smooth_edge(past.apart);
+            }
+            if executive.is_local_operation() && past_smooth_edge.is_none() {
                 let runs = runs_at(
                     k,
                     brep,
@@ -8800,22 +8837,33 @@ impl OffsetGeometryCreation {
             // vertices this edge ends at says which one face's cuts are its trim points: of the
             // crossing edge and of the edge that shares its other face, those of the face the
             // crossing edge ends on; of the edge across the vertex, those of the crossing
-            // edge's face the new edge runs along.
-            if off_curve || tan_eus.is_empty() && face_solutions.len() == 2 {
-                let only = self
-                    .opening_corner(k, brep, executive, base_edgeuse, base_vertex)?
-                    .and_then(|corner| {
-                        let face = if base_edge == corner.across {
-                            corner.along
-                        } else {
-                            corner.ends_on
-                        };
+            // edge's face the new edge runs along. (solidcraft#46116) So it does at a smooth edge
+            // that stays.
+            let opens = off_curve || tan_eus.is_empty() && face_solutions.len() == 2;
+            if opens || past_smooth_edge.is_some() {
+                let cut_by = match &past_smooth_edge {
+                    Some(end) => Some(end.cut_by),
+                    None => self
+                        .opening_corner(k, brep, executive, base_edgeuse, base_vertex)?
+                        .map(|corner| {
+                            if base_edge == corner.across {
+                                corner.along
+                            } else {
+                                corner.ends_on
+                            }
+                        }),
+                };
+                let only = cut_by
+                    .and_then(|face| {
                         let at = cut_faces.iter().position(|&f| f == face)?;
                         face_solutions.get(at).copied()
                     })
                     .filter(|&(lo, hi)| lo < hi);
                 if let Some((lo, hi)) = only {
-                    opened_vertices.push(base_vertex);
+                    // (between two planes the new edge is straight, and the gaps close with it)
+                    if past_smooth_edge.as_ref().is_none_or(|end| end.curved) {
+                        opened_vertices.push(base_vertex);
+                    }
                     let mut cuts_of_face = SolutionArray::with_capacity(2);
                     for sol in solutions.as_slice().get(lo..hi).unwrap_or(&[]) {
                         cuts_of_face.add(sol);
@@ -9857,29 +9905,12 @@ impl OffsetGeometryCreation {
         if !executive.is_local_operation() {
             return Ok(None);
         }
-        let edges = brep.vertex_edges(base_vertex)?;
-        if edges.len() != 4 {
+        let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
             return Ok(None);
-        }
-        let base_faceuse = brep
-            .edgeuse_faceuse(base_edgeuse)?
-            .ok_or(dangling("edge use without face use"))?;
-        let shell = brep.faceuse_shell(base_faceuse)?;
-        // each edge's two uses on the base edge use's side of the body
-        let mut crossing: Option<(O, [O; 2])> = None;
-        let mut others: Vec<(O, [O; 2])> = Vec::new();
-        for e in edges {
-            let mut uses = Vec::new();
-            for eu in brep.edge_edgeuses(e)? {
-                if let Some(fu) = brep.edgeuse_faceuse(eu)? {
-                    if brep.faceuse_shell(fu)? == shell {
-                        uses.push(eu);
-                    }
-                }
-            }
-            let [one, two] = uses[..] else {
-                return Ok(None);
-            };
+        };
+        let mut crossing: Option<EdgeWithUses<O>> = None;
+        let mut others: Vec<EdgeWithUses<O>> = Vec::new();
+        for (e, [one, two]) in edges {
             // (`crosses_at` holds too for an edge whose faces meet at an angle)
             if !executive.crosses_at(one)
                 || !brep.edgeuse_is_tangent_sector(k, one, self.tangency_tol_degrees())?
@@ -9903,29 +9934,13 @@ impl OffsetGeometryCreation {
         };
         let own = [brep.edgeuse_face(flat)?, brep.edgeuse_face(curved)?];
 
-        // the use on the far face of the edge beside each of them, and the edge across
-        let mut beside: [Option<O>; 2] = [None; 2];
-        let mut across = None;
-        for &(e, [one, two]) in &others {
-            let faces = [brep.edgeuse_face(one)?, brep.edgeuse_face(two)?];
-            let mut shares = false;
-            for (face, far) in [(faces[0], two), (faces[1], one)] {
-                for (slot, own) in beside.iter_mut().zip(own) {
-                    if face == own {
-                        if shares || slot.replace(far).is_some() {
-                            return Ok(None);
-                        }
-                        shares = true;
-                    }
-                }
-            }
-            if !shares && across.replace(e).is_some() {
-                return Ok(None);
-            }
-        }
-        let ([Some(by_flat), Some(by_curved)], Some(across)) = (beside, across) else {
+        let Some(around) = Self::around_corner(brep, &others, own)? else {
             return Ok(None);
         };
+        let AroundCorner {
+            beside: [(_, by_flat), (_, by_curved)],
+            across,
+        } = around;
 
         // straight, so that one direction across it holds along the whole edge
         let curve = brep
@@ -9982,6 +9997,254 @@ impl OffsetGeometryCreation {
             across,
             ends_on: face_of(&*brep, ends_on)?,
             along: face_of(&*brep, along)?,
+        }))
+    }
+
+    /// The edges at `base_vertex`, where they are four, each with its two uses on the side of the
+    /// body `base_edgeuse` is on; `None` where they are more or fewer, or an edge has another
+    /// number of uses there.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for dangling topology.
+    fn four_edges_at<O: ClassObject>(
+        brep: &impl OffsetBrep<O>,
+        base_edgeuse: O,
+        base_vertex: O,
+    ) -> Result<Option<Vec<EdgeWithUses<O>>>> {
+        let edges = brep.vertex_edges(base_vertex)?;
+        if edges.len() != 4 {
+            return Ok(None);
+        }
+        let base_faceuse = brep
+            .edgeuse_faceuse(base_edgeuse)?
+            .ok_or(dangling("edge use without face use"))?;
+        let shell = brep.faceuse_shell(base_faceuse)?;
+        let mut found = Vec::with_capacity(4);
+        for e in edges {
+            let mut uses = Vec::new();
+            for eu in brep.edge_edgeuses(e)? {
+                if let Some(fu) = brep.edgeuse_faceuse(eu)? {
+                    if brep.faceuse_shell(fu)? == shell {
+                        uses.push(eu);
+                    }
+                }
+            }
+            let [one, two] = uses[..] else {
+                return Ok(None);
+            };
+            found.push((e, [one, two]));
+        }
+        Ok(Some(found))
+    }
+
+    /// The three `others` of the edges [`Self::four_edges_at`] finds at a vertex, as they lie
+    /// around the fourth, whose faces are `own`; `None` where they are no ring of four faces.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for dangling topology.
+    fn around_corner<O: ClassObject>(
+        brep: &impl OffsetBrep<O>,
+        others: &[EdgeWithUses<O>],
+        own: [Option<O>; 2],
+    ) -> Result<Option<AroundCorner<O>>> {
+        let mut beside: [Option<(O, O)>; 2] = [None; 2];
+        let mut across = None;
+        for &(e, [one, two]) in others {
+            let faces = [brep.edgeuse_face(one)?, brep.edgeuse_face(two)?];
+            let mut shares = false;
+            for (face, far) in [(faces[0], two), (faces[1], one)] {
+                for (slot, own) in beside.iter_mut().zip(own) {
+                    if face == own {
+                        if shares || slot.replace((e, far)).is_some() {
+                            return Ok(None);
+                        }
+                        shares = true;
+                    }
+                }
+            }
+            if !shares && across.replace(e).is_some() {
+                return Ok(None);
+            }
+        }
+        let ([Some(first), Some(second)], Some(across)) = (beside, across) else {
+            return Ok(None);
+        };
+        Ok(Some(AroundCorner {
+            beside: [first, second],
+            across,
+        }))
+    }
+
+    /// Not upstream (solidcraft#46116): the face whose cut ends `base_edgeuse`'s edge at the vertex
+    /// `base_vertex`, where a local operation moves one or both of two walls that meet in a corner
+    /// on a smooth edge: a fold of the top or the floor within the tangency tolerance, or the line
+    /// where two halves of it run into each other. Both halves stay, and so does the smooth edge
+    /// but for its length. `None` at any other vertex, and for the one edge that still ends on the
+    /// smooth edge ([`Self::end_on_kept_tangent_edge`]).
+    ///
+    /// Once a wall has moved, the corner of the two walls lies beside the smooth edge, over one of
+    /// the halves, and the vertex opens into two. The smooth edge ends on the first wall it comes
+    /// to from its far end, the one beside the other half. From there that wall goes on over the
+    /// half the corner lies on, which cuts the edge between the two walls; the wall itself cuts
+    /// the smooth edge and that half's edge with the second wall. As the smooth edge counts as
+    /// tangent, the cuts nearest the old vertex were taken instead: the edge between the walls
+    /// could end on the other half, run on past the smooth edge, and the strip between the two
+    /// halves stood in front of the moved wall.
+    ///
+    /// Only where the three other edges at the vertex are all convex or all concave, as at an
+    /// outside corner of a part or in a pocket. Round an inside corner the top is what lies behind
+    /// either wall, not behind both, and the smooth edge runs on to the last of them.
+    ///
+    /// # Errors
+    ///
+    /// Those of the convexity tests, the extensions and the evaluations;
+    /// [`SolidError::InvalidInput`] for dangling topology.
+    fn end_beside_smooth_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        base_edgeuse: O,
+        base_vertex: O,
+    ) -> Result<Option<BesideSmoothEdge<O>>> {
+        if !executive.is_local_operation() {
+            return Ok(None);
+        }
+        let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
+            return Ok(None);
+        };
+        let mut smooth: Option<EdgeWithUses<O>> = None;
+        let mut others: Vec<EdgeWithUses<O>> = Vec::new();
+        for (e, uses) in edges {
+            if !brep.edgeuse_is_tangent_sector(k, uses[0], self.tangency_tol_degrees())? {
+                others.push((e, uses));
+            } else if smooth.replace((e, uses)).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some((smooth, halves)) = smooth else {
+            return Ok(None);
+        };
+        let own = [brep.edgeuse_face(halves[0])?, brep.edgeuse_face(halves[1])?];
+        if own
+            .iter()
+            .flatten()
+            .any(|&half| executive.moves_face_surface(half))
+        {
+            return Ok(None);
+        }
+        let Some(around) = Self::around_corner(brep, &others, own)? else {
+            return Ok(None);
+        };
+        let walls = [around.beside[0].1, around.beside[1].1];
+        let mut moves = false;
+        for wall in walls {
+            moves |= executive.moves_face_surface(face_of(&*brep, wall)?);
+        }
+        if !moves {
+            return Ok(None);
+        }
+        let mut convex = Vec::with_capacity(3);
+        for &(_, [one, _]) in &others {
+            convex.push(brep.edgeuse_is_convex_radial_sector(k, one, 10)?);
+        }
+        if convex.contains(&true) && convex.contains(&false) {
+            return Ok(None);
+        }
+
+        // where each wall cuts the smooth edge, run on past the vertex: how far towards its far
+        // end from the vertex
+        let curve = brep
+            .edge_curve(smooth)?
+            .ok_or(dangling("edge without curve"))?;
+        let tol = brep.brep_tolerance(smooth)?;
+        if !curve_of(brep, curve)?.is_linear(k, tol, false)?.linear {
+            return Ok(None);
+        }
+        let Some(far_end) = brep.edge_other_vertex(smooth, base_vertex)? else {
+            return Ok(None);
+        };
+        let vertex = brep.vertex_point(base_vertex)?;
+        let far_end = brep.vertex_point(far_end)?;
+        let along = (far_end - vertex).unitize_or_z();
+        let past = vertex - along * self.offset_distance().abs();
+        let line = Curve::from(BSplineCurve::create_line_segment(3, far_end, past)?);
+        let over = line.natural_interval();
+        let line = store_curve(brep, line)?;
+        let mut reached = [0.0; 2];
+        for (at, wall) in reached.iter_mut().zip(walls) {
+            let Some(off_wall) = executive.offset_edgeuse(wall) else {
+                return Ok(None);
+            };
+            let face = face_of(&*brep, off_wall)?;
+            let surface = brep
+                .face_surface(face)?
+                .ok_or(dangling("face without surface"))?;
+            let (surface, domain) = executive.get_create_extended_surface(k, brep, surface)?;
+            let tol = brep.brep_tolerance(face)?;
+            let Some(cuts) = ignore_soft(surface_global_curve_intersect(
+                k, brep, surface, &domain, line, &over, tol,
+            ))?
+            else {
+                return Ok(None);
+            };
+            let mut nearest: Option<f64> = None;
+            for cut in cuts.as_slice() {
+                if cut.solution_type == SolutionType::RangeOfValues {
+                    return Ok(None);
+                }
+                let point = curve_of(brep, line)?.evaluate_point(k, cut.start.param(0)?)?;
+                let far = (point - vertex).dot(along);
+                if nearest.is_none_or(|n| far.abs() < n.abs()) {
+                    nearest = Some(far);
+                }
+            }
+            let Some(nearest) = nearest else {
+                return Ok(None);
+            };
+            *at = nearest;
+        }
+        let apart = (reached[0] - reached[1]).abs();
+        if apart
+            <= executive
+                .left_on_smooth_edges()
+                .max(10.0 * self.this_approx_tol_3d)
+        {
+            return Ok(None);
+        }
+        // the wall the smooth edge ends on, with the edge that ends there too, and the half the
+        // corner lies on
+        let [by_one, by_two] = around.beside;
+        let [one, two] = halves;
+        let ((ends_there, wall), half) = if reached[0] > reached[1] {
+            (by_one, two)
+        } else {
+            (by_two, one)
+        };
+        let base_edge = brep
+            .edgeuse_edge(base_edgeuse)?
+            .ok_or(dangling("edge use without edge"))?;
+        if base_edge == ends_there {
+            return Ok(None);
+        }
+        let cuts = if base_edge == around.across {
+            half
+        } else {
+            wall
+        };
+        let Some(cuts) = executive.offset_edgeuse(cuts) else {
+            return Ok(None);
+        };
+        let mut curved = false;
+        for side in [wall, half] {
+            curved |= offset_is_plane(&*brep, executive, side)? != Some(true);
+        }
+        Ok(Some(BesideSmoothEdge {
+            cut_by: face_of(&*brep, cuts)?,
+            apart,
+            curved,
         }))
     }
 

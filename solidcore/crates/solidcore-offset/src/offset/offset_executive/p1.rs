@@ -311,6 +311,11 @@ pub struct OffsetExecutive {
     moves_open_sheet: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// Not upstream (solidcraft#46116): [`Self::set_left_on_smooth_edges`].
+    left_on_smooth_edges: f64,
+    /// How far the corner opened that opened least beside a smooth edge that stays
+    /// ([`Self::opened_beside_smooth_edge`]).
+    opened_beside_smooth_edge: f64,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
     /// ([`Self::skin_swallowed`]).
     skin_swallowed: bool,
@@ -669,6 +674,8 @@ impl OffsetExecutive {
             exact_blunt_ends: false,
             moves_open_sheet: false,
             blunt_end_made: false,
+            left_on_smooth_edges: 0.0,
+            opened_beside_smooth_edge: f64::INFINITY,
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
@@ -1530,6 +1537,27 @@ impl OffsetExecutive {
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
     pub(crate) fn blunt_end_made(&self) -> bool {
         self.blunt_end_made
+    }
+
+    /// Not upstream (solidcraft#46116): has a local operation leave the corner of two walls on a smooth
+    /// edge that stays on that edge, where it would open by `apart` or less beside it
+    /// (`OffsetGeometryCreation::end_beside_smooth_edge`).
+    pub(crate) fn set_left_on_smooth_edges(&mut self, apart: f64) {
+        self.left_on_smooth_edges = apart;
+    }
+
+    pub(super) fn left_on_smooth_edges(&self) -> f64 {
+        self.left_on_smooth_edges
+    }
+
+    pub(super) fn note_opened_beside_smooth_edge(&mut self, apart: f64) {
+        self.opened_beside_smooth_edge = self.opened_beside_smooth_edge.min(apart);
+    }
+
+    /// How far apart the ends of the corner lie that opened least beside a smooth edge that stays,
+    /// along that edge; infinite where none opened.
+    pub(crate) fn opened_beside_smooth_edge(&self) -> f64 {
+        self.opened_beside_smooth_edge
     }
 
     /// Has the offset keep the material by its winding where a skin of the body moved over

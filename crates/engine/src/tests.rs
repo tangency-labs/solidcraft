@@ -7966,6 +7966,7 @@ mod dogbone_corner_off_square_saved;
 mod drafted_octagon_shell_saved;
 mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
+mod drafted_under_a_slight_fold_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod extend_beside;

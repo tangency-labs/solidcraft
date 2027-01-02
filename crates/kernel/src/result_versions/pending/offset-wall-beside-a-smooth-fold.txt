@@ -1,0 +1,1 @@
+offset: a wall drafted or moved at an outside corner beside a fold of 0.5 degrees or less, or a smooth line, in the top or the floor ends on the half it lies over, with no step left in front of it (#46116)
