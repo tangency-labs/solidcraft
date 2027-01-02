@@ -343,16 +343,33 @@ fn run_mesh_job(
 /// under their occurrences' nodes; `doc`'s occurrences must place them as `world` has them.
 /// Without `opts.hierarchy` every body is written in the world under the root, by its world
 /// name. `name` names the scene.
+fn default_mesh_jobs(jobs: &[MeshJob<'_>], quality: MeshQuality) -> Result<Vec<Mesh>> {
+    if jobs.len() <= 1 {
+        return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
+    }
+    solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
+        .collect()
+}
+
 pub fn export_glb(doc: &Document, model: &ModelState, world: &ModelState, bodies: &[String], name: &str, opts: &GlbOptions) -> Result<Vec<u8>> {
-    export_glb_with(doc, model, world, bodies, name, opts, |jobs, quality| {
-        if jobs.len() <= 1 {
-            return jobs.iter().map(|job| run_mesh_job(job, quality, display_mesh_at)).collect();
-        }
-        solidcraft_kernel::map_on_threads(jobs, crate::EXPORT_THREADS, |job| run_mesh_job(job, quality, display_mesh_at))
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(IoError::Invalid("GLB mesh worker failed".into()))))
-            .collect()
-    })
+    export_glb_with(doc, model, world, bodies, name, opts, default_mesh_jobs)
+}
+
+/// Writes the GLB of `bodies` directly to `writer` without allocating a second full-file buffer
+/// to concatenate the header, JSON chunk, and binary chunk. Returns the total number of bytes
+/// written.
+pub fn export_glb_to_writer<W: std::io::Write>(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    opts: &GlbOptions,
+    writer: &mut W,
+) -> Result<usize> {
+    export_glb_with_to_writer(doc, model, world, bodies, name, opts, default_mesh_jobs, writer)
 }
 
 /// The export path with a mesher supplied, so tests can count and reorder tessellations.
@@ -378,6 +395,32 @@ fn export_glb_with(
     opts: &GlbOptions,
     mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
 ) -> Result<Vec<u8>> {
+    let (tree_nodes, out, materials) = prepare_glb(doc, model, world, bodies, opts, mesh_jobs)?;
+    write_glb(name, &tree_nodes, &out, &materials, opts.face_ids)
+}
+
+fn export_glb_with_to_writer<W: std::io::Write>(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    name: &str,
+    opts: &GlbOptions,
+    mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
+    writer: &mut W,
+) -> Result<usize> {
+    let (tree_nodes, out, materials) = prepare_glb(doc, model, world, bodies, opts, mesh_jobs)?;
+    write_glb_to_writer(name, &tree_nodes, &out, &materials, opts.face_ids, writer)
+}
+
+fn prepare_glb(
+    doc: &Document,
+    model: &ModelState,
+    world: &ModelState,
+    bodies: &[String],
+    opts: &GlbOptions,
+    mesh_jobs: impl FnOnce(&[MeshJob<'_>], MeshQuality) -> Result<Vec<Mesh>>,
+) -> Result<(Vec<GlbNode>, Vec<GlbBody>, Vec<GlbMaterial>)> {
     let _span = solidcraft_profile::span("io", "export_glb");
     let sel = selected(world, bodies)?;
     // Each placed body's definition, owner and occurrence path, by its world name.
@@ -518,7 +561,7 @@ fn export_glb_with(
         total = add_to_budget(total, &body)?;
         out.push(body);
     }
-    write_glb(name, &tree.nodes, &out, &materials, opts.face_ids)
+    Ok((tree.nodes, out, materials))
 }
 
 /// A body's arrays as they go in the binary chunk, checked: positions (mm, f32), unit normals
@@ -745,7 +788,7 @@ impl Chunk {
 /// The GLB of `bodies` with `materials` under the occurrence nodes `tree`, its scene named `name`.
 /// The root is node 0, the occurrences follow in order, then the bodies. With `face_ids` every
 /// point has its face's number as [`FACE_ID`].
-fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial], face_ids: bool) -> Result<Vec<u8>> {
+fn build_glb_parts(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial], face_ids: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     check_budget(bodies)?;
     let mut chunk = Chunk::default();
     // Each node's children by the node they sit in: 0 the root, 1 + i occurrence i.
@@ -855,36 +898,74 @@ fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbM
         gltf["extensionsUsed"] = json!(used);
     }
     let json = serde_json::to_vec(&gltf).map_err(|e| IoError::Invalid(e.to_string()))?;
-    container(&json, &chunk.bin)
+    Ok((json, chunk.bin))
 }
 
-/// A GLB container of `json` and `bin`, each chunk padded to four bytes (the JSON with spaces,
-/// the binary with zeros), with every length checked to fit the format's 32 bits.
-fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
+fn write_glb(name: &str, tree: &[GlbNode], bodies: &[GlbBody], materials: &[GlbMaterial], face_ids: bool) -> Result<Vec<u8>> {
+    let (json, bin) = build_glb_parts(name, tree, bodies, materials, face_ids)?;
+    container(&json, &bin)
+}
+
+fn write_glb_to_writer<W: std::io::Write>(
+    name: &str,
+    tree: &[GlbNode],
+    bodies: &[GlbBody],
+    materials: &[GlbMaterial],
+    face_ids: bool,
+    writer: &mut W,
+) -> Result<usize> {
+    let (json, bin) = build_glb_parts(name, tree, bodies, materials, face_ids)?;
+    write_container(&json, &bin, writer)
+}
+
+fn container_lengths(json: &[u8], bin: &[u8]) -> Result<(usize, usize, usize, usize, usize)> {
     let pad = |n: usize| (4 - n % 4) % 4;
-    let json_len = json.len() + pad(json.len());
-    let bin_len = bin.len() + pad(bin.len());
+    let json_pad = pad(json.len());
+    let bin_pad = pad(bin.len());
+    let json_len = json.len() + json_pad;
+    let bin_len = bin.len() + bin_pad;
     let total = 12usize
         .checked_add(8 + json_len)
         .and_then(|n| n.checked_add(if bin.is_empty() { 0 } else { 8 + bin_len }))
         .filter(|n| *n <= MAX_GLB_BYTES)
         .ok_or_else(|| IoError::Invalid(format!("the model is too large for a GLB file (at most {} MiB)", MAX_GLB_BYTES >> 20)))?;
+    Ok((json_pad, bin_pad, json_len, bin_len, total))
+}
+
+/// Writes a GLB container of `json` and `bin` to `writer`, each chunk padded to four bytes (the
+/// JSON with spaces, the binary with zeros), with every length checked to fit the format's 32
+/// bits. Returns the total number of bytes written.
+fn write_container<W: std::io::Write>(json: &[u8], bin: &[u8], writer: &mut W) -> Result<usize> {
+    let (json_pad, bin_pad, json_len, bin_len, total) = container_lengths(json, bin)?;
     let u32_of = |n: usize| u32::try_from(n).map_err(|_| IoError::Invalid("the model is too large for a GLB file".into()));
+    let io_err = |e: std::io::Error| IoError::Invalid(e.to_string());
+    writer.write_all(b"glTF").map_err(io_err)?;
+    writer.write_all(&2u32.to_le_bytes()).map_err(io_err)?;
+    writer.write_all(&u32_of(total)?.to_le_bytes()).map_err(io_err)?;
+    writer.write_all(&u32_of(json_len)?.to_le_bytes()).map_err(io_err)?;
+    writer.write_all(b"JSON").map_err(io_err)?;
+    writer.write_all(json).map_err(io_err)?;
+    if let Some(spaces) = b"   ".get(..json_pad) {
+        writer.write_all(spaces).map_err(io_err)?;
+    }
+    if !bin.is_empty() {
+        writer.write_all(&u32_of(bin_len)?.to_le_bytes()).map_err(io_err)?;
+        writer.write_all(b"BIN\0").map_err(io_err)?;
+        writer.write_all(bin).map_err(io_err)?;
+        if let Some(zeros) = [0u8; 3].get(..bin_pad) {
+            writer.write_all(zeros).map_err(io_err)?;
+        }
+    }
+    Ok(total)
+}
+
+/// A GLB container of `json` and `bin`, each chunk padded to four bytes (the JSON with spaces,
+/// the binary with zeros), with every length checked to fit the format's 32 bits.
+fn container(json: &[u8], bin: &[u8]) -> Result<Vec<u8>> {
+    let (_, _, _, _, total) = container_lengths(json, bin)?;
     let mut out = Vec::new();
     out.try_reserve_exact(total).map_err(|_| IoError::Invalid("not enough memory for the GLB file".into()))?;
-    out.extend_from_slice(b"glTF");
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&u32_of(total)?.to_le_bytes());
-    out.extend_from_slice(&u32_of(json_len)?.to_le_bytes());
-    out.extend_from_slice(b"JSON");
-    out.extend_from_slice(json);
-    out.extend(std::iter::repeat_n(b' ', pad(json.len())));
-    if !bin.is_empty() {
-        out.extend_from_slice(&u32_of(bin_len)?.to_le_bytes());
-        out.extend_from_slice(b"BIN\0");
-        out.extend_from_slice(bin);
-        out.extend(std::iter::repeat_n(0u8, pad(bin.len())));
-    }
+    let _written = write_container(json, bin, &mut out)?;
     Ok(out)
 }
 
