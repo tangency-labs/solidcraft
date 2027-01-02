@@ -20,17 +20,20 @@
 //! meets Q's plane on Q's own edge with the wall: a second bend within the width leaves the blend
 //! as it is made.
 
+use crate::blend::carried_face::plane_normal;
 use crate::blend::fill_past_flat::{across, normal_on, of_face_first, others_at};
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_THUMBWEIGHT_EQUAL_AREA};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
+use crate::curve::curve::p2::CurveKind;
 use crate::geom::extent3d::Extent3d;
 use crate::math::det;
 use crate::query::api_queries::edge_closest_point;
 use crate::query::api_queries::{closest_on_faces, face_reach_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::linear_face_surface_box;
-use crate::topology::{edge, BrepId, EdgeId, FaceId, VertexId};
+use crate::surface::surface::SurfaceKind;
+use crate::topology::{edge, face, BrepId, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 const OP: &str = "blend::fill_up_rise::plan";
@@ -573,6 +576,9 @@ fn past_end(
     let inside = within + along * ((low_in + high_in) * 0.5);
     // a piece that is cut off reaches down into what the blend has taken off already, not past the
     // other end of its edge
+    if !w.concave && !what_stands_is_square(k, b, w, section.leg, [end, rising], tol)? {
+        return Ok(None);
+    }
     let (length, below, start, wide) = if w.concave {
         (to - from + 2.0 * reach, None, from - reach, 2.0 * reach)
     } else {
@@ -581,7 +587,8 @@ fn past_end(
             .flatten()
             .fold(0.0_f64, |low, &p| low.min((p - at).dot(along)));
         let edge = (w.end - w.start).length();
-        // as deep as nothing stands in the way, such as the foot of a boss the blend went round
+        // as deep as nothing stands in the way, such as the foot of a boss the blend went round or
+        // another blend's fill
         let mut free = None;
         for share in [1.0, 0.25, 0.05, 0.01] {
             let start = floor - (section.leg * share).min(0.25 * edge);
@@ -592,7 +599,21 @@ fn past_end(
                 (past, past_end, past_rising),
             ];
             let cap = tops.map(|(p, low, high)| p + along * low.max(high).max(start));
-            if prism_stands_clear(k, b, ground, cap, [wall, other, end, rising], tol)? {
+            let prism = [ground, cap];
+            let mut alone = true;
+            for (&e, &size) in edges.iter().zip(each) {
+                alone = alone
+                    && (e == w.edge
+                        || apart(
+                            k,
+                            b,
+                            (w, section.leg),
+                            (e, size, kind),
+                            prism.as_flattened(),
+                            tol,
+                        )?);
+            }
+            if alone && prism_stands_clear(k, b, ground, cap, [wall, other, end, rising], tol)? {
                 free = Some(start);
                 break;
             }
@@ -642,7 +663,16 @@ fn past_end(
         on_blend: rib + along * ((low_rib + high_rib) * 0.5),
     };
     for (&e, &size) in edges.iter().zip(each) {
-        if e != w.edge && !apart(k, b, e, size, kind, hull.as_flattened(), tol)? {
+        if e != w.edge
+            && !apart(
+                k,
+                b,
+                (w, section.leg),
+                (e, size, kind),
+                hull.as_flattened(),
+                tol,
+            )?
+        {
             return Ok(None);
         }
     }
@@ -700,20 +730,108 @@ fn bend_on_the_other_wall(
     Ok(runs_past.then_some(at))
 }
 
+/// Whether all that stands on the two faces of the convex edge of `w`, within the blend's width `leg`
+/// of it, stands square to them. The blend keeps a boss there and carries its faces on into the part:
+/// one that leans, or a top that does, comes to lie elsewhere there than where the boss stands, so
+/// where the boss keeps off the piece says nothing of what the piece would take. `rest` are the two
+/// faces at the edge's end.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and evaluations.
+fn what_stands_is_square(
+    k: &Kernel,
+    b: &Brep,
+    w: &StraightWedge,
+    leg: f64,
+    rest: [FaceId; 2],
+    tol: f64,
+) -> Result<bool> {
+    for ((&wall, &out), &into) in w.faces.iter().zip(&w.normals).zip(&w.into) {
+        for foot in face::p4::edges(b, wall, None, false, None)? {
+            if foot == w.edge {
+                continue;
+            }
+            let Some(beside) = across(b, foot, wall)? else {
+                return Ok(false);
+            };
+            if w.faces.contains(&beside) || rest.contains(&beside) {
+                continue;
+            }
+            // a bent edge comes no nearer between two of its points than they are apart
+            let points = points_on(k, b, foot)?;
+            let pairs = points.iter().zip(points.iter().skip(1));
+            let apart = pairs.fold(0.0_f64, |most, (&p, &q)| most.max((q - p).length()));
+            let straight = match edge::curve(b, foot)? {
+                Some(c) => matches!(c.kind(), CurveKind::Line(_)),
+                None => false,
+            };
+            let off = points
+                .iter()
+                .fold(f64::INFINITY, |off, &p| off.min((p - w.start).dot(into)));
+            if off - if straight { 0.0 } else { apart } >= leg - tol {
+                continue;
+            }
+            let edges = face::p4::edges(b, beside, None, false, None)?;
+            // (a dome has no edge but its foot)
+            let mut stands = edges.len() == 1;
+            for &e in &edges {
+                stands = stands
+                    || points_on(k, b, e)?
+                        .iter()
+                        .any(|&p| (p - w.start).dot(out) > tol);
+            }
+            if stands && !runs_along(k, b, beside, out, tol)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// How many spans of an edge [`points_on`] gives the ends of.
+const SPANS: u32 = 32;
+
+/// Points along the edge `e`, its ends among them.
+fn points_on(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Vec<Point3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(Vec::new());
+    };
+    let interval = b.edge(e)?.interval;
+    (0..=SPANS)
+        .map(|i| curve.evaluate_point(k, interval.evaluate(f64::from(i) / f64::from(SPANS))))
+        .collect()
+}
+
+/// Whether the face `f` is a flat or a cylinder that runs along `way`.
+fn runs_along(k: &Kernel, b: &Brep, f: FaceId, way: Vec3, tol: f64) -> Result<bool> {
+    if let Some(normal) = plane_normal(k, b, f, tol)? {
+        return Ok(normal.dot(way).abs() <= CORNER);
+    }
+    let Some(surface) = face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    let axis = cone.rev().position().z_axis().unitize();
+    Ok(cone.is_cylinder() && axis.is_ok_and(|axis| axis.cross(way).length() <= CORNER))
+}
+
 /// Whether the blend `size` of the picked edge `e` keeps off the hull of `corners`. Between flat
 /// faces what it takes or fills lies in the prism of its corner and two contacts, run on past the
 /// edge's ends by the length of a leg: it keeps off where one side of that prism has all the
 /// corners beyond it. Of any other edge, where the edge is further off than four sizes, the
-/// contacts of a round between faces 28 degrees apart.
+/// contacts of a round between faces 28 degrees apart. The fill of a concave edge on a face that the
+/// blend of the convex edge of `own`, `own_leg` wide, takes off under it follows that one down
+/// behind the face ([`fill_keeps_off`]).
 ///
 /// # Errors
 /// The kernel's errors from the topology walks, evaluations and distances.
 fn apart(
     k: &Kernel,
     b: &mut Brep,
-    e: EdgeId,
-    size: f64,
-    kind: Across,
+    (own, own_leg): (&StraightWedge, f64),
+    (e, size, kind): (EdgeId, f64, Across),
     corners: &[Point3],
     tol: f64,
 ) -> Result<bool> {
@@ -734,6 +852,23 @@ fn apart(
         }
         return Ok(true);
     };
+    if w.concave && !own.concave {
+        for (side, (face, into)) in w.faces.iter().zip(&w.into).enumerate() {
+            let shared = own.faces.iter().zip(&own.into).find(|(f, _)| *f == face);
+            let Some((_, &own_into)) = shared else {
+                continue;
+            };
+            let past = w.along * section.leg;
+            let stays = [w.start - past, w.end + past].iter().all(|&end| {
+                [end, end + *into * section.leg]
+                    .iter()
+                    .all(|&p| (p - own.start).dot(own_into) >= own_leg - tol)
+            });
+            if !stays {
+                return fill_keeps_off(k, b, &w, &section, side, corners, tol);
+            }
+        }
+    }
     let ([i0, i1], [n0, n1]) = (w.into, w.normals);
     let length = (w.end - w.start).length();
     // on the side of each face the blend lies on: out of a concave edge's, into a convex one's
@@ -748,6 +883,80 @@ fn apart(
         || beyond(i0 + i1, section.leg * (1.0 + i0.dot(i1)))
         || beyond(w.along, length + section.leg)
         || beyond(-w.along, section.leg))
+}
+
+/// Whether the fill of `w`'s blend of section `section` keeps off the hull of `corners` also where
+/// its face `side` is taken off beside it. The ball that rolls in `w` touches the other face, so
+/// its fill stays within the ball's width of that one (a chamfer's within twice its leg), and no
+/// further behind the face `side`. Past an end of the edge it runs on to the one flat face that
+/// bounds it there, however that leans; where that is not one flat face, nothing is known of it.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and evaluations.
+fn fill_keeps_off(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    section: &Section,
+    side: usize,
+    corners: &[Point3],
+    tol: f64,
+) -> Result<bool> {
+    let (Some(&wall), Some(&out), Some(&into), Some(&up), Some(&off)) = (
+        w.faces.get(side),
+        w.normals.get(side),
+        w.into.get(side),
+        w.into.get(1 - side),
+        w.normals.get(1 - side),
+    ) else {
+        return Ok(false);
+    };
+    let wide = 2.0
+        * match section.shape {
+            Shape::Chord => section.leg,
+            Shape::Ball(radius, _) | Shape::Smooth(radius, _) => radius,
+        };
+    let beyond = |from: Point3, direction: Vec3, reach: f64| {
+        corners
+            .iter()
+            .all(|&c| (c - from).dot(direction) >= reach - tol)
+    };
+    if beyond(w.start, off, wide) {
+        return Ok(true);
+    }
+    // the fill's section lies within these four, and the same behind the wall
+    let along_wall = into * (wide / into.dot(off));
+    let along_side = up * wide.max(section.leg);
+    let around = [Vec3::ZERO, along_wall, along_side, along_wall + along_side];
+    let [first, last] = w.vertices;
+    for (v, at, along) in [(first, w.start, -w.along), (last, w.end, w.along)] {
+        let Some(others) = others_at(b, v, w.edge)? else {
+            continue;
+        };
+        let Some([_, turn]) = of_face_first(b, others, wall)? else {
+            continue;
+        };
+        let Some(t) = flat_wedge(k, b, turn, tol)? else {
+            continue;
+        };
+        let end = t.faces.iter().zip(&t.normals);
+        let end = end.into_iter().find(|(f, _)| !w.faces.contains(f));
+        let Some(&normal) = end.map(|(_, normal)| normal) else {
+            continue;
+        };
+        let rate = along.dot(normal);
+        if rate.abs() <= CORNER {
+            continue;
+        }
+        let past = around
+            .iter()
+            .flat_map(|&by| [by, by - out * wide])
+            .fold(0.0_f64, |past, by| past.max(-by.dot(normal) / rate));
+        if beyond(at, along, past) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How many times the piece is halved at most, and how many parts of it are measured at once,

@@ -1237,9 +1237,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
 - **A blend whose end face stops at a rising one.** The End of a round or chamfer lies on the end
   face E carried on as far as the rails need. Where E stops at an inside edge short of a rail and a
   flat face Q rises from there (an arm's top, level beside the corner and then sloping up), a
-  concave blend's fill ended on E's plane beside Q, an open ledge between them (#41953), and a
-  convex blend's cut ended on E's plane inside the part, which kept what hung over it under Q
-  (#46616). What is missing is the blend's own section, along the edge, between E's plane and Q's:
+  concave blend's fill ended on E's plane beside Q, an open ledge between them, and a convex blend's
+  cut ended on E's plane inside the part, which kept what hung over it under Q. What is missing is
+  the blend's own section, along the edge, between E's plane and Q's:
   the section's prism within the wedge the two planes make. It is planned before the blends and
   joined on, or cut off, after them (`blend/fill_up_rise.rs`), only between flat faces, where three
   edges meet at the edge's end and at the inside edge's, Q's own edge with the wall runs on past the

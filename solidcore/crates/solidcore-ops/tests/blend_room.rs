@@ -7896,6 +7896,84 @@ fn a_blend_cut_on_up_a_rising_face_leaves_a_boss_beside_its_end_whole() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A boss round the far end of the wall that reaches within the round's width of the edge, its near
+/// side leaning away and its top falling from the wall: the round carries its faces on into the part,
+/// where they reach over its top at the wall (#46616). Nothing is cut out of that: the volume is that
+/// of the same round made before the top is sloped.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+#[test]
+fn a_round_under_a_rising_face_keeps_a_leaning_boss_within_its_width() {
+    all_fixes();
+    let (phi, leg) = (f64::to_radians(61.754), 4.9189);
+    let (low, high, off) = ([0.0248, 0.017], [0.8486, 1.0397], -3.8566);
+    let r = leg * det::tan(phi / 2.0);
+    // `s` along the wall at the angle `phi` from the edge, `t` out from it
+    let (c, d) = (det::cos(phi), det::sin(phi));
+    let at = |s: f64, t: f64| (c * s - d * t, d * s + c * t);
+    let boss = || {
+        let (near, lean, out) = (3.758, 1.2786, 6.3);
+        // past the far end of the wall, 12 from the edge
+        let plan = [
+            at(8.0, -leg),
+            at(16.0, 0.0),
+            at(16.0, out),
+            at(near + lean * out, out),
+            at(near, 0.0),
+            at(near, -leg),
+        ];
+        let block = prism(&plan, 50.0);
+        let under = make_box([-60.0, -60.0, -1.0], [120.0, 120.0, 33.0]).unwrap();
+        let block = with_tool(block, under, BooleanOp::Subtract);
+        // the top: 39.5364 high at the wall, falling by 30 degrees from there
+        let fall = f64::to_radians(30.0);
+        let (sine, rise) = (det::sin(fall), det::cos(fall));
+        let space = make_box([-60.0, -60.0, 0.0], [120.0, 120.0, 90.0]).unwrap();
+        let over = placed(space, [0.0, 0.0, 39.5364], [-d * sine, c * sine, rise]);
+        with_tool(block, over, BooleanOp::Subtract)
+    };
+    let part = || with_tool(post(phi), boss(), BooleanOp::Union);
+    let rounded = |b: &Body| {
+        let e = edge_at(b, [0.0, 0.0, 20.0]);
+        blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    };
+    let first = part();
+    rounded(&first);
+    let first = sloped(first, low, high, off).volume(1e-11).unwrap();
+    let b = sloped(part(), low, high, off);
+    rounded(&b);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let after = b.volume(1e-11).unwrap();
+    assert!((after - first).abs() < 1e-6, "{after}, made first {first}");
+}
+
+/// A boss on the wall beside that end, clear of the round, with the edge at its foot rounded in the
+/// same step: that round's fill runs into the space the first one's end is cut through (#46616). It
+/// stays whole: the volume is that of the two rounds made before the top is sloped.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+#[test]
+fn a_round_cut_on_up_a_rising_face_leaves_the_round_at_a_bosss_foot_whole() {
+    all_fixes();
+    let phi = f64::to_radians(105.0);
+    let (low, high, off) = ([0.4806, 0.138], [0.1939, -0.049], 0.03825);
+    let r = 1.275 * det::tan(phi / 2.0);
+    let part = || {
+        let boss = make_box([1.3585, -1.9, 36.8239], [2.55, 2.0, 2.55]).unwrap();
+        with_tool(post(phi), boss, BooleanOp::Union)
+    };
+    let rounded = |b: &Body| {
+        let edges = [[0.0, 0.0, 20.0], [1.3585, 0.0, 38.1]].map(|at| edge_at(b, at));
+        blend(b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+    };
+    let first = part();
+    rounded(&first);
+    let first = sloped(first, low, high, off).volume(1e-11).unwrap();
+    let b = sloped(part(), low, high, off);
+    rounded(&b);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let after = b.volume(1e-11).unwrap();
+    assert!((after - first).abs() < 1e-6, "{after}, made first {first}");
+}
+
 /// As [`a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it`], of the inside
 /// corner between two walls at the angle `phi`, whose top rises beside one of them: the chamfer or
 /// round fills on up to that face too. What it adds is what the same blend adds before the top is
