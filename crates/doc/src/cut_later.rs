@@ -136,5 +136,7 @@ fn leaves_faces_be(kind: &FeatureKind) -> bool {
             | FeatureKind::Boss { .. }
             | FeatureKind::Move { .. }
             | FeatureKind::Align { .. }
+            // Only labels bodies.
+            | FeatureKind::AmalgamTag { .. }
     )
 }

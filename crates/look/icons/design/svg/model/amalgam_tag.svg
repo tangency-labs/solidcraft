@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Amalgam Tag</title>
+  <path d="M8.36 21L27.41 32L27.41 54L8.36 43Z" fill="#b8c3cf"/>
+  <path d="M46.46 21L27.41 32L27.41 54L46.46 43Z" fill="#8e9faf"/>
+  <path d="M27.41 10L46.46 21L27.41 32L8.36 21Z" fill="#e2e8ef"/>
+  <path d="M27.41 10L46.46 21L46.46 43L27.41 54L8.36 43L8.36 21Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.36 21L27.41 32L46.46 21" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27.41 32L27.41 54" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32.41 25L43.41 25L54.41 36L42.41 48L31.41 37Z" fill="#ffffff" stroke="#ffffff" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32.41 25L43.41 25L54.41 36L42.41 48L31.41 37Z" fill="#b9ddf8" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M35.11 31A2.3 2.3 0 1 0 39.71 31A2.3 2.3 0 1 0 35.11 31Z" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M40.41 37L44.41 41" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

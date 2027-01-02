@@ -165,7 +165,8 @@ impl<'a> NumberedPieces<'a> {
 }
 
 /// The numbered pieces `f` refers to: in its picked faces and edges, the planes and construction
-/// references it holds, its sketch's links and the frames an Align goes from and to.
+/// references it holds, its sketch's links, the frames an Align goes from and to and the seat of an
+/// Amalgam Tag.
 pub fn numbered_pieces_of(f: &Feature) -> Vec<NumberedPieces<'_>> {
     let mut out = Vec::new();
     for name in f.face_names.iter().chain(&f.edge_names) {
@@ -183,12 +184,15 @@ pub fn numbered_pieces_of(f: &Feature) -> Vec<NumberedPieces<'_>> {
             }
         }
     }
-    if let crate::FeatureKind::Align { from_frame, to_frame, .. } = &f.kind {
-        for frame in [from_frame, to_frame].into_iter().flatten() {
-            if let crate::AlignFrame::Origin { origin } = frame {
-                for name in origin.snap.face_names() {
-                    numbered_in(name, &mut out);
-                }
+    let frames = match &f.kind {
+        crate::FeatureKind::Align { from_frame, to_frame, .. } => [from_frame.as_ref(), to_frame.as_ref()],
+        crate::FeatureKind::AmalgamTag { seat, .. } => [seat.as_ref(), None],
+        _ => [None, None],
+    };
+    for frame in frames.into_iter().flatten() {
+        if let crate::AlignFrame::Origin { origin } = frame {
+            for name in origin.snap.face_names() {
+                numbered_in(name, &mut out);
             }
         }
     }
@@ -278,6 +282,17 @@ mod tests {
         let snap = crate::joints::Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top#2".into()), x: None, mesh_centre: false };
         *to_frame = Some(crate::AlignFrame::Origin { origin: Box::new(crate::joints::JointOrigin::new(0, snap)) });
         let mut doc = crate::Document::new("Align");
+        let id = doc.add_feature(kind, None).unwrap();
+        let read: Vec<&str> = numbered_pieces_of(doc.feature(id).unwrap()).iter().map(|n| n.pieces).collect();
+        assert_eq!(read, ["F2:top"]);
+    }
+
+    #[test]
+    fn a_face_under_the_seat_of_an_amalgam_tag_is_read() {
+        let snap = crate::joints::Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top#2".into()), x: None, mesh_centre: false };
+        let seat = crate::AlignFrame::Origin { origin: Box::new(crate::joints::JointOrigin::new(0, snap)) };
+        let kind = crate::FeatureKind::AmalgamTag { remove: vec!["Pocket".into()], add: Vec::new(), new: Vec::new(), seat: Some(seat) };
+        let mut doc = crate::Document::new("Tag");
         let id = doc.add_feature(kind, None).unwrap();
         let read: Vec<&str> = numbered_pieces_of(doc.feature(id).unwrap()).iter().map(|n| n.pieces).collect();
         assert_eq!(read, ["F2:top"]);

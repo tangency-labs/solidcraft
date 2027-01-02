@@ -522,6 +522,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("paper_blueprint_ink", "the drawing's one ink on a blueprint sheet; no category is told by its colour"),
     ("paper_prussian_blue", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
     ("paper_prussian_blue_ink", "the drawing's one ink on a Prussian blue sheet; no category is told by its colour"),
+    ("amalgam_remove", "a tool design's Remove body; the tag's list and the see-through drawing tell it, not its hue"),
     ("library_highlights", "user-assigned named labels, not application status; menu/tooltip name each colour and library tests guard card contrast"),
     ("figure_white", "neutral axis label and highlight ink; letters identify the axes"),
     ("figure_black", "neutral hatching and shadows; pattern and geometry carry the meaning"),

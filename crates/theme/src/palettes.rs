@@ -220,6 +220,8 @@ impl Tokens {
             preview_new: Color32::from_rgb(240, 225, 105),
             preview_sketch: Color32::from_rgb(32, 190, 96),
             preview_cut: Color32::from_rgba_unmultiplied_const(232, 84, 44, 110),
+            // Magenta at 20 %: the colour games give a missing picture, "not the real thing".
+            amalgam_remove: Color32::from_rgba_unmultiplied_const(255, 0, 255, 51),
             navigator_face: Color32::from_rgb(236, 239, 244),
             navigator_border: Color32::from_rgb(85, 94, 110),
             navigator_text: Color32::from_rgb(38, 42, 50),

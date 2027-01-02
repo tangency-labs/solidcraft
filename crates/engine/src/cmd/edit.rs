@@ -3198,6 +3198,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Mirror { .. }
                 | FeatureKind::Move { .. }
                 | FeatureKind::Emboss { .. }
+                | FeatureKind::AmalgamTag { .. }
         )
     };
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
@@ -3331,6 +3332,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     nf.added_by_open = f.added_by_open.clone().filter(|_| nf.kind == f.kind);
     keeps_source(&f.kind, &nf.kind, cmd)?;
     hole_edit_sizes(s, set, &f, &mut nf, cmd)?;
+    // A tag changes no body, so a failed check must be refused here rather than stored as
+    // an errored timeline feature. Read the bodies and seat where the tag stands.
+    if let FeatureKind::AmalgamTag { remove, add, new, seat } = &nf.kind {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "tagged bodies and seat"));
+        }
+        if let Some(seat) = seat {
+            super::amalgam::seat_on_component(s, seat, nf.component, cmd)?;
+        }
+        let st = s.model.state_before(id);
+        solidcraft_doc::amalgam::check_tag(&s.doc, &st, remove, add, new, seat.as_ref()).map_err(|e| bad(cmd, e.to_string()))?;
+    }
     if repick_align {
         s.flush_deferred_edits_checked()?;
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks, align_sent)?;

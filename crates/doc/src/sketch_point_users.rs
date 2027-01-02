@@ -16,9 +16,9 @@ type Hit<'a> = &'a dyn Fn(PickOn<'_>) -> bool;
 impl Document {
     /// The names of everything that holds a point of sketch `sketch` whose id is `gone`: features
     /// (a To Object, a construction, a hole's points, a loft's end, the frames of an Align or a
-    /// Combine), the sketches it is projected into, joints, joint origins, motion links, motion
-    /// traces, images that follow it, occurrences mirrored across a plane through it and annotation
-    /// planes on one. A reference nested too deep to read counts as one. A new kind of reference to
+    /// Combine, the seat of an Amalgam Tag), the sketches it is projected into, joints, joint
+    /// origins, motion links, motion traces, images that follow it, occurrences mirrored across a
+    /// plane through it and annotation planes on one. A reference nested too deep to read counts as one. A new kind of reference to
     /// a sketch point belongs here too (`each_saved_place_for_a_sketch_point_is_known`).
     pub fn sketch_point_users(&self, sketch: u64, gone: &dyn Fn(&str) -> bool) -> Vec<String> {
         let hit = |on: PickOn<'_>| matches!(on, PickOn::SketchPoint { sketch: of, point } if of == sketch && gone(point));
@@ -109,16 +109,21 @@ fn feature_on(kind: &FeatureKind, hit: Hit<'_>) -> bool {
         FeatureKind::Loft { sections, .. } => {
             sections.iter().any(|s| s.point.as_deref().is_some_and(|point| hit(PickOn::SketchPoint { sketch: s.sketch.0, point })))
         }
-        FeatureKind::Align { from_frame, to_frame, .. } => from_frame.iter().chain(to_frame).any(|frame| match frame {
-            AlignFrame::Origin { origin } => origin_on(origin, hit),
-            AlignFrame::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: sketch.0, point }),
-            AlignFrame::SketchCurve { .. } => false,
-        }),
+        FeatureKind::Align { from_frame, to_frame, .. } => from_frame.iter().chain(to_frame).any(|frame| frame_on(frame, hit)),
+        FeatureKind::AmalgamTag { seat, .. } => seat.as_ref().is_some_and(|frame| frame_on(frame, hit)),
         FeatureKind::Combine { placement, .. } => placement.iter().any(|rule| origin_on(&rule.target, hit) || origin_on(&rule.tool, hit)),
         FeatureKind::Sketch { sketch, .. } => projects(sketch, hit),
         _ => false,
     };
     own || kind.stands_on(hit)
+}
+
+fn frame_on(frame: &AlignFrame, hit: Hit<'_>) -> bool {
+    match frame {
+        AlignFrame::Origin { origin } => origin_on(origin, hit),
+        AlignFrame::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: sketch.0, point }),
+        AlignFrame::SketchCurve { .. } => false,
+    }
 }
 
 fn origin_on(origin: &JointOrigin, hit: Hit<'_>) -> bool {
@@ -165,9 +170,9 @@ mod tests {
     }
 
     /// What a command does not easily make: joints, motion links, a motion trace, the origins that
-    /// place a Combine's tool, a mirror plane, an annotation plane and a projection inside a
-    /// projection. Each holds point `p2` of sketch 3, and none of them point `p1`, nor `p2` of
-    /// another sketch.
+    /// place a Combine's tool, the seat of an Amalgam Tag, a mirror plane, an annotation plane and a
+    /// projection inside a projection. Each holds point `p2` of sketch 3, and none of them point
+    /// `p1`, nor `p2` of another sketch.
     #[test]
     fn what_holds_a_sketch_point_by_its_id_is_named() {
         let origin = json!({"occurrence": 0, "snap": {"type": "sketch_point", "sketch": 3, "point": "p2"}});
@@ -209,6 +214,11 @@ mod tests {
             "placement": [{"type": "concentric", "target": away, "tool": origin}]});
         doc.add_feature(read(combine), Some("Fit")).unwrap();
         cases.push(("Fit", doc));
+        for seat in [json!({"type": "origin", "origin": origin}), json!({"type": "sketch_point", "sketch": 3, "point": "p2"})] {
+            let mut doc = Document::default();
+            doc.add_feature(read(json!({"type": "amalgam_tag", "remove": ["A"], "seat": seat})), Some("Tool")).unwrap();
+            cases.push(("Tool", doc));
+        }
         let mut doc = Document::default();
         let nested = json!({"type": "intersection", "a": {"type": "origin"}, "b": {"type": "sketch_point", "sketch": 3, "point": "p2"}});
         let mut copy = solidcraft_sketch::Sketch::new();
@@ -236,8 +246,8 @@ mod tests {
         (
             "read by `feature_on`",
             "FeatureKind.Hole.points SketchPoints.ids FeatureKind.Loft.sections LoftSection.point FeatureKind.Align.from_frame \
-             FeatureKind.Align.to_frame AlignFrame.Origin.origin AlignFrame.SketchPoint.point FeatureKind.Combine.placement \
-             CombineConstraint.target CombineConstraint.tool FeatureKind.Sketch.sketch",
+             FeatureKind.Align.to_frame AlignFrame.Origin.origin AlignFrame.SketchPoint.point FeatureKind.AmalgamTag.seat \
+             FeatureKind.Combine.placement CombineConstraint.target CombineConstraint.tool FeatureKind.Sketch.sketch",
         ),
         (
             "read by `snap_on` and `source_on`",

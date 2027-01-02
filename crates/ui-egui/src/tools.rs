@@ -281,6 +281,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "solid.amalgam_tag",
+            reason: "The tag is made by command only until Amalgamate has its dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.weld_check",
             reason: "colours the weld beads by how they stand, on or off, and opens nothing",
         })

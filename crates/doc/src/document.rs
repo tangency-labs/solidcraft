@@ -5571,6 +5571,23 @@ pub enum FeatureKind {
         file: String,
         meshes: Vec<MeshData>,
     },
+    /// Amalgam Tag: makes this design a tool that other designs place with Amalgamate.
+    /// Where it is placed, its `remove` bodies are cut from the bodies named for them, then its
+    /// `add` bodies are joined into the bodies named for those, and its `new` bodies come in as
+    /// a part of their own. It changes no geometry; its name is the feature's name
+    /// ([`crate::amalgam`]).
+    AmalgamTag {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        new: Vec<BodyName>,
+        /// The tool's origin: the frame placed at each place the tool goes, its z on the place's
+        /// z. None: the design's origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat: Option<AlignFrame>,
+    },
     /// Repair Part (#8371): faces SMLib refuses rebuilt on their own surfaces, free edges that
     /// pair up within `gap` sewn, and, when `patch_holes`, the loops of free edges left patched
     /// and sewn in (`kernel::repair`).
@@ -7505,6 +7522,7 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => "MeshConvertFeature",
             FeatureKind::MeshReduce { .. } => "MeshReduceFeature",
             FeatureKind::Repair { .. } => "RepairFeature",
+            FeatureKind::AmalgamTag { .. } => "AmalgamTagFeature",
             FeatureKind::CapturePosition { .. } => "CapturePositionFeature",
         }
     }
@@ -7627,6 +7645,7 @@ impl FeatureKind {
             FeatureKind::MeshReduce { .. } => "mesh_reduce",
             FeatureKind::MeshImport { .. } => "mesh_import",
             FeatureKind::Repair { .. } => "repair",
+            FeatureKind::AmalgamTag { .. } => "amalgam_tag",
             FeatureKind::CapturePosition { .. } => "capture_position",
         }
     }
@@ -7748,6 +7767,7 @@ impl FeatureKind {
             "MeshConvertFeature" => "mesh_convert",
             "MeshReduceFeature" => "mesh_reduce",
             "RepairFeature" => "repair",
+            "AmalgamTagFeature" => "amalgam_tag",
             "CapturePositionFeature" => "capture_position",
             _ => return None,
         })
@@ -7885,6 +7905,7 @@ impl FeatureKind {
             FeatureKind::MeshConvert { .. } => DefaultFeatureKind::ConvertMesh,
             FeatureKind::MeshReduce { .. } => DefaultFeatureKind::ReduceMesh,
             FeatureKind::Repair { .. } => DefaultFeatureKind::Repair,
+            FeatureKind::AmalgamTag { .. } => DefaultFeatureKind::AmalgamTag,
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
     }
@@ -7993,6 +8014,7 @@ impl FeatureKind {
                 | FeatureKind::ConstructionAxis { .. }
                 | FeatureKind::ConstructionPoint { .. }
                 | FeatureKind::CapturePosition { .. }
+                | FeatureKind::AmalgamTag { .. }
                 | FeatureKind::Remove { .. }
                 | FeatureKind::FrameMemberTurn { .. }
         )
@@ -8159,6 +8181,7 @@ define_default_feature_kinds!(
     Form => ("Form", "feature_name.Form", None),
     ConvertMesh => ("ConvertMesh", "feature_name.ConvertMesh", Some("cmd.mesh_convert")),
     ReduceMesh => ("ReduceMesh", "feature_name.ReduceMesh", Some("cmd.mesh_reduce")),
+    AmalgamTag => ("Amalgam Tag", "feature_name.AmalgamTag", Some("ui.feature_kind.amalgam_tag")),
     Repair => ("Repair", "feature_name.Repair", Some("ui.feature_kind.repair")),
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
