@@ -1,0 +1,1 @@
+make: a patch on a flat loop of edges that crosses itself is refused, where it counted the part behind the crossing as negative (#46510)

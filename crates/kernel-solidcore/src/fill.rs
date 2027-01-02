@@ -1097,7 +1097,7 @@ fn has_corners(sides: &[Side]) -> bool {
 fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<(Body, PatchReport)> {
     let mut sides = loop_sides(record, chain)?;
     let mut report = PatchReport { gap: Some(0.0), point_gap: Some(0.0), ..PatchReport::default() };
-    let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body)) } else { None };
+    let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body))? } else { None };
     let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match plane {
         Some(plane) => {
             report.past = PastHeights::Within;
@@ -1240,9 +1240,18 @@ impl Side {
 }
 
 /// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise
-/// ([`FlatLoop::through`]).
-fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Option<b::Surface> {
-    flat_loop(record, chain, sides, tol)?.0.surface()
+/// ([`FlatLoop::through`]). A flat loop that crosses itself bounds no one face: refused, with the
+/// place (a face on it counts the part behind the crossing as negative, #46510).
+fn planar(record: &b::Brep, chain: &[(usize, bool)], sides: &mut [Side], tol: f64) -> Result<Option<b::Surface>> {
+    let Some((flat, _)) = flat_loop(record, chain, sides, tol) else { return Ok(None) };
+    // Each side is drawn at uneven parameters: two alike would else both have a corner where they
+    // cross at their middles.
+    let uneven = |t: f64| t * (1.0 + 0.07 * (1.0 - t));
+    let drawn = sides.iter_mut().map(|side| draw(&mut |t| side.point(uneven(t)))).collect::<Option<Vec<_>>>();
+    if let Some(at) = drawn.and_then(|drawn| flat.crossing(&drawn.concat())) {
+        return Err(KernelError::Invalid(format!("the loop crosses itself at {at}: a patch needs a loop that does not")));
+    }
+    Ok(flat.surface())
 }
 
 /// The loop `chain` as a flat one, with its edges' curves, when it certainly is within `tol`.
@@ -2406,6 +2415,36 @@ mod tests {
         assert!(matches!(first_surface(&lid), b::Surface::Plane { .. }));
         let closed = stitch(&[&open, &lid], 0.0).unwrap();
         assert!((measure(&closed).unwrap().volume - 1000.0).abs() < 1e-9);
+    }
+
+    /// Walls that stand on a closed outline of lines through `corners`, `height` tall, and a point on
+    /// each of their top edges.
+    fn walls_on(corners: &[[f64; 2]], height: f64) -> (Body, Vec<Vec3>) {
+        let n = corners.len();
+        let at = |k: usize| Vec2::new(corners[k % n][0], corners[k % n][1]);
+        let segs: Vec<_> = (0..n).map(|k| solidcore_record::Seg2::Line { a: at(k), b: at(k + 1) }).collect();
+        let top = (0..n).map(|k| at(k).lerp(at(k + 1), 0.4).extend(height)).collect();
+        (crate::extrude_sheet(&Plane::XY, &[segs], 0.0, height).unwrap(), top)
+    }
+
+    /// A flat loop that crosses itself is refused with the place (#46510): a notch deeper than its
+    /// plate, whose patch measured 400 mm² of 500, and a bow tie, 300 of 500. The same notch short of
+    /// the far side is patched.
+    #[test]
+    fn a_flat_loop_that_crosses_itself_is_refused_with_the_place() {
+        let notched = |tip: f64| walls_on(&[[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [20.0, tip], [0.0, 30.0]], 17.0);
+        let refusal = |(sheet, top): (Body, Vec<Vec3>)| match patch_edges(&sheet, &top) {
+            Err(crate::KernelError::Invalid(said)) => said,
+            other => panic!("not refused: {other:?}"),
+        };
+        let said = refusal(notched(-10.0));
+        assert!(said.contains("crosses itself at [15, 0, 17]") || said.contains("crosses itself at [25, 0, 17]"), "{said}");
+        let said = refusal(walls_on(&[[0.0, 0.0], [40.0, 0.0], [10.0, 30.0], [30.0, 30.0]], 17.0));
+        assert!(said.contains("crosses itself at [20, 20, 17]"), "{said}");
+        let (sheet, top) = notched(5.0);
+        let lid = patch_edges(&sheet, &top).unwrap();
+        // The rectangle less the notch: 40 x 30 - 40 x 25 / 2.
+        assert!((measure(&lid).unwrap().area - 700.0).abs() < 1e-9);
     }
 
     #[test]
