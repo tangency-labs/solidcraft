@@ -213,7 +213,7 @@ impl Panel {
                 b.string(label, text, if *expression { Ty::Expression } else { Ty::Text }, 65536)
             }
             E::Accessory(A::Dimension { label, value, .. }) => b.string(label.unwrap_or(field.id), value, Ty::Expression, 4096),
-            E::Accessory(A::TextAction { label, value, .. }) | E::Control(K::Multiline { label, value, .. }) => {
+            E::Accessory(A::TextAction { label, value, .. } | A::TextColor { label, value, .. }) | E::Control(K::Multiline { label, value, .. }) => {
                 b.string(label, value, Ty::Text, 65536)
             }
             E::Content(C::Multiline { label, value, limit, .. }) => b.string(label, value, Ty::Text, *limit),

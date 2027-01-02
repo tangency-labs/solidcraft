@@ -56,9 +56,10 @@ pub fn color_field_with_opacity(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut f6
 
 /// The same picker with a non-editable mixed-value label. Pass no opacity for opaque/PBR callers.
 /// Explicitly accepting the first colour still reports an edit when targets have mixed colours.
+/// An empty label draws no text: for a field without a colour yet, where picking the one shown counts.
 pub fn mixed_color_field(ui: &mut Ui, rgb: &mut [u8; 3], opacity: Option<&mut f64>, mixed: Option<&str>) -> Response {
     let response = color_field_inner(ui, rgb, opacity, mixed.is_some());
-    if let Some(mixed) = mixed {
+    if let Some(mixed) = mixed.filter(|label| !label.is_empty()) {
         super::text(ui, mixed, super::Text::Note("color:mixed"));
     }
     response

@@ -227,6 +227,18 @@ pub(super) fn describe_field(
                 _ => false,
             }
         }
+        (Kind::Text { .. }, Input::Text(text)) if field.color => {
+            let before = text.clone();
+            // The picker sets a colour only when one is picked, so an empty box stays empty.
+            let shown = super::opaque_color(text);
+            let mut picked = shown;
+            let hint = if field.required { hint } else { app.tr_by_id("color.hex_hint") };
+            show(host, &target, field, Row::accessory(&id, Accessory::TextColor { label: &label, value: text, hint, rgb: &mut picked }));
+            if let Some(rgb) = picked.filter(|_| picked != shown) {
+                *text = solidcraft_color::hex::format(rgb);
+            }
+            *text != before
+        }
         (Kind::Text { directory: true, .. }, Input::Text(text)) if !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some() => {
             let before = text.clone();
             let action_target = format!("plugin_dialog:browse:{}", field.key);
