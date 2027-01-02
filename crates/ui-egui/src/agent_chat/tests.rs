@@ -2222,6 +2222,49 @@ fn the_chat_lets_the_agents_tools_subscribe_without_a_notice_or_a_turn() {
     assert_eq!(app.agent_chat.items.len(), items_before);
 }
 
+/// #46392: the agent's tools list the installed plugins when they start, before the first message.
+/// The chat answers and says nothing about it; running a plugin, and a batch that lists them on
+/// the way to a change, still need a message in progress.
+#[test]
+fn the_chat_lists_plugin_tools_without_a_turn_but_runs_no_plugin() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-plugin-list-{}", std::process::id()));
+    let folder = dir.join("gears");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = json!({"id":"gears","name":"Gears","version":"1","capabilities":["commands@0.1"],"runtime":{
+        "module":"plugin.wasm","commands":["solid.box"],"limits":{"fuel":100000,"memory_mib":1,"deadline_ms":5000},
+        "entries":[{"name":"make","effect":"edit","input_schema":{"type":"object","properties":{"teeth":{"type":"integer"}}}}]}});
+    std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+    for kind in [agents::Kind::Acp, agents::Kind::Api] {
+        let (mut app, tx) = app_in_a_turn();
+        app.session.plugin_state.plugins_dir = Some(dir.clone());
+        app.session.plugin_state.packages.insert("gears".into(), folder.to_string_lossy().into_owned());
+        app.agent_chat.running_kind = Some(kind);
+        app.preferences.ai_permissions = agents::Mode::All;
+        end_turn(&mut app);
+        let items_before = app.agent_chat.items.len();
+        let listed = ask(&tx, "engine.execute", json!({"command":"plugin.tools","params":{}}));
+        let refused = [
+            ask(&tx, "engine.execute", json!({"command":"gears.make","params":{"approval":"hash","params":{"teeth":20}}})),
+            ask(&tx, "engine.execute", json!({"command":"plugin.run","params":{"path":"gears","entry":"make","approval":"hash"}})),
+            ask(&tx, "engine.batch", json!({"commands":[{"command":"plugin.tools","params":{}}, boxed(0.0)]})),
+            ask(&tx, "engine.execute", boxed(0.0)),
+        ];
+        frame(&mut app);
+        let get = |r: Receiver<Value>| r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let listed = get(listed);
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["tools"][0]["name"], "gears.make", "{listed}");
+        for reply in refused {
+            let reply = get(reply);
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("no message in progress")), "{reply}");
+        }
+        assert_eq!(app.agent_chat.waiting(), 0, "nothing waits for an answer");
+        assert_eq!(app.agent_chat.items.len(), items_before, "the chat says nothing about it");
+        assert!(app.session.doc.features.is_empty(), "nothing changed the design");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn identical_gate_refusals_fold_within_one_turn() {
     let (mut app, tx) = app_in_a_turn();
