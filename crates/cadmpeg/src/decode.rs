@@ -222,6 +222,9 @@ pub(crate) fn decode_with_fcstd_depth(
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
+    let without_empty_lists =
+        (id == "fcstd").then(|| crate::fcstd_lists::without_empty_lists(bytes, policy.limits.max_decompressed_bytes_per_expand)).flatten();
+    let bytes = without_empty_lists.as_deref().unwrap_or(bytes);
     let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
     let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
     let decoded = codec.decode(bytes, &options).map_err(|error| match error {
@@ -303,6 +306,59 @@ pub(crate) fn hide_unshown(ir: &mut CadIr) {
     for body in &mut ir.geometry.bodies {
         if object(body.id.as_str()).is_some_and(|o| hidden.contains(&o)) {
             body.visible = Some(false);
+        }
+    }
+}
+
+/// Name each body of a FreeCAD file after its object's label (the name FreeCAD's tree shows), which
+/// cadmpeg 0.7.13 reads but does not put on the body (#16160). A PartDesign Body's solid is the
+/// Body object's own shape, so it takes the Body's label. A body that has a name keeps it, and an
+/// object without a label leaves its body unnamed. A body's id names its object, as in
+/// [`hide_unshown`].
+pub(crate) fn name_freecad_bodies(ir: &mut CadIr) {
+    let object = |id: &str| id.strip_prefix("fcstd:model:body#").and_then(|rest| rest.split(':').next()).map(str::to_string);
+    let unnamed = |b: &cadmpeg_ir::topology::Body| b.name.as_deref().is_none_or(|n| n.trim().is_empty());
+    let wanted: std::collections::HashSet<String> = ir.geometry.bodies.iter().filter(|b| unnamed(b)).filter_map(|b| object(b.id.as_str())).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let labels: std::collections::HashMap<String, String> = ir
+        .native
+        .namespace("fcstd")
+        .and_then(|n| n.arenas().get("objects"))
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((r.id().strip_prefix("fcstd:native:object#")?, r)))
+        .filter(|(object, _)| wanted.contains(*object))
+        .filter_map(|(object, r)| Some((object.to_string(), object_label(r.field("raw_xml")?.as_str()?)?)))
+        .collect();
+    for body in ir.geometry.bodies.iter_mut().filter(|b| unnamed(b)) {
+        if let Some(label) = object(body.id.as_str()).and_then(|o| labels.get(&o)) {
+            body.name = Some(label.clone());
+        }
+    }
+}
+
+/// The value of the `Label` property in `xml`, a FreeCAD object's element of `Document.xml`:
+/// `<Property name="Label" type="App::PropertyString"><String value="..."/></Property>`. `None`
+/// when there is none, it is blank or the XML cannot be read.
+pub(crate) fn object_label(xml: &str) -> Option<String> {
+    use quick_xml::events::{BytesStart, Event};
+    let value = |e: &BytesStart, key: &str| {
+        let a = e.try_get_attribute(key).ok()??;
+        Some(a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned())
+    };
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut in_label = false;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) if e.name().as_ref() == b"Property" => in_label = value(&e, "name").is_some_and(|n| n == "Label"),
+            Event::End(e) if e.name().as_ref() == b"Property" => in_label = false,
+            Event::Start(e) | Event::Empty(e) if in_label && e.name().as_ref() == b"String" => {
+                return value(&e, "value").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+            }
+            Event::Eof => return None,
+            _ => {}
         }
     }
 }

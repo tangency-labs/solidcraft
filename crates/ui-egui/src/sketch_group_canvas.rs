@@ -21,6 +21,8 @@ pub(crate) const HELD_FADE: f32 = 0.45;
 thread_local! {
     /// The group glyphs drawn last frame: the group's id and the glyph's centre.
     static DRAWN: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<(String, Pos2)>> = const { RefCell::new(crate::per_view::Kept::new()) };
 }
 
 /// The ids of the constraints the sketch's groups hold, looked up once a frame.
@@ -125,6 +127,11 @@ pub(crate) fn label(group: &solidcraft_engine::sketch::SketchGroup) -> String {
         if count == 1 { "ui.group_glyph_tip_one" } else { "ui.group_glyph_tip_other" },
         &[("name", &crate::sketch_group_tree::label(group)), ("scale", scale), ("count", &count.to_string())],
     )
+}
+
+/// The glyphs are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
 }
 
 /// Forget the glyphs, for a frame that draws none.

@@ -38,6 +38,8 @@ mod pen_detection;
 #[cfg(any(target_arch = "wasm32", test))]
 mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
+mod reopen;
+#[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
@@ -2208,11 +2210,16 @@ mod web {
                             app.session.doc_mut().name = "Sample Plate".into();
                             app.session.mark_saved();
                         }
-                        if launch.open.is_none() && !crate::query_flag(&query(), "sample") {
+                        // The page ended while it opened this link: it asks before it tries again.
+                        let held = launch.open.as_deref().is_some_and(crate::linked::unfinished);
+                        if held {
+                            app.home.held_link = solidcraft_ui_egui::home::HeldLink::Held;
+                        }
+                        if held || (launch.open.is_none() && !crate::query_flag(&query(), "sample")) {
                             // The empty design takes Units of new designs (#1205). The sample
                             // part is built in millimetres and is left that way.
                             solidcraft_ui_egui::prefs::apply_new_design(&mut app);
-                            if app.preferences.home_on_launch(false, false, false) {
+                            if held || app.preferences.home_on_launch(false, false, false) {
                                 let rev = app.session.revision;
                                 app.home.show(rev);
                             }
@@ -2224,7 +2231,7 @@ mod web {
                         crate::unnamed_keys::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
-                        let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
+                        let linked = crate::linked::Download::start(launch.open.as_deref(), held, &cc.egui_ctx);
                         let full_url = window.location().href().ok().and_then(|value| url::Url::parse(&value).ok()).map(|url| launch.full_app_url(url));
                         Ok(Box::new(Shell {
                             app,
@@ -2483,6 +2490,49 @@ mod tests {
         assert!(!reopened.embed);
         assert!(reopened.persists());
         assert!(full.fragment().is_none());
+    }
+
+    /// A page that ended while it opened its link leaves the note, so the next one asks first; once
+    /// the design was shown, or could not be opened, a reload opens it again as before (#45882).
+    #[test]
+    fn a_link_that_ended_the_page_is_not_opened_again_by_itself() {
+        use reopen::{Notes, STAYS, Shown};
+        let link = "https://example.org/large.sc";
+        let mut first = Notes::parse(None);
+        assert!(!first.unfinished(link), "a first visit opens the design");
+        assert_eq!(first.begin(link), 1);
+        let left = first.text().expect("a link being opened is noted");
+
+        let mut second = Notes::parse(Some(&left));
+        assert!(second.unfinished(link));
+        assert!(!second.unfinished("https://example.org/small.sc"), "another link opens as ever");
+        assert_eq!(second.begin(link), 2, "Try again counts on");
+        // Another frame of the page, with a link of its own, shares the storage.
+        assert_eq!(second.begin("https://example.org/small.sc"), 1);
+        second.end(link);
+        assert!(!second.unfinished(link), "shown: a reload opens it again");
+        assert!(second.unfinished("https://example.org/small.sc"));
+        second.end("https://example.org/small.sc");
+        assert_eq!(second.text(), None, "nothing is left in the storage");
+
+        let mut shown = Shown::new(7);
+        assert!(!shown.over(&[7, 8], 7, true, 0.0));
+        assert!(!shown.over(&[7, 8], 7, true, STAYS * 2.0), "its parts are still being meshed");
+        assert!(!shown.over(&[7, 8], 7, false, 12.0));
+        assert!(!shown.over(&[7, 8], 7, false, 12.0 + STAYS / 2.0));
+        assert!(!shown.over(&[7, 8], 8, false, 12.0 + STAYS), "another design is in front");
+        assert!(!shown.over(&[7, 8], 7, false, 20.0), "counted from when it is in front again");
+        assert!(shown.over(&[7, 8], 7, false, 20.0 + STAYS));
+        assert!(Shown::new(7).over(&[8], 8, true, 0.0), "it is closed");
+    }
+
+    #[test]
+    fn damaged_link_notes_hold_no_link_back() {
+        for stored in ["", "null", "[]", r#"{"https://example.org/a.sc":"x"}"#, r#"{"https://example.org/a.sc":-1}"#] {
+            assert_eq!(reopen::Notes::parse(Some(stored)), reopen::Notes::default(), "{stored}");
+        }
+        let mut full = reopen::Notes::parse(Some(r#"{"https://example.org/a.sc":4294967295}"#));
+        assert_eq!(full.begin("https://example.org/a.sc"), u32::MAX, "the count stops at its largest value");
     }
 
     #[test]

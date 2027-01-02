@@ -11,6 +11,7 @@ use cad_geom::extrude::{WallContact, WallFoot, WallSection, point_on_polyline, w
 use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
+use cad_geom::sheet_gain::{Gain, area_gained, gain, weighs_the_same};
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
@@ -60,6 +61,278 @@ fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off:
     if more > 0 { format!("{said} and {more} more") } else { said }
 }
 
+/// What an Emboss lays on its body, read from its sketch: its picked profiles as the sketch draws
+/// them (`drawn`), the same ones where its offsets and its angle put them (`regions`), and its
+/// depth, which is positive.
+struct EmbossProfiles {
+    drawn: Vec<Region2>,
+    regions: Vec<Region2>,
+    depth: f64,
+}
+
+/// The sketch of the Emboss `f` in `st` with its [`EmbossProfiles`], for the Emboss itself and for
+/// a pattern's or mirror's copies of it.
+fn emboss_profiles<'a>(vals: &BTreeMap<String, Value>, st: &'a ModelState, f: &Feature) -> Result<(&'a SolvedSketch, EmbossProfiles)> {
+    let FeatureKind::Emboss { sketch, profiles, depth, offset_x, offset_y, angle, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not an emboss", f.name)));
+    };
+    let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    // The profiles are placed before anything is built from them (#20386), so the wrap, the
+    // projection and the plain emboss all get the offsets and the angle the same way.
+    let given = |e: &Option<crate::Expr>, kind: Kind| e.as_deref().map_or(Ok(0.0), |e| val(vals, e, kind));
+    let shift = Vec2::new(given(offset_x, Kind::Length)?, given(offset_y, Kind::Length)?);
+    let drawn = select_profiles(ss, profiles)?;
+    let regions = emboss_placement(drawn.clone(), shift, given(angle, Kind::Angle)?)?;
+    let depth = val(vals, depth, Kind::Length)?;
+    if !(depth > 0.0) {
+        return Err(DocError::Invalid("the emboss depth must be positive".into()));
+    }
+    Ok((ss, EmbossProfiles { drawn, regions, depth }))
+}
+
+/// The prisms of an Emboss with no picked face: `regions` raised `depth` from `plane`, or sunk
+/// `depth` below it.
+fn emboss_prisms(plane: &Plane, regions: &[Region2], depth: f64, deboss: bool) -> Result<Vec<Body>> {
+    let (a, b) = if deboss { (-depth, 0.0) } else { (0.0, depth) };
+    Ok(kernel::extrude(plane, regions, a, b)?)
+}
+
+/// The tools of the Emboss `f` with no picked face, as it builds them from its sketch in `st`: what
+/// a pattern or mirror copies (#23815), joined to the copy's targets or cut from them as the
+/// Emboss's own are ([`copy_targets`]).
+pub(super) fn emboss_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Body>> {
+    let FeatureKind::Emboss { deboss, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not an emboss", f.name)));
+    };
+    let (ss, EmbossProfiles { regions, depth, .. }) = emboss_profiles(vals, st, f)?;
+    emboss_prisms(&ss.plane, &regions, depth, *deboss)
+}
+
+/// Where the Emboss `f` on the picked face `face` lays its profiles, in the frame of `mb`, the
+/// body it picked: its sketch's plane, and its saved pick.
+fn emboss_face_frame(doc: &Document, f: &Feature, face: &EmbossFace, ss: &SolvedSketch, mb: &ModelBody) -> Result<(Plane, Vec3)> {
+    let body_frame = face.body_frame(doc, mb)?;
+    let inverse = crate::mat_inverse(&body_frame).ok_or_else(|| DocError::Invalid("invalid cylinder body frame".into()))?;
+    let sketch_owner = doc.feature(ss.feature).map(|f| f.component).unwrap_or(0);
+    let author_frame = EmbossFace::component_frame(doc, f.component, &face.author_path)?;
+    let sketch_frame = face.sketch_frame(doc, f.component, sketch_owner, mb)?;
+    let sketch_transform = crate::mat_mul(&inverse, &sketch_frame);
+    let plane = Plane::new(
+        crate::apply_point(&sketch_transform, ss.plane.origin),
+        crate::apply_vector(&sketch_transform, ss.plane.x),
+        crate::apply_vector(&sketch_transform, ss.plane.y),
+    )
+    .ok_or_else(|| DocError::Invalid("invalid cylinder sketch frame".into()))?;
+    Ok((plane, crate::apply_point(&crate::mat_mul(&inverse, &author_frame), face.at.0)))
+}
+
+/// The saved pick of the Emboss `f` on the picked face `face`, in the frame of `mb`, the body it
+/// picked ([`emboss_face_frame`]'s): it is kept in the frame of the placement the Emboss was made
+/// in, which need not be its component's first.
+pub(super) fn emboss_pick(doc: &Document, f: &Feature, face: &EmbossFace, mb: &ModelBody) -> Result<Vec3> {
+    let body_frame = face.body_frame(doc, mb)?;
+    let inverse = crate::mat_inverse(&body_frame).ok_or_else(|| DocError::Invalid("invalid cylinder body frame".into()))?;
+    let author_frame = EmbossFace::component_frame(doc, f.component, &face.author_path)?;
+    Ok(crate::apply_point(&crate::mat_mul(&inverse, &author_frame), face.at.0))
+}
+
+/// The body `mb` with `regions`, drawn on `plane`, raised from its face `on.0` (`signed > 0`) or
+/// sunk into it, `on.1` a point of that face; all in the body's frame. `place` says in a refusal
+/// which profiles are off the face. A sketch tangent to a cylinder wall, outside or a bore, takes
+/// the wrap (whose refusals stand): a complete wall, or any other wall face bounded by two arcs
+/// and two lines (#12029); a sketch off the wall and every other face are projected.
+fn emboss_on_face(
+    mb: &ModelBody,
+    on: (usize, Vec3),
+    plane: &Plane,
+    regions: &[Region2],
+    signed: f64,
+    place: solidcraft_feature_plastic::emboss::Place,
+    warning: &mut Option<String>,
+) -> Result<Traced> {
+    let (face, point) = on;
+    match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, face, point) {
+        Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, plane, regions, signed)?.is_some() => {
+            let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, plane, regions, signed)?;
+            Ok(Traced::step(result, &[&mb.traced()]))
+        }
+        _ => emboss_projected(mb, on, plane, regions, signed, place, warning),
+    }
+}
+
+/// [`emboss_on_face`] for a face the profiles are projected onto.
+fn emboss_projected(
+    mb: &ModelBody,
+    on: (usize, Vec3),
+    plane: &Plane,
+    regions: &[Region2],
+    signed: f64,
+    place: solidcraft_feature_plastic::emboss::Place,
+    warning: &mut Option<String>,
+) -> Result<Traced> {
+    let (face, point) = on;
+    let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face, point)?;
+    let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face, at, plane, regions, signed, place)?;
+    // (said once for all the copies a Pattern or a Mirror makes)
+    let said = warning.as_deref().is_some_and(|w| w.contains(PAST_PICKED_SIDE));
+    if !said && pieces.iter().any(|p| p.past_picked_side) {
+        append_warning(warning, format!("{PAST_PICKED_SIDE}, so another side of the body was changed as well"));
+    }
+    // A piece's faces from the slab between the face's offsets are its floor, and
+    // the one that lies just outside the picked face.
+    let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
+    let floors: Option<Vec<Vec<bool>>> = if signed < 0.0 { floors.into_iter().collect() } else { None };
+    let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
+    if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
+        append_warning(warning, deboss_through_note(&mb.name, signed.abs()));
+    }
+    Ok(cut)
+}
+
+/// The point of the face `hit` found on `body` that lies under the first of `regions`, drawn on
+/// `plane`: where the line through a point inside that profile, square to the plane, meets the
+/// face. Of several meetings (the two sides of a tube) it is the one nearest the point found, the
+/// side the pick is on. Where the line misses the face (a profile wrapped round a wall, past
+/// where its plane touches the wall) it is the face's point nearest the profile's, and the point
+/// found where the kernel gives neither.
+fn under_profiles(body: &Body, hit: &crate::name_lookup::FaceHit, plane: &Plane, regions: &[Region2]) -> Vec3 {
+    let Some(from) = regions.first().map(|region| plane.to_world(region.interior_point())) else { return hit.point };
+    let normal = plane.normal();
+    let met =
+        [normal, -normal].into_iter().flat_map(|dir| body.face_hits_by_ray([from.x, from.y, from.z], [dir.x, dir.y, dir.z]).unwrap_or_default());
+    let on_face = met.filter(|met| met.face == hit.face).map(|met| {
+        let [x, y, z] = met.point;
+        Vec3::new(x, y, z)
+    });
+    if let Some(under) = on_face.min_by(|a, b| a.dist(hit.point).total_cmp(&b.dist(hit.point))) {
+        return under;
+    }
+    match kernel::point_closest(from, body, kernel::Members::Faces(&[hit.face])) {
+        Ok(Some(nearest)) => nearest.to,
+        _ => hit.point,
+    }
+}
+
+/// What a pattern's or mirror's copies of an Emboss on a picked face are built from
+/// ([`emboss_copy`]): its sketch, its profiles and its depth, with its sketch's plane and a point
+/// of its face by its profiles, both in the frame of the body it picked.
+pub(super) struct EmbossSeed {
+    ss: Arc<SolvedSketch>,
+    profiles: EmbossProfiles,
+    plane: Plane,
+    /// A point of the picked face by the Emboss's profiles: under the first of them
+    /// ([`under_profiles`]), or for a wrapped Emboss the point of the wall the wrap reads from
+    /// them. Its copy tells the face a copy lands on. The saved pick does not: it tells the
+    /// Emboss's face and may lie anywhere on it, so its copy can lie off the body, or on another
+    /// copy, where the copied profiles fit.
+    pub(super) at: Vec3,
+    /// Whether the Emboss is wrapped round a cylinder wall, not projected onto its face.
+    wrapped: bool,
+    deboss: bool,
+}
+
+/// The [`EmbossSeed`] of `src`, an Emboss on the picked face `face`, for the copies `copier`
+/// makes in `st`. It is read where the Emboss was built: on its body in `before`, the model
+/// before it ran, in the frame that body had then, on the face its name and pick find there (a
+/// face the model has moved since it was picked is followed, as by the Emboss itself). A body
+/// transfer since has put the body's shape in another part's frame, and the Emboss on it with it:
+/// its plane and point are carried the same way ([`crate::body_transfer::carried_between`]).
+/// Where `before` has no such face, the plane and the pick are taken as saved, and the Emboss
+/// counts as wrapped where its pick lies on a wall now.
+pub(super) fn emboss_seed(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    before: &ModelState,
+    st: &ModelState,
+    copier: &Feature,
+    src: &Feature,
+    face: &EmbossFace,
+) -> Result<EmbossSeed> {
+    let (ss, profiles) = emboss_profiles(vals, st, src)?;
+    let deboss = matches!(src.kind, FeatureKind::Emboss { deboss: true, .. });
+    let signed = if deboss { -profiles.depth } else { profiles.depth };
+    let found = src.face_names.first().filter(|name| !name.is_empty()).zip(before.body(&face.body)).and_then(|(name, was)| {
+        let (plane, pick) = emboss_face_frame(doc, src, face, ss, was).ok()?;
+        let mut scoped = ModelState::default();
+        scoped.bodies.push(was.clone());
+        Some((was, plane, crate::name_lookup::locate_face(&scoped, name, pick)?))
+    });
+    let (plane, at, wrapped) = match found {
+        Some((was, plane, hit)) => {
+            // Wrapped where the Emboss itself was ([`emboss_on_face`]): its pick is on a wall, and
+            // the wrap finds a wall its profiles lie on, with a point of it by them.
+            let on_wall = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&was.body, hit.face, hit.point) {
+                Ok(_) => solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&was.body, &plane, &profiles.regions, signed)?,
+                Err(_) => None,
+            };
+            let at = on_wall.map_or_else(|| under_profiles(&was.body, &hit, &plane, &profiles.regions), |(_, at)| at);
+            let (carry, _) = crate::body_transfer::carried_between(doc, src.id, copier.id, std::slice::from_ref(&face.body.0));
+            if crate::is_identity(&carry) {
+                (plane, at, on_wall.is_some())
+            } else {
+                (placed_plane(&carry, &plane)?, apply_point(&carry, at), on_wall.is_some())
+            }
+        }
+        None => {
+            let mb = st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("emboss body `{}`", face.body)))?;
+            let (plane, pick) = emboss_face_frame(doc, src, face, ss, mb)?;
+            let on_wall = |(_, nearest): (f64, usize)| solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, nearest, pick).is_ok();
+            (plane, pick, mb.body.nearest_face(pick).is_some_and(on_wall))
+        }
+    };
+    let ss = st.sketches.iter().find(|s| s.feature == ss.feature).cloned().ok_or_else(|| DocError::Unknown(format!("sketch of {}", src.name)))?;
+    Ok(EmbossSeed { ss, profiles, plane, at, wrapped, deboss })
+}
+
+/// The body `mb` with one copy of the Emboss `seed` on it (#23815): the Emboss built again on the
+/// face of `mb` that its point lands on, with its profiles and their plane moved by `m`, which
+/// takes the Emboss's body's frame to that of `mb`. `at` is the copy of the seed's point. So a
+/// copy is wrapped round a cylinder wall or projected onto its face as the Emboss itself is, at
+/// the same depth, and follows the face it lands on. A copy of a wrapped Emboss is wrapped round
+/// the wall the wrap finds for the copy's own profiles, as it finds one for an Emboss with no
+/// face picked; where it finds none, the copy is projected onto the face it lands on.
+///
+/// A mirror turns a plane's normal over: `x × y` of the mirrored axes points against the mirrored
+/// normal, and the wrap reads from the normal which side of a wall the sketch is on. So a mirrored
+/// copy is drawn on the plane seen from its other side, with its profiles mirrored in the sketch's
+/// x axis: the same points in space, on a plane whose normal is the mirrored one.
+///
+/// A refusal names the Emboss's own profiles and face, so the caller says which copy it is of
+/// ([`emboss_copy_refused`]).
+pub(super) fn emboss_copy(seed: &EmbossSeed, mb: &ModelBody, m: &crate::Mat, at: Vec3, warning: &mut Option<String>) -> Result<Traced> {
+    let moved = placed_plane(m, &seed.plane)?;
+    let EmbossProfiles { drawn, regions, depth } = &seed.profiles;
+    let (plane, regions) = if crate::assembly::linear_determinant(m) < 0.0 {
+        (moved.flipped(false), regions.iter().map(mirror_y).collect())
+    } else {
+        (moved, regions.clone())
+    };
+    let signed = if seed.deboss { -*depth } else { *depth };
+    if seed.wrapped
+        && let Some((_, on_wall)) = solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?
+    {
+        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, on_wall, &plane, &regions, signed)?;
+        return Ok(Traced::step(result, &[&mb.traced()]));
+    }
+    // The face the copy lands on, by exact distance, as the Emboss command finds the face of a
+    // picked point (#23361).
+    let (off, face) = mb.body.nearest_face(at).ok_or_else(|| DocError::Invalid(format!("`{}` has no face for it to lie on", mb.name)))?;
+    if off > (mb.body.size() * 1e-3).max(1e-3) {
+        return Err(DocError::Invalid(format!("it lands off `{}`: the nearest face is {} mm from where it would lie", mb.name, show_mm(off))));
+    }
+    emboss_projected(mb, (face, at), &plane, &regions, signed, &|off| profiles_named(&seed.ss, drawn, &regions, off), warning)
+}
+
+/// Why copy `number` of the Emboss `src` was not built, said with the copy: `why` alone reads as
+/// a refusal of the Emboss itself, whose profiles lie where they did. A build that was stopped
+/// keeps its own error.
+pub(super) fn emboss_copy_refused(src: &Feature, number: usize, why: DocError) -> DocError {
+    if kernel::watch::cancelled() || crate::progress::cancelled() {
+        return why;
+    }
+    DocError::Invalid(format!("copy {number} of {}: {why}", src.name))
+}
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -69,18 +342,8 @@ pub(super) fn eval(
     history: &ReplayHistory<'_>,
 ) -> Result<()> {
     match &f.kind {
-        FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, target_features, face, offset_x, offset_y, angle } => {
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
-            // The profiles are placed before anything is built from them (#20386), so the wrap, the
-            // projection and the plain emboss all get the offsets and the angle the same way.
-            let given = |e: &Option<crate::Expr>, kind: Kind| e.as_deref().map_or(Ok(0.0), |e| val(vals, e, kind));
-            let shift = Vec2::new(given(offset_x, Kind::Length)?, given(offset_y, Kind::Length)?);
-            let drawn = select_profiles(ss, profiles)?;
-            let regions = emboss_placement(drawn.clone(), shift, given(angle, Kind::Angle)?)?;
-            let d = val(vals, depth, Kind::Length)?;
-            if !(d > 0.0) {
-                return Err(DocError::Invalid("the emboss depth must be positive".into()));
-            }
+        FeatureKind::Emboss { deboss, targets, target_features, face, .. } => {
+            let (ss, EmbossProfiles { drawn, regions, depth: d }) = emboss_profiles(vals, st, f)?;
             if let Some(face) = face {
                 let resolved = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
                 if !resolved.is_empty() && (resolved.len() != 1 || resolved.first().map(String::as_str) != Some(face.body.0.as_str())) {
@@ -89,19 +352,7 @@ pub(super) fn eval(
                 let i =
                     st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("emboss body `{}`", face.body)))?;
                 let mb = st.bodies.get(i).cloned().ok_or_else(|| DocError::Invalid("emboss body".into()))?;
-                let body_frame = face.body_frame(doc, &mb)?;
-                let inverse = crate::mat_inverse(&body_frame).ok_or_else(|| DocError::Invalid("invalid cylinder body frame".into()))?;
-                let sketch_owner = doc.feature(ss.feature).map(|f| f.component).unwrap_or(0);
-                let author_frame = EmbossFace::component_frame(doc, f.component, &face.author_path)?;
-                let sketch_frame = face.sketch_frame(doc, f.component, sketch_owner, &mb)?;
-                let sketch_transform = crate::mat_mul(&inverse, &sketch_frame);
-                let plane = Plane::new(
-                    crate::apply_point(&sketch_transform, ss.plane.origin),
-                    crate::apply_vector(&sketch_transform, ss.plane.x),
-                    crate::apply_vector(&sketch_transform, ss.plane.y),
-                )
-                .ok_or_else(|| DocError::Invalid("invalid cylinder sketch frame".into()))?;
-                let at = crate::apply_point(&crate::mat_mul(&inverse, &author_frame), face.at.0);
+                let (plane, at) = emboss_face_frame(doc, f, face, ss, &mb)?;
                 let name = f
                     .face_names
                     .first()
@@ -113,39 +364,15 @@ pub(super) fn eval(
                     crate::name_lookup::locate_face(&scoped, name, at).ok_or_else(|| DocError::reselect(name.as_str()))?
                 };
                 let signed = if *deboss { -d } else { d };
-                // A sketch tangent to a cylinder wall, outside or a bore, takes the wrap (whose
-                // refusals stand): a complete wall, or any other wall face bounded by two arcs and
-                // two lines (#12029); a sketch off the wall and every other face are projected.
-                let traced = match solidcraft_feature_plastic::emboss::cylinder_emboss_anchor(&mb.body, hit.face, hit.point) {
-                    Ok(at) if solidcraft_feature_plastic::emboss::infer_cylinder_emboss(&mb.body, &plane, &regions, signed)?.is_some() => {
-                        let result = solidcraft_feature_plastic::emboss::emboss_cylinder_at(&mb.body, at, &plane, &regions, signed)?;
-                        Traced::step(result, &[&mb.traced()])
-                    }
-                    _ => {
-                        let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        let pieces =
-                            solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed, &|off| {
-                                profiles_named(ss, &drawn, &regions, off)
-                            })?;
-                        // A piece's faces from the slab between the face's offsets are its floor, and
-                        // the one that lies just outside the picked face.
-                        let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
-                        let floors: Option<Vec<Vec<bool>>> = if *deboss { floors.into_iter().collect() } else { None };
-                        let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
-                        if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
-                            append_warning(warning, deboss_through_note(&mb.name, d));
-                        }
-                        cut
-                    }
-                };
+                let traced =
+                    emboss_on_face(&mb, (hit.face, hit.point), &plane, &regions, signed, &|off| profiles_named(ss, &drawn, &regions, off), warning)?;
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(traced);
                 }
                 return Ok(());
             }
             let resolved_targets = resolve_target_inputs(doc, st, f, targets, target_features, warning)?;
-            let (a, b) = if *deboss { (-d, 0.0) } else { (0.0, d) };
-            let tools = kernel::extrude(&ss.plane, &regions, a, b)?;
+            let tools = emboss_prisms(&ss.plane, &regions, d, *deboss)?;
             if st.bodies.is_empty() {
                 return Err(DocError::Invalid("there is no body to emboss".into()));
             }
@@ -200,15 +427,29 @@ pub(super) fn eval(
                         );
                     }
                 }
-            } else if let Some(floors) = floors {
+            } else {
+                // A deboss sunk from a sketch inside the material opens on no face: a closed
+                // cavity, which nothing shows. Said as a Cut says its own (`note_cut_cavity`). Where
+                // the cut also left a body in pieces, what is missing from one of them is not what
+                // the cut took, so no figure is given.
+                let whole = st.bodies.len() == before.len();
                 for (name, old) in &named {
-                    if st.body(name).is_some_and(|b| old.same(&b.body)) {
-                        continue;
+                    if let Some(now) = st.body(name).filter(|now| gained_void(old, &now.body)) {
+                        let taken = if whole { taken_note(old, &now.body) } else { String::new() };
+                        append_warning(warning, DEBOSS_CAVITY.on(name, &taken));
                     }
-                    // Every body the cut left of this one, its separate pieces among them.
-                    let left: Vec<_> = st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
-                    if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
-                        append_warning(warning, deboss_through_note(name, d));
+                }
+                if let Some(floors) = floors {
+                    for (name, old) in &named {
+                        if st.body(name).is_some_and(|b| old.same(&b.body)) {
+                            continue;
+                        }
+                        // Every body the cut left of this one, its separate pieces among them.
+                        let left: Vec<_> =
+                            st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
+                        if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
+                            append_warning(warning, deboss_through_note(name, d));
+                        }
                     }
                 }
             }
@@ -2530,6 +2771,49 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
     }
 }
 
+/// A free edge an edge flange is on, as [`flange_edge_pick`] finds it.
+struct FlangePick {
+    edge: crate::sheet_surface_features::FreeEdge,
+    /// How far inside the edge its set-backs are measured from its start and its end lie.
+    gaps: (f64, f64),
+}
+
+/// The free edge of sheet `sk` an edge flange's pick finds, as [`surface_edge_pick`] does, where an
+/// earlier flange may stand on part of the same edge (#46502): then the free part the pick is on.
+/// A flange saved before that (`from` is [`crate::SetbackFrom::AsSaved`]) keeps the edge it was
+/// built on, even one that runs into the other flange. Where it found none, it had no result to
+/// keep: it takes the free part too, and its set-backs are measured from that part's ends, as they
+/// were wherever such a flange did build beside another.
+fn flange_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&String>, p: Vec3, from: [crate::SetbackFrom; 2]) -> Result<FlangePick> {
+    let parted = sk.parted_beside_flanges();
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p);
+    let edge = match &parted {
+        None => read(sk)?,
+        Some(parted) if from == [crate::SetbackFrom::AsSaved; 2] => read(sk).or_else(|why| read(parted).map_err(|_| why))?,
+        Some(parted) => read(parted)?,
+    };
+    let mut gaps = (0.0, 0.0);
+    if from.contains(&crate::SetbackFrom::WholeEdge) {
+        let whole = sk.inside_whole_edge(&edge);
+        let gap = |from, whole| if from == crate::SetbackFrom::WholeEdge { whole } else { 0.0 };
+        gaps = (gap(from[0], whole.0), gap(from[1], whole.1));
+    }
+    Ok(FlangePick { edge, gaps })
+}
+
+/// What a new edge flange on the edge at `p`, named `name`, of a sheet in `st` saves of where its
+/// set-backs are measured from: as they were before that was saved (#46502). That is the whole
+/// edge's end where the edge was read on past the end of its free part, under an earlier flange,
+/// else the free part's.
+pub fn new_setback_from(st: &ModelState, name: Option<&String>, p: Vec3) -> [crate::SetbackFrom; 2] {
+    let read = |sheet: &crate::SurfaceSheet| surface_edge_pick(st, sheet, name, p).ok();
+    let past = st.surface_sheets.iter().find_map(|sk| {
+        let (part, was) = (read(&sk.parted_beside_flanges()?)?, read(sk)?);
+        Some([(part.b, was.b), (part.a, was.a)].map(|(part, was)| part.dist(was) > 1e-6))
+    });
+    past.unwrap_or_default().map(|past| if past { crate::SetbackFrom::WholeEdge } else { crate::SetbackFrom::FreePart })
+}
+
 /// Why nothing bends on the edge of sheet `sk` at `p`, where it closes a corner (#24682).
 fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
     sk.closes_corner_at(p).then(|| crate::sheet_surface_features::no_room_in_corner(p))
@@ -2806,7 +3090,7 @@ fn convert_to_sheet(
     match keep_body {
         // Recognize: the body becomes the sheet.
         None => {
-            if let Some(b) = st.bodies.iter_mut().find(|b| b.name == *body) {
+            if let Some(b) = st.bodies.find_mut(|b| b.name == *body) {
                 replace_traced_sheet_body(b, solid, lineage, &sheet.frames);
             }
         }
@@ -2893,6 +3177,20 @@ fn edge_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, ow
     near
 }
 
+/// [`edge_fits`] for an edge flange: where no sheet has an edge at the pick, those on which an
+/// earlier flange on part of an edge leaves one there (#46502).
+fn flange_fits(doc: &Document, st: &ModelState, name: Option<&String>, p: Vec3, owner: u64) -> Vec<SheetFit> {
+    let on = edge_fits(doc, st, name, p, owner);
+    if !on.is_empty() {
+        return on;
+    }
+    fits(doc, st, owner, 1, |s| {
+        let parted = s.parted_beside_flanges()?;
+        surface_edge_pick(st, &parted, name, p).ok()?;
+        parted.edge_off(p).or(Some(0.0))
+    })
+}
+
 /// The sheets that feature `kind`, made in component `owner`, may work on where it names no body:
 /// those its pick lies on. That is an edge for a flange (its first; `names` are its edges' saved
 /// names), a hem and a path flange, a line on a flat face for a fold and a jog, the outline for a
@@ -2906,7 +3204,7 @@ fn sheet_fits(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[Stri
     match kind {
         FeatureKind::SheetFlange { edges, .. } => {
             let Some(first) = edges.first() else { return Vec::new() };
-            let on = edge_fits(doc, st, names.first(), first.point.0, owner);
+            let on = flange_fits(doc, st, names.first(), first.point.0, owner);
             if on.is_empty() && !first.segments.is_empty() {
                 // Split into segments, a curved edge is refused for what it is.
                 return fits(doc, st, owner, 1, |s| s.curved_edge_at(first.point.0).then_some(0.0));
@@ -3044,11 +3342,11 @@ fn feature_sheet(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<
 }
 
 /// The sheet a feature on the edge at `p` works on: the named `body`'s, else the one sheet the
-/// pick is on (see [`edge_fits`] and [`one_sheet`]). `None` where that is none, or not one.
+/// pick is on (see [`flange_fits`] and [`one_sheet`]). `None` where that is none, or not one.
 pub(crate) fn edge_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, p: Vec3, owner: u64) -> Option<usize> {
     match body {
         Some(n) => st.surface_sheets.iter().position(|s| &s.body == n),
-        None => one_sheet(st, None, &edge_fits(doc, st, None, p, owner)).ok().flatten(),
+        None => one_sheet(st, None, &flange_fits(doc, st, None, p, owner)).ok().flatten(),
     }
 }
 
@@ -3527,21 +3825,30 @@ struct FlangeSourceEnd {
 /// Where edge flange `src` found its edges on `before`, the model as it was before it: on the
 /// sheet's own straight edges, wherever an earlier edit has moved them since they were picked.
 pub(super) fn flange_source(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, src: &Feature) -> Result<FlangeSource> {
-    let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, .. } = &src.kind else {
+    let FeatureKind::SheetFlange { edges, start_setback, end_setback, start_extension, end_extension, setback_from, .. } = &src.kind else {
         return Err(DocError::Invalid(format!("{} is not an edge flange", src.name)));
     };
     let sheet = feature_sheet(doc, before, src)?
         .and_then(|i| before.surface_sheets.get(i))
         .ok_or_else(|| DocError::Invalid(format!("{} has no sheet to copy a flange on", src.name)))?;
     let ends = flange_ends(vals, [start_setback, end_setback], [start_extension, end_extension])?;
-    let picked =
-        edges.iter().enumerate().map(|(k, e)| surface_edge_pick(before, sheet, src.edge_names.get(k), e.point.0)).collect::<Result<Vec<_>>>()?;
+    let (picked, gaps): (Vec<_>, Vec<_>) = edges
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let from = setback_from.get(k).copied().unwrap_or_default();
+            flange_edge_pick(before, sheet, src.edge_names.get(k), e.point.0, from).map(|pick| (pick.edge, pick.gaps))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
     let found = edges
         .iter()
         .zip(&picked)
-        .map(|(e, edge)| {
+        .zip(gaps)
+        .map(|((e, edge), gaps)| {
             let (pick, way) = sheet.free_edge_run(edge, e.point.0)?;
-            let own = ends.at(edge, &picked);
+            let own = ends.at(edge, &picked).measured_from_outside(gaps);
             let [start, end] = sheet.free_edge_ends(edge)?;
             let end_of =
                 |(at, bent_back): (Vec3, f64), setback: f64, extension: f64| FlangeSourceEnd { at, setback, extension, inside: setback + bent_back };
@@ -3565,6 +3872,14 @@ fn flange_ends(
     let [start, end] = setbacks;
     let [start_on, end_on] = extensions;
     Ok(crate::sheet_surface_features::FlangeEnds { setback: (length(start)?, length(end)?), extension: (length(start_on)?, length(end_on)?) })
+}
+
+/// Where the set-backs of edge `k` of the edge flange `f` are measured from.
+fn setback_from(f: &Feature, k: usize) -> [crate::SetbackFrom; 2] {
+    match &f.kind {
+        FeatureKind::SheetFlange { setback_from, .. } => setback_from.get(k).copied().unwrap_or_default(),
+        _ => Default::default(),
+    }
 }
 
 /// The set-back of a flange that ends square at the very end of its edge: more than none, which
@@ -3599,8 +3914,8 @@ fn copied_ends(
         sheet.take_cuts_into_panel_at(edge.point.0);
     }
     let mut out = Vec::with_capacity(edges.len());
-    for ((edge, from), turned) in edges.iter_mut().zip(&source.edges).zip(turned) {
-        let free = surface_edge_pick(st, &sheet, None, edge.point.0)?;
+    for (k, ((edge, from), turned)) in edges.iter_mut().zip(&source.edges).zip(turned).enumerate() {
+        let free = flange_edge_pick(st, &sheet, None, edge.point.0, setback_from(src, k))?.edge;
         let [(start, start_back), (end, end_back)] = sheet.free_edge_ends(&free)?;
         let length = start.dist(end);
         let along = |p: Vec3| distance_along(start.into(), (end - start).into(), apply_point(m, p).into()) / length;
@@ -3716,10 +4031,10 @@ pub(super) fn replay_sheet_flange(
         let target = st.body(&sheet.body).map_or(own, |b| doc.model_body_component(b));
         let m = crate::mat_mul(&relative_transform(doc, own, target).unwrap_or(crate::IDENTITY), &moved);
         let mut turned = Vec::with_capacity(source.edges.len());
-        for edge in &source.edges {
+        for (k, edge) in source.edges.iter().enumerate() {
             // A pick on a bend's line is refused there: no free edge either.
             let pick = apply_point(&m, edge.pick);
-            let Ok(Some(free)) = sheet.free_edge_at(pick) else { return Ok(None) };
+            let Ok(FlangePick { edge: free, .. }) = flange_edge_pick(st, sheet, None, pick, setback_from(src, k)) else { return Ok(None) };
             let (_, way) = sheet.free_edge_run(&free, pick)?;
             turned.push(affine::distance_along([0.0; 3], crate::apply_vector(&m, edge.way).into(), way.into()) < 0.0);
         }
@@ -4208,7 +4523,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     }
     // Built from the sheet, the body is at the sheet's size again.
     sk.scaled = None;
-    let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
+    let b = st.bodies.find_mut(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
     sk.mirror_join = None;
@@ -4423,6 +4738,7 @@ fn sheet_eval_ending(
             k_factor,
             bend_allowance,
             open_picks,
+            setback_from,
         } => {
             let i = feature_sheet(doc, st, f)?.ok_or_else(|| no_flange_edge(doc, st, body, f, edges, open_picks))?;
             if corners.len() > 2000 {
@@ -4521,9 +4837,15 @@ fn sheet_eval_ending(
             // Each pick's place in `edges`, which a refusal names: an edge picked again with the
             // same values is read once.
             let mut place: Vec<usize> = Vec::with_capacity(edges.len());
+            let mut gaps: Vec<(f64, f64)> = Vec::with_capacity(edges.len());
+            let mut parted_at: Vec<(usize, Vec<Vec2>)> = Vec::new();
             let mut twice: Option<String> = None;
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
-                let found = surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0);
+                let from = setback_from.get(k).copied().unwrap_or_default();
+                let (found, outside) = match flange_edge_pick(st, &before, f.edge_names.get(k), e.point.0, from) {
+                    Ok(FlangePick { edge, gaps }) => (Ok(edge), gaps),
+                    Err(why) => (Err(why), (0.0, 0.0)),
+                };
                 // A new pick's edge a closed corner holds says so, in place of another edge found
                 // beside it or of none found.
                 if open_picks.get(k) == Some(&true) {
@@ -4560,8 +4882,12 @@ fn sheet_eval_ending(
                         )
                     });
                 }
+                // What an earlier flange leaves of its edge is an edge of the outline while this
+                // one is laid on it.
+                parted_at.extend(sk.part_edge(&edge).map(|points| (edge.panel, points)));
                 picks.push((edge, runs));
                 place.push(k);
+                gaps.push(outside);
             }
             // A named edge of the joined body can span both halves of a doubled sheet, while the
             // sheet's free edges are each half's own: bending there bends only the half picked.
@@ -4628,8 +4954,26 @@ fn sheet_eval_ending(
             let picked: Vec<crate::sheet_surface_features::FreeEdge> = picks.iter().map(|(edge, _)| *edge).collect();
             let own_ends: Vec<crate::sheet_surface_features::FlangeEnds> = match copied {
                 Some(copied) => place.iter().map(|&k| copied.get(k).copied().unwrap_or(ends)).collect(),
-                None => picked.iter().map(|edge| ends.at(edge, &picked)).collect(),
+                None => picked.iter().zip(&gaps).map(|(edge, gaps)| ends.at(edge, &picked).measured_from_outside(*gaps)).collect(),
             };
+            // Set-backs or extensions that no end takes, the edges closing a ring, would otherwise be
+            // left out without a word (#44780). A copy says nothing: its source has. Asked before a
+            // set-back is measured from outside the edge: one that ends short of it has an end.
+            let given = |v: (f64, f64)| v.0 > 0.0 || v.1 > 0.0;
+            let taken: Vec<_> = picked.iter().map(|edge| ends.at(edge, &picked)).collect();
+            for (what, idle) in [
+                ("set-backs", given(ends.setback) && !taken.iter().any(|e| given(e.setback))),
+                ("extensions", given(ends.extension) && !taken.iter().any(|e| given(e.extension))),
+            ] {
+                if idle && copied.is_none() {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the {what} are not used: every end of the feature's edges meets another of its edges, and such a corner closes as without them"
+                        ),
+                    );
+                }
+            }
             // Where two of the edges meet at an inside corner (a hole's, or one the outline turns
             // in at), their flanges laid flat would run into each other: a slit along the corner's
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
@@ -4764,6 +5108,9 @@ fn sheet_eval_ending(
                 return Err(DocError::Invalid(
                     "the junction cuts part the blank: a tear reaches an edge that another junction's cut already reaches; reduce a depth".into(),
                 ));
+            }
+            for (panel, points) in &parted_at {
+                sk.join_edge(*panel, points)?;
             }
             tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
@@ -5600,7 +5947,7 @@ pub(super) fn surface_prism_cut(
                 }
             }
         }
-        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
+        crate::sheet_surface_cuts::keep_overhangs(sk, &mut out, tol).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
     let letters = cut.letters();
@@ -5864,11 +6211,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
 /// surfaces (#6748), folded or flat, of the bodies the join takes part in (see [`takes_part`]),
 /// that touches that panel's material and no other piece of the sheet: its footprint becomes part
 /// of the panel's outline, so the flat, its DXF and a refold keep it, and it follows its sketch as
-/// a cut there does. The sheets' bodies it joined; none, and nothing changed, for any other join,
-/// which the generic path takes.
+/// a cut there does. It may lie on the panel in part, as a profile drawn over the sheet's edge does
+/// (#15191): only what it adds past the panel is new, and `tools`, the join's own solids, say whether
+/// it adds anything else, such as the metal of a pocket it fills. The sheets' bodies it joined; none,
+/// and nothing changed, for any other join, which the generic path takes.
 pub(super) fn surface_sheet_join(
     f: &Feature,
     st: &mut ModelState,
+    tools: &[Body],
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
@@ -5902,6 +6252,7 @@ pub(super) fn surface_sheet_join(
         // every other piece in the flat.
         let mut out = sk.clone();
         let mut placed = 0usize;
+        let mut gained = 0.0;
         for region in &regions {
             let mut found = None;
             for (p, frame, own) in &panels {
@@ -5924,9 +6275,8 @@ pub(super) fn surface_sheet_join(
                 else {
                     continue;
                 };
-                if joined.len() != 1 {
-                    continue;
-                }
+                let [whole] = joined.as_slice() else { continue };
+                let gains = area_gained(own, whole);
                 let Some(Some(at)) = dev.placements.get(*p) else { continue };
                 let flat = at.region(&mapped);
                 let others: Vec<Region2> =
@@ -5936,10 +6286,11 @@ pub(super) fn surface_sheet_join(
                 if !overlap.is_ok_and(|a| a <= 1e-9) {
                     return Ok(Vec::new());
                 }
-                found = Some((*p, mapped));
+                found = Some((*p, mapped, gains));
                 break;
             }
-            let Some((p, mapped)) = found else { break };
+            let Some((p, mapped, gains)) = found else { break };
+            gained += gains;
             let origins = out.panel_origins(p);
             let Some(panel) = out.sheet.panels.get(p) else { return Ok(Vec::new()) };
             let grown = crate::sheet_surface::compose_regions(
@@ -5969,11 +6320,16 @@ pub(super) fn surface_sheet_join(
         }
         // The flat grows by what was joined, or the sheet can't hold it (a tab beside a bend
         // that its zone's trim would take back).
-        let area = |rs: &[Region2]| rs.iter().map(Region2::area).sum::<f64>();
         let mut built = out.clone();
-        built.build()?;
-        let added = regions.iter().map(Region2::area).sum::<f64>();
-        if ((area(&built.regions) - area(&sk.regions)) - added).abs() > 1e-6 * added.max(1.0) {
+        let solid = built.build()?;
+        // Where some of it lies on the sheet, it may fill a pocket or a hole there, which the outline
+        // doesn't show: the sheet built again must weigh what the two solids joined do.
+        let joins = match gain(&sk.regions, &built.regions, &regions, gained) {
+            Gain::Nothing => false,
+            Gain::Whole => true,
+            Gain::Part => weighs_joined(st, &sk.body, tools, &solid)?,
+        };
+        if !joins {
             return Ok(Vec::new());
         }
         let body = out.body.clone();
@@ -5982,6 +6338,16 @@ pub(super) fn surface_sheet_join(
         return Ok(vec![body]);
     }
     Ok(Vec::new())
+}
+
+/// Whether `built` weighs what `body` and `tools` joined to it do.
+fn weighs_joined(st: &ModelState, body: &str, tools: &[Body], built: &Body) -> Result<bool> {
+    let Some(mut joined) = st.body(body).map(|mb| mb.body.clone()) else { return Ok(false) };
+    for tool in tools {
+        let Some(next) = kernel::boolean(&joined, tool, BoolOp::Union)? else { return Ok(false) };
+        joined = next;
+    }
+    Ok(weighs_the_same(kernel::measure_mass(built)?.volume, kernel::measure_mass(&joined)?.volume))
 }
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane
@@ -6526,7 +6892,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             if !*groove {
                 match solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside) {
                     Ok(b) => {
-                        let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        let slot = st.bodies.find_mut(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
                         *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
                         return Ok(());
                     }
@@ -6834,6 +7200,21 @@ fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
     }
     let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
     (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// What is wrong with an Emboss onto a picked face whose profile only fits another side of the body.
+const PAST_PICKED_SIDE: &str = "the profile runs past the edge of the picked side";
+
+/// Why the Emboss that gave `built` would be refused if it were made now (#34357): its profile runs
+/// past the edge of the side picked, and changed another side of the body it crosses whole. Asked
+/// by the commands that make or edit an Emboss, as [`emboss_apart`] is: a rebuild keeps both sides
+/// and warns. Read from that warning, which a saved model keeps with the result.
+#[must_use]
+pub fn emboss_past_picked_side(built: &FeatureResult) -> Option<String> {
+    built.warning.as_deref().filter(|w| w.contains(PAST_PICKED_SIDE))?;
+    Some(format!(
+        "emboss: {PAST_PICKED_SIDE}, and would change another side of the body as well; make the profile smaller, or move it so that it lies on the picked side"
+    ))
 }
 
 /// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now

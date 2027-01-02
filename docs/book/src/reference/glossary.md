@@ -163,6 +163,22 @@ offset moves the bend in.
 - **Elsewhere:** offset (of a flange position).
 - **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
+### Bevel edge
+
+A Form edit that lays a band two faces wide along selected cage edges, so that the surface turns
+there in a tight round whose size the band's width sets.
+
+Every point keeps its place. Along a straight chain the new points stand beside the edge, on the edges that cross it; where selected edges meet in a corner, a new point can also lie inside a face.
+Compare a crease, which makes the edge sharp, and Chamfer and Fillet, which cut the edge of an
+exact solid.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "bevel_edges"`, `edges` and the width
+  in mm as `distance`; **Bevel edge** in the topology section of the Forms panel.
+- **Don't use:** chamfer, fillet (those shape the edge of a solid); edge weight.
+- **Elsewhere:** bevel, edge bevel, support loops, holding edges.
+- **For translators:** not Chamfer and not Fillet; the edge is one of a Form's cage, and the
+  result is a round on the surface, not a flat slope.
+
 ### bill of materials
 
 The list of the components placed in a design or in one component, with the quantity of each.
@@ -698,6 +714,16 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### groove depth
+
+How deep the edges of the parts are cut away to make room for a groove weld.
+
+- **In SolidCraft:** `groove_depth_mm` on a side of a welding symbol, which AWS writes left of the
+  weld size: `10(16)`.
+- **Don't use:** penetration, weld size (how deep the weld itself reaches).
+- **Elsewhere:** depth of groove, depth of bevel, depth of preparation.
+- **For translators:** a depth of the cut, not of the weld.
 
 ### grow selection, shrink selection
 

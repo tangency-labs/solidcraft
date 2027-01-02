@@ -6585,6 +6585,9 @@ fn driving_a_joint_moves_the_ungrounded_side() {
     let r = run(&mut s, "joint.drive", json!({"joint": "Stuck", "value": 30, "quiet": true}));
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "both sides are held by grounded parts: Base:1, Post:1", "{r}");
+    // There is no loop here, so none is what held the value.
+    assert!(r["stopped_by_loop"].is_null(), "{r}");
+    assert_eq!(r["held"][0]["why"], r["reason"], "{r}");
 }
 
 /// A joint between two grounded parts that don't meet where it puts them moves neither, and the
@@ -9695,6 +9698,70 @@ fn deleting_a_capturing_joint_keeps_the_part_and_capture_false_keeps_the_old_bui
     let made = run(&mut s, "joint.create", hinge);
     assert!(made.get("marker").is_none(), "a script captures only when it asks: {made}");
     assert_eq!(capture_markers(&s), 0);
+}
+
+/// A joint that captures its move of a part an earlier Capture Position placed: the marker records
+/// the move once. Before the marker the part stands where the earlier capture left it, also opened
+/// rolled back, and it stays where the joint put it when the joint goes.
+#[test]
+fn a_joint_capturing_a_move_of_a_captured_part_counts_it_once() {
+    for own_marker in [true, false] {
+        let mut s = slotted_pair();
+        run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 50, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        if own_marker {
+            // A feature after the first marker, so the joint's move gets a marker of its own.
+            run(&mut s, "component.activate", json!({"component": "A"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 0, 30], "body_name": "Between"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let start = s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().base_transform;
+        let stood = place(&s, "B", Vec3::ZERO);
+        assert!(near(stood, Vec3::new(0.0, 50.0, 0.0)), "{stood:?}");
+
+        let made = run(&mut s, "joint.create", serde_json::from_str(PULLING_HINGE).unwrap());
+        let marker = made["marker"].as_u64().unwrap();
+        assert_eq!(capture_markers(&s), if own_marker { 2 } else { 1 });
+        assert_eq!(s.doc.occurrences.iter().find(|o| o.name == "B:1").unwrap().base_transform, start, "own marker {own_marker}");
+        let pulled = place(&s, "B", Vec3::ZERO);
+        assert!(!near(pulled, stood), "the joint moves B: {pulled:?}");
+
+        // Before the marker: where the earlier capture left it, or where it started.
+        let before = if own_marker { stood } else { Vec3::ZERO };
+        let at = s.doc.features.iter().position(|f| f.id == marker).unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": at}));
+        assert!(near(place(&s, "B", Vec3::ZERO), before), "own marker {own_marker}, rolled back: {:?}", place(&s, "B", Vec3::ZERO));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        s.refresh();
+        assert!(near(place(&s, "B", Vec3::ZERO), before), "own marker {own_marker}, opened: {:?}", place(&s, "B", Vec3::ZERO));
+
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert!(near(place(&s, "B", Vec3::ZERO), pulled), "own marker {own_marker}, at the end: {:?}", place(&s, "B", Vec3::ZERO));
+        run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+        s.refresh();
+        assert!(near(place(&s, "B", Vec3::ZERO), pulled), "own marker {own_marker}, joint deleted: {:?}", place(&s, "B", Vec3::ZERO));
+    }
+}
+
+/// A joint that captures a move too long for a marker to record (over 1e9 mm), of a part an earlier
+/// Capture Position placed: the part keeps the move, and stays where it is when the joint goes.
+#[test]
+fn a_joint_capturing_a_move_no_marker_can_record_keeps_it() {
+    let mut s = slotted_pair();
+    // B starts far out, so that its start stays within reach when the joint moves it.
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [-6e8, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "translate": [0, 50, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let hinge = json!({"type": "revolute", "name": "Hinge", "flip": true, "capture": true,
+        "a": {"occurrence": "A:1", "point": [6e8, 10, 0], "z": [0, 0, 1]},
+        "b": {"occurrence": "B:1", "point": [35.0 - 6e8, 10, 0], "z": [0, 0, 1]}});
+    run(&mut s, "joint.create", hinge);
+    // A thousandth of a millimetre: places this far out are no finer than that.
+    let there = |s: &Session| (place(s, "B", Vec3::ZERO).x - (6e8 - 35.0)).abs() < 1e-3;
+    assert!(there(&s), "the joint moves B: {:?}", place(&s, "B", Vec3::ZERO));
+    run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+    s.refresh();
+    assert!(there(&s), "joint deleted: {:?}", place(&s, "B", Vec3::ZERO));
 }
 
 /// Two joints in a row add to one marker; a joint that moves nothing records none (#26617).

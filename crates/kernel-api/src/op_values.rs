@@ -258,6 +258,11 @@ pub struct ExtendOptions<'a, B> {
     /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
     /// side the face's normal points to, negative away. The other modes ignore it.
     pub angle: f64,
+    /// The law extension's reference face, by a point on it: the face beside the picked edges
+    /// the angle is measured from and the strip leaves, away from it. It matters for an edge
+    /// between two faces; `None` takes the face beside the most picked edges, as Surface › Ruled
+    /// does. The other modes refuse it.
+    pub face: Option<Vec3>,
 }
 
 /// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
@@ -294,6 +299,19 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// A law extension off edges between two faces (a solid's edges, a sheet's seams): the result
+    /// is the strip alone, a new surface body whose faces are made from those edges, and the body
+    /// extended is left as it is (#35407).
+    StandsAlone,
+    /// Said beside [`ExtendNote::StandsAlone`]: no reference face was given ([`ExtendOptions::face`])
+    /// and the picked edges don't settle it, two faces lying beside equally many of them (one
+    /// picked edge's always do). The strip leaves the one, its angle measured from it; the other
+    /// would turn it another way.
+    ReferenceFaceTaken {
+        /// A point on the face taken, clear of its edges, in the body's frame, and one on the
+        /// other face: what `face` takes to use it instead. `None` where the kernel finds none.
+        points: Option<(Vec3, Vec3)>,
+    },
     /// An extension up to a whole body ends past that body, wholly or in part: there it stops on
     /// the surfaces of the body's faces, extended, and its end stays free.
     EndsPastBody {
@@ -848,6 +866,7 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+    Edges { curves: Vec<solidcore_nurbs::spline::CurveN<4>>, start: Vec3 },
 }
 
 /// What pairs the sections of a surface loft in space ([`SpaceLoftSection`]) beside the order of
@@ -1423,6 +1442,8 @@ pub enum CurveSource<'a, B> {
     /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
     /// line), one proof a curve, not against each line between two of those points.
     Path(&'a crate::PointPath),
+    /// Original guide segments, preserving their derivatives.
+    ExactPath(&'a crate::PointPath),
     /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
     /// user sees, every piece a seam cuts it into (`edge_chain`).
     Edges { body: &'a B, at: Vec<Vec3> },
@@ -1774,6 +1795,18 @@ pub struct Hole {
     pub why: Option<String>,
 }
 
+/// Faces that belong to no shell of the part: a sheet of them, joined to nothing else, that no patch
+/// closes round a volume. The repair left them out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LooseFaces {
+    /// The faces by index in the part given, ascending; those the repair can tell.
+    pub faces: Vec<usize>,
+    /// A point on the first of them, by its middle.
+    pub at: Vec3,
+    /// How far they are from the rest of the part, mm.
+    pub nearest_gap: f64,
+}
+
 /// What a repair did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepairReport {
@@ -1781,6 +1814,15 @@ pub struct RepairReport {
     pub refused: Vec<RefusedFace>,
     pub sewn: Vec<SewnGap>,
     pub holes: Vec<Hole>,
+    /// Loose faces left out of the part when its holes were patched, one for each sheet of them.
+    pub loose_faces: Vec<LooseFaces>,
+    /// Closed shells inside the part for which it could not be told whether they are voids, each by
+    /// its faces in the repaired part, ascending. They are solids of their own in it, so its volume
+    /// is too large where one is a void.
+    pub maybe_voids: Vec<Vec<usize>>,
+    /// Closed shells of the part given that faced outward, as a solid's do, and are voids of the
+    /// repaired part, each by its faces in that, ascending.
+    pub solids_made_voids: Vec<Vec<usize>>,
     /// Faces before and after.
     pub faces: [usize; 2],
     /// The largest edge tolerance before and after, mm.
@@ -1827,6 +1869,7 @@ impl RepairReport {
             || self.loop_healed.is_some()
             || !self.rebuilt.is_empty()
             || !self.sewn.is_empty()
+            || !self.loose_faces.is_empty()
             || self.holes.iter().any(|h| h.patched)
     }
 }

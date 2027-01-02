@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches, a sketch's curves or its 3D curves), face: [x,y,z] point on the target face, body?, direction?: sketch|curve|face_normal (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in, refused for a 3D curve; face_normal: each point to its nearest point on the face's surface, square to it, onto a solid's or a surface's face): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches, a sketch's curves or its 3D curves), face: [x,y,z] point on the target face, body?, direction?: sketch|curve|face_normal|x|y|z (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in, refused for a 3D curve; face_normal: each point to its nearest point on the face's surface, square to it, onto a solid's or a surface's face; x, y, z: parallel to that axis of the design, onto a solid's face): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -1028,34 +1028,41 @@ fn apply_placed_renames<'r>(
 fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
     let mut changed = false;
     for f in &mut doc.features {
-        match &mut f.kind {
-            FeatureKind::Sketch { sketch, .. } => {
-                for link in &mut sketch.links {
-                    if rename_link_body(&mut link.source, renames) {
-                        changed = true;
-                    }
-                }
-                // So do the model faces its 3D constraints hold points to (#9957).
-                for constraint in &mut sketch.wire_constraints {
-                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
-                        && rename_link_body(&mut plane.source, renames)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-            // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
-            // a Bounding Solid is around (#44514).
-            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
-                for tool in tools {
-                    if let Some(new) = renames.get(tool.0.as_str()) {
-                        tool.0.clone_from(new);
-                        changed = true;
-                    }
+        changed |= rename_placed(f, renames);
+    }
+    changed
+}
+
+/// Each placed body `f` names that `renames` has is called what it gives. Returns whether any was.
+pub(super) fn rename_placed(f: &mut solidcraft_doc::Feature, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
+    match &mut f.kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            for link in &mut sketch.links {
+                if rename_link_body(&mut link.source, renames) {
+                    changed = true;
                 }
             }
-            _ => {}
+            // So do the model faces its 3D constraints hold points to (#9957).
+            for constraint in &mut sketch.wire_constraints {
+                if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
+                    && rename_link_body(&mut plane.source, renames)
+                {
+                    changed = true;
+                }
+            }
         }
+        // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
+        // a Bounding Solid is around (#44514).
+        FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
+            for tool in tools {
+                if let Some(new) = renames.get(tool.0.as_str()) {
+                    tool.0.clone_from(new);
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
     }
     changed
 }
@@ -1602,6 +1609,9 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
         Ok(r) => r,
+        Err(solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) if matches!(src, LinkSource::Spun { .. }) => {
+            return Err(EngineError::Cancelled("sketch.spun_profile".into()));
+        }
         Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
             return Ok(Added::NoTrace(e.into()));
         }
@@ -1896,7 +1906,7 @@ fn world_to_sketch(s: &Session, doc: &Document, id: u64) -> Option<solidcraft_do
 }
 
 /// Link a model reference and return its included wire, projected curve, or projected point.
-fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
+pub(super) fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
     // The edge or vertex is picked in the world: into the sketch's frame first ([`world_to_sketch`]).
     let mut framed = v.clone();
     if let (Some(m), Some(o)) = (world_to_sketch(s, doc, id), framed.as_object_mut()) {
@@ -2021,7 +2031,10 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| match e {
+            EngineError::Cancelled(_) => e,
+            _ => bad(cmd, format!("{what}: {e}")),
+        })?;
         Ok(link_made(sk, link))
     })
 }
@@ -2150,7 +2163,10 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("curve") => SurfaceDirection::Curve,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("face_normal") => SurfaceDirection::FaceNormal,
-        Some(_) => return Err(bad(cmd, "`direction` must be sketch, curve or face_normal")),
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("x") => SurfaceDirection::X,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("y") => SurfaceDirection::Y,
+        Some(Value::String(d)) if d.eq_ignore_ascii_case("z") => SurfaceDirection::Z,
+        Some(_) => return Err(bad(cmd, "`direction` must be sketch, curve, face_normal, x, y or z")),
     };
     let past_edge = match p.get("past_edge") {
         None | Some(Value::Null) => false,

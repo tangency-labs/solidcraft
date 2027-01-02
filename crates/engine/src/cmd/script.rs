@@ -438,7 +438,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             }
             FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {
                 let points: Vec<_> = edges.iter().map(|e| e.point).collect();
-                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
+                let names = solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &st, body, f.component, &solidcraft_doc::plain(&points));
                 if names.iter().any(|n| !n.is_empty()) {
                     f.edge_names = names;
                 }
@@ -712,7 +712,7 @@ script_fields! {
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, unstitch_names_unsettled, renamed_faces, pieces_never_asked, tangents_estimated, unsure_picks, threads_as_symbols, kept_faces, kept_pieces, joins_saved_as_one, body_name_log,
         param_name_log, remade_log, newer_file, container_generator, weld_touches, beads_rebuilt, kernel, kept_on_solidcore, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
-        copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
+        copied_bodies, body_origins, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, weld_parts, weld_procedures, markup_images,
     ],
@@ -1240,6 +1240,9 @@ fn timeline_steps(
                         o.insert("length".into(), json!(length));
                     }
                     o.insert("name".into(), json!(c.name));
+                    if let Some(body) = part_body_name(doc, c.id) {
+                        o.insert("body_name".into(), json!(body));
+                    }
                     out.push(step("parts.insert", Value::Object(o)));
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
@@ -1541,10 +1544,11 @@ fn timeline_steps(
 
     // Materials and plastic rules of bodies, once the bodies exist. The
     // default material is no assignment (material.assign removes one) and
-    // comes back with whatever inherited it, so it travels as nothing.
+    // comes back with whatever inherited it, so it travels as nothing; but on
+    // a frame's or connector's body it is one: without it the body has the step's.
     let mut by_material: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (body, material) in &doc.materials {
-        if *material == solidcraft_doc::DEFAULT_MATERIAL {
+        if *material == solidcraft_doc::DEFAULT_MATERIAL && !doc.keeps_default(body) {
             continue;
         }
         by_material.entry(material.as_str()).or_default().push(body.as_str());
@@ -1885,6 +1889,18 @@ fn place_occurrence(doc: &Document, id: u64, name: &str, out: &mut Vec<Value>) {
     }
 }
 
+/// The name a standard part's body was given (`parts.insert`'s `body_name`); `None` for one the
+/// design's counter named, which the replay counts again. The name asked for comes first: it can
+/// look like a counted one, or have been taken, and then the body's own differs.
+fn part_body_name(doc: &Document, comp: u64) -> Option<&str> {
+    fn given(names: &[String]) -> Option<&str> {
+        names.iter().map(String::as_str).find(|name| !name.trim().is_empty())
+    }
+    let mut features = doc.features.iter().filter(|f| f.component == comp);
+    let (asked, name) = features.find_map(|f| given(&f.body_names).map(|name| (given(&f.requested_body_names), name)))?;
+    asked.or_else(|| Some(name).filter(|name| !solidcraft_doc::is_counted_body_name(name)))
+}
+
 /// A standard part rebuilt at the part's own ids by `parts.insert`, in a
 /// scratch session whose next id is the component's and whose names are the
 /// ones the replay will have taken by then (the surviving features below the
@@ -1915,15 +1931,24 @@ fn rebuilt_part(doc: &Document, comp: u64, part: &solidcraft_doc::StandardPart, 
         o.insert("length".into(), json!(length));
     }
     o.insert("name".into(), json!(name));
+    if let Some(body) = part_body_name(doc, comp) {
+        o.insert("body_name".into(), json!(body));
+    }
     scratch.execute("parts.insert", &Value::Object(o)).map_err(|_| what("not rebuildable from its library entry"))?;
     // The export runs nested inside its own command, where a command pins no
     // body names; the replay's parts.insert is outermost and pins them, as the
     // design's own insert did.
     scratch.pin_body_names();
-    let fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
-    for f in &fresh {
-        match doc.features.iter().find(|g| g.id == f.id) {
-            Some(g) if g == f => {}
+    let mut fresh: Vec<Feature> = scratch.doc.features.iter().filter(|f| f.id > comp.saturating_add(1)).cloned().collect();
+    for f in &mut fresh {
+        let own = doc.features.iter().find(|g| g.id == f.id);
+        // A name asked for is numbered beside a body that has it (`Nut (2)`). The scratch session
+        // has no other bodies; the replay has them, and numbers it again.
+        if let Some(own) = own.filter(|own| !own.requested_body_names.is_empty() && own.requested_body_names == f.requested_body_names) {
+            f.body_names.clone_from(&own.body_names);
+        }
+        match own {
+            Some(g) if *g == *f => {}
             Some(g) if g.suppressed => return Err(what("suppressed")),
             Some(_) => return Err(what("hand-edited")),
             None => return Err(what("deleted")),

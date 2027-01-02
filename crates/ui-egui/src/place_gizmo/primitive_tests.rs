@@ -1002,9 +1002,10 @@ fn a_height_below_zero_is_pulled_down() {
     }
 }
 
-/// The outside and the top of the ring, whose hole stays open: the major radius above the minor.
+/// The outside and the top of the ring. Neither radius holds the other back: a tube wider than its
+/// ring is a solid without a hole (#15325), so each is held above zero only.
 #[test]
-fn a_toruss_radii_are_pulled_and_its_ring_stays_open() {
+fn a_toruss_radii_are_pulled_past_each_other() {
     let mut h = sized("solid.torus", &[("major", "20"), ("minor", "5")]);
     assert_eq!(arrows(&mut h), ["major", "minor"]);
     let right = h.app.cam.basis().0;
@@ -1026,11 +1027,25 @@ fn a_toruss_radii_are_pulled_and_its_ring_stays_open() {
             h.step(&json!({"drag": [from, to], "ctrl": ctrl})).unwrap();
             h.settle();
             let (major, minor) = (mm(&h, "major"), mm(&h, "minor"));
-            assert!(major > minor && major - minor < 3.0, "{key}, free {ctrl}: {major} {minor}");
+            let held = if key == "minor" { major == 25.0 && (minor - 60.0).abs() < 1.0 } else { minor == 8.0 && major > 0.0 && major < 3.0 };
+            assert!(held, "{key}, free {ctrl}: {major} {minor}");
             escape(&mut h);
             h.settle();
         }
     }
+
+    // A tube of 25 on a ring of 15 turns the part of its circle outside the axis, x from 0 to 40:
+    // the integral of 2 pi x * 2 sqrt(25^2 - (x - 15)^2), which with acos(-15/25) and
+    // sqrt(25^2 - 15^2) = 20 is 2 pi (15 * 25^2 * (acos(-0.6) + 0.8 * 0.6) + 2/3 * 20^3).
+    const ACOS: f64 = 2.214_297_435_588_181;
+    let mut h = sized("solid.torus", &[("major", "15"), ("minor", "5")]);
+    pull(&mut h, "minor", out(15.0, 5.0), out(15.0, 25.0));
+    assert_eq!([mm(&h, "major"), mm(&h, "minor")], [15.0, 25.0]);
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    let expected = 2.0 * std::f64::consts::PI * (15.0 * 625.0 * (ACOS + 0.48) + 2.0 / 3.0 * 8000.0);
+    assert!((volume - expected).abs() < 1e-3 * expected, "{volume} {expected}");
+    assert!(near(low, [-40.0, -40.0, -25.0], 0.1) && near(high, [40.0, 40.0, 25.0], 0.1), "{low:?} {high:?}");
 }
 
 /// The box a wedge is made in, and the four sides of its small face, which keeps some area or

@@ -285,13 +285,21 @@ impl Paste {
 
     /// What is pasted, in words.
     fn done(&self) -> String {
-        let bodies = self.bodies();
         match &self.what {
             What::Here { pasted, .. } => format!("Pasted a new copy of {}", pasted.join(", ")),
-            What::Foreign(copy) if bodies.is_empty() => format!("Pasted independent copies of the components copied in {}", copy.design),
+            What::Foreign(copy) => {
+                let bodies = self.bodies();
+                let mut done = Vec::new();
+                if !bodies.is_empty() {
+                    done.push(format!("Pasted {} as imported bodies (without their history)", bodies.join(", ")));
+                }
+                if bodies.is_empty() || !copy.placed.is_empty() {
+                    done.push(format!("Pasted independent copies of the components copied in {}", copy.design));
+                }
+                done.join(". ")
+            }
             // Said by the command itself.
             What::Features { .. } => String::new(),
-            What::Foreign(_) => format!("Pasted {} as imported bodies (without their history)", bodies.join(", ")),
         }
     }
 

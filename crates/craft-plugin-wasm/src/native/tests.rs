@@ -2578,7 +2578,7 @@ fn fuel_memory_the_deadline_and_cancel_stop_plugins_under_both_compilers() {
 }
 /// The cached code's compiler, if the cache holds `bytes`.
 fn cached_tier(bytes: &[u8]) -> Option<Tier> {
-    cache().compiled.lock().unwrap().as_ref().filter(|cached| cached.bytes.as_ref() == bytes).map(|cached| cached.tier)
+    cache().compiled.lock().unwrap().iter().rev().find(|cached| cached.bytes.as_ref() == bytes).map(|cached| cached.tier)
 }
 #[test]
 fn imports_never_wait_for_the_cranelift_swap_and_give_the_same_design_before_and_after() {
@@ -2612,18 +2612,28 @@ fn a_late_cranelift_compile_never_replaces_another_components_code() {
     let stack_bytes = 512 * 1024;
     let first: Arc<[u8]> = Arc::from(importer_component());
     let (engine, component) = compile_with(&first, stack_bytes, Tier::Baseline).unwrap();
-    *cache().compiled.lock().unwrap() =
-        Some(Compiled { bytes: first, stack_bytes, engine: engine.clone(), component: component.clone(), tier: Tier::Baseline });
+    cache().compiled.lock().unwrap().clear();
+    cache().compiled.lock().unwrap().push(Compiled {
+        bytes: first,
+        stack_bytes,
+        engine: engine.clone(),
+        component: component.clone(),
+        tier: Tier::Baseline,
+    });
     let gate = cache().gate.lock().unwrap();
     let worker = optimize_in_background().unwrap();
-    // Another component (the same bytes in another allocation stand in for one) takes the cache
-    // while the first one's Cranelift compile waits.
+    // Another component (the same bytes in another allocation stand in for one) replaces the
+    // slot while the first one's Cranelift compile waits.
     let second: Arc<[u8]> = Arc::from(importer_component());
-    *cache().compiled.lock().unwrap() = Some(Compiled { bytes: second.clone(), stack_bytes, engine, component, tier: Tier::Baseline });
+    {
+        let mut compiled = cache().compiled.lock().unwrap();
+        compiled.clear();
+        compiled.push(Compiled { bytes: second.clone(), stack_bytes, engine, component, tier: Tier::Baseline });
+    }
     drop(gate);
     worker.join().unwrap();
     let cached = cache().compiled.lock().unwrap();
-    let cached = cached.as_ref().unwrap();
+    let cached = cached.last().unwrap();
     assert_eq!((cached.tier, Arc::ptr_eq(&cached.bytes, &second)), (Tier::Baseline, true));
 }
 #[test]
@@ -3527,7 +3537,7 @@ fn a_cache_miss_starts_on_winch_and_caches_the_cranelift_code_for_the_next_sessi
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
     assert_eq!((disk.cache_misses(), cache_entries(&root).len()), (1, 1));
     // A new session, which starts with nothing in memory, loads that entry: no Winch.
-    *cache().compiled.lock().unwrap() = None;
+    cache().compiled.lock().unwrap().clear();
     let next = import_with(&component, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
     assert_eq!(cached_tier(&component), Some(Tier::Optimized));
     assert_eq!((disk.cache_hits(), disk.cache_misses()), (1, 1));
@@ -3554,7 +3564,7 @@ fn a_cache_hit_loads_cranelift_code_without_compiling_with_winch() {
     for entry in cache_entries(&root) {
         std::fs::remove_file(entry).unwrap();
     }
-    *cache().compiled.lock().unwrap() = None;
+    cache().compiled.lock().unwrap().clear();
     import_with(&component, &importer_manifest(false), folder.join("bracket.smp"), false).unwrap();
     assert_eq!((cached_tier(&component), disk.cache_misses(), cache_entries(&root).len()), (Some(Tier::Optimized), 2, 1));
     std::fs::remove_dir_all(folder).unwrap();
@@ -4194,4 +4204,30 @@ fn panel_describe_is_cached_per_component_and_preserves_entry_fuel_budget() {
         assert!(matches!(err, Err(HostError::InvalidManifest { field, .. }) if field == "runtime.ui"));
         assert_eq!(calls(), before + 2 + step);
     }
+}
+
+#[test]
+fn alternating_two_components_stays_cached_and_evicts_past_capacity() {
+    cache().compiled.lock().unwrap().clear();
+    let bytes = importer_component();
+    let stack_a = 512 * 1024;
+    let stack_b = 512 * 1024 + 4096;
+    let mut preparations = 0usize;
+    for _ in 0..5 {
+        compile_reporting(&bytes, stack_a, || preparations += 1).unwrap();
+        compile_reporting(&bytes, stack_b, || preparations += 1).unwrap();
+    }
+    assert_eq!(preparations, 2, "alternating between two components should compile each only once");
+
+    // Insert enough distinct cache keys to exceed MAX_COMPILED_CACHE and verify LRU eviction.
+    cache().compiled.lock().unwrap().clear();
+    for i in 0..(MAX_COMPILED_CACHE + 1) {
+        let stack = 512 * 1024 + i * 4096;
+        compile_reporting(&bytes, stack, || {}).unwrap();
+    }
+    let compiled = cache().compiled.lock().unwrap();
+    assert_eq!(compiled.len(), MAX_COMPILED_CACHE);
+    assert!(compiled.iter().all(|c| c.stack_bytes != 512 * 1024), "oldest entry should be evicted");
+    drop(compiled);
+    cache().compiled.lock().unwrap().clear();
 }

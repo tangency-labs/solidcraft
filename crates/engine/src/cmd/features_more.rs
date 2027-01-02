@@ -10,8 +10,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use super::features::{
-    add_face_feature, add_feature, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, optional_expr, plane_param,
-    point_param, typed_length_unit,
+    add_face_feature, add_feature, append_reply_warning, axis_expr_param, built_length, check_expr, feature_sketch, length_operands, optional_expr,
+    plane_param, point_param, typed_length_unit,
 };
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::align::AlignParams;
@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (where a drafted wall has its thickness: where it is drawn, or on the face it grows onto, which must be flat and square to the pull); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (where a drafted wall has its thickness: where it is drawn, or on the face it grows onto, which must be flat and square to the pull); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (in_plane only: run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (as solid.rib, each wall on the face it grows onto itself); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); thickness_at?: sketch (default) or support (as solid.rib, each wall on the face it grows onto itself); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (in_plane only, as solid.rib; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); thickness_side?: center|side1|side2 (where the thickness sits relative to the curve or sketch plane; default center, not with direction custom); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -446,7 +446,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         Some(Value::String(op)) => return Err(bad(cmd, format!("unknown operation `{}` (join or new)", op.to_ascii_lowercase()))),
         Some(_) => return Err(bad(cmd, "operation must be join or new")),
     };
-    add_feature(
+    let mut reply = add_feature(
         s,
         p,
         FeatureKind::Rib {
@@ -473,7 +473,16 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             thickness_side,
             copies_keep_side,
         },
-    )
+    )?;
+    // Said here, not by the feature: designs saved from the window can hold `extend` on a rib along
+    // the normal, from a switch the window hides there.
+    if normal && extend {
+        append_reply_warning(
+            &mut reply,
+            "`extend` not used: the wall grows along the sketch's normal, and only one with direction in_plane runs its ends on",
+        );
+    }
+    Ok(reply)
 }
 
 fn rib(s: &mut Session, p: &Value) -> Result<Value> {
@@ -590,15 +599,21 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Refuses the Emboss `id`, just made or edited and built, whose raised profile stands apart from the
-/// bodies it joins (#34357). `old` is the Emboss before the edit: one that already stood apart, as a
-/// design saved by an older version may hold, can still have its depth or its text changed.
+/// bodies it joins, or whose profile runs past the side picked and changes another one (#34357).
+/// `old` is the Emboss before the edit: one that was already so, as a design saved by an older
+/// version may hold, can still have its depth or its text changed, but not be given the other fault.
 pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_doc::Feature>) -> Result<()> {
-    let apart = |s: &Session, id: u64| {
-        s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Emboss { deboss: false, .. }))?;
-        let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
-        solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state)
+    // Each fault apart from the other: past the picked side, and apart from the bodies.
+    let faults = |s: &Session, id: u64| -> [Option<String>; 2] {
+        let Some(FeatureKind::Emboss { deboss, .. }) = s.doc.feature(id).map(|f| &f.kind) else { return [None, None] };
+        let Some(built) = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped) else { return [None, None] };
+        let apart = if *deboss { None } else { solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state) };
+        [solidcraft_doc::emboss_past_picked_side(built), apart]
     };
-    let Some(why) = apart(s, id) else { return Ok(()) };
+    let mut new = faults(s, id);
+    if new.iter().all(Option::is_none) {
+        return Ok(());
+    }
     if let Some(mut old) = old {
         // Built again as it was, at its place: the model shown may not hold the steps before it.
         let old_id = old.id;
@@ -610,12 +625,21 @@ pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_d
             *slot = old;
         }
         doc.marker = doc.feature_index(old_id).map(|at| at.saturating_add(1));
+        // Evaluated, not taken from a result kept: one saved by an older version has no warning to
+        // read. The copy gets a cache of its own, as it shares this session's.
+        before.model.cache = Default::default();
+        before.model.results.iter_mut().filter(|r| r.id == old_id).for_each(|r| r.stale = true);
         before.refresh();
-        if apart(&before, old_id).is_some() {
-            return Ok(());
+        for (new, old) in new.iter_mut().zip(faults(&before, old_id)) {
+            if old.is_some() {
+                *new = None;
+            }
         }
     }
-    Err(EngineError::Other(why))
+    match new.into_iter().flatten().next() {
+        Some(why) => Err(EngineError::Other(why)),
+        None => Ok(()),
+    }
 }
 
 /// The body and face an Emboss `face` point picks (#23361): the face of a target body nearest the
@@ -623,7 +647,7 @@ pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_d
 /// point on a displayed triangle, which on a curved face lies up to one chord off the surface;
 /// the second chord is the margin. A point farther off is refused naming the nearest face.
 fn emboss_face_at<'a>(
-    bodies: &'a [solidcraft_doc::ModelBody],
+    bodies: &'a solidcraft_doc::BodySlice,
     targets: &[String],
     at: Vec3,
     local: Vec3,

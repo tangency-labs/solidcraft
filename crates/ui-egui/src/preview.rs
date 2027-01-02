@@ -32,6 +32,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::MirrorContact;
+use solidcraft_engine::doc::display_quality::{self, DisplayQuality};
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
@@ -187,8 +188,8 @@ pub struct Built {
     /// The bodies a Combine that cuts, or a Pattern or Mirror of cuts, leaves a closed cavity in
     /// ([`PreviewState::sealed`]).
     pub sealed: Vec<String>,
-    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
-    /// the Hole window shows it.
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]),
+    /// and what a hole asked to leave a least wall warns of: the Hole window shows it.
     pub hole_past_body: Option<String>,
     /// How a previewed boundary surface meets the faces beside its sides with tangent or curvature
     /// continuity ([`solidcraft_engine::doc::Model::boundary_sides`]): its window shows each.
@@ -256,6 +257,8 @@ pub struct Built {
     pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
@@ -303,6 +306,8 @@ fn ready_for_ok(cmds: &[(String, Value)]) -> bool {
 pub(crate) struct TrimPiece {
     pub name: String,
     pub piece: solidcraft_engine::doc::PlaneTrimPiece,
+    /// The edited split keeps this piece if its choice is left as it is.
+    pub kept: bool,
     bodies: Vec<TrimPieceBody>,
 }
 
@@ -341,19 +346,26 @@ pub struct Layer {
 type Job = Result<Built, String>;
 
 /// What the preview worker sends back: the built scene or error, and whether a refusal came from
-/// a fast preview pass that was not retried certified (`EngineError::is_unretried`, #29568).
+/// a fast preview pass that was not retried certified (`EngineError::is_unretried`, #29568), or is
+/// final but for a size it can name (`EngineError::is_size_unsearched`, #36093).
 pub(crate) struct WorkerResult {
     job: Job,
     unretried: bool,
+    size_unsearched: bool,
 }
 
 impl WorkerResult {
     fn settled(job: Job) -> Self {
-        Self { job, unretried: false }
+        Self { job, unretried: false, size_unsearched: false }
     }
 
     fn err(error: solidcraft_engine::EngineError) -> Self {
-        Self { unretried: error.is_unretried(), job: Err(error.to_string()) }
+        Self::refused(Err(error.to_string()), &error)
+    }
+
+    /// `job`, which shows the refusal `error`.
+    fn refused(job: Job, error: &solidcraft_engine::EngineError) -> Self {
+        Self { job, unretried: error.is_unretried(), size_unsearched: error.is_size_unsearched() }
     }
 }
 
@@ -402,8 +414,9 @@ struct PreviewWork {
     /// only the tool, taken from that evaluation ([`joined_ahead`]), with the bodies the view
     /// lights (picked, or the window's Target Bodies), whose stand-ins are drawn lit as well.
     joined: Option<Vec<String>>,
-    /// Second pass after an unretried fast-preview refusal: runs certified directly (#29568).
-    certify: bool,
+    /// Second pass after an unretried fast-preview refusal, which runs certified directly (#29568),
+    /// or after a final one that left out the size it can name, which runs as OK does (#36093).
+    second_pass: bool,
 }
 
 /// Align's eased move (#21331): its bodies shown going from where they were shown (`from`, a
@@ -483,6 +496,9 @@ pub struct PreviewState {
     /// Inputs whose fast preview ended with an unretried refusal and are waiting to retry
     /// certified once they stand still (#29568).
     certify_retry: Option<u64>,
+    /// Inputs whose refusal is shown and final, but for the size it can name: once they stand still,
+    /// a second pass searches for it (#36093).
+    size_search: Option<u64>,
     /// A plugin dialog's preview inputs (their key) and when they last changed: its run starts
     /// once they have stood for [`PLUGIN_QUIET_MS`].
     plugin_inputs: Option<(u64, f64)>,
@@ -509,7 +525,7 @@ pub struct PreviewState {
     /// They stay while the preview of newer inputs is worked out, as that check's do, and go with their
     /// window and design as its do too.
     pub sealed: Vec<String>,
-    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    /// What the previewed hole says of its depth and its wall (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// How the previewed boundary surface meets its neighbours (see [`Built::boundary_sides`]).
     pub boundary_sides: Vec<solidcraft_engine::doc::BoundarySide>,
@@ -552,6 +568,8 @@ pub struct PreviewState {
     pub mirror_ok_set: Option<(u64, bool)>,
     /// The members of the previewed Frame Member, for Remove Tube in its dialog.
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
+    /// Display points of the adapted Surface Loft guide, in each shown placement.
+    pub loft_guides: Vec<Vec<Vec3>>,
     /// The sampled lines of a joint preview (including an empty set if none resolve).
     pub routes: Option<Vec<(String, Vec<Vec3>)>>,
     /// Flange corners from the successful preview of the current inputs only.
@@ -636,11 +654,11 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
     }
 
-    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&solidcraft_engine::doc::PlaneTrimPiece> {
+    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&TrimPiece> {
         if !self.active || self.rolled_back || self.error.is_some() {
             return None;
         }
-        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name)).map(|piece| &piece.piece)
+        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name))
     }
 
     /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
@@ -824,6 +842,7 @@ impl PreviewState {
         self.fit = None;
         self.inputs_since = None;
         self.certify_retry = None;
+        self.size_search = None;
         self.plugin_inputs = None;
         self.shown_key = None;
         self.polled = None;
@@ -848,6 +867,7 @@ impl PreviewState {
         self.directions.clear();
         self.axes.clear();
         self.centrelines.clear();
+        self.loft_guides.clear();
         self.flange_corners.clear();
         self.joint_plate_checks = None;
         self.sketches.clear();
@@ -1030,6 +1050,7 @@ impl PreviewState {
                 self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
+                self.loft_guides = b.loft_guides;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
@@ -1093,6 +1114,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.loft_guides.clear();
                 self.joint_plate_checks = None;
             }
         }
@@ -1112,7 +1134,9 @@ impl PreviewState {
             Ok(b) => b.error.as_deref(),
             Err(e) => Some(e.as_str()),
         };
-        if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::named_blend_fit)) {
+        // Not a size named only because the blend stays on its faces there: a larger one may build
+        // (#36093), so a drag does not stop at it.
+        if let (Some(setup), Some(fit)) = (setup, error.and_then(solidcraft_engine::kernel::largest_blend_fit)) {
             self.fit = Some((setup, fit));
         }
     }
@@ -1137,6 +1161,9 @@ impl PreviewState {
         self.note_inputs(key, now);
         if self.certify_retry.is_some_and(|k| k != key) {
             self.certify_retry = None;
+        }
+        if self.size_search.is_some_and(|k| k != key) {
+            self.size_search = None;
         }
         if self.dropped_refusal == Some(key) && self.shown_key == Some(key) {
             self.shown_key = None;
@@ -1185,6 +1212,7 @@ impl PreviewState {
                 if k == key && outcome.unretried && !was_certified {
                     self.certify_retry = Some(k);
                 } else if k == key || intermediate {
+                    self.size_search = (k == key && outcome.size_unsearched && !was_certified).then_some(k);
                     // A held slider, a dragged arrow or an animation may advance faster than the
                     // worker. Show completed joint/distance results from the same setup, and tools
                     // built for inputs since changed, then compute the latest. Errors still require
@@ -1251,6 +1279,12 @@ impl PreviewState {
     /// active) so a certified preview retry may start (#29568).
     fn certify_ready(&self, key: u64, now: f64) -> bool {
         self.typing && self.inputs_since.is_some_and(|(k, since)| k == key && now - since >= CERTIFY_QUIET_MS)
+    }
+
+    /// Whether the refusal shown for inputs `key` may be worked out again with the size it can name:
+    /// at rest, as a certified retry starts (#36093).
+    fn size_search_ready(&self, key: u64, now: f64) -> bool {
+        self.size_search == Some(key) && self.shown_key == Some(key) && self.certify_ready(key, now)
     }
 
     /// Whether a plugin preview for inputs `key` may start at `now`: once they have stood for
@@ -1542,7 +1576,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     crate::dialogs_assembly::update_alignment_order(app);
     app.preview.frame_picks = crate::dialogs_align::frames::preview_picks(app);
-    app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
+    // Clearing an origin lets the user drag again. Show the parts where the drag will pick them up.
+    app.preview.retain_joint_pose = app
+        .dialog
+        .as_ref()
+        .is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d) && !crate::dialogs_assembly::can_drag_part(app, d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
     // bodies and plane, so an operation picked by hand afterwards stays until they change. The
@@ -1683,14 +1721,18 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let pending_certify = pv.certify_retry == Some(key);
     let waiting_certify = pending_certify && !pv.certify_ready(key, now);
     let waiting = waiting_plugin || waiting_certify;
-    if pv.running.is_none() && pv.shown_key != Some(key) && !waiting {
+    // A refusal shown already, whose size is searched for now that the inputs stand still.
+    let searches_size = pv.size_search_ready(key, now);
+    if pv.running.is_none() && (pv.shown_key != Some(key) || searches_size) && !waiting {
         let certify = pv.certify_retry.take() == Some(key);
+        pv.size_search = None;
+        let second_pass = certify || searches_size;
         pv.started = crate::now_ms();
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         pv.running_loft = shapes_loft(&cmds);
         let mut job = None;
-        if !certify && joined.is_none() {
+        if !second_pass && joined.is_none() {
             let mut straight = std::mem::take(&mut app.preview.straight);
             job = straight.compute(app, &cmds, colors);
             app.preview.straight = straight;
@@ -1709,6 +1751,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
         if certify {
             scratch.model.set_preview_certified(true);
+        } else if searches_size {
+            scratch.model.set_preview_at_rest(true);
         }
         if let Some((_, id, _)) = &plugin {
             crate::plugin_menu::dry_run(&mut scratch, id);
@@ -1724,11 +1768,11 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
             cmds,
             colors,
             tool,
-            PreviewWork { revision, fallback, joined: lit, certify, line_corner, ..PreviewWork::default() },
+            PreviewWork { revision, fallback, joined: lit, second_pass, line_corner, ..PreviewWork::default() },
         );
         app.preview.running_plugin = plugin.is_some() && app.preview.running.is_some();
     }
-    let waiting_certify_timer = app.preview.certify_retry == Some(key) && app.preview.typing;
+    let waiting_certify_timer = (app.preview.certify_retry == Some(key) || app.preview.size_search == Some(key)) && app.preview.typing;
     app.preview.busy = app.preview.running.is_some() || waiting_plugin || waiting_certify_timer;
     // Both worker results and the web's synchronous results are ready before their first draw.
     if app.preview.shown_key == Some(key)
@@ -1899,7 +1943,7 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
 /// Start computing the preview of `cmds`: for a tool feature (`tool`), only its tool.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let (progress, revision, certify) = (work.progress.clone(), work.revision, work.certify);
+    let (progress, revision, certify) = (work.progress.clone(), work.revision, work.second_pass);
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
     let spawned = solidcraft_engine::kernel::kernel_thread("preview").spawn(move || {
@@ -1922,7 +1966,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
 /// No threads on the web: compute right away.
 #[cfg(target_arch = "wasm32")]
 fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, Value)>, colors: Colors, tool: bool, work: PreviewWork) {
-    let (revision, certify) = (work.revision, work.certify);
+    let (revision, certify) = (work.revision, work.second_pass);
     let outcome = with_revision(compute_candidate(&scratch, &cmds, colors, tool, &work), revision);
     finish_synchronous_preview(pv, key, outcome, certify);
 }
@@ -1932,6 +1976,7 @@ fn finish_synchronous_preview(pv: &mut PreviewState, key: u64, outcome: WorkerRe
     if outcome.unretried && !certify {
         pv.certify_retry = Some(key);
     } else {
+        pv.size_search = (outcome.size_unsearched && !certify).then_some(key);
         pv.apply(key, outcome.job);
     }
 }
@@ -2055,7 +2100,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
         Err(e) => Built { error: Some(e), ..build_tool(&ModelState::default(), &ModelState::default(), colors, "join") },
     };
     b.joint_plate_checks = Some(checks);
-    WorkerResult { job: Ok(b), unretried: outcome.unretried }
+    WorkerResult { job: Ok(b), ..outcome }
 }
 
 fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
@@ -2108,12 +2153,13 @@ fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Worke
                 Ok(b) => b,
                 Err(_) => return outcome,
             };
-            let mut unretried = false;
-            if let Err(e) = s.preview(cmds) {
-                unretried = e.is_unretried();
-                b.error = Some(e.to_string());
+            match s.preview(cmds) {
+                Err(e) => {
+                    b.error = Some(e.to_string());
+                    WorkerResult::refused(Ok(b), &e)
+                }
+                Ok(_) => WorkerResult::settled(Ok(b)),
             }
-            WorkerResult { job: Ok(b), unretried }
         }
         None => compute_whole_outcome(s, cmds, colors, &[]),
     }
@@ -2155,7 +2201,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             };
             b.refused = e.refused_faces().cloned();
             b.error = Some(e.to_string());
-            return WorkerResult { job: Ok(b), unretried: e.is_unretried() };
+            return WorkerResult::refused(Ok(b), &e);
         }
         Err(e) => return WorkerResult::err(e),
     };
@@ -2212,7 +2258,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         sealed(&p)
     };
     // Read from the result, as a timeline edit's reply carries no warning.
-    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    let asks_for_wall = |id| p.doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { min_wall: Some(_), .. }));
+    let said = |id: u64| p.model.result(id).map(|r| [r.hole_past_body_note(), r.warning.as_deref().filter(|_| asks_for_wall(id))]);
+    let past: Vec<&str> = features().filter_map(said).flatten().flatten().collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
@@ -2228,6 +2276,13 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         b.grown = Some(grown.clone());
     }
     b.centrelines = crate::dialogs_frame::centrelines(&p);
+    for id in features() {
+        let Some(f) = p.doc.feature(id) else { continue };
+        let Ok(Some(points)) = solidcraft_engine::doc::adapted_loft_guide(&p.doc, &p.model.state_before(id), f) else { continue };
+        for body in p.after.bodies.iter().filter(|body| body.feature == id) {
+            b.loft_guides.push(points.iter().map(|&point| solidcraft_engine::doc::apply_point(&body.source_transform, point)).collect());
+        }
+    }
     b.placed = combine_freedom(cmds, &p);
     b.align_motion = crate::dialogs_align::world_motion(s, &p, cmds);
     b.align_moves = crate::dialogs_align::shown_moves(s, &p, cmds, &b.replaced);
@@ -2239,15 +2294,18 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }
         if offers_trim_pieces(command, params)
             && let Some(evaluation) = evaluated.as_mut()
-            && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
+            && let Some((id, all)) = editing
+                .into_iter()
+                .chain(features())
+                .find_map(|id| Some((id, result(id)?)).filter(|(_, all)| all.plane_trim_pieces.contains_key(&id)))
         {
             // Each exact piece is listed once by definition name, but the preview draws its
             // mesh where every occurrence stands. Keep the world names for hover and picking.
+            let (pieces, kept) = crate::dialogs::split_trim::offered(s, cmds, all, id);
             evaluation.trim_pieces = pieces
-                .iter()
-                .map(|(name, piece)| TrimPiece {
-                    name: name.clone(),
-                    piece: piece.clone(),
+                .into_iter()
+                .enumerate()
+                .map(|(at, (name, piece))| TrimPiece {
                     bodies: p
                         .after
                         .bodies
@@ -2259,6 +2317,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
                             TrimPieceBody { name: body.name.clone(), mesh, bounds }
                         })
                         .collect(),
+                    kept: kept == Some(at),
+                    name,
+                    piece,
                 })
                 .collect();
         }
@@ -2639,6 +2700,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         align_moves: Vec::new(),
         casts: None,
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
         joint_plate_checks: None,
@@ -2914,7 +2976,7 @@ fn same(a: &Mesh, b: &Mesh) -> bool {
 pub(crate) fn build_motion(before: &ModelState, after: &ModelState, mut colors: Colors) -> Built {
     colors.tint_new = false;
     colors.cut_tint = false;
-    build_scene(before, after, colors, None, true, &HashMap::new())
+    build_scene(before, after, colors, None, true, &HashMap::new(), display_quality::current())
 }
 
 pub fn build(before: &ModelState, after: &ModelState, c: Colors) -> Built {
@@ -2938,7 +3000,7 @@ pub(crate) fn build_lit(before: &ModelState, after: &ModelState, c: Colors, lit:
 /// shows the joined body alone; a cut, its tools whole as red ghosts (a kept tool too, the
 /// preview standing in for it); an intersect, the tools' material it drops as yellow ghosts.
 fn build_as(before: &ModelState, after: &ModelState, c: Colors, combine: Option<&Combine>, looks: &HashMap<String, [u8; 4]>) -> Built {
-    build_scene(before, after, c, combine, false, looks)
+    build_scene(before, after, c, combine, false, looks, display_quality::current())
 }
 
 /// The colour and opacity each new body has once the previewed commands are applied (its look,
@@ -3000,9 +3062,20 @@ impl PosedStyle {
     }
 }
 
+/// The mesh the preview draws of `a`, a body the commands made or changed, in a view of quality `q`.
+/// At Normal quality the body's display plan is made first and kept with it: the mesh is made from
+/// that plan, and where OK takes the previewed body, the view draws it from the plan without making
+/// it again (#46478). A view of another quality draws another plan.
+fn drawn_mesh(a: &ModelBody, q: DisplayQuality) -> solidcraft_engine::kernel::Result<Arc<Mesh>> {
+    if q == DisplayQuality::Normal && !a.reference_ready() {
+        a.warm_plan_in_place(q);
+    }
+    a.try_mesh()
+}
+
 /// `looks`: a body's colour by name, in place of the New Body colour for a body the commands
 /// make, or of the body colour for one they change. A new body whose colour is not opaque is
-/// drawn see-through.
+/// drawn see-through. `q`: the quality the view draws at ([`drawn_mesh`]).
 fn build_scene(
     before: &ModelState,
     after: &ModelState,
@@ -3010,6 +3083,7 @@ fn build_scene(
     combine: Option<&Combine>,
     motion: bool,
     looks: &HashMap<String, [u8; 4]>,
+    q: DisplayQuality,
 ) -> Built {
     let mut sc = GpuScene::default();
     let added_color = sc.color(c.added);
@@ -3072,7 +3146,7 @@ fn build_scene(
             continue;
         }
         let moved = place.is_some();
-        let am = match a.try_mesh() {
+        let am = match drawn_mesh(a, q) {
             Ok(mesh) => mesh,
             Err(e) => return failed_mesh(a, &e),
         };
@@ -3145,14 +3219,21 @@ fn build_scene(
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
+        // The new faces' tint, which a section's cut does not take: it is the body's colour
+        // wherever the view ray leaves the body.
+        let new_col = if cut {
+            Some(cut_face)
+        } else if tint_new {
+            Some(added_color)
+        } else {
+            None
+        };
+        let new_col = new_col.filter(|_| new_face.contains(&true)).map(|col| sc.color_cut_as(col, kept));
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && cut {
-                cut_face
-            } else if new && tint_new {
-                added_color
-            } else {
-                kept
+            let col = match new_col {
+                Some(tinted) if new => tinted,
+                Some(_) | None => kept,
             };
             for k in t {
                 let i = *k as usize;
@@ -3311,6 +3392,7 @@ fn build_scene(
         align_moves: Vec::new(),
         casts: Some(casts),
         centrelines: Vec::new(),
+        loft_guides: Vec::new(),
         routes: None,
         evaluated: None,
         joint_plate_checks: None,
@@ -3787,6 +3869,139 @@ mod tests {
         assert_eq!(edit[0].1["params"]["trim_piece"], apply[0].1["trim_piece"]);
     }
 
+    /// A comb with three fins 4 mm wide and `L` long, `P` apart from y = 10 on, cut at x = 16 with the fin at y = `kept`
+    /// left alone, as Keep One Piece saves it. Past y = `R` the fins are cut off.
+    fn split_comb(kept: i32) -> (crate::scenario::Harness, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, value) in [("L", "32 mm"), ("P", "10 mm"), ("R", "70 mm")] {
+            h.app.run("parameters.add", json!({"name": name, "expression": value})).unwrap();
+        }
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 80, "height": 10, "body_name": "Comb"})).unwrap();
+        for y in ["10", "10+P", "10+2*P"] {
+            let fin = json!({"corner": [8, y, 0], "length": "L", "width": 4, "height": 10, "operation": "join", "targets": ["Comb"]});
+            h.app.run("solid.box", fin).unwrap();
+        }
+        let off = json!({"corner": [8, "R", -5], "length": 60, "width": 60, "height": 40, "operation": "cut", "targets": ["Comb"]});
+        h.app.run("solid.box", off).unwrap();
+        h.app.run("construct.plane.offset", json!({"base": "YZ", "offset": 16, "name": "Cut"})).unwrap();
+        let mut params = json!({"body": "Comb", "trim_planes": ["Cut"], "keep_name_at": null});
+        let all = [("solid.split_body".to_string(), params.clone())];
+        let (_, _, piece) = fins(&h.app, &all).into_iter().find(|(y, ..)| *y == kept).unwrap();
+        params["trim_piece"] = piece;
+        let id = h.app.run("solid.split_body", params).unwrap()["feature"].as_u64().unwrap();
+        (h, id)
+    }
+
+    /// The fins that the window offers for `commands`: the least y of each in mm, its name and its selector.
+    fn fins(app: &SolveApp, commands: &[(String, Value)]) -> Vec<(i32, String, Value)> {
+        let pieces = compute(&app.session, commands, super::colors(app)).unwrap().evaluated.unwrap().trim_pieces;
+        let fins = pieces.iter().filter(|p| p.piece.sides == [true]);
+        fins.map(|p| (p.bodies[0].bounds.min.y.round() as i32, p.name.clone(), json!(p.piece))).collect()
+    }
+
+    /// Open the split for editing. Returns the name of the fin at each y.
+    fn edit_comb(h: &mut crate::scenario::Harness, id: u64) -> HashMap<i32, String> {
+        h.app.edit_feature(id);
+        let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let names = fins(&h.app, &commands).into_iter().map(|(y, name, _)| (y, name)).collect();
+        h.frames_after_preview(6);
+        names
+    }
+
+    /// What the row Piece to Keep shows as chosen.
+    fn shown_piece(h: &crate::scenario::Harness) -> String {
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        nodes.iter().filter(|(_, node)| node.label() == Some("Piece to Keep")).find_map(|(_, node)| node.value()).unwrap().to_string()
+    }
+
+    fn choose_piece(h: &mut crate::scenario::Harness, option: &str) {
+        h.step(&json!({"click": {"handle": "dialog:Piece to Keep"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:Piece to Keep:{option}")}})).unwrap();
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(h), option);
+    }
+
+    /// OK. Returns the least y of the fin that is left then.
+    fn finish_comb(h: &mut crate::scenario::Harness) -> i32 {
+        h.step(&json!({"widget": "OK"})).unwrap();
+        // An edit is applied off the UI thread.
+        let began = std::time::Instant::now();
+        while h.app.applying.is_some() && began.elapsed().as_secs() < 60 {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{:?} {:?}", h.app.preview.error, h.app.dialog.as_ref().map(|d| &d.error));
+        kept_fin(h)
+    }
+
+    /// The least y of the fin that is left, where nothing in the design fails.
+    fn kept_fin(h: &crate::scenario::Harness) -> i32 {
+        let failed: Vec<_> = h.app.session.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{failed:?}");
+        let state = h.app.session.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        state.body("Comb").unwrap().body.exact_bounds().unwrap().min.y.round() as i32
+    }
+
+    /// The third fin is kept. At L = 40 the point it was picked by is no longer its middle, at P = 12 it is in no fin,
+    /// and at P = 20 it is the middle of the second one.
+    #[test]
+    fn split_body_edit_shows_the_piece_the_split_keeps() {
+        let (mut h, id) = split_comb(30);
+        for (name, value, third) in [("L", 40, 30), ("L", 32, 30), ("P", 12, 34), ("P", 20, 50), ("P", 10, 30)] {
+            h.app.run("parameters.change", json!({"name": name, "expression": format!("{value} mm")})).unwrap();
+            assert_eq!(kept_fin(&h), third, "{name} = {value}");
+            let saved = h.app.session.doc.feature(id).unwrap().kind.clone();
+            let names = edit_comb(&mut h, id);
+            assert_eq!(names.len(), 3);
+            assert_eq!(shown_piece(&h), names[&third], "{name} = {value}");
+            assert_eq!(finish_comb(&mut h), third, "{name} = {value}, OK");
+            assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "OK alone changes nothing");
+        }
+    }
+
+    /// At P = 20 the second fin is where the third one was when it was picked. Each of the two can be chosen, from the
+    /// list and in the view, after the other one or before it.
+    #[test]
+    fn split_body_edit_takes_the_piece_at_the_saved_point() {
+        for (in_view, order) in [(false, [30, 50]), (false, [50, 30]), (true, [30, 50]), (true, [50, 30])] {
+            let (mut h, id) = split_comb(30);
+            h.app.run("parameters.change", json!({"name": "P", "expression": "20 mm"})).unwrap();
+            for y in order {
+                let names = edit_comb(&mut h, id);
+                choose_piece(&mut h, "Select a piece");
+                if in_view {
+                    assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&y]));
+                    h.frames_after_preview(6);
+                    assert_eq!(shown_piece(&h), names[&y]);
+                } else {
+                    choose_piece(&mut h, &names[&y]);
+                }
+                assert_eq!(finish_comb(&mut h), y, "in the view: {in_view}, {order:?}");
+            }
+        }
+    }
+
+    /// The kept fin is cut away, and one fin is left on its side of the plane. The split fails, and its window shows no
+    /// piece as chosen, so the one that is left can be picked.
+    #[test]
+    fn split_body_edit_shows_no_piece_where_the_kept_one_is_gone() {
+        let (mut h, id) = split_comb(20);
+        h.app.run("parameters.change", json!({"name": "R", "expression": "20 mm"})).unwrap();
+        assert!(h.app.session.model.result(id).unwrap().error.is_some());
+        let names = edit_comb(&mut h, id);
+        assert_eq!(names.keys().collect::<Vec<_>>(), [&10]);
+        assert_eq!(shown_piece(&h), "Select a piece");
+        let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+        assert_eq!(refused, "Select the piece to keep.");
+        assert!(crate::dialogs::split_trim::pick_piece(&mut h.app, &names[&10]));
+        h.frames_after_preview(6);
+        assert_eq!(shown_piece(&h), names[&10]);
+        assert_eq!(finish_comb(&mut h), 10);
+    }
+
     #[test]
     fn tool_preview_follows_tab_without_recolouring_removal_or_idle_previews() {
         for dark in [false, true] {
@@ -3815,6 +4030,90 @@ mod tests {
 
     /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
     /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    /// A post with a round on its top rim, and the commands that make the round 5 mm.
+    fn post_to_round() -> (Session, Vec<(String, Value)>) {
+        let mut s = Session::default();
+        s.execute("solid.cylinder", &json!({"radius": 20, "height": 30, "body_name": "Post"})).unwrap();
+        (s, vec![("solid.fillet".to_string(), json!({"edges": [[20, 0, 30]], "radius": 5}))])
+    }
+
+    /// Everything of a body's mesh and display plan the view draws.
+    fn drawn(b: &ModelBody) -> String {
+        format!("{:?} {:?}", b.mesh(), b.display_plan_at(DisplayQuality::Normal))
+    }
+
+    /// #46478: the display plan of a body is made once, for its preview. Where the session takes the
+    /// body the preview built, as OK does, it holds the preview's own plan and mesh before the view
+    /// asks for them, and both are what the same commands give without a preview.
+    #[test]
+    fn a_body_taken_from_the_preview_keeps_its_display_plan() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            // (with one core the checks run in line and the round is built again)
+            return;
+        }
+        let q = DisplayQuality::Normal;
+        let (mut s, cmds) = post_to_round();
+        let (p, evaluated) = s.preview_world_evaluated(&cmds).unwrap();
+        let previewed = p.after.body("Post").unwrap();
+        assert!(!previewed.display_plan_made(q) && !previewed.reference_ready(), "nothing drawn yet");
+        let mesh = drawn_mesh(previewed, q).unwrap();
+        assert!(previewed.display_plan_made(q), "the preview keeps the plan it draws from");
+        let plan = previewed.display_plan_at(q).unwrap();
+
+        s.prime_also(&evaluated);
+        for (id, params) in &cmds {
+            s.execute(id, params).unwrap();
+        }
+        s.unprime();
+        let state = s.world_state().unwrap();
+        let taken = state.body("Post").unwrap();
+        assert!(taken.display_plan_made(q) && taken.reference_ready(), "planned again after OK");
+        assert!(Arc::ptr_eq(&plan, &taken.display_plan_at(q).unwrap()) && Arc::ptr_eq(&mesh, &taken.mesh()));
+
+        let (mut alone, _) = post_to_round();
+        for (id, params) in &cmds {
+            alone.execute(id, params).unwrap();
+        }
+        let state = alone.world_state().unwrap();
+        let built = state.body("Post").unwrap();
+        // The mesh first: planned apart from the display plan, as a preview did before.
+        built.mesh();
+        assert!(!built.display_plan_made(q));
+        assert_eq!(drawn(taken), drawn(built));
+    }
+
+    /// #46478: the preview's whole scene leaves the plan with the bodies it drew, and only with them.
+    #[test]
+    fn the_preview_scene_keeps_the_plans_of_the_bodies_it_draws() {
+        let (mut s, cmds) = post_to_round();
+        s.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"}))
+            .unwrap();
+        let (p, _) = s.preview_world_evaluated(&cmds).unwrap();
+        // (given here: another test's window may set the process's own quality at any moment)
+        build_scene(&p.before, &p.after, colors(), None, false, &HashMap::new(), DisplayQuality::Normal);
+        let made = |name: &str| p.after.body(name).unwrap().display_plan_made(DisplayQuality::Normal);
+        assert!(made("Post"));
+        assert!(!made("Other"), "a body the commands leave alone is not planned for the preview");
+    }
+
+    /// #46478: in a view of another quality the preview draws the same mesh and makes no plan the view
+    /// would not use.
+    #[test]
+    fn a_preview_in_another_display_quality_makes_no_plan() {
+        let (s, cmds) = post_to_round();
+        let normal = s.preview_world_evaluated(&cmds).unwrap().0;
+        let expected = drawn_mesh(normal.after.body("Post").unwrap(), DisplayQuality::Normal).unwrap();
+        for q in [DisplayQuality::Coarse, DisplayQuality::Fine, DisplayQuality::Ultra] {
+            // (a session of its own: the evaluation cache would hand out the body drawn before)
+            let (s, cmds) = post_to_round();
+            let p = s.preview_world_evaluated(&cmds).unwrap().0;
+            let b = p.after.body("Post").unwrap();
+            let mesh = drawn_mesh(b, q).unwrap();
+            assert_eq!(format!("{mesh:?}"), format!("{expected:?}"), "{q:?}");
+            assert!(DisplayQuality::ALL.iter().all(|q| !b.display_plan_made(*q)), "{q:?}");
+        }
+    }
+
     /// Three studs from x = -20, each 30 on, stand at -20, 10 and 40: the plate ends at 40, so the third is left out and told.
     #[test]
     fn a_weld_on_part_preview_tells_what_is_left_out_w913() {
@@ -4040,6 +4339,24 @@ mod tests {
         assert_eq!(pv.largest_fit(), None);
     }
 
+    /// #36093: a size named only because the round stays on its faces there is no most a drag may
+    /// reach, since larger ones build as well. The slab beside a drum took 0.475 mm so while 5.1 mm
+    /// and more built, and the arrow came back to 0.475.
+    #[test]
+    fn a_size_that_only_stays_on_its_faces_does_not_stop_a_drag() {
+        use solidcraft_engine::kernel::BlendFit;
+        for (note, cap) in [("", Some(BlendFit::Radius(0.475))), (", where it stays on its faces; a larger one may build too", None)] {
+            let mut pv = PreviewState::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            pv.running = Some((1, rx));
+            pv.running_stream_key = Some(7);
+            let why = format!("the fillet is larger than the faces beside its edges allow; it builds at a radius of 0.475 mm{note}");
+            tx.send(WorkerResult::settled(Err(why))).unwrap();
+            pv.poll(2, Some(7));
+            assert_eq!(pv.largest_fit(), cap, "{note:?}");
+        }
+    }
+
     #[test]
     fn a_joint_preview_does_not_report_a_pose_from_an_older_design() {
         fn finish_preview(h: &mut crate::scenario::Harness) {
@@ -4153,6 +4470,7 @@ mod tests {
             align_moves: Vec::new(),
             casts: None,
             centrelines: Vec::new(),
+            loft_guides: Vec::new(),
             routes: None,
             evaluated: None,
             joint_plate_checks: None,
@@ -4548,7 +4866,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
         pv.running = Some((1, rx));
         pv.poll_at(1, Some(42), 100.0);
-        tx.send(WorkerResult { job: Err("fast failed".into()), unretried: true }).unwrap();
+        tx.send(WorkerResult { job: Err("fast failed".into()), unretried: true, size_unsearched: false }).unwrap();
         pv.poll_at(1, Some(42), 150.0);
         assert_eq!(pv.certify_retry, Some(1), "unretried fast refusal schedules a certified retry");
         assert!(pv.error.is_none(), "no premature refusal shown before certified retry");
@@ -4580,7 +4898,7 @@ mod tests {
         let (tx3, rx3) = std::sync::mpsc::channel::<WorkerResult>();
         pv.running = Some((3, rx3));
         pv.running_certified = true;
-        tx3.send(WorkerResult { job: Err("certified failed".into()), unretried: true }).unwrap();
+        tx3.send(WorkerResult { job: Err("certified failed".into()), unretried: true, size_unsearched: false }).unwrap();
         pv.poll_at(3, Some(42), 600.0);
         assert_eq!(pv.certify_retry, None);
         assert_eq!(pv.error.as_deref(), Some("certified failed"));
@@ -4594,6 +4912,51 @@ mod tests {
         pv.poll_at(4, Some(42), 700.0);
         assert_eq!(pv.certify_retry, None);
         assert_eq!(pv.error.as_deref(), Some("radius too large"));
+    }
+
+    /// #36093: a refusal that is final but for the size it can name shows at once, also while a drag
+    /// holds the inputs; once they stand still, a second pass gives the same refusal with its size.
+    #[test]
+    fn a_refusal_without_its_size_shows_in_the_drag_and_gets_the_size_at_rest() {
+        let sizeless = || WorkerResult { job: Err("too large".into()), unretried: false, size_unsearched: true };
+        let sized = || WorkerResult::settled(Err("too large; it builds at 2.9 mm".into()));
+        let mut pv = PreviewState { typing: false, ..PreviewState::default() };
+        let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
+        pv.running = Some((1, rx));
+        pv.poll_at(1, Some(42), 100.0);
+        tx.send(sizeless()).unwrap();
+        pv.poll_at(1, Some(42), 150.0);
+        assert_eq!(pv.answer(), Some(Err("too large")), "shown in the drag");
+        assert_eq!(pv.certify_retry, None);
+        // Not while the button is down, nor before the inputs have stood still.
+        assert!(!pv.size_search_ready(1, 100.0 + 10.0 * CERTIFY_QUIET_MS));
+        pv.typing = true;
+        assert!(!pv.size_search_ready(1, 100.0 + CERTIFY_QUIET_MS - 1.0));
+        assert!(pv.size_search_ready(1, 100.0 + CERTIFY_QUIET_MS));
+        // The second pass, as `update` starts it: the refusal stays up until the one with the size.
+        pv.size_search = None;
+        let (tx, rx) = std::sync::mpsc::channel::<WorkerResult>();
+        (pv.running, pv.running_certified) = (Some((1, rx)), true);
+        pv.poll_at(1, Some(42), 400.0);
+        assert_eq!(pv.answer(), Some(Err("too large")));
+        tx.send(sized()).unwrap();
+        pv.poll_at(1, Some(42), 450.0);
+        assert_eq!(pv.answer(), Some(Err("too large; it builds at 2.9 mm")));
+        assert!(!pv.size_search_ready(1, 10_000.0), "searched once");
+        // Other inputs drop a search not started yet.
+        pv.size_search = Some(1);
+        pv.poll_at(2, Some(42), 500.0);
+        assert_eq!(pv.size_search, None);
+
+        // The browser's preview runs in the frame that starts it: the same.
+        let mut web = PreviewState { typing: true, ..PreviewState::default() };
+        web.poll_at(1, Some(42), 0.0);
+        finish_synchronous_preview(&mut web, 1, sizeless(), false);
+        assert_eq!(web.answer(), Some(Err("too large")));
+        assert!(!web.size_search_ready(1, CERTIFY_QUIET_MS - 1.0) && web.size_search_ready(1, CERTIFY_QUIET_MS));
+        finish_synchronous_preview(&mut web, 1, sized(), true);
+        assert_eq!(web.answer(), Some(Err("too large; it builds at 2.9 mm")));
+        assert!(!web.size_search_ready(1, 10_000.0));
     }
 
     #[test]

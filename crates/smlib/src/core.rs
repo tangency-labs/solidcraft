@@ -246,6 +246,13 @@ fn call_on<T: dump::Answer>(
         log::warn!(target: "smlib", "{call}: refused, {MOST_RUNNING} kernel calls are still running");
         return Err(Error::Solidcore(format!("{call}: {MOST_RUNNING} kernel calls are still running")));
     };
+    // Work on memos of its own (`solidcore_ops::session::with_memos_of_its_own`) runs on a new kernel
+    // with those, as the session's calls do, and the pool's goes back to it unused below.
+    let pooled = solidcore_ops::session::memos_of_its_own().map(|own| {
+        let mut alone = fresh();
+        alone.share_memos(&own);
+        std::mem::replace(&mut k, alone)
+    });
     start_clean(&mut k);
     k.cancel = stop.clone();
     // "Certify geometry" as this thread's work names it (`crate::certifying`)
@@ -288,7 +295,7 @@ fn call_on<T: dump::Answer>(
     // No result either, even one solidcore finished first: the caller never has to ask whether
     // it came in time (as solidcore-ops' session answers).
     if stop.is_some_and(|s| s.is_cancelled()) {
-        put_kernel(None);
+        put_kernel(pooled);
         return match r {
             Err(Error::Internal(e)) => Err(Error::Internal(e)),
             _ => Err(Error::Cancelled(call)),
@@ -306,7 +313,7 @@ fn call_on<T: dump::Answer>(
         dump::failed(&k, call, &why, inputs);
     }
     k.cancel = None;
-    put_kernel(Some(k));
+    put_kernel(Some(pooled.unwrap_or(k)));
     r
 }
 
@@ -399,7 +406,7 @@ pub(crate) fn make_cone(origin: [f64; 3], base_radius: f64, top_radius: f64, hei
     call::ops("create_cone", || solidcore_ops::make_cone(origin, base_radius, top_radius, height))
 }
 
-/// A ring torus about +Z, major radius > minor radius > 0 ([`solidcore_ops::make_torus`]).
+/// A torus about +Z, both radii positive ([`solidcore_ops::make_torus`]).
 pub(crate) fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Result<Body> {
     call::ops("create_torus", || solidcore_ops::make_torus(center, major_radius, minor_radius))
 }

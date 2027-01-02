@@ -910,7 +910,8 @@ impl FeatureKind {
                 | FeatureKind::SurfaceUntrim { picks_on_bodies: true, .. }
                 | FeatureKind::Thicken { varying: Some(_), .. }
                 | FeatureKind::SurfaceMatch { .. }
-        ) || self.edits_in_body_frame()
+        ) || matches!(self, FeatureKind::SurfaceUntrim { additional_faces, .. } if additional_faces.iter().any(|f| f.picks_on_bodies))
+            || self.edits_in_body_frame()
     }
 
     /// Whether the feature changes one body by numbers in that body's frame, not in the frame of the
@@ -945,25 +946,34 @@ impl FeatureKind {
             }
             FeatureKind::Split { body, tool, .. } => std::iter::once(body.as_ref()).chain(tool.iter().map(|t| t.body.as_ref())).collect(),
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => vec![a.body.as_ref(), b.body.as_ref()],
-            FeatureKind::SurfaceUntrim { face, .. } => vec![face.body.as_ref()],
+            // Each face says for itself whether it is kept on its body (#34052).
+            FeatureKind::SurfaceUntrim { face, additional_faces, picks_on_bodies, .. } => {
+                let first = picks_on_bodies.then_some(&*face.body);
+                first.into_iter().chain(additional_faces.iter().filter(|f| f.picks_on_bodies).map(|f| &*f.body)).collect()
+            }
             FeatureKind::SurfaceMatch { body, target, .. } => vec![body.as_ref(), target.as_ref()],
             kind => crate::sheet_of_places(kind).into_iter().map(|sheet| &**sheet).collect(),
         }
     }
 
-    /// The body an Offset Surface, Ruled or Untrim keeps its picks on, with those picks in the order
-    /// of [`Self::source_picks_mut`]. `None` for one that keeps them in its component's frame.
-    fn picks_on_source(&mut self) -> Option<(crate::BodyName, Vec<Vec3>)> {
-        let body = match self {
+    /// How an Offset Surface, Ruled or Untrim keeps its picks, in the order of
+    /// [`Self::source_picks_mut`]: how many go together, and the body whose frame they are kept in
+    /// (`None`: the frame of the feature's component). Each face of an Untrim goes on its own, the
+    /// first with its holes. Empty where none is kept on a body.
+    fn picks_on_sources(&self) -> Vec<(usize, Option<crate::BodyName>)> {
+        match self {
             FeatureKind::SurfaceOffset { body: Some(body), picks_on_bodies: true, .. }
-            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => body.clone(),
-            FeatureKind::SurfaceUntrim { face, picks_on_bodies: true, .. } => face.body.clone(),
-            _ => return None,
-        };
-        Some((body, self.source_picks_mut().into_iter().map(|p| *p).collect()))
+            | FeatureKind::SurfaceRuled { body, picks_on_bodies: true, .. } => vec![(usize::MAX, Some(body.clone()))],
+            FeatureKind::SurfaceUntrim { face, holes, additional_faces, picks_on_bodies, .. } if self.keeps_picks_on_bodies() => {
+                let first = (1 + holes.as_ref().map_or(0, Vec::len), picks_on_bodies.then(|| face.body.clone()));
+                std::iter::once(first).chain(additional_faces.iter().map(|f| (1, f.picks_on_bodies.then(|| f.body.clone())))).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
-    /// Every point an Offset Surface, Ruled or Untrim picks on its source body; none for another kind.
+    /// Every point an Offset Surface, Ruled or Untrim picks on its source body (for an Untrim, its
+    /// face, that one's holes, then its further faces, each on its own body); none for another kind.
     pub fn source_picks_mut(&mut self) -> Vec<&mut Vec3> {
         match self {
             FeatureKind::SurfaceOffset { faces, .. } => faces.iter_mut().map(|p| &mut p.0).collect(),
@@ -977,8 +987,9 @@ impl FeatureKind {
                     .chain(chain_side.iter_mut().map(|s| &mut s.point.0))
                     .collect()
             }
-            FeatureKind::SurfaceUntrim { face, holes, .. } => {
-                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).map(|p| &mut p.0).collect()
+            FeatureKind::SurfaceUntrim { face, holes, additional_faces, .. } => {
+                let further = additional_faces.iter_mut().map(|f| &mut f.point);
+                std::iter::once(&mut face.point).chain(holes.iter_mut().flatten()).chain(further).map(|p| &mut p.0).collect()
             }
             _ => Vec::new(),
         }
@@ -992,8 +1003,8 @@ impl FeatureKind {
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too, and the picks of an
-    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`). So are the
-    /// places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
+    /// Offset Surface, Ruled or Untrim since #41126 (a Ruled's direction moves by `m`, and so does a
+    /// face of an Untrim that is not kept on its body). So are the places of a Thicken's varying thickness (#34045), all on one sheet; a Thicken has no other
     /// point.
     /// Edit Face and Transform Face keep all their geometry in their body's frame. Draft's
     /// pull and literal neutral plane, and Split's literal plane, are in the target body's frame;
@@ -1065,19 +1076,26 @@ impl FeatureKind {
             }
             return;
         }
-        if let Some((body, kept)) = self.picks_on_source() {
-            let delta = moved(&body);
+        let on_sources = self.picks_on_sources();
+        if !on_sources.is_empty() {
+            let kept: Vec<Vec3> = self.source_picks_mut().into_iter().map(|p| *p).collect();
             let kept_tangent = match &*self {
-                FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. } => Some(s.tangent.0),
+                FeatureKind::SurfaceRuled { body, chain_side: Some(s), picks_on_bodies: true, .. } => Some((body.clone(), s.tangent.0)),
                 _ => None,
             };
             self.transform_geometry(m);
-            let points = kept.into_iter().map(|p| delta.as_ref().map_or(p, |d| apply_point(d, p)));
-            for (slot, point) in self.source_picks_mut().into_iter().zip(points) {
-                *slot = point;
+            let mut picks = self.source_picks_mut().into_iter().zip(kept);
+            for (count, body) in on_sources {
+                let delta = body.as_ref().and_then(|body| moved(body));
+                for (slot, p) in picks.by_ref().take(count) {
+                    // One kept in the component's frame has moved by `m`.
+                    if body.is_some() {
+                        *slot = delta.as_ref().map_or(p, |d| apply_point(d, p));
+                    }
+                }
             }
-            if let (Some(tan), FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. }) = (kept_tangent, self) {
-                s.tangent.0 = delta.as_ref().map_or(tan, |d| apply_vector(d, tan));
+            if let (Some((body, tan)), FeatureKind::SurfaceRuled { chain_side: Some(s), picks_on_bodies: true, .. }) = (kept_tangent, self) {
+                s.tangent.0 = moved(&body).map_or(tan, |d| apply_vector(&d, tan));
             }
             return;
         }
@@ -1089,11 +1107,15 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+            FeatureKind::SurfaceExtend { body, edges, face, up_to, picks_on_bodies: true, .. } => {
                 let sheet = moved(body);
                 if let Some(d) = sheet {
                     for e in edges.iter_mut() {
                         e.0 = apply_point(&d, e.0);
+                    }
+                    // A law strip's reference face is kept with its edges (#35407).
+                    if let Some(p) = face {
+                        p.0 = apply_point(&d, p.0);
                     }
                 }
                 match up_to {
@@ -2497,6 +2519,46 @@ fn decimal(s: &str) -> Option<usize> {
     s.parse().ok()
 }
 
+/// What [`Document::captured_move_frame`] gives handles that edit one move of a captured step.
+pub struct CapturedMoveFrame {
+    /// A world motion `w` of the placed occurrence is the same as `frame⁻¹ · w · frame` on top of
+    /// the move's own delta, whatever the other moves of the step do after it.
+    pub frame: Mat,
+    /// Each occurrence's index in `before` and `after`, its local transforms around the step.
+    by_id: std::collections::HashMap<u64, usize>,
+    before: Vec<Mat>,
+    after: Vec<Mat>,
+    /// The local transforms right after the move and after the step's later moves, less those that go
+    /// along with the occurrence. `None` when no later world move inside it replays on top of it.
+    inside: Option<(Vec<Mat>, Vec<Mat>)>,
+    /// [`Self::frame`] as it is right after the move.
+    own_frame: Mat,
+}
+
+impl CapturedMoveFrame {
+    /// Takes a world point of the placement at `path` from before the whole step to after it.
+    /// `None` when the path names an occurrence that is gone or its placement is singular.
+    pub fn carried(&self, path: &[u64]) -> Option<Mat> {
+        self.motion(path, &self.before, &self.after)
+    }
+
+    /// [`Self::frame`] for a world motion of the placement at `path`, in the moved occurrence. It
+    /// differs where a later world move of a part inside is replayed on top of this move.
+    pub fn frame_at(&self, path: &[u64]) -> Option<Mat> {
+        match &self.inside {
+            Some((from, to)) => Some(mat_mul(&self.motion(path, from, to)?, &self.own_frame)),
+            None => Some(self.frame),
+        }
+    }
+
+    fn motion(&self, path: &[u64], from: &[Mat], to: &[Mat]) -> Option<Mat> {
+        let world = |transforms: &[Mat]| {
+            path.iter().try_fold(IDENTITY, |m, id| self.by_id.get(id).and_then(|&idx| transforms.get(idx)).map(|t| mat_mul(&m, t)))
+        };
+        Some(mat_mul(&world(to)?, &mat_inverse(&world(from)?)?))
+    }
+}
+
 impl Document {
     /// Whether this document uses timeline `CapturePosition` features, occurrence `base_transform`s,
     /// or joint `base_values`.
@@ -2577,17 +2639,14 @@ impl Document {
             .unwrap_or_else(|| transform_through_slice(occ.parent, &self.occurrences, transforms, first_of))
     }
 
-    /// The frame `moves[index]` acts in and where the whole step takes its occurrence, for handles
-    /// that edit that move: `(frame, carried)`. A world motion `w` of the placed occurrence is the
-    /// same as `frame⁻¹ · w · frame` on top of the move's own delta, whatever the other moves of
-    /// the step do after it; `carried` takes a world point of the occurrence from before the step
-    /// to after it. `None` when there is no such move or occurrence.
+    /// The frame `moves[index]` acts in and where the whole step takes the design's placements, for
+    /// handles that edit that move. `None` when there is no such move or occurrence.
     pub fn captured_move_frame(
         &self,
         vals: &std::collections::BTreeMap<String, crate::expr::Value>,
         moves: &[crate::CapturedOccurrenceMove],
         index: usize,
-    ) -> Result<Option<(Mat, Mat)>> {
+    ) -> Result<Option<CapturedMoveFrame>> {
         if moves.len() > MAX_PLACEMENTS {
             return Err(DocError::Invalid("too many captured occurrence moves".into()));
         }
@@ -2601,13 +2660,15 @@ impl Document {
         let Some(occ_index) = by_id.get(&target.occurrence).copied() else { return Ok(None) };
         let Some(occ) = self.occurrences.get(occ_index) else { return Ok(None) };
         let singular = || DocError::Invalid("captured move placement is singular".into());
-        let mut transforms: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        let before: Vec<Mat> = self.occurrences.iter().map(|o| o.transform).collect();
+        let mut transforms = before.clone();
         let parent = |transforms: &[Mat]| self.captured_parent_world(target, occ, transforms, &first_of);
         let local = |transforms: &[Mat]| transforms.get(occ_index).copied().unwrap_or(IDENTITY);
-        let before = mat_mul(&parent(&transforms), &local(&transforms));
         // The world delta's own frame (none for a local one) and the placement right after it.
         let mut own = IDENTITY;
         let mut after_own = IDENTITY;
+        let mut own_frame = IDENTITY;
+        let mut at_own = Vec::new();
         for (i, m) in moves.iter().enumerate() {
             self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)?;
             if i == index {
@@ -2615,13 +2676,37 @@ impl Document {
                     own = mat_inverse(&parent(&transforms)).ok_or_else(singular)?;
                 }
                 after_own = local(&transforms);
+                own_frame = mat_mul(&parent(&transforms), &own);
+                at_own = transforms.clone();
             }
         }
-        let parent_after = parent(&transforms);
+        // The components the occurrence is in: a later move of one takes everything inside along.
+        let mut around = Vec::new();
+        let mut c = occ.parent;
+        while c != 0 && around.len() < MAX_PLACEMENT_DEPTH {
+            around.push(c);
+            c = first_of.get(&c).and_then(|&idx| self.occurrences.get(idx)).map_or(0, |o| o.parent);
+        }
+        let outside = |m: &crate::CapturedOccurrenceMove| {
+            m.occurrence == target.occurrence
+                || by_id.get(&m.occurrence).and_then(|&idx| self.occurrences.get(idx)).is_some_and(|o| around.contains(&o.component))
+        };
+        // A world move inside, placed through this occurrence, stays put in the world when it turns.
+        let on_top =
+            |m: &crate::CapturedOccurrenceMove| m.space == MoveSpace::World && m.path.as_ref().is_none_or(|path| path.contains(&target.occurrence));
+        let later_moves = moves.get(index + 1..).unwrap_or_default();
+        let inside = if later_moves.iter().any(|m| !outside(m) && on_top(m)) {
+            let mut to = at_own.clone();
+            for m in later_moves.iter().filter(|m| outside(m) || on_top(m)) {
+                self.apply_captured_move(vals, m, &mut to, &by_id, &first_of)?;
+            }
+            Some((at_own, to))
+        } else {
+            None
+        };
         let later = mat_mul(&local(&transforms), &mat_inverse(&after_own).ok_or_else(singular)?);
-        let frame = mat_mul(&mat_mul(&parent_after, &later), &own);
-        let carried = mat_mul(&mat_mul(&parent_after, &local(&transforms)), &mat_inverse(&before).ok_or_else(singular)?);
-        Ok(Some((frame, carried)))
+        let frame = mat_mul(&mat_mul(&parent(&transforms), &later), &own);
+        Ok(Some(CapturedMoveFrame { frame, by_id, before, after: transforms, inside, own_frame }))
     }
 
     /// Apply one `CapturePosition` step to `self.occurrences` atomically.
