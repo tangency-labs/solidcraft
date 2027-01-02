@@ -1172,8 +1172,19 @@ fn chain_polyline(r: &b::Brep, chain: &Chain) -> Result<Vec<Vec3>> {
     Ok(out)
 }
 
-/// The point at the middle of a polyline, by length.
+/// The point at the middle of a polyline, by length: on a chain's ([`chain_polyline`]) it lies on a
+/// chord between two samples, and only near the curve itself ([`edge_mid`]).
 fn chain_mid(poly: &[Vec3]) -> Result<Vec3> {
+    let (k, t) = half_way(poly)?;
+    let (Some(a), Some(b)) = (poly.get(k), poly.get(k + 1)) else {
+        return Err(KernelError::Failed("match: chain".into()));
+    };
+    Ok(*a + (*b - *a) * t)
+}
+
+/// Where the middle of a polyline is, by length: the segment (its first point's index) and the
+/// fraction along it.
+fn half_way(poly: &[Vec3]) -> Result<(usize, f64)> {
     let mut cum = Vec::with_capacity(poly.len());
     cum.push(0.0);
     for w in poly.windows(2) {
@@ -1187,12 +1198,29 @@ fn chain_mid(poly: &[Vec3]) -> Result<Vec3> {
     }
     let half = total * 0.5;
     let hi = cum.partition_point(|x| *x < half).clamp(1, poly.len().saturating_sub(1));
-    let (Some(a), Some(b), Some(&lo), Some(&up)) = (poly.get(hi - 1), poly.get(hi), cum.get(hi - 1), cum.get(hi)) else {
+    let (Some(&lo), Some(&up)) = (cum.get(hi - 1), cum.get(hi)) else {
         return Err(KernelError::Failed("match: chain".into()));
     };
     let span = up - lo;
-    let t = if span > 1e-12 { (half - lo) / span } else { 0.0 };
-    Ok(*a + (*b - *a) * t)
+    Ok((hi - 1, if span > 1e-12 { (half - lo) / span } else { 0.0 }))
+}
+
+/// The point of a chain's own edges at the middle of `poly`, the chain's polyline
+/// ([`chain_polyline`]): on the curve of the edge the middle falls on, where [`chain_mid`] is on a
+/// chord of it (#46635).
+fn edge_mid(r: &b::Brep, chain: &Chain, poly: &[Vec3]) -> Result<Vec3> {
+    let (k, t) = half_way(poly)?;
+    // Every edge has PER_EDGE + 1 points of its own; the step from one edge to the next, between
+    // two points at one vertex, is that vertex.
+    let (at, step) = (k / (PER_EDGE + 1), k % (PER_EDGE + 1));
+    let nothing = || KernelError::Failed("match: an edge has no point".into());
+    let &(e, forward) = chain.get(at).ok_or_else(nothing)?;
+    let edge = r.edges.get(e).ok_or_else(nothing)?;
+    let along = ((step as f64 + t) / PER_EDGE as f64).min(1.0);
+    let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("match: {err}")))?;
+    let [t0, t1] = edge.interval;
+    let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
+    c.point(a + (z - a) * along).ok_or_else(nothing)
 }
 
 /// How far `p` is from a polyline.
@@ -1308,22 +1336,31 @@ fn side_pool(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> R
 /// read from.
 fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3) -> Result<Vec<(usize, f64)>> {
     let r = target.record();
-    let mid = chain_mid(poly)?;
     let tol = target.size() * 1e-6 + 1e-9;
     let bounds = |f: usize, e: usize| r.edges.get(e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == f));
-    let mut out: Vec<(usize, f64)> = Vec::new();
-    for f in 0..r.faces.len() {
-        if !chain.iter().all(|(e, _)| bounds(f, *e)) {
-            continue;
+    let holding = |mid: Vec3| -> Vec<(usize, f64)> {
+        let mut out = Vec::new();
+        for f in 0..r.faces.len() {
+            if !chain.iter().all(|(e, _)| bounds(f, *e)) {
+                continue;
+            }
+            let Some((n, d)) = Patch::of(r, f).ok().and_then(|p| p.normal_near(mid)) else { continue };
+            if d > tol {
+                continue;
+            }
+            let score = (leave - n * leave.dot(n)).len();
+            if score.is_finite() && score >= 0.2 {
+                out.push((f, score));
+            }
         }
-        let Some((n, d)) = Patch::of(r, f).ok().and_then(|p| p.normal_near(mid)) else { continue };
-        if d > tol {
-            continue;
-        }
-        let score = (leave - n * leave.dot(n)).len();
-        if score.is_finite() && score >= 0.2 {
-            out.push((f, score));
-        }
+        out
+    };
+    // The polyline's middle is off a curved edge, and so off a curved face, unless it falls on one
+    // of the samples. The edge's own middle then finds the face; it is asked second, so that a
+    // match that was built goes on from the face it always did.
+    let mut out = holding(chain_mid(poly)?);
+    if out.is_empty() {
+        out = holding(edge_mid(r, chain, poly)?);
     }
     if out.is_empty() {
         return Err(KernelError::Invalid(

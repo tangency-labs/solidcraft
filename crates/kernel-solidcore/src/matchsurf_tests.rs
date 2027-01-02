@@ -1585,3 +1585,127 @@ fn a_narrow_bump_off_the_mirror_plane_is_refused() {
         assert_eq!((refused, said.iter().flatten().count()), if bump > 0.0 { ([true; 2], 2) } else { ([false; 2], 0) }, "{bump}: {said:?}");
     }
 }
+
+// ---- A target edge that runs unevenly (#46635) ------------------------------------------------
+
+/// The patch over `x` in [x0, x1] and `y` in [0, 30] (times `size`) of the surface
+/// z = -x²/200 + x (0.1 + y / 300) + e(y), where e is the parabola with the control heights
+/// (`ends`.0, 0, `ends`.1), so that the edge at x = 0 is z = e(y). Degree 2 both ways holds it
+/// exactly: a quadratic's three control values over [a, b] are f(a), f(a) + f'(a)(b - a)/2, f(b).
+fn beside_an_uneven_edge(ends: (f64, f64), [x0, x1]: [f64; 2], size: f64) -> Body {
+    // The height's control values along x at the control heights and slopes of one column in y.
+    let column = |e: f64, slope: f64| {
+        let f = |x: f64| -x * x / 200.0 + x * slope + e;
+        [f(x0), f(x0) + (slope - x0 / 100.0) * (x1 - x0) / 2.0, f(x1)]
+    };
+    let heights = [column(ends.0, 0.1), column(0.0, 0.15), column(ends.1, 0.2)];
+    let mut controls = Vec::new();
+    for (y, heights) in [0.0, 15.0, 30.0].into_iter().zip(heights) {
+        for (x, z) in [x0, 0.5 * (x0 + x1), x1].into_iter().zip(heights) {
+            controls.push(Vec3::new(x, y, z) * size);
+        }
+    }
+    let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    crate::surfaces::tensor_sheet(&solidcraft_geom::bspline::NurbsSurface::new([2, 2], [knots(), knots()], &controls, &[1.0; 9]).unwrap()).unwrap()
+}
+
+/// A flat 30 x 30 sheet beside that edge, 2 above it, and a pick on it (times `size`).
+fn flat_beside(size: f64) -> (Body, [Vec3; 1]) {
+    let corner = |x: f64, y: f64| Vec3::new(x, y, 2.0) * size;
+    let controls = [corner(0.0, 0.0), corner(30.0, 0.0), corner(0.0, 30.0), corner(30.0, 30.0)];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let surface = solidcraft_geom::bspline::NurbsSurface::new([1, 1], [knots(), knots()], &controls, &[1.0; 4]).unwrap();
+    (crate::surfaces::tensor_sheet(&surface).unwrap(), [corner(15.0, 15.0)])
+}
+
+/// The sheet `made`'s seam against the surface of [`beside_an_uneven_edge`], by its equation: at
+/// (0, y, e(y)) the gradient of the height is (0.1 + y / 300, e'(y)) and its second derivatives are
+/// z_xx = -1/100, z_xy = 1/300 and z_yy = e'' = (`ends`.0 + `ends`.1) / 450. With W the length of
+/// N = (-z_x, -z_y, 1), a curve leaving along the unit tangent t has the normal curvature
+/// (z_xx t_x² + 2 z_xy t_x t_y + z_yy t_y²) / W.
+fn assert_continues_the_uneven_edge(made: &Body, ends: (f64, f64), size: f64, what: &str) {
+    let patch = Patch::of(made.record(), 0).unwrap();
+    for t in stations() {
+        let (p, leave, bend, _) = seam_at(made, t);
+        let y = p.y / size;
+        let s = y / 30.0;
+        let e = ends.0 * (1.0 - s) * (1.0 - s) + ends.1 * s * s;
+        assert!((p - Vec3::new(0.0, y, e) * size).len() < 1e-5 * size, "{what}, {t}: the seam at {p:?}, height {e} expected");
+        let slopes = (0.1 + y / 300.0, (ends.1 * s - ends.0 * (1.0 - s)) / 15.0);
+        let normal = Vec3::new(-slopes.0, -slopes.1, 1.0);
+        let (n, _) = patch.normal_near(p).unwrap();
+        let angle = angle_deg(n, normal);
+        assert!(angle < 0.01, "{what}, {t}: the normal leans {angle}");
+        let second = -leave.x * leave.x / 100.0 + leave.x * leave.y / 150.0 + leave.y * leave.y * (ends.0 + ends.1) / 450.0;
+        let want = second / normal.len() / size;
+        let got = bend.dot(normal) / normal.len();
+        assert!((got - want).abs() < 1e-4 / size, "{what}, {t}: curvature {got}, {want} expected");
+    }
+}
+
+/// The ends of the edge's parabola: even, and two uneven ones of the same middle, -1.125.
+const UNEVEN: [(f64, f64); 3] = [(-2.25, -2.25), (-2.025, -2.475), (-1.50075, -2.99925)];
+
+/// A match continues a curved edge whose two halves differ in length as it does an even one, at
+/// any size. The middle of the edge's 32 chords then lies between two of its points, up to
+/// (30/32)² / 8 · 0.01 = 0.0011 off the surface at size 1, and no face was found there.
+#[test]
+fn a_g2_match_continues_an_uneven_curved_edge() {
+    for size in [0.01, 1.0, 100.0] {
+        for ends in UNEVEN {
+            let what = format!("size {size}, ends {ends:?}");
+            let target = beside_an_uneven_edge(ends, [-20.0, 0.0], size);
+            let (sheet, pick) = flat_beside(size);
+            let picks = [Vec3::new(0.0, 15.0, -1.125) * size];
+            let chain = bridge::chain(&target, &picks).unwrap();
+            let poly = chain_polyline(target.record(), &chain).unwrap();
+            // The edge's own middle is on the face; the chord's is too only where the edge is even.
+            let off = |p: Vec3| Patch::of(target.record(), 0).unwrap().normal_near(p).unwrap().1 / size;
+            assert!(off(edge_mid(target.record(), &chain, &poly).unwrap()) < 1e-8, "{what}");
+            assert_eq!(off(chain_mid(&poly).unwrap()) < 1e-6, ends.0 == ends.1, "{what}");
+            let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_continues_the_uneven_edge(&made, ends, size, &what);
+            let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
+            // Inspect measures the gap to the chords, 0.0011 off the edge at most.
+            assert!(gap < 0.0012 * size && deg < 0.01 && order.conditions() >= 2, "{what}: {gap} {deg} {order:?}");
+        }
+    }
+}
+
+/// The same where that edge is two curves, cut at y = 12 by the sheets sewn to its other side: the
+/// middle falls on the second.
+#[test]
+fn a_g2_match_continues_an_uneven_edge_of_two_curves() {
+    let ends = UNEVEN[2];
+    let target = beside_an_uneven_edge(ends, [-20.0, 0.0], 1.0);
+    let beyond = beside_an_uneven_edge(ends, [0.0, 10.0], 1.0);
+    let cut = crate::SplitTool::Plane(Plane { origin: Vec3::new(0.0, 12.0, 0.0), x: Vec3::X, y: Vec3::Z });
+    let part = |y: f64| crate::trim(&beyond, &cut, Vec3::new(5.0, y, 0.0)).unwrap();
+    let target = stitch(&[&target, &part(5.0), &part(20.0)], 1e-6).unwrap();
+    let height = |y: f64| ends.0 * (1.0 - y / 30.0) * (1.0 - y / 30.0) + ends.1 * y * y / 900.0;
+    let picks = [Vec3::new(0.0, 6.0, height(6.0)), Vec3::new(0.0, 21.0, height(21.0))];
+    let chain = bridge::chain(&target, &picks).unwrap();
+    assert_eq!((target.face_count(), chain.len()), (3, 2), "three faces, the edge in two curves");
+    let poly = chain_polyline(target.record(), &chain).unwrap();
+    let mid = edge_mid(target.record(), &chain, &poly).unwrap();
+    assert!((mid.z - height(mid.y)).abs() < 1e-9 && mid.y > 14.0 && mid.y < 16.0, "on the second curve: {mid:?}");
+    let (sheet, pick) = flat_beside(1.0);
+    let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
+    assert_continues_the_uneven_edge(&made, ends, 1.0, "two curves");
+}
+
+/// An edge that is not on the face it bounds (here 0.01 above it all along, as a file may hold it)
+/// still gives a match nothing to go on from.
+#[test]
+fn a_match_refuses_an_uneven_edge_off_its_face() {
+    let target = beside_an_uneven_edge(UNEVEN[2], [-20.0, 0.0], 1.0);
+    let lifted = crate::transform(&target, Vec3::Z * 0.01, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+    let mut record = target.record().clone();
+    record.vertices.clone_from(&lifted.record().vertices);
+    record.edges.clone_from(&lifted.record().edges);
+    let target = Body::from_record(record).unwrap();
+    let (sheet, pick) = flat_beside(1.0);
+    let refused = match_surface_with_warning(&sheet, &pick, &target, &[Vec3::new(0.0, 15.0, -1.115)], Continuity::G2, true, true);
+    let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains("no face of the target holds the picked edges"), "{why}");
+}
