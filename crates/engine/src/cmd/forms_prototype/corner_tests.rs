@@ -68,7 +68,7 @@ fn a_box_cut_around_a_point_finishes_as_a_solid() {
     s.execute(COMMAND, &json!({"points":points})).unwrap();
     s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
     let state = s.model.state();
-    let [body] = &state.bodies[..] else { panic!("one body") };
+    let [body] = state.bodies.as_slice() else { panic!("one body") };
     let volume = crate::kernel::measure(&body.body).unwrap().volume;
     // The surface stays inside the cage, a cube of 64000 mm³.
     assert!((40_000.0..64_000.0).contains(&volume), "{volume}");

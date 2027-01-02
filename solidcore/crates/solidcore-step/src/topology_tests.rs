@@ -9230,6 +9230,212 @@ fn a_spline_closed_in_v_without_a_seam_gets_one() {
     faces_away(&s.brep, 0, |p| [0.0, 0.0, p[2].clamp(1.0, 3.0)]);
 }
 
+/// The reported rounded-square bar, 20 mm long, with a notch from x=10 to x=8. The
+/// outer wall closes in u (v when transposed); its boundary column is (10,`start_y`,z), which
+/// moves along a straight side and so changes no shape.
+/// `inner_y=-7/3` gives the notch edge y=3-16t+16t², z=18-10t, which crosses that
+/// column twice for -1 < `start_y` < 3. `inner_y=3` gives a straight notch edge which misses the column.
+fn notched_spline_bar(inner_y: f64, start_y: f64, reverse_edge: bool, transposed: bool, turned: bool) -> p21::Exchange {
+    let mut w = W::default();
+    // A proper rotation puts the bar along x, without changing face orientation or volume.
+    let place = |p: V| if turned { [p[2], p[0], p[1]] } else { p };
+    let profile = [
+        [10.0, start_y],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [6.0, 10.0],
+        [-6.0, 10.0],
+        [-10.0, 10.0],
+        [-10.0, 6.0],
+        [-10.0, -6.0],
+        [-10.0, -10.0],
+        [-6.0, -10.0],
+        [6.0, -10.0],
+        [10.0, -10.0],
+        [10.0, -6.0],
+        [10.0, start_y],
+    ];
+    const MULT: &str = "3,1,1,1,1,1,1,1,1,1,1,1,3";
+    const KNOTS: &str = "0.,1.,2.,3.,4.,5.,6.,7.,8.,9.,10.,11.,12.";
+    let curve = |w: &mut W, points: &[V], degree: u8, closed: bool| {
+        let points: Vec<u64> = points.iter().map(|p| w.pt(place(*p))).collect();
+        let (mult, knots) = if degree == 2 { (MULT, KNOTS) } else { ("4,4", "0.,1.") };
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,{},.F.,({mult}),({knots}),.UNSPECIFIED.)", list(&points), b(closed)))
+    };
+    let bottom_points = profile.map(|[x, y]| [x, y, 0.0]);
+    let bottom_curve = curve(&mut w, &bottom_points, 2, true);
+    let bottom_vertex = w.vertex(place([10.0, start_y, 0.0]));
+    let bottom = w.add(format!("EDGE_CURVE('',#{bottom_vertex},#{bottom_vertex},#{bottom_curve},.T.)"));
+    let rows: Vec<String> = if transposed {
+        [0.0, 20.0]
+            .into_iter()
+            .map(|z| {
+                let row: Vec<u64> = profile.iter().map(|[x, y]| w.pt(place([*x, *y, z]))).collect();
+                format!("({})", list(&row))
+            })
+            .collect()
+    } else {
+        profile
+            .iter()
+            .map(|[x, y]| {
+                let row = [w.pt(place([*x, *y, 0.0])), w.pt(place([*x, *y, 20.0]))];
+                format!("({})", list(&row))
+            })
+            .collect()
+    };
+    let (degrees, mults, knots) = if transposed {
+        ("1,2", format!("(2,2),({MULT})"), format!("(0.,20.),({KNOTS})"))
+    } else {
+        ("2,1", format!("({MULT}),(2,2)"), format!("({KNOTS}),(0.,20.)"))
+    };
+    let wall_surface = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',{degrees},({}),.UNSPECIFIED.,{},{},.F.,{mults},{knots},.UNSPECIFIED.)",
+        rows.join(","),
+        b(!transposed),
+        b(transposed)
+    ));
+    let corners = [[10.0, -4.0, 20.0], [10.0, 3.0, 18.0], [10.0, 3.0, 8.0], [10.0, 5.0, 20.0]];
+    let cubic = [[10.0, 3.0, 18.0], [10.0, inner_y, 44.0 / 3.0], [10.0, inner_y, 34.0 / 3.0], [10.0, 3.0, 8.0]];
+    let mut vertices = Vec::new();
+    let mut notch_edges = Vec::new();
+    for x in [10.0, 8.0] {
+        let points = corners.map(|p| place([x, p[1], p[2]]));
+        let vs = points.map(|p| w.vertex(p));
+        let ab = w.line_edge((vs[0], points[0]), (vs[1], points[1]), true, 1.0);
+        let mut poles = cubic.map(|p| [x, p[1], p[2]]);
+        if reverse_edge {
+            poles.reverse();
+        }
+        let c = curve(&mut w, &poles, 3, false);
+        let (from, to) = if reverse_edge { (vs[2], vs[1]) } else { (vs[1], vs[2]) };
+        let bc = w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+        let cd = w.line_edge((vs[2], points[2]), (vs[3], points[3]), true, 1.0);
+        vertices.push(vs);
+        notch_edges.push([ab, bc, cd]);
+    }
+    let connectors: Vec<u64> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| w.line_edge((vertices[0][i], place(*p)), (vertices[1][i], place([8.0, p[1], p[2]])), true, 1.0))
+        .collect();
+    let mut top_points = profile.map(|[x, y]| [x, y, 20.0]);
+    top_points[0][1] = 5.0;
+    top_points[13][1] = -4.0;
+    let c = curve(&mut w, &top_points, 2, false);
+    let (from, to) = (vertices[0][3], vertices[0][0]);
+    let top = w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+    let chord = w.line_edge((vertices[1][0], place([8.0, -4.0, 20.0])), (vertices[1][3], place([8.0, 5.0, 20.0])), true, 1.0);
+    let bound = |w: &mut W, edges: &[(u64, bool)], outer| {
+        let uses: Vec<u64> = edges.iter().map(|(e, forward)| w.oe(*e, *forward)).collect();
+        w.bound(&uses, outer, true)
+    };
+    let a = bound(&mut w, &[(bottom, true)], true);
+    let b = bound(&mut w, &[(notch_edges[0][2], false), (notch_edges[0][1], reverse_edge), (notch_edges[0][0], false), (top, false)], false);
+    let wall = w.face(&[a, b], wall_surface, !transposed);
+    let plane = w.plane(place([0.0; 3]), place([0.0, 0.0, 1.0]), place([1.0, 0.0, 0.0]));
+    let a = bound(&mut w, &[(bottom, false)], true);
+    let cap_bottom = w.face(&[a], plane, false);
+    let plane = w.plane(place([0.0, 0.0, 20.0]), place([0.0, 0.0, 1.0]), place([1.0, 0.0, 0.0]));
+    let a = bound(&mut w, &[(top, true), (connectors[0], true), (chord, true), (connectors[3], false)], true);
+    let cap_top = w.face(&[a], plane, true);
+    let mut sides = Vec::new();
+    for i in 0..3 {
+        let surface = if i == 1 {
+            let rows: Vec<String> = cubic
+                .iter()
+                .map(|p| {
+                    let row = [w.pt(place(*p)), w.pt(place([8.0, p[1], p[2]]))];
+                    format!("({})", list(&row))
+                })
+                .collect();
+            w.add(format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(2,2),(0.,1.),(0.,2.),.UNSPECIFIED.)",
+                rows.join(",")
+            ))
+        } else {
+            let normal = if i == 0 { [0.0, 2.0, 7.0] } else { [0.0, -12.0, 2.0] };
+            w.plane(place(corners[i]), place(normal), place([1.0, 0.0, 0.0]))
+        };
+        let forward = i != 1 || !reverse_edge;
+        let a =
+            bound(&mut w, &[(notch_edges[0][i], forward), (connectors[i + 1], true), (notch_edges[1][i], !forward), (connectors[i], false)], true);
+        sides.push(w.face(&[a], surface, true));
+    }
+    let plane = w.plane(place([8.0, 0.0, 0.0]), place([1.0, 0.0, 0.0]), place([0.0, 1.0, 0.0]));
+    let a = bound(&mut w, &[(notch_edges[1][0], true), (notch_edges[1][1], !reverse_edge), (notch_edges[1][2], true), (chord, false)], true);
+    let back = w.face(&[a], plane, true);
+    let shell = closed_shell(&mut w, &[wall, cap_bottom, cap_top, sides[0], sides[1], sides[2], back]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('notched bar',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// Each corner removes 2/3 mm²: the section is 400-8/3. For the bowed notch,
+/// ∮y dz = 1-10∫₀¹(3-16t+16t²)dt+48 = 137/3 mm², extruded 2 mm deep.
+/// Hence V=(400-8/3)*20-(137/3)*2=23566/3 mm³, wherever the wall's boundary column lies.
+///
+/// At y=0 the column meets the notch at the heights 10.5, 15.5 and 132/7: only 0 to 10.5 joins
+/// the two rims without crossing one. From 15.5 to 132/7 it crosses the wall again, between the
+/// notch's straight edge and its bowed one, and cuts the tip there off from the rest of the wall.
+/// The tip lies at the other end of the surface's range, so it is a face of its own: eight faces.
+/// So it is wherever the bowed edge crosses the column twice, for -1 < y < 3; elsewhere the
+/// column meets the notch once and the wall is one face, seven in all.
+#[test]
+fn a_notched_spline_band_joins_neighbouring_seam_crossings_in_every_orientation() {
+    let mut wrong = Vec::new();
+    for (case, start_y, faces, reverse, transpose, turn) in [
+        ("downward edge", 0.0, 8, false, false, false),
+        ("bar along x", 0.0, 8, false, false, true),
+        ("closed in v", 0.0, 8, false, true, false),
+        ("upward edge", 0.0, 8, true, false, false),
+        ("column at -0.9", -0.9, 8, false, false, false),
+        ("column at -0.5", -0.5, 8, false, false, false),
+        ("column at 1", 1.0, 8, false, false, false),
+        ("column at 2.9", 2.9, 8, false, false, false),
+        ("column at 2.9, upward edge", 2.9, 8, true, false, false),
+        ("column at -3", -3.0, 7, false, false, false),
+        ("column at 3.5", 3.5, 7, false, false, false),
+    ] {
+        let r = read_solids_with(&notched_spline_bar(-7.0 / 3.0, start_y, reverse, transpose, turn), &KernelTrims);
+        let [s] = r.solids.as_slice() else {
+            wrong.push(format!("{case}: {} solids, {:?}", r.solids.len(), r.failures));
+            continue;
+        };
+        if !r.failures.is_empty() || s.sheet {
+            wrong.push(format!("{case}: sheet {}, {:?}, {:?}", s.sheet, r.failures, s.notes));
+            continue;
+        }
+        if s.brep.faces.len() != faces {
+            wrong.push(format!("{case}: {} faces", s.brep.faces.len()));
+        }
+        if let Err(e) = solidcore_ops::record_check::validate(&s.brep) {
+            wrong.push(format!("{case}: {e:?}"));
+        }
+        if let Err(e) = solidcore_ops::record_check::agreement(&s.brep) {
+            wrong.push(format!("{case}: {e:?}"));
+        }
+        let (volume, check) = volume_and_check(s);
+        if !((volume - 23566.0 / 3.0).abs() < 1e-6) || !check.is_valid() {
+            wrong.push(format!("{case}: {volume}, {check:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_notched_spline_band_whose_curved_edge_misses_the_seam_keeps_its_volume() {
+    // With all four controls at y=3, B→C is straight: ∮y dz=1-30+48=19 mm².
+    // This neighbour already reads; it removes only 19*2 mm³ from the same bar.
+    let r = read_solids_with(&notched_spline_bar(3.0, 0.0, false, false, false), &KernelTrims);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 1);
+    let s = &r.solids[0];
+    assert!(!s.sheet);
+    assert_eq!(s.brep.faces.len(), 7);
+    let (volume, check) = volume_and_check(s);
+    assert!((volume - ((400.0 - 8.0 / 3.0) * 20.0 - 38.0)).abs() < 1e-6, "{volume}");
+    assert!(check.is_valid(), "{check:?}");
+}
+
 /// A cone as a B-spline surface closed in v whose first u row collapses to its apex, bounded by
 /// its base curve alone (a closed B-spline without a seam edge) and a planar cap: the face covers
 /// the apex, a pole at the start of its u range, which lies on the side of lower u of a loop

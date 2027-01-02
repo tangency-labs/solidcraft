@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/flange-past-a-rounded-inside-corner-0.76.0.sc | SolidCraft contributors | Original synthetic plate with a leg, a rounded inside corner and one flange, saved by the SolidCraft 0.76.0 release CLI for issue #43317; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

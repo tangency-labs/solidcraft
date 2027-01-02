@@ -89,8 +89,14 @@ with or without this option. Without it, a part that needs repair is still
 named on stderr.
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
-This applies to a positional input file or `--in`. Imports inside scripts keep
-their normal behavior.
+This applies to a positional input file or `--in`.
+
+The option also covers a file that a script step imports, with
+`file.insert_step`, `file.insert_mesh`, `file.import` or `doc.open`. That step
+fails when the import has such a warning, so the steps after it don't run and
+nothing is written by `--save`, `--out` or `--json-out`. With `--results`, the
+report names the step that stopped. Only a STEP, mesh or point cloud file is
+checked: a file that a plugin imports through `file.import` is not covered.
 
 ## Stop on a warning in the timeline
 

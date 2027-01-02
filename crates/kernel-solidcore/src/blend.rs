@@ -1557,7 +1557,7 @@ pub(crate) fn naming_a_size(
     sized: impl Fn(f64) -> Result<()>,
     build: impl Fn(f64) -> Result<()>,
 ) -> KernelError {
-    use crate::rigor::{Rigor, certified_retry_follows, rigor, worded_by_rigor};
+    use crate::rigor::{Rigor, certified_retry_follows, certified_retry_is_due, retry_follows, rigor, within_retry, worded_by_rigor};
     let words = match &e {
         KernelError::TooLarge(why) => Some(why.clone()).filter(|why| named_fit(why).is_none() && !why.contains("; the geometry limits the ")),
         KernelError::Failed(_) | KernelError::Wrapper { .. } => e.failed_words(),
@@ -1569,16 +1569,38 @@ pub(crate) fn naming_a_size(
     if searching || cancelled() || code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
         return e;
     }
-    // a failure of the fast run is not the last word: the proofs may build the round
-    if !matches!(e, KernelError::TooLarge(_)) && rigor() == Rigor::Fast {
+    // A failure of the fast run is not the last word: the proofs may build the round. But for one too
+    // large, and one whose corner's edges could not be computed: the evaluation reports those as the
+    // fast run has them, since the proofs build none and can take minutes over one. They are searched
+    // here, and only where no certified run is due for another reason, which searches then.
+    let final_as_it_is = matches!(e, KernelError::TooLarge(_)) || code.as_ref().is_some_and(crate::failure::corner_edges_not_computed);
+    if !final_as_it_is && rigor() == Rigor::Fast {
         worded_by_rigor();
         if certified_retry_follows() {
             return e;
         }
     }
+    if certified_retry_is_due() {
+        return e;
+    }
+    if crate::rigor::sizes_left_to_a_later_run() {
+        return e;
+    }
     // Not traced: a problem report's kernel case is the round that was refused, the last call of the
     // trace that failed.
-    let found = solidcraft_smlib::trace::scoped(None, || size_that_builds(asked, sized, build));
+    // What a round of another size leaves to a certified run is not this refusal's ([`within_retry`]).
+    let search = || {
+        let found = within_retry(retry_follows(), || crate::watch::under_stop(|| size_that_builds(asked, sized, build))).0;
+        #[cfg(test)]
+        SEARCH_POLLS.with(|c| c.set(solidcraft_smlib::stop::token().and_then(|t| t.polls()).unwrap_or(0)));
+        found
+    };
+    // On memos of its own, so that what the session worked out before doesn't change the count.
+    let counted = || solidcore_ops::session::with_memos_of_its_own(|| solidcraft_smlib::stop::within_polls(size_checks(), search));
+    let (found, spent) = solidcraft_smlib::trace::scoped(None, counted);
+    #[cfg(test)]
+    SEARCHES.with(|s| s.borrow_mut().push(SEARCH_POLLS.with(std::cell::Cell::take)));
+    let found = found.filter(|_| !spent);
     if cancelled() {
         return crate::watch::cancelled_error("fillet");
     }
@@ -1588,12 +1610,40 @@ pub(crate) fn naming_a_size(
     crate::failure::remember(KernelError::TooLarge(format!("{words}; {note}")), code)
 }
 
+/// The kernel checks the search for a size a refusal can name may take ([`naming_a_size`]), a count of
+/// work and not of time, so that a part's refusal says the same on every machine. Past it the refusal
+/// names no size: it can't say that none of the sizes above the one it would name builds.
+const SIZE_CHECKS: u64 = 170_000;
+
+/// [`SIZE_CHECKS`], or what a test gives a search instead.
+fn size_checks() -> u64 {
+    #[cfg(test)]
+    if let Some(checks) = SIZE_CHECKS_HERE.with(std::cell::Cell::get) {
+        return checks;
+    }
+    SIZE_CHECKS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the kernel checks a search for a size may take on this thread ([`size_checks`]).
+    static SIZE_CHECKS_HERE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Test-only: the kernel checks the search under way has taken, and those of each search this
+    /// thread has ended.
+    static SEARCH_POLLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SEARCHES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The size [`naming_a_size`] says, and whether the blend only stays on its faces there: the one
 /// `sized` names for the refusal of `asked`, or the next of a search's sizes over it where that builds
 /// too. `None` where it names none, or one that does not build, or where one of three sizes between it
 /// and `asked` builds: it is then not the largest that does.
 fn size_that_builds(asked: f64, sized: impl Fn(f64) -> Result<()>, build: impl Fn(f64) -> Result<()>) -> Option<(f64, bool)> {
-    let Err(KernelError::TooLarge(why)) = solidcore_ops::with_estimated_sizes(|| solidcore_ops::with_failures_sized(|| sized(asked))) else {
+    // Only a size to try: run without the proofs, which can take seconds here. Each size is then
+    // built as the caller builds it. No run follows this one, so it leaves nothing out.
+    let estimate = || solidcore_ops::with_estimated_sizes(|| solidcore_ops::with_failures_sized(|| sized(asked)));
+    let fast = || crate::rigor::with_rigor(crate::rigor::Rigor::Fast, estimate);
+    let Err(KernelError::TooLarge(why)) = crate::rigor::within_retry(false, fast).0 else {
         return None;
     };
     // as the note says it, to six decimals, and never more than was named
@@ -8547,6 +8597,61 @@ mod tests {
         assert!(stopped && measured.is_empty(), "the widths: {measured:?}");
         let (_, stopped) = solidcraft_smlib::stop::within_polls(least(&kept), || chamfer_estimate(&body, &edges));
         assert!(stopped, "the chamfer's estimate");
+    }
+
+    /// #36093: the search for the size a refusal names ends after a count of the kernel's checks
+    /// ([`SIZE_CHECKS`]). Stopped by it, the refusal keeps its words and names no size, and the round
+    /// after it builds as ever. The slab ends in a wider drum, whose front top edge has a strip 3 mm
+    /// wide to round on.
+    #[test]
+    fn the_search_for_a_size_ends_at_its_checks() {
+        let body = slab_ending_in_a_drum();
+        let edge = [Vec3::new(10.0, 0.0, 10.0)];
+        let refused = |checks: Option<u64>| {
+            SIZE_CHECKS_HERE.with(|c| c.set(checks));
+            let said = fillet_removing(&body, &edge, 5.5, FilletTurn::Mitre).map(drop).unwrap_err().to_string();
+            SIZE_CHECKS_HERE.with(|c| c.set(None));
+            said
+        };
+        let named = refused(None);
+        assert!(named.contains("it builds at a radius of 2.9"), "{named}");
+        let stopped = refused(Some(10));
+        assert!(!stopped.contains("builds at") && named.starts_with(&stopped), "{stopped} / {named}");
+        assert!(fillet(&body, &edge, 2.9).is_ok());
+        assert_eq!(refused(None), named);
+    }
+
+    /// The search takes the same number of the kernel's checks each time, whatever the session built
+    /// before it ([`solidcore_ops::session::with_memos_of_its_own`]): near the limit that decides
+    /// whether a size is named. A body already rounded keeps what was read of it, which saves its
+    /// search a few checks of some hundred thousand.
+    #[test]
+    fn the_search_for_a_size_takes_the_same_checks_whatever_ran_before() {
+        let edge = [Vec3::new(10.0, 0.0, 10.0)];
+        let checks = |body: &Body| {
+            SEARCHES.with(std::cell::RefCell::take);
+            assert!(fillet_removing(body, &edge, 5.5, FilletTurn::Mitre).is_err());
+            let searches = SEARCHES.with(std::cell::RefCell::take);
+            assert_eq!(searches.len(), 1, "{searches:?}");
+            searches[0]
+        };
+        let rounded = slab_ending_in_a_drum();
+        let first = checks(&slab_ending_in_a_drum());
+        assert!(first > 0 && first < SIZE_CHECKS, "{first}");
+        let mut again = Vec::new();
+        for r in [1.0, 2.5, 2.991] {
+            assert!(fillet_removing(&rounded, &edge, r, FilletTurn::Mitre).is_ok(), "{r}");
+            assert_eq!(checks(&slab_ending_in_a_drum()), first, "a new body after {r}");
+            again.push(checks(&rounded));
+        }
+        assert!(again.iter().all(|n| *n == again[0] && n.abs_diff(first) < 100), "{again:?}, {first}");
+    }
+
+    /// A slab 40 x 3 x 10 ending in a drum of radius 4, wider than it.
+    fn slab_ending_in_a_drum() -> Body {
+        let slab = crate::build::box_solid(Vec3::ZERO, Vec3::new(40.0, 3.0, 10.0)).unwrap();
+        let drum = crate::build::cylinder(Vec3::new(40.0, 1.5, 0.0), Vec3::Z, 4.0, 10.0).unwrap();
+        crate::ops::boolean(&slab, &drum, crate::BoolOp::Union).unwrap().unwrap()
     }
 
     /// Replay seed 242's selected edges, including tangent propagation as the command does.

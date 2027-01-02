@@ -1,0 +1,1 @@
+make: the proved distance between an edge and its trim or face is summed in fewer steps, so a tolerance or curve fitted to it can differ by that rounding (#35862)
