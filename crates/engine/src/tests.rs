@@ -7918,6 +7918,7 @@ mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod boundary_fill_keeps_its_cell;
 mod boundary_network_on_a_face_saved;
+mod bowed_edges_front_offset_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;

@@ -1378,6 +1378,11 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     fn surface_mut(&mut self, o: O) -> Option<&mut Surface>;
     /// `GetBrep()->GetTolerance()` of a topology object (`Brep::tolerance`).
     fn brep_tolerance(&self, topo: O) -> Result<f64>;
+    /// Not upstream: the tolerance the B-rep check is to judge the body that topology object
+    /// `topo` is built into at, the B-rep's own (`brep_tolerance`) where nothing else is known.
+    fn checked_tolerance(&self, topo: O) -> Result<f64> {
+        self.brep_tolerance(topo)
+    }
     /// `SmFaceuse::GetFace` (`topology::edgeuse::p1::faceuse_face`).
     fn faceuse_face(&self, fu: O) -> Result<Option<O>>;
     /// `SmFaceuse::GetOrientation` (`topology::edgeuse::p1::faceuse_orientation`).
@@ -6516,7 +6521,9 @@ impl OffsetGeometryCreation {
         // Not upstream (solidcraft#29727): nor is an edge raised past what the B-rep check accepts
         // for the body (its test #59) on that unmeasured distance. A loose edge, as where the
         // ends of a variable round meet, keeps its own tolerance; the body was refused for it.
-        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * brep.brep_tolerance(edge)?;
+        // (not upstream) The limit is the one the body is checked at
+        // ([`OffsetBrep::checked_tolerance`]), which for a local operation is not the B-rep's.
+        let limit = crate::geom::tol::LARGE_SMALL_SIZE_RATIO * brep.checked_tolerance(edge)?;
         if edge_tol < limit && 2.0 * gap >= limit {
             gap = 0.5 * edge_tol;
         }

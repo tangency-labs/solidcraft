@@ -7130,6 +7130,260 @@ fn a_planar_face_moves_past_the_middle_of_a_block() {
     assert_offset_plane(&b, &o, &record, [15.0, 10.0, 2.0], [0.0, 0.0, 1.0]);
 }
 
+/// A face of [`bowed_block`]: its plane's origin and (u, v) axes, and its loop of (edge, forward).
+type FaceFrame = ([f64; 3], [f64; 3], [f64; 3], [(usize, bool); 4]);
+
+/// The 10 mm block on [0, 10]³ as a STEP file can hold it: six planes and twelve edges, each
+/// straight or, where `bows` names it by its two corners, a parabola between them (a quadratic
+/// Bézier) whose middle lies the given offset off the straight edge, along one face's normal: it
+/// leaves that face and stays in the plane of the other. Each trim is its edge's curve in its
+/// face's (u, v), exact on a plane. A bowed edge and its ends have the tolerance the STEP import
+/// gives them: twice its middle control point's distance from the face it leaves, four times the
+/// offset.
+fn bowed_block(bows: &[([f64; 3], [f64; 3], [f64; 3])]) -> Body {
+    use solidcore_record::brep::{
+        Brep, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region,
+        Shell, Surface, Vertex,
+    };
+    const BASE: f64 = 1e-4;
+    let corners: [[f64; 3]; 8] = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [0.0, 10.0, 10.0],
+        [0.0, 10.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [10.0, 10.0, 10.0],
+        [10.0, 0.0, 10.0],
+    ];
+    let ends: [[usize; 2]; 12] = [
+        [0, 1],
+        [1, 2],
+        [3, 2],
+        [0, 3],
+        [4, 5],
+        [5, 6],
+        [7, 6],
+        [4, 7],
+        [0, 4],
+        [1, 7],
+        [2, 6],
+        [3, 5],
+    ];
+    // each face's origin and (u, v) axes, u × v its outward normal, and its loop of (edge,
+    // forward), counterclockwise about the normal
+    let faces: [FaceFrame; 6] = [
+        (
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [(0, true), (1, true), (2, false), (3, false)],
+        ),
+        (
+            [10.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [(4, true), (5, true), (6, false), (7, false)],
+        ),
+        (
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [(8, true), (7, true), (9, false), (0, false)],
+        ),
+        (
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [(2, true), (10, true), (5, false), (11, false)],
+        ),
+        (
+            [0.0; 3],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [(3, true), (11, true), (4, false), (8, false)],
+        ),
+        (
+            [0.0, 0.0, 10.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [(9, true), (6, true), (10, false), (1, false)],
+        ),
+    ];
+    let mut vertices: Vec<Vertex> = corners
+        .iter()
+        .map(|&point| Vertex {
+            point,
+            tolerance: BASE,
+        })
+        .collect();
+    // each edge's control points: its ends, and between them for a bowed edge its middle moved
+    // by twice the offset
+    let mut controls: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    for pair in ends {
+        let [a, b] = pair.map(|i| corners[i]);
+        let bow = bows
+            .iter()
+            .find(|(p, q, _)| (*p == a && *q == b) || (*p == b && *q == a))
+            .map(|&(_, _, off)| off);
+        let (curve, interval, points, tolerance) = if let Some(off) = bow {
+            let mid = [0, 1, 2].map(|k| 0.5 * (a[k] + b[k]) + 2.0 * off[k]);
+            let points = vec![a, mid, b];
+            let curve = Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                points: points.clone(),
+            };
+            let size = off.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+            (curve, [0.0, 1.0], points, 4.0 * size)
+        } else {
+            let end = [0, 1, 2].map(|k| a[k] + 0.1 * (b[k] - a[k]));
+            (Curve::Line { start: a, end }, [0.0, 10.0], vec![a, b], BASE)
+        };
+        for v in pair {
+            vertices[v].tolerance = vertices[v].tolerance.max(tolerance);
+        }
+        controls.push(points);
+        edges.push(Edge {
+            curve,
+            nurbs: None,
+            interval,
+            vertices: pair.map(|v| v as u32),
+            tolerance,
+            uses: Vec::new(),
+        });
+    }
+    let mut record_faces = Vec::new();
+    for (f, (origin, u, v, lp)) in faces.iter().enumerate() {
+        let uv = |p: &[f64; 3]| {
+            let d = [0, 1, 2].map(|k| p[k] - origin[k]);
+            [u, v].map(|axis| d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2])
+        };
+        let mut used = Vec::new();
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for (position, &(e, forward)) in lp.iter().enumerate() {
+            let points: Vec<[f64; 2]> = controls[e].iter().map(uv).collect();
+            for p in &points {
+                lo = [0, 1].map(|k| lo[k].min(p[k]));
+                hi = [0, 1].map(|k| hi[k].max(p[k]));
+            }
+            let [t0, t1] = edges[e].interval;
+            let knots = if points.len() == 3 {
+                vec![t0, t0, t0, t1, t1, t1]
+            } else {
+                vec![t0, t0, t1, t1]
+            };
+            used.push(OrientedEdge {
+                edge: e as u32,
+                forward,
+                pcurve: Curve2::Spline { knots, points }.into(),
+            });
+            edges[e].uses.push(EdgeUseRef {
+                face: f as u32,
+                r#loop: 0,
+                position: position as u32,
+                upper: !forward,
+            });
+        }
+        record_faces.push(Face {
+            surface: Surface::Plane {
+                origin: *origin,
+                u_axis: *u,
+                v_axis: *v,
+            },
+            nurbs: None,
+            domain: [0, 1].map(|k| [lo[k] - 1e-5, hi[k] + 1e-5]),
+            loops: vec![Loop::Edges { edges: used }],
+        });
+    }
+    let record = Brep {
+        version: 5,
+        tolerance: BASE,
+        regions: vec![
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ],
+        shells: vec![Shell::Faces {
+            faces: (0..6)
+                .map(|face| OrientedFace {
+                    face,
+                    forward: true,
+                })
+                .collect(),
+            wires: Vec::new(),
+        }],
+        faces: record_faces,
+        edges,
+        vertices,
+    };
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// solidcraft#46418, as the STEP import and the cut left the part (the rig's cases
+/// `shell/46418-offset-face-wall-beside-a-step-cut-through-{a-kept-bowed-edge,bowed-edges}`): a
+/// 10 mm block whose upright edge at x = y = 10 bows 0.045 off the side x = 10 in the plane of
+/// the back, y = 10 (its tolerance 0.18), with a step cut off its top at x = 10 (x from 7, z from
+/// 5, right through). The cut ends the edge at its middle, 0.045 from the step's corner, where the
+/// step's edge along the back ends: a gap in the back's loop that the corner's tolerance covers.
+/// Moving the wall at x = 0 keeps the back's surface, the upright edge and the corner. The back,
+/// made again from its own loop, closes the gap at its middle, which moves its trim of the edge a
+/// quarter of the gap (0.011) in the middle: too far for the search by the trims' middles, which
+/// found no offset of the kept edge there, and the move failed with "a kept edge use, nor its mate,
+/// has an offset". Its edge uses are paired by the edges their curves became. The report's part
+/// has three more edges bowed (two on the top, one at the bottom), and the one the cut ends at
+/// x = 7 is doubled past the check's limit when the move finds it again
+/// (`a_wall_moves_beside_a_step_cut_through_an_edge_bowed_off_its_face`). The wall (100) out 1 on
+/// the stepped block, 1000 - 3 * 10 * 5 = 850, gives 950 on both.
+#[test]
+fn the_reports_block_moves_its_wall_beside_the_step_cut_through_its_bowed_edge() {
+    use crate::test_corpus::{operand, rig_fixes};
+    rig_fixes();
+    for case in ["a-kept-bowed-edge", "bowed-edges"] {
+        let (body, order) = operand(
+            &format!("shell/46418-offset-face-wall-beside-a-step-cut-through-{case}"),
+            "b13",
+        );
+        // (the copy an edit works on, as the rig replays it)
+        let (copy, _) = body.copy_with_order(&order).unwrap();
+        moved_to(&copy, &[[0.0, 5.0, 5.0]], 1.0, 950.0, [8, 18, 12]);
+    }
+}
+
+/// solidcraft#46418: a 10 mm block read from a file with edges that bow 0.045 off a face they
+/// join (their tolerance 0.18), a step cut off its top at one end (x from 7, z from 5, right
+/// through), and the wall at x = 0 moved out 1. The top edge at y = 0 bows off the front in the
+/// plane of the top, and the cut ends it at x = 7; the move carries its other end, so it is found
+/// again where the front and the top meet, as loose as it was. Upstream's raise doubled it when
+/// its trim was set, past the 1000 times the body's tolerance the check accepts (the cut raised
+/// the body's tolerance to hold the bowed edges), and the move was refused. It is held at its own
+/// tolerance, as an edge the check would refuse for the raise is. The wall (100) out 1 adds 100 to
+/// the 1000 - 3 * 10 * 5 = 850 of the stepped block, with that edge bowed alone and with the
+/// four edges of the report (two on the top, the upright one at x = y = 10 and one at the bottom).
+#[test]
+fn a_wall_moves_beside_a_step_cut_through_an_edge_bowed_off_its_face() {
+    all_fixes();
+    let front = ([0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [0.0, -0.045, 0.0]);
+    let report = [
+        ([0.0, 0.0, 10.0], [0.0, 10.0, 10.0], [-0.045, 0.0, 0.0]),
+        front,
+        ([10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [0.045, 0.0, 0.0]),
+        ([0.0, 10.0, 0.0], [10.0, 10.0, 0.0], [0.0, 0.045, 0.0]),
+    ];
+    for bows in [&[front][..], &report[..]] {
+        let step = make_box([7.0, -5.0, 5.0], [10.0, 20.0, 10.0]).unwrap();
+        let stepped = crate::boolean::boolean(bowed_block(bows), step, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        moved_to(&stepped, &[[0.0, 5.0, 5.0]], 1.0, 950.0, [8, 18, 12]);
+    }
+}
+
 /// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
 /// wider plane parameters around its unchanged 30 by 20 mm rectangle.
 #[test]

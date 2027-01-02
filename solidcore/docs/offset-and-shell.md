@@ -1011,6 +1011,18 @@ distance there is half that radius, unused by the faces, which take their given 
 Every face is rebuilt, and every edge of a moved face is made again by the mitre. An edge whose
 faces, and every face at its vertices, keep their surfaces is kept as it was: its offset edges keep
 their face's own curves and are not mated again (`keep_unmoved_edges`, `offset_executive/p1.rs`).
+A face that keeps its surface is made from copies of its own UV curves, and each of its offset edge
+uses is paired with a use of the original edge its curve was made from (`map_edgeuses`, from the
+edges the face constructor made of the curves), not by the middles of their trims: where two of the
+original's curves end apart at a vertex, within the vertex's tolerance, the constructor closes the
+loop at the middle of the gap, and the two trims' middles move with their ends.
+
+The executive works at half its input's tolerance, and the result takes the input's
+(`restore_kept_edges`). An edge made again where two faces meet keeps the tolerance of the input's
+edge, which a file can bring up to the check's limit of 1000 times the body's tolerance. A new trim
+raises it by upstream's unmeasured distance only up to that limit at the input's tolerance
+(`OffsetBrep::checked_tolerance` in `offset_geometry_creation.rs`): doubled, such an edge failed the
+check the result is held to.
 A face whose edges and vertices are all kept and that is not inverted (`is_kept_offset_face`) lies
 on its own surface within its own trims: it is not extended (`extend_result_faces_prefix`, `p2.rs`)
 and not searched for loop gaps or crossing loops (`close_gaps_of_faces` in `step_gaps.rs`,

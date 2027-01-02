@@ -789,6 +789,15 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         Ok(self.brep(arena).tolerance())
     }
 
+    /// The larger of the offset B-rep's tolerance and the input's. A solid offset's B-rep works at
+    /// the input's tolerance or a coarser one; a local operation's works at half the input's, and
+    /// its result takes the input's (`OffsetExecutive::restore_kept_edges`), which an edge of the
+    /// input up to the check's limit is checked against.
+    fn checked_tolerance(&self, topo: Handle) -> Result<f64> {
+        let (arena, _) = topo.entity()?;
+        Ok(self.brep(arena).tolerance().max(self.original.tolerance()))
+    }
+
     fn faceuse_face(&self, fu: Handle) -> Result<Option<Handle>> {
         let (arena, fu) = fu.faceuse()?;
         Ok(eu::faceuse_face(self.brep(arena), fu)?

@@ -161,6 +161,10 @@ use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
+/// (not upstream) The edge each original edge use became in building an offset face from its
+/// original's own UV curves ([`OffsetExecutive::build_contained_offset_faces`]).
+type BuiltFrom = Vec<(EdgeuseId, EdgeId)>;
+
 enum MapKernel<'a> {
     Read(&'a Kernel),
     Mutable(&'a mut Kernel),
@@ -4029,7 +4033,7 @@ impl OffsetExecutive {
             let Some(surface) = offset_surface.take() else {
                 return Ok(());
             };
-            let new_faces = self.build_contained_offset_faces(
+            let (new_faces, built_from) = self.build_contained_offset_faces(
                 kernel,
                 original,
                 face_id,
@@ -4044,12 +4048,14 @@ impl OffsetExecutive {
             )?;
             for new_face in new_faces {
                 self.relate_faceuse(original_faceuse, new_face);
-                self.map_edgeuses(
-                    kernel,
+                let mut state = NotifyState::from_env(notifications);
+                self.map_edgeuses_with_state(
+                    MapKernel::Read(kernel),
                     original,
                     original_faceuse,
                     new_face,
-                    notifications,
+                    built_from.as_deref(),
+                    &mut state,
                     offset_key_of,
                 )?;
             }
@@ -4377,6 +4383,10 @@ impl OffsetExecutive {
     /// The contained-domain branch of `BuildOffsetOfFaceuse` (cpp:3613–3762): the
     /// offset faces to relate to the face use. A failed offset can give no faces
     /// (upstream ignores that status). A copy of a stationary boundary must build.
+    ///
+    /// Not upstream: with the faces, for a face of a local operation that keeps its surface,
+    /// the edge each of its original's edge uses became (by the curve made from its trim
+    /// curve), which [`Self::map_edgeuses`] pairs the offset edge uses by; `None` otherwise.
     #[allow(clippy::too_many_arguments)]
     fn build_contained_offset_faces(
         &mut self,
@@ -4391,7 +4401,7 @@ impl OffsetExecutive {
         notifications: &mut NotifyEnv<'_>,
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
         offset_curve_ref: &dyn Fn(EdgeId, i64) -> ObjectRef,
-    ) -> Result<Vec<FaceId>> {
+    ) -> Result<(Vec<FaceId>, Option<BuiltFrom>)> {
         // A UV-only copy fills a gap between uses with a line that has no source
         // edge. At a pole the line lifts to one point. Even a vertex slot is lifted
         // before it is discarded, so this can fail with NothingLifted (#40434).
@@ -4435,6 +4445,7 @@ impl OffsetExecutive {
         let keeps_uv_curves = self.operation == OffsetOperation::LocalOperation
             && self.local_faces.contains(&face_id)
             && !self.moved_faces.contains(&face_id);
+        let uses = std::mem::take(&mut curves.uses);
         let input = FaceCurvesInput {
             loops,
             curves_3d: curves
@@ -4471,7 +4482,7 @@ impl OffsetExecutive {
             {
                 return Err(error)
             }
-            Err(_) => return Ok(Vec::new()),
+            Err(_) => return Ok((Vec::new(), None)),
         };
         let new_face = present(made.face, NO_NEW_FACE)?;
         // SM_NO_GET_BREP is NULL in the pinned reference; the status is not checked.
@@ -4515,6 +4526,14 @@ impl OffsetExecutive {
                 offset_curve_ref,
             )?;
         }
+        // (not upstream) the edge each original edge use's curve became, where no curve of the
+        // face was cut by a self-intersection
+        let built_from = (keeps_uv_curves && new_edges.is_empty()).then(|| {
+            uses.iter()
+                .zip(&owners)
+                .filter_map(|(u, e)| Some(((*u)?, (*e)?)))
+                .collect::<Vec<_>>()
+        });
         let mut new_faces = vec![new_face];
         for &edge in &new_edges {
             for face in edge::faces(brep, edge, None)? {
@@ -4598,7 +4617,7 @@ impl OffsetExecutive {
             })?;
             new_faces.retain(|face| !delete_faces.contains(face));
         }
-        Ok(new_faces)
+        Ok((new_faces, built_from))
     }
 
     /// Matches original and offset edge uses by their UV midpoints (`MapEdgeuses`):
@@ -4622,6 +4641,7 @@ impl OffsetExecutive {
             original,
             original_faceuse,
             offset_face,
+            None,
             &mut state,
             offset_key_of,
         )
@@ -4645,17 +4665,27 @@ impl OffsetExecutive {
             original,
             original_faceuse,
             offset_face,
+            None,
             &mut state,
             offset_key_of,
         )
     }
 
+    /// [`Self::map_edgeuses`]; with `built_from` (not upstream), the edge each original edge use
+    /// became in building `offset_face` ([`Self::build_contained_offset_faces`]), an offset use is
+    /// matched with a use of the original edge its own edge was made from: the one use of it, or
+    /// of a seam's two sides the one whose UV middle is nearer. Its middle is not held to the
+    /// tolerances of the search: the face is made from its original's own UV curves, and where
+    /// two of them end apart, within their vertex's tolerance, the face is closed by moving their
+    /// ends, and their middles with them, to the middle of that gap.
+    #[allow(clippy::too_many_arguments)]
     fn map_edgeuses_with_state(
         &mut self,
         mut kernel: MapKernel<'_>,
         original: &mut Brep,
         original_faceuse: FaceuseId,
         offset_face: FaceId,
+        built_from: Option<&[(EdgeuseId, EdgeId)]>,
         notifications: &mut NotifyState<'_>,
         offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
     ) -> Result<()> {
@@ -4701,6 +4731,56 @@ impl OffsetExecutive {
             let offset_point =
                 eu3::normalized_evaluate(kernel.kernel(), brep, offset, 0.5, true, false, true)?
                     .point;
+            let uv_tol = EFF_ZERO_SQRT * (1.0 + offset_point.max_dimension());
+            if let Some(built_from) = built_from {
+                let made = edge_of(brep, offset)?;
+                let mut sources = Vec::new();
+                for &(source, edge) in built_from {
+                    if edge == made {
+                        sources.push(edge_of(original, source)?);
+                    }
+                }
+                let mut nearest: Option<(usize, f64)> = None;
+                for (slot, &original_use) in original_uses.iter().enumerate() {
+                    let Some(original_use) = original_use else {
+                        continue;
+                    };
+                    if !sources.contains(&edge_of(original, original_use)?) {
+                        continue;
+                    }
+                    let original_point = eu3::normalized_evaluate(
+                        kernel.kernel(),
+                        original,
+                        original_use,
+                        0.5,
+                        true,
+                        false,
+                        true,
+                    )?
+                    .point;
+                    let distance = original_point.distance(offset_point);
+                    // (the first candidate, then any nearer; a NaN distance gives way to any)
+                    if nearest.is_none_or(|(_, best)| distance < best || best.is_nan()) {
+                        nearest = Some((slot, distance));
+                    }
+                }
+                let Some(original_use) = nearest
+                    .and_then(|(slot, _)| original_uses.get_mut(slot))
+                    .and_then(Option::take)
+                else {
+                    continue;
+                };
+                self.relate_matched_edgeuses(
+                    &mut kernel,
+                    original,
+                    original_use,
+                    offset,
+                    uv_tol,
+                    notifications,
+                    offset_key_of,
+                )?;
+                continue;
+            }
             let mut found = false;
             let mut scale = 1.0;
             while !found && scale < 10000.0 {
@@ -4746,7 +4826,6 @@ impl OffsetExecutive {
                     )?
                     .point;
                     let distance = original_point.distance(offset_point);
-                    let uv_tol = EFF_ZERO_SQRT * (1.0 + offset_point.max_dimension());
                     found = distance < uv_tol * scale;
                     // Curves may have been split: drop onto the original UV curve.
                     if !found && scale > 10.0 {
@@ -4771,36 +4850,15 @@ impl OffsetExecutive {
                             .success;
                     }
                     if found {
-                        self.relate_edgeuses(original_use, offset);
-                        let result = self.required_offset_brep()?;
-                        let original_edge = edge_of(original, original_use)?;
-                        let offset_edge = edge_of(result, offset)?;
-                        kernel.with_env(notifications, |env| {
-                            notify_edge_and_vertices(
-                                original,
-                                original_edge,
-                                result,
-                                offset_edge,
-                                env,
-                                offset_key_of,
-                            )
-                        })?;
-                        // Not upstream (WR-671, tangency-labs/solidcore#2111): the offset
-                        // edge and its vertices, made at the B-rep's zone tolerance, keep
-                        // the matched original edge's tolerance and its vertices' own.
-                        let ends = keep_source_tolerances(
-                            kernel.kernel(),
+                        self.relate_matched_edgeuses(
+                            &mut kernel,
                             original,
                             original_use,
-                            original_edge,
-                            present(self.offset_brep.as_mut(), NO_OFFSET)?,
                             offset,
-                            offset_edge,
-                            // Ends pair at the base tolerance: `scale` only finds a
-                            // piece's middle, never moves an end (#18010).
                             uv_tol,
+                            notifications,
+                            offset_key_of,
                         )?;
-                        self.matched_ends.insert((original_use, offset), ends);
                         if let Some(slot) = original_uses.get_mut(slot) {
                             *slot = None;
                         }
@@ -4810,6 +4868,57 @@ impl OffsetExecutive {
                 scale *= 10.0;
             }
         }
+        Ok(())
+    }
+
+    /// [`Self::map_edgeuses`]' match of original edge use `original_use` with offset edge use
+    /// `offset`: related, their edges and vertices notified, and the offset edge and its ends
+    /// given the original's tolerances, its ends paired with the original's within `uv_tol`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the notifications and [`keep_source_tolerances`].
+    #[allow(clippy::too_many_arguments)]
+    fn relate_matched_edgeuses(
+        &mut self,
+        kernel: &mut MapKernel<'_>,
+        original: &mut Brep,
+        original_use: EdgeuseId,
+        offset: EdgeuseId,
+        uv_tol: f64,
+        notifications: &mut NotifyState<'_>,
+        offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
+    ) -> Result<()> {
+        self.relate_edgeuses(original_use, offset);
+        let result = self.required_offset_brep()?;
+        let original_edge = edge_of(original, original_use)?;
+        let offset_edge = edge_of(result, offset)?;
+        kernel.with_env(notifications, |env| {
+            notify_edge_and_vertices(
+                original,
+                original_edge,
+                result,
+                offset_edge,
+                env,
+                offset_key_of,
+            )
+        })?;
+        // Not upstream (WR-671, tangency-labs/solidcore#2111): the offset edge and its
+        // vertices, made at the B-rep's zone tolerance, keep the matched original edge's
+        // tolerance and its vertices' own.
+        let ends = keep_source_tolerances(
+            kernel.kernel(),
+            original,
+            original_use,
+            original_edge,
+            present(self.offset_brep.as_mut(), NO_OFFSET)?,
+            offset,
+            offset_edge,
+            // Ends pair at the base tolerance: `scale` only finds a piece's middle, never
+            // moves an end (#18010).
+            uv_tol,
+        )?;
+        self.matched_ends.insert((original_use, offset), ends);
         Ok(())
     }
 
