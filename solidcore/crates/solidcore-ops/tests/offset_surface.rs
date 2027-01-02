@@ -2457,6 +2457,372 @@ fn a_quarter_cone_with_its_tip_on_the_rim_thickens() {
     assert!(rel(got, want) < 1e-6, "{got} vs {want}");
 }
 
+/// `[W, H, K]` of a Bézier net at `(u, v)`: `W = |S_u × S_v|` and the mean and Gaussian curvature
+/// against the normal `S_u × S_v`. The oracle's own arithmetic, not the kernel's.
+fn bezier_curvature(net: &[Vec<[f64; 3]>], u: f64, v: f64) -> [f64; 3] {
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // the Bernstein polynomials of degree n and their first two derivatives at x
+    let bernstein = |n: usize, x: f64| -> [Vec<f64>; 3] {
+        let value = |n: usize, i: i64| -> f64 {
+            if i < 0 || i > n as i64 {
+                return 0.0;
+            }
+            let i = i as usize;
+            let choose = (0..i).fold(1.0, |c, k| c * (n - k) as f64 / (k + 1) as f64);
+            choose * x.powi(i as i32) * (1.0 - x).powi((n - i) as i32)
+        };
+        let m = n as f64;
+        let each = |f: &dyn Fn(i64) -> f64| (0..=n as i64).map(f).collect::<Vec<_>>();
+        [
+            each(&|i| value(n, i)),
+            each(&|i| m * (value(n - 1, i - 1) - value(n - 1, i))),
+            each(&|i| {
+                let v = |j| value(n - 2, j);
+                m * (m - 1.0) * (v(i - 2) - 2.0 * v(i - 1) + v(i))
+            }),
+        ]
+    };
+    let (bu, bv) = (bernstein(net.len() - 1, u), bernstein(net[0].len() - 1, v));
+    let d = |a: usize, b: usize| {
+        let mut p = [0.0; 3];
+        for (row, x) in net.iter().zip(&bu[a]) {
+            for (q, y) in row.iter().zip(&bv[b]) {
+                for (p, q) in p.iter_mut().zip(q) {
+                    *p += x * y * q;
+                }
+            }
+        }
+        p
+    };
+    let (su, sv) = (d(1, 0), d(0, 1));
+    let n = [
+        su[1] * sv[2] - su[2] * sv[1],
+        su[2] * sv[0] - su[0] * sv[2],
+        su[0] * sv[1] - su[1] * sv[0],
+    ];
+    let w = dot(n, n).sqrt();
+    let n = n.map(|c| c / w);
+    let [e, f, g] = [dot(su, su), dot(su, sv), dot(sv, sv)];
+    let [l, m, k] = [dot(n, d(2, 0)), dot(n, d(1, 1)), dot(n, d(0, 2))];
+    [
+        w,
+        (l * g - 2.0 * m * f + k * e) / (2.0 * w * w),
+        (l * k - m * m) / (w * w),
+    ]
+}
+
+/// `[∫ W, ∫ H W, ∫ K W]` of [`bezier_curvature`] over the net's unit square: Gauss-Legendre on
+/// 12 × 12 panels of 5 × 5 points, none on a side, so a side drawn together into a point is
+/// never evaluated.
+fn bezier_curvature_integrals(net: &[Vec<[f64; 3]>]) -> [f64; 3] {
+    let (root, tail) = (2.0 * (10.0_f64 / 7.0).sqrt(), 13.0 * 70.0_f64.sqrt());
+    let (near, far) = ((5.0 - root).sqrt() / 3.0, (5.0 + root).sqrt() / 3.0);
+    let (heavy, light) = ((322.0 + tail) / 900.0, (322.0 - tail) / 900.0);
+    let rule = [
+        (0.0, 128.0 / 225.0),
+        (near, heavy),
+        (-near, heavy),
+        (far, light),
+        (-far, light),
+    ];
+    let stations: Vec<(f64, f64)> = (0..12)
+        .flat_map(|p| rule.map(|(x, w)| ((f64::from(p) + 0.5 + 0.5 * x) / 12.0, w / 24.0)))
+        .collect();
+    let mut out = [0.0; 3];
+    for &(u, wu) in &stations {
+        for &(v, wv) in &stations {
+            let [w, mean, gauss] = bezier_curvature(net, u, v);
+            for (sum, x) in out.iter_mut().zip([1.0, mean, gauss]) {
+                *sum += wu * wv * w * x;
+            }
+        }
+    }
+    out
+}
+
+/// The volume between a sheet and its offset by the signed distance `d` along its normal, by
+/// Steiner's formula on [`bezier_curvature_integrals`]: `|d ∫W - d² ∫HW + d³/3 ∫KW|`. The
+/// segments along the normals at a tip fill a face, not a volume, so a tip adds nothing.
+fn steiner_volume([area, mean, gauss]: [f64; 3], d: f64) -> f64 {
+    (d * area - d * d * mean + d * d * d / 3.0 * gauss).abs()
+}
+
+/// The Bézier net of `n + 1` points a side of `f` read at even steps, one face.
+fn bezier_net(n: usize, f: &dyn Fn(f64, f64) -> [f64; 3]) -> Vec<Vec<[f64; 3]>> {
+    let at = |i: usize| i as f64 / n as f64;
+    (0..=n)
+        .map(|i| (0..=n).map(|j| f(at(i), at(j))).collect())
+        .collect()
+}
+
+/// Three-sided faces on four-sided nets, the side `v = 1` one point where the normal turns:
+/// a bulging and a hollow part of a cone, and a shallow leaf whose two long sides meet at its end.
+fn nets_with_a_tip(n: usize) -> [(&'static str, Vec<Vec<[f64; 3]>>); 3] {
+    let cone = |swell: f64| {
+        move |u: f64, v: f64| {
+            let (a, r) = (1.2 * u, 30.0 * (1.0 - v));
+            [
+                r * a.cos(),
+                r * a.sin(),
+                20.0 * v + swell * 6.0 * v * (1.0 - v),
+            ]
+        }
+    };
+    let leaf = |u: f64, v: f64| {
+        let (x, y) = (40.0 * v, (24.0 * u - 12.0) * (1.0 - v * v));
+        [
+            x,
+            y,
+            6.0 - 0.012 * (x - 4.0) * (x - 4.0) - 0.02 * y * y + 0.004 * x * y,
+        ]
+    };
+    [
+        ("bulging cone", bezier_net(n, &cone(1.0))),
+        ("hollow cone", bezier_net(n, &cone(-1.0))),
+        ("leaf", bezier_net(n, &leaf)),
+    ]
+}
+
+/// One open face on the Bézier net `net`.
+fn bezier_sheet(net: &[Vec<[f64; 3]>]) -> Body {
+    let degree = [net.len() - 1, net[0].len() - 1];
+    let (record, _) = solidcore_ops::net_sheet::sheet_from_net(degree, None, net, None).unwrap();
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// Thickens `sheet` by the signed `t` and holds the result to a valid closed solid of `counts`
+/// (faces, edges, vertices) and of the volume `want`.
+fn thickens_to(name: &str, sheet: &Body, t: f64, counts: [usize; 3], want: f64) {
+    use solidcore_ops::check::CheckLevel;
+    let thickened = solidcore_ops::offset::thicken(sheet, t, false);
+    assert!(thickened.is_ok(), "{name} {t}: {thickened:?}");
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{name} {t}: {}", report.text);
+    let record = sheet.to_record().unwrap().0;
+    let closed = record.edges.iter().all(|e| e.uses.len() == 2);
+    assert!(closed, "{name} {t}: an edge is open");
+    assert_eq!(sheet.counts().unwrap(), counts, "{name} {t}");
+    let got = sheet.volume(1e-8).unwrap();
+    eprintln!(
+        "{name} {t}: {got:.6} vs {want:.6}, off {:.1e}",
+        rel(got, want)
+    );
+    assert!(rel(got, want) < 1e-5, "{name} {t}: {got} vs {want}");
+}
+
+/// The sign of the side of `net` its normals part on beside the tip `v = 1`: the one against the
+/// mean curvature there, which a tip where the normal turns makes as large as you like.
+fn outer_side(net: &[Vec<[f64; 3]>]) -> f64 {
+    -bezier_curvature(net, 0.5, 1.0 - 1e-6)[1].signum()
+}
+
+/// A three-sided face on a spline net whose fourth side is one point thickens away from the side
+/// where its tip folds: 6 faces (two skins, three walls on the sides and one ruled from the arc
+/// the tip opens into), with 11 edges and 7 corners. The volume is Steiner's on the net itself.
+/// Before, the wall at the tip was made on a cone only, so the result stayed open and the
+/// thicken was refused.
+#[test]
+fn a_spline_face_with_one_side_a_point_thickens() {
+    thickens_outwards(2, &[0.4, 3.0]);
+}
+
+/// [`a_spline_face_with_one_side_a_point_thickens`] on nets of degree 3.
+#[test]
+fn a_cubic_spline_face_with_one_side_a_point_thickens() {
+    thickens_outwards(3, &[1.5]);
+}
+
+fn thickens_outwards(degree: usize, walls: &[f64]) {
+    all_fixes();
+    for (name, net) in nets_with_a_tip(degree) {
+        let (integrals, out) = (bezier_curvature_integrals(&net), outer_side(&net));
+        for t in walls {
+            let want = steiner_volume(integrals, out * t);
+            thickens_to(name, &bezier_sheet(&net), out * t, [6, 11, 7], want);
+        }
+    }
+}
+
+/// [`a_spline_face_with_one_side_a_point_thickens`] with the tip on each other side of the net.
+#[test]
+fn a_spline_face_thickens_with_any_of_its_sides_a_point() {
+    all_fixes();
+    let [(name, net), ..] = nets_with_a_tip(2);
+    let out = outer_side(&net) * 1.5;
+    let back: Vec<Vec<_>> = net
+        .iter()
+        .map(|r| r.iter().rev().copied().collect())
+        .collect();
+    let across = |net: &[Vec<[f64; 3]>]| -> Vec<Vec<[f64; 3]>> {
+        (0..net[0].len())
+            .map(|j| net.iter().map(|r| r[j]).collect())
+            .collect()
+    };
+    // each of the two moves turns S_u × S_v over, so the outer side changes its sign
+    for (net, t) in [(across(&net), -out), (across(&back), out), (back, -out)] {
+        let want = steiner_volume(bezier_curvature_integrals(&net), t);
+        thickens_to(name, &bezier_sheet(&net), t, [6, 11, 7], want);
+    }
+}
+
+/// A face drawn to a point at both ends: each tip gets its own ruled wall, so the lens has two
+/// skins, two side walls and two ruled ones, with 10 edges and 6 corners.
+#[test]
+fn a_spline_face_with_two_sides_a_point_thickens() {
+    all_fixes();
+    let lens = bezier_net(3, &|u, v| {
+        let (across, along) = (2.0 * u - 1.0, v * (1.0 - v) * 4.5);
+        let z = along * (8.0 - 6.0 * across * across);
+        [40.0 * v, 12.0 * across * along, z]
+    });
+    // the upper side of the lens is the outer one at both tips
+    let out = outer_side(&lens) * 1.5;
+    let want = steiner_volume(bezier_curvature_integrals(&lens), out);
+    thickens_to("lens", &bezier_sheet(&lens), out, [6, 10, 6], want);
+}
+
+/// Towards the inner side the radius of curvature falls to nothing at a tip where the normal
+/// turns, so the face's offset folds there at every wall, however thin: refused at the tip, one
+/// way and both ways, with the sheet kept.
+#[test]
+fn a_spline_face_with_one_side_a_point_is_refused_on_its_inner_side() {
+    use solidcore_ops::Error;
+    all_fixes();
+    for degree in [2, 3] {
+        for (name, net) in nets_with_a_tip(degree) {
+            let (tip, out) = (net[0][degree], outer_side(&net));
+            for (t, symmetric) in [(-0.05, false), (-1.5, false), (1.5, true)] {
+                let sheet = bezier_sheet(&net);
+                match solidcore_ops::offset::thicken(&sheet, out * t, symmetric) {
+                    Err(Error::WallFolds { largest, at }) => {
+                        let at = at.expect("the refusal names the place");
+                        let off = (0..3).map(|c| (at[c] - tip[c]).powi(2)).sum::<f64>().sqrt();
+                        assert!(off < 1e-3, "{name} {t}: folds at {at:?}, tip {tip:?}");
+                        assert!(largest.is_some_and(|r| r < 1e-3), "{name} {t}: {largest:?}");
+                    }
+                    other => panic!("{name} {t}: expected WallFolds at the tip, got {other:?}"),
+                }
+                assert_eq!(sheet.counts().unwrap()[0], 1, "{name} {t}: the sheet");
+            }
+        }
+    }
+}
+
+/// The controls of [`a_spline_face_with_one_side_a_point_thickens`], both ways each: a leaf cut
+/// short of its tip, with four sides, and one whose tip has a single normal (its last two rows
+/// lie in one plane), which opens into no arc and keeps 5 faces.
+#[test]
+fn a_four_sided_spline_face_and_one_with_a_smooth_tip_thicken_both_ways() {
+    all_fixes();
+    let four = bezier_net(3, &|u, v| {
+        let (x, y) = (30.0 * v, (24.0 * u - 12.0) * (1.0 - 0.4 * v));
+        [x, y, 6.0 - 0.012 * (x - 4.0) * (x - 4.0) - 0.02 * y * y]
+    });
+    let smooth = bezier_net(3, &|u, v| {
+        let (w, y) = (1.0 - v, (24.0 * u - 12.0) * (1.0 - v));
+        let z = if w < 0.5 {
+            0.0
+        } else {
+            0.01 * y * y * w + 8.0 * w * w
+        };
+        [40.0 * v, y, z]
+    });
+    for (name, net, counts) in [
+        ("four sides", four, [6, 12, 8]),
+        ("smooth tip", smooth, [5, 9, 6]),
+    ] {
+        let integrals = bezier_curvature_integrals(&net);
+        for t in [0.4, -0.4, 1.5, -1.5] {
+            let want = steiner_volume(integrals, t);
+            thickens_to(name, &bezier_sheet(&net), t, counts, want);
+        }
+    }
+}
+
+/// [`a_quarter_cone_with_its_tip_on_the_rim_thickens`] with the same cone written as an exact
+/// rational spline net, as an import brings it: the same closed form, 5π (2.5 + √3/4) for t = 1,
+/// and 5π t (2.5 + t √3/4) for any other wall.
+#[test]
+fn a_quarter_cone_on_a_spline_net_thickens_to_the_closed_form() {
+    all_fixes();
+    let (turn, u_knots) = circle_arcs(2, 0.0, PI / 2.0);
+    let height = 5.0 * 3.0_f64.sqrt();
+    // from the tip to the rim about y: S_u × S_v points away from the axis or to it by the
+    // order of the turn, so both orders are held
+    for reversed in [false, true] {
+        let mut rows: Vec<(Vec<[f64; 3]>, Vec<f64>)> = turn
+            .iter()
+            .map(|&([c, s], w)| (vec![[0.0; 3], [5.0 * c, height, 5.0 * s]], vec![w, w]))
+            .collect();
+        if reversed {
+            rows.reverse();
+        }
+        let (points, weights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let knots = Some([u_knots.clone(), vec![0.0, 0.0, 1.0, 1.0]]);
+        // at the turn's start S_u is ±z and S_v (1, √3, 0)/2: S_u × S_v is ±(-√3, 1, 0)/2
+        let out = if reversed { 1.0 } else { -1.0 };
+        for t in [0.25, 1.0, 4.0] {
+            let (record, _) = solidcore_ops::net_sheet::sheet_from_net(
+                [2, 1],
+                knots.clone(),
+                &points,
+                Some(&weights),
+            )
+            .unwrap();
+            let (sheet, _) = Body::from_record(&record, true).unwrap();
+            let want = 5.0 * PI * t * (2.5 + t * 3.0_f64.sqrt() / 4.0);
+            thickens_to("quarter cone", &sheet, out * t, [6, 11, 7], want);
+        }
+    }
+}
+
+/// Past the radius of a face's own curves away from its tip, the wall is refused with the
+/// largest that works, not built: a horn thickened outwards folds along its hollow. The largest
+/// is the least radius of the net itself, read on a grid of 200 × 200 cells, whose least is
+/// above the true one by a part in 200² at most; 1 % holds that.
+#[test]
+fn a_spline_face_with_a_point_side_too_curved_for_the_wall_is_refused() {
+    use solidcore_ops::Error;
+    all_fixes();
+    // rows of radius 30, 6 and 0 at heights 0, 2 and 30, turned 1.2 radians
+    let net = bezier_net(2, &|u, v| {
+        let a = 1.2 * u;
+        let (r, z) = match (2.0 * v) as usize {
+            0 => (30.0, 0.0),
+            1 => (6.0, 2.0),
+            _ => (0.0, 30.0),
+        };
+        [r * a.cos(), r * a.sin(), z]
+    });
+    let out = outer_side(&net);
+    // the least radius on that side: one over the greatest principal curvature along it
+    let least = (0..=200)
+        .flat_map(|i| (0..200).map(move |j| (f64::from(i) / 200.0, f64::from(j) / 200.0)))
+        .map(|(u, v)| {
+            let [_, mean, gauss] = bezier_curvature(&net, u, v);
+            1.0 / (out * mean + (mean * mean - gauss).max(0.0).sqrt())
+        })
+        .filter(|r| *r > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    for t in [1.1 * least, 40.0] {
+        let sheet = bezier_sheet(&net);
+        match solidcore_ops::offset::thicken(&sheet, out * t, false) {
+            Err(Error::WallFolds {
+                largest: Some(largest),
+                at: Some(_),
+            }) => assert!(
+                rel(largest, least) < 0.01,
+                "largest {largest}, least radius {least}"
+            ),
+            other => panic!("{t}: expected WallFolds over {least}, got {other:?}"),
+        }
+        assert_eq!(sheet.counts().unwrap()[0], 1, "the sheet is kept");
+    }
+    let t = 0.8 * least;
+    let want = steiner_volume(bezier_curvature_integrals(&net), out * t);
+    thickens_to("horn", &bezier_sheet(&net), out * t, [6, 11, 7], want);
+}
+
 /// #34632: a block with its four upright edges rounded `d = 0.0001` larger than the shell wall
 /// must shell to 19 faces (keeping the four `d`-radius inner rounds) at large scale (60 m at the
 /// origin) and far from the origin (60 mm at `(100000, -200000, 50000)`), just as it does at
