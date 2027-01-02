@@ -4904,6 +4904,15 @@ impl<'target> FilletSession<'target> {
         self.executive.rolled_past_a_rim
     }
 
+    /// Not upstream: whether the session, asked to keep the edges
+    /// ([`Self::keeps_edges`]), took a step it does not take rolling past them: a round that ends
+    /// on an edge, or groups of Ends built with the choice. Where it did not, the same session
+    /// rolling past gives the same answer. Complete once [`Self::do_filleting`] has run.
+    #[must_use]
+    pub fn kept_an_edge(&self) -> bool {
+        self.executive.kept_an_edge
+    }
+
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
     /// is `factor` times the one worked out from their edges (1, the default). A caller sets
     /// more to build again a blend whose pieces missed each other at a corner by little more

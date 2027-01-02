@@ -513,6 +513,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             passed_end_rim: false,
             keep_edges: false,
             rolled_past_a_rim: false,
+            kept_an_edge: false,
             tolerance_factor: 1.0,
             took_concave_overflow_trim: false,
             ride_edges: false,

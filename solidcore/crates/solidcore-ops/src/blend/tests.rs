@@ -1621,6 +1621,43 @@ fn a_round_into_a_tight_bend_is_proved_on_few_pieces() {
     assert!(pieces < 2_000, "{pieces}");
 }
 
+/// [`counting_kept_steps`] keeps the count of a round that ends on a far edge, and puts back the
+/// one of a round that keeps none: on a bar with faces 10 and 5 wide beside the edge, a round of 6
+/// ends on the narrow face's far edge, where rolling past makes another body, and a round of 4
+/// fits both faces.
+#[test]
+fn only_a_round_that_ends_on_a_far_edge_stays_counted_in_turns() {
+    crate::session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let bar = || crate::make_box([0.0; 3], [80.0, 10.0, 5.0]).unwrap();
+    let round = |r: f64, edge_overflow| {
+        let b = bar();
+        let at = crate::pick::edges(&b, &[[40.0, 0.0, 5.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let before = edges_kept();
+        counting_kept_steps(|| {
+            blend_with(&b, Blend::Round, &at, &[r], &[], Corners::Filled, options)
+        })
+        .unwrap();
+        (edges_kept() - before, b.volume(1e-10).unwrap())
+    };
+    for (r, counted) in [(4.0, 0), (6.0, 1)] {
+        let (count, kept) = round(r, EdgeOverflow::KeepEdges);
+        let (_, rolled) = round(r, EdgeOverflow::RollPast);
+        assert_eq!(count, counted, "{r}");
+        assert_eq!(
+            (kept - rolled).abs() > 1e-6,
+            counted == 1,
+            "{r}: {kept} {rolled}"
+        );
+    }
+}
+
 /// #42324: a curvature round is not tried a second time with the vertices of smooth touching
 /// edges set apart, as chamfers are not. The second try is only for rounds.
 ///

@@ -3137,6 +3137,9 @@ fn pass_at_its_tolerance(
         if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
             END_RIMS.with(|c| c.set(EndRims::Watching(true)));
         }
+        if s.kept_an_edge() {
+            KEPT_STEPS.with(|n| n.set(n.get().wrapping_add(1)));
+        }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
         }
@@ -6827,6 +6830,26 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
 thread_local! {
     /// How many blends this thread has run keeping edges ([`edges_kept`]).
     static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many of this thread's fillet sessions took a step only keeping edges takes
+    /// ([`FilletSession::kept_an_edge`]).
+    static KEPT_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `build`, the single rounds a blend of several edges tries in turns ([`crossing_in_turns`]).
+/// Each is a round of one edge and counts as one keeping edges ([`edges_kept`]), where the blend
+/// of several rolls past them. Where none of their sessions took a step that rolling past does not
+/// take, the count is put back: the same blend asked to roll past gives the same answer, and a
+/// caller need not ask for it.
+fn counting_kept_steps<T>(build: impl FnOnce() -> T) -> T {
+    let before = (
+        EDGES_KEPT.with(std::cell::Cell::get),
+        KEPT_STEPS.with(std::cell::Cell::get),
+    );
+    let made = build();
+    if KEPT_STEPS.with(std::cell::Cell::get) == before.1 {
+        EDGES_KEPT.with(|n| n.set(before.0));
+    }
+    made
 }
 
 thread_local! {
@@ -7172,6 +7195,8 @@ pub fn no_other_run_ons() -> NoOtherRunOnsScope {
 /// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
 /// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
 /// for step, so the same blends asked to roll past give the same answers.
+/// The single rounds that a blend of several edges tries in turns count only where one of them took
+/// a step that rolling past does not take.
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
@@ -8996,7 +9021,9 @@ fn blend_routes(
                     edge_turns,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
-                    crossing_in_turns(body, asked, kind, options, &crossing, None)
+                    counting_kept_steps(|| {
+                        crossing_in_turns(body, asked, kind, options, &crossing, None)
+                    })
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -9576,10 +9603,10 @@ fn blend_routes(
             match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
                 let mixed = refused_as_mixed_corner(&refused);
                 match touching_at_corners(body, order, edges, kind, mixed)? {
-                    Some((CornerTouches { pairs, group }, inside)) => {
+                    Some((CornerTouches { pairs, group }, inside)) => counting_kept_steps(|| {
                         let touching = Touching { group, inside };
                         crossing_in_turns(body, asked, kind, options, &pairs, Some(touching))
-                    }
+                    }),
                     None => Ok(None),
                 }
             }) {

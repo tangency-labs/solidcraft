@@ -745,6 +745,10 @@ pub struct FilletExecutive<O> {
     /// to keep the edges ([`Self::keep_edges`]) takes material past a far edge of its faces, no
     /// ball ending on it (`FilletSession::rolled_past_a_rim`).
     pub rolled_past_a_rim: bool,
+    /// Not upstream (`false` from the constructor): asked to keep the edges
+    /// ([`Self::keep_edges`]), the session took a step it does not take rolling past them
+    /// (`FilletSession::kept_an_edge`).
+    pub kept_an_edge: bool,
     /// Not upstream (tangency-labs/solidcraft#36577): the solvers' approximation tolerance
     /// times this, 1 from the constructor (`FilletSession::set_tolerance_factor`).
     pub tolerance_factor: f64,
