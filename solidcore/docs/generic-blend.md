@@ -1624,8 +1624,8 @@ Tests: `blend_room.rs`
 `blend_chamfer_keeps_foot.rs` `a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on`,
 `a_chamfer_keeping_a_step_s_foot_ends_with_its_edge_beside_a_lower_part`,
 `a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side`,
-`a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing`,
-`a_chamfer_past_a_line_or_onto_a_round_still_notes_a_corner_behind_it`.
+`a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing`, and with a corner behind the line or the
+round the engine's `a_chamfer_past_a_line_that_splits_a_face_says_only_what_it_cuts_past`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane

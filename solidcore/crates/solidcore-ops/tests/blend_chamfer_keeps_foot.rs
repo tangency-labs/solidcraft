@@ -739,34 +739,3 @@ fn a_chamfer_past_a_line_or_onto_a_round_cuts_past_nothing() {
         holds(what, &b, (pick, d), taken, &[]);
     }
 }
-
-/// A corner behind the line or the round is cut past, and the note is still made: the foot of a pad or a
-/// step whose side a line splits halfway down, where the chamfer takes `4 * 4 / 2` of the section; the
-/// sharp end of a round cut off before the chamfer ends on it; and the foot of a wall on the top, 4.1
-/// from the edge, where the ball touches the top `7 - sqrt(8)` = 4.17 in.
-#[test]
-fn a_chamfer_past_a_line_or_onto_a_round_still_notes_a_corner_behind_it() {
-    all_fixes();
-    let halfway = |foot: Box3| {
-        let half = [[0., 0., 11.5], X, Y];
-        split_at(&plate_with(PLATE, &[foot]), [20., 10., 11.], half)
-    };
-    let round = |b: Body| rounded(&b, [20., 0., 0.], 7.);
-    let below = ([-1., -1., -1.], [42., 32., 6.]);
-    let cut_off = less(round(make_box([0.; 3], PLATE).unwrap()), below);
-    let walled = round(plate_with(PLATE, &[([0., 4.1, 5.], [40., 25.9, 10.])]));
-    for (what, b, pick, taken) in vec![
-        ("a pad", halfway(PAD), [20., 10., 13.], Some(160.)),
-        ("a step", halfway(STEP), [20., 10., 13.], Some(320.)),
-        ("a round cut off", cut_off, [20., 0., 10.], None),
-        ("a wall on the top", walled, [20., 0., 10.], None),
-    ] {
-        let cut_past = chamfers_cut_past();
-        let (_, got) =
-            chamfered(&b, pick, 4., KeepEdges).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        if let Some(taken) = taken {
-            assert!((got - taken).abs() < 2e-5, "{what}: {got} vs {taken}");
-        }
-        assert_eq!(chamfers_cut_past(), cut_past + 1, "{what}");
-    }
-}
