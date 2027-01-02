@@ -3795,6 +3795,9 @@ struct Cut {
     /// `FACE_BIAS` so their edges draw over them (#1434); a back face there is an open body's
     /// inside, lit, not hatched.
     rest: wgpu::RenderPipeline,
+    /// `rest` with the Thickness code, for Thickness Analysis, where the section trial
+    /// ([`section_trial`]) leaves it out of `rest` and the bodies can carry thickness values.
+    rest_measured: Option<wgpu::RenderPipeline>,
 }
 
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
@@ -4350,39 +4353,67 @@ impl TriSource {
         }
     }
 
-    /// The open pass in the Metal reset log (#36939, #33869) was paired with
-    /// `vs_tri_planned`, which never supplies thickness values. On those Macs only,
-    /// keep the unreachable thickness code out of the fragment shader the driver sees.
-    fn planned_section_shader(self, fs: &str, intel_mac: bool, backend: wgpu::Backend, name: &str) -> Option<String> {
-        if self != Self::Planned
-            || fs != "fs_solid_open"
-            || !intel_mac
-            || backend != wgpu::Backend::Metal
-            || !matches!(name.strip_prefix("AMD ").unwrap_or(name), "Radeon Pro 455" | "Radeon Pro 560" | "Radeon Pro 580")
-        {
-            return None;
-        }
-
-        // Omit both the test in solid_shaded and the colours in analysis. Leave the
-        // mode 8 branch itself in place so unmeasured faces still get body shading.
-        let mut shader = String::with_capacity(SHADER.len() + pbr::SOURCE.len() + 1);
-        let mut rest = SHADER;
-        for _ in 0..2 {
-            let Some((before, after)) = rest.split_once("// BEGIN THICKNESS").and_then(|(before, block)| {
-                let (_, after) = block.split_once("// END THICKNESS")?;
-                Some((before, after))
-            }) else {
-                log::error!("Missing thickness markers in viewport shader, using the regular section pass");
-                return None;
-            };
-            shader.push_str(before);
-            rest = after;
-        }
-        shader.push_str(rest);
-        shader.push('\n');
-        shader.push_str(pbr::SOURCE);
-        Some(shader)
+    /// Whether the section trial ([`section_trial`]) draws these bodies with the pass that has no
+    /// Thickness code. Planned triangles never carry thickness values; built ones can, and keep
+    /// the regular pass for Thickness Analysis ([`Cut::rest_measured`]).
+    fn isolates_section(self) -> bool {
+        matches!(self, Self::Planned | Self::Built)
     }
+}
+
+/// Whether sections are drawn with the trial shaders: on an Intel Mac with an AMD card under
+/// Metal, where a section can reset the graphics card (#36939, #33869). The cause is not known.
+fn section_trial(adapter: &wgpu::AdapterInfo) -> bool {
+    amd_in_intel_mac(cfg!(all(target_os = "macos", target_arch = "x86_64")), adapter.backend, &adapter.name)
+}
+
+fn amd_in_intel_mac(intel_mac: bool, backend: wgpu::Backend, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    intel_mac && backend == wgpu::Backend::Metal && ["amd", "radeon", "firepro"].iter().any(|maker| name.contains(maker))
+}
+
+/// The viewport's shaders for `backend`, with the section trial's loops if it is on.
+fn viewport_source(backend: wgpu::Backend, trial: bool) -> std::borrow::Cow<'static, str> {
+    let viewport = gl_shader::viewport_shader(backend);
+    if !trial {
+        return viewport;
+    }
+    section_while_loops(&viewport).map_or(viewport, Into::into)
+}
+
+/// `viewport` with the two loops over the section planes (`clipped`, `kept_span`) as `while`
+/// loops: older AMD cards in Macs froze on `for` loops in the tessellation shader (#10108).
+fn section_while_loops(viewport: &str) -> Option<String> {
+    const FOR: &str = "for (var k = 0u; k < 6u; k++) {";
+    // Counted up before the body, which can `continue`.
+    const WHILE: &str = "var next = 0u; while (next < 6u) { let k = next; next += 1u;";
+    if viewport.matches(FOR).count() != 2 {
+        log::error!("The section loops in the viewport shader are not the two expected, using them as they are");
+        return None;
+    }
+    Some(viewport.replace(FOR, WHILE))
+}
+
+/// `viewport` without the Thickness code: both the test in `solid_shaded` and the colours in
+/// `analysis`. The mode 8 branch itself stays, so unmeasured faces still get body shading.
+fn without_thickness(viewport: &str) -> Option<String> {
+    let mut shader = String::with_capacity(viewport.len() + pbr::SOURCE.len() + 1);
+    let mut rest = viewport;
+    for _ in 0..2 {
+        let Some((before, after)) = rest.split_once("// BEGIN THICKNESS").and_then(|(before, block)| {
+            let (_, after) = block.split_once("// END THICKNESS")?;
+            Some((before, after))
+        }) else {
+            log::error!("Missing thickness markers in viewport shader, using the regular section pass");
+            return None;
+        };
+        shader.push_str(before);
+        rest = after;
+    }
+    shader.push_str(rest);
+    shader.push('\n');
+    shader.push_str(pbr::SOURCE);
+    Some(shader)
 }
 
 /// A planned body's colours, one per vertex.
@@ -4530,8 +4561,13 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
+        Self::build(device, t, window, tess, section_trial(&device.adapter_info()))
+    }
+
+    /// [`Renderer::with_window_target`], with the section trial ([`section_trial`]) on or off.
+    fn build(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>, trial: bool) -> Self {
         let adapter = device.adapter_info();
-        let viewport = gl_shader::viewport_shader(adapter.backend);
+        let viewport = viewport_source(adapter.backend, trial);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
@@ -4835,16 +4871,21 @@ impl Renderer {
         let built = [Some(tri_layout())];
         let evaluated = [Some(planned_layout()), Some(color_layout())];
         let placed = [Some(shared_layout()), Some(instance_layout())];
+        // The section trial's fragment shaders, for the passes that leave out the Thickness code.
+        let isolated = trial.then(|| without_thickness(&viewport)).flatten().map(|code| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sc_section_isolated"),
+                source: wgpu::ShaderSource::Wgsl(code.into()),
+            })
+        });
         // `colour`: whether the pipeline writes colour (the cap's depth pass writes none).
-        let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
-            let section = source
-                .planned_section_shader(fs, cfg!(all(target_os = "macos", target_arch = "x86_64")), adapter.backend, &adapter.name)
-                .map(|code| {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("sc_section_planned"),
-                        source: wgpu::ShaderSource::Wgsl(code.into()),
-                    })
-                });
+        let solid_from = |fragments: &wgpu::ShaderModule,
+                          label: &str,
+                          fs: &str,
+                          cull: Option<wgpu::Face>,
+                          ds: Option<wgpu::DepthStencilState>,
+                          source: TriSource,
+                          colour: bool| {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
@@ -4865,7 +4906,7 @@ impl Renderer {
                 depth_stencil: ds,
                 multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
                 fragment: Some(wgpu::FragmentState {
-                    module: section.as_ref().unwrap_or(&module),
+                    module: fragments,
                     entry_point: Some(&fs),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: t.format,
@@ -4877,6 +4918,9 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             })
+        };
+        let solid_writes = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource, colour: bool| {
+            solid_from(&module, label, fs, cull, ds, source, colour)
         };
         let solid = |label: &str, fs: &str, cull: Option<wgpu::Face>, ds: Option<wgpu::DepthStencilState>, source: TriSource| {
             solid_writes(label, fs, cull, ds, source, true)
@@ -4911,10 +4955,16 @@ impl Renderer {
         // `Cut::count`, `Cut::fill` and `Cut::rest`; `Cut::cap` has a fragment shader of its own.
         let marks = |source: TriSource| {
             cut_states.as_ref().map(|(count, fill, rest, _)| {
+                let isolated = isolated.as_ref().filter(|_| source.isolates_section());
+                let regular = |label: &str| solid(label, "fs_solid_open", None, rest.clone(), source);
                 (
                     solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false),
                     solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source),
-                    solid("sc_tris_rest", "fs_solid_open", None, rest.clone(), source),
+                    match isolated {
+                        Some(fragments) => solid_from(fragments, "sc_tris_rest", "fs_solid_open", None, rest.clone(), source, true),
+                        None => regular("sc_tris_rest"),
+                    },
+                    (isolated.is_some() && source == TriSource::Built).then(|| regular("sc_tris_rest_measured")),
                 )
             })
         };
@@ -4926,9 +4976,10 @@ impl Renderer {
                 .as_ref()
                 .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
         };
-        type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
-        let cut =
-            |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
+        type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, Option<wgpu::RenderPipeline>);
+        let cut = |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| {
+            marks.zip(cap).map(|((count, fill, rest, rest_measured), cap)| Cut { count, fill, cap, rest, rest_measured })
+        };
         let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
@@ -6494,7 +6545,12 @@ impl Renderer {
                 all(pass, |c| &c.count, true);
                 all(pass, |c| &c.fill, true);
                 all(pass, |c| &c.cap, true);
-                all(pass, |c| &c.rest, false);
+                // Mode 8: Thickness Analysis ([`analysis_uniform`]).
+                if cb.analysis[0] > 7.5 {
+                    all(pass, |c| c.rest_measured.as_ref().unwrap_or(&c.rest), false);
+                } else {
+                    all(pass, |c| &c.rest, false);
+                }
             }
             _ => {
                 // With no section shown nothing is cut away: the pipelines that can't discard.
@@ -8122,29 +8178,92 @@ mod tests {
     }
 
     #[test]
-    fn section_rest_only_isolates_plans_on_the_reported_macs() {
-        use super::TriSource::{Built, Instanced, InstancedFlat, Planned};
+    fn the_section_trial_is_for_amd_cards_in_intel_macs_under_metal() {
+        use super::{TriSource, amd_in_intel_mac};
         use wgpu::Backend::{Metal, Vulkan};
 
-        let open = "fs_solid_open";
-        for name in ["AMD Radeon Pro 455", "AMD Radeon Pro 560", "AMD Radeon Pro 580", "Radeon Pro 580"] {
-            assert!(Planned.planned_section_shader(open, true, Metal, name).is_some());
-            assert!(Planned.planned_section_shader(open, false, Metal, name).is_none());
-            assert!(Planned.planned_section_shader(open, true, Vulkan, name).is_none());
-            for source in [Built, Instanced, InstancedFlat] {
-                assert!(source.planned_section_shader(open, true, Metal, name).is_none());
-            }
-            for fs in ["fs_section_count", "fs_section_fill", "fs_solid_cut", "fs_solid", "fs_solid_whole", "fs_tri"] {
-                assert!(Planned.planned_section_shader(fs, true, Metal, name).is_none(), "{fs}");
+        for name in [
+            "AMD Radeon Pro 455",
+            "AMD Radeon Pro 560",
+            "AMD Radeon Pro 560X",
+            "AMD Radeon Pro 580X",
+            "AMD Radeon RX 6800 XT",
+            "AMD FirePro D500",
+            "Radeon Pro 580",
+        ] {
+            assert!(amd_in_intel_mac(true, Metal, name), "{name}");
+            assert!(!amd_in_intel_mac(false, Metal, name), "{name}");
+            assert!(!amd_in_intel_mac(true, Vulkan, name), "{name}");
+        }
+        for name in ["Apple M2", "Intel(R) Iris(TM) Plus Graphics", "NVIDIA GeForce GT 750M", ""] {
+            assert!(!amd_in_intel_mac(true, Metal, name), "{name}");
+        }
+        for (source, isolated) in
+            [(TriSource::Planned, true), (TriSource::Built, true), (TriSource::Instanced, false), (TriSource::InstancedFlat, false)]
+        {
+            assert_eq!(source.isolates_section(), isolated, "{source:?}");
+        }
+    }
+
+    /// Without the trial the shaders are the same bytes as ever. With it, the loops over the
+    /// section planes have no `continuing` block: what a `for` loop has and a `while` loop does not.
+    #[test]
+    fn the_section_trial_goes_over_the_planes_in_while_loops() {
+        fn continuing(block: &naga::Block) -> Vec<bool> {
+            block
+                .iter()
+                .flat_map(|s| match s {
+                    naga::Statement::Loop { body, continuing: after, .. } => {
+                        let mut out = vec![!after.is_empty()];
+                        out.extend(continuing(body));
+                        out
+                    }
+                    naga::Statement::Block(b) => continuing(b),
+                    naga::Statement::If { accept, reject, .. } => [continuing(accept), continuing(reject)].concat(),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+        let metal = wgpu::Backend::Metal;
+        assert_eq!(&*super::viewport_source(metal, false), super::SHADER);
+        for (trial, for_loop) in [(false, true), (true, false)] {
+            let source = super::viewport_source(metal, trial);
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
+            for name in ["clipped", "kept_span"] {
+                let (_, f) = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(name)).unwrap();
+                assert_eq!(continuing(&f.body), [for_loop], "{name}, trial: {trial}");
             }
         }
-        for name in ["AMD Radeon Pro 560X", "AMD Radeon Pro 580X", "AMD FirePro D500", "Apple M2", ""] {
-            assert!(Planned.planned_section_shader(open, true, Metal, name).is_none(), "{name}");
+    }
+
+    /// The trial's pipelines build on a device. Only built bodies keep a second pass, for
+    /// Thickness Analysis, and without the trial none do.
+    #[test]
+    fn the_section_trial_keeps_the_regular_pass_for_measured_bodies() {
+        use super::{Cut, GpuTarget, Renderer};
+        use crate::test_env::{policy, required, skip_unless_required};
+
+        let device = match crate::open_headless(policy()) {
+            Ok((_, device, _)) => device,
+            Err(e) if skip_unless_required(required(), &e) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false };
+        for trial in [false, true] {
+            let r = Renderer::build(&device, target, target, None, trial);
+            let measured = |cut: &Option<Cut>| cut.as_ref().map(|c| c.rest_measured.is_some());
+            assert_eq!(measured(&r.tri_cut), Some(trial));
+            for cut in [&r.tri_cut_planned, &r.tri_cut_instanced, &r.tri_cut_instanced_flat] {
+                assert_eq!(measured(cut), Some(false));
+            }
         }
     }
 
     /// The planned pass can omit Thickness only while the vertex shader leaves
-    /// TOut.hv at its zero initial value. Built triangles are the positive control.
+    /// TOut.hv at its zero initial value. Built triangles do supply it, which is why they keep
+    /// the regular pass for Thickness Analysis.
     #[test]
     fn section_rest_planned_vertices_do_not_supply_values() {
         use super::TriSource::{Built, Planned};
@@ -8179,7 +8298,6 @@ mod tests {
     /// passes in the 0.72.1 reset log (#36939) without opening a graphics device.
     #[test]
     fn section_rest_only_removes_thickness_from_the_call_graph() {
-        use super::TriSource::Planned;
         use wgpu::Backend::Metal;
 
         let validate = |source: &str| {
@@ -8190,7 +8308,7 @@ mod tests {
         };
         let open = "fs_solid_open";
         let regular = validate(&format!("{}\n{}", super::gl_shader::viewport_shader(Metal), crate::pbr::SOURCE));
-        let isolated = validate(&Planned.planned_section_shader(open, true, Metal, "AMD Radeon Pro 560").unwrap());
+        let isolated = validate(&super::without_thickness(&super::viewport_source(Metal, true)).unwrap());
         let calls = |(module, info): &(naga::Module, naga::valid::ModuleInfo), entry: &str| {
             let (pass, _) =
                 naga::back::pipeline_constants::process_overrides(module, info, Some((naga::ShaderStage::Fragment, entry)), &Default::default())
