@@ -1137,6 +1137,58 @@ fn a_crash_signal_is_reported_with_its_thread_and_its_walk_up_the_stack() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// The next start names the app's own frames of a native crash from the package's symbol index, when
+/// it is the build that crashed; else, and without a readable index, they stay numbers (#46727).
+#[test]
+fn a_native_crash_names_the_apps_own_functions_when_the_same_build_starts_next_46727() {
+    use crate::crash_symbols::tests::{INDEX, gzipped};
+    let exe = std::env::current_exe().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+    let walk = ["libsystem_kernel.dylib+0x1000".to_string(), format!("{exe}+0x1234"), format!("{exe}+0x2000 _mh_execute_header+0x2000")];
+    let report = |name: &str, build: Build, index: &[u8]| {
+        let d = fresh_dir(name);
+        let (_, ok) = run_child(&d, "signal");
+        assert!(!ok, "the child aborted");
+        let journal = dead_journals(&d).pop().unwrap();
+        fs::write(
+            native_paths_for(&journal).0,
+            json!({"signal": "SIGABRT", "number": 6, "code": "SIGABRT", "name": "abort", "frames": walk}).to_string(),
+        )
+        .unwrap();
+        let path = d.join("index.sym.gz");
+        fs::write(&path, index).unwrap();
+        INDEX.set(Some(path));
+        unclean_exit(&d, &build, &journal);
+        INDEX.set(None);
+        let (_, v) = only_report(&d);
+        assert_eq!(v["native"]["frames"], json!(walk), "what the handler wrote is kept");
+        let bt: Vec<String> = v["backtrace"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_owned()).collect();
+        let _ = fs::remove_dir_all(&d);
+        bt[bt.len() - walk.len()..].to_vec()
+    };
+    let index = gzipped(&format!(
+        "solidcraft-symbols 1\narch {}\nanchor 0x100001000\ntext 0x100003000\n0000000100001000 first\n0000000100002000 second\n",
+        std::env::consts::ARCH
+    ));
+    assert_eq!(report("named", build(), &index), [walk[0].clone(), format!("{exe}+0x1234 first"), format!("{exe}+0x2000 first")]);
+    assert_eq!(report("named-version", Build { version: "0.0.0-other", ..build() }, &index), walk);
+    assert_eq!(report("named-commit", Build { commit: "other", ..build() }, &index), walk);
+    assert_eq!(report("named-damaged", build(), &index[..index.len() / 2]), walk);
+    assert_eq!(report("named-not-an-index", build(), b"not gzip"), walk);
+}
+
+/// A run is this build only when its journal says so in version, commit and architecture.
+#[test]
+fn a_run_of_another_build_or_architecture_is_not_this_build() {
+    let b = build();
+    let header = json!({"version": b.version, "commit": b.commit, "arch": std::env::consts::ARCH});
+    assert!(same_build(&header, &b));
+    for (key, other) in [("version", json!("0.0.0-other")), ("commit", json!("other")), ("arch", json!("other")), ("arch", Value::Null)] {
+        let mut header = header.clone();
+        header[key] = other;
+        assert!(!same_build(&header, &b), "{header}");
+    }
+}
+
 /// A lost graphics device leaves a report the next start offers (#4172): with the run's renderer
 /// and which run it was, and not an unclean exit as well. The same loss again is counted.
 #[test]
