@@ -1,14 +1,15 @@
 //! Another kernel's body read from the neutral model.
 //!
-//! The body read is the one given or it is refused: what scx would leave out, turn over or guess at
-//! is an error with its name, since the interface has no other way yet to say so.
+//! The body read is the one given or it is refused: what scx would turn over, guess at or leave out of
+//! the shape is an error with its name. A face or an edge that scx reads only from its net has its shape
+//! but not what it was made as, and is named in [`HandedOver::not_kept`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use scx_brep::{Document, Entity};
-use scx_cadir::{Gaps, Kind, key};
-use solidcraft_kernel_api::neutral::BodyKind;
-use solidcraft_kernel_api::{BackendError, HandedOver, NeutralBody};
+use scx_cadir::{Gaps, Kind, LeftOut, NotKept as LeftOutOf, WhyLeftOut, key};
+use solidcraft_kernel_api::neutral::{BodyKind, CurveCarrier, EdgeCarrier, Model, SurfaceCarrier};
+use solidcraft_kernel_api::{BackendError, DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -50,19 +51,147 @@ pub(crate) fn from_neutral(given: &NeutralBody) -> Result<HandedOver<ScxBody>, B
     let keys = read.key_map();
     let held = ScxBody::hold(read.body);
     let ids = held.ids();
-    let places: HashMap<&str, usize> = model.faces.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
-    let faces = pairs(&given.faces, &places, |i| {
+    let became_faces = |i| {
         let read = keys.id_of(key::key(Kind::Face, i)).iter();
-        read.filter_map(|e| if let Entity::Face(f) = e { Some(ids.face(*f)) } else { None }).collect()
-    })?;
-    let places: HashMap<&str, usize> = model.edges.iter().enumerate().map(|(i, e)| (e.id.as_str(), i)).collect();
-    let edges = pairs(&given.edges, &places, |i| {
+        read.filter_map(|e| if let Entity::Face(f) = e { Some(ids.face(*f)) } else { None }).collect::<Result<Vec<_>, _>>()
+    };
+    let became_edges = |i| {
         let read = keys.id_of(key::key(Kind::Edge, i)).iter();
-        read.filter_map(|e| if let Entity::Edge(e) = e { Some(ids.edge(*e)) } else { None }).collect()
+        read.filter_map(|e| if let Entity::Edge(e) = e { Some(ids.edge(*e)) } else { None }).collect::<Result<Vec<_>, _>>()
+    };
+    let face_places: HashMap<&str, usize> = model.faces.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
+    let edge_places: HashMap<&str, usize> = model.edges.iter().enumerate().map(|(i, e)| (e.id.as_str(), i)).collect();
+    let faces = pairs(&given.faces, &face_places, became_faces)?;
+    let edges = pairs(&given.edges, &edge_places, became_edges)?;
+    let not_kept = not_kept(given, &region.left_out, |lost| {
+        let place = |places: &HashMap<&str, usize>| places.get(lost.id.as_str()).copied();
+        Ok(match lost.kind {
+            Kind::Face => place(&face_places).map_or(Ok(Vec::new()), became_faces)?.into_iter().map(Item::MadeFace).collect(),
+            _ => place(&edge_places).map_or(Ok(Vec::new()), became_edges)?.into_iter().map(Item::MadeEdge).collect(),
+        })
     })?;
     let (made_faces, made_edges) = (unnamed(ids.faces.len(), &faces), unnamed(ids.edges.len(), &edges));
-    // scx builds each form of the model as itself, or refuses the body.
-    Ok(HandedOver { body: held, faces, edges, made_faces, made_edges, not_kept: Vec::new() })
+    Ok(HandedOver { body: held, faces, edges, made_faces, made_edges, not_kept })
+}
+
+/// The faces and edges scx read only from their nets (`left_out`), by the giver's ids; one the giver
+/// named no original for by `made`, its ids in the body read. What the giver itself says it couldn't
+/// write is not said again.
+fn not_kept(
+    given: &NeutralBody,
+    left_out: &[LeftOut],
+    made: impl Fn(&LeftOut) -> Result<Vec<Item>, BackendError>,
+) -> Result<Vec<NotKept>, BackendError> {
+    if left_out.is_empty() {
+        return Ok(Vec::new());
+    }
+    let faces: HashMap<&str, u64> = given.faces.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+    let edges: HashMap<&str, u64> = given.edges.iter().map(|(id, name)| (name.as_str(), *id)).collect();
+    let forms = Forms::of(&given.model);
+    let said: HashSet<(Item, DefinitionKind)> = given.not_kept.iter().map(|lost| (lost.item, lost.kind)).collect();
+    let mut all = Vec::with_capacity(left_out.len());
+    for lost in left_out {
+        let own = match lost.kind {
+            Kind::Face => faces.get(lost.id.as_str()).map(|id| Item::Face(*id)),
+            _ => edges.get(lost.id.as_str()).map(|id| Item::Edge(*id)),
+        };
+        let items = match own {
+            Some(item) => vec![item],
+            None => made(lost)?,
+        };
+        let kind = forms.kind(lost);
+        all.extend(items.into_iter().filter(|item| !said.contains(&(*item, kind))).map(|item| NotKept { item, kind, reason: reason(lost) }));
+    }
+    Ok(all)
+}
+
+/// The model's curves and what lies on them, by id: what an edge, or the curve a face is swept from,
+/// was before scx took its net.
+struct Forms<'m> {
+    curves: HashMap<&'m str, &'m CurveCarrier>,
+    surfaces: HashMap<&'m str, &'m SurfaceCarrier>,
+    /// The surface each face is on.
+    faces: HashMap<&'m str, &'m str>,
+    /// The curve each edge is on.
+    edges: HashMap<&'m str, &'m str>,
+}
+
+impl<'m> Forms<'m> {
+    fn of(model: &'m Model) -> Forms<'m> {
+        let curve = |e: &'m EdgeCarrier| match e {
+            EdgeCarrier::Curve(id) | EdgeCarrier::Bounded { curve: id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        Forms {
+            curves: model.curves.iter().map(|c| (c.id.as_str(), &c.carrier)).collect(),
+            surfaces: model.surfaces.iter().map(|s| (s.id.as_str(), &s.carrier)).collect(),
+            faces: model.faces.iter().map(|f| (f.id.as_str(), f.surface.as_str())).collect(),
+            edges: model.edges.iter().filter_map(|e| Some((e.id.as_str(), curve(&e.carrier)?))).collect(),
+        }
+    }
+
+    /// What the face or edge `lost` was.
+    fn kind(&self, lost: &LeftOut) -> DefinitionKind {
+        match lost.of {
+            LeftOutOf::Blend => DefinitionKind::Blend,
+            LeftOutOf::Offset => DefinitionKind::Offset,
+            LeftOutOf::ScrewWall => DefinitionKind::ScrewWall,
+            LeftOutOf::BallPatch => DefinitionKind::BallPatch,
+            LeftOutOf::SurfaceForm => DefinitionKind::Form,
+            LeftOutOf::CurveForm => {
+                let id = if lost.kind == Kind::Face { self.swept_from(&lost.id) } else { self.edges.get(lost.id.as_str()).copied() };
+                if id.is_some_and(|id| self.is_straight(id)) { DefinitionKind::Line } else { DefinitionKind::Conic }
+            }
+            // `Other`, and any kind scx adds later: `reason` names it.
+            _ => DefinitionKind::Construction,
+        }
+    }
+
+    /// The curve the surface of `face` is swept from.
+    fn swept_from(&self, face: &str) -> Option<&'m str> {
+        let mut id = self.faces.get(face).copied()?;
+        // No surface is placed more often than there are surfaces, unless the placements go round.
+        for _ in 0..=self.surfaces.len() {
+            match *self.surfaces.get(id)? {
+                SurfaceCarrier::Placed { basis, .. } => id = basis,
+                SurfaceCarrier::Extrusion { profile, .. } | SurfaceCarrier::Revolution { profile, .. } => return Some(profile),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether the curve `id`, placed or given by its net, is a straight line.
+    fn is_straight(&self, mut id: &'m str) -> bool {
+        for _ in 0..=self.curves.len() {
+            match self.curves.get(id).copied() {
+                Some(CurveCarrier::Placed { basis, .. }) => id = basis,
+                Some(CurveCarrier::Form(form)) => id = &form.exact,
+                Some(CurveCarrier::Line { .. }) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+/// Why scx read `lost` only from its net.
+fn reason(lost: &LeftOut) -> NotKeptReason {
+    let why = match lost.why {
+        WhyLeftOut::NotRead => "scx reads only its net".to_owned(),
+        WhyLeftOut::Unusable => "its definition can't be used as it is written, so scx read only its net".to_owned(),
+        WhyLeftOut::NotShown { bound: Some(off), limit } => {
+            format!("its net may be {off:.1e} mm from its definition, where {limit:.1e} mm is allowed, so scx read only the net")
+        }
+        WhyLeftOut::NotShown { bound: None, limit } => {
+            format!("its net isn't shown to be within {limit:.1e} mm of its definition, so scx read only the net")
+        }
+        other => format!("scx read only its net ({other:?})"),
+    };
+    NotKeptReason::Other(match lost.of {
+        LeftOutOf::Other(name) => format!("{why} (the model calls it {name})"),
+        _ => why,
+    })
 }
 
 /// The one item of `items`.

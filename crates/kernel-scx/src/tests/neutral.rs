@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use solidcraft_kernel_api::neutral::definition::{Against, BallPatch, Claim, ClaimBasis, CurveForm, Defined, Offset};
+use solidcraft_kernel_api::neutral::{Curve, CurveCarrier, NurbsCurve, NurbsSurface, SurfaceDefinition};
 use solidcraft_kernel_api::{DefinitionKind, HeldTopology, Item, NotKept, NotKeptReason};
 
 use super::*;
@@ -111,7 +113,107 @@ fn a_wall_that_crosses_only_as_a_net_is_named() {
     }
 }
 
-/// What scx would change or leave out is refused with its reason; an open shell is read as a sheet
+/// The box with its far side in x, the plane x = 11, given as a net from corner to corner that is
+/// `definition`, and the giver's id of that face.
+fn box_with_a_side_defined_as(definition: impl FnOnce(&Model) -> SurfaceDefinition) -> (NeutralBody, u64) {
+    let mut given = made(BOX).to_neutral().unwrap().unwrap();
+    let definition = definition(&given.model);
+    let m = &mut given.model;
+    let at =
+        m.surfaces.iter().position(|s| matches!(s.carrier, SurfaceCarrier::Plane { frame } if frame.axis[0].abs() > 0.5 && frame.origin[0] > 10.5));
+    let side = &mut m.surfaces[at.unwrap()];
+    let SurfaceCarrier::Plane { frame } = side.carrier else { panic!("a plane") };
+    // The net's normal is the plane's: y then z where that is +x, else z then y.
+    let point = |u: f64, v: f64| if frame.axis[0] > 0.0 { [11.0, 2.0 + 20.0 * u, 3.0 + 30.0 * v] } else { [11.0, 2.0 + 20.0 * v, 3.0 + 30.0 * u] };
+    let net = NurbsSurface {
+        u_degree: 1,
+        v_degree: 1,
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [0.0, 1.0].map(|u| [0.0, 1.0].map(|v| point(u, v)).to_vec()).to_vec(),
+        weights: None,
+        u_periodic: false,
+        v_periodic: false,
+    };
+    let claim = Claim { bound: None, basis: ClaimBasis::Estimated, against: Against::Definition, aim: None };
+    side.carrier = SurfaceCarrier::Defined(Box::new(Defined { net, weighted: false, definition, source: None, placement: None, map: None, claim }));
+    let surface = side.id.clone();
+    let face = m.faces.iter().find(|f| f.surface == surface).unwrap().id.clone();
+    // A coedge's own curve there ran in the plane's parameters.
+    let loops: BTreeSet<&str> = m.loops.iter().filter(|l| l.face == face).map(|l| l.id.as_str()).collect();
+    m.coedges.iter_mut().filter(|c| loops.contains(c.owner_loop.as_str())).for_each(|c| c.pcurve = None);
+    let id = given.faces.iter().find(|f| f.1 == face).unwrap().0;
+    (given, id)
+}
+
+/// A face given by its definition is read from its net: the body is the box it was, and the face is
+/// named with what it was made as and why scx didn't keep that. By the giver's id where it has one,
+/// else by the id in the body read; and not at all where the giver has said it itself.
+#[test]
+fn a_face_read_only_from_its_net_is_named_with_what_it_was() {
+    let moved_from_the_other_side = |m: &Model| {
+        let other =
+            m.surfaces.iter().find(|s| matches!(s.carrier, SurfaceCarrier::Plane { frame } if frame.axis[0].abs() > 0.5 && frame.origin[0] < 1.5));
+        let other = other.unwrap();
+        let SurfaceCarrier::Plane { frame } = other.carrier else { panic!("a plane") };
+        SurfaceDefinition::Offset(Offset { base: other.id.clone(), distance: 10.0 * frame.axis[0] })
+    };
+    // No flat net is a piece of a ball.
+    let a_ball = |_: &Model| SurfaceDefinition::BallPatch(BallPatch { centre: [0.0; 3], radius: 4.0 });
+    for ((given, side), kind, says) in [
+        (box_with_a_side_defined_as(moved_from_the_other_side), DefinitionKind::Offset, "only its net"),
+        (box_with_a_side_defined_as(a_ball), DefinitionKind::BallPatch, "isn't shown"),
+    ] {
+        let back = read(&given).unwrap();
+        assert_eq!((back.faces.len(), back.edges.len()), (6, 12), "{kind:?}");
+        assert!(back.made_faces.is_empty() && back.made_edges.is_empty(), "{kind:?}: {back:?}");
+        let whole = made(BOX);
+        for (was, is) in corners(&*whole).into_iter().zip(corners(&*back.body)) {
+            near("a corner read", is, was);
+        }
+        let [NotKept { item, kind: lost, reason: NotKeptReason::Other(why) }] = back.not_kept.as_slice() else { panic!("{:?}", back.not_kept) };
+        assert_eq!((*item, *lost), (Item::Face(side), kind));
+        assert!(why.contains(says), "{why}");
+
+        let mut unnamed = given.clone();
+        unnamed.faces.retain(|f| f.0 != side);
+        let back = read(&unnamed).unwrap();
+        let [now] = back.made_faces.as_slice() else { panic!("{:?}", back.made_faces) };
+        assert_eq!(back.not_kept.iter().map(|lost| (lost.item, lost.kind)).collect::<Vec<_>>(), [(Item::MadeFace(*now), kind)]);
+
+        let mut said = given;
+        said.not_kept.push(NotKept { item: Item::Face(side), kind, reason: NotKeptReason::NotCarried });
+        assert_eq!(read(&said).unwrap().not_kept, [], "{kind:?}");
+    }
+}
+
+/// An edge given as the net of a line is that net, and is named as the line it was.
+#[test]
+fn an_edge_read_only_from_its_net_is_named_with_what_it_was() {
+    let mut given = made(BOX).to_neutral().unwrap().unwrap();
+    let m = &mut given.model;
+    let edge = m.edges[0].id.clone();
+    let end = |name: &str| m.vertices.iter().find(|v| v.id == name).unwrap().point;
+    let net = NurbsCurve {
+        degree: 1,
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![end(&m.edges[0].start), end(&m.edges[0].end)],
+        weights: None,
+        periodic: false,
+    };
+    let (EdgeCarrier::Curve(line) | EdgeCarrier::Bounded { curve: line, .. }) = m.edges[0].carrier.clone() else { panic!("{:?}", m.edges[0]) };
+    m.curves
+        .push(Curve { id: "its net".into(), carrier: CurveCarrier::Form(Box::new(CurveForm { exact: line, net, weighted: false, within: None })) });
+    m.edges[0].carrier = EdgeCarrier::Curve("its net".into());
+    // The coedges' own curves ran in the line's parameter.
+    m.coedges.iter_mut().filter(|c| c.edge == edge).for_each(|c| c.pcurve = None);
+    let id = given.edges.iter().find(|e| e.1 == edge).unwrap().0;
+    let back = read(&given).unwrap();
+    assert_eq!((back.faces.len(), back.edges.len()), (6, 12));
+    assert_eq!(back.not_kept.iter().map(|lost| (lost.item, lost.kind)).collect::<Vec<_>>(), [(Item::Edge(id), DefinitionKind::Line)]);
+}
+
+/// What scx would change or leave out of the shape is refused with its reason; an open shell is read as a sheet
 /// only where a sheet is given.
 #[test]
 fn a_body_that_would_not_be_read_as_given_is_refused() {
