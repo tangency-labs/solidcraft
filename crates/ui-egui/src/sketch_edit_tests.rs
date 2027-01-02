@@ -882,7 +882,8 @@ fn extrude_from_an_open_used_sketch_waits_for_a_model_that_takes_long() {
     h.call("ui.view", json!({"view": "top"}));
     h.settle();
     crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::from_millis(400));
-    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    // (started itself, as a step of the harness draws frames after it, in which a late Extrude opens too)
+    h.app.start("solid.extrude");
     crate::sketch_view::REFRESH_TAKES_LONGER.set(std::time::Duration::ZERO);
     assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Extrude { .. })), "Extrude is open");
     h.settle();
