@@ -551,6 +551,62 @@ fn a_tail_item_with_a_slash_of_its_own_stays_whole_w550() {
     assert_eq!(s.tail_items("1350 / see note//WPS 12/3 /PA/"), ["1350", "see note", "WPS 12/3", "PA"]);
 }
 
+/// W220: the tail writes `WPS` before a procedure's name once: not where the name starts with that word itself, or with the
+/// `pWPS` of a preliminary procedure, in capitals or not. Another word that only starts so is a name like any other.
+#[test]
+fn a_procedure_with_wps_in_its_name_is_named_once_in_the_tail_w220() {
+    for (name, shown) in [
+        ("017", "WPS 017"),
+        ("WPS-017", "WPS-017"),
+        (" WPS 12/3 ", "WPS 12/3"),
+        ("wps017", "wps017"),
+        ("pWPS-017", "pWPS-017"),
+        ("PWPS 4", "PWPS 4"),
+        ("WPS", "WPS"),
+        ("WPSX-3", "WPS WPSX-3"),
+        ("Shop WPS 7", "WPS Shop WPS 7"),
+    ] {
+        let s = crate::weld::WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            process: Some("135".into()),
+            wps: Some(name.into()),
+            tail_text: Some("grind".into()),
+            ..Default::default()
+        };
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("135/{shown}/grind"), "{name}");
+        assert_eq!(s.tail_items(&tail), ["135", shown, "grind"], "{name}");
+        // A weld saved before this has the name after a second `WPS` in its symbol: one item too.
+        let saved = format!("WPS {}", name.trim());
+        assert_eq!(s.tail_items(&format!("135/{saved}/grind")), ["135", &saved, "grind"], "{name}");
+    }
+    // a filler named as the procedure starts keeps its own item, also in a symbol saved before this
+    for (wps, saved) in [("WPS/WPS", "WPS WPS/WPS"), ("WPS/017", "WPS WPS/017"), ("WPS", "WPS WPS")] {
+        let s = crate::weld::WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            process: Some("135".into()),
+            filler: Some("WPS".into()),
+            wps: Some(wps.into()),
+            tail_text: Some("grind".into()),
+            ..Default::default()
+        };
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("135/WPS/{wps}/grind"));
+        assert_eq!(s.tail_items(&tail), ["135", "WPS", wps, "grind"]);
+        assert_eq!(s.tail_items(&format!("135/WPS/{saved}/grind")), ["135", "WPS", saved, "grind"]);
+    }
+    let unnamed = crate::weld::WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 3.0)].into(),
+        process: Some("135".into()),
+        wps: Some("  ".into()),
+        ..Default::default()
+    };
+    assert_eq!(unnamed.symbol().unwrap().tail.as_deref(), Some("135"));
+}
+
 /// W207: a weld nut's symbol has the resistance spot's sign without a size, and names the nut after the process; its
 /// thread's own `/` does not part it. A stud keeps its sign and size and is named by its name alone. The lists name both by
 /// their size, and what is told of a nut does not call it a stud.

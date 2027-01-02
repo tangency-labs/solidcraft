@@ -1251,7 +1251,7 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold()) {
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !crate::fonts::marks_bold(&f)) {
                     face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {
@@ -1650,6 +1650,21 @@ fn map_geom_in_frame(mut geom: Vec<LinkGeom>, out_frame: Option<Rigid2>) -> Resu
         }
     }
     Ok(geom)
+}
+
+/// The width and height of a text's outlines: along the direction at `angle` (radians) and square
+/// to it. `None` for no outlines, and for a curve that no letter is made of.
+pub fn text_size(geom: &[LinkGeom], angle: f64) -> Option<Vec2> {
+    let segs = geom.iter().map(|g| match g {
+        LinkGeom::Line(a, b) => Some(Seg2::Line { a: *a, b: *b }),
+        LinkGeom::Conic { a, apex, b, rho } => Some(Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) }),
+        LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None } => {
+            let [p0, p1, p2, p3] = <[Vec2; 4]>::try_from(pts.as_slice()).ok()?;
+            Some(Seg2::Cubic { p0, p1, p2, p3 })
+        }
+        _ => None,
+    });
+    cad_geom::sketch::segs_size(&segs.collect::<Option<Vec<_>>>()?, angle)
 }
 
 impl Sketch {

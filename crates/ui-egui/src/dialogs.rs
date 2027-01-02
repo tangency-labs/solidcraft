@@ -866,6 +866,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Trim/Extend of frame members (`dialogs_frame`).
             FrameTrim(crate::dialogs_frame::Trim),
             Gusset(crate::dialogs_gusset::Gusset),
+            /// Joint Plate (`dialogs_joint_plate`).
+            JointPlate(Box<crate::dialogs_joint_plate::JointPlate>),
             FramePlate(crate::dialogs_frame_plate::Plate),
             /// Capture Position (`dialogs_capture`).
             CapturePosition(crate::dialogs_capture::CapturePosition),
@@ -1127,6 +1129,8 @@ pub struct Dialog {
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
     value_focus: Option<egui::Id>,
+    /// The form's value field last in use, there or in its box in the view.
+    value_in_use: Option<egui::Id>,
     /// Whether any widget held keyboard focus at the end of the previous frame.
     pub(crate) had_keyboard_focus: bool,
     /// A viewport press or click returns the keyboard after selection and canvas updates.
@@ -1269,6 +1273,10 @@ pub struct Dialog {
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
+    /// The sketch of the last Invert Profiles and its profiles picked before and after: inverting
+    /// again while they are still picked gives the first ones back. Its own sketch, since a pick
+    /// in another one moves `profile_invert_sketch` there.
+    profile_inverted: Option<(u64, [Vec<usize>; 2])>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
@@ -1754,6 +1762,7 @@ impl Dialog {
             default_material: Default::default(),
             focus: true,
             value_focus: None,
+            value_in_use: None,
             had_keyboard_focus: false,
             restore_value_focus: false,
             picks_idle: false,
@@ -1815,6 +1824,7 @@ impl Dialog {
             started_from_sketch: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
+            profile_inverted: None,
             auto: None,
             reverse: false,
             auto_targets: AutoTargets::default(),
@@ -2118,10 +2128,7 @@ impl Dialog {
                 Kind::PathPlane { t: "0.5".into(), distance: String::new(), sketch: None, chain: false, lie_along: false },
                 vec![SelInput::new("Path", CURVES | EDGES, false)],
             ),
-            "solid.split_body" => Dialog::new(
-                Kind::Split { sheet: 0, trim: false },
-                vec![SelInput::new("Body to split", BODIES, false), split_trim::plane_input(false)],
-            ),
+            "solid.split_body" => Dialog::new(Kind::Split { sheet: 0, trim: false }, vec![split_trim::body_input(), split_trim::plane_input(false)]),
             "solid.thread" => Dialog::new(
                 Kind::Thread {
                     designation: String::new(),
@@ -2351,6 +2358,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_living_hinge::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
                     .or_else(|| crate::dialogs_gusset::start(app, id))
+                    .or_else(|| crate::dialogs_joint_plate::start(app, id))
                     .or_else(|| crate::dialogs_frame_plate::start(app, id))
                     .or_else(|| crate::dialogs_appearance::start(app, id))
                     .or_else(|| crate::dialogs_motion::start(app, id))
@@ -2518,6 +2526,15 @@ impl Dialog {
                 }
                 continue;
             }
+            // A Joint Plate finds its joints from a member's face: a selected face is its Face, not
+            // a member body.
+            if matches!(d.kind, Kind::JointPlate(_))
+                && matches!(sel, Sel::Face { .. })
+                && let Some(inp) = d.inputs.iter_mut().find(|i| i.items.is_empty() && fits(i.accept, sel))
+            {
+                inp.items.push(sel.clone());
+                continue;
+            }
             // Parting Draft: a selected planar face is the parting plane (and its body the body),
             // whether or not the design has other bodies.
             if let (Kind::PartingDraft { .. }, Sel::Face { body, index, .. }) = (&d.kind, sel)
@@ -2529,6 +2546,17 @@ impl Dialog {
                 }
                 if let Some(target) = d.inputs.get_mut(1).filter(|target| target.items.is_empty()) {
                     target.items.push(Sel::Body { name: body.to_string() });
+                }
+                continue;
+            }
+            // A face of a solid is one of the faces Thicken thickens (#15322); a surface's stands
+            // for the whole surface.
+            if let (Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. }), Sel::Face { body, .. }) = (&d.kind, sel)
+                && crate::open_meshing::session_world(s).body(body).is_some_and(|b| !b.is_surface())
+                && let Some(inp) = d.inputs.iter_mut().find(|i| i.label == crate::dialogs_surface::THICKEN_FACES)
+            {
+                if !inp.items.iter().any(|x| selection::same_item(x, sel)) {
+                    inp.items.push(sel.clone());
                 }
                 continue;
             }
@@ -2633,6 +2661,7 @@ impl Dialog {
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (!i.is_axis() || axis_input_takes(s, i, sel))
                     && takes_as_plane_or_cylinder(s, i, sel)
+                    && construct_axis_takes(s, &d.kind, sel)
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -2992,7 +3021,8 @@ impl Dialog {
             | Kind::FrameTrim(_)
             | Kind::Gusset(_)
             | Kind::WeldPart(_)
-            | Kind::TabSlot(_) => return true,
+            | Kind::TabSlot(_)
+            | Kind::JointPlate(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
@@ -3655,7 +3685,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && inp.accept != crate::dialogs_move::PLACEMENT_POINTS
+            && !crate::dialogs_move::placement_input(inp.accept)
             && !crate::dialogs_move::coordinates::pick_active(self)
             && !crate::dialogs_weld::takes_points(self)
         {
@@ -3707,7 +3737,7 @@ impl Dialog {
             snap.and_then(|f| f.planar(body, face))
                 .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
         })?;
-        if inp.rejects(&sel) {
+        if inp.rejects(&sel) || !construct_axis_takes(s, &self.kind, &sel) {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
@@ -4374,8 +4404,9 @@ impl Dialog {
 
     /// The add key can open a list on inputs where a plain click replaces a single pick.
     pub(crate) fn prepare_add_pick(&mut self, s: &Session, sel: &Sel) {
+        let adds_body = split_trim::adds_body(self, sel);
         if let Some(input) = self.inputs.get_mut(self.active)
-            && split_trim::adds_plane(&self.kind, input, sel)
+            && (adds_body || split_trim::adds_plane(&self.kind, input, sel))
         {
             input.multi = true;
         }
@@ -4451,6 +4482,7 @@ impl Dialog {
         if sels.is_empty() {
             return;
         }
+        split_trim::prepare_body_box(self, &sels, add);
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
                 self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
@@ -5150,17 +5182,14 @@ fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
         .or_else(|| s.doc.features.iter().rev().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id))
 }
 
-/// Swap picked and unpicked drawn profiles of one sketch, including when no profile is picked.
-/// Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// Swap picked and unpicked areas of one sketch. An area inside another counts by itself (a hole's
+/// circle in a plate). With none picked, it takes what was drawn, its holes left open. A second
+/// swap gives the first selection back, whatever it was (#45188). Other input items (for example picked faces) are preserved. The sketch's existing hole and
 /// projection rules are shared with the Browser's "pick sketch" action (#18704).
 fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
     let state = crate::open_meshing::session_world(s);
     let Some(solved) = state.sketch(sketch) else { return false };
-    let candidates = drawn_profiles(solved);
-    if candidates.is_empty() {
-        return false;
-    }
     let Some(input) = d.inputs.first_mut() else { return false };
     let selected: Vec<usize> = input
         .items
@@ -5170,8 +5199,26 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
             _ => None,
         })
         .collect();
+    let sorted = |mut picked: Vec<usize>| {
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+    };
+    let selected = sorted(selected);
+    let again = d.profile_inverted.take().filter(|(of, [_, after])| *of == sketch && *after == selected);
+    let swapped = match again {
+        Some((_, [before, _])) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
+        None => {
+            let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
+            if candidates.is_empty() {
+                return false;
+            }
+            sorted(candidates.into_iter().filter(|index| !selected.contains(index)).collect())
+        }
+    };
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
-    input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
+    input.items.extend(swapped.iter().map(|&index| Sel::Profile { sketch, index }));
+    d.profile_inverted = Some((sketch, [selected, swapped]));
     d.profile_invert_sketch = Some(sketch);
     d.profile_selection_changed = true;
     d.active = 0;
@@ -5244,12 +5291,26 @@ fn drawn_profiles(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
         return outermost_profiles(&ss.profiles).collect();
     }
     let outermost: Vec<&solidcraft_engine::sketch::Profile> = outermost_profiles(&drawn).filter_map(|i| drawn.get(i)).collect();
+    profiles_within(ss, &outermost)
+}
+
+/// As [`drawn_profiles`], with the areas that lie inside others too (a circle in a square).
+fn drawn_areas(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    let drawn = solidcraft_engine::sketch::find_drawn_profiles(&ss.sketch);
+    if drawn.is_empty() {
+        return (0..ss.profiles.len()).collect();
+    }
+    profiles_within(ss, &drawn.iter().collect::<Vec<_>>())
+}
+
+/// The profiles of `ss` that lie in one of `drawn`.
+fn profiles_within(ss: &solidcraft_engine::doc::SolvedSketch, drawn: &[&solidcraft_engine::sketch::Profile]) -> Vec<usize> {
     ss.profiles
         .iter()
         .enumerate()
         .filter(|(_, p)| {
             let probe = p.region.interior_point();
-            outermost.iter().any(|d| d.contains(probe))
+            drawn.iter().any(|d| d.contains(probe))
         })
         .map(|(i, _)| i)
         .collect()
@@ -5743,6 +5804,8 @@ mod face_snap_tests {
         }
         let refused = put_path(&h.app, &[edge.clone(), line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
+        // The refusal names the pick that doesn't fit, as its chip does.
+        assert!(refused.contains("Sketch1 · curve l2 is a sketch curve among body edges"), "{refused}");
         // Only close to the edge: 0.2 mm beside it, or meeting it at its ends and middle and
         // bulging away in between. Either is meant as itself.
         h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
@@ -5754,6 +5817,34 @@ mod face_snap_tests {
             let refused = put_path(&h.app, &[edge.clone(), line(id)], &mut json!({})).unwrap_err();
             assert!(refused.contains("either the curves of a sketch"), "{id}: {refused}");
         }
+    }
+
+    /// A refused path names the pick of the fewer kind, or the odd body's edge (#39616).
+    #[test]
+    fn a_refused_path_names_the_odd_pick() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, y) in [("Box", 0), ("Other", 100)] {
+            h.app
+                .run("solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, y, 0], "body_name": name, "operation": "new"}))
+                .unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 60], [60, 60]]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 70], [60, 70]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(2);
+        let edge = |body: &str, index: usize, y: f64| Sel::Edge { body: body.into(), index, point: Vec3::new(60.0, y, 0.0) };
+        let line = |id: &str| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+        let refused = |picks: &[Sel]| put_path(&h.app, picks, &mut json!({})).unwrap_err();
+        // Two curves and one edge: the edge is the odd one.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0), line("l2")]);
+        assert!(e.contains("Box · edge 3 is a body edge among sketch curves"), "{e}");
+        // As many of each: the curve is named, in the order picked or not.
+        let e = refused(&[line("l1"), edge("Box", 3, 20.0)]);
+        assert!(e.contains("Sketch1 · curve l1 is a sketch curve among body edges"), "{e}");
+        // Edges of two bodies: the body with fewer of them, wherever it was picked.
+        let e = refused(&[edge("Other", 5, 120.0), edge("Box", 1, 20.0), edge("Box", 2, 20.0)]);
+        assert!(e.contains("must be of one body: Other · edge 5 is on another body"), "{e}");
     }
 
     /// An arc drawn on a round edge is still taken as that edge (#39616).
@@ -6166,6 +6257,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::RotateMember(_) => "ui.rotate_member_title",
         Kind::FrameTrim(_) => "TRIM/EXTEND",
         Kind::Gusset(_) => "ui.gusset_title",
+        Kind::JointPlate(_) => "ui.joint_plate_title",
         Kind::FramePlate(_) => "ui.mounting_plate_title",
         Kind::CapturePosition(_) => "ui.capture_position_title",
         Kind::Appearance(_) => "APPEARANCE",
@@ -7970,13 +8062,15 @@ fn missing_pick(error: &str) -> bool {
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199).
+/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199), or no
+/// part generator is installed (#45612).
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     already_linked(error)
         || command_disabled(app, d, error)
         || crate::dialogs_frame::refused_pick(error)
         || feature_pick_refusal(error)
         || crate::op_auto::no_shown_body(error)
+        || (matches!(d.kind, Kind::Generator(_)) && crate::dialogs_generator::none_installed(app, error))
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -8056,8 +8150,86 @@ fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
     }
 }
 
-pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
-    use crate::tool_form::{Accessory, Content, Field, render, render_region};
+/// The value field that gets the keyboard back after a pick or a click in the view: the one that
+/// had it, else the first. With the length of its text.
+fn value_field_in_use(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<(egui::Id, usize)> {
+    fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| fields.first()).copied()
+}
+
+/// The value field a message under the form leaves in view: the one that had the keyboard, else the
+/// one whose value is typed in its box in the view. While neither is, as when a click in the view
+/// took the keyboard, the last one that was, else the first.
+fn value_field_to_keep(ctx: &egui::Context, d: &mut Dialog, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+    let drawn = |id: Option<egui::Id>| id.filter(|id| fields.iter().any(|(field, _)| field == id));
+    let boxed = match crate::dialogs_move::value_editor(d, fields.len()) {
+        Some(at) => fields.get(at).map(|(id, _)| *id),
+        None => value_field_of_box(ctx, &d.kind, fields),
+    };
+    if let Some(id) = drawn(d.value_focus).or(boxed) {
+        d.value_in_use = Some(id);
+    }
+    drawn(d.value_in_use).or_else(|| fields.first().map(|(id, _)| *id))
+}
+
+/// The form's field for the value box in the view that has the keyboard, by its row's label
+/// ([`row_of_box`]): Distance 2 of an Extrude to two sides has a box of its own.
+fn value_field_of_box(ctx: &egui::Context, kind: &Kind, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+    let label = crate::canvas::typed_box(ctx)?;
+    let row = crate::scenario::rect_of(&format!("dialog:widget:{}", row_of_box(kind, &label)))?;
+    fields.iter().map(|(id, _)| *id).find(|id| ctx.read_response(*id).is_some_and(|field| row.contains(field.rect.center())))
+}
+
+/// The label of the form's row for the value a box in the view shows as `label`. Most have one label
+/// for both; these boxes have a shorter one.
+fn row_of_box<'a>(kind: &Kind, label: &'a str) -> &'a str {
+    use crate::sketch_modify_ui::Mod;
+    match (kind, label) {
+        (Kind::PatternCirc { .. } | Kind::SketchModify(Mod::PatternCirc { .. }), "Angle") => "Total angle",
+        (Kind::SketchModify(Mod::PatternRect { .. }), "Spacing") => "ui.spacing",
+        (Kind::Fillet { chamfer: true, ctype: 2, .. } | Kind::SketchModify(Mod::Corner { chamfer: true, ctype: 1 | 2, .. }), "Distance") => {
+            "Distance 1"
+        }
+        (Kind::Scale { .. }, "Scale") => "Scale factor",
+        (Kind::Dogbone(_), "Diameter") => solidcraft_ui_text::tr_by_id("ui.dogbone.diameter"),
+        _ => label,
+    }
+}
+
+fn refusal_shown_id() -> egui::Id {
+    egui::Id::unique("sc_dialog_refusal_shown")
+}
+
+/// What helps with the refusal `error` where it sits by a field of the form, and how the form
+/// scrolls to it. An unknown name's is by its editor; Edit Joint says what to pick again beside its
+/// picks, above or below (#32614). A setback that is too small is said at its field alone.
+fn remedy_in_form(d: &Dialog, error: &str) -> Option<(egui::Rect, Option<egui::Align>)> {
+    if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+        return Some((offer, Some(egui::Align::Center)));
+    }
+    if matches!(d.kind, Kind::Fillet { chamfer: false, .. })
+        && fillet_plain_error(error, d.extra.get("setbacks").is_none()) == Some(FilletRefusal::InField)
+        && let Some(warning) = crate::scenario::rect_of("dialog:caption:ui.fillet_setback")
+    {
+        let field = crate::scenario::rect_of("dialog:widget:ui.fillet_setback");
+        return Some((field.map_or(warning, |field| field.union(warning)), None));
+    }
+    let line = crate::dialogs_assembly::names_lost_pick(d, error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten()?;
+    Some((line, None))
+}
+
+/// Whether a message under the form leaves its value field in view while the value is typed in its
+/// box in the view. Not while a pick is asked for, which comes before any value, nor once the form
+/// has scrolled to a remedy of its own ([`note_rows`]).
+fn keeps_value_in_view(app: &SolveApp, d: &Dialog, ui: &egui::Ui) -> bool {
+    let shown = |error: &str| ui.data(|m| m.get_temp::<String>(refusal_shown_id())).as_deref() == Some(error);
+    let elsewhere = |error: &str| missing_pick(error) || (shown(error) && remedy_in_form(d, error).is_some());
+    !d.awaiting_pick && !d.awaits_required_pick() && !d.error.as_deref().or(app.preview.error.as_deref()).is_some_and(elsewhere)
+}
+
+/// The notes that end a dialog's form. The refusal itself is drawn under the form
+/// ([`refusal_rows`]), where it stays in view.
+pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+    use crate::tool_form::{Content, Field, render_region};
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
@@ -8081,7 +8253,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     {
         d.refuse(app, error);
     }
-    let shown_id = egui::Id::unique("sc_dialog_refusal_shown");
+    let shown_id = refusal_shown_id();
     if d.error.is_none() && app.preview.error.is_none() {
         ui.data_mut(|m| m.remove::<String>(shown_id));
         if d.pick_refused.is_none()
@@ -8110,6 +8282,32 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
     }
+    let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() else { return };
+    // Where the remedy sits by a field, the form scrolls to it once: on OK at once, for a
+    // preview's error once no field is being typed in (so the field never moves away while it is
+    // typed in).
+    let typing = ui.ctx().memory(|m| m.focused().is_some());
+    let shown = ui.data(|m| m.get_temp::<String>(shown_id));
+    let reveal = reveal_refusal(d.error.as_ref() == Some(&error), typing, shown.as_deref(), &error);
+    if (reveal || shown.as_ref() == Some(&error))
+        && let Some((remedy, align)) = remedy_in_form(d, &error)
+    {
+        if reveal {
+            ui.scroll_to_rect(remedy, align);
+        }
+        // The message is drawn after this and takes its room from the form in the next pass.
+        crate::ui_kit::note_remedy(ui.ctx(), remedy, align);
+    }
+    if reveal {
+        ui.data_mut(|m| m.insert_temp(shown_id, error));
+    }
+}
+
+/// Why the dialog refuses, with what helps, held in view between its form and its buttons: under
+/// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
+/// keyboard (#39149). `new`: it is another refusal than the last one drawn.
+pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui, new: bool) {
+    use crate::tool_form::{Accessory, Content, Field, render, render_refusal};
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -8133,14 +8331,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let message = crate::refused_part::message(&part, operation.as_deref());
             let (mut repair, mut show) = (false, false);
             let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
-            let mut fields = vec![
-                Field::content("error", Content::Error(&message)),
-                Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"),
-            ];
+            let mut actions = vec![Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part")];
             if part.face.is_some() {
-                fields.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
+                actions.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
             }
-            render(ui, fields);
+            render_refusal(ui, Some(Field::content("error", Content::Error(&message))), actions, new);
             if repair {
                 crate::refused_part::repair(app, &part.body);
             }
@@ -8154,33 +8349,35 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // design, so there is nothing to report (#10181).
         // A pick or drag that a hole's reference edge cannot follow is refused with what to do
         // instead: guidance as well.
-        let rect = if missing_pick(&error) {
-            render_region(ui, [Field::hint("missing_pick", &shown_error(&error))])
+        if missing_pick(&error) {
+            render(ui, [Field::hint("missing_pick", &shown_error(&error))]);
         } else if error == MISSING_EDGES || error == MISSING_BODIES {
             // Saved picks an upstream edit removed: what to do, and the one click that does it
             // (#26245, #37850). Guidance, not a failure of the design: nothing to report.
             let mut drop = false;
-            let rect = if error == MISSING_EDGES {
+            if error == MISSING_EDGES {
                 let count = d.missing_edges.len().to_string();
                 let message = tr!("ui.fillet_missing_edges", count = &count);
-                render_region(
+                render_refusal(
                     ui,
-                    [
-                        Field::hint("missing_edges", &message).target("dialog:missing_edges"),
+                    Some(Field::hint("missing_edges", &message).target("dialog:missing_edges")),
+                    vec![
                         Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
                     ],
-                )
+                    new,
+                );
             } else {
                 let count = d.missing_bodies.len().to_string();
                 let message = tr!("ui.missing_objects", count = &count);
-                render_region(
+                render_refusal(
                     ui,
-                    [
-                        Field::hint("missing_objects", &message).target("dialog:missing_objects"),
+                    Some(Field::hint("missing_objects", &message).target("dialog:missing_objects")),
+                    vec![
                         Field::action("drop_missing_objects", tr!("ui.drop_missing_objects"), true, &mut drop).target("dialog:drop_missing_objects"),
                     ],
-                )
-            };
+                    new,
+                );
+            }
             if drop {
                 d.missing_edges.clear();
                 d.missing_bodies.clear();
@@ -8188,17 +8385,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 d.refused = None;
                 d.confirm = true;
                 ctx.request_repaint();
-                return;
             }
-            rect
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
-            render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
+            render(ui, [Field::hint("held_off_its_line", &shown_error(&error))]);
         } else if context_refusal(app, d, &error) {
-            render_region(ui, [Field::hint("context", &shown_error(&error))])
+            render(ui, [Field::hint("context", &shown_error(&error))]);
         } else if matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) && crate::dialogs_sheet::hardware_refusal(&error) {
             // A sheet too thin for the hardware, a size the table lacks: what to change, not a failure
             // of the design, so there is nothing to report.
-            render_region(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))])
+            render(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))]);
         } else {
             // A fillet's refusal reads in plain words, or not at all where its Setback field already
             // says what is wrong; the kernel's own text stays in the hover text, Copy Details and the
@@ -8215,30 +8410,33 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 .and_then(|world| crate::refused_part::needs_repair_among(&app.session.model, &world, operands.iter().map(String::as_str)));
             let detail = shown_error(&error);
             let fit = match &plain {
-                Some(FilletRefusal::FitSize { size_mm }) => Some(crate::length_input::shown(&app.session.doc, *size_mm)),
+                Some(FilletRefusal::FitSize { size_mm } | FilletRefusal::BuildsAt { size_mm }) => {
+                    Some(crate::length_input::shown(&app.session.doc, *size_mm))
+                }
                 _ => None,
             };
             let msg = match &plain {
                 Some(FilletRefusal::Plain(words)) => Some(words.clone()),
                 Some(FilletRefusal::FitSize { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_fit", size = size)),
+                Some(FilletRefusal::BuildsAt { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_builds_at", size = size)),
                 Some(FilletRefusal::InField) => None,
                 None => Some(detail.clone()),
             };
             // An edited feature stays before a conversion made now, which would not help it.
             let mesh = if d.editing.is_none() { crate::mesh_refusal::refused_operand(app, &error, &operands) } else { None };
             let (mut apply_fit, mut copy, mut repair, mut convert, mut report) = (false, false, false, false, false);
-            // A refusal of faces lists them, one group per reason, in a list that scrolls past a
-            // few rows; the face under the pointer is ringed in the view.
+            // A refusal of faces lists them, one group per reason, below the buttons, so a long list
+            // doesn't push those out of view; the face under the pointer is ringed in the view.
             let mut listed = refused_list(app, &error);
             let readouts: Vec<Vec<solidcraft_ui_intent::form::Readout>> =
                 listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
             let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
             let mut chosen: Vec<Option<usize>> = hovered.clone();
             let mut acted: Vec<Option<usize>> = hovered.clone();
-            let mut fields = Vec::new();
+            let mut rows = Vec::new();
+            let mut message = None;
             if let Some(list) = &listed {
-                fields.push(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
-                let mut rows = Vec::new();
+                message = Some(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
                 let events = hovered.iter_mut().zip(chosen.iter_mut()).zip(acted.iter_mut());
                 for ((group, readout), ((hover, choice), act)) in list.groups.iter().zip(readouts).zip(events) {
                     rows.push(Field::content(&group.heading_id, Content::Heading(&group.reason)));
@@ -8256,20 +8454,20 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                         },
                     ));
                 }
-                fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows }));
-            } else if let Some(message) = &msg {
-                fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
+            } else if let Some(text) = &msg {
+                message = Some(Field::content("error", Content::Error(text)).with_help(&detail));
             }
+            let mut actions = Vec::new();
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
-                fields.push(
-                    Field::action("use_fit_size", label, true, &mut apply_fit)
-                        .target("dialog:use_fit_size")
-                        .with_help(tr!("ui.fillet_use_fit_size_tip")),
-                );
+                let tip = match &plain {
+                    Some(FilletRefusal::BuildsAt { .. }) => tr!("ui.fillet_use_builds_at_tip"),
+                    _ => tr!("ui.fillet_use_fit_size_tip"),
+                };
+                actions.push(Field::action("use_fit_size", label, true, &mut apply_fit).target("dialog:use_fit_size").with_help(tip));
             }
             if plain.is_some() {
-                fields.push(
+                actions.push(
                     Field::action("copy_details", tr!("ui.copy_details"), true, &mut copy)
                         .target("dialog:copy_details")
                         .with_help(tr!("ui.copy_details_tip")),
@@ -8278,14 +8476,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             if !matches!(plain, Some(FilletRefusal::InField)) {
                 if repair_operand.is_some() {
                     let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
-                    fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
+                    actions.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
                 if mesh.is_some() {
-                    fields.push(Field::action("convert_mesh", tr!("cmd.mesh_convert"), true, &mut convert).target("dialog:convert_mesh"));
+                    actions.push(Field::action("convert_mesh", tr!("cmd.mesh_convert"), true, &mut convert).target("dialog:convert_mesh"));
                 }
-                fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
+                actions.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
             }
-            let rect = render_region(ui, fields);
+            render_refusal(ui, message, actions, new);
+            render(ui, rows);
             if let Some(list) = &listed {
                 for (group, hover) in list.groups.iter().zip(&hovered) {
                     if let Some((face, name)) = hover.and_then(|i| group.faces.get(i))
@@ -8320,35 +8519,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 d.refused = None;
                 app.preview.error = None;
                 ctx.request_repaint();
-                return;
             }
-            rect
-        };
-        // The refusal comes last in the dialog, under the fold when the fields fill it: only its
-        // first line showed, or none, and no Create Issue (#8454). The dialog scrolls a new one
-        // into view once: on OK at once, a preview's once no field is being typed in (so the
-        // field never moves away while it is typed in).
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-            // The remedy for an unknown name sits by its editor. Scrolling to the
-            // bottom error instead can hide both the editor and its action on Enter. Edit Joint
-            // says what to pick again beside its picks: that line is brought into view instead,
-            // from above or below (#32614).
-            let lost_pick = crate::dialogs_assembly::names_lost_pick(d, &error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten();
-            if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
-                ui.scroll_to_rect(offer, Some(egui::Align::Center));
-            } else if let Some(line) = lost_pick {
-                ui.scroll_to_rect(line, None);
-            } else {
-                ui.scroll_to_rect(rect, None);
-            }
-            ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
     }
 }
-
-/// How many rows of a refusal's face list show before it scrolls.
-const REFUSED_ROWS: usize = 8;
 
 /// A refusal of faces as the dialog lists it ([`refused_list`]).
 struct RefusedList {
@@ -8635,6 +8809,9 @@ pub(crate) enum FilletRefusal {
     /// Too large for the faces beside the edges, with SMLib's largest fitting size (mm), so the
     /// dialog names it and asks the user whether to apply it (#10849).
     FitSize { size_mm: f64 },
+    /// Too large, with a size at which the kernel built the round and it stays on its faces, as
+    /// larger ones may build too: the dialog offers it, and does not call it the largest (#36093).
+    BuildsAt { size_mm: f64 },
     /// Not again: the Setback field already flags the value and names the least it takes.
     InField,
 }
@@ -8681,8 +8858,10 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
-            Some(size_mm) => Some(FilletRefusal::FitSize { size_mm }),
-            None => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
+            Some(size_mm) if solidcraft_engine::kernel::builds_on_its_faces_at(error).is_some() => Some(FilletRefusal::BuildsAt { size_mm }),
+            // (a size worked out for one of the edges and not built is not offered: #36093)
+            Some(size_mm) if solidcraft_engine::kernel::stays_on_its_faces_at(error).is_none() => Some(FilletRefusal::FitSize { size_mm }),
+            _ => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
         }
     } else if corner && kernel {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_corner").to_string()))
@@ -8700,8 +8879,8 @@ fn refused_operand(app: &SolveApp, d: &Dialog) -> Option<crate::refused_part::Re
     crate::refused_part::refused_among(&app.session.model.state(), names.iter().map(String::as_str))
 }
 
-/// Whether a dialog scrolls `error` into view this frame: once per refusal, a refusal on OK at once
-/// and a preview's once no field is typed in.
+/// Whether a dialog scrolls the remedy for `error` into view this frame: once per refusal, a refusal
+/// on OK at once and a preview's once no field is typed in.
 fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -> bool {
     (on_ok || !typing) && shown != Some(error)
 }
@@ -8968,14 +9147,14 @@ fn fill_signature(indexes: &[solidcraft_engine::geom::InsideIndex<'_>], planes: 
     planes.iter().enumerate().fold(held, |acc, (t, (_, pl))| if pl.height(p) > 0.0 { acc | (1 << (16 + t)) } else { acc })
 }
 
-/// The label of the found cell each stored point lies in: the cell with the point's own signature
-/// (the tools that hold it and its side of each plane), the nearest of those to the point. A point
-/// in no found cell takes the nearest cell.
+/// The label of the found cell each stored point picked: the cell on the sides kept with it (the tools
+/// it is in and its side of each plane), else on the point's own, the nearest of those to the point. A
+/// point in no found cell takes the nearest cell. One whose kept cell is gone takes none.
 pub(crate) fn fill_cells_holding(
     st: &solidcraft_engine::doc::ModelState,
     tools: &[String],
     planes: &[(String, cad_values::Plane)],
-    stored: &[Vec3],
+    stored: &[(Vec3, Option<solidcraft_engine::doc::FillCell>)],
     found: &[(Vec3, String)],
 ) -> Vec<String> {
     let bodies: Vec<_> = tools.iter().filter_map(|n| st.body(n).map(|b| b.mesh())).take(16).collect();
@@ -8983,8 +9162,16 @@ pub(crate) fn fill_cells_holding(
     let reps: Vec<u32> = found.iter().map(|(p, _)| fill_signature(&indexes, planes, *p)).collect();
     stored
         .iter()
-        .filter_map(|c| {
-            let sig = fill_signature(&indexes, planes, *c);
+        .filter_map(|(c, kept)| {
+            let mut sig = fill_signature(&indexes, planes, *c);
+            if let Some(kept) = kept {
+                let named = tools.iter().filter(|n| st.body(n).is_some()).take(16).map(|n| kept.is_inside(n));
+                let sides = planes.iter().enumerate().map(|(i, (_, pl))| kept.is_above(i, pl));
+                let bits = named.enumerate().chain(sides.enumerate().map(|(i, side)| (16 + i, side)));
+                for (bit, side) in bits.filter_map(|(bit, side)| Some((bit, side?))) {
+                    sig = if side { sig | (1 << bit) } else { sig & !(1 << bit) };
+                }
+            }
             let nearest = |same: bool| {
                 found
                     .iter()
@@ -8993,7 +9180,7 @@ pub(crate) fn fill_cells_holding(
                     .min_by(|a, b| a.0.0.dist(*c).total_cmp(&b.0.0.dist(*c)))
                     .map(|(x, _)| x.1.clone())
             };
-            nearest(true).or_else(|| nearest(false))
+            nearest(true).or_else(|| nearest(false).filter(|_| kept.is_none()))
         })
         .collect()
 }
@@ -9646,11 +9833,12 @@ pub(crate) fn corner_confirms(d: &Dialog) -> bool {
     !matches!(d.kind, Kind::ConfirmDelete { .. } | Kind::PluginPick { .. })
 }
 
-/// Endplate Connector and Frame Member start at the top of the view and take its full height:
-/// the axis view and the view's controls move left of them ([`crate::shell::navigator_clears`]).
-/// Every other dialog starts below the axis view and covers the controls it is dragged over.
+/// Endplate Connector, Frame Member and Joint Plate start at the top of the view and take its
+/// full height: the axis view and the view's controls move left of them
+/// ([`crate::shell::navigator_clears`]). Every other dialog starts below the axis view and covers
+/// the controls it is dragged over.
 pub(crate) fn takes_full_height(kind: &Kind) -> bool {
-    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_))
+    matches!(kind, Kind::EndPlate(_) | Kind::Frame(_) | Kind::JointPlate(_))
 }
 
 /// Show the active dialog (if any), docked flush to an edge of the viewport just below the axis
@@ -9683,6 +9871,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.cut_check.abandon();
         return;
     };
+    // The Fabrication Rules window over a Joint Plate dialog owns this frame's Enter and Escape,
+    // read before the dialog's own footer turns them into OK or Cancel.
+    let rules_keys = crate::dialogs_fabrication_rules::is_open(ctx, Some(&d))
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
     // The plugin's tool window owns the form and actions. This dialog only routes viewport picks.
     if matches!(d.kind, Kind::PluginPick { .. }) {
         // Escape stops picking at once; the plugin's window closes on it too, as a tool's does.
@@ -9782,8 +9974,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
-    let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // Endplate Connector's and Joint Plate's dialogs end above History (the shared bounds let a tool sheet cover it).
+    let drag_bounds =
+        if matches!(d.kind, Kind::EndPlate(_) | Kind::JointPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     // In a window too low for the card to show a field between its header and OK, it starts higher.
     let low = ctx.content_rect().height() < crate::small_window::FULL_LAYOUT.y;
     let roof = ctx.content_rect().top() + crate::app_bar::HEIGHT;
@@ -9995,7 +10188,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
             let mut symbol_clicked = false;
-            let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
+            let mut body = |ui: &mut egui::Ui, app: &mut SolveApp, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
@@ -10007,6 +10200,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
+                if let Some(field) = value_field_to_keep(ctx, d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
+                    crate::ui_kit::note_field_in_use(ctx, field);
+                }
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
@@ -10027,20 +10223,24 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             };
             let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
-            let (closed, action) = if weld {
-                let dialog = std::cell::RefCell::new(&mut d);
-                host.with_diagram(
-                    ui,
-                    |ui| body(ui, &mut dialog.borrow_mut()),
-                    (crate::weld_panel::diagram_height(&t), |ui: &mut egui::Ui| {
-                        if let Kind::Weld(state) = &dialog.borrow().kind {
-                            symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
-                        }
-                    }),
-                )
-            } else {
-                host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
+            // The form, the refusal under it and Weld's symbol are drawn one after the other.
+            let notice_id = egui::IdSalt::new(d.error.as_deref().or(app.preview.error.as_deref()));
+            let shared = std::cell::RefCell::new((&mut *app, &mut d));
+            let form = |ui: &mut egui::Ui| {
+                let (app, d) = &mut *shared.borrow_mut();
+                body(ui, app, d)
             };
+            let refusal = |ui: &mut egui::Ui, new: bool| {
+                let (app, d) = &mut *shared.borrow_mut();
+                refusal_rows(app, ctx, d, ui, new);
+            };
+            let symbol = |ui: &mut egui::Ui| {
+                if let Kind::Weld(state) = &shared.borrow().1.kind {
+                    symbol_clicked = crate::weld_panel::diagram(ui, &state.panel, &t);
+                }
+            };
+            let symbol = weld.then_some((crate::weld_panel::diagram_height(&t), symbol));
+            let (closed, action) = host.with_notice(ui, manager.then_some(&mut collapsed), form, (notice_id, refusal), symbol);
             if let Some(before) = before {
                 let (phase, previewing) = crate::tool_form::adapter::edit_state(ctx, "tool");
                 d.drag_undo.intent(before, phase, previewing);
@@ -10169,8 +10369,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first());
-        if let Some(&(id, length)) = target {
+        if let Some((id, length)) = value_field_in_use(&d, &value_fields) {
             d.focus = false;
             ctx.memory_mut(|memory| memory.request_focus(id));
             if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
@@ -10199,11 +10398,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         | crate::dialogs_weld::presets::name_prompt(ctx, app, &mut d)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
-    if preset_prompt {
+    if preset_prompt || rules_keys {
         enter = false;
         ok = false;
         cancel = false;
     }
+    // The Fabrication Rules window over a Joint Plate dialog owns Enter and Escape while open;
+    // the dialog's OK, Cancel and close stay live. A set it saved, renamed or deleted, the dialog follows.
+    let rules_window = if let Kind::JointPlate(k) = &mut d.kind { crate::dialogs_joint_plate::rules_window(ctx, app, k) } else { false };
+    let preset_prompt = preset_prompt | rules_window;
     // New Sketch: the dialog waits while its sketch is drawn.
     if std::mem::take(&mut d.new_sketch) {
         crate::command_sketch::begin(app, d, None);
@@ -10231,6 +10434,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
+        && (crate::dialogs_move::travel_mode(&d) == 0 || ok_enabled)
         && missing_primary_pick(&d).is_none()
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
@@ -10504,11 +10708,12 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         // by switching move types on the next selection (#32956).
         if matches!(d.kind, Kind::Move { .. }) {
             crate::dialogs_move::coordinates::reset(app, &mut d);
-            if d.extra.contains_key(crate::dialogs_move::FROM_PIVOT) {
-                d.inputs = crate::dialogs_move::inputs(crate::dialogs_move::POINT_TO_POINT);
-            }
-            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order");
+            let from_pivot = d.extra.contains_key(crate::dialogs_move::FROM_PIVOT);
+            let kept = |key: &str| matches!(key, "object" | "copy" | "capture" | "capture_in_timeline" | "keep_axes" | "order" | "travel");
             d.extra.retain(|key, _| kept(key) || crate::dialogs_move::contact::KEPT.contains(&key.as_str()));
+            if from_pivot {
+                crate::dialogs_move::fresh_points(&mut d);
+            }
         }
         section::reset_after_apply(&mut d);
         let _ = app.session.execute("select.clear", &json!({}));
@@ -10609,10 +10814,37 @@ pub(crate) struct RememberedCommand {
     extra: serde_json::Map<String, Value>,
     /// The length unit of the design it was applied in.
     unit: String,
+    /// What each text that names parameters came to there, for a design that lacks one of them.
+    solved: std::collections::BTreeMap<String, String>,
+}
+
+/// Every value text of `kind`: its lengths, counts, angles and ratios.
+fn each_value(doc: &solidcraft_engine::doc::Document, kind: &mut Kind, mut f: impl FnMut(&mut String)) {
+    crate::length_input::fields(doc, kind).into_iter().for_each(&mut f);
+    crate::length_input::remembered_only(kind).into_iter().for_each(&mut f);
+    crate::length_input::numbers(kind).into_iter().for_each(&mut f);
+}
+
+/// Every string in `value`, as [`each_value`] visits a dialog's.
+fn each_string(value: &mut Value, f: &mut impl FnMut(&mut String)) {
+    match value {
+        Value::String(text) => f(text),
+        Value::Array(values) => values.iter_mut().for_each(|value| each_string(value, f)),
+        _ => {}
+    }
 }
 
 /// The extra values of a dialog that hold lengths.
 const REMEMBERED_LENGTHS: [&str; 4] = ["radius2", "mid", "radii", "coil_height"];
+
+/// The extra values that hold angles, which may name parameters too.
+const REMEMBERED_ANGLES: [&str; 2] = ["angle2", "start_angle"];
+
+/// Whether the extra value `key` is an expression. The others name options, and a parameter may
+/// share an option's name (`variable`).
+fn holds_expression(key: &str) -> bool {
+    REMEMBERED_LENGTHS.contains(&key) || REMEMBERED_ANGLES.contains(&key)
+}
 
 /// Every text in `value` (a radius, a list of radii, `[position, radius]` pairs) as
 /// [`crate::length_input::carried`] reads it.
@@ -10768,7 +11000,16 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
     let Some(command) = dense::command(&kind) else { return };
     app.remembered_commands.retain(|remembered| dense::command(&remembered.kind) != Some(command));
     let unit = crate::length_input::unit(&app.session.doc).into();
-    app.remembered_commands.push(RememberedCommand { kind, extra, unit });
+    let (params, _) = app.session.doc.param_values();
+    let mut solved = std::collections::BTreeMap::new();
+    let mut solve = |text: &mut String| {
+        if let Some(value) = crate::length_input::solved(&app.session.doc, &params, text) {
+            solved.insert(text.clone(), value);
+        }
+    };
+    each_value(&app.session.doc, &mut kind.clone(), &mut solve);
+    extra.iter().filter(|(key, _)| holds_expression(key)).for_each(|(_, value)| each_string(&mut value.clone(), &mut solve));
+    app.remembered_commands.push(RememberedCommand { kind, extra, unit, solved });
 }
 
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
@@ -10780,9 +11021,22 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
     let mut next = last.kind.clone();
+    // A value that names a parameter this design lacks comes back as what it came to.
+    let (params, _) = app.session.doc.param_values();
+    let resolve = |text: &mut String| {
+        if let Some(value) = last.solved.get(text.as_str())
+            && solidcraft_engine::doc::expr::references(text).iter().any(|name| !params.contains_key(name))
+        {
+            text.clone_from(value);
+        }
+    };
+    each_value(&app.session.doc, &mut next, resolve);
     // A length typed without a unit keeps its size where the design reads another one. This comes
     // first: what the match below takes from the new dialog is already in this design's unit.
     for length in crate::length_input::fields(&app.session.doc, &mut next) {
+        crate::length_input::carried(&app.session.doc, &last.unit, length);
+    }
+    for length in crate::length_input::remembered_only(&mut next) {
         crate::length_input::carried(&app.session.doc, &last.unit, length);
     }
     match (&mut next, &dialog.kind) {
@@ -10822,11 +11076,20 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *at = fresh_at.clone();
         }
         (
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, .. }),
+            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, units, radians_trig, .. }),
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation {
-                three_d: fresh, coordinates: fresh_coordinates, x: fresh_x, y: fresh_y, ..
+                three_d: fresh,
+                coordinates: fresh_coordinates,
+                x: fresh_x,
+                y: fresh_y,
+                units: own,
+                radians_trig: legacy,
+                ..
             }),
         ) => {
+            // The unit and angle notes belong to the curve that was edited, not to a new one.
+            units.clone_from(own);
+            *radians_trig = *legacy;
             // 3D Sketch is the sketch's option, not the last dialog's, and a plane sketch shows no
             // z(t) row: a recalled formula there could neither be seen nor cleared (#12662).
             *three_d = *fresh;
@@ -10945,6 +11208,9 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
     for key in remembered_extra_keys(&dialog.kind) {
         if let Some(value) = last.extra.get(*key) {
             let mut value = value.clone();
+            if holds_expression(key) {
+                each_string(&mut value, &mut { resolve });
+            }
             if REMEMBERED_LENGTHS.contains(key) {
                 carried_value(&app.session.doc, &last.unit, &mut value);
             }
@@ -11736,8 +12002,8 @@ fn usable_extrude_distance(app: &SolveApp, text: &str) -> Option<f64> {
     usable_custom_extrude_distance(app, text).filter(|v| v.abs() > 1e-9)
 }
 
-/// The distance a new (not edited) extrude was applied with, in mm, for `extrude_start`
-/// `last_used`; none where its extent isn't a plain distance (Through All, To Object).
+/// The distance a new (not edited) extrude was applied with, in the design's unit, for
+/// `extrude_start` `last_used`; none where its extent isn't a plain distance (Through All, To Object).
 pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<String> {
     let Kind::Extrude { distance, all, .. } = &d.kind else { return None };
     if d.editing.is_some() || *all || to_object_on(&d.inputs) {
@@ -11745,7 +12011,8 @@ pub(crate) fn remembered_extrude_distance(app: &SolveApp, d: &Dialog) -> Option<
     }
     // Read as the field reads it: a bare number is in the design's unit, not millimetres.
     let mm = crate::length_input::eval(&app.session.doc, distance, ValueKind::Length).ok()?;
-    (mm.is_finite() && mm.abs() > 1e-9).then(|| format!("{mm} mm"))
+    // In the design's unit: 0.3 in is 7.619999999999999 mm in binary.
+    (mm.is_finite() && mm.abs() > 1e-9).then(|| crate::length_input::model(&app.session.doc, mm))
 }
 
 /// A new Solid Fillet's radius: the last new Fillet applied this session, or the size the tool
@@ -12410,11 +12677,11 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if section_box::by_plane(&d.kind)
         && let Kind::Section { offset, flip, hatch, edit, rx, ry, placement, .. } = &d.kind
     {
-        // The plane made: the one edited, else the one the command says it made (an added plane
-        // takes the lowest free id, so it need not be the last).
+        // The plane made or moved: the one the command says (an added plane takes the lowest free id, so
+        // it need not be the last, and the one edited can have got another number).
         let replied =
             replies.iter().rev().find(|(cmd, _)| cmd == "inspect.section").and_then(|(_, r)| r.pointer("/section/id")).and_then(Value::as_u64);
-        let made = match edit.or(replied) {
+        let made = match replied.or_else(|| edit.filter(|id| section::on_show(&app.session, *id))) {
             Some(id) => app.session.section.iter().find(|c| c.id == id),
             None => app.session.section.last(),
         }
@@ -12526,7 +12793,7 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     let edit = Some(plane.id);
     let to_box = section_box::taken(&app.session, d);
     if let Some(name) = saved_section_of(app, &plane) {
-        d.extra.insert("saved".into(), json!(name));
+        section::open_saved(&app.session, d, &name);
     }
     let last = section_draft(app, plane).cloned();
     let section_hatch = app.session.section_hatch;
@@ -12580,8 +12847,34 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         }
         None => {}
     }
-    if let Some(&(saved, id)) = app.session.section_sources.get(&plane.id)
-        && let Some(p) = app.session.saved_section_plane(saved, id)
+    as_on_show(app, d, plane.id);
+    open_shown_box(app, d);
+    keep_saved_plane(app, d);
+}
+
+/// Keeps which plane of its saved section the dialog edits, or the whole box, as it is saved: the numbers
+/// that plane has on show and in the saved section can go to others while the dialog is open.
+fn keep_saved_plane(app: &SolveApp, d: &mut Dialog) {
+    if section_box::on(&d.kind)
+        && let Some(planes) = section::saved_now(&app.session, d).map(|saved| json!(saved.planes))
+    {
+        d.extra.insert("saved_box".into(), planes);
+    }
+    let Kind::Section { edit: Some(edit), .. } = d.kind else { return };
+    let plane = section::saved_now(&app.session, d).and_then(|saved| match &saved.planes[..] {
+        [only] => Some(json!(only)),
+        planes => saved_plane_of(app, &saved.name, edit).and_then(|id| planes.iter().find(|p| p.id == id)).map(|p| json!(p)),
+    });
+    if let Some(plane) = plane {
+        d.extra.insert("edited_plane".into(), plane);
+    }
+}
+
+/// The dialog's plane, opened from plane `id` of the section on show: what that one follows, and its
+/// thickness if it is a slice.
+fn as_on_show(app: &SolveApp, d: &mut Dialog, id: u64) {
+    if let Some(&(saved, plane)) = app.session.section_sources.get(&id)
+        && let Some(p) = app.session.saved_section_plane(saved, plane)
         && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
         section::follow::restore(&app.session, d, saved, p);
@@ -12589,10 +12882,9 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         section::follow::detach(d);
     }
     // A slice opens as one, with its thickness.
-    if let Some(&t) = app.session.section_slices.get(&plane.id) {
+    if let Some(&t) = app.session.section_slices.get(&id) {
         set_section_slice(d, &app.session.doc, t);
     }
-    open_shown_box(app, d);
 }
 
 /// Three slices square to each other open as the box they leave, saved again under the name the
@@ -12602,9 +12894,9 @@ fn open_shown_box(app: &SolveApp, d: &mut Dialog) {
     section_box::open(&app.session, d, &b);
     let saved = app.session.doc.saved_sections.iter().find(|x| saved_box_shown(app, &x.name));
     match saved {
-        Some(x) => d.extra.insert("saved".into(), json!(x.name)),
-        None => d.extra.remove("saved"),
-    };
+        Some(x) => section::open_saved(&app.session, d, &x.name),
+        None => drop(d.extra.remove("saved")),
+    }
 }
 
 /// Whether the saved section `name` is a box, and the one on show.
@@ -12701,8 +12993,8 @@ pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
     let Kind::Section { edit, .. } = &d.kind else { return None };
     let preview = crate::viewport::section_preview(app, d);
     let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-    let c = match edit {
-        Some(id) => preview.iter().find(|c| c.id == *id),
+    let c = match section::target(app, d, *edit).replace {
+        Some(id) => preview.iter().find(|c| c.id == id),
         None => preview.iter().find(|c| !before(c.id)),
     }?;
     let p = section_pivot(d)
@@ -12781,12 +13073,14 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
 /// The Section Analysis dialog on a plane's actual geometry: its distance from the parallel
 /// plane through the origin, as the Section status shows it, and no plane picked.
 /// Keep the draft in sync when the section list shows a saved cut.
-pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
-    let planes = app.session.section.iter().chain(&app.session.section_hidden);
-    let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
-    let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
-    section_from_geometry(&app.session, d, *plane, app.session.section_hatch, edit);
+pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog, name: &str) {
+    let last = |planes: &[solidcraft_engine::SectionPlane]| planes.iter().max_by_key(|plane| plane.id).copied();
+    let Some(plane) = last(&app.session.section).or_else(|| last(&app.session.section_hidden)) else { return };
+    section_from_geometry(&app.session, d, plane, app.session.section_hatch, Some(plane.id));
+    as_on_show(app, d, plane.id);
     open_shown_box(app, d);
+    section::picked_saved(&app.session, d, name);
+    keep_saved_plane(app, d);
 }
 
 fn section_from_geometry(s: &Session, d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -12828,7 +13122,7 @@ pub(crate) fn next_section_name(s: &Session) -> String {
 
 /// The saved section the window's Save keeps: the one opened, else the next "Section N".
 fn section_save_name(s: &Session, d: &Dialog) -> String {
-    d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string)
+    section::saved_now(s, d).map_or_else(|| next_section_name(s), |saved| saved.name.clone())
 }
 
 /// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
@@ -12903,7 +13197,11 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
                 }
             }
             // Save keeps the section opened, even where another one has the same cut.
-            d.extra.insert("saved".into(), json!(name));
+            section::open_saved(&app.session, d, name);
+        }
+        if let Some(mut d) = app.dialog.take() {
+            keep_saved_plane(app, &mut d);
+            app.dialog = Some(d);
         }
         return;
     }
@@ -12922,10 +13220,16 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         if let Some(b) = &boxed {
             section_box::open(&app.session, &mut d, b);
         }
-        d.extra.insert("saved".into(), json!(name));
+        section::open_saved(&app.session, &mut d, name);
         // A box opens as one: saved by a plane instead, it is the one plane the window shows.
         if saved.planes.len() > 1 && boxed.is_none() {
-            d.extra.insert("saved_plane".into(), json!(p.id));
+            // As the design keeps it, not as it is shown.
+            let kept = app.session.saved_section_plane(saved.id, p.id).unwrap_or(p);
+            d.extra.insert("saved_plane".into(), json!(kept));
+        } else if let [only] = &saved.planes[..] {
+            d.extra.insert("edited_plane".into(), json!(app.session.saved_section_plane(saved.id, only.id).unwrap_or(only)));
+        } else {
+            keep_saved_plane(app, &mut d);
         }
     }
     app.dialog = Some(d);
@@ -13303,7 +13607,7 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.
         return Ok(Vec::new());
     }
-    let held = crate::dialogs_move::coordinates::held_preview(d);
+    let held = crate::dialogs_move::held_travel(app, d).or_else(|| crate::dialogs_move::coordinates::held_preview(d));
     let d = held.as_ref().unwrap_or(d);
     let mut cmds = commands_for_apply(app, d, true)?;
     // An Insert SVG/DXF window previews the drawing once, as drawn (its middle at the sketch's
@@ -13470,7 +13774,7 @@ fn scale_base_sel(s: &Session, f: &solidcraft_engine::doc::Feature) -> Option<Se
 /// A Pipe's or a Pattern on Path's path into its command's parameters (#16084): a chain of a
 /// body's edges (`path_body`, `path_edges`), or the curves of one sketch (`path_sketch`, `path`).
 fn put_path(app: &SolveApp, picks: &[Sel], p: &mut Value) -> Result<(), String> {
-    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, picks))? {
+    if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, picks))? {
         p["path_body"] = json!(body);
         p["path_edges"] = json!(edges);
     } else {
@@ -14198,7 +14502,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&path_picks(&app.session, sels(d, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &path_picks(&app.session, sels(d, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
@@ -14669,7 +14973,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(1, "the splitting plane")?;
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             // A plane, a planar face's plane, or any other face (its surface extended).
-            let p = match sels(d, 1).first() {
+            let mut p = match sels(d, 1).first() {
                 Some(Sel::Plane { name, feature }) => json!({"body": body, "plane": Sel::pick_key(name, *feature)}),
                 // A face tool with the picked faces or the whole surface body, as they are (#9305).
                 Some(Sel::Face { body: b, point, .. }) if matches!(*sheet, 1 | 2) => {
@@ -14750,6 +15054,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 _ => return Err("pick a plane, a face or a sketch curve".into()),
             };
+            split_trim::name_more_bodies(d, &mut p)?;
             ("solid.split_body", p)
         }
         Kind::EditInk(edit) => (crate::brush_3d::EDIT, edit.params().ok_or_else(|| tr!("sketch.brush_3d.style_required"))?),
@@ -14890,6 +15195,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("material.assign", json!({"bodies": bodies, "material": name}))
         }
         Kind::Section { .. } if section_box::on(&d.kind) => {
+            if !preview {
+                section::still_opened(s, d)?;
+            }
             let mut p = section_box::params(s, d, preview)?;
             p["save"] = json!(section_save_name(s, d));
             ("inspect.section", p)
@@ -14919,23 +15227,24 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             let mut p = json!({"plane": plane, "offset": length("Distance", offset)?, "flip": flip, "hatch": hatch, "save": name});
             if !preview {
+                section::still_opened(s, d)?;
                 section::follow::params(app, d, cut, &mut p)?;
             }
             if *slice {
                 p["slice"] = json!(length("Thickness", thickness)?);
                 p["flip"] = json!(false);
             }
-            match edit {
+            let target = section::target(app, d, *edit);
+            // A saved section of several planes keeps the others.
+            if let Some(over) = target.over {
+                p["save_plane"] = json!(over);
+            }
+            if target.apart {
+                p["save"] = json!(next_section_name(s));
+            }
+            match target.replace {
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
-            }
-            // A saved section of several planes keeps the others.
-            let over = match edit {
-                Some(id) => saved_plane_of(app, &name, *id),
-                None => d.extra.get("saved_plane").and_then(Value::as_u64),
-            };
-            if let Some(over) = over {
-                p["save_plane"] = json!(over);
             }
             ("inspect.section", p)
         }
@@ -15495,6 +15804,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
         Kind::FrameTrim(k) => return crate::dialogs_frame::trim_commands(app, k, &d.inputs, &d.extra),
         Kind::Gusset(k) => return crate::dialogs_gusset::commands(app, k, &d.inputs, &d.extra),
+        Kind::JointPlate(k) => return crate::dialogs_joint_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::FramePlate(k) => return crate::dialogs_frame_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::CapturePosition(k) => return crate::dialogs_capture::commands(app, k),
         Kind::Appearance(k) => return Ok(crate::dialogs_appearance::commands(k, &d.inputs)),
@@ -16104,6 +16414,29 @@ pub(crate) fn takes_as_plane_or_cylinder(s: &Session, inp: &SelInput, sel: &Sel)
     })
 }
 
+/// Whether Axis Through Edge or Axis Through Cylinder can use this pick, so that the field does
+/// not hold what the command then refuses (#39315): the first takes a straight edge, the second an
+/// edge or face with an axis. The edge's exact curve decides, as in the command, not its drawn
+/// points. Every other tool answers `true`.
+fn construct_axis_takes(s: &Session, kind: &Kind, sel: &Sel) -> bool {
+    let Kind::Construct { command, .. } = kind else { return true };
+    match (*command, sel) {
+        ("construct.axis.edge", Sel::Edge { .. }) => is_exact_line(s, sel),
+        ("construct.axis.through_cylinder", Sel::Edge { .. }) => is_exact_line(s, sel) || round_axis(s, sel).is_some(),
+        ("construct.axis.through_cylinder", Sel::Face { .. }) => round_axis(s, sel).is_some(),
+        _ => true,
+    }
+}
+
+/// Whether the curve of a picked edge is a line, as the command finds it (`kernel::datum::edge_line`).
+fn is_exact_line(s: &Session, sel: &Sel) -> bool {
+    use solidcraft_engine::kernel;
+    let Sel::Edge { body, index, .. } = sel else { return false };
+    let st = crate::open_meshing::session_world(s);
+    let Some(b) = st.body(body) else { return false };
+    kernel::guard("line of an edge", || kernel::datum::edge_line(&b.body, *index)).is_ok()
+}
+
 /// What the Coil's Axis takes: any axis, and a flat end face, which starts the coil at the face's
 /// centre along its outward normal (`construct::coil_end_face`).
 pub(crate) fn coil_takes_as_axis(s: &Session, sel: &Sel) -> bool {
@@ -16386,7 +16719,13 @@ fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat
         return None;
     }
     let st = s.model.state();
-    Some(s.doc.body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
+    Some(s.placed_document().body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
+}
+
+/// Where world body `body` stands: what takes a point saved in its frame to the world.
+fn body_placement(s: &Session, body: &str) -> solidcraft_engine::doc::Mat {
+    let frames = stored_frames(s).unwrap_or_default();
+    frames.into_iter().find(|(name, _)| name == body).map_or(solidcraft_engine::doc::IDENTITY, |(_, m)| m)
 }
 
 /// The edge of a visible body through (or nearest) a point.
@@ -16565,7 +16904,7 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     }
     let st = s.model.state();
     let source = st.body(body)?;
-    let placed = s.doc.body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let placed = s.placed_document().body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
     let (own, frame) = match &placed {
         Some((.., frame)) => (apply_point(&mat_inverse(frame)?, shown), Some(*frame)),
         None => (shown, None),
@@ -16575,6 +16914,28 @@ pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3
     let body = placed.map_or_else(|| source.name.clone(), |(world, ..)| world);
     crate::open_meshing::session_world(s).body(&body)?;
     Some(Sel::Face { body, index, point })
+}
+
+/// Convert to Sheet Metal and Recognize find their saved faces by name, but their windows look them
+/// up by point: `kind` with each named face's point as it is now, which an earlier change may have
+/// moved.
+fn sheet_picks_now(s: &Session, kind: &FeatureKind, names: &[String]) -> FeatureKind {
+    let mut kind = kind.clone();
+    let (body, picks): (_, Vec<_>) = match &mut kind {
+        FeatureKind::SheetConvert { body, face, faces, engrave, .. } => (body, std::iter::once(face).chain(faces).chain(engrave).collect()),
+        FeatureKind::SheetSurfaceConvert { body, skip, engrave, .. } => (body, skip.iter_mut().chain(engrave).collect()),
+        FeatureKind::SheetRecognize { body, face, skip, .. } => (body, face.iter_mut().chain(skip).collect()),
+        _ => return kind,
+    };
+    let st = s.model.state();
+    for (pick, name) in picks.into_iter().zip(names) {
+        if !name.is_empty()
+            && let Some((_, found)) = solidcraft_engine::doc::naming::face_pick_on_body(&st, body.as_ref(), name, pick.0)
+        {
+            pick.0 = found;
+        }
+    }
+    kind
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
@@ -16658,6 +17019,14 @@ fn blend_edge_refill(
     world_sel(s, &st, b, hit.edge, hit.point, true)
 }
 
+/// [`blend_edge_refill`] for an edge no body has by its stored name: evaluating the blend finds it
+/// beside a round that is named after the pieces of its sides since (#45384).
+fn blend_edge_split_since_refill(s: &Session, f: &solidcraft_engine::doc::Feature, body: Option<&str>, i: usize, point: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let (b, hit) = solidcraft_engine::doc::blend_edge_split_since(&st, f, body, i, point)?;
+    world_sel(s, &st, st.bodies.get(b)?, hit.edge, hit.point, true)
+}
+
 /// The selection of face or edge `index` of model body `source` (in state `st`) at `point`, in
 /// the world's frame.
 fn world_sel(
@@ -16669,7 +17038,7 @@ fn world_sel(
     edge: bool,
 ) -> Option<Sel> {
     let (body, point) = s
-        .doc
+        .placed_document()
         .body_frames_with_source(st)
         .into_iter()
         .find(|(_, definition, _, _, _)| definition == source.definition_name())
@@ -16687,6 +17056,41 @@ fn world_sel(
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// The face picks `faces` of feature `f`, on the body the feature takes: the one saved with it, or
+/// the piece split off that body since which holds the points. Found there by their saved names,
+/// else at their points. Another body can have a face of that name (a tool kept after it cut a
+/// pocket) or, in its own frame, at that point, and OK then moved the feature there (#44854): with
+/// the saved body gone there are no picks. A face that moved off its point gets one clear of its
+/// edges, as OK finds the face again by the point alone.
+fn saved_face_sels(s: &Session, f: &solidcraft_engine::doc::Feature, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
+    use solidcraft_engine::doc::naming;
+
+    let st = s.model.state();
+    let Some(saved) = f.kind.face_body() else {
+        // No body saved: wherever the face is found.
+        let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+            let named = f.face_names.get(i).and_then(|name| named_refill(s, None, name, p.0, false));
+            named.or_else(|| face_sel(s, p.0))
+        };
+        return faces.iter().enumerate().filter_map(one).collect();
+    };
+    let points: Vec<Vec3> = faces.iter().map(|p| p.0).collect();
+    let holds =
+        |b: &solidcraft_engine::doc::ModelBody| b.body.points_within_faces(&points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
+    let named = st.body(saved);
+    let piece = || st.bodies.iter().find(|b| b.split_from.as_deref() == Some(saved) && holds(b));
+    let Some(source) = named.filter(|b| holds(b)).or_else(piece).or(named) else { return Vec::new() };
+    let frames = s.doc.body_frames_with_source(&st);
+    let shown = frames.iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let shown = shown.map_or(source.name.as_str(), |(world, ..)| world.as_str());
+    let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+        let named = f.face_names.get(i).filter(|name| !name.is_empty());
+        let named = named.and_then(|name| naming::face_pick_on_body(&st, &source.name, name, p.0));
+        named.and_then(|(index, point)| world_sel(s, &st, source, index, point, false)).or_else(|| face_sel_on(s, Some(shown), p.0))
+    };
+    faces.iter().enumerate().filter_map(one).collect()
 }
 
 /// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
@@ -17359,6 +17763,20 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             d.extra.insert(extra_key.into(), json!(name));
             Some(own_origin_plane(s, component, name))
         }
+        // Its origin is expressions, which lie on no pick: sent back as written, the plane goes
+        // on following its parameters.
+        PlaneRef::Placed { .. } => {
+            let frame = feature_frame(s, component);
+            let mut placed = base.clone();
+            if !solidcraft_engine::doc::is_identity(&frame) {
+                solidcraft_engine::doc::map_plane_ref(&frame, &mut placed);
+            }
+            if let PlaneRef::Placed { origin, x_dir, y_dir } = placed {
+                let origin: Vec<&str> = origin.iter().map(|e| &**e).collect();
+                d.extra.insert(extra_key.into(), json!({"origin": origin, "x_dir": pt(x_dir), "y_dir": pt(y_dir)}));
+            }
+            None
+        }
         PlaneRef::Datum { datum } => {
             d.extra.insert(extra_key.into(), json!(datum.key()));
             Some(Sel::Plane { name: datum.key(), feature: None })
@@ -17428,7 +17846,7 @@ fn stand_on_face(
         if let Some(inp) = d.inputs.first_mut() {
             inp.items = vec![face];
         }
-        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+        crate::hole_refs::restore(s, d, &solidcraft_engine::doc::IDENTITY, references, &f.edge_names, app.preferences.length_decimals);
     }
 }
 
@@ -17777,6 +18195,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let edge_pick = |i: usize, p: Vec3| {
                 blend_edge_refill(s, &f, body.as_deref(), edges, i)
                     .or_else(|| f.edge_names.get(i).and_then(|name| named_refill(s, body.as_deref(), name, p, true)))
+                    .or_else(|| blend_edge_split_since_refill(s, &f, body.as_deref(), i, p))
                     .or_else(|| edge_sel(s, p))
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
@@ -18102,7 +18521,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     })
                     .collect();
             }
-            if let PlaneRef::Custom { .. } = neutral {
+            if let PlaneRef::Custom { .. } | PlaneRef::Placed { .. } = neutral {
                 refill_plane_input(s, &mut d, f.component, neutral, 1, "neutral");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
@@ -18362,15 +18781,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         );
                         face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
                     };
+                    // A place on a face, its direction and its reference edges are saved in the
+                    // frame of the body picked, a free position and its direction in the feature's
+                    // component's; the pick above is in the world (#45602).
+                    let placed = match &pick {
+                        Sel::Face { body, .. } if !free_start => body_placement(s, body),
+                        _ => frame,
+                    };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
                         inp.items = vec![pick];
                     }
-                    // A free position's direction is kept in the feature's component frame.
                     let mut direction = direction.clone();
-                    if frame != solidcraft_engine::doc::IDENTITY {
-                        solidcraft_engine::doc::map_dir_expr(&frame, &mut direction);
+                    if placed != solidcraft_engine::doc::IDENTITY {
+                        solidcraft_engine::doc::map_dir_expr(&placed, &mut direction);
                     }
                     d.extra.insert("direction".into(), pt_expr(&direction));
                     // A position given as expressions (#1678) is sent again while the pick
@@ -18383,7 +18808,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
                         d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
-                    crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
+                    // Everything the references are found by is in the world now.
+                    let _world = WorldRefill::start();
+                    crate::hole_refs::restore(s, &mut d, &placed, references, &f.edge_names, app.preferences.length_decimals);
                 }
             }
             if let Some(to) = to {
@@ -18654,7 +19081,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             stand_on_face(app, &mut d, &f, base, axis, references);
             d
         }
-        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, operation, remove_tools } => {
+        FeatureKind::BoundaryFill { tools, tool_features, planes, cells, cell_sides, operation, remove_tools } => {
             let mut d = start("solid.boundary_fill")?;
             // The cells again, ticked where a stored cell point lies in the same cell. Cells are
             // picked where the tools are shown; the feature keeps them in its component's frame.
@@ -18677,7 +19104,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .find_map(|id| placed.feature_body_names(id.0).into_iter().next())
             });
             let shown = first_tool.and_then(|t| placed.body(t)).and_then(|b| s.doc.body_frame_at(b, &[]).ok());
-            let stored: Vec<Vec3> = cells.iter().map(|c| shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0))).collect();
+            let stored: Vec<(Vec3, Option<solidcraft_engine::doc::FillCell>)> = cells
+                .iter()
+                .map(|c| {
+                    let mut kept = cell_sides.iter().find(|k| k.at == *c).cloned();
+                    if let (Some(m), Some(kept)) = (&shown, &mut kept) {
+                        kept.toward.iter_mut().for_each(|way| way.0 = solidcraft_engine::doc::apply_vector(m, way.0));
+                    }
+                    (shown.map_or(c.0, |m| solidcraft_engine::doc::apply_point(&m, c.0)), kept)
+                })
+                .collect();
             let filled: Vec<String> = fill_cells_holding(&before, &tool_names, &fill_on, &stored, &found);
             d.kind = Kind::BoundaryFill {
                 operation: op_index(operation),
@@ -19715,7 +20151,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = body_face_sels(s, body.as_deref(), faces);
             }
-            if let PlaneRef::Custom { .. } = target {
+            if let PlaneRef::Custom { .. } | PlaneRef::Placed { .. } = target {
                 refill_plane_input(s, &mut d, f.component, target, 1, "target");
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, target).into_iter().collect();
@@ -19729,7 +20165,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("face.delete")?;
             d.kind = Kind::DeleteFaces { heal: *heal };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = faces.iter().filter_map(|p| face_sel(s, p.0)).collect();
+                inp.items = saved_face_sels(s, &f, faces);
             }
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
@@ -19781,6 +20217,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         other => {
+            let other = &sheet_picks_now(s, other, &f.face_names);
             let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, other)
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
@@ -19793,6 +20230,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_rotate_member::for_feature(app, id, other))
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| {
                     let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
@@ -21676,10 +22114,10 @@ fn put_split_tool_bodies(d: &Dialog, tool: &str, first_feature: Option<u64>, p: 
     Ok(())
 }
 
-/// Why Split Body's tool refuses body `name` picked whole: it is the body it splits. `None` for
+/// Why Split Body's tool refuses body `name` picked whole: it is a body it splits. `None` for
 /// any other body.
 fn split_tool_body_refusal(inputs: &[SelInput], name: &str) -> Option<String> {
-    let splits = inputs.first().and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { name: b } if b == name));
+    let splits = inputs.first().is_some_and(|inp| inp.items.iter().any(|sel| matches!(sel, Sel::Body { name: b } if b == name)));
     splits.then(|| tr!("ui.split_body.tool_body_itself").to_string())
 }
 
@@ -21977,11 +22415,21 @@ mod awaiting_selection_tests {
         assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "no Create Issue for a missing pick");
     }
 
-    /// A long refusal sits under the fold of a dialog its fields fill, so only its first line
-    /// showed, or none, and no Create Issue (#8454). The dialog scrolls it into view once: a
-    /// refusal on OK at once, a preview's once no field is typed in.
+    /// The refusal shown under the form, above OK, both inside the card.
+    fn refusal_above_ok(h: &crate::scenario::Harness) -> egui::Rect {
+        let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let (body, notice, ok) = (rect("dialog:body:viewport"), rect("dialog:notice"), rect("dialog:ok"));
+        let card = h.app.viewport.dialog_rect.expect("the card");
+        assert!(body.bottom() <= notice.top() + 0.5 && notice.bottom() <= ok.top() + 0.5, "{notice:?} between {body:?} and {ok:?}");
+        assert!(card.contains_rect(notice) && card.contains_rect(ok), "{notice:?} and {ok:?} in {card:?}");
+        notice
+    }
+
+    /// A long refusal was the last row of a dialog its fields fill, so only its first line showed,
+    /// or none, and no Create Issue (#8454). It is held between the form and the buttons, its text
+    /// scrolling in a few lines, so the buttons stay in view and the field in use keeps its place.
     #[test]
-    fn a_long_refusal_scrolls_into_view_with_its_issue_button() {
+    fn a_long_refusal_shows_above_ok_with_its_issue_button() {
         let reason = "boolean Cut: the operation failed: no result; the operation failed: not supported yet: the exact fallback for \
                       where the bodies meet (faces that touch, or cross at a shallow angle) takes planar faces only, and the target \
                       has 24 curved faces (cylinder, torus) and the tool has 8 curved faces (cylinder); "
@@ -21989,21 +22437,247 @@ mod awaiting_selection_tests {
         let mut h = crate::scenario::Harness::new();
         h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
         h.frames(2);
-        let field = crate::scenario::rect_of("dialog:control:Distance").expect("the Distance field").center();
-        h.step(&serde_json::json!({"click": [field.x, field.y]})).unwrap();
+        assert!(crate::scenario::rect_of("dialog:notice").is_none(), "nothing to say, no room taken");
+        let field = || crate::scenario::rect_of("dialog:control:Distance").expect("the Distance field");
+        let before = field();
+        h.step(&serde_json::json!({"click": [before.center().x, before.center().y]})).unwrap();
         if let Some(d) = h.app.dialog.as_mut() {
-            d.error = Some(reason.clone());
+            d.error = Some(reason);
         }
-        // The scroll is animated.
         h.frames(30);
-        let viewport = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        let notice = refusal_above_ok(&h);
         let issue = crate::scenario::handle_at("dialog:create_issue").expect("Create Issue");
         let error = crate::scenario::rect_of("dialog:report:error").expect("the refusal");
-        assert!(viewport.contains(issue) && viewport.contains_rect(error), "{error:?} and Create Issue at {issue:?} in {viewport:?}");
-        assert!(reveal_refusal(true, true, None, &reason), "a refusal on OK, while a field is typed in");
-        assert!(!reveal_refusal(false, true, None, &reason), "a preview's error waits while a field is typed in");
-        assert!(reveal_refusal(false, false, None, &reason), "and shows once no field is");
-        assert!(!reveal_refusal(true, false, Some(&reason), &reason), "once: the user may scroll away from it");
+        assert!(notice.contains(issue) && notice.contains(error.left_top()), "{error:?} and Create Issue at {issue:?} in {notice:?}");
+        assert_eq!(field(), before, "the field being typed in stays where it is");
+    }
+
+    #[test]
+    fn a_short_notice_keeps_the_issue_button_below_the_scrolling_message() {
+        use crate::tool_form::{Content, Field, render_refusal};
+        let ctx = crate::fonts::test_context();
+        let text = "The selected faces do not meet. ".repeat(40);
+        let room = 72.0;
+        let _ = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_size(egui::vec2(280.0, room));
+            let mut clicked = false;
+            let issue = Field::action("issue", "Create Issue…", true, &mut clicked).target("dialog:create_issue");
+            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), vec![issue], true);
+        });
+        let error = crate::scenario::rect_of("dialog:report:error").expect("the long refusal");
+        let issue = crate::scenario::rect_of("dialog:create_issue").expect("Create Issue");
+        assert!(error.height() > room, "{error:?} needs to scroll");
+        assert!(issue.top() > error.top() && issue.bottom() <= room + 0.5, "{issue:?} in the first {room} points");
+    }
+
+    /// Buttons that wrap onto a second row need more than the message's share of a low dialog. Both
+    /// rows show whole, with a line of the message and the field in use; in a still lower dialog the
+    /// text gives way to them. One row of buttons fits the message's usual share there, and needs
+    /// more than it only in the lower one, where it shows whole too (#39149).
+    #[test]
+    fn refusal_buttons_show_whole_in_a_low_dialog() {
+        use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
+        use crate::tool_form::{Content, Field, render_refusal};
+        use crate::ui_kit;
+        let t = solidcraft_theme::Tokens::get();
+        let text = "The selected faces do not meet. ".repeat(6);
+        let side = crate::frame::Side::Right;
+        let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        // A card as wide as any plain dialog's in a view `height` tall, first without the message.
+        let draw = |height: f32, wraps: bool| {
+            let ctx = crate::fonts::test_context();
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, height));
+            let card = egui::Id::unique("wrapped_refusal");
+            for frame in 0..40 {
+                crate::scenario::clear_handles();
+                let refused = (frame >= 5).then_some("faces");
+                let input = egui::RawInput { screen_rect: Some(view), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let _ = crate::test_support::frame(&ctx, input, |_| {
+                    let frame = ui_kit::Panel::feature_frame(&ctx, ui_kit::LayoutMode::Floating, side);
+                    let panel = ui_kit::Panel::new("Fillet", card, view.right_top(), view, side, frame);
+                    let header = ToolHeader { icon: "fillet", title: "Fillet" };
+                    let host = ToolHost::new(panel, header, ToolActions::confirm(true), "", egui::Vec2::ZERO, view.right_top());
+                    host.panel.window(&ctx).show(&ctx, |ui| {
+                        let form = |ui: &mut egui::Ui| {
+                            for row in 0..12 {
+                                let (at, _) = ui.allocate_exact_size(egui::vec2(100.0, t.control_height), egui::Sense::hover());
+                                if row == 3 {
+                                    let field = ui.interact(at, card.with("field"), egui::Sense::click());
+                                    ui_kit::note_field_in_use(ui.ctx(), field.id);
+                                    crate::scenario::publish_rect("test:field", at);
+                                }
+                            }
+                            ui_kit::ComputeStatus { text: None, busy: false, applying: false }
+                        };
+                        let refusal = |ui: &mut egui::Ui, new: bool| {
+                            if refused.is_none() {
+                                return;
+                            }
+                            let (mut fit, mut copy, mut issue) = (false, false, false);
+                            let mut actions = Vec::new();
+                            if wraps {
+                                actions.push(Field::action("use_fit_size", "Use 12.3456 mm", true, &mut fit).target("dialog:use_fit_size"));
+                                actions.push(Field::action("copy_details", "Copy Details", true, &mut copy).target("dialog:copy_details"));
+                            }
+                            actions.push(Field::action("issue", "Create Issue…", true, &mut issue).target("dialog:create_issue"));
+                            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), actions, new);
+                        };
+                        host.with_notice(ui, None, form, (egui::IdSalt::new(refused), refusal), None::<(f32, fn(&mut egui::Ui))>);
+                    });
+                });
+            }
+            let (body, notice, footer) = (rect("dialog:body:viewport"), rect("dialog:notice"), rect("dialog:footer"));
+            assert!(notice.bottom() <= footer.top() + 0.5 && view.contains_rect(footer), "{notice:?} above {footer:?} in {view:?}");
+            // The form and the message share what is between the header and the footer.
+            let share = (footer.top() - t.form_gap_y - body.top()) * 0.6;
+            // The space under the message is its own, so what reaches into it is cut off.
+            let seen = notice.with_max_y(notice.bottom() - t.space_12);
+            for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+                if wraps || button == "dialog:create_issue" {
+                    assert!(seen.expand(0.5).contains_rect(rect(button)), "{button} at {:?} in {seen:?}, {height} points", rect(button));
+                }
+            }
+            (body, notice, share)
+        };
+
+        let (body, notice, share) = draw(265.0, true);
+        let first = rect("dialog:use_fit_size");
+        assert!(rect("dialog:create_issue").top() >= first.bottom(), "the buttons take two rows");
+        assert!(notice.height() > share + 1.0, "they need more than {share}: {notice:?}");
+        let line = first.top() - t.form_gap_y - notice.top();
+        assert!(line >= t.control_height - 0.5, "a line of the message shows: {line}");
+        assert!(rect("dialog:report:error").height() > line, "and the rest scrolls");
+        assert!(body.contains_rect(rect("test:field")), "the field in use shows: {:?} in {body:?}", rect("test:field"));
+
+        draw(200.0, true);
+
+        let (body, notice, share) = draw(265.0, false);
+        assert!((notice.height() - share).abs() < 1.0, "one row of buttons changes nothing: {notice:?} for {share}");
+        assert!(body.contains_rect(rect("test:field")), "the field in use shows: {:?} in {body:?}", rect("test:field"));
+
+        let (_, notice, share) = draw(200.0, false);
+        assert!(notice.height() > share + 1.0, "one row needs more than {share} here: {notice:?}");
+    }
+
+    /// OK on a fillet whose saved edges are gone says so with the button that drops them: the
+    /// button has its room before the text too.
+    #[test]
+    fn missing_edges_keep_their_button_in_a_short_notice() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        let mut d = h.app.dialog.take().unwrap();
+        d.error = Some(super::MISSING_EDGES.into());
+        let ctx = crate::fonts::test_context();
+        let room = 72.0;
+        let _ = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_size(egui::vec2(200.0, room));
+            crate::ui_kit::scope(ui, |ui| super::refusal_rows(&mut h.app, &ctx, &mut d, ui, true));
+        });
+        let text = crate::scenario::rect_of("dialog:missing_edges").expect("what is missing");
+        let button = crate::scenario::rect_of("dialog:drop_missing_edges").expect("the button that drops them");
+        assert!(text.height() + button.height() > room, "{text:?} and {button:?} need more than {room} points");
+        assert!(button.top() > text.top() && button.bottom() <= room + 0.5, "{button:?} in the first {room} points");
+    }
+
+    #[test]
+    fn a_replacement_refusal_starts_at_the_top() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        let error = || crate::scenario::rect_of("dialog:report:error").expect("the refusal");
+        h.app.dialog.as_mut().unwrap().error = Some("The first refusal is long. ".repeat(40));
+        h.frames(4);
+        let start = error().top();
+        let at = error().center_top() + egui::vec2(0.0, 12.0);
+        h.call("ui.scroll", serde_json::json!({"x":at.x,"y":at.y,"delta":-100.0}));
+        h.frames(30);
+        assert!(error().top() < start - 1.0, "the first refusal scrolled");
+        for message in ["The second refusal is also long. ", "The first refusal is long. "] {
+            h.app.dialog.as_mut().unwrap().error = Some(message.repeat(40));
+            h.frames(4);
+            assert!(refusal_above_ok(&h).contains(error().left_top()), "the next refusal starts with its first line");
+        }
+    }
+
+    /// #39149: a radius too large for the edge names the size that fits. The preview says so while
+    /// the next field already has the keyboard; the reason and Use … used to wait below the fold.
+    #[test]
+    fn a_preview_refusal_and_its_fix_show_while_a_field_has_the_keyboard() {
+        // The preview runs on a worker thread, which `settle` does not wait for.
+        let previewed = |h: &mut crate::scenario::Harness| {
+            h.settle();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while h.app.preview.busy {
+                assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+                h.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            h.frames(4);
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", serde_json::json!({"length": 80, "width": 50, "height": 12})).unwrap();
+        h.app.session.selection = vec![super::edge_sel(&h.app.session, super::Vec3::new(40.0, 0.0, 12.0)).unwrap()];
+        h.step(&serde_json::json!({"start":"solid.fillet"})).unwrap();
+        h.frames(3);
+        crate::test_support::click(&mut h, "dialog:Radius");
+        h.step(&serde_json::json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&serde_json::json!({"text": "900"})).unwrap();
+        h.step(&serde_json::json!({"key": "Tab"})).unwrap();
+        previewed(&mut h);
+        assert!(h.app.preview.error.is_some(), "the preview refuses the radius");
+        assert!(h.ctx.memory(|m| m.focused()).is_some(), "a field is in use");
+        let whole = |h: &crate::scenario::Harness, button: &str| {
+            let (notice, at) = (refusal_above_ok(h), crate::scenario::rect_of(button).unwrap_or_else(|| panic!("{button}")));
+            assert!(notice.contains_rect(at), "{button} at {at:?} in {notice:?}");
+        };
+        for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+            whole(&h, button);
+        }
+        h.call("ui.resize", serde_json::json!({"width": 900, "height": 560}));
+        h.frames(10);
+        for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+            whole(&h, button);
+        }
+        crate::test_support::click(&mut h, "dialog:use_fit_size");
+        previewed(&mut h);
+        assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+        assert!(crate::scenario::rect_of("dialog:notice").is_none(), "the message goes with its reason");
+    }
+
+    /// #39149: Enter with no face picked says so under the form, and the empty pick field stays in
+    /// view: the form used to scroll it away to show the message.
+    #[test]
+    fn a_missing_pick_keeps_its_field_in_view() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width": 1280, "height": 480}));
+        h.step(&serde_json::json!({"start":"plastic.snap_fit"})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"key":"Enter"})).unwrap();
+        h.frames(30);
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.as_deref()), Some("select a point on a face first"));
+        let notice = refusal_above_ok(&h);
+        let hint = crate::scenario::rect_of("dialog:hint:missing_pick").expect("the hint");
+        assert!(notice.contains_rect(hint), "{hint:?} in {notice:?}");
+        let body = crate::scenario::rect_of("dialog:body:viewport").expect("the form");
+        let content = crate::scenario::count_of("dialog:body:content_height").expect("the form's height");
+        assert!(content > f64::from(body.height()), "the form is longer than its room: {content} in {body:?}");
+        let pick = crate::scenario::rect_of("dialog:control:Position").expect("the pick field");
+        assert!(body.contains_rect(pick), "{pick:?} in {body:?}");
+    }
+
+    /// The form scrolls to a remedy beside a field once: a refusal on OK at once, a preview's once
+    /// no field is typed in.
+    #[test]
+    fn a_remedy_in_the_form_is_revealed_once() {
+        let reason = "unknown parameter `w`";
+        assert!(reveal_refusal(true, true, None, reason), "a refusal on OK, while a field is typed in");
+        assert!(!reveal_refusal(false, true, None, reason), "a preview's error waits while a field is typed in");
+        assert!(reveal_refusal(false, false, None, reason), "and shows once no field is");
+        assert!(!reveal_refusal(true, false, Some(reason), reason), "once: the user may scroll away from it");
     }
 
     /// A missing-pick hint reads in the user's language: the dialogs return it as English text,
