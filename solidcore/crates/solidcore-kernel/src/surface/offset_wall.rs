@@ -763,11 +763,11 @@ fn agreed(values: &[f64], estimate: f64, budget: f64, bounds: f64) -> Option<f64
 /// replaces it, and is taken only when it lies within `budget` (and the definitions' bounds) of
 /// it, so a relation never names a wall other than the one the balls found.
 ///
-/// The proof offsets `a`'s patch over its parameter box by `thickness` into the material, within
-/// a quarter of `budget` ([`certified_offset`]), and proves `b`'s patch over its box within what
-/// is left of `budget` of it, both ways ([`certify_nurbs_within_tolerance`]). A refused offset
-/// (one that folds, or does not converge) is [`Relation::Unproved`], as is a face with no NURBS
-/// form in its own parameters.
+/// The proof offsets `a`'s patch over its parameter box (or the part of it `b` was made from,
+/// [`offset_bound`]) by `thickness` into the material, within a quarter of `budget`
+/// ([`certified_offset`]), and proves `b`'s patch over its box within what is left of `budget` of
+/// it, both ways ([`certify_nurbs_within_tolerance`]). A refused offset (one that folds, or does
+/// not converge) is [`Relation::Unproved`], as is a face with no NURBS form in its own parameters.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `thickness` or `budget` that is not finite and positive;
@@ -841,6 +841,13 @@ pub fn offset_relation(
 /// wall's relation ([`offset_relation`]) and a built sheet's distance from the offset it stands
 /// for both read it.
 ///
+/// The two boxes must name the same part of the wall, or the patches' ends lie farther apart than
+/// any budget. A trimmed face keeps its whole surface and that surface's box (a loft cut by a
+/// plane), and a sheet made from that face ends at its trims. So where `b` keeps an offset
+/// definition whose base is `a`'s surface, `a`'s patch is taken over the part of the base that
+/// `b`'s box stands over ([`part_under`]), and over `a`'s own box otherwise. The bound holds for
+/// all of `b`, and for that part of `a`'s surface.
+///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a `depth` or `budget` that is not finite and positive; the
 /// kernel's cancellation.
@@ -862,7 +869,8 @@ pub fn offset_bound(
     if !(kept_bound_proved(sa) && kept_bound_proved(sb)) {
         return Ok(None);
     }
-    let (Some(pa), Some(pb)) = (patch(k, sa, &a.face.uv_domain), patch(k, sb, &b.uv_domain)) else {
+    let part = part_under(k, sa, b).unwrap_or(a.face.uv_domain);
+    let (Some(pa), Some(pb)) = (patch(k, sa, &part), patch(k, sb, &b.uv_domain)) else {
         return Ok(None);
     };
     // into the material: against the outward normal, which is the form's own where outward is 1
@@ -893,6 +901,29 @@ pub fn offset_bound(
         .map_or((&g.surface, &pb), |(rg, rb)| (rg, rb));
     k.check_cancelled(OP_RELATION)?;
     Ok(certify_nurbs_within_tolerance(rg, rb, left, true).map(|e| g.bound + e + own))
+}
+
+/// The part of `s`, as a box of its parameters, that `sheet` was made as an offset of: what the
+/// box of `sheet` stands over in its definition's base, where that base is `s` in `s`'s own
+/// parameters there (the two give one point, within the zone tolerance, at the box's corners, the
+/// middles of its sides and its centre, the check [`patch`] makes). It names the part of `s` the
+/// proof is asked of and is no part of the proof. `None` where `sheet` keeps no definition, or its
+/// base is another surface or runs its parameters another way.
+fn part_under(k: &Kernel, s: &Surface, sheet: &FaceSurface) -> Option<Extent2d> {
+    let kept = definition(&sheet.surface)?;
+    let box_ = kept.base_box(&sheet.uv_domain);
+    let zone = k.tolerances.zone_tol_3d;
+    let mid = box_.mid();
+    for u in [box_.u_min(), mid.x, box_.u_max()] {
+        for v in [box_.v_min(), mid.y, box_.v_max()] {
+            let uv = Point2::new(u, v);
+            match (s.evaluate_point(k, uv), kept.base().evaluate_point(k, uv)) {
+                (Ok(x), Ok(y)) if x.distance(y) <= zone => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(box_)
 }
 
 #[cfg(test)]

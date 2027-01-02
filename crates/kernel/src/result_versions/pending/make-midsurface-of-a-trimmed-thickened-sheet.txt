@@ -1,0 +1,1 @@
+make: Midsurface builds the wall of a trimmed surface that was thickened, where a saved one with other walls left it out (#38600)
