@@ -2360,8 +2360,10 @@ pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> Vec<usize> {
 
 /// For each number a profile had in the list up to 0.79, its number in the list of
 /// [`find_profiles`]. The cap where a circle rises a hair over a line was a profile then
-/// ([`HairlineCaps`]), and those after it had a higher number (#46902). A profile that is none any
-/// more, such as that cap, gets the length of the list returned, a number no profile has.
+/// (`HairlineCaps`), and those after it had a higher number (#46902). A profile that is none any
+/// more, such as that cap, gets the length of the list returned, a number no profile has. Only the
+/// caps are listed as they were: a profile the search finds since for another reason (#44935, #44941)
+/// is in both lists.
 pub fn profile_numbers_up_to_0_79(sk: &Sketch) -> Vec<usize> {
     numbers_now(sk, shown_area)
 }
@@ -4568,7 +4570,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
 
 /// Nest the loops of every island into profiles: a loop inside a loop of another connected
 /// component (from any island) becomes a hole of the innermost one containing it.
-fn assemble(sk: &Sketch, islands: &[Arc<Island>], listing: ListingArea) -> Vec<Profile> {
+fn assemble(sk: &Sketch, islands: &[Arc<Island>], listing: fn(&Profile) -> f64) -> Vec<Profile> {
     // The loops in the order one search over the whole sketch finds them, so ties in nesting and
     // ordering go the same way: whole circles in sketch order, then the traced faces in the order
     // of their first edge (edges follow the curves in sketch order).
