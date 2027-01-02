@@ -461,6 +461,18 @@ codegen-units = 16
 # binary). See docs/crash-reports.md.
 debug = "line-tables-only"
 
+# Cold crates outside modeling, file import/export, scripting, plugins, and rendering:
+# JSON schema generation (`schemars`), MCP server/tooling (`solidcraft-mcp`, `solidcraft-mcp-server`),
+# and OpenPGP release signature verification (`pgp`).
+[profile.release.package.schemars]
+opt-level = "z"
+[profile.release.package.solidcraft-mcp]
+opt-level = "z"
+[profile.release.package.solidcraft-mcp-server]
+opt-level = "z"
+[profile.release.package.pgp]
+opt-level = "z"
+
 # Local performance work: release without its thin LTO, incremental. A rebuild after an edit
 # drops from 1.5-2 minutes to 3-10 seconds (the thin LTO link of the app was most of it), for
 # about 4-7% more CPU time when running. Measure with it while iterating, and take the final numbers with
