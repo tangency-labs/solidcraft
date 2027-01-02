@@ -857,7 +857,8 @@ fn other_configuration(s: &Session, sessions: &mut ViewSessions, d: &Drawing, sh
                 let mut view = d.resolve_view(view.id).ok()?;
                 view.thread_symbols.value &= s.doc.has_modelled_threads();
                 let choice = sessions.choice(&view);
-                // (an exploded view only moves parts too)
+                // (the copy read is the configuration's alone, with its parts in place: an exploded view only moves
+                // them too, so no copy is made for that or for a position)
                 Some((choice.row()?, choice.thread_symbols()))
             })
             .collect();
