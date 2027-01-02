@@ -61,7 +61,7 @@ pub(super) fn with_parameters(c: Option<SelectedConfiguration>, map: &BTreeMap<S
     let parameters = LinkParameters::intern(map);
     match c {
         Some(c) => Some(SelectedConfiguration { parameters, ..c }),
-        None => parameters.map(|parameters| SelectedConfiguration { row: None, identity: None, parameters: Some(parameters) }),
+        None => parameters.map(|parameters| SelectedConfiguration { row: None, identity: None, parameters: Some(parameters), whole_bodies: false }),
     }
 }
 

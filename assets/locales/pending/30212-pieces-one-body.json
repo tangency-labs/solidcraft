@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "insert_design.whole_bodies": "إبقاء القطع المنفصلة جسمًا واحدًا",
+    "insert_design.whole_bodies_help": "الجسم المكوّن من عدة قطع لا تتلامس يأتي جسمًا واحدًا كما هو في تصميمه. عند الإيقاف تصبح كل قطعة جسمًا مستقلًا."
+  },
+  "de": {
+    "insert_design.whole_bodies": "Getrennte Teile als einen Körper behalten",
+    "insert_design.whole_bodies_help": "Ein Körper aus mehreren Teilen, die sich nicht berühren, kommt als ein Körper herein, wie in seinem Design. Aus: Jedes Teil wird ein eigener Körper."
+  },
+  "en": {
+    "insert_design.whole_bodies": "Keep separate pieces as one body",
+    "insert_design.whole_bodies_help": "A body made of several pieces that do not touch comes in as one body, as in its design. Off: each piece becomes a body of its own."
+  },
+  "he": {
+    "insert_design.whole_bodies": "שמירת חלקים נפרדים כגוף אחד",
+    "insert_design.whole_bodies_help": "גוף המורכב מכמה חלקים שאינם נוגעים זה בזה נכנס כגוף אחד, כמו בתכן שלו. כבוי: כל חלק נעשה גוף נפרד."
+  },
+  "ja": {
+    "insert_design.whole_bodies": "離れた部分を 1 つのボディのまま保持",
+    "insert_design.whole_bodies_help": "互いに接していない複数の部分からなるボディは、元のデザインと同じく 1 つのボディとして挿入されます。オフのときは、部分ごとに別のボディになります。"
+  },
+  "ko": {
+    "insert_design.whole_bodies": "떨어진 조각을 하나의 바디로 유지",
+    "insert_design.whole_bodies_help": "서로 닿지 않는 여러 조각으로 된 바디가 원래 디자인처럼 하나의 바디로 들어옵니다. 끄면 조각마다 별도의 바디가 됩니다."
+  },
+  "vi": {
+    "insert_design.whole_bodies": "Giữ các mảnh rời thành một khối",
+    "insert_design.whole_bodies_help": "Khối gồm nhiều mảnh không chạm nhau được chèn vào thành một khối, như trong thiết kế của nó. Tắt: mỗi mảnh trở thành một khối riêng."
+  },
+  "zh": {
+    "insert_design.whole_bodies": "将分离的部分保留为一个实体",
+    "insert_design.whole_bodies_help": "由多个互不接触的部分组成的实体会像在其设计中一样作为一个实体插入。关闭时，每个部分各成为一个实体。"
+  }
+}

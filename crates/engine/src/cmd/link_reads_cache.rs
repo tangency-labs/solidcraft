@@ -59,6 +59,8 @@ struct DiskConfiguration {
     row: Option<u64>,
     identity: Option<u64>,
     parameters: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    whole_bodies: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -75,6 +77,7 @@ impl DiskReadKey {
             row: cfg.row,
             identity: cfg.identity,
             parameters: cfg.parameters.map_or_else(Vec::new, |p| p.pairs().to_vec()),
+            whole_bodies: cfg.whole_bodies,
         });
         Self { file: key.file.to_string_lossy().into_owned(), configuration, step_names: key.step_names.clone(), step_mode: key.step_mode }
     }
