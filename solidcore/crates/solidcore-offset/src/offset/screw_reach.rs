@@ -9,6 +9,7 @@ pub(super) mod rounded_seam;
 pub(super) mod thread_core;
 mod thread_extent;
 pub(super) mod thread_off;
+mod thread_ridge;
 
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;

@@ -360,6 +360,7 @@ use crate::geom::attribute::ObjectKey;
 use crate::offset::offset_faces::SharpInside;
 use crate::offset::offset_geometry_creation::{is_faces_apart, make_edges_on_analytics_exact};
 use crate::offset::screw_reach;
+use crate::offset::screw_reach::thread_core::{rod_inset, RodInset};
 use crate::offset::shell_seams::SeamReport;
 use crate::sweep::topology_sweep::store::SweepIdentities;
 use crate::topology::edge::{NotificationStores, NotifyState};
@@ -7485,20 +7486,23 @@ fn run_shell_offset_closing(
                 return Ok((cavity, corners));
             }
         }
-        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
-        // cavity is its core's
-        let core = screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?;
-        let clipped = if core.is_some() {
-            core
-        } else {
-            // (not upstream, solidcraft#22792) nor does the wall keep a thread on a foot, or one
-            // with a chamfered end: the cavity is that of the body with the thread's core in its
-            // place
-            let cored = screw_reach::thread_off::threads_off(kernel, &attributed, faces, t)?;
-            let (from, kept) = cored
-                .as_ref()
-                .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
-            super::consumed::regularize(kernel, from, kept, t)?.or(cored)
+        // (not upstream, solidcraft#29672, solidcraft#41668) a rod whose modelled thread the
+        // wall consumes, whose cavity is its core's, or thins to a sharp ridge
+        let clipped = match rod_inset(kernel, &attributed, faces, t)? {
+            Some(RodInset::Cavity(cavity)) => {
+                return super::isolated::adopt(cavity, notifications);
+            }
+            Some(RodInset::Core(core, open)) => Some((core, open)),
+            None => {
+                // (not upstream, solidcraft#22792) nor does the wall keep a thread on a foot, or
+                // one with a chamfered end: the cavity is that of the body with the thread's core
+                // in its place
+                let cored = screw_reach::thread_off::threads_off(kernel, &attributed, faces, t)?;
+                let (from, kept) = cored
+                    .as_ref()
+                    .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
+                super::consumed::regularize(kernel, from, kept, t)?.or(cored)
+            }
         };
         let mut was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));

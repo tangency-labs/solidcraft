@@ -35358,6 +35358,177 @@ fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
     }
 }
 
+/// The volume of the ridge an inset by `wall` leaves of [`m8_rod`]'s thread over the root's
+/// inset, for each unit of length along the axis, and the radius of its sharp edge.
+///
+/// With `h = P / 2 pi` and `m = tan 30`, the ridge's upper flank is `z = h phi + s(r)`,
+/// `s(r) = 3/8 P - m (r - R)` its half width at the radius `r`, and its outward normal is along
+/// `m e_r - (h / r) e_phi + e_z`, of length `q(r) = sqrt(1 + m^2 + h^2 / r^2)`. The point moved
+/// `t` against it stands at the radius `r'`, `r'^2 = (r - t m / q)^2 + (t h / (r q))^2`, turned
+/// by `d = atan(t h / (r q) / (r - t m / q))`, and at the half width `s' = s - t / q - h d` from
+/// the ridge's middle. The lower flank mirrors it. So at the radius `r'` the ridge fills
+/// `2 s' / P` of the circle, and its volume is `2 pi / P` times the integral of `s'` over
+/// `r'^2`, from the root's inset `r' = R - t` to the edge, where `s' = 0`.
+fn ridge_left(wall: f64) -> (f64, f64) {
+    let pitch = 1.25;
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * pitch;
+    let (h, m) = (pitch / (2.0 * PI), 1.0 / det::sqrt(3.0));
+    let moved = |r: f64| {
+        let q = det::sqrt(1.0 + m * m + h * h / (r * r));
+        let (out, round) = (r - wall * m / q, wall * h / (r * q));
+        // the arc tangent of the small slope by its series: x < 0.2, so 0.2^25 / 25 is left
+        let x = round / out;
+        let turned = x
+            * (0..12)
+                .rev()
+                .fold(0.0, |sum, i| 1.0 / f64::from(2 * i + 1) - x * x * sum);
+        let half = 0.375 * pitch - m * (r - root) - wall / q - h * turned;
+        (out * out + round * round, half)
+    };
+    let zero = |f: &dyn Fn(f64) -> f64| {
+        let (mut lo, mut hi) = (root - 1.0, root + 1.0);
+        assert!(f(lo) < 0.0 && f(hi) > 0.0);
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            if f(mid) < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let from = zero(&|r| moved(r).0 - (root - wall) * (root - wall));
+    let to = zero(&|r| -moved(r).1);
+    let steps = 20_000;
+    let at = |i: i32| moved(from + (to - from) * f64::from(i) / f64::from(steps));
+    let sum: f64 = (0..steps)
+        .map(|i| {
+            let ((a, s), (b, w)) = (at(i), at(i + 1));
+            0.5 * (s + w) * (b - a)
+        })
+        .sum();
+    (2.0 * PI / pitch * sum, det::sqrt(moved(to).0))
+}
+
+/// solidcraft#41668: a shell of the M8 rod with a wall that uses up the crest of its thread's
+/// ridge and leaves some of the ridge below it. The crest is `P / 8` wide and each flank moves
+/// `t (sec 30 - tan 30)` into the ridge, so that is a wall from 0.108 P = 0.135 to
+/// 0.65 P = 0.812. The flanks' insets meet in a sharp edge below the crest's inset, so the
+/// cavity is the root's inset, the cylinder of radius `R - t`, and on it the ridge between
+/// those two flanks ([`ridge_left`]), cut by the caps' insets. Closed and with a cap open, the
+/// test checks the volume removed, the cavity's faces, edges and vertices, that none of its
+/// faces comes of the crest, and that the ridge's edge stands where the moved flanks cross.
+///
+/// The root's inset is one band winding up between the ridge's turns, cut where the cylinder's
+/// seam, a quarter turn from the thread's section, crosses it. There a turn of the band has its
+/// middle at `(k + 1/4) P` and its half width is `P / 2` less the ridge's: 0.283 for the wall
+/// 0.21875 and 0.409 for 0.4375. Between the cavity's ends that is eight turns, k = 0 to 7, so
+/// nine pieces, and with the top open a ninth turn from 9.904.
+///
+/// The crest's edges were offset onto each other, and Shell refused the rod after minutes: "an
+/// edge of its offset closes to nothing".
+#[test]
+fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+    let root = 4.0 - 5.0 * det::sqrt(3.0) / 16.0 * 1.25;
+    for (what, wall, low, high, opened, pieces) in [
+        ("0.21875", 0.21875, 0.21875, 10.0 - 0.21875, None, 9),
+        ("0.4375", 0.4375, 0.4375, 10.0 - 0.4375, None, 9),
+        ("bottom open", 0.4375, 0.0, 10.0 - 0.4375, Some(0.0), 9),
+        ("top open", 0.4375, 0.4375, 10.0, Some(10.0), 10),
+    ] {
+        let b = m8_rod(true, false);
+        let o = order(&b);
+        let open: Vec<usize> = opened
+            .iter()
+            .map(|&z: &f64| {
+                face(&b, &o, |e| {
+                    (e.min().z - z).abs() < 1e-9 && (e.max().z - z).abs() < 1e-9
+                })
+            })
+            .collect();
+        // the radii of a body's cylinders (the record may hold one as a cone of half angle 0, or
+        // a trimmed piece as the exact rational patch, its corners on the radius), how many
+        // faces are planes, and how many are swept by a screw
+        let read = |b: &Body| {
+            let (record, _) = b.to_record().unwrap();
+            let (mut radii, mut planes, mut swept) = (Vec::new(), 0, 0);
+            for f in &record.faces {
+                match &f.surface {
+                    Surface::Cylinder { radius, .. } => radii.push(*radius),
+                    Surface::Cone {
+                        radius_at_origin,
+                        half_angle,
+                        ..
+                    } if *half_angle == 0.0 => radii.push(*radius_at_origin),
+                    Surface::RationalSpline { homogeneous, .. } => {
+                        let corner = |row: &Vec<[f64; 4]>, end: usize| {
+                            let [x, y, _, w] = row[end * (row.len() - 1)];
+                            det::sqrt(x * x + y * y) / w
+                        };
+                        let (first, last) = (&homogeneous[0], homogeneous.last().unwrap());
+                        let radius = corner(first, 0);
+                        for r in [corner(first, 1), corner(last, 0), corner(last, 1)] {
+                            assert!((r - radius).abs() < 1e-9, "{what}: {r}, {radius}");
+                        }
+                        radii.push(radius);
+                    }
+                    Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                    Surface::Sweep { .. } => swept += 1,
+                    other => panic!("{what}: {}", format!("{other:?}").get(..60).unwrap_or("")),
+                }
+            }
+            (radii, planes, swept)
+        };
+        let (solid, counts, before) = (volume(&b), b.counts().unwrap(), read(&b));
+        shell(&b, &o, &open, -wall).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{what}: {}", report.text);
+        let inner = root - wall;
+        let (ridge, edge) = ridge_left(wall);
+        assert!(inner < edge && edge < 4.0 - wall, "{what}: the edge {edge}");
+        let want = (PI * inner * inner + ridge) * (high - low);
+        let removed = solid - volume(&b);
+        assert!(
+            (removed - want).abs() < 1e-6 * solid,
+            "{what}: {removed}, {want}"
+        );
+        let after = read(&b);
+        assert_eq!(after.2, before.2 + 2, "{what}: a flank on each side");
+        // an opened cap's face is the shell's rim, so it brings no plane of its own
+        let caps = if open.is_empty() { 2 } else { 1 };
+        assert_eq!(after.1, before.1 + caps, "{what}: the caps");
+        let near = after.0.iter().filter(|r| (*r - inner).abs() < 1e-9).count();
+        assert_eq!(near, pieces, "{what}: the root's inset");
+        assert_eq!(near + before.0.len(), after.0.len(), "{what}: no crest");
+        if open.is_empty() {
+            // n pieces of the root's band, two flanks and two caps. The band has n - 1 cuts,
+            // whose ends and its four corners on the caps are the 2 n + 2 vertices of its
+            // outline, of as many edges. The ridge's edge adds one edge and two vertices, and
+            // the flanks four lines on the caps.
+            let added = b.counts().unwrap();
+            let added = [0, 1, 2].map(|i| added[i] - counts[i]);
+            assert_eq!(
+                added,
+                [pieces + 4, 3 * pieces + 6, 2 * pieces + 4],
+                "{what}"
+            );
+        }
+        // the sharp edge stands at the flanks' crossing: it ends on both ends of the cavity
+        let (record, _) = b.to_record().unwrap();
+        for z in [low, high] {
+            let ends = record.vertices.iter().filter(|v| {
+                let [x, y, h] = v.point;
+                (det::sqrt(x * x + y * y) - edge).abs() < 1e-6 && (h - z).abs() < 1e-6
+            });
+            assert_eq!(ends.count(), 1, "{what}: the edge's end at {z}");
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#43159 review: at the inside corner of an L-shaped rib on a plate, with a
 /// foot fillet of 0.461131 all round, two slots cut a piece of the fillet free of the plate. The
 /// plate's face moved 0.058888 in took the pieces of fillet beside it along and left that one where

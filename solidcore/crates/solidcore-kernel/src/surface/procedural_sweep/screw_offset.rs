@@ -24,16 +24,25 @@ use crate::blend::fillet_section::interval::box3::{
     add, boxed, cross, dot, norm, norm_squared, scale, subtract, Box3,
 };
 use crate::blend::fillet_section::interval::Ivl;
+use crate::blend::fillet_section::tay::{tay_sqrt, TayN};
 use crate::error::{Result, SolidError};
+use crate::kernel::CancelToken;
 use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 
 const OP: &str = "surface::procedural_sweep::screw_offset";
 const MAX_LEAVES: usize = 16_384;
 const MAX_DEPTH: u32 = 48;
+/// The most spans of a fitted meridian section ([`ScrewOffsetSection::approximate_meridian`]).
+const MAX_MERIDIAN_SPANS: u32 = 256;
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
+}
+
+/// Stops a budgeted search when the operation is cancelled.
+fn cancelled(cancel: Option<&CancelToken>) -> Result<()> {
+    cancel.map_or(Ok(()), |token| token.check(OP))
 }
 
 fn finite(v: Vec3) -> bool {
@@ -557,40 +566,12 @@ impl ScrewOffsetSection {
         parameter: Ivl,
         radial: Vec3,
     ) -> Result<crate::blend::fillet_section::tay::Tay<Ivl>> {
-        use crate::blend::fillet_section::tay::{tay_sqrt, Tay};
-        if !parameter.lo.is_finite() || !parameter.hi.is_finite() || parameter.lo > parameter.hi {
-            return Err(bad("invalid meridian Taylor interval"));
-        }
+        use crate::blend::fillet_section::tay::Tay;
         let constant = |v| Tay::of_terms(v, Ivl::from(0.0));
-        let variable = Tay::of_terms(parameter, Ivl::from(1.0));
         let (e, f, _) = self.meridian_frame(radial)?;
-        let v = self
-            .normal_start_box
-            .into_iter()
-            .zip(self.normal_rate_box)
-            .map(|(a, b)| constant(a) + constant(b) * variable)
-            .collect::<Vec<_>>();
-        let squared = v
-            .iter()
-            .fold(constant(Ivl::from(0.0)), |sum, &x| sum + x * x);
-        if squared.at(0).lo <= 0.0 {
-            return Err(bad("meridian Taylor normal is not proved regular"));
-        }
-        let length = tay_sqrt(&squared);
         let mut x = constant(Ivl::from(0.0));
         let mut y = constant(Ivl::from(0.0));
-        for (((((start, rate), normal), origin), ex), fy) in self
-            .start_box
-            .into_iter()
-            .zip(self.tangent_box)
-            .zip(v)
-            .zip(boxed(self.origin.to_array()))
-            .zip(e)
-            .zip(f)
-        {
-            let component = constant(start - origin)
-                + constant(rate) * variable
-                + constant(Ivl::from(self.distance)) * normal / length;
+        for ((component, ex), fy) in self.offset_series(parameter)?.into_iter().zip(e).zip(f) {
             x = x + constant(ex) * component;
             y = y + constant(fy) * component;
         }
@@ -607,6 +588,38 @@ impl ScrewOffsetSection {
             return Err(bad("meridian Taylor coefficients overflowed"));
         }
         Ok(q)
+    }
+
+    /// The Taylor series of the exact offset generator, measured from the motion's origin, about
+    /// every parameter of the interval `parameter`: `N` coefficients of each coordinate, the
+    /// `i`-th the enclosure of its `i`-th derivative over `i!`.
+    ///
+    /// # Errors
+    /// An invalid interval, or one where the normal is not proved regular.
+    fn offset_series<const N: usize>(&self, parameter: Ivl) -> Result<[TayN<Ivl, N>; 3]> {
+        if !parameter.lo.is_finite() || !parameter.hi.is_finite() || parameter.lo > parameter.hi {
+            return Err(bad("invalid meridian Taylor interval"));
+        }
+        let constant = |v| TayN::of_terms(v, Ivl::from(0.0));
+        let variable = TayN::of_terms(parameter, Ivl::from(1.0));
+        let along = |[ax, ay, az]: Box3, [bx, by, bz]: Box3| {
+            [(ax, bx), (ay, by), (az, bz)].map(|(a, b)| constant(a) + constant(b) * variable)
+        };
+        let v = along(self.normal_start_box, self.normal_rate_box);
+        let squared = v
+            .iter()
+            .fold(constant(Ivl::from(0.0)), |sum, &x| sum + x * x);
+        if squared.at(0).lo <= 0.0 {
+            return Err(bad("meridian Taylor normal is not proved regular"));
+        }
+        let length = tay_sqrt(&squared);
+        let line = along(
+            subtract(self.start_box, boxed(self.origin.to_array())),
+            self.tangent_box,
+        );
+        let [[px, py, pz], [nx, ny, nz]] = [line, v];
+        Ok([(px, nx), (py, ny), (pz, nz)]
+            .map(|(point, normal)| point + constant(Ivl::from(self.distance)) * normal / length))
     }
 
     /// Upper speeds in source parameter and physical angle, over all turns.
@@ -867,6 +880,247 @@ impl ScrewOffsetSection {
         Ok((curve, bound))
     }
 
+    /// Fit a cubic B-spline with a continuous tangent to the exact section in the axial
+    /// half-plane of `radial`, over the generator interval `domain`. Its points are the
+    /// generator's, each taken back along its own screw orbit into that half-plane, so the
+    /// screw motion carries the exact curve over the exact offset surface; it carries the fit
+    /// as far from that surface as the fit is from the exact curve. The fit's two ends are put
+    /// on `ends`, each a radius and an axial height, so that sections that meet share a point.
+    /// The curve stands `lift` along the axis from the section.
+    ///
+    /// Returns the curve, parameterised as the generator, and a bound of its distance from the
+    /// exact section at the same parameter, over the whole interval and with the rounding of
+    /// its control points.
+    ///
+    /// # Errors
+    /// Those of [`Self::meridian`] and of the regularity certificate, an interval that is not
+    /// finite and ascending, a fit not certified within `tolerance` in
+    /// [`MAX_MERIDIAN_SPANS`] spans, and a cancellation of `cancel`, checked for each fit and
+    /// each span of its certificate.
+    pub fn approximate_meridian(
+        &self,
+        domain: [f64; 2],
+        radial: Vec3,
+        ends: [Point2; 2],
+        lift: f64,
+        tolerance: f64,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(BSplineCurve, f64)> {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err(bad("a section tolerance must be finite and positive"));
+        }
+        let width = profile_width(domain)?;
+        let [from, to] = domain;
+        self.certify_regular(from, to)?;
+        let mut spans = 1_u32;
+        while spans <= MAX_MERIDIAN_SPANS {
+            cancelled(cancel)?;
+            let mut knots = vec![from];
+            for i in 1..spans {
+                knots.push(from + width * (f64::from(i) / f64::from(spans)));
+            }
+            knots.push(to);
+            let mut pieces = Vec::new();
+            for pair in knots.windows(2) {
+                let [a, b] = *pair else { continue };
+                let (p, q) = (self.meridian(a, radial)?, self.meridian(b, radial)?);
+                let start = if a == from { ends[0] } else { p.point };
+                let end = if b == to { ends[1] } else { q.point };
+                let third = (b - a) / 3.0;
+                let ahead =
+                    Point2::new(start.x + p.tangent.x * third, start.y + p.tangent.y * third);
+                let behind = Point2::new(end.x - q.tangent.x * third, end.y - q.tangent.y * third);
+                pieces.push([start, ahead, behind, end]);
+            }
+            if let Some(bound) =
+                self.meridian_fit_bound(&knots, &pieces, radial, (tolerance, cancel))?
+            {
+                let (curve, rounding) = self.meridian_curve(&knots, &pieces, radial, lift)?;
+                let bound = (Ivl::from(bound) + Ivl::from(rounding)).hi;
+                if bound <= tolerance {
+                    return Ok((curve, bound));
+                }
+            }
+            spans *= 2;
+        }
+        Err(bad("the meridian section is not fitted within its budget"))
+    }
+
+    /// A bound of the distance of the cubic `pieces` between `knots` from the exact meridian
+    /// section at the same parameters, or `None` where it is not proved to be within
+    /// `tolerance`.
+    ///
+    /// The cubic that takes a function's values and derivatives at both ends of a span of the
+    /// width `w` lies within `w^4 / 384` times its greatest fourth derivative of it (the error
+    /// of Hermite interpolation). The derivative is enclosed over the span by its Taylor series
+    /// in interval arithmetic. The poles of `pieces` stray from that cubic's by their rounding,
+    /// and at the ends by the points put there, and a cubic strays no farther than its poles.
+    fn meridian_fit_bound(
+        &self,
+        knots: &[f64],
+        pieces: &[[Point2; 4]],
+        radial: Vec3,
+        (tolerance, cancel): (f64, Option<&CancelToken>),
+    ) -> Result<Option<f64>> {
+        let size = |x: Ivl, y: Ivl| (x.square() + y.square()).sqrt();
+        let mut bound = 0.0_f64;
+        for (pair, piece) in knots.windows(2).zip(pieces) {
+            cancelled(cancel)?;
+            let [a, b] = *pair else { continue };
+            let width = Ivl::from(b) - Ivl::from(a);
+            let third = width / Ivl::from(3.0);
+            let [p, q] = [
+                self.meridian_bounds(a, a, radial)?,
+                self.meridian_bounds(b, b, radial)?,
+            ];
+            let exact = [
+                (p.radius, p.height),
+                (
+                    p.radius + p.radius_rate * third,
+                    p.height + p.height_rate * third,
+                ),
+                (
+                    q.radius - q.radius_rate * third,
+                    q.height - q.height_rate * third,
+                ),
+                (q.radius, q.height),
+            ];
+            let mut poles = 0.0_f64;
+            for (&(r, h), pole) in exact.iter().zip(piece) {
+                let off = size(r - Ivl::from(pole.x), h - Ivl::from(pole.y)).hi;
+                if !off.is_finite() {
+                    return Ok(None);
+                }
+                poles = poles.max(off);
+            }
+            let Some([radius, height]) = self.meridian_fourth(Ivl::new(a, b), radial)? else {
+                return Ok(None);
+            };
+            // a fourth derivative is 24 times the series' coefficient
+            let square = width.square();
+            let share = square * square / Ivl::from(16.0);
+            let span = (size(radius, height) * share + Ivl::from(poles)).hi;
+            // (written to refuse a bound that is not a number)
+            if !(span <= tolerance) {
+                return Ok(None);
+            }
+            bound = bound.max(span);
+        }
+        Ok(Some(bound))
+    }
+
+    /// The fourth Taylor coefficients of the meridian section's radius and height about every
+    /// parameter of `parameter`; `None` where the interval does not prove a regular open
+    /// meridian chart.
+    fn meridian_fourth(&self, parameter: Ivl, radial: Vec3) -> Result<Option<[Ivl; 2]>> {
+        let chart = self.meridian_family_chart_bounds(
+            parameter.lo,
+            parameter.hi,
+            radial,
+            Ivl::from(self.distance),
+        )?;
+        if chart.is_none() {
+            return Ok(None);
+        }
+        let constant = |v| TayN::<Ivl, 5>::of_terms(v, Ivl::from(0.0));
+        let series = self.offset_series(parameter)?;
+        let (e, f, axis) = self.meridian_frame(radial)?;
+        let [x, y, z] = [e, f, axis].map(|direction| {
+            series
+                .iter()
+                .zip(direction)
+                .fold(constant(Ivl::from(0.0)), |sum, (&p, d)| {
+                    sum + constant(d) * p
+                })
+        });
+        let squared = x * x + y * y;
+        let radius = tay_sqrt(&squared);
+        // The phase is atan2(y, x), so its rate is (x y' - y x') / (x^2 + y^2), and its fourth
+        // coefficient a quarter of the rate's third.
+        let rate = |u: &TayN<Ivl, 5>| {
+            let mut rate = constant(Ivl::from(0.0));
+            for (i, factor) in [1.0, 2.0, 3.0, 4.0].into_iter().enumerate() {
+                rate.set(i, u.at(i + 1) * Ivl::from(factor));
+            }
+            rate
+        };
+        let turning = (x * rate(&y) - y * rate(&x)) / squared;
+        let phase = turning.at(3) / Ivl::from(4.0);
+        Ok(Some([radius.at(4), z.at(4) - self.rise_box * phase]))
+    }
+
+    /// The cubic `pieces` of radii and heights between `knots` as one curve in the axial
+    /// half-plane of `radial`, `lift` along the axis from where they stand, and a bound of the
+    /// rounding of its control points.
+    fn meridian_curve(
+        &self,
+        knots: &[f64],
+        pieces: &[[Point2; 4]],
+        radial: Vec3,
+        lift: f64,
+    ) -> Result<(BSplineCurve, f64)> {
+        let axis = self.axis / self.axis.length();
+        let reference = radial - axis * radial.dot(axis);
+        let out = reference / reference.length();
+        let (out_box, _, axis_box) = self.meridian_frame(radial)?;
+        let mut poles = Vec::new();
+        let (mut rounding, mut joint) = (0.0_f64, 0.0_f64);
+        for (i, piece) in pieces.iter().enumerate() {
+            let last = i + 1 == pieces.len();
+            for (j, p) in piece.iter().enumerate() {
+                // the curve has no pole where two pieces meet: its double knot puts it on the
+                // segment between the poles beside that point
+                if (j == 0 && i > 0) || (j == 3 && !last) {
+                    continue;
+                }
+                let pole = self.origin + out * p.x + axis * (p.y + lift);
+                let exact = add(
+                    boxed(self.origin.to_array()),
+                    add(
+                        scale(out_box, Ivl::from(p.x)),
+                        scale(axis_box, Ivl::from(p.y) + Ivl::from(lift)),
+                    ),
+                );
+                rounding = rounding.max(norm(subtract(boxed(pole.to_array()), exact)).hi);
+                poles.push(pole);
+            }
+        }
+        for (pieces, knots) in pieces.windows(2).zip(knots.windows(3)) {
+            let ([[_, _, p, at], [_, q, _, _]], [a, b, c]) = (pieces, knots) else {
+                continue;
+            };
+            let share = (Ivl::from(*b) - Ivl::from(*a)) / (Ivl::from(*c) - Ivl::from(*a));
+            let off = [(p.x, q.x, at.x), (p.y, q.y, at.y)].map(|(p, q, at)| {
+                let p = Ivl::from(p);
+                p + (Ivl::from(q) - p) * share - Ivl::from(at)
+            });
+            let [x, y] = off;
+            joint = joint.max((x.square() + y.square()).sqrt().hi);
+        }
+        let mut multiplicities = vec![2; knots.len()];
+        for end in [0, knots.len().saturating_sub(1)] {
+            if let Some(m) = multiplicities.get_mut(end) {
+                *m = 4;
+            }
+        }
+        let curve = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &poles,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &multiplicities,
+            knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?;
+        let rounding = (Ivl::from(rounding) + Ivl::from(joint)).hi;
+        if !rounding.is_finite() {
+            return Err(bad("the fitted section is outside the finite range"));
+        }
+        Ok((curve, rounding))
+    }
+
     /// Enclose the pointwise seed error at a fixed profile coordinate. Only a
     /// single span of the already certified piecewise-linear profile is needed;
     /// at a knot the caller can use the certificate for the whole profile.
@@ -1030,6 +1284,66 @@ mod tests {
                 let actual = section.evaluate(parameter).unwrap().0;
                 assert!((actual - interpolated).length() <= net.bound);
             }
+        }
+    }
+
+    /// The fitted meridian section stays within its bound of the exact one, whose points are
+    /// the generator's turned back by their phase and lowered by the screw's rise over it
+    /// ([`the_meridian_phase_recovers_the_original_generator`]), and ends on the points given.
+    #[test]
+    fn a_fitted_meridian_section_stays_within_its_bound() {
+        let section = ScrewOffsetSection::new(
+            Vec3::new(8.6, 0.0, -0.3),
+            Vec3::new(10.0, 0.0, 0.5),
+            &motion(),
+            -0.4,
+        )
+        .unwrap();
+        let radial = Vec3::new(1.0, 0.0, 0.0);
+        let (from, to, lift) = (-0.25, 1.1, 7.5);
+        let exact = |x: f64| {
+            let p = section.evaluate(x).unwrap().0;
+            let phase = det::atan2(p.y, p.x);
+            Vec3::new(det::hypot(p.x, p.y), 0.0, p.z - 2.5 / TAU * phase)
+        };
+        let ends = [from, to].map(|x| Point2::new(exact(x).x, exact(x).z));
+        for tolerance in [1e-5, 1e-9] {
+            let (curve, bound) = section
+                .approximate_meridian([from, to], radial, ends, lift, tolerance, None)
+                .unwrap();
+            assert!(bound <= tolerance);
+            for i in 0..=1000 {
+                let x = from + (to - from) * f64::from(i) / 1000.0;
+                let fitted = curve.evaluate(x, 0, false, false).unwrap()[0];
+                let off = (fitted - exact(x) - Vec3::new(0.0, 0.0, lift)).length();
+                assert!(off <= bound + 1e-13, "at {x}: {off}, {bound}");
+            }
+        }
+        // an end given farther off than the tolerance is no fit of the section
+        let apart = [Point2::new(ends[0].x + 1e-3, ends[0].y), ends[1]];
+        assert!(section
+            .approximate_meridian([from, to], radial, apart, lift, 1e-5, None)
+            .is_err());
+        for (domain, tolerance) in [
+            ([to, from], 1e-5),
+            ([from, f64::NAN], 1e-5),
+            ([from, f64::INFINITY], 1e-5),
+            ([from, to], 0.0),
+            ([from, to], f64::NAN),
+        ] {
+            assert!(section
+                .approximate_meridian(domain, radial, ends, lift, tolerance, None)
+                .is_err());
+        }
+        // a cancelled token stops the fit, and a fit that is under way stops in its certificate
+        for polls in [0, 3] {
+            let token = CancelToken::after_polls(polls);
+            let stopped =
+                section.approximate_meridian([from, to], radial, ends, lift, 1e-9, Some(&token));
+            assert!(
+                stopped.is_err_and(|e| e.is_cancelled()),
+                "after {polls} polls"
+            );
         }
     }
 
