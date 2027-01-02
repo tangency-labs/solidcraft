@@ -2523,10 +2523,7 @@ fn crossing_short_sides(x: &Body, trimmed_x: &Body, target: &Target, other: &Bod
         if gap.at(*mid)? <= touch {
             continue;
         }
-        // Only close an uncovered slot bounded on BOTH sides by the cut line: collect this edge's
-        // coplanar boundary run across face joins and require both outer endpoints of that run to
-        // lie on `cut_edges`. That rejects free sides and slanted sides of a narrow wall whose
-        // far end sits off the other surface.
+        // Collect the whole run across face joins before classifying its ends.
         let run = run_edges(&trimmed_rim, k);
         let mut counts: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
         for &rk in &run {
@@ -2540,19 +2537,28 @@ fn crossing_short_sides(x: &Body, trimmed_x: &Body, target: &Target, other: &Bod
         if outer_ends.len() != 2 {
             continue;
         }
-        let mut both_on_cut = true;
+        // A slot meets the cut at both ends. At a crossing near a corner
+        // (#45644) just one end meets it. The other end can reach the cut
+        // by continuing the adjoining side only if that side approaches the
+        // tool as it comes to the corner. A narrow wall's level top, for
+        // example, cannot run down to the floor by continuing sideways.
+        let mut on_cut = 0;
+        let mut approaching = false;
         for &vid in &outer_ends {
-            let Some(v) = trimmed_rec.vertices.get(vid as usize) else {
-                both_on_cut = false;
-                break;
-            };
-            let pt = Vec3::new(v.point[0], v.point[1], v.point[2]);
-            if distance_to(pt, cut, Members::Edges(&cut_edges))? > touch {
-                both_on_cut = false;
-                break;
+            let Some(v) = trimmed_rec.vertices.get(vid as usize) else { continue };
+            let pt = Vec3::from(v.point);
+            if distance_to(pt, cut, Members::Edges(&cut_edges))? <= touch {
+                on_cut += 1;
+                continue;
+            }
+            let corner_gap = gap.at(pt)?;
+            for (j, (beside, ends)) in trimmed_rim.edges.iter().enumerate() {
+                if ends.contains(&vid) && !run.contains(&j) && gap.at(*beside)? > corner_gap + touch {
+                    approaching = true;
+                }
             }
         }
-        if !both_on_cut {
+        if on_cut == 0 || (on_cut == 1 && !approaching) {
             continue;
         }
         // Must head toward the target surface AND toward the actual cut edges on `cut` (rejecting
@@ -2569,6 +2575,15 @@ fn crossing_short_sides(x: &Body, trimmed_x: &Body, target: &Target, other: &Bod
             Err(err) => return Err(err),
         };
         let Some(closest_cut) = crate::distance::point_closest(*mid, cut, Members::Edges(&cut_edges))? else { continue };
+        // A cut running beyond a corner faces two rim edges. Extend the
+        // one facing the cut across its width, not the one running out
+        // along the cut. The angle bisector separates the two directions.
+        if on_cut == 1
+            && !cad_geom::affine::direction_cosine(inward.into(), (*mid - closest_cut.to).into())
+                .is_some_and(|cosine| cosine > std::f64::consts::FRAC_1_SQRT_2)
+        {
+            continue;
+        }
         let here_cut = closest_cut.distance;
         if here_cut <= touch {
             continue;
@@ -3608,6 +3623,44 @@ mod tests {
 
     /// A sheet that stops 3 short of the other (x = 0, z = 3…10) is refused until extended to
     /// meet it; extended, the two still make the L.
+    /// #45644. The line y = 15 + 5x/22 bisects the full 40 by 30 floor.
+    #[test]
+    fn p1_floor_reaches_a_slanted_wall_across_the_whole_width() {
+        let plane = Plane::new(Vec3::new(0.0, 15.0, 0.0), Vec3::new(22.0, 5.0, 0.0), Vec3::Z).unwrap();
+        let wall = rect(&plane, -23.0, -10.0, 23.0, 20.0);
+        for depth in [30.0, 15.0] {
+            let floor = rect(&Plane::XY, -20.0, 0.0, 20.0, depth);
+            let ka = TrimKeep::Side(Vec3::new(0.0, 0.2, 0.0));
+            let kb = TrimKeep::Side(Vec3::new(0.0, 15.0, 19.0));
+            let (a, b) = mutual_trim(&floor, &wall, ka, kb, true).unwrap();
+            assert!(rel(area(&a), 600.0) < 1e-7, "depth {depth}, area {}", area(&a));
+            let sewn = stitch(&[&a, &b], 0.0).unwrap();
+            let record = crate::native::shared_brep_record(&sewn).unwrap();
+            // The wall extends past both ends of the floor. The shared
+            // edges must cover its intersection with the entire floor.
+            let mut spans = Vec::new();
+            for edge in &record.edges {
+                let [left, right] = edge.uses.as_slice() else { continue };
+                if left.face == right.face {
+                    continue;
+                }
+                let [x0, x1] = edge.vertices.map(|v| {
+                    let [x, y, z] = record.vertices[v as usize].point;
+                    assert!((y - 15.0 - 5.0 * x / 22.0).abs() < 1e-7 && z.abs() < 1e-7);
+                    x
+                });
+                spans.push((x0.min(x1), x0.max(x1)));
+            }
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut end = -20.0;
+            for (lo, hi) in spans {
+                assert!((lo - end).abs() < 1e-7, "depth {depth}, expected seam at {end}, got {lo}");
+                end = hi;
+            }
+            assert!((end - 20.0).abs() < 1e-7, "depth {depth}, seam ended at {end}");
+        }
+    }
+
     #[test]
     fn a_short_sheet_is_extended_to_meet() {
         let a = rect(&Plane::XY, -10.0, 0.0, 10.0, 10.0);
