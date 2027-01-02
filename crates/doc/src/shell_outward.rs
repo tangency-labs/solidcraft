@@ -499,8 +499,10 @@ pub(crate) fn without_used_up_rounds(b: &Body, open: &[usize], out: f64) -> std:
 /// The kernel's, asked for a point inside a face.
 pub(crate) fn opened_and_walls(b: &Body, open: &[Vec3]) -> std::result::Result<(Vec<usize>, Vec<Vec3>), KernelError> {
     let picked: Vec<usize> = open.iter().filter_map(|q| b.nearest_face(*q)).map(|(_, face)| face).collect();
-    let walls = (0..b.face_count()).filter(|f| !picked.contains(f)).map(|f| b.point_inside_face(f));
-    Ok((solidcraft_kernel::with_same_surface(b, &picked), walls.collect::<std::result::Result<_, _>>()?))
+    let opened = solidcraft_kernel::with_same_surface(b, &picked);
+    // (moving the other half of a picked face would take the picked half with it)
+    let walls = (0..b.face_count()).filter(|f| !opened.contains(f)).map(|f| b.point_inside_face(f)).collect::<std::result::Result<_, _>>()?;
+    Ok((opened, walls))
 }
 
 /// What a Shell says of a wall that runs out thin at `p` ([`thin_beside`]).

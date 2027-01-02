@@ -631,6 +631,63 @@ fn rounds_of_a_pocket_no_larger_than_the_wall_end_in_sharp_corners() {
     }
 }
 
+/// #43354: a bore whose wall a STEP file holds as two half cylinders, in a block with a pocket whose
+/// rounds are no larger than the wall. A pick on either half opens the whole bore. With the other half
+/// moved out as a wall, the picked one went with it and 2 mm of metal stood in the bore (22241.172
+/// mm³ where 21034.801 is right). By hand: the block grown by `t` all round, less the bore and the
+/// pocket narrower by `t`, less the part.
+#[test]
+fn a_bore_of_two_halves_is_opened_whole_beside_rounds_used_up() {
+    let text = include_str!("../../../tests/step-regressions/block_hole_two_half_arc_rims.step");
+    // The bore's one face becomes two, parted by a line at x = 35 and one at x = 25.
+    let halves = "#901=CARTESIAN_POINT('',(35.0,20.0,0.));
+#902=CARTESIAN_POINT('',(25.0,20.0,0.));
+#903=DIRECTION('',(0.,0.,1.));
+#904=VECTOR('',#903,1.);
+#905=LINE('',#901,#904);
+#906=LINE('',#902,#904);
+#907=EDGE_CURVE('',#7,#18,#905,.T.);
+#908=EDGE_CURVE('',#9,#20,#906,.T.);
+#911=ORIENTED_EDGE('',*,*,#21,.T.);
+#912=ORIENTED_EDGE('',*,*,#908,.F.);
+#913=ORIENTED_EDGE('',*,*,#10,.F.);
+#914=ORIENTED_EDGE('',*,*,#907,.T.);
+#915=EDGE_LOOP('',(#911,#912,#913,#914));
+#916=FACE_OUTER_BOUND('',#915,.T.);
+#917=ADVANCED_FACE('',(#916),#189,.F.);
+#921=ORIENTED_EDGE('',*,*,#22,.T.);
+#922=ORIENTED_EDGE('',*,*,#907,.F.);
+#923=ORIENTED_EDGE('',*,*,#11,.F.);
+#924=ORIENTED_EDGE('',*,*,#908,.T.);
+#925=EDGE_LOOP('',(#921,#922,#923,#924));
+#926=FACE_OUTER_BOUND('',#925,.T.);
+#927=ADVANCED_FACE('',(#926),#189,.F.);
+";
+    let (shell, closed) = ("#193=CLOSED_SHELL", "#178,#192)");
+    assert_eq!((text.matches(shell).count(), text.matches(closed).count()), (1, 1));
+    let text = text.replace(shell, &format!("{halves}{shell}")).replace(closed, "#178,#917,#927)");
+    let file = std::env::temp_dir().join(format!("solidcraft_bore_of_two_halves_{}.step", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    let pi = std::f64::consts::PI;
+    let (q, r, t) = (1.0 - pi / 4.0, 1.5, 2.0);
+    for at in [[30, 25, 10], [30, 15, 10]] {
+        let mut s = crate::session();
+        run(&mut s, "file.insert_step", json!({"path": file.to_str().unwrap(), "link": false}));
+        assert_eq!(s.model.state().bodies[0].body.face_count(), 8, "the bore's wall is two faces");
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [6, 8, 6], "length": 12, "width": 24, "height": 30, "operation": "cut", "targets": ["HalfArcs_b01"]}),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[6, 8, 13], [18, 8, 13], [6, 32, 13], [18, 32, 13]], "radius": r}));
+        run(&mut s, "solid.shell", json!({"faces": [at], "thickness": t, "direction": "outside"}));
+        let bore = 25.0 * pi;
+        let part = 60.0 * 40.0 * 20.0 - bore * 20.0 - (12.0 * 24.0 - 4.0 * q * r * r) * 14.0;
+        check(&s, 64.0 * 44.0 * 24.0 - bore * 24.0 - 8.0 * 20.0 * 14.0 - part);
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
 /// #42675: where metal is left over the opening, the Shell says so. A boss with a round of 1 mm at the
 /// foot of one side and one of 3 mm opposite, the plate's top beside it opened, walls of 1.5 mm outward:
 /// the small round is used up, the large one is not, and a wall runs on over the plate. Direction Inside
