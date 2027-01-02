@@ -197,6 +197,147 @@ fn a_thin_wall_of_an_area_follows_its_outline_not_the_whole_curves() {
     assert!(x0 < -19.0 && x1 > 79.0, "{x0} {x1}");
 }
 
+/// #44879: a wall along the outline of the second rectangle of a sketch stays on it when the first
+/// one is deleted, with a third one after it or none, also in a design saved and opened before and
+/// after. The picked 4 x 6 rectangle's wall, 1 thick inside, has the area 24 - 2 x 4; that of the
+/// third one, 10 x 20, would have 200 - 8 x 18.
+#[test]
+fn an_outline_wall_stays_on_its_profile_when_an_earlier_one_is_deleted() {
+    let reopened = |s: &Session| {
+        let mut s = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
+        s.refresh();
+        s
+    };
+    let on_the_second = |s: &mut Session, context: &str| {
+        no_errors(s, context);
+        close(volume(s), 16.0 * 10.0);
+        for (got, want) in plan_bounds(s).into_iter().zip([20.0, 0.0, 24.0, 6.0]) {
+            assert!((got - want).abs() < 1e-6, "{context}: {got} for {want}");
+        }
+    };
+    for third in [false, true] {
+        for saved in [false, true] {
+            let context = format!("third {third}, saved {saved}");
+            let mut s = Session::default();
+            let first = rectangles(&mut s, third);
+            let wall = json!({"sketch": "Path", "profiles": [1], "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"});
+            run(&mut s, "solid.extrude", wall);
+            on_the_second(&mut s, &context);
+            if saved {
+                s = reopened(&s);
+                on_the_second(&mut s, &context);
+            }
+            delete_from_path(&mut s, &first);
+            on_the_second(&mut s, &format!("{context}, deleted"));
+            on_the_second(&mut reopened(&s), &format!("{context}, deleted and opened again"));
+        }
+    }
+}
+
+/// #44879: a wall along picked curves uses no profile and stores none: its feature is saved as
+/// before, and stays the same when a rectangle beside it is deleted.
+#[test]
+fn a_wall_along_curves_stores_no_profile() {
+    let mut s = Session::default();
+    let first = rectangles(&mut s, false);
+    let sketch = s.doc.find_feature("Path").unwrap().id;
+    let state = s.model.state();
+    let second: Vec<String> = state.sketch(sketch).unwrap().sketch.curves.iter().map(|c| c.id.clone()).filter(|id| !first.contains(id)).collect();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Path", "curves": second, "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"}),
+    );
+    let kind = |s: &Session| s.doc.find_feature("Wall").unwrap().kind.clone();
+    let before = kind(&s);
+    let solidcraft_doc::FeatureKind::Extrude { thin: Some(thin), profiles, .. } = &before else { panic!("{before:?}") };
+    assert!(!thin.outline && matches!(profiles, solidcraft_doc::ProfileSel::All), "{before:?}");
+    close(volume(&mut s), 16.0 * 10.0);
+    delete_from_path(&mut s, &first);
+    no_errors(&s, "deleted");
+    assert_eq!(kind(&s), before);
+    close(volume(&mut s), 16.0 * 10.0);
+}
+
+/// #44879: a line drawn across the picked rectangle cuts it in two. The wall keeps to the outline
+/// of both pieces together, the rectangle that was picked, and says what it took, as a solid
+/// extrude of the same pick does.
+#[test]
+fn an_outline_wall_says_when_its_profile_is_cut_in_two() {
+    let mut s = Session::default();
+    rectangles(&mut s, false);
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Path", "profiles": [1], "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"}),
+    );
+    run(&mut s, "solid.extrude", json!({"sketch": "Path", "profiles": [1], "distance": 10, "operation": "new", "name": "Solid"}));
+    let warning = |s: &Session, name: &str| s.model.result(s.doc.find_feature(name).unwrap().id).unwrap().warning.clone().unwrap_or_default();
+    assert_eq!([warning(&s, "Wall"), warning(&s, "Solid")], ["", ""]);
+    // The wall's 16 mm² and the whole rectangle's 24 mm², 10 high.
+    close(volume(&mut s), 160.0 + 240.0);
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[22, 0], [22, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_errors(&s, "cut in two");
+    close(volume(&mut s), 160.0 + 240.0);
+    let says = warning(&s, "Wall");
+    assert!(says.contains("is cut by another curve now; using the 2 pieces inside it"), "{says}");
+    assert_eq!(says, warning(&s, "Solid"));
+}
+
+/// #44879: a wall along the outline of a whole face keeps the face as its profile, and its sides
+/// are named by the curves of the sketch's projection. When a slot grows across the face and
+/// splits it, those curves are not made again under the wall: the sketch keeps its last outline and
+/// the wall says so. The 30 x 30 face has a 1 x 20 slot in it: walls 0.25 thick inside both have the
+/// areas 900 - 29.5 x 29.5 and 20 - 0.5 x 19.5, together 40, and are 3 high.
+#[test]
+fn an_outline_wall_of_a_face_keeps_its_curves_when_the_face_splits() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 2, "center": [0, 0, 6], "operation": "join", "targets": ["B"]}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": "w", "height": 1, "center": [13.5, 0, 6.5], "operation": "cut", "targets": ["B"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 7]}, "name": "Top"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Top", "profiles": [{"point": [0, 0]}], "thin": true, "thickness": 0.25, "side": "inside", "distance": 3, "operation": "new", "name": "Wall"}),
+    );
+    let wall = s.doc.find_feature("Wall").unwrap().clone();
+    let solidcraft_doc::FeatureKind::Extrude { profiles, .. } = &wall.kind else { panic!("{:?}", wall.kind) };
+    assert!(matches!(profiles, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{profiles:?}");
+    // The part without the slot has 40 x 40 x 5 + 30 x 30 x 2 = 9800 mm³.
+    close(volume(&mut s), 9800.0 - 20.0 + 120.0);
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "34 mm"}));
+    s.refresh();
+    no_errors(&s, "the slot splits the face");
+    close(volume(&mut s), 9800.0 - 30.0 + 120.0);
+    let warning = s.model.result(wall.id).unwrap().warning.clone().unwrap_or_default();
+    assert!(warning.contains("built from Sketch Top's last outline"), "{warning}");
+}
+
+/// The sketch `Path` with a 2 x 3 rectangle, a 4 x 6 one from (20, 0) and, for `third`, a 10 x 20
+/// one from (40, 0): the curves of the first.
+fn rectangles(s: &mut Session, third: bool) -> Vec<String> {
+    let first = ["a", "b", "c", "d"].map(String::from).to_vec();
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(s, "sketch.line", json!({"points": [[10, 0], [12, 0], [12, 3], [10, 3], [10, 0]], "ids": first}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [24, 6]}));
+    if third {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 20]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    first
+}
+
+fn delete_from_path(s: &mut Session, curves: &[String]) {
+    run(s, "sketch.edit", json!({"sketch": "Path"}));
+    run(s, "sketch.delete", json!({ "entities": curves }));
+    run(s, "sketch.finish", json!({}));
+}
+
 #[test]
 fn a_ring_and_a_cross_of_walls_are_one_body() {
     let mut s = Session::default();
