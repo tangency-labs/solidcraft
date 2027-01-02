@@ -502,7 +502,7 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
     // The name and help in the tooltip, as a ribbon button shows them.
     let name = solidcraft_ui_text::tr_label(&item.label).to_string();
     let shortcut = item.shortcut.clone();
-    let tip = item.tip.clone().filter(|tip| !tip.starts_with(&name));
+    let tip = item.tip.as_deref().and_then(|tip| tip_below(tip, &name)).map(str::to_owned);
     let response = response.backing_on_hover_ui(|ui| {
         ui.set_max_width(300.0);
         let key = if shortcut.is_empty() { String::new() } else { format!("  ({shortcut})") };
@@ -539,9 +539,28 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
     false
 }
 
+/// What a tooltip says under the command's name: `tip` without a first line that only repeats the name, with or
+/// without its shortcut, as a list row's tip starts (#33801). None when nothing is left.
+fn tip_below<'a>(tip: &'a str, name: &str) -> Option<&'a str> {
+    let (first, rest) = tip.split_once('\n').unwrap_or((tip, ""));
+    let repeats = first.strip_prefix(name).map(str::trim).is_some_and(|key| key.is_empty() || (key.starts_with('(') && key.ends_with(')')));
+    let below = if repeats { rest.trim_start() } else { tip };
+    (!below.is_empty()).then_some(below)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #33801: a tip that starts with the command's name keeps its help; a reason that starts with it stays whole.
+    #[test]
+    fn a_tip_loses_only_a_first_line_that_repeats_the_name() {
+        assert_eq!(tip_below("Dome\n\nCaps a round edge.", "Dome"), Some("Caps a round edge."));
+        assert_eq!(tip_below("Dome  (Ctrl+D)\n\nCaps a round edge.", "Dome"), Some("Caps a round edge."));
+        assert_eq!(tip_below("Dome needs a round edge.\n\nCaps it.", "Dome"), Some("Dome needs a round edge.\n\nCaps it."));
+        assert_eq!(tip_below("Pick a body first.", "Dome"), Some("Pick a body first."));
+        assert_eq!((tip_below("Dome", "Dome"), tip_below("Dome  (D)", "Dome"), tip_below("", "Dome")), (None, None, None));
+    }
 
     /// A line of a test heading: as tall as the heading row's text.
     const LINE: f32 = 14.0;

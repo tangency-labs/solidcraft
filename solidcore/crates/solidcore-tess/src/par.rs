@@ -8,6 +8,7 @@ use crate::{Result, TessError};
 /// The stack of a thread that plans faces: the kernel's evaluator and its projections recurse,
 /// and the kernel asks for 8 MiB, a native main thread's stack, where Rust starts other threads
 /// with 2 MiB.
+#[cfg(not(target_arch = "wasm32"))]
 const STACK: usize = 8 << 20;
 
 thread_local! {
@@ -22,27 +23,49 @@ pub fn guarded() -> bool {
     GUARDED.with(std::cell::Cell::get) > 0
 }
 
+struct Depth;
+impl Drop for Depth {
+    #[inline(never)]
+    fn drop(&mut self) {
+        GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
+    }
+}
+
+#[inline(never)]
+fn guard_enter() -> Depth {
+    GUARDED.with(|g| g.set(g.get() + 1));
+    Depth
+}
+
+#[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+#[cold]
+#[inline(never)]
+fn guard_panic(what: &str, p: &(dyn std::any::Any + Send)) -> TessError {
+    let msg = p
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+    TessError::Internal(format!("{what}: {msg}"))
+}
+
 /// `f`, with a panic in it caught and returned as [`TessError::Internal`] naming `what`.
 pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Depth;
-    impl Drop for Depth {
-        fn drop(&mut self) {
-            GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
-        }
+    let depth = guard_enter();
+    #[cfg(any(target_arch = "wasm32", panic = "abort"))]
+    {
+        let _ = what;
+        let r = f();
+        drop(depth);
+        r
     }
-    GUARDED.with(|g| g.set(g.get() + 1));
-    let depth = Depth;
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    drop(depth);
-    match r {
-        Ok(r) => r,
-        Err(p) => {
-            let msg = p
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            Err(TessError::Internal(format!("{what}: {msg}")))
+    #[cfg(not(any(target_arch = "wasm32", panic = "abort")))]
+    {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        drop(depth);
+        match r {
+            Ok(r) => r,
+            Err(p) => Err(guard_panic(what, &*p)),
         }
     }
 }

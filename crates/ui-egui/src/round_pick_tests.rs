@@ -116,6 +116,66 @@ fn axis_inputs_take_only_edges_and_faces_that_have_an_axis() {
     assert_eq!(d.candidate(&h.app.session, &hit(&cap)), None);
 }
 
+/// Beside the shaft, an elliptic post: a straight edge of a block and the post's rim, as picks.
+fn straight_and_ellipse(h: &mut Harness) -> (Sel, Sel) {
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 40, 0], "body_name": "Block"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let edge = |body: &str, want: &dyn Fn(&[Vec3]) -> bool| {
+        let edges = &st.body(body).unwrap().mesh().edges;
+        let index = edges.iter().position(|e| want(e)).unwrap();
+        Sel::Edge { body: body.into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    (edge("Block", &|_| true), edge("Post", &|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)))
+}
+
+/// #39315: these two fields lit up and held a pick that their command then refused.
+#[test]
+fn axis_through_edge_and_cylinder_take_only_what_their_command_builds_from() {
+    let mut h = shaft();
+    let (straight, ellipse) = straight_and_ellipse(&mut h);
+    let (wall, rim, cap) = picks(&h);
+    let cases = [
+        ("construct.axis.edge", vec![&straight], vec![&rim, &ellipse]),
+        ("construct.axis.through_cylinder", vec![&wall, &rim, &straight], vec![&cap, &ellipse]),
+    ];
+    for (cmd, takes, refuses) in cases {
+        for sel in takes {
+            h.app.session.selection.clear();
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert_eq!(d.candidate(&h.app.session, &hit(sel)), Some(sel.clone()), "{cmd} takes {sel:?}");
+            // Selected first, it fills the field, and the command builds the axis from it.
+            h.app.session.selection = vec![sel.clone()];
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert_eq!(d.inputs[0].items, vec![sel.clone()], "{cmd} starts with {sel:?}");
+            for (id, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+                h.app.run(&id, params).unwrap();
+            }
+        }
+        for sel in refuses {
+            h.app.session.selection.clear();
+            h.app.start(cmd);
+            let mut d = h.app.dialog.take().unwrap();
+            assert_eq!(d.candidate(&h.app.session, &hit(sel)), None, "{cmd} does not take {sel:?}");
+            // The command refuses it, so the field loses nothing.
+            d.inputs[0].items = vec![sel.clone()];
+            for (id, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+                assert!(h.app.run(&id, params).is_err(), "{cmd} refuses {sel:?}");
+            }
+            h.app.session.selection = vec![sel.clone()];
+            h.app.start(cmd);
+            let d = h.app.dialog.take().unwrap();
+            assert!(d.inputs[0].items.is_empty(), "{cmd} starts without {sel:?}");
+        }
+    }
+}
+
 #[test]
 fn revolve_keeps_a_round_pick_as_a_reference_and_reopens_it() {
     let mut h = shaft();
@@ -262,7 +322,7 @@ fn point_inputs_take_a_circles_centre() {
     h.app.start("solid.hole");
     let d = h.app.dialog.clone().unwrap();
     let hits = [hit(&rim), hit(&cap)];
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let Some(Sel::Face { point, .. }) = d.candidate_on(&h.app.session, &hit(&rim), snap.as_ref()) else { panic!("no place") };
     assert!(point.dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6, "{point:?}");
 }
@@ -453,6 +513,49 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
         assert!(!d.inputs.iter().any(|i| i.items.contains(&placed)), "{cmd}: {:?}", d.inputs);
         h.app.session.selection.clear();
     }
+}
+
+/// A Pivot picked in the middle of an edge is still sent as that middle after the pointer has woken
+/// more points than the dialog remembers. As a bare vertex it would be the nearest corner.
+#[test]
+fn a_picked_middle_outlasts_the_points_woken_after_it() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint, snap_points};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.frames(2);
+    let edge = |h: &Harness, at: Vec3| crate::dialogs::edge_sel(&h.app.session, at).unwrap();
+    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+    let front = edge(&h, Vec3::new(10.0, 0.0, 20.0));
+    let woken = snap_points(&h.app.session, &front);
+    let middle = woken.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(middle.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-9, "{middle:?}");
+    h.app.viewport.snapped = woken.into_iter().map(|p| (front.clone(), p)).collect();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.inputs[pivot].items = vec![Sel::Vertex { body: "Box".into(), point: middle }];
+    let sent = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["pivot"].clone();
+    let picked = sent(&h);
+    assert_eq!((&picked["type"], &picked["kind"]), (&json!("snap"), &json!("middle")), "{picked}");
+    // Many other points woken since, then one more edge under the pointer.
+    let others =
+        (0..300).map(|i| (front.clone(), SnapPoint { at: Vec3::new(1000.0 + f64::from(i), 0.0, 0.0), kind: SnapKind::End, body: "Box".into() }));
+    h.app.viewport.snapped.extend(others);
+    let hover = |h: &mut Harness, at: Vec3| {
+        let Sel::Edge { body, index, point } = edge(h, at) else { panic!("an edge") };
+        h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+    };
+    hover(&mut h, Vec3::new(10.0, 30.0, 0.0));
+    assert_eq!(h.app.viewport.snapped.len(), 257, "the pick and 256 others: the oldest are forgotten");
+    assert_eq!(sent(&h), picked);
+    // A field holding more picks than that still remembers the middle woken next.
+    let picks = h.app.viewport.snapped.iter().map(|(_, p)| Sel::Vertex { body: "Box".into(), point: p.at }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[pivot].items = picks;
+    hover(&mut h, Vec3::new(10.0, 30.0, 20.0));
+    let next = h.app.viewport.woken.points.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(next.dist(Vec3::new(20.0, 30.0, 20.0)) < 1e-9, "{next:?}");
+    assert!(crate::snap_wake::snapped(&h.app, next).is_some() && crate::snap_wake::snapped(&h.app, middle).is_some());
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an

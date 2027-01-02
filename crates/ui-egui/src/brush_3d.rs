@@ -148,17 +148,52 @@ pub(crate) fn width_range(app: &SolveApp) -> RangeInclusive<f64> {
     (mm_per_point * 0.5).clamp(1e-9, 1e9)..=(mm_per_point * 64.0).clamp(1e-9, 1e9)
 }
 
-fn width_label(mm: f64) -> String {
-    if !(0.001..1e6).contains(&mm) {
-        return format!("{mm:.2e} mm");
+fn width_label(width: f64, unit: &str) -> String {
+    if !(0.001..1e6).contains(&width) {
+        return format!("{width:.2e} {unit}");
     }
-    format!("{} mm", egui::emath::format_with_decimals_in_range(mm, 0..=4))
+    format!("{} {unit}", egui::emath::format_with_decimals_in_range(width, 0..=4))
 }
 
-pub(crate) fn width_slider(ui: &mut Ui, width: &mut f64, range: RangeInclusive<f64>) -> bool {
+/// The design's unit as the width slider works in it: its length in mm, and how a number of it
+/// reads. The slider holds numbers of this unit, so a width typed into it is in it too.
+fn width_unit(doc: &solidcraft_engine::doc::Document) -> (f64, fn(f64) -> String) {
+    let unit = crate::length_input::unit(doc);
+    let format: fn(f64) -> String = match unit {
+        "cm" => |v| width_label(v, "cm"),
+        "m" => |v| width_label(v, "m"),
+        "in" => |v| width_label(v, "in"),
+        "ft" => |v| width_label(v, "ft"),
+        _ => |v| width_label(v, "mm"),
+    };
+    (solidcraft_engine::doc::expr::unit_info(unit).map_or(1.0, |(_, scale)| scale), format)
+}
+
+/// `width` (mm) as a number of the design's unit: `last`, the number the slider set, while it still
+/// is that width. `x * scale / scale` need not give `x` back, and the value box drops the text
+/// being typed when the number under it moves.
+fn in_unit(width: f64, scale: f64, last: Option<f64>) -> f64 {
+    last.filter(|v| v * scale == width).unwrap_or(width / scale)
+}
+
+/// The ink width's slider. `width` and `range` are in mm.
+pub(crate) fn width_slider(ui: &mut Ui, doc: &solidcraft_engine::doc::Document, width: &mut f64, range: RangeInclusive<f64>) -> bool {
     ui.label(tr!("ui.width"));
-    let response = crate::ui_kit::slider(ui, width, range, crate::ui_kit::Slider { format: width_label, logarithmic: true, ..Default::default() });
+    let (scale, format) = width_unit(doc);
+    let id = ui.scope_id().with("ink_width_typed");
+    let mut shown = in_unit(*width, scale, ui.data(|data| data.get_temp(id)));
+    let response = crate::ui_kit::slider(
+        ui,
+        &mut shown,
+        range.start() / scale..=range.end() / scale,
+        crate::ui_kit::Slider { format, logarithmic: true, ..Default::default() },
+    );
     crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    // Unit conversions round, so a width nobody changed is left as it is.
+    if response.changed() {
+        *width = shown * scale;
+        ui.data_mut(|data| data.insert_temp(id, shown));
+    }
     response.changed()
 }
 
@@ -973,6 +1008,8 @@ pub struct EditStroke {
     width_range: RangeInclusive<f64>,
     initial_color: Option<[u8; 3]>,
     diameter: Option<f64>,
+    /// `diameter` as the slider set it, in the design's unit.
+    typed: Option<f64>,
     color: Option<[u8; 3]>,
     picking_color: bool,
 }
@@ -997,6 +1034,7 @@ impl EditStroke {
             width_range: min..=max,
             initial_color: first.ink_color,
             diameter: None,
+            typed: None,
             color: None,
             picking_color: false,
         })
@@ -1004,16 +1042,18 @@ impl EditStroke {
 
     pub(crate) fn fields(&mut self, app: &SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody) {
         use crate::tool_form::{Accessory, Content, Control, Field, Swatch};
-        let mut width = self.diameter.unwrap_or(self.initial_width);
+        let (scale, format) = width_unit(&app.session.doc);
+        let mut width = in_unit(self.diameter.unwrap_or(self.initial_width), scale, self.typed);
         let range = width_range(app);
-        let range = range.start().min(*self.width_range.start())..=range.end().max(*self.width_range.end());
+        let range = range.start().min(*self.width_range.start()) / scale..=range.end().max(*self.width_range.end()) / scale;
         let mut width_changed = false;
         host.show([Field::control(
             "ink_width",
-            Control::Slider { label: "ui.width", value: &mut width, range, logarithmic: true, format: width_label, changed: &mut width_changed },
+            Control::Slider { label: "ui.width", value: &mut width, range, logarithmic: true, format, changed: &mut width_changed },
         )]);
         if width_changed {
-            self.diameter = Some(width);
+            self.diameter = Some(width * scale);
+            self.typed = Some(width);
         }
         let color = ink_color(self.color.or(self.initial_color));
         let mut rgb = [color.r(), color.g(), color.b()];
@@ -1260,6 +1300,42 @@ mod tests {
         edit.diameter = Some(20.0);
         edit.picking_color = true;
         assert!(matches!(depth_at(&h.app, &proj, pos, &h.ctx, None), Some(Hit::SketchCurve { id: hit, .. }) if hit == id));
+    }
+
+    #[test]
+    fn the_width_shows_and_reads_in_the_designs_unit() {
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.ink_diameter = 2.54;
+        h.app.start(COMMAND);
+        h.frames(3);
+        h.step(&json!({"widget":"0.1 in"})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"0.05"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        assert!((h.app.ink_diameter - 1.27).abs() < 1e-9, "{}", h.app.ink_diameter);
+    }
+
+    /// 0.12345 cm held in mm and divided back is not 0.12345, and the box must keep what is typed.
+    #[test]
+    fn typing_a_width_goes_on_where_the_unit_conversion_rounds() {
+        let mut h = Harness::new();
+        h.app.run("document.units", json!({"units":"cm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.ink_diameter = 2.0;
+        h.app.start(COMMAND);
+        h.frames(3);
+        h.step(&json!({"widget":"0.2 cm"})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        for typed in ["0", ".", "1", "2", "3", "4", "5", "6"] {
+            h.step(&json!({"text":typed})).unwrap();
+            h.frames(2);
+        }
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(2);
+        assert!((h.app.ink_diameter - 1.23456).abs() < 1e-9, "{}", h.app.ink_diameter);
     }
 
     #[test]

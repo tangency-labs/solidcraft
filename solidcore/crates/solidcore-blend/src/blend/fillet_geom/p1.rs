@@ -228,6 +228,7 @@ use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_corner::p3::{FilletCorner, FilletExecutiveData};
 use crate::blend::fillet_custom_solver::{ConstantRadiusAssistedFs, OffsetSurface};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
+use crate::blend::shared_section;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::curve::hermite_curve::HermiteCurve;
@@ -715,6 +716,11 @@ pub struct FilletVertex {
     /// Not upstream: the point is a rail's traced end standing in until the rails' rollover
     /// solves this end. Every [`FilletVertex::set_status`] clears it.
     pub stands_in: bool,
+    /// Not upstream (SolidCraft #42941): the end of the side edge the point is classified to
+    /// where the rail comes onto it, when that is not the corner's vertex: the rail rolled over
+    /// an edge that ends there, between this side edge and the corner's own. The search for the
+    /// rail's end starts from it. Every [`FilletVertex::set_point_class`] clears it.
+    pub side_edge_near: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -733,6 +739,7 @@ impl FilletVertex {
             end_face_run_on: None,
             facing_end: None,
             stands_in: false,
+            side_edge_near: None,
         }
     }
 
@@ -763,6 +770,7 @@ impl FilletVertex {
     /// `CopyPointClass`.
     pub fn copy_point_class(&mut self, pc: &PointClassification<EntityRef>) {
         self.point_class = *pc;
+        self.side_edge_near = None;
     }
 
     /// `GetMate(lIndex)`; `None` for an index past the two mates (upstream reads out
@@ -873,6 +881,7 @@ impl FilletVertex {
     /// `SetPointClass`.
     pub fn set_point_class(&mut self, point_class: PointClassType, object: Option<EntityRef>) {
         self.point_class.set_class_object(point_class, object);
+        self.side_edge_near = None;
     }
 }
 
@@ -915,6 +924,10 @@ pub struct FilletEdge {
     pub fillet_brep_edge1: Option<EdgeId>,
     /// `m_pFilletBrepEdge2`: a second fillet B-rep edge, when this edge was split.
     pub fillet_brep_edge2: Option<EdgeId>,
+    /// Not upstream: a rail link that lies on its original face's surface continued, off
+    /// the face (a planned End's rail on its fixed face, beyond the edge it ends on). It
+    /// bounds the round's sheet and is never put on the body.
+    pub off_face: bool,
 }
 
 impl FilletEdge {
@@ -934,6 +947,7 @@ impl FilletEdge {
             status: FilStatus::Unprocessed,
             fillet_brep_edge1: None,
             fillet_brep_edge2: None,
+            off_face: false,
         }
     }
 
@@ -1157,6 +1171,9 @@ pub struct FilletGeom {
     pub deviations: [f64; 2],
     /// `m_bCapped[2]`: whether each end required capping.
     pub capped: [bool; 2],
+    /// Not upstream: the face of the body that cuts this geometry in the merge, where it is
+    /// a piece of a planned End that the end face crosses before the last piece.
+    pub end_cut: Option<FaceId>,
     /// `m_bNeedSplit`.
     pub need_split: bool,
     /// `m_eStatus`.
@@ -1218,6 +1235,7 @@ impl FilletGeom {
             orientations: [0.0, 0.0],
             deviations: [0.0, 0.0],
             capped: [false, false],
+            end_cut: None,
             need_split: false,
             status: FilStatus::Unprocessed,
             edges: Vec::new(),
@@ -1870,6 +1888,31 @@ impl FilletBrep {
         self.geoms
             .get(g.0 as usize)
             .ok_or_else(|| SolidError::invalid_input(OP_GEOM, "unknown fillet geometry"))
+    }
+
+    /// Not upstream: the rail of geometry `g`'s side `side` that lies on the face it rolls
+    /// on: its main rail, or where that one is a link off the face
+    /// ([`FilletEdge::off_face`]), the first of the side's other links that is not. `None`
+    /// where the side has no rail, or none on its face, and for a `side` that is neither 0
+    /// nor 1, as [`FilletGeom::rail`].
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an unknown id; [`SolidError::NotFound`] for a rail
+    /// that is not a fillet edge.
+    pub fn rail_on_face(&self, g: FilletGeomId, side: usize) -> Result<Option<EdgeId>> {
+        let geom = self.geom(g)?;
+        let others = match side {
+            0 => &geom.other_rails1,
+            1 => &geom.other_rails2,
+            _ => return Ok(None),
+        };
+        for rail in geom.rail(side).into_iter().chain(others.iter().copied()) {
+            if !self.fillet_edge(rail)?.off_face {
+                return Ok(Some(rail));
+            }
+        }
+        Ok(None)
     }
 
     /// The fillet geometry `g`, for writing.
@@ -4257,7 +4300,16 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
         });
     }
     if !adjust0 && !adjust1 {
-        // Nothing need to be adjusted
+        // Nothing need to be adjusted at the ends
+        if crossed.is_none() && geom1 != geom2 {
+            share_end_section(
+                fb,
+                (geom1, at_start_of_geom1),
+                (geom2, at_start_of_geom2),
+                orient,
+                dist_tol,
+            )?;
+        }
         return Ok(crossed);
     }
     if adjust0 && adjust1 {
@@ -4366,6 +4418,43 @@ pub fn examine_n_fix_fillet_geoms_with_solvers(
     }
 
     Ok(crossed)
+}
+
+/// Not upstream (#17390): one end section for two blends that end at one ball, each on its own
+/// circle of it through the same two feet: the second is led over the sliver of the ball between
+/// them ([`shared_section::lead_in`]). Ends that are not so are left as they are.
+fn share_end_section(
+    fb: &mut FilletBrep,
+    (from_geom, from_at_start): (FilletGeomId, bool),
+    (to_geom, to_at_start): (FilletGeomId, bool),
+    [orient0, orient1]: [OrientType; 2],
+    dist_tol: f64,
+) -> Result<()> {
+    let mut section = {
+        let Some(SurfaceKind::BSpline(bs)) = fb
+            .geom_mut(from_geom)?
+            .fillet_surface_mut(None)?
+            .map(Surface::kind_mut)
+        else {
+            return Ok(());
+        };
+        let net = bs.get_or_create_gw_nurb()?;
+        net.row(if from_at_start { 0 } else { net.n() })?.to_vec()
+    };
+    if orient0 != orient1 {
+        section.reverse();
+    }
+    if let Some(SurfaceKind::BSpline(bs)) = fb
+        .geom_mut(to_geom)?
+        .fillet_surface_mut(None)?
+        .map(Surface::kind_mut)
+    {
+        let net = bs.get_or_create_gw_nurb()?;
+        if let Some(led) = shared_section::lead_in(net, &section, to_at_start, dist_tol)? {
+            *net = led;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `surface` holds each of `points` within `tol`, inside its domain: at the parameters
@@ -5044,6 +5133,25 @@ mod tests {
         geom.other_rails2.push(rails[3]);
         let g = fb.add_geom(geom);
         (fb, g, rails)
+    }
+
+    /// A side's rail on its face is its main rail, or the first of its other links where the
+    /// main rail is off the face; a side that is neither 0 nor 1 has none, as
+    /// [`FilletGeom::rail`] has none: side 1's other links are not its rails.
+    #[test]
+    fn rail_on_face_is_of_side_0_or_1_and_no_other() {
+        let (mut fb, g, rails) = trim_test_geom();
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[0]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[1]));
+        for main in [rails[0], rails[1]] {
+            fb.fillet_edge_mut(main).unwrap().off_face = true;
+        }
+        assert_eq!(fb.rail_on_face(g, 0).unwrap(), Some(rails[2]));
+        assert_eq!(fb.rail_on_face(g, 1).unwrap(), Some(rails[3]));
+        for side in [2, 3, usize::MAX] {
+            assert_eq!(fb.geom(g).unwrap().rail(side), None);
+            assert_eq!(fb.rail_on_face(g, side).unwrap(), None, "side {side}");
+        }
     }
 
     #[test]

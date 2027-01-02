@@ -19,6 +19,7 @@ pub use lip_refusal::LipRefusal;
 pub mod adopt;
 pub mod assemble;
 pub mod backend;
+mod bar_ends;
 pub mod bead;
 mod blend;
 mod blend_corner;
@@ -86,6 +87,8 @@ mod continuity_order;
 mod coplanar_tests;
 mod corner_g2;
 mod crossing;
+#[cfg(test)]
+mod crossing_tests;
 mod curvature_comb;
 mod cylinder_clear;
 #[cfg(test)]
@@ -107,6 +110,8 @@ mod fill;
 #[cfg(test)]
 mod fillet_hole_corner_tests;
 #[cfg(test)]
+mod fillet_left_out_tests;
+#[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
 pub mod revolve_plane;
@@ -123,6 +128,7 @@ pub mod held_query;
 mod helix;
 pub mod history;
 pub mod hlr;
+mod hole_wall;
 mod iges_in;
 mod iges_out;
 mod inset;
@@ -204,7 +210,6 @@ mod offset_curve_tests;
 pub mod ops;
 #[cfg(test)]
 mod outline_tests;
-#[cfg_attr(not(test), expect(dead_code, reason = "for the record read from a neutral model"))]
 mod own_order;
 mod par;
 mod pull_side;
@@ -278,6 +283,9 @@ mod surface_trim;
 mod surface_untrim;
 pub mod surfaces;
 mod sweep_api;
+mod sweep_faces;
+#[cfg(test)]
+mod sweep_faces_tests;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
@@ -328,6 +336,7 @@ pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
+pub use blend::fillet_max_each_by;
 pub use blend::fillet_max_each_removing;
 pub use blend::fillet_max_why;
 pub use blend::fillet_two_distances;
@@ -406,8 +415,11 @@ pub use boundary_network::MAX_NETWORK_CURVES;
 pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
+pub use boundary_network::boundary_join_with;
+pub use boundary_network::boundary_side_seams;
 pub use boundary_network::boundary_surface;
 pub use boundary_network::boundary_surface_noted;
+pub use boundary_network::{adapt_boundary_guide, align_boundary_guide};
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -417,7 +429,10 @@ pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
+pub use bridge::plain_blend;
 pub use bridge::sample_grid;
+pub use bridge::sew_blend;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
@@ -470,16 +485,21 @@ pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
+pub use distance::GapSolid;
 pub use distance::Members;
 pub use distance::WHOLE_BODY_PROBE_FACES;
 pub use distance::body_distance;
 pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
+pub use distance::faces_within;
 pub use distance::first_overlap;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
 pub use distance::overlap_witness;
+pub use distance::path_closest;
+pub use distance::path_point_closest;
+pub use distance::paths_closest;
 pub use distance::penetration_at;
 pub use distance::pieces_overlap;
 pub use distance::point_closest;
@@ -534,6 +554,8 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_loops_across_with;
+pub use fill::patch_parts;
 pub use fill::patch_path;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
@@ -542,6 +564,7 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
+pub use hole_wall::{HoleWall, hole_wall, solid_along};
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
@@ -563,7 +586,7 @@ pub use loft_blend::closed_loft;
 pub use loft_blend::{loft_blend, loft_blend_strips};
 pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
-pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_centerline::{loft_sheet_along_centerline, walls_of_loft};
 pub use loft_rails::loft_rails_meet;
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
@@ -616,6 +639,7 @@ pub use ops::half_space_part;
 pub use ops::half_space_part_with;
 pub use ops::half_space_with;
 pub use ops::intersect_prism;
+pub use ops::intersect_prism_with;
 pub use ops::join_apart;
 pub use ops::overlapping_piece_pairs;
 pub use ops::place_matrix;
@@ -632,6 +656,7 @@ pub use point_path::SpaceBezier;
 pub use point_path::Turning;
 pub use point_path::along_path;
 pub use point_path::curve_path;
+pub use point_path::drop_path_onto_face;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
@@ -644,6 +669,7 @@ pub use point_path::point_path_points_at_planes;
 pub use point_path::project_onto_face;
 pub use point_path::project_onto_face_with_turns;
 pub use point_path::project_past_face;
+pub use point_path::project_path_onto_face;
 pub use point_path::projection_folds;
 pub use point_path::projection_hidden;
 pub use point_path::sketch_record_curve;
@@ -677,8 +703,8 @@ pub use repair::RefusedFace;
 pub use repair::RepairOptions;
 pub use repair::RepairRefusal;
 pub use repair::RepairReport;
-pub use repair::SewnGap;
 pub use repair::repair;
+pub use repair::{LooseFaces, SewnGap};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -749,6 +775,7 @@ pub use solidcraft_kernel_api::{FurtherSide, OtherThere, ShortSides};
 #[cfg(feature = "solidcore-profile")]
 pub use solidcraft_smlib::profiled;
 pub use splitface::face_split_extended;
+pub use splitface::face_split_extended_with;
 pub use splitface::face_split_if_on_face;
 pub use splitface::has_cap_at;
 pub use splitface::has_sweep_end_cap_at;
@@ -786,6 +813,7 @@ pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
+pub use step_in::p21::check_uncertainty as step_check_uncertainty;
 /// The largest STEP text the importer parses; `solidcraft_io::limits` keeps it at the limit in force (#13329).
 pub use step_in::p21::max_bytes as step_max_bytes;
 pub use step_in::p21::memory_to_spare as step_memory_to_spare;
@@ -818,12 +846,11 @@ pub use step_in::step_import_shared_with_workers;
 pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
+pub use step_in::step_read_callout_text;
 pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
-pub use step_out::Ap242Edition;
-pub use step_out::CurveSet;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -852,7 +879,9 @@ pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
+pub use step_out::{Ap242Edition, CurveSet, LengthUnit};
 pub use stitch_split::stitch_split;
+pub use stitch_split::stitch_split_with;
 pub use surface_extend::ExtendLimit;
 pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
@@ -879,6 +908,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::extended_rounds;
+pub use surface_kind::face_cones;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
@@ -886,6 +916,7 @@ pub use surface_kind::face_surface;
 pub use surface_kind::face_surface_kind;
 pub use surface_kind::face_surface_kind_of_found;
 pub use surface_kind::faces_about_axis;
+pub use surface_kind::farthest_turn_about;
 pub use surface_kind::like_features;
 pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
@@ -901,15 +932,18 @@ pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::{offset_surface, offset_surface_with, offsets_that_cross};
+pub use surface_offset::{offset_surface, offset_surface_picks, offset_surface_with, offsets_that_cross};
 pub use surface_replace::replace_matched_face;
+pub use surface_replace::replace_matched_face_with;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_edge_direction;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_noted;
 pub use surface_trim::SecondTrim;
+pub use surface_trim::SheetTrimOps;
 pub use surface_trim::ToNextEnd;
 pub use surface_trim::TrimKeep;
 pub use surface_trim::cut_to_next;
@@ -926,6 +960,7 @@ pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
 pub use surface_trim::trim_dropped_keep;
 pub use surface_trim::trim_sheet_keep;
+pub use surface_trim::trim_sheet_keep_with;
 pub use surface_trim::wall_to_next;
 pub use surface_untrim::UntrimHoles;
 pub use surface_untrim::untrim;
@@ -974,13 +1009,16 @@ pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
+pub use surfaces::thicken_opposite_sides_with;
 pub use surfaces::unstitch;
 pub use surfaces::unstitch_edges;
 pub use surfaces::{
     check_round_picks, faces_crossed_from, rounded_parts, rounded_parts_land_on_faces, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams,
     stitch_distance,
 };
+pub use surfaces::{loft_edge_section, loft_sheet_merge_tangent};
 pub use surfaces::{loft_space_paired, loft_space_shown};
+pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -1014,6 +1052,8 @@ pub use topo::running_on_vertices;
 pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
+#[doc(hidden)]
+pub use tspline::TensorSurface;
 pub use tspline::fitted_nurbs_region_sheet;
 pub use tspline::fitted_nurbs_sheet;
 pub use tspline::nurbs_region_sheet;
@@ -1071,7 +1111,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
-        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopsCross { .. } | Why::Unsound { what: Unsoundness::LoopCrossesItself } => Cause::LoopsCross,
         Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
@@ -1137,14 +1177,10 @@ impl<T: Cause + ?Sized> Cause for &T {
 }
 
 /// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
-/// than an answer about the input; a call made inside another stays a failure
-/// ([`crate::body::ops_stopped`]).
+/// than an answer about the input ([`solidcraft_smlib::Error::is_stopped`]); a call made inside
+/// another stays a failure, as for [`crate::body::ops_stopped`].
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
-    match e {
-        solidcraft_smlib::Error::Cancelled(_) => true,
-        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
-        _ => false,
-    }
+    e.is_stopped()
 }
 
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught

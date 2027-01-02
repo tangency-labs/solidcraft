@@ -2782,6 +2782,122 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
     );
 }
 
+/// Start with the edges of the trimmed extrusion, then put them on the full surface
+/// with its internal knot just above the bottom edge.
+fn trimmed_extrusion(section: &[(f64, f64)], u: Vec<f64>, z_lo: f64, z_top: f64) -> Record {
+    let v_lo = z_lo / z_top;
+    let u_hi = *u.last().unwrap();
+    let homogeneous: Vec<Vec<[f64; 4]>> = section
+        .iter()
+        .map(|&(x, y)| vec![[x, y, z_lo, 1.0], [x, y, z_top, 1.0]])
+        .collect();
+    let mut rec = net_sheet(homogeneous, u.clone(), vec![v_lo, v_lo, 1.0, 1.0]);
+    let line_2d = |a: [f64; 2], b: [f64; 2], k0: f64, k1: f64| Curve2::Spline {
+        knots: vec![k0, k0, k1, k1],
+        points: vec![a, b],
+    };
+    let pcurves = [
+        line_2d([0.0, v_lo], [u_hi, v_lo], 0.0, u_hi),
+        line_2d([u_hi, v_lo], [u_hi, 1.0], v_lo, 1.0),
+        line_2d([0.0, 1.0], [u_hi, 1.0], 0.0, u_hi),
+        line_2d([0.0, v_lo], [0.0, 1.0], v_lo, 1.0),
+    ];
+    if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+        for (oe, pc) in edges.iter_mut().zip(pcurves) {
+            oe.pcurve = pc.into();
+        }
+    }
+    rec.faces[0].domain = [[0.0, u_hi], [0.0, 1.0]];
+    rec.edges[0].interval = [0.0, u_hi];
+    rec.edges[1].interval = [v_lo, 1.0];
+    rec.edges[2].interval = [0.0, u_hi];
+    rec.edges[3].interval = [v_lo, 1.0];
+    rec.faces[0].surface = Surface::Spline {
+        u_knots: u,
+        v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        points: section
+            .iter()
+            .map(|&(x, y)| vec![[x, y, 0.0], [x, y, z_top / 2.0], [x, y, z_top]])
+            .collect(),
+    };
+    rec
+}
+
+/// Parabolic arc `y = 5 - x²/20` extruded along `z` with an internal surface knot at `z = 5`,
+/// trimmed `1e-7` mm below that knot. Thickening ±1 mm keeps the straight upright side rails in
+/// one span and produces a valid closed solid matching the closed-form Steiner volume.
+#[test]
+fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+    let section = [
+        (-10.0, 0.0),
+        (-5.0, 5.0),
+        (0.0, 5.0),
+        (5.0, 5.0),
+        (10.0, 0.0),
+    ];
+    let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let bottom = 5.0 - 1e-7;
+    let rec = trimmed_extrusion(&section, u, bottom, 10.0);
+    let length = 10.0 * (2.0_f64.sqrt() + 1.0_f64.asinh());
+    for t in [1.0_f64, -1.0] {
+        let (sheet, _) = Body::from_record(&rec, true).unwrap();
+        solidcore_ops::thicken(&sheet, t, false).unwrap();
+        let report = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: {report}");
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!((made.faces.len(), made.edges.len()), (6, 12));
+        let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+        let volume = sheet.volume(1e-8).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-4,
+            "t={t}: {volume} vs {expected}"
+        );
+    }
+}
+
+/// The first half of a symmetric thicken already offsets the sheet. Its upright
+/// edges and their UV trims can both inherit the short span at the surface knot.
+#[test]
+fn symmetric_thicken_of_a_sheet_trimmed_just_past_a_surface_knot() {
+    all_fixes();
+    let section = [
+        (0.0, 0.0),
+        (1.527_768_744_687_855_8, -0.001_037_091_498_083_209_2),
+        (3.108_685_788_466_005, 0.150_028_744_595_792_52),
+        (4.608_610_715_861_098, 0.440_379_609_899_664_35),
+        (6.108_535_643_256_191, 0.730_730_475_203_536_2),
+        (7.620_687_663_811_164_5, 1.335_772_054_084_580_8),
+        (8.906_912_279_968_637, 2.160_214_077_270_229_6),
+    ];
+    let z_top = 32.892_552_294_097_88;
+    let z_lo = z_top / 2.0 - 1e-7;
+    let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let rec = trimmed_extrusion(&section, u, z_lo, z_top);
+    // Integrating |C'| on the two cubic Bézier spans gives L. The change of
+    // tangent angle from the first control leg to the last gives the turn.
+    // At signed distance d the section length is L + d * turn. Integrating
+    // across the wall cancels the turn for a symmetric thicken.
+    let length = 9.293_141_917_811_546;
+    let turn = 0.570_685_712_334_169_9;
+    for (t, symmetric) in [(-2.0_f64, true), (2.0, true), (-2.0, false), (2.0, false)] {
+        let (sheet, _) = Body::from_record(&rec, true).unwrap();
+        let input = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(input.is_valid(), "{input}");
+        solidcore_ops::thicken(&sheet, t, symmetric).unwrap();
+        let report = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t} sym={symmetric}: {report}");
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!((made.faces.len(), made.edges.len()), (6, 12));
+        let middle = if symmetric { 0.0 } else { t / 2.0 };
+        let expected = (z_top - z_lo) * t.abs() * (length + middle * turn);
+        let volume = sheet.volume(1e-8).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-4,
+            "t={t} sym={symmetric}: {volume} vs {expected}"
+        );
+    }
+}
+
 /// A 40 x 40 sheet with a round hole of radius 5, thickened 2 to either side: the hole's wall is a
 /// cylinder of radius 5 between two circles, whether its rim is one edge or two, and the solid's
 /// volume is (1600 - 25 pi) 2. The wall was written as a cone of half angle 0.
@@ -2841,5 +2957,136 @@ fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
                 );
             }
         }
+    }
+}
+
+/// The flat top and radial ends of an extruded ring sector. Removing both cylindrical
+/// walls leaves four free corners where the circular rails meet the offset ends.
+fn ring_sheet([inner, outer, height]: [f64; 3], degrees: f64, turn: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::trim::remove_faces;
+
+    let a = turn.to_radians();
+    let b = a + degrees.to_radians();
+    let point = |r: f64, t: f64| [r * t.cos(), r * t.sin(), 0.0];
+    let arc = |radius, start, direction| Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, direction],
+        reference: point(1.0, start),
+        radius,
+        start: 0.0,
+        end: b - a,
+    };
+    let profile = [
+        arc(outer, a, 1.0),
+        Curve::Line {
+            start: point(outer, b),
+            end: point(inner, b),
+        },
+        arc(inner, b, -1.0),
+        Curve::Line {
+            start: point(inner, a),
+            end: point(outer, a),
+        },
+    ];
+    let solid = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let middle = 0.5 * (a + b);
+    let mut remove = vec![face_at(
+        &solid,
+        &order,
+        point(0.5 * (inner + outer), middle),
+    )];
+    for r in [inner, outer] {
+        let [x, y, _] = point(r, middle);
+        remove.push(face_at(&solid, &order, [x, y, height * 0.5]));
+    }
+    remove_faces(&solid, &order, &remove).unwrap()
+}
+
+#[test]
+fn offset_ring_sheet_keeps_both_radial_mitres() {
+    use solidcore_ops::{offset::offset_sheet_joined, CheckLevel, Contract};
+
+    all_fixes();
+    let ring = [20.0, 80.0, 40.0];
+    for (dims, degrees, turn, d) in [
+        (ring, 270.0, 0.0, 0.5),
+        (ring, 300.0, 37.0, 0.5),
+        (ring, 330.0, 90.0, 5.0),
+        (ring, 270.0, 180.0, -0.5),
+        ([40.0, 80.0, 50.0], 270.0, 0.0, 1.0),
+        ([40.0, 80.0, 50.0], 270.0, 0.0, -1.0),
+        ([20.0, 40.0, 25.0], 284.0, 0.0, 1.0),
+        ([20.0, 60.0, 25.0], 284.0, 0.0, 1.0),
+    ] {
+        let sheet = ring_sheet(dims, degrees, turn);
+        offset_sheet_joined(&sheet, d, Contract::Closed).unwrap();
+        assert!(sheet.check(CheckLevel::All).unwrap().is_valid());
+        let (record, _) = sheet.to_record().unwrap();
+        assert_eq!((record.shells.len(), record.faces.len()), (1, 3));
+        assert_eq!(record.edges.iter().filter(|e| e.uses.len() == 2).count(), 2);
+
+        // On the top each end gains the integral from 0 to d of the chord between
+        // the two circles. The end faces keep their width and gain d in height.
+        let [r, big, h] = dims;
+        let strip = |x: f64| 0.5 * (d * (x * x - d * d).sqrt() + x * x * (d / x).asin());
+        let top = 0.5 * degrees.to_radians() * (big * big - r * r) + 2.0 * (strip(big) - strip(r));
+        let expected = top + 2.0 * (big - r) * (h + d);
+        let actual = sheet.area(1e-8).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{dims:?} {degrees} {d}: {actual} vs {expected}"
+        );
+    }
+}
+
+/// A cylindrical sheet ending at a radial wall. Its offset radius is 80 + d and
+/// the wall moves to x = d. Their crossing is on the negative-y side of the ring.
+#[test]
+fn offset_ring_sheet_cylindrical_wall_meets_a_radial_end() {
+    use solidcore_ops::offset::offset_sheet_joined;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{CheckLevel, Contract};
+
+    all_fixes();
+    let z = [0.0, 0.0, 1.0];
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 80.0,
+            start: 0.0,
+            end: 1.5 * PI,
+        },
+        Curve::Line {
+            start: [0.0, -80.0, 0.0],
+            end: [0.0, -20.0, 0.0],
+        },
+    ];
+    for d in [0.5, -0.5] {
+        let sheet = extrude(&profile, z, 40.0, 0.0, DraftCorner::default(), false).unwrap();
+        offset_sheet_joined(&sheet, d, Contract::Closed).unwrap();
+        assert!(sheet.check(CheckLevel::All).unwrap().is_valid());
+        let (record, _) = sheet.to_record().unwrap();
+        assert_eq!((record.shells.len(), record.faces.len()), (1, 2));
+        let r = 80.0 + d;
+        let arc = r * (1.5 * PI + (d / r).asin());
+        let wall = (r * r - d * d).sqrt() - 20.0;
+        let expected = (arc + wall) * 40.0;
+        let actual = sheet.area(1e-8).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{d}: {actual} vs {expected}"
+        );
     }
 }

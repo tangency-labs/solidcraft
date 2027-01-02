@@ -87,7 +87,10 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.edit_nets(body, edits, limits),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+            Solidcore.edit_nets(body, edits, limits)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = (body, limits);
@@ -109,7 +112,10 @@ pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::B
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.convert_to_nurbs(body, faces),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| ConvertRefused::Failed(e.to_string()))?;
+            Solidcore.convert_to_nurbs(body, faces)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = (body, faces);
@@ -129,7 +135,10 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
     crate::result_versions::mark_family(crate::result_versions::Family::Make);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.sheet_from_net(net),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[], OpKind::ControlNets.name()).map_err(|e| NetSheetRefused::Failed(e.to_string()))?;
+            Solidcore.sheet_from_net(net)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = net;
@@ -146,7 +155,10 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
 pub fn field_face(body: &crate::Body, face: usize, field: &FaceField, keep_directions: bool) -> Result<crate::Body, NetEditRefused> {
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.field_face(body, face, field, keep_directions),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+            Solidcore.field_face(body, face, field, keep_directions)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = (body, field, keep_directions);

@@ -467,6 +467,30 @@ fn optional_storage_is_a_capability_without_permission_grants() {
 }
 
 #[test]
+fn unavailable_optional_commands_are_inert_manifest_declarations() {
+    let mut m = manifest();
+    m["optional_capabilities"] = json!(["storage@0.2"]);
+    // Both a current command and a future command must reach the runtime's unsupported reply.
+    m["runtime"]["commands"] = json!(["storage.get", "storage.future"]);
+    let parsed = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap();
+    assert_eq!(parsed.granted_capabilities(), ["commands@0.1"]);
+    assert_eq!(parsed.runtime.unwrap().commands.into_iter().collect::<Vec<_>>(), ["storage.future", "storage.get"]);
+
+    // An unrelated optional capability never excuses a missing storage grant.
+    m["optional_capabilities"] = json!(["future@0.1"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+    // Nor does an unavailable optional interface excuse an unrelated missing command.
+    m["optional_capabilities"] = json!(["storage@0.2"]);
+    m["runtime"]["commands"] = json!(["solid.future"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+    // Supported optional capabilities retain normal catalog and permission validation.
+    m["optional_capabilities"] = json!(["storage@0.1"]);
+    m["runtime"]["data_format"] = json!(1);
+    m["runtime"]["commands"] = json!(["storage.future"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+}
+
+#[test]
 fn plugin_entries_cannot_shadow_host_commands() {
     let mut m = manifest();
     m["id"] = json!("solid");
@@ -1407,8 +1431,17 @@ fn file_scopes_require_separate_read_and_write_approvals() {
     ] {
         assert!(input_only_command(command), "{command} reads its supplied file");
     }
-    for command in ["file.save_as", "file.copy", "file.move", "file.trash", "file.export_step", "doc.open", "doc.recovery_discard", "library.export"]
-    {
+    for command in [
+        "file.list",
+        "file.save_as",
+        "file.copy",
+        "file.move",
+        "file.trash",
+        "file.export_step",
+        "doc.open",
+        "doc.recovery_discard",
+        "library.export",
+    ] {
         assert!(!input_only_command(command), "{command} needs the stricter write-capable scope");
     }
 }
@@ -1567,7 +1600,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this plugin")),
                 "{path}: {refused:?}"
             );
         }
@@ -2257,6 +2290,167 @@ mod native {
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
     }
 
+    #[test]
+    fn own_grants_command_uses_the_running_plugins_identity() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        manifest["runtime"]["permissions"] = json!({"clock":true});
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 17\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.own_grants\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let reply = f.run(&mut session).unwrap();
+        assert_eq!(
+            reply["result"]["grants"],
+            json!({
+                "clock":true,"command_groups":[],"folders":[],"capabilities":["commands@0.1"]
+            })
+        );
+        assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    }
+
+    #[test]
+    fn listener_own_grants_retains_approved_groups() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        manifest["runtime"]["permissions"] = json!({"clock":true,"command_groups":["doc"]});
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        manifest["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 17\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.own_grants\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        f.install(&mut session, json!({"command_groups":["doc"]}));
+        design_changed(&mut session, None);
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        assert_eq!(
+            session.plugin_state.listener_data["sample.make"]["grants"],
+            json!({
+                "clock":true,"command_groups":["doc"],"folders":[],"capabilities":["commands@0.2","design@0.1"]
+            })
+        );
+        assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    }
+
+    /// A listener may see that the user approved a group (the test above), but can't use it: the
+    /// same plugin may call `doc.info` from an entry the user runs, never from its listener.
+    #[test]
+    fn a_listener_cannot_call_a_command_of_an_approved_group() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["doc.info"]);
+        manifest["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        manifest["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 8\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"doc.info\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({"command_groups":["doc"]}));
+        design_changed(&mut session, None);
+        let failure = session.plugin_state.listener_failures.get("sample").expect("the listener fails");
+        assert!(failure.contains("doc.info"), "{failure}");
+        assert!(session.plugin_state.listener_data.is_empty(), "nothing came back: {:?}", session.plugin_state.listener_data);
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        let reply = session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap();
+        assert!(reply["result"].is_object(), "the approval itself is good: {reply}");
+    }
+
+    /// `ui.palette` is an ordinary command of the `app` group. The `ui` capability has nothing to
+    /// do with it, so a missing optional `ui@0.2` neither answers for it nor excuses the group.
+    #[test]
+    fn a_missing_optional_ui_leaves_the_apps_own_ui_commands_alone() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["optional_capabilities"] = json!(["ui@0.2"]);
+        manifest["runtime"]["commands"] = json!(["ui.palette"]);
+        let error = parse_manifest(&serde_json::to_vec(&manifest).unwrap(), "sample").unwrap_err().to_string();
+        assert!(error.contains("`ui.palette` needs \"app\""), "{error}");
+        manifest["runtime"]["permissions"] = json!({"command_groups":["app"]});
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 10\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"ui.palette\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({"command_groups":["app"]}));
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        let error = session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap_err().to_string();
+        // The command itself answers: it needs a window, which a test has none of.
+        assert!(error.contains("headless session") && !error.contains("not supported"), "{error}");
+    }
+
+    /// Three patterns cover more commands than the 128 a manifest may write, and the plugin runs.
+    /// It asks for no command group, so what `sketch.*` matches in the file group is left out: it
+    /// is neither approved nor able to refuse the package, now or after an app update adds one.
+    #[test]
+    fn a_plugin_whose_patterns_cover_over_128_commands_installs_and_runs() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "command-namespaces@0.1"]);
+        manifest["runtime"]["commands"] = json!(["drawing.*", "sketch.*", "solid.*"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        let folder = f.install(&mut session, json!({}));
+        let approved = session.plugin_state.grants["sample"].commands.clone().unwrap();
+        assert!(approved.len() > 128, "{} commands", approved.len());
+        assert!(approved.contains("sketch.create") && !approved.contains("sketch.export_dxf"));
+        assert!(approved.iter().all(|id| command_group(id).is_none()));
+        let left_out = read_package(&folder).unwrap().manifest.runtime.unwrap().commands_left_out;
+        assert!(left_out.contains("sketch.export_dxf"), "{left_out:?}");
+        let approval = session.execute("plugin.inspect", &json!({"path":folder})).unwrap()["approval"].clone();
+        session.execute("plugin.run", &json!({"path":folder,"approval":approval,"entry":"make","params":{}})).unwrap();
+        assert_eq!(session.model.state().bodies.len(), 1, "the covered solid.box ran");
+        // The limit still holds for the list as written.
+        manifest["runtime"]["commands"] = (0..129).map(|n| json!(format!("solid.{n}.*"))).collect();
+        assert!(parse_manifest(&serde_json::to_vec(&manifest).unwrap(), "sample").is_err());
+    }
+
+    /// An update review compares what the plugin could call with what it will be able to call, so
+    /// the dry run says the first, for exact names and for approved patterns.
+    #[test]
+    fn a_dry_run_says_what_the_installed_plugin_may_call() {
+        let f = Fixture::new("call $box");
+        let mut session = Session::default();
+        f.install(&mut session, json!({}));
+        let exact = std::fs::read(f.0.join("package.zip")).unwrap();
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "command-namespaces@0.1"]);
+        manifest["runtime"]["commands"] = json!(["solid.*"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        let zip = f.0.join("package.zip");
+        let mut review = || session.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        let patterns = review();
+        assert_eq!(patterns["replaced_commands"], patterns["commands"], "the same patterns, already installed");
+        assert!(patterns["commands"].as_array().unwrap().len() > 1);
+        std::fs::write(&zip, exact).unwrap();
+        let back = review();
+        assert_eq!(back["replaced_commands"], patterns["commands"]);
+        let named = back["commands"].clone();
+        session.execute("plugin.install", &json!({"path":zip,"replace":true,"approve":{}})).unwrap();
+        let again = session.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
+        assert_eq!(again["replaced_commands"], named, "exact names come from the installed manifest");
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
@@ -2623,6 +2817,272 @@ mod native {
         std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
         fixture
     }
+    #[test]
+    fn panel_timers_fire_once_repeat_and_stop_on_close() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        timer_notifications(&mut session, 249);
+        assert!(session.plugin_state.listener_data.is_empty());
+        let token = session.design_token();
+        timer_notifications(&mut session, 250);
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert!(session.plugin_state.timers.is_empty());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 500);
+        assert!(session.plugin_state.listener_data.is_empty(), "one-shot is consumed");
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        timer_notifications(&mut session, 750);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 5000);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert_eq!(session.plugin_state.timers.len(), 1, "missed intervals do not queue");
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5250);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::new());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 6000);
+        assert!(session.plugin_state.timers.is_empty());
+        assert!(session.plugin_state.listener_data.is_empty());
+        assert_eq!(session.design_token(), token);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        session.disabled_plugins.insert("sample".into());
+        timer_notifications(&mut session, 7000);
+        assert!(session.plugin_state.timers.is_empty(), "stopping a plugin cancels timers");
+    }
+
+    /// An entry has one timer: another call replaces it and `cancel` ends it, also while its
+    /// callback runs. Only a run whose result was thrown away is repeated.
+    #[test]
+    fn panel_timers_are_replaced_cancelled_and_repeated_only_when_their_result_is_lost() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        for n in 0..7 {
+            events::register_timer(&mut session, 250, &format!("other-{n}"), true).unwrap();
+        }
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        events::register_timer(&mut session, 1000, "make", true).unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 8, "the new timer takes the old one's place");
+        let make = session.plugin_state.timers.iter().find(|timer| timer.entry == "make").unwrap();
+        assert_eq!((make.due_ms, make.interval_ms), (1000, Some(1000)));
+        assert!(events::register_timer(&mut session, 250, "ninth", false).unwrap_err().to_string().contains("8 timers"));
+
+        events::cancel_timer(&mut session, "make").unwrap();
+        events::cancel_timer(&mut session, "make").unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 7);
+        assert!(session.plugin_state.timers.iter().all(|timer| timer.entry != "make"));
+
+        // Thrown away: due again at once, as often as that happens.
+        session.plugin_state.timers.clear();
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        for _ in 0..5 {
+            assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+            assert!(advance_panel_timers(&mut session, 250).is_empty(), "a running callback isn't called a second time");
+            settle_panel_timers(&mut session, TimerRun::Discarded);
+        }
+        // Stopped while its callback runs: a lost result doesn't bring it back.
+        assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+        events::cancel_timer(&mut session, "make").unwrap();
+        settle_panel_timers(&mut session, TimerRun::Discarded);
+        assert!(session.plugin_state.timers.is_empty());
+        // Set again while its callback runs: that run's end leaves the new timer alone.
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        advance_panel_timers(&mut session, 250);
+        events::register_timer(&mut session, 5000, "make", false).unwrap();
+        settle_panel_timers(&mut session, TimerRun::Delivered);
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5000);
+        // A worker that always stops without an answer is tried three times.
+        for left in [1, 1, 0] {
+            assert_eq!(advance_panel_timers(&mut session, 5000).len(), 1);
+            settle_panel_timers(&mut session, TimerRun::Lost);
+            assert_eq!(session.plugin_state.timers.len(), left);
+        }
+    }
+
+    /// Another plugin's panel closes, and a repeating timer fires, while an action runs: the
+    /// action's own timer changes still arrive, and nothing else comes back.
+    #[test]
+    fn a_panel_action_changes_only_its_own_timers() {
+        let timer = |plugin: &str, entry: &str, due_ms| PanelTimer {
+            plugin: plugin.into(),
+            entry: entry.into(),
+            approval: "approved".into(),
+            due_ms,
+            interval_ms: Some(1000),
+            running: false,
+            lost: 0,
+        };
+        let source = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let mut live = vec![timer("sample", "tick", 1200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let computed = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "hint", 900), timer("sample", "new", 500)];
+        merge_panel_timers(&mut live, &source, &computed);
+        assert_eq!(live, [timer("sample", "tick", 1200), timer("sample", "hint", 900), timer("sample", "new", 500)]);
+    }
+
+    /// A run that starts two seconds after the last frame still gets its whole delay.
+    #[test]
+    fn panel_timer_counts_from_the_run_not_from_the_last_frame() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.plugin_state.timer_now_ms = 1000;
+        session.plugin_state.timer_clock = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+        assert!(session.plugin_state.timer_clock.is_some());
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due at {}", session.plugin_state.timers[0].due_ms);
+        // A repeating timer called late also waits its whole interval again.
+        session.plugin_state.timers[0].due_ms = 1000;
+        session.plugin_state.timers[0].interval_ms = Some(250);
+        assert_eq!(advance_panel_timers(&mut session, 1000).len(), 1);
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due again at {}", session.plugin_state.timers[0].due_ms);
+    }
+
+    #[test]
+    fn panel_on_show_populates_initial_data_and_failure_keeps_it_open() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert!(session.plugin_panels()[0].visible);
+        assert_eq!(session.design_token(), token);
+        let wasm = fixture.0.join("sample/plugin.wasm");
+        let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2")
+            .replace("      call $box", "      unreachable");
+        std::fs::write(wasm, wat::parse_str(source).unwrap()).unwrap();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_panels()[0].visible);
+    }
+
+    /// An entry run when its panel opens sees that the user approved a command group, and can't use
+    /// it, as a design listener.
+    #[test]
+    fn panel_on_show_sees_an_approved_group_and_cannot_use_it() {
+        for command in ["plugin.own_grants", "doc.info"] {
+            let fixture = panel_fixture();
+            let path = fixture.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+            manifest["runtime"]["commands"] = json!([command]);
+            manifest["runtime"]["permissions"] = json!({"command_groups":["doc"]});
+            manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let (package, version) = API.split_once('@').unwrap();
+            let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("__COMMAND__", command)
+                .replace("__COMMAND_LEN__", &command.len().to_string())
+                .replace("__ARGS__", "{}")
+                .replace("__ARGS_LEN__", "2");
+            std::fs::write(fixture.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut session = Session::default();
+            fixture.install(&mut session, json!({"command_groups":["doc"]}));
+            sync_panels(&mut session);
+            panel_shown(&mut session, "sample", "jobs");
+            let state = &session.plugin_state;
+            if command == "plugin.own_grants" {
+                assert!(state.listener_failures.is_empty(), "{:?}", state.listener_failures);
+                assert_eq!(state.listener_data["sample.make"]["grants"]["command_groups"], json!(["doc"]));
+            } else {
+                let failure = state.listener_failures.get("sample").expect("the entry fails");
+                assert!(failure.contains("doc.info"), "{failure}");
+                assert!(state.listener_data.is_empty(), "nothing came back: {:?}", state.listener_data);
+            }
+        }
+    }
+
+    /// Opening a panel runs its entry only for a plugin the user approved: not once the approval is
+    /// revoked, nor for a package changed since, which the approval does not cover.
+    #[test]
+    fn panel_on_show_runs_nothing_without_an_approval_of_this_package() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let shown = |session: &mut Session| {
+            panel_shown(session, "sample", "jobs");
+            assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+            let ran = !session.plugin_state.listener_data.is_empty();
+            session.merge_plugin_panel_data();
+            ran || session.plugin_panels().iter().any(|panel| !panel.data.values().is_empty())
+        };
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.execute("plugin.revoke", &json!({"id":"sample"})).unwrap();
+        assert!(!shown(&mut session), "revoked");
+        let changed = Grants { package_hash: Some("another package".into()), ..Default::default() };
+        session.plugin_state.grants.insert("sample".into(), changed);
+        assert!(!shown(&mut session), "approved for another package");
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        assert!(shown(&mut session), "approved again");
+    }
+
+    #[test]
+    fn removed_panel_opening_hooks_clear_retained_failures() {
+        for remove_panel in [false, true] {
+            let fixture = panel_fixture();
+            let path = fixture.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+            manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let mut session = Session::default();
+            let installed = std::path::PathBuf::from(fixture.install(&mut session, json!({}))).join("plugin.json");
+            session.plugin_state.listener_entry_failures.insert("sample".into(), BTreeMap::from([("on_show:jobs".into(), "old failure".into())]));
+            session.plugin_state.listener_failures.insert("sample".into(), "on_show:jobs: old failure".into());
+            design_notifications(&mut session, None, false, &[]);
+            assert!(session.plugin_state.listener_entry_failures["sample"].contains_key("on_show:jobs"));
+            assert!(session.plugin_state.listener_failures.contains_key("sample"));
+            if remove_panel {
+                manifest["runtime"]["ui"]["panels"] = json!([]);
+            } else {
+                manifest["runtime"]["ui"]["panels"][0].as_object_mut().unwrap().remove("on_show");
+            }
+            std::fs::write(&installed, manifest.to_string()).unwrap();
+            design_notifications(&mut session, None, false, &[]);
+            assert!(!session.plugin_state.listener_entry_failures.contains_key("sample"));
+            assert!(!session.plugin_state.listener_failures.contains_key("sample"));
+        }
+    }
+
     #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
@@ -3039,6 +3499,67 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
+    #[test]
+    fn plugin_own_undo_checks_top_owner_and_keeps_redo() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        assert!(s.execute("plugin.undo_own", &json!({})).is_err());
+        f.run(&mut s).unwrap();
+        let made = s.doc.to_json();
+        assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), Some("sample"));
+        assert!(undo_own(&mut s, "other").is_err());
+        assert_eq!(s.doc.to_json(), made);
+        s.open_drawing = Some(999);
+        s.model_focus = true;
+        undo_own(&mut s, "sample").unwrap();
+        s.open_drawing = None;
+        s.model_focus = false;
+        assert!(s.doc.features.is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), made);
+        assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), Some("sample"));
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let edited = s.doc.to_json();
+        assert!(undo_own(&mut s, "sample").is_err());
+        assert_eq!(s.doc.to_json(), edited);
+    }
+
+    /// Settings saved by a run that undoes its own step are kept with the undo, and not when it is
+    /// refused.
+    #[test]
+    fn settings_of_a_run_that_undoes_its_own_step_go_with_the_undo() {
+        let f = Fixture::new("call $box");
+        let settings = f.0.join("settings");
+        let mut s = Session::default();
+        s.plugin_state.user.user_settings_dir = Some(settings.clone());
+        f.run(&mut s).unwrap();
+        s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+        let mut manifest = manifest();
+        manifest["capabilities"] = json!(["commands@0.2", "user-storage@0.1"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let code = "i32.const 512 i32.const 5 i32.const 2048 i32.const 2 i32.const 128 call $set";
+        let source = include_str!("../../../craft-plugin-wasm/src/user_storage_fixture.wat").replace("__CODE__", code);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let calls = vec![("plugin.run".into(), json!({"path":f.path(),"approval":approval,"entry":"make","params":{}}))];
+        let undoing = |s: &Session| {
+            let mut prepared = s.scratch().compute_commands(&calls, None).unwrap();
+            prepared.computed.plugin_state.pending_own_undo = Some("sample".into());
+            assert!(prepared.undoes_own_step());
+            prepared
+        };
+        let prepared = undoing(&s);
+        let error = s.accept_commands(prepared).unwrap_err();
+        assert!(matches!(error.host_error(), Some(HostError::CommandFailed { .. })), "{error}");
+        assert!(user_storage::load(&settings, "sample").unwrap().is_empty());
+        assert_eq!(s.doc.features.len(), 2);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let prepared = undoing(&s);
+        s.accept_commands(prepared).unwrap();
+        assert!(s.doc.features.is_empty());
+        assert_eq!(user_storage::load(&settings, "sample").unwrap()["hinge"], json!(42));
+    }
+
     /// A finished run says what it used of its budgets, so an author sees the headroom before a
     /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
     #[test]
@@ -3176,6 +3697,16 @@ mod native {
         let mut session = Session::default();
         let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
         fixed(&error.to_string(), "workspace hook");
+
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"].as_array_mut().unwrap().push(json!("panel-on-show@0.1"));
+        m["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, m.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        fixed(&session.plugin_state.listener_failures["sample"], "panel opening hook");
 
         let f = Fixture::new("(loop $forever br $forever)");
         let mut m = manifest();
@@ -3590,6 +4121,37 @@ mod native {
     }
 
     #[test]
+    fn nested_dialog_hook_reads_callee_grants() {
+        let expected = json!({"grants":{
+            "clock":true,"command_groups":[],"folders":[],
+            "capabilities":["commands@0.1","dialog@0.1"]
+        }})
+        .to_string();
+        let mut code = hook_runs("plugin.own_grants", "{}");
+        code.push_str("i32.const 2600 i32.load if unreachable end\n");
+        code.push_str(&format!("i32.const 2608 i32.load i32.const {} i32.ne if unreachable end\n", expected.len()));
+        for (offset, byte) in expected.bytes().enumerate() {
+            code.push_str(&format!("i32.const 2604 i32.load i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
+        }
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        m["runtime"]["permissions"] = json!({"clock":true});
+        std::fs::write(path, m.to_string()).unwrap();
+        let mut caller = Session::default();
+        caller.plugin_state.ui_caller = Some("caller-a".into());
+        caller.plugin_state.user.own_grants = Some(json!({"command_groups":["file"],"folders":[{"name":"private-a"}]}));
+        let previous = caller.plugin_state.user.own_grants.clone();
+        let reply = f.run(&mut caller).unwrap();
+        assert_eq!(reply["result"]["width"], 24);
+        assert_eq!(caller.plugin_state.ui_caller.as_deref(), Some("caller-a"));
+        assert_eq!(caller.plugin_state.user.own_grants, previous);
+        let package = read_package(&f.path()).unwrap();
+        update_dialog(&Session::default(), &package, "make", &json!({}), &BTreeSet::new(), true).unwrap();
+    }
+
+    #[test]
     fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
         // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
         // JSON reply and copies it into a width default. No data means the fallback is 12.
@@ -3963,6 +4525,59 @@ mod native {
         s.disabled_plugins.insert("sample".into());
         design_changed(&mut s, Some(token));
         assert_eq!(s.plugin_state.listener_data["sample.make"], json!({"design":null}));
+    }
+
+    #[test]
+    fn closed_view_subscription_preserves_separate_design_listener() {
+        let f = Fixture::new("i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1", "view@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["entries"] = json!([
+            {"name":"make","effect":"read","input_schema":{"type":"object"}},
+            {"name":"refresh","effect":"read","input_schema":{"type":"object"}}
+        ]);
+        m["runtime"]["listeners"] = json!([
+            {"entry":"make","on":["design.changed"]},
+            {"entry":"refresh","on":["view.changed"]}
+        ]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        for open in [None, Some(BTreeSet::new())] {
+            s.plugin_state.listener_open_plugins = open;
+            s.plugin_state.listener_data = Default::default();
+            view_notifications(&mut s, Some(token.clone()), true, &[], true);
+            assert_eq!(s.plugin_state.listener_data["sample.make"], json!({"design":token}));
+            assert!(!s.plugin_state.listener_data.contains_key("sample.refresh"));
+            assert!(s.plugin_state.listener_failures.is_empty(), "{:?}", s.plugin_state.listener_failures);
+        }
+    }
+
+    #[test]
+    fn view_listeners_run_only_while_open() {
+        let f = Fixture::new("i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "view@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"make","on":["view.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        view_notifications(&mut s, Some(token.clone()), false, &[], true);
+        assert!(s.plugin_state.listener_data.is_empty());
+        s.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        view_notifications(&mut s, Some(token.clone()), false, &[], true);
+        assert_eq!(s.plugin_state.listener_data["sample.make"], json!({"design":token}));
+        s.plugin_state.listener_data = Default::default();
+        view_notifications(&mut s, Some(token.clone()), true, &[], false);
+        assert!(s.plugin_state.listener_data.is_empty());
+        s.plugin_state.listener_open_plugins = Some(BTreeSet::new());
+        view_notifications(&mut s, Some(token), false, &[], true);
+        assert!(s.plugin_state.listener_data.is_empty());
     }
 
     #[test]
@@ -4524,6 +5139,7 @@ mod native {
                     "sample".into(),
                     Grants {
                         package_hash: Some(read_package(&f.path()).unwrap().approval),
+                        commands: None,
                         command_groups: BTreeSet::new(),
                         folders: s.plugin_state.file_grants.clone(),
                         fuel: None,
@@ -4586,6 +5202,7 @@ mod native {
                 "sample".into(),
                 Grants {
                     package_hash: Some(read_package(&f.path()).unwrap().approval),
+                    commands: None,
                     command_groups: BTreeSet::from(["file".into()]),
                     folders: vec![FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write }],
                     fuel: None,
@@ -4606,6 +5223,52 @@ mod native {
                 );
                 assert!(!saved.exists(), "a read-only grant writes nothing");
             }
+        }
+    }
+
+    /// #43666: a file outside the plugin's folders is refused in words for the person who runs it,
+    /// and in the agent's words when an agent does. Either way nothing is written.
+    #[test]
+    fn a_plugins_refused_file_is_explained_to_whoever_runs_it() {
+        for agent in [false, true] {
+            let f = Fixture::new("call $box");
+            let outbox = f.0.join("outbox");
+            std::fs::create_dir_all(&outbox).unwrap();
+            let target = f.0.join("elsewhere.sc");
+            let args = json!({"path": target.to_string_lossy().replace('\\', "/")}).to_string();
+            let command = "file.save_as";
+            let call = format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args.len());
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{}\"", args.replace('"', "\\22")));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            m["runtime"]["permissions"] = json!({"command_groups":["file"],"files":[{"name":"outbox","read":true,"write":true}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+            s.plugin_state.grants.insert(
+                "sample".into(),
+                Grants {
+                    commands: None,
+                    package_hash: Some(read_package(&f.path()).unwrap().approval),
+                    command_groups: BTreeSet::from(["file".into()]),
+                    folders: vec![FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true }],
+                    fuel: None,
+                    memory_mib: None,
+                    input_folder: false,
+                },
+            );
+            let scope = agent.then(|| solidcraft_io::vfs::PathScope::new([f.0.clone()]));
+            let error = solidcraft_io::vfs::scoped(scope, || f.run(&mut s)).unwrap_err().to_string();
+            if agent {
+                assert!(error.contains("outside the folders this agent may use"), "{error}");
+            } else {
+                assert!(error.contains("outside the folders this plugin may use") && error.contains("Preferences > Plugins"), "{error}");
+                assert!(error.contains("outbox") && !error.contains("--allow-path") && !error.contains(r"\\?\"), "{error}");
+            }
+            assert!(!target.exists());
         }
     }
 
@@ -5170,6 +5833,38 @@ mod native {
         assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
     }
 
+    /// What a plugin changed stays within its folders, whoever ran it, until the person's own next change.
+    #[test]
+    fn what_a_plugin_changed_stays_within_its_folders() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        assert!(s.changed_within.is_none(), "a person's design has no limit");
+        f.run(&mut s).unwrap();
+        let within = s.changed_within.clone().expect("the plugin's folders");
+        assert!(within.check(&std::env::current_exe().unwrap().to_string_lossy()).is_err(), "no other folder");
+        s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(s.changed_within.is_none(), "the person's own change has no limit");
+        // A round that doesn't fit is taken back after the design was changed for it.
+        let refused = |s: &mut Session| {
+            let generation = s.doc_generation;
+            assert!(s.execute("solid.fillet", &json!({"edges": [[105, 2.5, 5]], "radius": 50})).is_err());
+            assert_ne!(s.doc_generation, generation, "it was changed and put back");
+        };
+        solidcraft_io::vfs::scoped(Some(within), || refused(&mut s));
+        assert!(s.changed_within.is_none(), "a refused command sets no limit");
+        f.run(&mut s).unwrap();
+        refused(&mut s);
+        assert!(s.changed_within.is_some(), "nor does it lift one");
+        // Run by an agent with folders of its own.
+        let exe = std::env::current_exe().unwrap();
+        let agent = solidcraft_io::vfs::PathScope::new([f.0.clone(), exe.parent().unwrap().to_path_buf()]);
+        assert!(agent.check(&exe.to_string_lossy()).is_ok());
+        let mut s = Session::default();
+        solidcraft_io::vfs::scoped(Some(agent), || f.run(&mut s)).unwrap();
+        let within = s.changed_within.clone().expect("the plugin's folders");
+        assert!(within.check(&exe.to_string_lossy()).is_err(), "not all of the agent's");
+    }
+
     #[test]
     fn installed_plugins_run_with_only_the_approved_folders() {
         let f = Fixture::new("call $box");
@@ -5203,7 +5898,8 @@ mod native {
     }
 
     /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
-    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing. So do its
+    /// listeners' failures (shown in Preferences and its panels) and what they returned.
     #[test]
     fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
         let f = Fixture::new("call $box");
@@ -5218,16 +5914,27 @@ mod native {
         let fail = |s: &mut Session| {
             for plugin in ["sample", "another"] {
                 s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+                s.plugin_state.listener_failures.insert(plugin.into(), "watch: an earlier trap".into());
+                s.plugin_state.listener_entry_failures.entry(plugin.into()).or_default().insert("watch".into(), "an earlier trap".into());
+                std::sync::Arc::make_mut(&mut s.plugin_state.listener_data).insert(format!("{plugin}.watch"), json!(1));
             }
+        };
+        let kept = |s: &Session| {
+            let state = &s.plugin_state;
+            let mut kept: Vec<String> = state.listener_failures.keys().chain(state.listener_entry_failures.keys()).cloned().collect();
+            kept.extend(state.listener_data.keys().cloned());
+            kept
         };
         fail(&mut s);
         s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
         s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "replaced");
         fail(&mut s);
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "removed");
         assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
         std::fs::remove_dir_all(&f.0).unwrap();
     }
@@ -9594,8 +10301,15 @@ fn precompile_refuses_unknown_plugin() {
 fn listener_panel_authority_refuses_other_panels_and_design_edits() {
     let mut host = panel_host();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    host.session.plugin_state.on_show_panel = Some("jobs".into());
+    let package = host.session.plugin_state.panels.get_mut("sample").unwrap();
+    let mut other = package.declarations.panels[0].clone();
+    other.id = "other".into();
+    package.declarations.panels.push(other);
+    package.data.insert("other".into(), ui::PanelData::default());
     let before = host.session.doc.to_json();
     host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("other", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
     assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());
@@ -9820,6 +10534,71 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
 
+/// Plugins (including workspace hooks) may not browse directories with `file.list` or ask any
+/// command to create missing parent folders via `create_folders: true`, regardless of grants.
+#[test]
+fn file_list_and_create_folders_are_refused_for_plugins() {
+    let root_dir = tempfile::tempdir().unwrap();
+    let data = root_dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let existing = data.join("Part.sc");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 5})).unwrap();
+    source.execute("file.save_as", &json!({"path": existing})).unwrap();
+    assert!(existing.is_file());
+
+    let mut host = SolidCraftHost {
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+        session: Session::default(),
+        input_folders: Vec::new(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into(), "doc".into()]),
+        file_folders: vec![data.clone()],
+        file_read_folders: vec![data.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+    };
+
+    host.begin_transaction().unwrap();
+    for list_id in ["file.list", "File.List"] {
+        let err = host.run_command(list_id, &json!({"path": data})).unwrap_err();
+        assert!(matches!(err, HostError::PermissionDenied { .. }), "{list_id}: {err:?}");
+    }
+
+    let missing_dir = data.join("nested").join("deep");
+    let missing_file = missing_dir.join("Out.sc");
+    for (cmd, params) in [
+        ("file.save", json!({"path": missing_file, "create_folders": true})),
+        ("file.save_as", json!({"path": missing_file, "create_folders": true})),
+        ("file.copy", json!({"path": existing, "destination": missing_file, "create_folders": true})),
+        ("file.move", json!({"path": existing, "destination": missing_file, "create_folders": true})),
+    ] {
+        let err = host.run_command(cmd, &params).unwrap_err();
+        assert!(matches!(err, HostError::PermissionDenied { .. }), "{cmd} with create_folders: true must be refused: {err:?}");
+        assert!(!data.join("nested").exists(), "{cmd} must not create any directory when refused");
+    }
+
+    // Even inside a workspace hook, both remain refused.
+    host.session.plugin_state.workspace_hook = true;
+    assert!(matches!(host.run_command("file.list", &json!({"path": data})), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(
+        host.run_command("file.save_as", &json!({"path": missing_file, "create_folders": true})),
+        Err(HostError::PermissionDenied { .. })
+    ));
+    host.session.plugin_state.workspace_hook = false;
+
+    // Without `create_folders: true`, normal granted saves inside the existing folder still work.
+    let sibling = data.join("Saved.sc");
+    host.run_command("file.save_as", &json!({"path": sibling})).unwrap();
+    assert!(sibling.is_file());
+    host.commit_transaction().unwrap();
+}
+
 /// A live screen follows its body through a rename: the screen is still set, on the renamed body,
 /// and a body later given the old name is not drawn on in its place.
 #[test]
@@ -9834,4 +10613,149 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn own_grants_reports_only_approved_names_and_refreshes_for_each_run() {
+    let mut value = manifest();
+    value["runtime"]["permissions"] = json!({"clock":true,"command_groups":["file","doc"]});
+    value["optional_capabilities"] = json!(["host@0.1", "future-grants@0.1"]);
+    let manifest = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap();
+    let mut grants = Grants { command_groups: BTreeSet::from(["file".into(), "app".into()]), ..Grants::default() };
+    grants.folders.push(FileGrant { name: "reports".into(), folder: "/private/location".into(), read: true, write: false });
+    let result = own_grants(&manifest, &grants);
+    assert_eq!(result["clock"], true);
+    assert_eq!(result["command_groups"], json!(["file"]));
+    assert_eq!(result["folders"], json!([{"name":"reports","read":true,"write":false}]));
+    assert_eq!(result["capabilities"], json!(["commands@0.1", "host@0.1"]));
+    assert!(!result.to_string().contains("/private"));
+    grants.folders.push(FileGrant { name: "later".into(), folder: "/another/location".into(), read: false, write: true });
+    assert_eq!(own_grants(&manifest, &grants)["folders"][1], json!({"name":"later","read":false,"write":true}));
+    let mut session = crate::Session::default();
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    assert!(session.execute("plugin.own_grants", &json!({"plugin":"someone-else"})).is_err());
+    session.plugin_state.grants.insert("someone-else".into(), Grants { command_groups: BTreeSet::from(["app".into()]), ..Grants::default() });
+    session.plugin_state.ui_caller = Some("sample".into());
+    session.plugin_state.user.own_grants = Some(result.clone());
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], result);
+    session.plugin_state.ui_caller = None;
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+}
+
+fn command_namespace_manifest(commands: Value) -> Value {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "command-namespaces@0.1"]);
+    value["runtime"]["commands"] = commands;
+    value["runtime"]["permissions"] = json!({"command_groups":["app","doc","file","plugin"]});
+    value
+}
+
+#[test]
+fn command_namespaces_install_more_than_200_commands_with_three_items() {
+    let value = command_namespace_manifest(json!(["drawing.*", "sketch.*", "solid.*"]));
+    let manifest = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap();
+    let runtime = manifest.runtime.as_ref().unwrap();
+    assert_eq!(runtime.command_patterns.len(), 3);
+    assert!(runtime.commands.len() >= 200, "three namespaces cover {} commands", runtime.commands.len());
+    assert!(runtime.commands.iter().all(|id| !id.contains('*')));
+    for (pattern, commands) in &runtime.command_patterns {
+        assert!(!commands.is_empty());
+        assert!(commands.iter().all(|id| id.starts_with(pattern.strip_suffix('*').unwrap()) && runtime.commands.contains(id)));
+    }
+    let expanded = runtime.commands.clone();
+    let package = install::Unpacked { manifest, approval: "snapshot".into(), archive: "archive".into(), files: vec![] };
+    let mut session = Session::default();
+    package::store_grants(
+        &mut session,
+        &package,
+        Grants { command_groups: COMMAND_GROUPS.iter().map(|group| (*group).into()).collect(), ..Default::default() },
+    )
+    .unwrap();
+    let stored = &session.plugin_state.grants["sample"];
+    assert_eq!(stored.commands.as_ref(), Some(&expanded));
+    let saved = serde_json::to_value(stored).unwrap();
+    let reopened: Grants = serde_json::from_value(saved).unwrap();
+    assert_eq!(reopened.commands.as_ref(), Some(&expanded));
+    assert!(reopened.commands.unwrap().iter().all(|id| !id.contains('*')));
+}
+
+#[test]
+fn command_namespaces_refuse_empty_matches_and_require_command_groups() {
+    let value = command_namespace_manifest(json!(["no_such_namespace.*"]));
+    let error = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap_err();
+    assert!(error.to_string().contains("no_such_namespace.*"), "{error}");
+    let mut value = command_namespace_manifest(json!(["file.*"]));
+    value["runtime"]["permissions"] = json!({"command_groups":[]});
+    let error = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap_err();
+    assert!(error.to_string().contains("command_groups") && error.to_string().contains("file"), "{error}");
+    // Beside commands that need no group, those of the file group are only left out.
+    value["runtime"]["commands"] = json!(["sketch.*"]);
+    let runtime = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap().runtime.unwrap();
+    assert!(runtime.commands_left_out.contains("sketch.export_dxf") && !runtime.commands.contains("sketch.export_dxf"));
+    // Asked for by its exact name, it still needs the group.
+    value["runtime"]["commands"] = json!(["sketch.*", "sketch.export_dxf"]);
+    assert!(parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").is_err());
+    value["runtime"]["permissions"] = json!({"command_groups":["file"]});
+    let runtime = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap().runtime.unwrap();
+    assert!(runtime.commands_left_out.is_empty() && runtime.commands.contains("sketch.export_dxf"));
+}
+
+#[test]
+fn command_namespace_snapshot_refuses_new_commands_and_read_entry_edits() {
+    let value = command_namespace_manifest(json!(["solid.*"]));
+    let manifest = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap();
+    let mut approved = manifest.runtime.unwrap().commands;
+    assert!(approved.remove("solid.box"));
+    let mut session = Session::default();
+    session.plugin_state.ui_caller = Some("sample".into());
+    session.plugin_state.grants.insert("sample".into(), Grants { commands: Some(approved), ..Default::default() });
+    let mut host = design_host(session);
+    assert!(matches!(host.run_command("solid.box", &json!({})), Err(HostError::PermissionDenied { .. })));
+    host.session.plugin_state.grants.get_mut("sample").unwrap().commands = Some(BTreeSet::from(["solid.box".into()]));
+    host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    assert!(
+        matches!(host.run_command("solid.box", &json!({})), Err(HostError::PermissionDenied { permission }) if permission.contains("read entry"))
+    );
+    host.session.plugin_state.listener_design = None;
+    host.session.plugin_state.grants.get_mut("sample").unwrap().commands = None;
+    let mut package = Package {
+        manifest: parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap(),
+        approval: "snapshot".into(),
+        component: vec![],
+        requested_limits: None,
+    };
+    host.session.plugin_state.grants.get_mut("sample").unwrap().package_hash = Some(package.approval.clone());
+    let error = apply_command_snapshot(&host.session, &mut package).unwrap_err();
+    assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains("install approval")), "{error}");
+    assert!(host.session.doc.features.is_empty());
+}
+
+#[test]
+fn panel_timer_limits_and_open_panel_authority_are_plain_errors() {
+    let mut host = panel_host();
+    let source = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
+    let mut entries = source.runtime.unwrap().entries;
+    entries[0].effect = craft_plugin::Effect::Read;
+    let entry = entries[0].name.clone();
+    host.form_source = Some(("sample".into(), entries));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(250, &entry, false).unwrap_err().to_string().contains("open panel"));
+    host.rollback_transaction().unwrap();
+    host.session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(249, &entry, false).unwrap_err().to_string().contains("250"));
+    assert!(host.schedule_timer(250, "missing", false).unwrap_err().to_string().contains("read entry"));
+    // A second timer for one entry replaces the first, so eight need eight entries.
+    let entries = &mut host.form_source.as_mut().unwrap().1;
+    for n in 0..8 {
+        let mut other = entries[0].clone();
+        other.name = format!("other-{n}");
+        entries.push(other);
+    }
+    for n in 0..8 {
+        host.schedule_timer(250, &format!("other-{n}"), true).unwrap();
+    }
+    assert!(host.schedule_timer(250, &entry, true).unwrap_err().to_string().contains("8 timers"));
+    host.rollback_transaction().unwrap();
+    assert!(host.session.plugin_state.timers.is_empty(), "failed runs cannot retain timers");
 }

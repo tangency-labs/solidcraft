@@ -41,9 +41,10 @@ pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f6
 }
 
 /// The exact area of one face, from its surface and trim by the kernel
-/// ([`Body::face_area`]), with no display mesh (#22556). `None` where the kernel gives none.
+/// ([`Body::face_area_until_stopped`]), with no display mesh (#22556). `None` where the kernel
+/// gives none, and for work told to stop, whose answer is thrown away.
 pub(crate) fn face_area(body: &Body, face: usize) -> Option<f64> {
-    body.face_area(face).ok().flatten().filter(|a| a.is_finite())
+    body.face_area_until_stopped(face).ok().flatten().filter(|a| a.is_finite())
 }
 
 /// Two orthonormal directions in a plane and a point on it: the plane's own 2D coordinates.
@@ -249,6 +250,24 @@ pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len
     }
     let outer_inner = flat.then(|| outer_loop_length(mesh, &edges, &lengths)).flatten().map(|outer| (outer, total - outer));
     Some(Perimeter { total, outer_inner })
+}
+
+/// The radius of the one circle that bounds the flat patch of faces `patch` (a pin's end), whole
+/// or in arcs that go all the way round it. `circle` gives an edge's centre, radius and angle when
+/// it is exactly a circle or an arc. `None` for any other border: a face with a hole, too, has no
+/// diameter of its own (#37720).
+pub(crate) fn patch_circle(mesh: &Mesh, patch: &[usize], tol: f64, circle: impl Fn(usize) -> Option<(Vec3, f64, f64)>) -> Option<f64> {
+    let mut found: Option<(Vec3, f64)> = None;
+    let mut turn = 0.0;
+    for edge in border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)) {
+        let (center, radius, angle) = circle(edge)?;
+        let (c, r) = *found.get_or_insert((center, radius));
+        if c.dist(center) > tol || (r - radius).abs() > tol {
+            return None;
+        }
+        turn += angle.abs();
+    }
+    found.filter(|_| (turn - std::f64::consts::TAU).abs() < 1e-3).map(|(_, radius)| radius)
 }
 
 /// The length of the outer loop of a flat face's border `edges`, when they form several loops.

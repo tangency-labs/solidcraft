@@ -42,7 +42,7 @@ const CMD: &str = "assembly.mass_properties";
 const CONTRACT: TypedContract<AssemblyMassParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties", crate::checked!("assembly.mass_properties", run))
-    .icon("measure")
+    .icon("mass_properties")
     .noundo()
     .contract(&CONTRACT)
     .output(output_schema_for::<AssemblyMassResult>)
@@ -187,14 +187,12 @@ impl Groups {
     }
 }
 
-/// World transform and canonical occurrence path (top down), as `joints::occurrence_world` walks them.
-fn occurrence_world_and_path(occ: u64, occ_by_id: &HashMap<u64, &Occurrence>, first_occ_by_comp: &HashMap<u64, &Occurrence>) -> (Mat, Vec<u64>) {
-    let mut world = IDENTITY;
+/// Canonical occurrence path (top down), as `joints::occurrence_world` walks it.
+fn occurrence_path(occ: u64, occ_by_id: &HashMap<u64, &Occurrence>, first_occ_by_comp: &HashMap<u64, &Occurrence>) -> Vec<u64> {
     let mut path = Vec::new();
     let mut cur = occ_by_id.get(&occ).copied();
     for _ in 0..1000 {
         let Some(o) = cur else { break };
-        world = mat_mul(&o.transform, &world);
         path.push(o.id);
         if o.parent == 0 {
             break;
@@ -202,7 +200,7 @@ fn occurrence_world_and_path(occ: u64, occ_by_id: &HashMap<u64, &Occurrence>, fi
         cur = first_occ_by_comp.get(&o.parent).copied();
     }
     path.reverse();
-    (world, path)
+    path
 }
 
 fn out_of_range() -> EngineError {
@@ -211,7 +209,8 @@ fn out_of_range() -> EngineError {
 
 impl Session {
     /// Mass, centre of mass and inertia of every occurrence and rigid group of the design, as
-    /// `assembly.mass_properties` returns them (kg, mm, kg·mm²), pending moves included.
+    /// `assembly.mass_properties` returns them (kg, mm, kg·mm²), pending moves included. An exploded
+    /// view shown moves nothing: it is display only ([`Session::uncaptured_moves`]).
     pub fn mass_properties(&self) -> Result<AssemblyMassResult> {
         self.mass_properties_listing(false)
     }
@@ -220,8 +219,9 @@ impl Session {
     /// placed more than once is listed at each of its placements, not at the first one only.
     pub fn mass_properties_listing(&self, every_placement: bool) -> Result<AssemblyMassResult> {
         let mut doc = self.doc.active_assembly().into_owned();
+        let moves = self.uncaptured_moves();
         for occurrence in &mut doc.occurrences {
-            if let Some(transform) = self.pending_moves.get(&occurrence.id) {
+            if let Some(transform) = moves.get(&occurrence.id) {
                 occurrence.transform = *transform;
             }
         }
@@ -292,8 +292,17 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
     // it, where joints place it) and where the world shows it, a flexible occurrence's copies
     // included.
     let mut paths: Vec<Vec<u64>> =
-        ids.iter().map(|id| if *id == 0 { Vec::new() } else { occurrence_world_and_path(*id, &occ_by_id, &first_occ_by_comp).1 }).collect();
-    let mut worlds: Vec<Mat> = ids.iter().map(|id| if *id == 0 { IDENTITY } else { joints::occurrence_world(doc, *id) }).collect();
+        ids.iter().map(|id| if *id == 0 { Vec::new() } else { occurrence_path(*id, &occ_by_id, &first_occ_by_comp) }).collect();
+    // The solver looks up the parents once for all occurrences. Its results are in
+    // document order. This listing is in id order with the design itself at zero.
+    let mut worlds = vec![IDENTITY; ids.len()];
+    for (o, world) in doc.occurrences.iter().zip(joints::occurrence_worlds(doc)) {
+        if o.id != 0
+            && let Some(slot) = index.get(&o.id).and_then(|&i| worlds.get_mut(i))
+        {
+            *slot = world;
+        }
+    }
     let mut further: HashMap<Vec<u64>, usize> = HashMap::new();
     if every_placement && doc.occurrences.iter().any(|o| o.parent != 0) {
         for (_, path, world) in all_placements(doc)? {
@@ -336,7 +345,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
             joints::Inside::Outside => index.get(&side.occurrence).copied(),
             joints::Inside::With { top } => index.get(&top).copied(),
             joints::Inside::Moved { inner, .. } => {
-                let mut full = occurrence_world_and_path(side.occurrence, &occ_by_id, &first_occ_by_comp).1;
+                let mut full = occurrence_path(side.occurrence, &occ_by_id, &first_occ_by_comp);
                 full.extend(&side.inside);
                 let cut = full.iter().position(|id| *id == inner)?;
                 entry(&paths, full.get(..=cut)?)
