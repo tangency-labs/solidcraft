@@ -595,10 +595,14 @@ fn bring_sheet_rules(
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
 /// name is taken. Each brings its contact properties (`material.contact`), and one that differs in
-/// them is another material. `assigned`: each copy's name with the material its body is made of in `source`.
-pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)]) -> Result<()> {
+/// them is another material. `assigned`: each copy's name with the material its body is made of in
+/// `source`. `steps`: the copied features, which may give their bodies one.
+pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)], steps: &[u64]) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
-    for (new, used) in assigned {
+    let steps: Vec<(u64, String)> =
+        steps.iter().filter_map(|id| Some((*id, scratch.doc.feature(*id)?.material.as_ref()?.named()?.to_string()))).collect();
+    let bodies = assigned.iter().map(|(new, used)| (Err(new), used));
+    for (new, used) in bodies.chain(steps.iter().map(|(id, used)| (Ok(*id), used))) {
         let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
         let name = match brought.get(definition.name.as_str()) {
             Some(name) => name.clone(),
@@ -646,7 +650,16 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                 name
             }
         };
-        scratch.doc_mut().materials.insert(new.clone(), name);
+        match new {
+            Err(body) => {
+                scratch.doc_mut().materials.insert(body.clone(), name);
+            }
+            Ok(id) => {
+                if let Some(f) = scratch.doc_mut().feature_mut(id) {
+                    f.material = Some(solidcraft_doc::FeatureMaterial::Named(name));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1204,6 +1217,20 @@ fn build_to(
         }
         occurrences.insert(old.id, id);
     }
+    // A placement a copied Pattern of components made that is not copied (placed outside the
+    // copy, or gone) keeps its place in the copied pattern's list, under an id of the copy that
+    // names no placement, as a gone one does in the original. The list is read in blocks of one
+    // length for each component, so the pattern's other copies stay in their own blocks with
+    // their joints; the copied pattern places that one again where it is next placed.
+    let mut not_copied = BTreeMap::new();
+    for f in &feats {
+        let FeatureKind::Pattern { occurrences: copies, .. } = &f.kind else { continue };
+        for copy in copies.iter().filter(|copy| !occurrences.contains_key(copy)) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = not_copied.entry(*copy) {
+                slot.insert(scratch.doc_mut().allocate_model_id()?);
+            }
+        }
+    }
     // Collect historical outputs too: a later Combine may have consumed a named tool body.
     let mut outputs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
@@ -1444,7 +1471,7 @@ fn build_to(
         if let Some(info) = brought.get(&f.id) {
             external::prepare_brought_kind(&mut kind, info, None);
         }
-        transfer_into_copy(&mut kind, &components, &occurrences)?;
+        transfer_into_copy(&mut kind, &components, &occurrences, &not_copied)?;
         let src_comp = brought.get(&f.id).map_or(f.component, |b| b.target_comp);
         let into = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
@@ -1769,7 +1796,7 @@ fn build_to(
         }) {
             pending_anchor_rebinds.push((f.id, feat_index));
         }
-        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences, &not_copied)?;
         picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
@@ -1916,12 +1943,17 @@ fn build_to(
             scratch.doc_mut().identification.features.insert(*new, color);
         }
     }
+    // A body frozen without its history has the material that history gave it as its own.
+    let made_of = |old: &String| {
+        let from_history = || source.resolved_body_material(old).filter(|m| frozen.contains(old) && *m != solidcraft_doc::DEFAULT_MATERIAL);
+        source.materials.get(old).map(String::as_str).or_else(from_history).map(str::to_string)
+    };
     for (old, new) in &bodies {
         if let Some(tint) = source.identification_body(old) {
             scratch.doc_mut().identification.bodies.insert(new.clone(), tint);
         }
-        if let Some(mat) = source.materials.get(old) {
-            scratch.doc_mut().materials.insert(new.clone(), mat.clone());
+        if let Some(mat) = made_of(old) {
+            scratch.doc_mut().materials.insert(new.clone(), mat);
         }
         // A material a file gave the body is the file's on its clone too (#25169).
         if let Some(mat) = source.file_materials.get(old) {
@@ -1952,9 +1984,8 @@ fn build_to(
     }
     if origin.other_design {
         bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
-        let assigned: Vec<(String, String)> =
-            bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
-        bring_materials(&mut scratch, source, &assigned)?;
+        let assigned: Vec<(String, String)> = bodies.iter().filter_map(|(old, new)| made_of(old).map(|used| (new.clone(), used))).collect();
+        bring_materials(&mut scratch, source, &assigned, &features.values().copied().collect::<Vec<_>>())?;
         bring_built_in_contacts(&mut scratch, source, bodies.keys());
     }
     for (old, new) in &components {
@@ -2896,8 +2927,15 @@ impl LeftOut {
 }
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
-/// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
+/// outside the copy is where the copy starts (it stays in place, in its destination). A copied
+/// Pattern of components names the copies of its placements, and `not_copied`'s id for each one
+/// that was not copied.
+fn transfer_into_copy(
+    kind: &mut FeatureKind,
+    components: &BTreeMap<u64, u64>,
+    occurrences: &BTreeMap<u64, u64>,
+    not_copied: &BTreeMap<u64, u64>,
+) -> Result<()> {
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {
@@ -2913,8 +2951,9 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         }
         // The copies the pattern placed are copied like every other placement, and are its copies
         // here too: with none, the copy's reconcile would place them a second time, and one of a
-        // suppressed pattern would show.
-        *copies = copies.iter().map(|id| occurrences.get(id).copied()).collect::<Option<_>>().unwrap_or_default();
+        // suppressed pattern would show. One that is not copied keeps its place in the list under
+        // its `not_copied` id, and the pattern places it again.
+        *copies = copies.iter().map(|id| occurrences.get(id).or_else(|| not_copied.get(id)).copied()).collect::<Option<_>>().unwrap_or_default();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }

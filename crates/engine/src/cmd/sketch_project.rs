@@ -1602,6 +1602,9 @@ fn add_link_unless_present(
     let frame = sketch_frame(s, &doc, id);
     let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
         Ok(r) => r,
+        Err(solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) if matches!(src, LinkSource::Spun { .. }) => {
+            return Err(EngineError::Cancelled("sketch.spun_profile".into()));
+        }
         Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
             return Ok(Added::NoTrace(e.into()));
         }
@@ -2021,7 +2024,10 @@ pub(super) fn one_link(s: &mut Session, cmd: &str, kind: LinkKind, src: LinkSour
     sketch_store::update(s, id, |s, doc, sk| {
         refresh(s, doc, id, sk);
         let what = src.describe();
-        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
+        let link = add_link(s, doc, id, sk, kind, src, None).map_err(|e| match e {
+            EngineError::Cancelled(_) => e,
+            _ => bad(cmd, format!("{what}: {e}")),
+        })?;
         Ok(link_made(sk, link))
     })
 }

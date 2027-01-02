@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/chamfer-foot-of-v-topped-wall-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with a V-topped wall and a chamfer along its foot, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

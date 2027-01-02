@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/loft-rails-level-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a loft between two squares along two straight rails that come level partway up, saved by SolidCraft 0.76.0 | MIT OR Apache-2.0 |

@@ -1433,6 +1433,171 @@ fn a_restarted_3d_line_tool_keeps_the_axis_snaps_of_its_chain() {
     assert_eq!(held_along(&h, sketch), ids.into_iter().map(|id| (id, Axis::X)).collect::<Vec<_>>());
 }
 
+/// Draws with 3D Line through `path`, each leg along an axis, then clicks `past` px beyond `meets`
+/// as the leg to it runs on screen (short of it when negative), and finishes. Gives the ends of the
+/// segments drawn.
+fn draw_axis_legs(h: &mut crate::scenario::Harness, sketch: u64, path: &[[f64; 3]], meets: [f64; 3], past: f32) -> Vec<[Vec3; 2]> {
+    h.app.start("sketch.line3d");
+    // The tool's hint could cover a point clicked below.
+    h.app.status = None;
+    h.frames(2);
+    let at = |h: &crate::scenario::Harness, p: [f64; 3]| {
+        let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        view.to_screen(Vec3::new(p[0], p[1], p[2])).unwrap()
+    };
+    for p in path {
+        let pos = at(h, *p);
+        let _ = click_at(h, pos);
+    }
+    let (from, to) = (at(h, *path.last().unwrap()), at(h, meets));
+    let _ = click_at(h, to + (to - from).normalized() * past);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    state.sketch(sketch).unwrap().sketch.wires.iter().map(|w| [w.fit[0], w.fit[1]]).collect()
+}
+
+/// #44778: a 3D Line held to an axis lands on the face it comes back to while the cursor is near
+/// where they meet, short of it or past it, and stays held along the axis. Farther past, it goes on
+/// through the face. The box's front face is y = 0.
+#[test]
+fn a_3d_line_along_an_axis_lands_on_the_face_it_meets() {
+    use solidcraft_engine::sketch::Axis;
+    let path = [[12.5, 0.0, 6.5], [12.5, -4.0, 6.5], [16.5, -4.0, 6.5]];
+    for (past, lands) in [(-6.0, true), (6.0, true), (25.0, false)] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisOntoFace");
+        let legs = draw_axis_legs(&mut h, sketch, &path, [16.5, 0.0, 6.5], past);
+        assert_eq!(legs.len(), 3, "{past} px: {:?}", status(&h));
+        // The first leg leaves the face it starts on.
+        assert!(legs[0][0].y.abs() < 1e-9 && (legs[0][1].y + 4.0).abs() < 1e-3, "{past} px: {:?}", legs[0]);
+        let [from, to] = legs[2];
+        assert!(from.dist(Vec3::new(16.5, -4.0, 6.5)) < 1e-3, "{past} px: {from:?}");
+        assert!((to.x - from.x).abs() < 1e-9 && (to.z - from.z).abs() < 1e-9, "{past} px: {from:?} {to:?}");
+        if lands {
+            assert!(to.y.abs() < 1e-9, "{past} px: {to:?} is not on the face");
+        } else {
+            assert!(to.y > 0.1, "{past} px: {to:?} did not go on through the face");
+        }
+        let held: Vec<Axis> = held_along(&h, sketch).into_iter().map(|(_, axis)| axis).collect();
+        assert_eq!(held, vec![Axis::X, Axis::Y, Axis::Y], "{past} px");
+    }
+}
+
+/// #44778: on a round face the line lands on the exact cylinder, not on a facet of its display
+/// mesh. With radius 10 about Z and the line at x, the front of the cylinder is at
+/// y = -sqrt(100 - x^2). A short first leg off the round face is not pulled back onto it.
+#[test]
+fn a_3d_line_along_an_axis_lands_on_a_round_face_exactly() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":20,"base":[0,0,0],"operation":"new"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"AxisOntoRound"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let front = |x: f64| -(100.0 - x * x).sqrt();
+    let path = [[2.0, front(2.0), 13.0], [2.0, -16.0, 13.0], [6.0, -16.0, 13.0]];
+    let legs = draw_axis_legs(&mut h, sketch, &path, [6.0, front(6.0), 13.0], 6.0);
+    assert_eq!(legs.len(), 3, "{:?}", status(&h));
+    let [from, to] = legs[2];
+    assert!((to.x - from.x).abs() < 1e-9 && (to.z - from.z).abs() < 1e-9, "{from:?} {to:?}");
+    assert!((to.y - front(to.x)).abs() < 1e-6, "{to:?} is not on the cylinder, whose front is at y = {}", front(to.x));
+
+    // From the same start, a click 8 px out along Y: the leg is as long as it was drawn.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.start("sketch.line3d");
+    h.app.status = None;
+    h.frames(2);
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [start, out] = [path[0], path[1]].map(|p| view.to_screen(Vec3::new(p[0], p[1], p[2])).unwrap());
+    let _ = click_at(&mut h, start);
+    let _ = click_at(&mut h, start + (out - start).normalized() * 8.0);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 1, "{:?}", status(&h));
+    let [a, b] = [0, 1].map(|k| view.to_screen(wires[0].fit[k]).unwrap());
+    assert!((a.distance(b) - 8.0).abs() < 0.5, "the leg shows {} px long", a.distance(b));
+}
+
+/// #44778: a last leg only 6 px long on screen, from a point off the face, still lands on the face,
+/// though the leg that starts on the face is free to be as short. So does one from a point nearer the
+/// flat face than the display mesh is true to a round one.
+#[test]
+fn a_short_3d_line_along_an_axis_lands_on_the_face_ahead_of_it() {
+    for within_display_tol in [false, true] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisShortLeg");
+        let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let at = |y: f64| view.to_screen(Vec3::new(16.5, y, 6.5)).unwrap();
+        let gap = if within_display_tol {
+            0.5 * crate::open_meshing::session_world(&h.app.session).body("AxisShortLeg").unwrap().display_tol()
+        } else {
+            6.0 / f64::from(at(0.0).distance(at(-1.0)))
+        };
+        let path = [[12.5, 0.0, 6.5], [12.5, -gap, 6.5], [16.5, -gap, 6.5]];
+        let legs = draw_axis_legs(&mut h, sketch, &path, [16.5, 0.0, 6.5], 4.0);
+        assert_eq!(legs.len(), 3, "{gap} mm: {:?}", status(&h));
+        assert!((legs[0][1].y + gap).abs() < 0.1 * gap, "{gap} mm: the first leg leaves the face: {:?}", legs[0]);
+        assert!(legs[2][1].y.abs() < 1e-9, "{gap} mm: {:?} is not on the face", legs[2][1]);
+    }
+}
+
+/// #44778: of the two places a line meets a round face, the one by the point under the cursor is
+/// taken, and none on the far side, which is not seen. Radius 10 about Z and the line along Y at
+/// x = 6: it meets the cylinder at y = -8 and y = 8.
+#[test]
+fn an_axis_line_meets_a_round_face_on_the_side_that_is_seen() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":20,"base":[0,0,0],"body_name":"Round","operation":"new"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let round = state.body("Round").unwrap();
+    let front = Vec3::new(6.0, -8.0, 13.0);
+    let side = (0..round.body.face_count()).find(|&i| round.body.point_lies_on_face(i, front, 1e-6).unwrap().is_some()).unwrap();
+    // Seen from the front, with the axis snap's point nearer the far side.
+    let met = crate::sketch3d::seen_meeting(round, side, front, |_| Some(Vec3::Y), Vec3::new(6.0, 5.0, 13.0), Vec3::Y).unwrap();
+    assert!(met.dist(front) < 1e-9, "{met:?}");
+    // The point under the cursor is on the seen side, at y = 2, nearer y = 8 than y = -8. At (6, 8)
+    // the cylinder faces away: its normal (0.6, 0.8) runs along the look (-0.3, 1), the seen one's not.
+    let seen = Vec3::new(96.0_f64.sqrt(), 2.0, 13.0);
+    let far = crate::sketch3d::seen_meeting(round, side, seen, |_| Some(Vec3::new(-0.3, 1.0, 0.0)), Vec3::new(6.0, 5.0, 13.0), Vec3::Y);
+    assert!(far.is_none(), "{far:?} is on the far side");
+
+    // In a perspective view each point is looked at along its own ray. From an eye at x = 30 the
+    // cylinder is seen as far round as x = 100 / 30 = 3.33. The line along X at y = 9.5 meets it at
+    // x = sqrt(9.75) = 3.12, just out of sight, though it faces the ray to the seen point (8, 6).
+    let (eye, seen, on) = (Vec3::new(30.0, 0.0, 13.0), Vec3::new(8.0, 6.0, 13.0), Vec3::new(4.0, 9.5, 13.0));
+    let past = crate::sketch3d::seen_meeting(round, side, seen, |p| Some(p - eye), on, Vec3::X);
+    assert!(past.is_none(), "{past:?} is out of sight");
+    // Looked at from the same side without perspective, it is in sight.
+    let met = crate::sketch3d::seen_meeting(round, side, seen, |_| Some(seen - eye), on, Vec3::X);
+    assert!(met.is_some_and(|p| p.dist(Vec3::new(9.75_f64.sqrt(), 9.5, 13.0)) < 1e-6), "{met:?}");
+}
+
+/// #44778: in a component turned 20 degrees about Z and moved, the line along the component's own Y
+/// lands on the turned face, where the component's y is 0.
+#[test]
+fn a_3d_line_in_a_turned_component_lands_on_the_face_it_meets() {
+    let mut h = crate::scenario::Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"corner":[10,0,5],"length":10,"width":10,"height":5,"body_name":"Turned"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[5,3,0],"axis":[0,0,1],"angle":"20 deg","capture":true})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"AxisInPart"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    // A point of the component in the world, by hand: turned about Z, then moved. And back.
+    let (sin, cos) = cad_geom::det::sin_cos(20.0_f64.to_radians());
+    let world = |[x, y, z]: [f64; 3]| [x * cos - y * sin + 5.0, x * sin + y * cos + 3.0, z];
+    let own = |p: Vec3| Vec3::new((p.x - 5.0) * cos + (p.y - 3.0) * sin, (p.y - 3.0) * cos - (p.x - 5.0) * sin, p.z);
+    let path = [[12.5, 0.0, 6.5], [12.5, -4.0, 6.5], [16.5, -4.0, 6.5]].map(world);
+    let legs = draw_axis_legs(&mut h, sketch, &path, world([16.5, 0.0, 6.5]), 6.0);
+    assert_eq!(legs.len(), 3, "{:?}", status(&h));
+    let to = own(legs[2][1]);
+    assert!(to.dist(Vec3::new(16.5, 0.0, 6.5)) < 1e-3 && to.y.abs() < 1e-6, "{to:?} is not where the line meets the face");
+}
+
 /// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
 /// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
 #[test]

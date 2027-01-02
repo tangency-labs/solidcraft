@@ -1866,8 +1866,15 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         // A locked body's face is not moved from here, as the body's own Move/Copy is off.
         let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
-        // The row moves the face itself; the ring's Move/Copy moves its body.
-        v.push(cmd(app, "solid.move", "Move/Copy").with(json!({ "face": true })).on(!locked));
+        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        // The row moves the face itself when only faces of one non-mesh body are selected;
+        // otherwise (and from the ring) Move/Copy moves the bodies.
+        let move_label = if sel.iter().all(|s| matches!(s, Sel::Face { body, .. } if body == &face)) && !sel.iter().any(on_mesh) {
+            tr!(app, "ui.menu.move_copy_face")
+        } else {
+            "Move/Copy"
+        };
+        v.push(cmd(app, "solid.move", move_label).with(json!({ "face": true })).on(!locked));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1879,7 +1886,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
-            v.push(cmd(app, "occurrence.move", "Move/Copy"));
+            v.push(cmd(app, "occurrence.move", tr!(app, "ui.menu.move_copy_occurrence")));
         }
         // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
         // of the face right-clicked, as a double-click there opens it (#4986), not on the
@@ -1946,7 +1953,6 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
-        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
         v.push(cmd(app, "select.region", "Select Region"));

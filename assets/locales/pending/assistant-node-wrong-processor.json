@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_chat_node_wrong_processor": "This Mac can't run {node}: it is built for another processor. Install a Node.js made for this Mac, then press Refresh."
+  },
+  "ar": {
+    "ui.agent_chat_node_wrong_processor": "لا يستطيع جهاز Mac هذا تشغيل {node}: فهو مبني لمعالج آخر. ثبّت نسخة من Node.js مخصصة لهذا الجهاز، ثم اضغط على تحديث."
+  },
+  "de": {
+    "ui.agent_chat_node_wrong_processor": "Dieser Mac kann {node} nicht ausführen: Es ist für einen anderen Prozessor gebaut. Installieren Sie ein für diesen Mac gebautes Node.js und klicken Sie dann auf Aktualisieren."
+  },
+  "he": {
+    "ui.agent_chat_node_wrong_processor": "ה-Mac הזה לא יכול להריץ את {node}: הוא נבנה למעבד אחר. התקינו Node.js המיועד ל-Mac הזה, ואז לחצו על רענון."
+  },
+  "ja": {
+    "ui.agent_chat_node_wrong_processor": "この Mac では {node} を実行できません。別のプロセッサ向けにビルドされています。この Mac 向けの Node.js をインストールしてから、「再検索」を押してください。"
+  },
+  "ko": {
+    "ui.agent_chat_node_wrong_processor": "이 Mac에서는 {node}을(를) 실행할 수 없습니다. 다른 프로세서용으로 빌드되었습니다. 이 Mac용 Node.js를 설치한 후 새로 고침을 누르세요."
+  },
+  "vi": {
+    "ui.agent_chat_node_wrong_processor": "Máy Mac này không chạy được {node}: tệp này được dựng cho bộ xử lý khác. Hãy cài Node.js dành cho máy Mac này, rồi bấm Làm mới."
+  },
+  "zh": {
+    "ui.agent_chat_node_wrong_processor": "此 Mac 无法运行 {node}：它是为其他处理器构建的。请安装适用于此 Mac 的 Node.js，然后按“刷新”。"
+  }
+}
