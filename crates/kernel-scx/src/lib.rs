@@ -50,7 +50,7 @@ pub const NAME: &str = "scx";
 
 /// The scx release this is built with, which the workspace manifest pins (a test holds the two
 /// together).
-const RELEASE: &str = "0.10.0";
+const RELEASE: &str = "0.13.0";
 
 /// The scx kernel.
 #[derive(Debug, Default)]
