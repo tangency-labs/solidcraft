@@ -442,6 +442,7 @@ inspect.overhang.report           read-only query: tested in crates/engine/tests
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
 inspect.section.curves            exact read query: crates/engine/src/cmd/section_curves_tests.rs closed-form areas, frames, sampling and bad inputs
 inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
+inspect.shaft_and_bushing         read-only calculation: tested in crates/engine/tests/unit/cmd/shaft_and_bushing_tests.rs and cad-geom's machine_elements unit tests
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
