@@ -457,6 +457,39 @@ impl WireConstraintKind {
         }
     }
 
+    /// The fit points it names by their index, for a curve whose points are numbered anew. The
+    /// curves it names whole, or by an end of their own, are not in it.
+    pub(crate) fn named_points_mut(&mut self) -> Vec<&mut WirePoint> {
+        match self {
+            WireConstraintKind::Coincident { a, b }
+            | WireConstraintKind::Symmetric { a, b, .. }
+            | WireConstraintKind::Distance { a, b, .. }
+            | WireConstraintKind::AxisDistance { a, b, .. } => vec![a, b],
+            WireConstraintKind::PointOnLine { p, .. }
+            | WireConstraintKind::Midpoint { p, .. }
+            | WireConstraintKind::Fix { p, .. }
+            | WireConstraintKind::OnPlane { p, .. }
+            | WireConstraintKind::PlaneDistance { p, .. }
+            | WireConstraintKind::LineDistance { p, .. }
+            | WireConstraintKind::PointOnCurve { p, .. } => vec![p],
+            WireConstraintKind::AlongAxis { .. }
+            | WireConstraintKind::Angle { .. }
+            | WireConstraintKind::Radius { .. }
+            | WireConstraintKind::Diameter { .. }
+            | WireConstraintKind::ArcLength { .. }
+            | WireConstraintKind::Parallel { .. }
+            | WireConstraintKind::Perpendicular { .. }
+            | WireConstraintKind::Collinear { .. }
+            | WireConstraintKind::Equal { .. }
+            | WireConstraintKind::Tangent { .. }
+            | WireConstraintKind::ParallelToPlane { .. }
+            | WireConstraintKind::PerpendicularToPlane { .. }
+            | WireConstraintKind::PlaneAngle { .. }
+            | WireConstraintKind::TangentCurve { .. }
+            | WireConstraintKind::TangentToPlane { .. } => Vec::new(),
+        }
+    }
+
     /// The model plane it is held to, if any.
     pub fn model_plane(&self) -> Option<&ModelPlane> {
         self.plane().and_then(PlaneOf::model)
@@ -770,7 +803,7 @@ impl WireConstraintKind {
 
     /// A dimension of the same kind on the same geometry (a second one could only conflict or
     /// repeat it).
-    fn same_dimension(&self, o: &WireConstraintKind) -> bool {
+    pub(crate) fn same_dimension(&self, o: &WireConstraintKind) -> bool {
         use WireConstraintKind::*;
         let pair = |a: &WirePoint, b: &WirePoint, c: &WirePoint, d: &WirePoint| (a == c && b == d) || (a == d && b == c);
         match (self, o) {
@@ -1775,8 +1808,10 @@ impl Sketch {
     /// index to build; a longer walk reads the constraints once and goes on from where it is.
     const WIRE_WALK_DIRECT: usize = 8;
 
-    /// Whether a fit point is fixed, itself or through the points joined to it.
+    /// Whether a fit point is fixed, itself or through the points joined to it. A 3D equation
+    /// curve's points are: its formulas place them.
     pub fn wire_point_fixed(&self, p: &WirePoint) -> bool {
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         // The points reached, in walk order.
         let mut joined = vec![p];
         // The index, built the first time the walk goes past the direct scans, and the points it
@@ -1787,6 +1822,9 @@ impl Sketch {
             k += 1;
             if k > 4096 {
                 break;
+            }
+            if formulas.contains(q.wire.as_str()) {
+                return true;
             }
             if k <= Self::WIRE_WALK_DIRECT {
                 for c in &self.wire_constraints {
@@ -1954,7 +1992,8 @@ impl Sketch {
     /// Solve the 3D constraints, moving drawn fit points. With `hold`, that point is kept at
     /// its position when the constraints allow (a drag); otherwise it moves like any other.
     /// With `count`, the freedoms left are counted (a rank pass the frames of a drag skip).
-    /// Planar geometry is never touched. A failed solve leaves every point where it was. The
+    /// Planar geometry is never touched, nor are a 3D equation curve's points, which are no
+    /// freedoms either. A failed solve leaves every point where it was. The
     /// blends that follow their curves are then made again from them
     /// ([`Sketch::follow_blends`]); their inner control points still count as free, as any
     /// drawn point no constraint names, so a constraint that takes a blend over removes the
@@ -1975,12 +2014,17 @@ impl Sketch {
         // Every fit point of every drawn curve, by curve.
         let mut first: HashMap<String, (usize, usize)> = HashMap::new();
         let mut positions: Vec<Vec3> = Vec::new();
+        // Whether an equation's formulas place each point: it is fixed there, as a plane
+        // equation curve's points are (#45530).
+        let mut placed: Vec<bool> = Vec::new();
+        let formulas: HashSet<&str> = self.equation_wires().collect();
         for w in self.wires.iter().filter(|w| w.link.is_none() && !w.fit.is_empty()) {
             first.insert(w.id.clone(), (positions.len(), w.fit.len()));
             positions.extend(&w.fit);
+            placed.resize(positions.len(), formulas.contains(w.id.as_str()));
         }
         if self.wire_constraints.iter().all(|c| c.driven) {
-            rep.dof = if count { positions.len().saturating_mul(3) } else { 0 };
+            rep.dof = if count { placed.iter().filter(|p| !**p).count().saturating_mul(3) } else { 0 };
             self.measure_driven();
             return rep;
         }
@@ -2025,9 +2069,35 @@ impl Sketch {
         // Classes a failure leaves where their points are: the rest still move.
         let mut failed: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut fixed: HashMap<usize, Vec3> = HashMap::new();
+        // Points joined to two places the formulas keep apart: the joints between them fail.
+        let mut torn: HashSet<usize> = HashSet::new();
+        for ((at, c), _) in positions.iter().zip(&class).zip(&placed).filter(|(_, placed)| **placed) {
+            match fixed.get(c) {
+                Some(was) if was.dist(*at) > ACCEPT => {
+                    torn.insert(*c);
+                }
+                Some(_) => {}
+                None => {
+                    fixed.insert(*c, *at);
+                    start.insert(*c, *at);
+                }
+            }
+        }
+        for (id, k, pts) in &cons {
+            if let (WireConstraintKind::Coincident { .. }, [Ref::Slot(s), Ref::Slot(_)]) = (k, pts.as_slice())
+                && let Some(c) = class.get(*s).filter(|c| torn.contains(c))
+            {
+                rep.ok = false;
+                rep.failing.push(id.to_string());
+                failed.insert(*c);
+            }
+        }
         for (id, k, pts) in &cons {
             // A Fix, or a point made coincident with fixed geometry: held at that place.
             let held_at = match (k, pts.as_slice()) {
+                // The formulas place an equation curve's point, also where a Fix says it was
+                // before a parameter moved it.
+                (WireConstraintKind::Fix { .. }, [Ref::Slot(s)]) if placed.get(*s) == Some(&true) => None,
                 (WireConstraintKind::Fix { at, .. }, [Ref::Slot(s)]) => Some((*s, *at)),
                 (WireConstraintKind::Coincident { .. }, [Ref::Slot(s), Ref::At(at)] | [Ref::At(at), Ref::Slot(s)]) => Some((*s, *at)),
                 _ => None,

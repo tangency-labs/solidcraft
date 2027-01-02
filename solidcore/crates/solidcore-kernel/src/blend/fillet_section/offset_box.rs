@@ -179,10 +179,24 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted_memo(
     }
     // Exact-zero offset identity (Q = S), not a tolerance.
     if d.lo == 0.0 && d.hi == 0.0 {
-        let s = partials_over_piece_memo(net, ku, kv, ua, ub, va, vb, lk, None, shift, memo)?;
+        let s =
+            partials_over_piece_memo(net, ku, kv, ua, ub, va, vb, lk, None, shift, memo, false)?;
         return Ok((s.clone(), s));
     }
-    let b = partials_over_piece_memo(net, ku, kv, ua, ub, va, vb, lk + 1, None, shift, memo)?;
+    let b = partials_over_piece_memo(
+        net,
+        ku,
+        kv,
+        ua,
+        ub,
+        va,
+        vb,
+        lk + 1,
+        None,
+        shift,
+        memo,
+        false,
+    )?;
     Ok((offset_of_base(&b, d, lk), b))
 }
 

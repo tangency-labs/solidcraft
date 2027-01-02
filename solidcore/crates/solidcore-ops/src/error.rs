@@ -125,9 +125,10 @@ pub enum Error {
     /// [`SolidTest`], the first that fails in the order the tests run). [`Error::NotSolid`]
     /// stays for the calls that return it; [`crate::Body::check_solid`], the result check of
     /// an operation under [`crate::Contract::Proved`], and a blend's result that fails the
-    /// validity check at level 2 where its solid input passes it return this one.
+    /// validity check at level 2 where its solid input passes it return this one. Then, where the
+    /// check names an edge, a point of the first it names ([`Error::not_solid_at`]).
     #[non_exhaustive]
-    NotSolidBecause(SolidTest),
+    NotSolidBecause(SolidTest, Option<[f64; 3]>),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
     /// that leaves none is [`Error::WallLeavesNoRoom`], and a blend whose refusal gives its
@@ -860,7 +861,17 @@ impl Error {
     #[must_use]
     pub const fn not_solid_test(&self) -> Option<SolidTest> {
         match self {
-            Error::NotSolidBecause(test) => Some(*test),
+            Error::NotSolidBecause(test, _) => Some(*test),
+            _ => None,
+        }
+    }
+
+    /// Where a blend's result failed the validity check: the middle of the first edge the check
+    /// names. `None` for any other error, and where the check names no edge.
+    #[must_use]
+    pub const fn not_solid_at(&self) -> Option<[f64; 3]> {
+        match self {
+            Error::NotSolidBecause(_, at) => *at,
             _ => None,
         }
     }
@@ -879,6 +890,42 @@ impl Error {
         matches!(
             self,
             Error::Status(_) | Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. }
+        )
+    }
+
+    /// True for a blend refused for want of room ([`Error::is_no_room`]) whose refusal was given a
+    /// size (#10843): a caller with another way to build a blend that has no room takes it for these
+    /// too. Pinned by `an_arc_too_tight_for_a_round_alone_is_rounded_with_its_chain`,
+    /// `a_round_past_a_low_end_goes_round_the_corner_before_it` and
+    /// `a_slanted_end_of_a_rounded_slope_rounds_at_every_size`: without it, those rounds are refused.
+    #[must_use]
+    pub const fn is_no_room_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(RoomReason::PastFaces | RoomReason::RailLeavesFaceAtEnd),
+                ..
+            }
+        )
+    }
+
+    /// True for a blend refused as too large ([`Error::TooLarge`]) by a failure that was only given
+    /// a size: its trim past its faces, or a corner or an end there, could not be built, and the
+    /// size is that at which it stays on its faces. The kernel found no want of room, so a caller
+    /// with another way to build a blend that failed takes it for these too. The mark is part of
+    /// the refusal, so a failure of a try that was given up says nothing of another try's refusal.
+    #[must_use]
+    pub const fn is_a_failure_given_a_size(&self) -> bool {
+        matches!(
+            self,
+            Error::TooLarge {
+                why: Some(
+                    RoomReason::PastFacesNotBuilt
+                        | RoomReason::PastFacesCornerNotBuilt
+                        | RoomReason::PastFacesEndNotBuilt
+                ),
+                ..
+            }
         )
     }
 
@@ -1168,9 +1215,13 @@ impl Error {
             | Error::Unported(..) => Some(Remedy::Unsupported),
             // the refusing check meets its own size (`builds` says whether the whole blend
             // did, which a weld bead's closed fit leaves false); 0 where a blend of one size was
-            // built at the kernel's estimate and refused, so no size is named
-            Error::TooLarge { size, kind, .. } => {
-                if *size == 0.0 {
+            // built at the kernel's estimate and refused, so no size is named. Nor is one named at
+            // which the blend only stays on its faces: larger ones can build, so it is no bound
+            // (SolidCraft #36093 review)
+            Error::TooLarge {
+                size, kind, why, ..
+            } => {
+                if *size == 0.0 || why.is_some_and(RoomReason::sized_on_its_faces) {
                     SOME_SIZE
                 } else {
                     resize(*size, kind.measure(), Bound::AtMost, true, None)
@@ -1271,6 +1322,7 @@ impl Error {
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::CutsTakeHollow { .. }
                 | OffsetRefusal::NarrowerThanWall { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
@@ -1596,6 +1648,13 @@ pub enum OffsetRefusal {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
     },
+    /// An inward shell of a part that has a hollow without its holes and cuts, and none with them:
+    /// the walls around them take all of it (tangency-labs/solidcraft#46115). A thinner wall leaves
+    /// one.
+    CutsTakeHollow {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
     /// on a plane): the dome's inset ball, kept as a void of its own above that wall
     /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
@@ -1704,6 +1763,60 @@ pub enum OffsetRefusal {
         /// The kernel's statement of it.
         phrase: String,
     },
+}
+
+impl OffsetRefusal {
+    /// Whether a face moved past one beside it can be refused so: an edge beside it closes to
+    /// nothing on the way or crosses another, its new surface and a neighbour's meet nowhere near
+    /// their edge, or the faces beside it come to no solid. A caller that can make such a move
+    /// without the faces passed tries that after these reasons only.
+    ///
+    /// Every reason is sorted here by name, so a new one does not compile until it is: one that took
+    /// the place of a reason on the first list went unnoticed, and the moves it is given for were
+    /// refused (solidcraft#41831).
+    #[must_use]
+    pub const fn may_pass_a_neighbour(&self) -> bool {
+        match self {
+            Self::EdgeVanishes { .. }
+            | Self::FacesApart
+            | Self::LoopsCross { .. }
+            | Self::LoopGapUncertified
+            | Self::ReachUncertified
+            | Self::Unsound { .. } => true,
+            Self::NotCertified { .. }
+            | Self::Collapses { .. }
+            | Self::HollowNotKept { .. }
+            | Self::CutsTakeHollow { .. }
+            | Self::NarrowerThanWall { .. }
+            | Self::WallsMeetAcross { .. }
+            | Self::BossInsetsPart { .. }
+            | Self::DistanceUnresolved { .. }
+            | Self::ToleranceUnresolved { .. }
+            | Self::SeamOpened
+            | Self::ExactCurveUncut
+            | Self::PastSide { .. }
+            | Self::FaceCloses { .. }
+            | Self::SectionOrderLost { .. }
+            | Self::DraftClosesWall { .. }
+            | Self::DraftConeCloses
+            | Self::DraftNeutralPlanePastApex
+            | Self::DraftBeyondHinge { .. }
+            | Self::DraftLeansPastSquare { .. }
+            | Self::LoopGapOpen { .. }
+            | Self::SideMissesFace { .. }
+            | Self::TangentGapUncertified
+            | Self::FeatureOverhangsOpening { .. }
+            | Self::VoidsTouch { .. }
+            | Self::SeamIncidence { .. }
+            | Self::SheetFaceVanishes { .. }
+            | Self::SheetOffsetEmpty { .. }
+            | Self::SheetNonManifold { .. }
+            | Self::SheetClosedBesideOpen
+            | Self::SheetNotJoined { .. }
+            | Self::NotExtended { .. }
+            | Self::Phrase { .. } => false,
+        }
+    }
 }
 
 /// Which edge of a moved face's body closes to nothing first, and how much of the move it
@@ -1922,6 +2035,9 @@ impl std::fmt::Display for OffsetRefusal {
                 down_to_4_places(*y),
                 down_to_4_places(*z)
             ),
+            OffsetRefusal::CutsTakeHollow { .. } => f.write_str(
+                "the walls around the part's holes and cuts leave no room for a hollow",
+            ),
             OffsetRefusal::HollowNotKept { .. } => write!(
                 f,
                 "beside a short side that is left out, the hollow is lost behind an open face, or \
@@ -2073,6 +2189,8 @@ pub enum Unsoundness {
     },
     /// The body's pointer check failed, so its geometry was not checked.
     GeometryUnchecked,
+    /// A boundary loop of a face crosses itself.
+    LoopCrossesItself,
     /// A loop's certified area leaves its orientation undecided.
     LoopOrientationUndecided,
     /// A gap in a loop cannot be closed within the tolerances its certificates allow.
@@ -2113,6 +2231,7 @@ impl std::fmt::Display for Unsoundness {
         let kernel = match *self {
             Unsoundness::Check { failures, first } => K::Check { failures, first },
             Unsoundness::GeometryUnchecked => K::GeometryUnchecked,
+            Unsoundness::LoopCrossesItself => K::LoopCrossesItself,
             Unsoundness::LoopOrientationUndecided => K::LoopOrientationUndecided,
             Unsoundness::LoopGapNotClosable => K::LoopGapNotClosable,
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,
@@ -2249,6 +2368,11 @@ pub enum RoomReason {
     TooLargeForRoundFace,
     /// A contact line leaves the face it rolls on.
     RailLeavesFace,
+    /// A contact line leaves the face it rolls on where the blend ends: a want of room the kernel
+    /// finds there with no size, given the size under which the blend stays on its faces (#10843).
+    /// Callers that build a blend with no room another way take it as they take that refusal
+    /// ([`Error::is_no_room_given_a_size`]).
+    RailLeavesFaceAtEnd,
     /// The blends take the whole of a face they roll on.
     FaceConsumed,
     /// One blend's contact line runs inside the band another takes off a face they share.
@@ -2279,6 +2403,20 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// The blend runs past the faces beside its edge and has no room there: off a face that ends in
+    /// the material where none of its edges limits the blend, or past an end that does not cut it.
+    /// The size named is that at which it stays on its faces ([`Self::sized_on_its_faces`]).
+    PastFaces,
+    /// The blend runs past the faces beside its edge and could not be trimmed there: a failure
+    /// given a size ([`Error::is_a_failure_given_a_size`]), at which its contact lines stay on
+    /// their faces and it has nothing to trim.
+    PastFacesNotBuilt,
+    /// The round runs past the faces beside its edge and a corner of it could not be built
+    /// there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesCornerNotBuilt,
+    /// The round runs past the faces beside its edge and could not be met with the face at its
+    /// end there: a failure given a size, as [`Self::PastFacesNotBuilt`].
+    PastFacesEndNotBuilt,
     /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
     PastFirstFace,
     /// A chamfer of two sizes ends past the other face, the one its first size does not run along
@@ -2324,7 +2462,9 @@ impl RoomReason {
             RoomReason::TooLargeForRoundFace => {
                 "it is too large for the round face beside the edge"
             }
-            RoomReason::RailLeavesFace => "a contact line leaves the face it rolls on",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "a contact line leaves the face it rolls on"
+            }
             RoomReason::FaceConsumed => "the blends take the whole of a face they roll on",
             RoomReason::BandsOverlap => {
                 "one blend runs inside the band another takes off a face they share"
@@ -2352,6 +2492,18 @@ impl RoomReason {
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
             }
+            RoomReason::PastFaces => {
+                "the blend runs past the faces beside its edge and has no room there"
+            }
+            RoomReason::PastFacesNotBuilt => {
+                "the blend runs past the faces beside its edge and could not be built there"
+            }
+            RoomReason::PastFacesCornerNotBuilt => {
+                "the round runs past the faces beside its edge, and its corner could not be built there"
+            }
+            RoomReason::PastFacesEndNotBuilt => {
+                "the round runs past the faces beside its edge, and could not be met with the face at its end"
+            }
             RoomReason::PastFirstFace => {
                 "it reaches past the end of the face its first distance runs along"
             }
@@ -2367,6 +2519,21 @@ impl RoomReason {
         }
     }
 
+    /// Whether a size named with this reason is only that at which the blend stays on its faces
+    /// (#10843). It builds, and it is no estimate of the largest that does: past its faces a blend
+    /// can build again at larger sizes, so a search for the largest is not led by it (#36093
+    /// review; [`crate::FitRefusal::PastItsFaces`]).
+    #[must_use]
+    pub const fn sized_on_its_faces(self) -> bool {
+        matches!(
+            self,
+            RoomReason::PastFaces
+                | RoomReason::PastFacesNotBuilt
+                | RoomReason::PastFacesCornerNotBuilt
+                | RoomReason::PastFacesEndNotBuilt
+        )
+    }
+
     /// The reason in words for a blend whose size is `kind`: a chamfer (a distance or a scale)
     /// has no rolling ball, so its reasons speak of its offset instead (#12128); a round's are
     /// [`RoomReason::words`].
@@ -2377,7 +2544,9 @@ impl RoomReason {
         }
         match self {
             RoomReason::BallDoesNotFit => "the chamfer's offset does not fit a face it runs along",
-            RoomReason::RailLeavesFace => "the chamfer's contact line leaves the face it runs along",
+            RoomReason::RailLeavesFace | RoomReason::RailLeavesFaceAtEnd => {
+                "the chamfer's contact line leaves the face it runs along"
+            }
             RoomReason::FaceConsumed => "the chamfers take the whole of a face they run along",
             RoomReason::BallsFold => "the chamfer's offsets fold over each other along the edge",
             RoomReason::OffsetCollapses => {
@@ -2471,8 +2640,17 @@ impl std::fmt::Display for Error {
                 "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
-            Error::NotSolidBecause(test) => {
-                write!(f, "the body is not a closed solid facing out: {test}")
+            Error::NotSolidBecause(
+                test @ (SolidTest::NotManifold | SolidTest::NotClosedSolids),
+                _,
+            ) => write!(f, "the body is not a closed solid: {test}"),
+            // it may well be closed (tangency-labs/solidcraft#40400)
+            Error::NotSolidBecause(test, at) => {
+                write!(f, "the body did not pass the solid check: {test}")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, ", on the edge through ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                Ok(())
             }
             Error::NoRoom => write!(f, "no room"),
             Error::NoRoomBecause {
@@ -4199,7 +4377,7 @@ mod remedy_tests {
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
-            (Error::NotSolidBecause(SolidTest::NotManifold), None),
+            (Error::NotSolidBecause(SolidTest::NotManifold, None), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
             (Error::NoRoom, None),
             // and a blend's with the kernel's reason: it names no size either

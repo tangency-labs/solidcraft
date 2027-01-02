@@ -60,6 +60,9 @@
 //! Not upstream (WR-599, the fork's tangency-labs/smlib@16bf1cb): after each face merge
 //! `boolean_post_process` runs `HasSeamProblem` on the merged face and `SplitAtSeam` when a
 //! seam is crossed or missing.
+//! Not upstream (solidcore#3780): those seams are stored as the iso curves they are (an
+//! arc as an arc, any other as a B-spline) once the cleanup is done (`topology::brep::seam_turn::store_exact_iso_edges`), so the result
+//! has a B-rep record; upstream leaves them as curves on the surface.
 //! Not upstream (#40674): where that `HasSeamProblem` finds an edge nearly missing the merged
 //! face's seam, the edges of the face that gave up its surface are tested again once the
 //! merged face is on both their sides, and one of them stays as the face's seam only where its
@@ -477,7 +480,7 @@ fn plane_is_shallow_interior_chord(
         }
     }
     if state.0 >= -state.2 && state.1 <= state.2 {
-        let mut scratch = plane_brep.clone_sharing_surface_caches();
+        let mut scratch = plane_brep.clone_for_query();
         if let Some(inner) = ignored(crate::topology::face::p2::calculate_an_internal_point(
             k,
             &mut scratch,
@@ -814,7 +817,7 @@ pub(crate) fn face_inside_region(
     }
     let uv_domain = source.face(f)?.uv_domain;
     let tau = source.face(f)?.tolerance;
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     let mut found: Option<RegionId> = None;
     for iu in 0..5u32 {
         for iv in 0..5u32 {
@@ -1775,7 +1778,10 @@ pub fn boolean_post_process_with_notifications(
             }
         }
     }
-    Ok(())
+    // Not upstream (solidcore#3780): a seam put in above is a curve on its surface, which seam
+    // insertion needs and the B-rep record cannot carry. Every merge is done: it is stored as
+    // the iso curve it is.
+    crate::topology::brep::seam_turn::store_exact_iso_edges(k, brep, notifications)
 }
 
 /// Not upstream (#40674): `v`, the one vertex of a closed circular edge and of nothing else,

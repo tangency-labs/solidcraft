@@ -220,6 +220,11 @@ impl TextAlign {
             TextAlign::Right => -width,
         }
     }
+
+    /// Where the lines' own anchor lies in a box `width` mm wide, from its left side.
+    fn inside(self, width: f64) -> f64 {
+        -self.start(width)
+    }
 }
 
 /// Where a text's block of lines sits up and down against its anchor (`at`, or its path).
@@ -274,6 +279,11 @@ pub struct TextStyle {
     /// The distance between lines as a multiple of the font's own.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub line_spacing: f64,
+    /// The width (mm) of the box the lines are laid out in, from the anchor along the baseline;
+    /// 0: no box. Lines break between words to fit it, and [`Self::align`] sets them inside it.
+    /// A text on a path has none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: f64,
     /// The id of a curve of the same sketch the baseline follows (`at` and the angle then do not
     /// place the text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +302,7 @@ impl Default for TextStyle {
             vertical_align: TextVerticalAlign::Baseline,
             letter_spacing: 0.0,
             line_spacing: 1.0,
+            width: 0.0,
             path: None,
             reverse: false,
         }
@@ -326,6 +337,11 @@ fn is_one(x: &f64) -> bool {
 const HEAVIER: f64 = 1.0 / 32.0;
 /// How far a slanted (made-up italic) glyph leans: 12 degrees.
 pub(crate) const SLANT_DEG: f64 = 12.0;
+/// Largest width (mm) of a text's box.
+pub const MAX_BOX_WIDTH: f64 = 1e6;
+/// How much wider than its box a line may measure, as a part of the width: rounding alone doesn't
+/// break a line when a text is scaled or turned.
+const BOX_ROUNDING: f64 = 1e-9;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
 const MAX_LETTER_SPACING: f64 = 1e5;
 const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
@@ -1165,7 +1181,57 @@ fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) 
     if !(angle.is_finite() && at.is_finite()) {
         return Err(SketchError::Invalid("the text's place and angle must be finite".into()));
     }
+    if !valid_box_width(style.width) {
+        return Err(SketchError::Invalid(format!("the text's width must be between 0 (no box) and {MAX_BOX_WIDTH} mm")));
+    }
     check_spacing(style)
+}
+
+/// A width (mm) a text's box can have; 0 is no box.
+fn valid_box_width(width: f64) -> bool {
+    (0.0..=MAX_BOX_WIDTH).contains(&width)
+}
+
+/// `width` times `scale` as a box's width: `None` where that is too large. A captured width times
+/// the length it was captured against can come out a rounding above the most a box can have.
+pub(crate) fn scaled_box_width(width: f64, scale: f64) -> Option<f64> {
+    let scaled = width * scale;
+    let most = MAX_BOX_WIDTH * (1.0 + BOX_ROUNDING);
+    (0.0..=most).contains(&scaled).then(|| scaled.min(MAX_BOX_WIDTH))
+}
+
+/// `line` broken between words so that each row holds as many of them as fit in `width`, by what
+/// `measure` says a row takes. A word is never cut: one wider than the box stands on a row of its
+/// own and sticks out. The spaces at a break go; all others stay. With `shrinks`, a longer row can
+/// be the narrower one (letters set closer than some are wide), so each word is asked on its own too.
+fn rows_in_box(line: &str, width: f64, shrinks: bool, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
+    let most = width * (1.0 + BOX_ROUNDING);
+    let mut rows = Vec::new();
+    let mut rest = line.trim_end_matches(' ');
+    while shrinks || measure(rest)? > most {
+        // Where a row could end: at the first space after a word, or with the line.
+        let mut after_word = false;
+        let (mut word, mut end) = (0, None);
+        for (at, ch) in rest.char_indices().chain([(rest.len(), ' ')]) {
+            if ch != ' ' && !after_word {
+                word = at;
+            }
+            if ch == ' ' && after_word {
+                let too_wide = measure(rest.get(..at).unwrap_or(rest))? > most;
+                if too_wide || shrinks && measure(rest.get(word..at).unwrap_or(rest))? > most {
+                    end = end.or(Some(at));
+                    break;
+                }
+                end = Some(at);
+            }
+            after_word = ch != ' ';
+        }
+        let Some((row, next)) = end.and_then(|at| rest.split_at_checked(at)).filter(|(_, next)| !next.is_empty()) else { break };
+        rows.push(row);
+        rest = next.trim_start_matches(' ');
+    }
+    rows.push(rest);
+    Ok(rows)
 }
 
 /// Resolve installed fallback faces for `lacking` characters in `dirs`, applying nearest bold/italic style.
@@ -1185,7 +1251,7 @@ fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &Tex
             Some(place) => *place,
             None => {
                 let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
-                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold()) {
+                if style.bold && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !crate::fonts::marks_bold(&f)) {
                     face_data.embolden();
                 }
                 if TextMetrics::new(&face_data, style).is_err() {
@@ -1241,7 +1307,6 @@ pub(crate) fn lay_text_with_missing_in(
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
     let (sin, cos) = angle.det_sin_cos();
-    let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
     let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
@@ -1275,20 +1340,34 @@ pub(crate) fn lay_text_with_missing_in(
     let shears: Vec<f64> =
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
+    let lay = |line: &str| {
+        if found.is_empty() {
+            Ok(metrics.laid_out(line, k))
+        } else {
+            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))
+        }
+    };
+    let boxed = style.width > 0.0 && along.is_none();
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        if boxed {
+            rows.extend(rows_in_box(line, style.width, style.letter_spacing < 0.0, |row| Ok(lay(row)?.width))?);
+        } else {
+            rows.push(line);
+        }
+    }
+    let lift = style.vertical_align.shift(rows.len(), height, pitch, metrics.descent(height)?);
+
     let mut out = Vec::new();
     // The heavier glyphs worked out so far, by face, glyph and whether they stand on a letter: the same letters come again.
     let mut heavy: HashMap<(usize, u16, bool), Vec<Vec<Seg2>>> = HashMap::new();
     let mut used_fallback = false;
     let mut missing = Vec::new();
     let mut seen_missing = HashSet::new();
-    for (row, line) in text.split('\n').enumerate() {
+    for (row, line) in rows.into_iter().enumerate() {
         let base_y = lift - (row as f64) * pitch;
-        let laid = if found.is_empty() {
-            metrics.laid_out(line, k)
-        } else {
-            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
-        };
-        let start = style.align.start(laid.width);
+        let laid = lay(line)?;
+        let start = style.align.start(laid.width) + if boxed { style.align.inside(style.width) } else { 0.0 };
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
             if run.face != 0 && run.face <= system_faces {
@@ -1571,6 +1650,21 @@ fn map_geom_in_frame(mut geom: Vec<LinkGeom>, out_frame: Option<Rigid2>) -> Resu
         }
     }
     Ok(geom)
+}
+
+/// The width and height of a text's outlines: along the direction at `angle` (radians) and square
+/// to it. `None` for no outlines, and for a curve that no letter is made of.
+pub fn text_size(geom: &[LinkGeom], angle: f64) -> Option<Vec2> {
+    let segs = geom.iter().map(|g| match g {
+        LinkGeom::Line(a, b) => Some(Seg2::Line { a: *a, b: *b }),
+        LinkGeom::Conic { a, apex, b, rho } => Some(Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) }),
+        LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None } => {
+            let [p0, p1, p2, p3] = <[Vec2; 4]>::try_from(pts.as_slice()).ok()?;
+            Some(Seg2::Cubic { p0, p1, p2, p3 })
+        }
+        _ => None,
+    });
+    cad_geom::sketch::segs_size(&segs.collect::<Option<Vec<_>>>()?, angle)
 }
 
 impl Sketch {

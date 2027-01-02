@@ -425,7 +425,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let wake = ctx.clone();
-        if let Err(error) = std::thread::Builder::new().name("form-extrusion".into()).spawn(move || {
+        if let Err(error) = solidcraft_engine::kernel::kernel_thread("form-extrusion").spawn(move || {
             // Closing or replacing an editor may drop its receiver, but it
             // cannot permit another expensive native solve until this exits.
             if prepare_preview {

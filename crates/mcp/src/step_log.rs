@@ -68,7 +68,11 @@ impl Row<'_> {
             o.insert("index".into(), json!(i));
         }
         o.insert("command".into(), json!(self.command));
-        o.insert("params".into(), self.params.clone());
+        if solidcraft_engine::old_certificates::held_by(self.params) {
+            o.insert("params_omitted".into(), json!(true));
+        } else {
+            o.insert("params".into(), self.params.clone());
+        }
         match self.outcome {
             Ok(delta) => o.insert("delta".into(), delta.clone()),
             Err(error) => o.insert("error".into(), json!(error)),

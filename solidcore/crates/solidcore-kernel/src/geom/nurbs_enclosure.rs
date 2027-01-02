@@ -159,6 +159,9 @@ pub(crate) fn is_span_non_rational(cn: &Nurbs, ku: usize, kv: usize) -> bool {
 /// Separable computation of `Hm[a][b]` (x, y, z, w) at `(um, vm)` into `hm` (length at least
 /// `(p + 1) * (q + 1)`), summing over `j` first and then `i`: `O(p^2 q + p q^2)` instead of
 /// `O(p^2 q^2)`. When `non_rational` is true, only `(x, y, z)` are computed and `hm[0][3] = 1`.
+/// When `about` is given, each control point `(x, y, z, w)` is shifted to
+/// `(x − o_x w, y − o_y w, z − o_z w, w)` before summing the basis products, avoiding
+/// `O(|P| * eps)` rounding bloat for surfaces far from the origin.
 /// Returns `true` when the zero-order basis functions are all finite (valid non-degenerate span).
 pub(crate) fn middle_derivatives_into(
     cn: &Nurbs,
@@ -166,6 +169,7 @@ pub(crate) fn middle_derivatives_into(
     kv: usize,
     um: f64,
     vm: f64,
+    about: Option<[f64; 3]>,
     non_rational: bool,
     hm: &mut [[Ivl; 4]],
 ) -> bool {
@@ -226,10 +230,17 @@ pub(crate) fn middle_derivatives_into(
                 if is_iz(c) {
                     continue;
                 }
+                // ku >= p and kv >= q (sm_Span)
                 let li = 4 * (base_row + (kv + j - lb));
+                let w = pw_at(&cn.pw, li + 3);
                 for (e, he) in h.iter_mut().enumerate().take(dims) {
                     let v = pw_at(&cn.pw, li + e);
-                    *he = add_nz(*he, c.mul_f64(v));
+                    let term = match about.and_then(|o| o.get(e).copied()) {
+                        Some(oe) if w == 1.0 => c * (Ivl::from(v) - Ivl::from(oe)),
+                        Some(oe) => c * (Ivl::from(v) - Ivl::from(oe) * Ivl::from(w)),
+                        None => c.mul_f64(v),
+                    };
+                    *he = add_nz(*he, term);
                 }
             }
             if let Some(slot) = tmp.get_mut(i * nv_cols + b) {
@@ -306,6 +317,24 @@ const INV_INT: [Ivl; 17] = [
     inv_pos_ivl(15.0),
     inv_pos_ivl(16.0),
 ];
+
+/// The table of [`middle_derivatives`] summed one direction at a time
+/// ([`middle_derivatives_into`]).
+fn middle_derivatives_separable(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    about: Option<[f64; 3]>,
+) -> Vec<[Ivl; 4]> {
+    let mut hm = vec![[IZ; 4]; (cn.p + 1) * (cn.q + 1)];
+    if !middle_derivatives_into(cn, ku, kv, um, vm, about, false, &mut hm) {
+        // an empty span has no basis, and so no enclosure
+        hm.fill([Ivl::whole(); 4]);
+    }
+    hm
+}
 
 fn middle_derivatives_exact_into(
     cn: &Nurbs,
@@ -554,11 +583,16 @@ pub fn partials_over_piece(
     weights: Option<Ivl>,
     shift: Shift,
 ) -> Result<Partials<Ivl>> {
-    partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, weights, shift, None)
+    partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, weights, shift, None, false)
 }
 
 /// [`partials_over_piece`], its middle's point derivatives taken from `memo` where it holds
 /// them (and kept there otherwise): the same enclosure bit for bit ([`MiddleMemo`]).
+///
+/// With `separable` those derivatives are summed one direction at a time
+/// ([`middle_derivatives_into`]): `O(p^2 q + p q^2)` products instead of `O(p^2 q^2)`, for an
+/// enclosure of the same partials that differs in its last digits. One memo holds the tables
+/// of one kind of sum, so its callers all give the same `separable`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn partials_over_piece_memo(
     cn: &Nurbs,
@@ -572,6 +606,7 @@ pub(crate) fn partials_over_piece_memo(
     weights: Option<Ivl>,
     shift: Shift,
     memo: Option<&MiddleMemo>,
+    separable: bool,
 ) -> Result<Partials<Ivl>> {
     const STACK_DEG: usize = 8;
     const STACK_DIM: usize = STACK_DEG + 1;
@@ -615,6 +650,16 @@ pub(crate) fn partials_over_piece_memo(
     let hm_needs_mut = matches!(shift, Shift::About(_) | Shift::Middle);
 
     // homogeneous point derivatives Hm[a][b] (x, y, z, w) at the middle
+    let fill_hm = |about: Option<[f64; 3]>, dst: &mut [[Ivl; 4]]| {
+        if separable {
+            if !middle_derivatives_into(cn, ku, kv, um, vm, about, false, dst) {
+                // an empty span has no basis, and so no enclosure
+                dst.fill([Ivl::whole(); 4]);
+            }
+        } else {
+            middle_derivatives_exact_into(cn, ku, kv, um, vm, about, dst);
+        }
+    };
     match (shift, memo) {
         (Shift::ControlAbout(o), _) => {
             let dst: &mut [[Ivl; 4]] = if let Some(s) = hm_stack.get_mut(..hm_len) {
@@ -623,7 +668,7 @@ pub(crate) fn partials_over_piece_memo(
                 hm_heap.resize(hm_len, [IZ; 4]);
                 &mut hm_heap
             };
-            middle_derivatives_exact_into(cn, ku, kv, um, vm, Some(o), dst);
+            fill_hm(Some(o), dst);
         }
         (_, None) => {
             let dst: &mut [[Ivl; 4]] = if let Some(s) = hm_stack.get_mut(..hm_len) {
@@ -632,7 +677,7 @@ pub(crate) fn partials_over_piece_memo(
                 hm_heap.resize(hm_len, [IZ; 4]);
                 &mut hm_heap
             };
-            middle_derivatives_exact_into(cn, ku, kv, um, vm, None, dst);
+            fill_hm(None, dst);
         }
         (_, Some(memo)) => {
             let key = [ku as u64, kv as u64, um.to_bits(), vm.to_bits()];
@@ -644,7 +689,11 @@ pub(crate) fn partials_over_piece_memo(
             let rc = if let Some(rc) = held {
                 rc
             } else {
-                let hm = middle_derivatives(cn, ku, kv, um, vm, None);
+                let hm = if separable {
+                    middle_derivatives_separable(cn, ku, kv, um, vm, None)
+                } else {
+                    middle_derivatives(cn, ku, kv, um, vm, None)
+                };
                 let rc = std::rc::Rc::new(hm);
                 // (a borrow refused keeps nothing: the next enclosure computes it again)
                 if let Ok(mut held) = memo.held.try_borrow_mut() {
@@ -1017,14 +1066,15 @@ fn over_box_memo(
         single_span(&cn.u, cn.p, cn.nu, ua, ub),
         single_span(&cn.v, cn.q, cn.nv, va, vb),
     ) {
-        return partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, None, shift, memo);
+        return partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, None, shift, memo, false);
     }
     let us = knot_cuts(&cn.u, cn.p, cn.nu, ua, ub, continuity)?;
     let vs = knot_cuts(&cn.v, cn.q, cn.nv, va, vb, continuity)?;
     let mut out: Option<Partials<Ivl>> = None;
     for &(a0, a1, ku) in &us {
         for &(b0, b1, kv) in &vs {
-            let p = partials_over_piece_memo(cn, ku, kv, a0, a1, b0, b1, lk, None, shift, memo)?;
+            let p =
+                partials_over_piece_memo(cn, ku, kv, a0, a1, b0, b1, lk, None, shift, memo, false)?;
             out = Some(match out {
                 None => p,
                 Some(h) => partials_hull(h, &p, lk),
@@ -1132,6 +1182,7 @@ pub(crate) fn nurbs_partials_over_box_about_memo(
 #[cfg(test)]
 mod memo_tests {
     use super::*;
+    use crate::math::det;
 
     /// A bicubic rational patch over [0, 2] x [0, 1] with interior knots, its points and
     /// weights spread so that no table entry is trivial.
@@ -1197,6 +1248,70 @@ mod memo_tests {
                         }
                         (Err(_), Err(_)) => {}
                         (f, h) => panic!("fresh {:?} against memo {:?}", f.is_ok(), h.is_ok()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every point derivative of a rational patch of degree 6 x 10 (a STEP file's round, whose
+    /// table has 77 entries of 77 control points) is enclosed closely, about the origin and
+    /// about a point, summed one direction at a time or over both at once.
+    /// The homogeneous patch is `x = u^6 v^10`, `y = (1 - u)^6 v^10`, `z = u^6 (1 - v)^10`,
+    /// `w = 1 + x`, whose derivatives at `(1/2, 1/2)` are exact doubles.
+    #[test]
+    fn a_high_degree_patch_has_its_closed_form_derivatives() {
+        let (p, q) = (6_usize, 10_usize);
+        let (nu, nv) = (p + 1, q + 1);
+        let clamped = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
+        let mut pw = Vec::new();
+        for i in 0..nu {
+            for j in 0..nv {
+                let x = f64::from(u8::from(i == p && j == q));
+                let y = f64::from(u8::from(i == 0 && j == q));
+                let z = f64::from(u8::from(i == p && j == 0));
+                pw.extend([x, y, z, 1.0 + x]);
+            }
+        }
+        let n = Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u: clamped(p),
+            v: clamped(q),
+            pw,
+        };
+        // `d (d - 1) .. (d - k + 1)`, and with it the `k`-th derivative of `t^d` at 1/2
+        let falling = |d: usize, k: usize| (d - k + 1..=d).map(|f| f as f64).product::<f64>();
+        let power = |d: usize, k: usize| falling(d, k) * det::powi(0.5, (d - k) as i32);
+        let sign = |k: usize| if k % 2 == 0 { 1.0 } else { -1.0 };
+        for (about, sum) in [
+            (None, middle_derivatives as fn(_, _, _, _, _, _) -> _),
+            (Some([3.0, -2.0, 0.5]), middle_derivatives),
+            (None, middle_derivatives_separable),
+            (Some([3.0, -2.0, 0.5]), middle_derivatives_separable),
+        ] {
+            let table: Vec<[Ivl; 4]> = sum(&n, p, q, 0.5, 0.5, about);
+            let o = about.unwrap_or([0.0; 3]);
+            for a in 0..=p {
+                for b in 0..=q {
+                    let d = power(p, a) * power(q, b);
+                    let w = if a + b == 0 { 1.0 + d } else { d };
+                    let exact = [
+                        d - o[0] * w,
+                        sign(a) * d - o[1] * w,
+                        sign(b) * d - o[2] * w,
+                        w,
+                    ];
+                    // (the basis' own derivatives, at most this over 1e-12, cancel in the sums)
+                    let close =
+                        1e-12 * falling(p, a) * falling(q, b) * det::powi(2.0, (a + b) as i32);
+                    for (h, x) in table[a * nv + b].iter().zip(exact) {
+                        assert!(
+                            h.lo <= x && x <= h.hi && h.hi - h.lo <= close,
+                            "({a}, {b}) about {about:?}: {h:?} against {x}"
+                        );
                     }
                 }
             }
