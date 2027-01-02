@@ -1,0 +1,1 @@
+boolean: a Combine cut with an offset grows only the part of a long swept tool that is near the body it cuts (#23706)
