@@ -1,0 +1,1 @@
+offset: a wall moved in beside a fold that starts in its corner no longer leaves the flat hanging over the strip between them (#39954)
