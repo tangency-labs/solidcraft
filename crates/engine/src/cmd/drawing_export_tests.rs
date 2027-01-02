@@ -2798,6 +2798,91 @@ fn a_pdf_of_every_sheet_and_a_print_name_what_is_off_each_sheet() {
     assert_eq!(serde_json::to_value(&own.outside_sheet).unwrap(), checked, "the app's print: the same findings");
 }
 
+/// The block of #43638: 120 x 80 mm of aluminium, 40 mm high in `Thick`, which is active, and 8 mm in
+/// `Thin`; and a drawing of it, open, whose first sheet has one view, of `Thin`, and whose second has one
+/// of the design as it is. The two sheets, and the view on the second.
+fn thick_and_thin() -> (Session, [Value; 2], Value) {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("parameters.add", json!({"name": "h", "expression": "40 mm"})),
+        ("solid.box", json!({"length": "120 mm", "width": "80 mm", "height": "h", "body_name": "Block"})),
+        ("material.assign", json!({"bodies": ["Block"], "material": "Aluminum"})),
+        ("config.column", json!({"param": "h"})),
+        ("config.row", json!({"name": "Thick", "values": {"h": "40 mm"}})),
+        ("config.row", json!({"name": "Thin", "values": {"h": "8 mm"}})),
+        ("config.activate", json!({"row": "Thick"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let first = run(&mut s, "drawing.create", json!({"name": "Block"}))["sheets"][0]["id"].clone();
+    let second = run(&mut s, "drawing.sheet.add", json!({"name": "As it is"}))["sheet"].clone();
+    run(&mut s, "drawing.view.base", json!({"view": "front", "sheet": first, "scale": "1:2", "configuration": "Thin"}));
+    let view = run(&mut s, "drawing.view.base", json!({"view": "front", "sheet": second, "scale": "1:2"}))["view"].clone();
+    (s, [first, second], view)
+}
+
+/// What `drawing.check` lists of another configuration than the sheet shows: on one sheet, or on all.
+fn check_other(s: &mut Session, sheet: Option<&Value>) -> Vec<Value> {
+    let reply = run(s, "drawing.check", sheet.map_or_else(|| json!({}), |sheet| json!({"sheet": sheet})));
+    reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration").cloned().collect()
+}
+
+/// A sheet that shows only `Thin` prints the mass of `Thick`, the active configuration: every format's
+/// reply says so, as `drawing.check` lists it, and the file is written all the same. A sheet of the active
+/// configuration says nothing, and nor does the first once `Thin` is active (#43638).
+#[test]
+fn an_export_says_when_a_title_blocks_mass_is_of_another_configuration() {
+    let (mut s, [first, second], _) = thick_and_thin();
+    let checked = check_other(&mut s, Some(&first));
+    assert_eq!(checked.len(), 1, "{checked:?}");
+    let why = checked[0]["why"].as_str().unwrap();
+    assert!(why.contains("its mass is \"1.04 kg\", from the active configuration `Thick`") && why.contains("where it is \"0.21 kg\""), "{why}");
+    let schema = output_schema_for::<ExportResult>();
+    for format in ["svg", "png", "pdf", "dxf"] {
+        let (reply, bytes) = export_file(&mut s, json!({"sheet": first, "format": format}));
+        assert!(!bytes.is_empty(), "{format}: the file is still written");
+        assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{format}: {reply}");
+        assert_eq!(reply["other_configuration"], json!(checked), "{format}: as drawing.check lists it");
+        let (reply, _) = export_file(&mut s, json!({"sheet": second, "format": format}));
+        assert!(reply.get("other_configuration").is_none(), "{format}: a sheet of the active configuration: {reply}");
+    }
+    // An SVG in the reply says it too.
+    let reply = run(&mut s, CMD, json!({"sheet": first}));
+    assert_eq!(reply["other_configuration"], json!(checked), "{reply}");
+    in_the_model(&mut s, "config.activate", json!({"row": "Thin"}));
+    let reply = run(&mut s, CMD, json!({"sheet": first}));
+    assert!(reply.get("other_configuration").is_none(), "`Thin` is active: {reply}");
+}
+
+/// A PDF of several sheets, and a print, say it of each sheet it is so on and of no other, in page order
+/// (#43638).
+#[test]
+fn a_pdf_of_every_sheet_and_a_print_name_the_sheets_of_another_configuration() {
+    let (mut s, [first, second], view) = thick_and_thin();
+    let sheets = |reply: &Value| -> Vec<Value> {
+        reply.get("other_configuration").and_then(Value::as_array).into_iter().flatten().map(|f| f["sheet"].clone()).collect()
+    };
+    let checked = check_other(&mut s, None);
+    let (both, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(both["pages"], json!([first, second]), "{both}");
+    assert_eq!(both["other_configuration"], json!(checked), "{both}");
+    assert_eq!(sheets(&both), std::slice::from_ref(&first), "{both}");
+    let folder = Folder::new("drawing-print-other-configuration");
+    let printed = run(&mut s, "drawing.print", json!({"path": folder.path("Drawing.pdf")}));
+    assert_eq!(printed["other_configuration"], json!(checked), "{printed}");
+    // A sheet left out of printing isn't read for a print.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": first, "excluded": {"print": true}}));
+    let printed = run(&mut s, "drawing.print", json!({"path": folder.path("Second.pdf")}));
+    assert!(printed["pages"] == json!([second]) && sheets(&printed).is_empty(), "{printed}");
+
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Thin"}}));
+    let (both, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(both["other_configuration"], json!(check_other(&mut s, None)), "{both}");
+    assert_eq!(sheets(&both), [first.clone(), second.clone()], "{both}");
+    let (reversed, _) = export_file(&mut s, json!({"format": "pdf", "sheets": [second, first]}));
+    assert_eq!(sheets(&reversed), [second, first], "{reversed}");
+}
+
 /// A plate 10 mm thick with an `nx` x `nz` grid of Ø4 through holes on 6 mm centres, 7 mm in from its
 /// edges (4 x 3 holes: 32 x 26 mm, #212), drawn from the front at 1:1 on A3 with no title block: the
 /// session and its sheet.

@@ -1998,6 +1998,48 @@ fn a_sheet_that_shows_only_another_configuration_says_which_numbers_arent_its() 
     assert!(of_kind(&reply, "other_configuration").is_empty(), "the one shown is active: {reply}");
 }
 
+/// An export and a print of the sheet say of its title block and its parts list what the check does, in the
+/// check's order (#43638).
+#[test]
+fn an_export_and_a_print_list_the_numbers_of_another_configuration_as_the_check_does() {
+    let (mut s, _, list, sheet) = bolted("One bolt");
+    let reply = checked(&mut s, json!({}));
+    let found: Vec<Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration").cloned().collect();
+    let mut both = vec![named("title_block", &sheet), named("table", &list)];
+    both.sort();
+    assert_eq!(of_kind(&reply, "other_configuration"), both, "{reply}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet}));
+    assert_eq!(export["other_configuration"], json!(found), "{export}");
+    let folder = folder("other-configuration");
+    let print = run(&mut s, "drawing.print", json!({"path": folder.join("Drawing.pdf").to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(print["other_configuration"], json!(found), "{print}");
+}
+
+/// A copy of the design is made only for a sheet whose every view shows another configuration, one for
+/// each configuration, however many views show it: an export of a sheet of the active configuration, as the
+/// design is or by its name, evaluates nothing more for what it says of its numbers (#43638).
+#[test]
+fn a_sheet_of_the_active_configuration_makes_no_copy_of_the_design() {
+    let (mut s, view, _, sheet) = bolted("One bolt");
+    let read = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let mut sessions = ViewSessions::new(s);
+        let found = other_configuration(s, &mut sessions, &d, &[id(&sheet)]).len();
+        (found, sessions.copies())
+    };
+    assert_eq!(read(&s), (2, 1));
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "One bolt"});
+    let top = run(&mut s, "drawing.view.base", base)["view"].clone();
+    assert_eq!(read(&s), (2, 1), "two views of one configuration");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"configuration": "active"}}));
+    assert_eq!(read(&s), (0, 0), "one of them as the design is");
+    for view in [&view, &top] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Default"}}));
+    }
+    assert_eq!(read(&s), (0, 0), "both of the active configuration by its name");
+}
+
 /// A configuration with the same numbers has nothing to list. Views of two others are listed with both
 /// names, where the number is neither's; and a list that lacks the part the views show says so (#43638).
 #[test]

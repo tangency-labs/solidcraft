@@ -300,6 +300,12 @@ pub struct ExportResult {
     /// file is written all the same. In page order, then by the record each names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside_sheet: Vec<Finding>,
+    /// The title blocks and parts lists on the sheets written whose mass, material or quantity is the
+    /// active configuration's while every view on their sheet shows another, as `drawing.check` lists
+    /// them (`other_configuration`): the file is written all the same, with those values. In page
+    /// order, then by the record each names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_configuration: Vec<Finding>,
     /// Each balloon of a view on the sheet, as `drawing.scene` reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balloons: Vec<SheetSceneBalloon>,

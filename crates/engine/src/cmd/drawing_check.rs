@@ -81,9 +81,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     findings.extend(gdt(s, &d, &sheets));
     findings.extend(weld(s, &d, &sheets));
     // In sheet order, then by the record each names: ids decode, as every finding's came from one.
-    let at = |id: &str| ids::decode(id).and_then(|id| d.sheets.iter().position(|sheet| sheet.id == id));
-    let key = |f: &Finding| (at(&f.sheet), ids::decode(&f.object.id), f.kind, f.cell.clone(), f.field.clone(), f.item.clone());
-    findings.sort_by_cached_key(key);
+    in_order(&mut findings, &sheets);
     let counts = FindingKind::ALL
         .iter()
         .copied()
@@ -99,6 +97,13 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let sheet = request.sheet.as_ref().and(sheets.first()).map(|&id| ids::encode(id));
     let result = CheckResult { sheet, findings, counts, coverage, coverage_counts, records, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Puts `findings` in the order of `sheets`, then by the record each names.
+fn in_order(findings: &mut [Finding], sheets: &[u64]) {
+    let at = |id: &str| ids::decode(id).and_then(|id| sheets.iter().position(|sheet| *sheet == id));
+    let key = |f: &Finding| (at(&f.sheet), ids::decode(&f.object.id), f.kind, f.cell.clone(), f.field.clone(), f.item.clone());
+    findings.sort_by_cached_key(key);
 }
 
 /// What sheet `sheet` holds of a paper scene's record limit as it is shown, and what each view's
@@ -720,6 +725,16 @@ fn printed(from: &Session, d: &Drawing, at: usize) -> Vec<Printed> {
         }
     }
     out
+}
+
+/// What [`other_configuration`] finds on `sheets`, the pages `drawing.export` or `drawing.print`
+/// writes: as `drawing.check` lists it, in page order, then by the record each names. Only a sheet
+/// whose every view shows another configuration makes copies of the design to compare with, one for
+/// each; a sheet of the active configuration evaluates nothing here.
+pub(super) fn other_configuration_on(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
+    let mut found = other_configuration(s, &mut ViewSessions::new(s), d, sheets);
+    in_order(&mut found, sheets);
+    found
 }
 
 /// Where each of `now` is in `there`, what the same sheet prints in another configuration: at the same
