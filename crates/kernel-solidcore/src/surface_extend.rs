@@ -80,6 +80,12 @@
 //! neighbour at an inside one; the moved edge folds over itself, the distance past its radius of
 //! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
+//! A negative distance pulls the edges back into their face instead ([`pulled_back`]): each
+//! edge moved into the face across its surface by the distance, the measure a positive extension
+//! grows by turned inward, the face trimmed along it and its neighbouring edges cut where they
+//! meet it (solidcore's `trim_extend::shrink`); one face, in natural, tangent or curvature mode
+//! alike, refused past the face's far side with the longest pull-back that builds.
+//!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
 //! surface's box, so a trimmed edge extends too: a ruled strip leaving the edge at a constant
 //! angle to the surface (0: tangent), by a distance, up to a plane, a face or sketch curves (the
@@ -304,7 +310,9 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
 /// it. A tube cut at a slant has none there: its rim is one ellipse, in two pieces only because
 /// the ellipse's own start lies away from the tube's seam, and a piece carried on along itself
 /// never meets the other. Tried only after a refusal, so what was built stays as it was. A tangent
-/// or law extension builds a strip off the pieces picked and needs no whole rim.
+/// or law extension builds a strip off the pieces picked and needs no whole rim. Nor is a negative
+/// distance tried so: [`pulled_back`] judges the pieces picked itself, and says why one alone can't
+/// be moved.
 fn extend_meeting(
     body: &Body,
     at: &[Vec3],
@@ -316,7 +324,11 @@ fn extend_meeting(
     let refused = match extend_picked(body, at, opts, beside, onto, notes) {
         Err(e)
             if matches!(opts.mode, ExtendMode::Natural | ExtendMode::Curvature)
-                && matches!(opts.limit, ExtendLimit::Distance(_) | ExtendLimit::UpTo(_) | ExtendLimit::UpToBody(_))
+                && match opts.limit {
+                    ExtendLimit::Distance(d) => d > 0.0,
+                    ExtendLimit::UpTo(_) | ExtendLimit::UpToBody(_) => true,
+                    ExtendLimit::Bounds | ExtendLimit::EachOther => false,
+                }
                 && !halts(&e) =>
         {
             e
@@ -389,11 +401,13 @@ fn extend_picked(
         return Err(KernelError::Invalid("an edge point is not finite".into()));
     }
     match opts.limit {
-        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0) => {
-            return Err(KernelError::Invalid("the extension distance must be positive".into()));
+        ExtendLimit::Distance(d) if !d.is_finite() || d == 0.0 => {
+            return Err(KernelError::Invalid(
+                "the extension distance must be a number other than zero (a negative one pulls the edges back into their face)".into(),
+            ));
         }
-        ExtendLimit::Distance(d) if d > MAX_DISTANCE => {
-            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
+        ExtendLimit::Distance(d) if d.abs() > MAX_DISTANCE => {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm either way")));
         }
         ExtendLimit::Bounds if opts.mode != ExtendMode::Natural => {
             return Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into()));
@@ -426,6 +440,13 @@ fn extend_picked(
     }
     let record = crate::native::shared_brep_record(body)?;
     let at = &off_seams(&record, body.size(), at)?;
+    // A negative distance pulls the edges back into their face, whatever the continuation (the
+    // face only shrinks within its surface).
+    if let ExtendLimit::Distance(d) = opts.limit
+        && d < 0.0
+    {
+        return pulled_back(body, &record, at, -d, opts.mode).map(alone);
+    }
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -597,12 +618,16 @@ fn alone(out: Body) -> (Body, StoppedBy) {
     (out, StoppedBy::default())
 }
 
+/// Whether `face` lies on a plane.
+fn is_flat(face: &brep::Face) -> bool {
+    matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
+}
+
 /// One planar face, one loop of straight edges: what [`crate::surfaces::extend`] takes.
 fn plain_planar(record: &brep::Brep) -> bool {
     let [face] = record.faces.as_slice() else { return false };
     let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { return false };
-    matches!(face.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. })
-        && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
+    is_flat(face) && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
 /// All edges of one planar face's outer loop, with more than one edge. A repeated pick
@@ -2340,31 +2365,54 @@ fn one_face(
     }
     let mut notes = Vec::new();
     let mut moved = Some(BTreeSet::new());
-    for (i, p) in at.iter().enumerate() {
-        let edge = picks.get(i).copied().flatten().filter(|e| !picks.iter().take(i).any(|ahead| *ahead == Some(*e)));
-        let on = match (i, edge) {
-            (1.., Some(edge)) => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
-            _ => *p,
-        };
-        // (a point that picks what one ahead of it did picks again on the sheet as it is now)
-        let edge = if i == 0 || edge.is_some() { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
-        moved = moved.zip(edge).map(|(mut moved, edge)| {
-            moved.insert(edge);
-            moved
-        });
-        let extended = if keep_side_splits {
-            sheet.extend_sheet_keeping_splits([on.x, on.y, on.z], reach, distance, how, measure)
-        } else {
-            sheet.extend_sheet_measured([on.x, on.y, on.z], reach, distance, how, measure)
-        };
-        let (next, note) = extended.map_err(|e| match e {
-            // too far for the surface: the kernel's reason and the longest that works, kept
-            // whole for a search for a length, worded where it is said ([`Refusal::error`])
-            solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at: Some(*p), distance, why, largest },
-            e => Refusal::Other(one_face_error(e, *p, distance)),
-        })?;
-        sheet = next;
-        notes.extend(note.and_then(|n| said(n, *p)));
+    let refusal = |e, at| match e {
+        // too far for the surface: the kernel's reason and the longest that works, kept whole for
+        // a search for a length, worded where it is said ([`Refusal::error`])
+        solidcraft_smlib::Error::ExtendTooFar { largest, why } => Refusal::TooFar { at, distance, why, largest },
+        e => Refusal::Other(one_face_error(e, at, distance)),
+    };
+    for step in steps(body.record(), &picks) {
+        // where each point of this step picks now
+        let mut on = Vec::new();
+        for &i in &step {
+            let Some(p) = at.get(i).copied() else { continue };
+            let edge = picks.get(i).copied().flatten().filter(|e| !picks.iter().take(i).any(|ahead| *ahead == Some(*e)));
+            let now = match (i, edge) {
+                (1.., Some(edge)) => still_there(body, &sheet, ob.as_ref(), edge, p)?,
+                _ => p,
+            };
+            on.push((i, p, edge, now));
+        }
+        // (an edge named again moves once)
+        let points: Vec<[f64; 3]> = on.iter().filter(|(_, _, edge, _)| edge.is_some()).map(|(.., now)| [now.x, now.y, now.z]).collect();
+        if points.len() > 1 {
+            // (a flat face has no notes)
+            if let Some(next) = sheet.extend_flat_sheet(&points, reach, distance).map_err(|e| refusal(e, None))? {
+                sheet = next;
+                let edges: Option<Vec<usize>> = step.iter().map(|&i| picks.get(i).copied().flatten()).collect();
+                moved = moved.zip(edges).map(|(mut moved, edges)| {
+                    moved.extend(edges);
+                    moved
+                });
+                continue;
+            }
+        }
+        for (i, p, edge, on) in on {
+            // (a point that picks what one ahead of it did picks again on the sheet as it is now)
+            let edge = if i == 0 || edge.is_some() { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
+            moved = moved.zip(edge).map(|(mut moved, edge)| {
+                moved.insert(edge);
+                moved
+            });
+            let extended = if keep_side_splits {
+                sheet.extend_sheet_keeping_splits([on.x, on.y, on.z], reach, distance, how, measure)
+            } else {
+                sheet.extend_sheet_measured([on.x, on.y, on.z], reach, distance, how, measure)
+            };
+            let (next, note) = extended.map_err(|e| refusal(e, Some(p)))?;
+            sheet = next;
+            notes.extend(note.and_then(|n| said(n, p)));
+        }
     }
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
@@ -2380,6 +2428,36 @@ fn one_face(
         _ => None,
     };
     Ok((out.with_checked_history(history, &crate::record::counts(&[body])), notes, moved))
+}
+
+/// The points of `picks` (the edge of one-face `r` each picks) in the steps they are extended in, one
+/// step after another. On a flat face, picked edges that adjoin round its outline are one step, moved
+/// at once: one moved after another would carry the last one's neighbours on straight, though they are
+/// picked too (#42126). Edges with an edge that is not picked between them are steps of their own: the
+/// two of a stair moved at once can run into the outline between them. Elsewhere, and where an edge
+/// cannot be told, every point is a step.
+fn steps(r: &brep::Brep, picks: &[Option<usize>]) -> Vec<Vec<usize>> {
+    let flat = r.faces.first().is_some_and(is_flat);
+    let edge = |i: usize| picks.get(i).copied().flatten().filter(|_| flat);
+    // (an edge that is not in the outer loop has no neighbours here; extending it says why not)
+    let beside = |e: usize| next_to(r, 0, e).unwrap_or_default().into_iter().map(|(side, _)| side);
+    let mut left: Vec<usize> = (0..picks.len()).collect();
+    let mut steps = Vec::new();
+    while let Some(&first) = left.first() {
+        let mut step = Vec::new();
+        let mut next = vec![first];
+        left.retain(|&i| i != first);
+        while let Some(i) = next.pop() {
+            step.push(i);
+            let near: BTreeSet<usize> = edge(i).into_iter().flat_map(|e| beside(e).chain([e])).collect();
+            let (joined, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|&k| edge(k).is_some_and(|e| near.contains(&e)));
+            next.extend(joined);
+            left = rest;
+        }
+        step.sort_unstable();
+        steps.push(step);
+    }
+    steps
 }
 
 /// The record edge of the body `now` was made from, its edges numbered as `order` says, that the edge
@@ -2448,6 +2526,122 @@ fn on_one_edge(edge: &brep::Edge, now: &brep::Brep, slack: f64) -> Result<Option
     unread.map_or(Ok(None), |e| Err(crate::body::ops_failure("reading where a picked edge went", e)))
 }
 
+/// The face of the one-face sheet `body` pulled back `distance` (positive) from the boundary
+/// edges the points `at` pick (an extension by `-distance`), one after another in the order
+/// picked: each edge moved into the face across its surface by `distance`, the measure a
+/// positive extension grows by (on a plane its in-plane offset, on a curved surface its geodesic
+/// offset), the face trimmed along it, its neighbouring edges cut where they meet it (solidcore's
+/// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
+/// differently. Refused: an Angle extension (it builds a strip off the edges, which has no inside to
+/// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
+/// hole), a sheet of several faces, an edge that ends at an inner corner of the face and one piece
+/// of a curve kept in several edges, an ellipse's quarter (none supported yet), and a distance that
+/// reaches the face's far side or folds a curved edge's offset, naming the longest pull-back that
+/// builds.
+fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
+    if mode == ExtendMode::Law {
+        return Err(KernelError::Invalid(
+            "an Angle extension builds a new strip off the edges: a negative distance pulls the edges back into their face in natural, tangent or curvature mode".into(),
+        ));
+    }
+    // The usual refusals: edges between two faces, edges of holes.
+    let picked = picked_edges(record, body.size(), at)?;
+    if body.face_count() != 1 {
+        return Err(KernelError::Invalid("not supported yet: pulling back an edge of a sheet of several faces (one face at a time)".into()));
+    }
+    // Each edge once, picked again on SMLib's sheet by its middle: on the edge itself, so no
+    // other edge is as near.
+    let mut edges: Vec<usize> = Vec::with_capacity(picked.len());
+    for (e, _) in &picked {
+        if !edges.contains(e) {
+            edges.push(*e);
+        }
+    }
+    let middles = edges.iter().map(|e| edge_middle(record, *e)).collect::<Result<Vec<_>>>()?;
+    let points: Vec<[f64; 3]> = middles.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let reach = body.size() * 0.05 + 1e-6;
+    let (sb, ob) = smlib_operand_ordered(body)?;
+    let sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
+    let one = match middles.as_slice() {
+        [p] => Some(*p),
+        _ => None,
+    };
+    let sheet = match sheet.shrink_sheet(&points, reach, distance) {
+        Ok(out) => out,
+        Err(e) => {
+            // Which of several edges is not supported: the first that is refused so alone. Work
+            // stopped while asking is a stop, not that refusal.
+            let at = match &e {
+                solidcraft_smlib::Error::Unported(_) if one.is_none() => {
+                    // untraced: a trace's failed call is the one that was asked for
+                    solidcraft_smlib::trace::scoped(None, || {
+                        first_refused(&middles, |p| match sheet.shrink_sheet(&[[p.x, p.y, p.z]], reach, distance) {
+                            Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                            Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                            _ => Ok(false),
+                        })
+                    })?
+                }
+                _ => one,
+            };
+            return Err(pull_back_error(e, at, distance));
+        }
+    };
+    let (out, order) = body_from_smlib_ordered(&sheet)?;
+    let history = match (ob, order) {
+        (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
+            // The face pulled back is the face it was, bounded differently.
+            for f in &mut h.faces {
+                if f.origins.contains(&FaceOrigin::Face { operand: 0, face: 0 }) {
+                    f.change = Change::Modified;
+                }
+            }
+            h
+        }),
+        _ => None,
+    };
+    Ok(out.with_checked_history(history, &crate::record::counts(&[body])))
+}
+
+/// SMLib's refusal `e` of the edge at `at` (the edges, with no one edge) pulled back `distance`,
+/// as this command says it: too far, with the longest pull-back that builds, as a negative
+/// distance ([`solidcraft_kernel_api::fit::built_fit_note`]), rounded toward zero to the note's
+/// micrometre ([`NOTE_STEP`]).
+fn pull_back_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) -> KernelError {
+    let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
+    match e {
+        solidcraft_smlib::Error::ExtendTooFar { largest, why } => {
+            let because = match why {
+                ExtendRefusal::Folds => "its offset into the face folds over itself: the distance is past its radius of curvature on the surface",
+                ExtendRefusal::LeavesSurface => "its offset into the face leaves the surface",
+                ExtendRefusal::CrossesItself => {
+                    "the moved edge would cross itself: a part of the face it runs along both sides of is no wider than twice the distance"
+                }
+                _ => "it would reach the far side of the face (or cross its other edges)",
+            };
+            let note = largest
+                .filter(|l| l.is_finite())
+                .map(|l| (l / NOTE_STEP).floor() * NOTE_STEP)
+                .filter(|l| *l > 0.0)
+                .map(|l| format!("; {}", solidcraft_kernel_api::fit::built_fit_note("distance", -l)))
+                .unwrap_or_default();
+            KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {because}{note}"))
+        }
+        solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: pulling back {edge}: {why}")),
+        solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
+            "{edge} cannot be pulled back {distance} mm: its offset into the face can't be built within the body's tolerance"
+        )),
+        solidcraft_smlib::Error::NoMatch { .. } => {
+            KernelError::Invalid(format!("no edge at {}", at.map_or_else(|| "a pick".to_string(), |p| p.to_string())))
+        }
+        solidcraft_smlib::Error::Argument => {
+            KernelError::Invalid(format!("{edge} cannot be pulled back: it is not an edge of its face's outer boundary"))
+        }
+        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {reason}")),
+        e => failed("extend", e),
+    }
+}
+
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
 fn said(n: solidcraft_smlib::trim::ExtendNote, at: Vec3) -> Option<ExtendNote> {
     match n {
@@ -2474,9 +2668,10 @@ fn offset_refusal(why: &solidcore_ops::Error) -> String {
     }
 }
 
-/// SMLib's refusal `e` of the edge at `p` continued `distance`, other than too far for its
-/// surface ([`one_face`]), as this command says it.
-fn one_face_error(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> KernelError {
+/// SMLib's refusal `e` of the edge at `at` (the edges together: `None`) continued `distance`,
+/// other than too far for its surface ([`one_face`]), as this command says it.
+fn one_face_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) -> KernelError {
+    let edge = at.map_or_else(|| "the edges".to_string(), |at| format!("the edge at {at}"));
     match e {
         solidcraft_smlib::Error::Unsupported => KernelError::Invalid("not supported yet: extending this edge".into()),
         // solidcore-ops' reason for a sheet it cannot extend yet (a trimmed edge whose trim
@@ -2485,17 +2680,17 @@ fn one_face_error(e: solidcraft_smlib::Error, p: Vec3, distance: f64) -> KernelE
         solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
             "the surface cannot be extended exactly {distance} mm there: the extension would run past a pole of its surface, wrap round it, or not reach that length"
         )),
-        solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid(format!("no edge at {p}")),
+        solidcraft_smlib::Error::NoMatch { .. } => {
+            KernelError::Invalid(at.map_or_else(|| "no edge at a picked point".into(), |at| format!("no edge at {at}")))
+        }
         solidcraft_smlib::Error::NoEffect => KernelError::Invalid(format!(
             "the extension distance {distance} mm is too short to move the edge: within the body's tolerance or below what the surface's side can carry"
         )),
         // the kernel's refusal of this edge at this distance, in its words (the surface is
         // singular there; an offset that folds or leaves the surface is too far, typed)
-        solidcraft_smlib::Error::Rejected { reason, .. } => {
-            KernelError::Invalid(format!("the edge at {p} cannot be extended {distance} mm: {reason}"))
-        }
+        solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("{edge} cannot be extended {distance} mm: {reason}")),
         solidcraft_smlib::Error::Argument => {
-            KernelError::Invalid(format!("the edge at {p} cannot be extended: it is not an edge of its face's outer boundary"))
+            KernelError::Invalid(format!("{edge} cannot be extended: it is not an edge of its face's outer boundary"))
         }
         e => failed("extend", e),
     }
@@ -2577,6 +2772,11 @@ fn too_far(at: Option<Vec3>, distance: f64, why: ExtendRefusal, largest: Option<
                 "not supported yet: extending this edge that far: the grown trim crosses the face's own outline (a shorter distance may not)".into(),
             );
         }
+        ExtendRefusal::EdgeGone => {
+            return KernelError::Invalid(format!(
+                "one of the picked edges is gone once the edges beside it are extended {distance} mm: they run along it to its other end (leave it out, or extend a shorter distance)"
+            ));
+        }
         why => reason(why),
     };
     KernelError::Invalid(format!("the surface cannot be extended {distance} mm past {edge}: {because}{}", fit_note(largest)))
@@ -2589,6 +2789,9 @@ fn reason(why: ExtendRefusal) -> &'static str {
         ExtendRefusal::LeavesSurface => "the moved edge's offset leaves the surface",
         ExtendRefusal::PastContinuation => "the grown trim runs past the surface's continuation",
         ExtendRefusal::CrossesOutline => "the grown trim crosses the face's own outline",
+        ExtendRefusal::PastFarSide => "it would reach the far side of the face",
+        ExtendRefusal::CrossesItself => "the moved edge would cross itself",
+        ExtendRefusal::EdgeGone => "one of the picked edges is gone once the edges beside it are extended",
         ExtendRefusal::PastPole => "it would run past a pole of its surface",
         ExtendRefusal::PastApex => "it would run past the apex of its cone",
         ExtendRefusal::OverATurn => "it would wrap round its surface past a full turn",
@@ -5531,6 +5734,7 @@ fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled
             }
         }
     })?;
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, opts.limit)?;
     strips_apart(&strips, matches!(rule.mode, RuledMode::Direction(_)))?;
     let several = match <[Body; 1]>::try_from(strips) {
         Ok([strip]) => return Ok(strip),
@@ -5583,6 +5787,7 @@ fn law_on_boundary(
             return Err(KernelError::Invalid("an Angle extension builds a new strip off the edges, never two faces at each other".into()));
         }
     };
+    strips_pass_no_place_twice(body, record, picks, &strips, rule, limit)?;
     strips_apart(&strips, along)?;
     if along {
         let faces = single_faces(body)?;
@@ -5621,6 +5826,97 @@ fn strip_of(body: &Body, out: &Body) -> Result<Body> {
 fn strip_piece(strip: &Body) -> Result<(brep::Brep, Vec<FaceProv>)> {
     let made = strip.history().map(|h| h.faces.clone()).ok_or_else(|| failed("sew", "the strip has no history"))?;
     Ok((strip.record().clone(), made))
+}
+
+/// How many places where its edge comes back over itself a strip up to a target is asked at
+/// ([`passes_no_place_twice`]).
+const PLACES_ASKED: usize = 64;
+
+/// [`passes_no_place_twice`] for the strip of each chain of `picks`, along a fixed direction; at an
+/// angle nothing is asked.
+fn strips_pass_no_place_twice(body: &Body, record: &brep::Brep, picks: &LawChains, strips: &[Body], rule: &Ruled, limit: ExtendLimit) -> Result<()> {
+    let RuledMode::Direction(along) = rule.mode else { return Ok(()) };
+    let length = if let ExtendLimit::Distance(d) = limit { Some(d) } else { None };
+    let mut strips = strips.iter();
+    each_chain(picks, |chain| strips.next().map_or(Ok(()), |strip| passes_no_place_twice(body, record, chain, strip, along, length))).map(|_| ())
+}
+
+/// Refuses `strip`, `along` a fixed direction off `chain` (edges of `record`, `body`'s), where it
+/// crosses or covers itself above one edge: where the edge comes back, seen along the direction, to
+/// a place it passed, nearer than the strip is long there
+/// ([`solidcore_ops::ruled_strip::passes_over_itself`]). `length` is the strip's, `None` for one
+/// that ends on a target: then the strip is asked just below the place the edge comes back at,
+/// clear of the edge. Two edges' strips are [`clear_of_itself`]'s. An edge that can't be read goes
+/// to the log: it is no proof of a crossing.
+fn passes_no_place_twice(body: &Body, record: &brep::Brep, chain: &Chain, strip: &Body, along: Vec3, length: Option<f64>) -> Result<()> {
+    let tol = on_tolerance(body, strip);
+    let direction = [along.x, along.y, along.z];
+    for &e in &chain.edges {
+        let curve = crate::surface_ruled::base_curve(record, e, true)?;
+        let (long, most) = length.map_or((f64::INFINITY, PLACES_ASKED), |d| (d, 1));
+        let Some(mut places) = solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, long, tol, most) else {
+            log::warn!("surface extend: an edge could not be checked for a strip that crosses itself");
+            continue;
+        };
+        if length.is_none() && !places.is_empty() {
+            places = reached_from_below(body, strip, e, &places, tol)?;
+        }
+        if let Some([low, high]) = places.first() {
+            let instead = if length.is_some() { "a shorter distance" } else { "a nearer target" };
+            return Err(over_itself("would cross or cover itself", [low, high], instead));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a strip along a direction that `how` says passes its own edge, off `low` to `high`.
+fn over_itself(how: &str, [low, high]: [&[f64; 3]; 2], instead: &str) -> KernelError {
+    let at = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    KernelError::Invalid(format!(
+        "the strip along that direction {how}: it starts at {} and reaches its edge again at {}. Use {instead} or another direction",
+        at(low),
+        at(high)
+    ))
+}
+
+/// `e`, the failure to cut the strip off `chain`, built `length` long, at a target. Where that strip
+/// runs along a fixed direction and passes through its own edge, no cut of it need pass the
+/// kernel's check: said as that, as [`passes_no_place_twice`] says it of a strip that was cut.
+/// The crossing may lie past the target, so the words are of the strip that was to be cut. A
+/// refusal in this crate's own words, and any other failure, stays as it is.
+fn cut_failed(e: KernelError, body: &Body, record: &brep::Brep, chain: &Chain, rule: &Ruled, length: f64) -> KernelError {
+    let RuledMode::Direction(along) = rule.mode else { return e };
+    if matches!(e, KernelError::Invalid(_)) || halts(&e) {
+        return e;
+    }
+    let (direction, tol) = ([along.x, along.y, along.z], on_tolerance(body, body));
+    let passed = chain.edges.iter().find_map(|&edge| {
+        let curve = crate::surface_ruled::base_curve(record, edge, true).ok()?;
+        solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, length, tol, 1)?.into_iter().next()
+    });
+    let Some([low, high]) = &passed else { return e };
+    let how = format!("can't be cut at its target: {length:.6} mm long, to reach right past it, it would cross or cover itself");
+    over_itself(&how, [low, high], "a nearer target")
+}
+
+/// Those of `places`, where edge `e` of `body` comes back over itself (the lower point first), that
+/// `strip` reaches from below: it lies just below the upper point, clear of the edge.
+fn reached_from_below(body: &Body, strip: &Body, e: usize, places: &[[[f64; 3]; 2]], tol: f64) -> Result<Vec<[[f64; 3]; 2]>> {
+    let form = body.ops_body().ok_or_else(|| failed("Angle strip", "the body has no solidcore form"))?;
+    let (ops, order) = &*form;
+    let mut asked = Vec::new();
+    let mut below = Vec::new();
+    for place in places {
+        let Some(p) = solidcore_ops::ruled_strip::below_the_return(*place, tol) else { continue };
+        let near = ops.edge_closest_point(order, e, p).map_err(|e| failed("Angle strip", e.to_string()))?;
+        if near.is_some_and(|c| c.distance > 2.0 * tol) {
+            asked.push(*place);
+            below.push(p);
+        }
+    }
+    let faces: Vec<usize> = (0..strip.face_count()).collect();
+    let found = strip.closest_to_points(&faces, &below)?;
+    Ok(asked.into_iter().zip(found).filter(|(_, c)| c.as_ref().is_some_and(|c| c.distance <= tol)).map(|(place, _)| place).collect())
 }
 
 /// Refuses strips that meet off the edges they share ([`meets_off_shared`], [`meet`]): sewn to one
@@ -6146,7 +6442,7 @@ fn law_strip_up_to_tools(
                     split_failure = Some(e);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(cut_failed(e, body, record, chain, rule, length)),
             };
         }
         let tol = far_tolerance(body.size(), length);
@@ -6217,7 +6513,7 @@ fn law_up_to_body(
                 longest_missed = Some(longest_missed.map_or(length, |l| l.max(length)));
                 Ok(None)
             }
-            Err(e) => Err(noted(&mut refused, e, true)),
+            Err(e) => Err(noted(&mut refused, cut_failed(e, body, record, chain, rule, length), true)),
         }
     };
     let found = solidcore_ops::ruled_strip::up_to_target(first, reach, attempt, folds)?;
@@ -6487,6 +6783,16 @@ fn start_ends(body: &Body, long: &Body, f: usize, was: Option<usize>) -> Result<
     edges.into_iter().map(|e| edge_ends(r, e)).collect()
 }
 
+/// The first of `points` that `refused` answers yes for; its error ends the search.
+fn first_refused(points: &[Vec3], refused: impl Fn(Vec3) -> Result<bool>) -> Result<Option<Vec3>> {
+    for p in points {
+        if refused(*p)? {
+            return Ok(Some(*p));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
@@ -6646,8 +6952,6 @@ mod tests {
     /// one edge then, and the face is still the tube's.
     #[test]
     fn a_tube_trimmed_at_a_slant_extends_at_its_rim_whichever_way_it_leans() {
-        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
-        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 30.0).unwrap();
         let n = 256;
         let length = (0..n).map(|i| (1.0 + 0.09 * (2.0 * PI * f64::from(i) / f64::from(n)).det_cos().det_powi(2)).sqrt()).sum::<f64>() * 20.0 * PI
             / f64::from(n);
@@ -6655,10 +6959,7 @@ mod tests {
         assert!((want - 1385.08).abs() < 5e-3, "{want}");
         for lean in [0.0f64, 90.0, 180.0, 270.0, 37.0] {
             let (sin, cos) = lean.to_radians().det_sin_cos();
-            let l = 1.09f64.sqrt();
-            let slant = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(-sin, cos, 0.0), y: Vec3::new(-cos / l, -sin / l, 0.3 / l) };
-            let trimmed = crate::trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
-            assert!(rel(area(&trimmed), 400.0 * PI) < 1e-9);
+            let trimmed = tube_cut_at_a_slant(lean);
             let on_rim = |turn: f64| {
                 let (y, x) = turn.to_radians().det_sin_cos();
                 Vec3::new(10.0 * x, 10.0 * y, 20.0 - 3.0 * (x * cos + y * sin))
@@ -6675,6 +6976,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The tube of [`a_tube_trimmed_at_a_slant_extends_at_its_rim_whichever_way_it_leans`], its plane
+    /// leaning to `lean` degrees.
+    fn tube_cut_at_a_slant(lean: f64) -> Body {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 30.0).unwrap();
+        let (sin, cos) = lean.to_radians().det_sin_cos();
+        let l = 1.09f64.sqrt();
+        let slant = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(-sin, cos, 0.0), y: Vec3::new(-cos / l, -sin / l, 0.3 / l) };
+        let trimmed = crate::trim_keep(&tube, &SplitTool::Plane(slant), TrimKeep::Regions(&[Vec3::new(0.0, 10.0, 2.0)])).unwrap();
+        assert!(rel(area(&trimmed), 400.0 * PI) < 1e-9);
+        trimmed
+    }
+
+    /// The same tube's slanted rim pulled back 2 is the tube less the same band, 400π - 2 L, where
+    /// the rim is one edge. Where it is stored in two pieces it is refused, one picked or both, as
+    /// any piece of a curve is: only a growth takes the whole rim for it.
+    #[test]
+    fn a_slanted_tube_rim_is_pulled_back_only_where_it_is_one_edge() {
+        let n = 256;
+        let length = (0..n).map(|i| (1.0 + 0.09 * (2.0 * PI * f64::from(i) / f64::from(n)).det_cos().det_powi(2)).sqrt()).sum::<f64>() * 20.0 * PI
+            / f64::from(n);
+        let want = 400.0 * PI - 2.0 * length;
+        // the edges of the rim, by their middles: all but the seam and the bottom
+        let rim = |b: &Body| -> Vec<Vec3> { (0..edges(b)).map(|e| edge_middle(b.record(), e).unwrap()).filter(|p| p.z > 12.0).collect() };
+        // leaning to -X the ellipse starts at the seam
+        let trimmed = tube_cut_at_a_slant(180.0);
+        let picks = rim(&trimmed);
+        assert_eq!(picks.len(), 1);
+        let small = extend_surface(&trimmed, &picks, &natural(-2.0)).unwrap();
+        assert!(rel(area(&small), want) < 1e-6, "{} for {want}", area(&small));
+        let trimmed = tube_cut_at_a_slant(90.0);
+        let picks = rim(&trimmed);
+        assert_eq!(picks.len(), 2);
+        let e = extend_surface(&trimmed, &picks[..1], &natural(-2.0)).unwrap_err().to_string();
+        assert!(e.contains("one piece of a curve"), "{e}");
+        let e = extend_surface(&trimmed, &picks, &natural(-2.0)).unwrap_err().to_string();
+        assert!(e.contains("one piece of a curve"), "{e}");
     }
 
     /// A pick no farther from a tube's seam than from its rim, at their corner or a little below
@@ -6857,6 +7197,7 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "cannot be extended 25 mm: the offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::EdgeGone, "one of the picked edges is gone once the edges beside it are extended"),
         ] {
             let e = too_far_for(why, 25.0).error().to_string();
             assert!(e.contains(says), "{why:?}: {e}");
@@ -6866,6 +7207,29 @@ mod tests {
         // the faces of a corner refused together: no one edge named
         let corner = Refusal::TooFar { at: None, distance: 25.0, why: ExtendRefusal::PastPole, largest: None }.error().to_string();
         assert!(corner.contains("cannot be extended 25 mm past the edges: it would run past a pole"), "{corner}");
+    }
+
+    /// A pull-back too far says which way it is, each kind its own, with the longest that builds
+    /// where one does, as the negative distance typed for it. One not supported says the kernel's reason (a corner), not
+    /// that the edge is none of the face's.
+    #[test]
+    fn a_pull_back_too_far_says_why() {
+        let at = Some(Vec3::new(17.0, 23.0, 5.0));
+        for (why, says) in [
+            (ExtendRefusal::Folds, "folds over itself"),
+            (ExtendRefusal::LeavesSurface, "leaves the surface"),
+            (ExtendRefusal::CrossesItself, "the moved edge would cross itself"),
+            (ExtendRefusal::PastFarSide, "it would reach the far side of the face"),
+        ] {
+            let named = pull_back_error(solidcraft_smlib::Error::ExtendTooFar { largest: Some(7.25), why }, at, 25.0).to_string();
+            assert!(named.contains("cannot be pulled back 25 mm") && named.contains(says), "{why:?}: {named}");
+            assert!(named.ends_with("; it builds at a distance of -7.25 mm"), "{named}");
+            let unnamed = pull_back_error(solidcraft_smlib::Error::ExtendTooFar { largest: None, why }, at, 25.0).to_string();
+            assert!(unnamed.contains(says) && !unnamed.contains("it builds at"), "{unnamed}");
+        }
+        let corner = "it is one closed edge with a corner where it closes";
+        let e = pull_back_error(solidcraft_smlib::Error::Unported(corner), at, 25.0).to_string();
+        assert!(e.contains("not supported yet") && e.contains(corner), "{e}");
     }
 
     /// An edge extended at its middle only, its offset across the surface too far for it, says
@@ -6882,6 +7246,8 @@ mod tests {
             (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
             (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
             (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::CrossesItself, "the moved edge would cross itself"),
+            (ExtendRefusal::EdgeGone, "one of the picked edges is gone once the edges beside it are extended"),
             (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
             (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
             (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),
@@ -7349,6 +7715,102 @@ mod tests {
         }
     }
 
+    /// A round picked with the straight sides it runs smoothly into moves with them (#42126): it
+    /// stays smooth, about the same centre, in whatever order the edges are picked and named how
+    /// often. So does a slot's whole outline. Areas by hand.
+    #[test]
+    fn a_rounded_corner_extends_with_the_sides_beside_it() {
+        let (p, line) = (Vec2::new, |a, b| Seg2::Line { a, b });
+        let arc = |center, radius, start, sweep| Seg2::Arc { center, radius, start, sweep };
+        let sheet = |segs, holes| patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes }).unwrap();
+        // 40 x 20 with the corner at (40, 20) rounded at radius 10
+        let rounded = sheet(
+            vec![
+                line(p(0.0, 0.0), p(40.0, 0.0)),
+                line(p(40.0, 0.0), p(40.0, 10.0)),
+                arc(p(30.0, 10.0), 10.0, 0.0, FRAC_PI_2),
+                line(p(30.0, 20.0), p(0.0, 20.0)),
+                line(p(0.0, 20.0), p(0.0, 0.0)),
+            ],
+            vec![],
+        );
+        let (round, top, right) = (Vec3::new(30.0 + 5.0 * SQRT_2, 10.0 + 5.0 * SQRT_2, 0.0), Vec3::new(15.0, 20.0, 0.0), Vec3::new(40.0, 5.0, 0.0));
+        // the top's strip 30 x 2, the right's 10 x 2, and the round's quarter ring from 10 to 12
+        let want = 800.0 - 100.0 + 25.0 * PI + 80.0 + FRAC_PI_4 * 44.0;
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            for picks in [&[round, top, right][..], &[top, round, right], &[right, top, round], &[round, top, round, right]] {
+                let out = extend_surface(&rounded, picks, &ExtendOptions { mode, ..natural(2.0) }).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "{mode:?} {picks:?}: {} vs {want}", area(&out));
+                assert_eq!(edges(&out), 5, "{mode:?} {picks:?}");
+                let at = Vec3::new(30.0 + 6.0 * SQRT_2, 10.0 + 6.0 * SQRT_2, 0.0);
+                let (off, moved) = nearest_rim_edge(out.record(), at, 1e-6).unwrap();
+                let circle = crate::edge_circle(&out, moved).unwrap();
+                assert!(off < 1e-9 && circle.center.dist(Vec3::new(30.0, 10.0, 0.0)) < 1e-9 && (circle.radius - 12.0).abs() < 1e-9);
+            }
+        }
+        // a slot 30 long and 10 wide round a hole, all its outline by 3
+        let slot = sheet(
+            vec![
+                line(p(0.0, -5.0), p(30.0, -5.0)),
+                arc(p(30.0, 0.0), 5.0, -FRAC_PI_2, PI),
+                line(p(30.0, 5.0), p(0.0, 5.0)),
+                arc(p(0.0, 0.0), 5.0, FRAC_PI_2, PI),
+            ],
+            vec![Loop2::circle(p(10.0, 0.0), 2.0)],
+        );
+        let ends = [Vec3::new(35.0, 0.0, 0.0), Vec3::new(15.0, 5.0, 0.0), Vec3::new(-5.0, 0.0, 0.0), Vec3::new(15.0, -5.0, 0.0)];
+        let out = extend_surface(&slot, &ends, &natural(3.0)).unwrap();
+        assert!(rel(area(&out), 30.0 * 16.0 + PI * 60.0) < 1e-9, "{}", area(&out));
+        assert_eq!(edges(&out), 5);
+    }
+
+    /// Picked edges with others between them move one after another (#42126): the two right-hand edges
+    /// of a stair, the longer step first, extended up to x = 80 fill its 80 x 40 rectangle; a corner's
+    /// round picked with the short side opposite, by 5 mm, in either order, takes 225π/4 for its 100 as
+    /// the sides beside it run on to its circle of radius 15, and the side a strip 5 x 60.
+    #[test]
+    fn picked_edges_that_do_not_adjoin_extend_one_after_another() {
+        let (p, line) = (Vec2::new, |a, b| Seg2::Line { a, b });
+        let sheet = |segs| patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let stair = [p(0.0, 0.0), p(60.0, 0.0), p(60.0, 20.0), p(40.0, 20.0), p(40.0, 40.0), p(0.0, 40.0)];
+        let stair = patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&stair), holes: vec![] }).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(80.0, 0.0, 0.0), Vec3::X).unwrap());
+        let picks = [Vec3::new(60.0, 10.0, 0.0), Vec3::new(40.0, 30.0, 0.0)];
+        let out = extend_surface(&stair, &picks, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        assert!(rel(area(&out), 3200.0) < 1e-9, "{}", area(&out));
+        let rounded = sheet(vec![
+            line(p(0.0, 0.0), p(100.0, 0.0)),
+            line(p(100.0, 0.0), p(100.0, 50.0)),
+            Seg2::Arc { center: p(90.0, 50.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
+            line(p(90.0, 60.0), p(0.0, 60.0)),
+            line(p(0.0, 60.0), p(0.0, 0.0)),
+        ]);
+        let (round, side) = (Vec3::new(90.0 + 5.0 * SQRT_2, 50.0 + 5.0 * SQRT_2, 0.0), Vec3::new(0.0, 30.0, 0.0));
+        for picks in [[round, side], [side, round]] {
+            let out = extend_surface(&rounded, &picks, &natural(5.0)).unwrap();
+            assert!(rel(area(&out), 6000.0 - 100.0 + 56.25 * PI + 300.0) < 1e-9, "{picks:?}: {}", area(&out));
+        }
+    }
+
+    /// Picked edges that meet at a sharp corner move together too, a curved one as a straight one
+    /// (#42126): a half disc extended at its arc and its chord by 2 is half a disc of radius 12
+    /// on a strip 24 x 2, whichever is picked first.
+    #[test]
+    fn an_arc_and_its_chord_extend_alike_in_either_order() {
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI },
+                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
+            ],
+        };
+        let half = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let (arc, chord) = (Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO);
+        for picks in [[arc, chord], [chord, arc]] {
+            let out = extend_surface(&half, &picks, &natural(2.0)).unwrap();
+            assert!(rel(area(&out), 72.0 * PI + 48.0) < 1e-9, "{picks:?}: {}", area(&out));
+        }
+    }
+
     /// A face grown at two opposite sides up to one target reaches it at both (#36215): the half
     /// cylinder of radius 10 about Z (angles 0…π, heights 0…20) extended at both its generators,
     /// x = ±10, up to the plane y = −2. Its circle meets the plane at angles −asin(1/5) and
@@ -7646,6 +8108,30 @@ mod tests {
         let bb = measure(&partial).unwrap().bbox;
         assert!((bb.min.y + 10.0).abs() < 1e-6 && (bb.max.y - 15.0).abs() < 1e-6, "{bb:?}");
         assert_eq!(edges(&partial), edges(&sheet) + 2);
+    }
+
+    /// The disc that grows as one circle, pulled back. In one closed edge: from radius 10 by 2 to
+    /// radius 8, and grown 5 then pulled back 5 to the disc it was. In arcs, which grow together, it
+    /// is refused, with one of them picked or all: a pull-back moves one edge after another here, and
+    /// one arc alone would leave the others behind.
+    #[test]
+    fn circular_rim_pulled_back() {
+        let r = 10.0;
+        let whole = split_disc(r, &[2.0 * PI], vec![]);
+        let small = extend_surface(&whole, &[Vec3::new(0.0, r, 0.0)], &natural(-2.0)).unwrap();
+        assert!(rel(area(&small), PI * 64.0) < 1e-6, "{}", area(&small));
+        let grown = extend_surface(&whole, &[Vec3::new(0.0, r, 0.0)], &natural(5.0)).unwrap();
+        let again = extend_surface(&grown, &[Vec3::new(0.0, r + 5.0, 0.0)], &natural(-5.0)).unwrap();
+        assert!(rel(area(&again), PI * 100.0) < 1e-6, "{}", area(&again));
+        for sweeps in [&[PI, PI][..], &[FRAC_PI_2, 3.0 * FRAC_PI_2], &[2.0 * PI / 3.0; 3]] {
+            let disc = split_disc(r, sweeps, vec![]);
+            let picks: Vec<_> = (0..edges(&disc)).map(|e| edge_middle(disc.record(), e).unwrap()).collect();
+            assert_eq!(picks.len(), sweeps.len());
+            for some in [&picks[..1], &picks[..]] {
+                let e = extend_surface(&disc, some, &natural(-2.0)).unwrap_err().to_string();
+                assert!(e.contains("one piece of a curve"), "{sweeps:?}: {e}");
+            }
+        }
     }
 
     /// A cylinder strip (radius 10, a quarter turn, heights 0…20): extended 5 along its axis
@@ -9102,6 +9588,31 @@ mod tests {
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0 / run).abs() < 1e-6 && (bb.min.z + 0.375 * 5.0 / run).abs() < 1e-6, "flat: {bb:?}");
         assert!(rel(area(&out), area(&cut) + 50.0) < 1e-4, "{} vs {} + 50", area(&out), area(&cut)); // (measured on meshes)
+    }
+
+    /// Asking which of several edges is refused: the first that is; none where none is alone; and
+    /// work stopped while asking ends the search as a stop, not as the refusal.
+    #[test]
+    fn the_search_for_the_refused_edge_stops_when_the_work_does() {
+        let points = [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        assert_eq!(first_refused(&points, |p| Ok(p.x > 1.5)).unwrap(), Some(points[1]));
+        assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
+        let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
+        assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
+    }
+
+    /// An L pulled back at two edges, the second ending at its inner corner: refused, naming that
+    /// one, and a trace holds the one call that was asked for, not the tries alone that found
+    /// which edge it was.
+    #[test]
+    fn the_search_for_the_refused_edge_is_not_traced() {
+        let l = floor(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [10.0, 10.0], [10.0, 20.0], [0.0, 20.0]]);
+        let run = solidcraft_smlib::trace::Run::new();
+        let at = [Vec3::new(20.0, 5.0, 0.0), Vec3::new(15.0, 10.0, 0.0)];
+        let e = run.within(|| extend_surface(&l, &at, &with(ExtendMode::Natural, ExtendLimit::Distance(-2.0), true))).unwrap_err().to_string();
+        assert!(e.contains("[15, 10, 0]") && e.contains("inner corner"), "{e}");
+        let calls = run.take().into_iter().filter(|e| matches!(e, solidcraft_smlib::trace::Event::Call { op: "shrink_sheet", .. })).count();
+        assert_eq!(calls, 1);
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.
@@ -11739,6 +12250,50 @@ mod tests {
         }
     }
 
+    /// The sheet 0.5 wide below the edge C(t) = (t² − 1, t³ − t, t), t from −1.5 to 1.5: seen along
+    /// z the edge passes (0, 0) at t = −1 and again at t = 1, 2 higher. And a point of the edge.
+    fn below_a_loop() -> (Body, Vec3) {
+        let edge = [(1.25, -1.875, -1.5), (-1.75, 3.875, -0.5), (-1.75, -3.875, 0.5), (1.25, 1.875, 1.5)];
+        let net: Vec<Vec3> = [-0.5, 0.0].iter().flat_map(|up| edge.map(|(x, y, z)| Vec3::new(x, y, z + up))).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        (crate::nurbs_sheet(&NurbsSurface::new([3, 1], knots, &net, &[1.0; 8]).unwrap()).unwrap(), Vec3::new(-1.0, 0.0, 0.0))
+    }
+
+    /// Along z off [`below_a_loop`] the strip stands on the sheet, each 1 of it twice the sheet's
+    /// 0.5. 1 long it ends below the edge's second pass: it is built, and with the sheet has three
+    /// times the sheet's area. 3 long it runs through its own edge at (0, 0, 1), and so it does up to
+    /// a level plane over the whole edge, at z = 1.6, and up to one leaning over it: refused.
+    #[test]
+    fn a_strip_along_a_direction_that_crosses_itself_is_refused() {
+        let (sheet, at) = below_a_loop();
+        let along = |limit: ExtendLimit| extend_surface(&sheet, &[at], &law_along(Vec3::Z, limit));
+        let out = along(ExtendLimit::Distance(1.0)).unwrap();
+        assert!(rel(area(&out), 3.0 * area(&sheet)) < 1e-6, "{} of {}", area(&out), area(&sheet));
+        let why = "would cross or cover itself";
+        let e = along(ExtendLimit::Distance(3.0)).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        for normal in [Vec3::Z, Vec3::new(-0.9, 0.0, 1.0)] {
+            let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(-1.0, 0.0, 1.6), normal).unwrap());
+            let e = along(ExtendLimit::UpTo(&tool)).unwrap_err();
+            assert!(e.to_string().contains(why), "{normal}: {e}");
+        }
+    }
+
+    /// Whether a strip whose length is not told reaches its edge again is read on the strip: one 1
+    /// long off [`below_a_loop`] ends 1 below the upper place, one 3 long passes it.
+    #[test]
+    fn a_strip_reaches_the_place_its_edge_comes_back_to_or_ends_below_it() {
+        let (sheet, at) = below_a_loop();
+        let (_, e) = nearest_record_edge(sheet.record(), at, 1e-6).unwrap();
+        let places = [[[0.0, 0.0, -1.0], [0.0, 0.0, 1.0]]];
+        for (distance, reached) in [(1.0, 0), (1.9, 0), (3.0, 1)] {
+            let rule =
+                Ruled { distance, mode: RuledMode::Direction(Vec3::Z), flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
+            let strip = crate::ruled_surface(&sheet, &[at], &rule).unwrap();
+            assert_eq!(reached_from_below(&sheet, &strip, e, &places, 1e-6).unwrap().len(), reached, "{distance}");
+        }
+    }
+
     /// Off a solid's edges the strips of several chains are one new body: the 20 mm box's opposite
     /// top edges x = 20 and x = 0, 10 long at 0°. The top is beside both, so it is the face both
     /// leave by default, whichever face of each edge comes first: level strips from x = −10 to 30
@@ -13314,9 +13869,12 @@ mod tests {
     fn hostile_requests_are_refused() {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
-        for d in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+        for d in [0.0, f64::NAN, f64::INFINITY, 1e9, -1e9, -10.0] {
             assert!(extend_surface(&s, &at, &natural(d)).is_err(), "{d}");
         }
+        // -1 is valid: the edge x = 10 pulled back to x = 9, 9 by 10
+        let pulled = extend_surface(&s, &at, &natural(-1.0)).unwrap();
+        assert!((area(&pulled) - 90.0).abs() < 1e-9, "{}", area(&pulled));
         assert!(extend_surface(&s, &[], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &[Vec3::new(f64::NAN, 0.0, 0.0)], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &vec![Vec3::ZERO; MAX_PICKS + 1], &natural(1.0)).is_err());

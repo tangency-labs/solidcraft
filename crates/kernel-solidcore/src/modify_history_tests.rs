@@ -1214,6 +1214,43 @@ fn a_flat_face_moves_past_the_parallel_one_along_its_whole_edge() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #46612: a block with a rib along its whole side, the rib's underside above the block's. The block's
+/// underside goes up to just the height of the rib's top, where the two touch along one line only: the
+/// rib's volume is there after it, or the move is refused. It was gone without a word, as the step
+/// between the two undersides was taken out first, which moved the rib's down with the block's. A
+/// little less is built, as before, and so is the move level with the rib's underside (but for the
+/// rib shorter than the block, the last one, which the kernel refuses there).
+#[test]
+fn a_rib_is_not_lost_where_a_face_moves_level_with_its_top() {
+    let mut wrong = Vec::new();
+    for ([l, w, h], [under, out, tall], ends) in [
+        ([40.0, 20.0, 10.0], [0.5, 10.0, 5.0], 0.0),
+        ([40.0, 20.0, 10.0], [1.0, 10.0, 4.0], 0.0),
+        ([40.0, 20.0, 20.0], [2.0, 6.0, 8.0], 0.0),
+        ([60.0, 30.0, 12.0], [0.5, 15.0, 3.0], 0.0),
+        ([25.0, 25.0, 25.0], [5.0, 5.0, 5.0], 0.0),
+        ([40.0, 20.0, 10.0], [0.5, 10.0, 5.0], 5.0),
+    ] {
+        let block = box_solid(Vec3::ZERO, Vec3::new(l, w, h)).unwrap();
+        let rib = box_solid(Vec3::new(ends, w, under), Vec3::new(l - ends, w + out, under + tall)).unwrap();
+        let b = boolean(&block, &rib, BoolOp::Union).unwrap().unwrap();
+        let (at, top) = (Vec3::new(l / 2.0, w / 2.0, 0.0), under + tall);
+        let level = [0.0, 1e-7, 1e-6, 1e-5, 1e-4].into_iter().flat_map(|d| [top - d, top + d]).map(|d| (d, false));
+        for (d, built) in level.chain([(under, ends == 0.0), (top - 0.001, true), (top - 0.5, true)]) {
+            let want = l * w * (h - d) + (l - 2.0 * ends) * out * tall;
+            let (offset, moved) = (crate::offset_faces(&b, &[at], -d), crate::transform_face(&b, at, Vec3::Z * d, at, Vec3::Z, 0.0));
+            for (how, r) in [("offset", offset), ("move", moved)] {
+                match r {
+                    Ok(r) if (volume(&r) - want).abs() > 1e-6 => wrong.push(format!("{l} x {w} x {h}, {how} by {d}: {}, not {want}", volume(&r))),
+                    Err(e) if built => wrong.push(format!("{l} x {w} x {h}, {how} by {d}: {e}")),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #41723: a part 40 long and 30 deep under a V-shaped top, its front y = 0 up to x = 20 and coming
 /// 4 forward from there on. The first front wall goes out past the whole of the second: the part is
 /// then 30 + d deep under the V's 1400 mm2, whether its bottom is drawn as one line or as two. In

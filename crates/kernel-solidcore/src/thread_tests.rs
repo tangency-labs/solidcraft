@@ -4,10 +4,10 @@ use cad_geom::det::DetMath;
 use cad_geom::helix_mesh::sweep_helix_mesh;
 use std::f64::consts::PI;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 
-use crate::{BoolOp, cylinder, faceted_boolean};
+use crate::{Body, BoolOp, cylinder, faceted_boolean};
 
 /// A trapezoid groove screwed into a shaft: the result is closed, and the volume removed is
 /// the section's 2π∫r dA per turn over the turns inside the shaft.
@@ -48,6 +48,56 @@ fn faceted_cut_into_a_bore() {
     // Four turns of the section's part outside the bore (r 1.23…1.5, 0.2 tall).
     let want = 4.0 * PI * 0.2 * (1.5f64.det_powi(2) - 1.23f64.det_powi(2));
     assert!((removed - want).abs() < 0.03 * want, "{removed} vs {want}");
+}
+
+/// #8916: an M10 thread's crest or its root moved by the 0.15 mm a 3D printed part needs, in and
+/// out. It was refused at most distances: where the thread runs out through the rod's ends a
+/// corner's tolerance was up to twice too small for the edges ending there.
+///
+/// The rod is four whole turns long, so moving a land from r to r + d adds four turns of the
+/// strip between them, 2π∫r w(r) dr with w the width of the material (the crest) or of the
+/// groove (the root) at r.
+#[test]
+fn a_modelled_threads_faces_move_for_a_printed_fit() {
+    let (crest, root, p, turns) = (5.0, 4.08, 1.5, 4.0);
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    // The groove: p/6 wide at the root, its walls 30 degrees to the plane across the axis.
+    let slope = (PI / 6.0).det_tan();
+    let half = |r: f64| p / 12.0 + (r - root) * slope;
+    let shaft = cylinder(Vec3::ZERO, k, crest, turns * p).unwrap();
+    let base = Vec3::new(0.0, 0.0, -p);
+    let plane = Plane { origin: base, x: Vec3::new(1.0, 0.0, 0.0), y: k };
+    let mouth = crest + 0.05 * p;
+    let section = [Vec2::new(root, -half(root)), Vec2::new(mouth, -half(mouth)), Vec2::new(mouth, half(mouth)), Vec2::new(root, half(root))];
+    let region = Region2 { outer: Loop2::polygon(&section), holes: Vec::new() };
+    let groove = crate::sweep_helix_radial(&plane, &region, base, k, p, turns + 2.0, &[], true).unwrap();
+    let thread = crate::boolean(&shaft, &groove, BoolOp::Cut).unwrap().unwrap();
+    let volume = |b: &Body| crate::measure(b).unwrap().volume;
+    let lands = |b: &Body, r: f64| -> Vec<usize> {
+        (0..b.face_count()).filter(|&f| crate::cylinder_face(b, f).is_some_and(|c| (c.radius - r).abs() < 1e-6)).collect()
+    };
+    let moved = |b: &Body, faces: &[usize], d: f64| {
+        let r = crate::offset_faces_numbered(b, faces, d).unwrap_or_else(|e| panic!("{d}: {e}")).unwrap();
+        assert!(r.validity().is_empty(), "{d}: {:?}", r.validity());
+        r
+    };
+    // turns * 2 pi * the integral of r (a + b r) from `r` to `r + d`
+    let strip = |r: f64, d: f64, a: f64, b: f64| {
+        let part = |x: f64| a * x * x / 2.0 + b * x * x * x / 3.0;
+        turns * 2.0 * PI * (part(r + d) - part(r))
+    };
+    let (wide, widens) = (p / 6.0 - 2.0 * root * slope, 2.0 * slope);
+    let was = volume(&thread);
+    for d in [-0.15, 0.15] {
+        let r = moved(&thread, &lands(&thread, crest), d);
+        assert!(!lands(&r, crest + d).is_empty() && lands(&r, crest).is_empty());
+        let want = strip(crest, d, p - wide, -widens);
+        assert!((volume(&r) - was - want).abs() < 1e-4 * want.abs(), "crest {d}: {} vs {want}", volume(&r) - was);
+        let r = moved(&thread, &lands(&thread, root), d);
+        assert!(!lands(&r, root + d).is_empty() && lands(&r, root).is_empty());
+        let want = strip(root, d, wide, widens);
+        assert!((volume(&r) - was - want).abs() < 1e-4 * want.abs(), "root {d}: {} vs {want}", volume(&r) - was);
+    }
 }
 
 /// A thread of many turns of an M8 groove: the groove's facets come in sweep order, thousands of

@@ -5289,37 +5289,43 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
 /// An Angle strip's saved reference face (#35407) is in Measure from. OK keeps it while an
 /// edge round it is picked: off a 20 mm box's top back edge from the top, unchanged, and moved to
 /// the top front edge. With the bottom front edge, which it isn't beside, the face is dropped and
-/// the strip built, 20 × 10 = 200 mm², where it would be refused.
+/// the strip built, 20 × 10 = 200 mm², where it would be refused; and so with a second strip's edge
+/// that has none of the face's edges in its chain, the bottom left one beside the top back one: two
+/// strips, 400 mm². With the top back and top front edges, two chains that both lie round it, it stays.
 #[test]
 fn the_extend_window_drops_a_reference_face_its_edges_left() {
-    let mut h = crate::scenario::Harness::new();
-    h.app.home.open = false;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Box"})).unwrap();
-    h.app
-        .run(
-            "surface.extend",
-            json!({"body":"Box","edges":[[10,20,20]],"distance":"10 mm","mode":"law","angle":"0 deg","face":[10,10,20],"body_name":"Flange"}),
-        )
-        .unwrap();
-    h.frames(4);
-    let made = last_extend(&h);
-    assert!(made.get("face").is_some(), "{made}");
-    for (edge, kept) in [(None, true), (Some([10.0, 0.0, 20.0]), true), (Some([10.0, 0.0, 0.0]), false)] {
+    let (back, front) = ([10.0, 20.0, 20.0], [10.0, 0.0, 20.0]);
+    for (edges, kept) in
+        [(vec![], true), (vec![front], true), (vec![back, front], true), (vec![back, [0.0, 10.0, 0.0]], false), (vec![[10.0, 0.0, 0.0]], false)]
+    {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Box"})).unwrap();
+        h.app
+            .run(
+                "surface.extend",
+                json!({"body":"Box","edges":[[10,20,20]],"distance":"10 mm","mode":"law","angle":"0 deg","face":[10,10,20],"body_name":"Flange"}),
+            )
+            .unwrap();
+        h.frames(4);
+        let made = last_extend(&h);
+        assert!(made.get("face").is_some(), "{made}");
         let name = h.app.session.doc.features.last().unwrap().name.clone();
         h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
         h.frames(4);
-        if let Some([x, y, z]) = edge {
-            let pick = crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(x, y, z)).expect("the box's edge");
-            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick];
+        if !edges.is_empty() {
+            let on = |[x, y, z]: &[f64; 3]| crate::dialogs::edge_sel_on(&h.app.session, Some("Box"), Vec3::new(*x, *y, *z)).expect("the box's edge");
+            let picks = edges.iter().map(on).collect();
+            h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
             h.frames(2);
         }
         h.step(&json!({"widget":"OK"})).unwrap();
-        assert!(h.app.dialog.is_none(), "{edge:?}: {:?}", h.app.session.log);
+        assert!(h.app.dialog.is_none(), "{edges:?}: {:?}", h.app.session.log);
         let saved = last_extend(&h);
-        assert_eq!(saved.get("face"), kept.then_some(&made["face"]), "{edge:?}: {saved}");
+        assert_eq!(saved.get("face"), kept.then_some(&made["face"]), "{edges:?}: {saved}");
         let world = h.app.session.world_state().unwrap();
         let strip = solidcraft_engine::kernel::measure(&world.body("Flange").unwrap().body).unwrap();
-        assert!((strip.area - 200.0).abs() < 1e-9, "{edge:?}: {}", strip.area);
+        assert!((strip.area - 200.0 * edges.len().max(1) as f64).abs() < 1e-9, "{edges:?}: {}", strip.area);
     }
 }
 
@@ -11662,6 +11668,100 @@ fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
         h.app.run(&cmd, params).unwrap();
     }
     assert_eq!(solidcraft_engine::view::construction_planes(&h.app.session).len(), 1);
+}
+
+/// A mesh corner on no outline is found by whether it is in view itself, not by the face under the
+/// pointer: on a steep sheet the pointer beside it meets the sheet far in front of it, and an inactive
+/// part drawn over the mesh lets the pick through. A corner that an active part covers is not taken, also
+/// with the pointer on the mesh beside that part.
+#[test]
+fn a_mesh_corner_in_view_is_snapped_to_whatever_lies_beside_it() {
+    let sheet = |h: &mut crate::scenario::Harness, slope: f64| {
+        let path = h.dir.join("sheet.stl");
+        let at = |x: f64, y: f64| [x, y, slope * x];
+        let (rim, middle) = ([at(0., 0.), at(40., 0.), at(40., 30.), at(0., 30.)], at(20., 15.));
+        let mut stl = String::from("solid sheet\n");
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            stl += "facet normal 0 0 1\nouter loop\n";
+            for [x, y, z] in [rim[a], rim[b], middle] {
+                stl += &format!("vertex {x} {y} {z}\n");
+            }
+            stl += "endloop\nendfacet\n";
+        }
+        std::fs::write(&path, stl + "endsolid sheet\n").unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        Vec3::from(middle)
+    };
+    // Where Point at Vertex goes for a click `by` pixels from `corner` towards +X, seen from above.
+    let picked = |h: &mut crate::scenario::Harness, corner: Vec3, by: f32| {
+        h.app.cam = h.app.cam.looking_from(Vec3::Z);
+        h.app.cam.fov = 0.0;
+        h.app.fit_view();
+        // A small window, so a few pixels are some millimetres.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 200.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        h.app.start("construct.point.vertex");
+        let d = h.app.dialog.as_ref().unwrap();
+        let (at, along) = (proj.to_screen(corner).unwrap(), proj.to_screen(corner + Vec3::X).unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, at + (along - at).normalized() * by);
+        hits.iter()
+            .find_map(|hit| d.candidate(&h.app.session, hit))
+            .and_then(|sel| if let Sel::Vertex { point, .. } = sel { Some(point) } else { None })
+    };
+    let near = |p: Option<Vec3>, corner: Vec3| p.is_some_and(|p| p.dist(corner) < 1e-6);
+    let mut wrong = Vec::new();
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, -4.);
+    for by in [-6., 6.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("steep, {by}: {p:?}"));
+        }
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    let made = h.app.run("component.create", json!({"name": "Plate", "grounded": false})).unwrap();
+    // Over the corner, with its side 0.2 mm past it.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let p = picked(&mut h, middle, 5.);
+    if near(p, middle) {
+        wrong.push("taken under an active part".into());
+    }
+    h.app.run("occurrence.enable", json!({"paths": [[made["occurrence"]]], "enabled": false})).unwrap();
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under an inactive part, {by}: {p:?}"));
+        }
+    }
+    // Cut through the inactive part, with the pointer beside it: its cut hides the corner no more than
+    // its faces do.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 6})).unwrap();
+    let p = picked(&mut h, middle, 4.);
+    if !near(p, middle) {
+        wrong.push(format!("under the cut of an inactive part: {p:?}"));
+    }
+
+    // A part drawn as its edges alone, among shaded ones, has no face to hide the corner.
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    let plate = h.app.session.model.state().bodies.last().unwrap().name.clone();
+    if near(picked(&mut h, middle, 5.), middle) {
+        wrong.push("taken under a shaded body".into());
+    }
+    h.app.ui.use_body_styles = true;
+    h.app.session.doc_mut().body_visual_styles.insert(plate, solidcraft_engine::doc::BodyVisualStyle::Wireframe);
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under a wireframe body, {by}: {p:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The point inputs of Point At Vertex, Axis Through Two Points and Plane Through Three Points snap

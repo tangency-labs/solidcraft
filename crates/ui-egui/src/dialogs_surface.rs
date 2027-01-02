@@ -1987,21 +1987,37 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 /// window: the command gets `tool` or `plane`.
 const KEPT_TOOL: &str = "_kept_tool";
 
-/// The edges round the reference face Edit Feature kept for an Angle extension, and the point
-/// Measure from shows it by, where it does: `{body, edges, face}`.
+/// The edges round the reference face Edit Feature kept for an Angle extension, the two vertices of
+/// each edge of its body, edge after edge, and the point Measure from shows it by, where it does:
+/// `{body, edges, vertices, face}`.
 /// They stay in the window ([`keeps_reference_face`]).
 const KEPT_FACE_EDGES: &str = "_kept_face_edges";
 
-/// Whether an Angle extension's kept reference face goes with the edges picked now: while one of
-/// them is round it. With other edges, which it can't lie beside, Measure from is empty again and
-/// the command takes the face beside them.
+/// Whether an Angle extension's saved reference face goes with the edges picked now: while each chain
+/// of them (edges that share a vertex) has an edge round it, as the command asks of it. With other
+/// edges, which it can't lie beside, Measure from is empty and the command takes the face beside them.
 fn keeps_reference_face(extra: &Map<String, Value>, picks: &[Sel]) -> bool {
-    let Some(round) = extra.get(KEPT_FACE_EDGES) else { return true };
-    let edges = round.get("edges").and_then(Value::as_array);
-    picks.iter().any(|pick| match pick {
-        Sel::Edge { body, index, .. } => round.get("body") == Some(&json!(body)) && edges.is_some_and(|e| e.contains(&json!(index))),
-        _ => false,
-    })
+    let Some(kept) = extra.get(KEPT_FACE_EDGES) else { return true };
+    let list = |key: &str| kept.get(key).and_then(Value::as_array);
+    let (round, vertices) = (list("edges"), list("vertices"));
+    // Each chain's vertices, and whether one of its edges is round the face.
+    let mut chains: Vec<(Vec<&Value>, bool)> = Vec::new();
+    for pick in picks {
+        let Sel::Edge { body, index, .. } = pick else { continue };
+        let here = kept.get("body") == Some(&json!(body));
+        let mut ends: Vec<&Value> = vertices.filter(|_| here).map(|v| v.iter().skip(2 * *index).take(2).collect()).unwrap_or_default();
+        let mut beside = here && round.is_some_and(|e| e.contains(&json!(index)));
+        chains.retain(|(others, held)| {
+            let joined = others.iter().any(|v| ends.contains(v));
+            if joined {
+                ends.extend(others);
+                beside |= *held;
+            }
+            !joined
+        });
+        chains.push((ends, beside));
+    }
+    !chains.is_empty() && chains.iter().all(|(_, beside)| *beside)
 }
 
 /// Whether `face`, picked in Measure from, is the saved one and the edges picked now have left it
@@ -3405,10 +3421,10 @@ pub fn for_feature(
             }
             // The face its angle is measured from (#35407) shows in Measure from, by a point on it
             // where it is now, shown where the edges are. One that can't be found again is kept as
-            // saved, and so is one saved with a direction, which has no use for it. It goes when none
-            // of the edges picked is round it (`commands`).
+            // saved, and so is one saved with a direction, which has no use for it. It goes when a
+            // chain of the edges picked has none round it (`commands`).
             let mut measured = None;
-            let mut round = Vec::new();
+            let (mut round, mut vertices) = (Vec::new(), Vec::new());
             if let Some(p) = face {
                 let now = face_names
                     .first()
@@ -3416,6 +3432,8 @@ pub fn for_feature(
                     .and_then(|n| solidcraft_engine::doc::naming::face_pick_on_body(&s.model.state(), body.as_ref(), n, p.0));
                 if let (Some((f, _)), Some(b)) = (now, s.model.state().body(body.as_ref())) {
                     round = solidcraft_engine::kernel::face_edge_indices(&b.body, f);
+                    let edges = b.body.topology();
+                    vertices = (0..edges.edge_count()).flat_map(|e| edges.edge_vertices(e).unwrap_or([u32::MAX; 2])).collect();
                 }
                 let at = solidcraft_engine::doc::apply_point(&saved(body.as_ref()), now.map_or(p.0, |(_, on)| on));
                 measured = if along.is_none() { crate::dialogs::face_sel_shown_on(s, body.as_ref(), at) } else { None };
@@ -3492,7 +3510,7 @@ pub fn for_feature(
                 };
                 if let (false, Some(Sel::Edge { body: shown, .. })) = (round.is_empty(), inp.items.first()) {
                     let face = measured.as_ref().and_then(|x| if let Sel::Face { point, .. } = x { Some(pt(*point)) } else { None });
-                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round, "face": face}));
+                    extra.insert(KEPT_FACE_EDGES.into(), json!({"body": shown, "edges": round, "vertices": vertices, "face": face}));
                 }
             }
             if matches!(k, Surf::Extend { to_object: true, .. }) {
@@ -3741,6 +3759,26 @@ pub fn for_feature(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept reference face with the edges 0 and 1 round it, of a body whose edges 0 to 3 follow
+    /// each other from vertex 0 to 4, with 4 apart from them: it goes with a chain of picks while one
+    /// of them is round it, in any order, and with several only while each has one.
+    #[test]
+    fn a_kept_reference_face_needs_an_edge_of_every_chain() {
+        let extra = json!({KEPT_FACE_EDGES: {"body": "Box", "edges": [0, 1], "vertices": [0, 1, 1, 2, 2, 3, 3, 4, 5, 6]}});
+        let keeps = |body: &str, edges: &[usize]| {
+            let picks: Vec<Sel> = edges.iter().map(|i| Sel::Edge { body: body.into(), index: *i, point: Vec3::ZERO }).collect();
+            keeps_reference_face(extra.as_object().unwrap(), &picks)
+        };
+        for edges in [&[0][..], &[0, 1], &[1, 2, 3], &[3, 1, 2], &[3, 2, 1]] {
+            assert!(keeps("Box", edges), "{edges:?}");
+        }
+        for edges in [&[][..], &[2], &[0, 4], &[4, 0], &[0, 2], &[0, 3], &[1, 3]] {
+            assert!(!keeps("Box", edges), "{edges:?}");
+        }
+        assert!(!keeps("Other", &[0]));
+        assert!(keeps_reference_face(&Map::new(), &[]));
+    }
 
     #[test]
     fn refined_weld_dialog_uses_two_saved_refined_forms_in_pick_order() {
