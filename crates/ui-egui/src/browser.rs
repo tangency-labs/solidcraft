@@ -1587,6 +1587,10 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
     if row.tab_color.is_none() {
         row.tab_color = current_tab_color(rows.ui());
     }
+    #[cfg(test)]
+    if rows.next_visible() {
+        MARKS_DRAWN.with_borrow_mut(|marks| marks.push((key.to_owned(), row.mark)));
+    }
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
@@ -2105,12 +2109,34 @@ struct Lit {
     /// The feature of what is under the pointer in the 3D view, and of the face or edge picked
     /// there ([`Lit::features_from_view`]), once worked out this frame.
     from_view: Option<[Option<u64>; 2]>,
+    /// Every lit feature, as the feature rows and their folders show it, once worked out this frame.
+    features: Option<std::rc::Rc<std::collections::BTreeSet<u64>>>,
 }
 
 #[cfg(test)]
 thread_local! {
     /// How often the features lit from the 3D view were worked out (the tests count them).
     static FROM_VIEW_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Folder rows searched for something lit, and folder entries looked up in the whole selection
+    /// (the tests count them).
+    static FOLDERS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SELECTION_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the lit features were collected (the tests count them).
+    static FEATURES_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Search every folder, in view or not, entry by entry as the entries' own rows do.
+    static SEARCH_EVERY_FOLDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The marks of the rows in view, by key, as they are drawn.
+    static MARKS_DRAWN: std::cell::RefCell<Vec<(String, Mark)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the next row, a folder's, needs its mark: one scrolled out of view paints nothing, so
+/// what it holds is not searched for something lit.
+fn shows_mark(rows: &Rows<'_>) -> bool {
+    #[cfg(test)]
+    if SEARCH_EVERY_FOLDER.get() {
+        return true;
+    }
+    rows.next_visible()
 }
 
 impl Lit {
@@ -2261,7 +2287,7 @@ impl Lit {
         // A body both holding the selection and under the pointer leads to its placement once.
         paths.sort_unstable();
         paths.dedup();
-        Lit { selected, holding, hovered, paths, components, from_view: None }
+        Lit { selected, holding, hovered, paths, components, from_view: None, features: None }
     }
 
     fn any(&self) -> bool {
@@ -2277,7 +2303,7 @@ impl Lit {
     /// in the tree, or the sketch being edited) counts as selected.
     fn entry(&self, app: &SolveApp, e: &Entry) -> (bool, bool) {
         let (selected, hovered) = self.thing(&e.thing);
-        (e.is_selected(app) || selected, hovered)
+        (selected || e.is_selected(app), hovered)
     }
 
     /// A folder entry's row: its selection flag and mark. A body holding a selected face, edge or
@@ -2289,9 +2315,23 @@ impl Lit {
         }
     }
 
+    /// Whether an entry's row is lit or marked ([`Lit::row`]). What is selected, here or in an open
+    /// dialog, is in `selected` already, all but the sketch being edited.
+    fn marks(&self, app: &SolveApp, e: &Entry) -> bool {
+        #[cfg(test)]
+        if SEARCH_EVERY_FOLDER.get() {
+            return self.row(app, e) != (false, Mark::None);
+        }
+        self.thing(&e.thing) != (false, false)
+            || self.holding.contains(&e.thing)
+            || matches!(e.sel, Some(Sel::Feature { id }) if app.session.active_sketch == Some(id))
+    }
+
     /// The mark of a row holding these entries: a faint bar when any of them is lit.
     fn branch<'e>(&self, app: &SolveApp, entries: impl IntoIterator<Item = &'e Entry>) -> Mark {
-        if entries.into_iter().any(|e| self.row(app, e) != (false, Mark::None)) { Mark::Branch } else { Mark::None }
+        #[cfg(test)]
+        FOLDERS_SEARCHED.set(FOLDERS_SEARCHED.get() + 1);
+        if entries.into_iter().any(|e| self.marks(app, e)) { Mark::Branch } else { Mark::None }
     }
 
     /// The mark of a placement row: a faint bar when a lit body is placed in it or below it, or
@@ -2612,6 +2652,8 @@ pub(crate) fn render_content(app: &mut SolveApp, ui: &mut egui::Ui, request: cra
         prepare_body_paths_with(app, Some(ui.ctx()));
     }
     let mut acts = Actions { session: Some(app.session.uid), lit: Lit::of(app), ..Default::default() };
+    #[cfg(test)]
+    MARKS_DRAWN.take();
     match request {
         crate::semantic_content::ContentRequest::Browser { shrink_height } => rows_scrolling(app, ui, &mut acts, shrink_height),
         // History's rows are never filtered by the Browser's search.
@@ -3150,8 +3192,9 @@ fn component_level(
                 }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
                 && guard(&app.session.doc, d, zone)
         };
-        let branch_lit =
-            (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
+        let branch_lit = shows_mark(rows)
+            && (acts.lit.any() || !acts.lit.paths.is_empty())
+            && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
         let r = node_row(
             rows,
             Spec {
@@ -6207,6 +6250,8 @@ impl Entry {
     }
 
     fn is_selected(&self, app: &SolveApp) -> bool {
+        #[cfg(test)]
+        SELECTION_SEARCHED.set(SELECTION_SEARCHED.get() + 1);
         // What Move/Copy moves shows selected too: a click on it takes it out of the move.
         self.sel.as_ref().is_some_and(|s| {
             app.session.selection.contains(s)
@@ -6439,6 +6484,7 @@ fn folder_rows_at(
         let r = if folded {
             Hit::default()
         } else {
+            let mark = if shows_mark(rows) && acts.lit.any() { acts.lit.branch(app, data.entries()) } else { Mark::None };
             node_row(
                 rows,
                 Spec { key, drops: panel::Drops { before: false, into: true, after: false }, accept: Some(&accept), ..Default::default() },
@@ -6449,7 +6495,7 @@ fn folder_rows_at(
                     icon: "folder",
                     label: folder_label(folder),
                     dim: folder_faded || searching,
-                    mark: if acts.lit.any() { acts.lit.branch(app, data.entries()) } else { Mark::None },
+                    mark,
                     ..Default::default()
                 },
             )
@@ -6576,6 +6622,7 @@ fn folder_level(
                 && item_drag(d)
                     .is_some_and(|d| d.comp == comp && d.folder == fstatic && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of }))
         };
+        let mark = if shows_mark(rows) && acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None };
         let r = node_row(
             rows,
             // Groups don't drag during a search: it shows only part of a folder, and a new order needs every item.
@@ -6597,7 +6644,7 @@ fn folder_level(
                 dim: group_faded || (render && !gopen) || (searching && !group_matches),
                 count: &count,
                 emphasis,
-                mark: if acts.lit.any() { acts.lit.branch(app, group.entries()) } else { Mark::None },
+                mark,
                 ..Default::default()
             },
         );

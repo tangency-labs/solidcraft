@@ -1038,6 +1038,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the ribs cross on that face. This construction also serves equal-distance chamfers.
   Mixed-convexity selections and selections in which other joint corners reconnect both
   sides of a step retain their existing joint construction or refusal.
+  Two rounded edges in one line that share no face at the vertex, one convex and the other
+  concave, have no joint corner. `blend/run_on.rs` puts them in turns, each blend ending at the
+  vertex as it does alone.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. Where the face that closes is flat and what closes it
