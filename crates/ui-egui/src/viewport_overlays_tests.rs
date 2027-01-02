@@ -280,6 +280,28 @@ fn section_dialog_keeps_the_other_planes_of_a_saved_section() {
     }
 }
 
+/// While one plane of a saved section of two is edited, the view shows the cut as Save leaves it.
+#[test]
+fn the_dialog_previews_one_plane_of_a_saved_section_of_two() {
+    for shown in [true, false] {
+        let (mut h, _) = saved_pair();
+        let saved = h.app.session.doc.saved_sections[0].planes[0].clone();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        if let Some(crate::dialogs::Kind::Section { flip, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *flip = !*flip;
+        }
+        let planes = crate::viewport::section_preview(&h.app, h.app.dialog.as_ref().unwrap());
+        assert!(
+            planes.iter().any(|c| (c.origin - saved.origin).len() < 1e-9 && (c.normal + saved.normal).len() < 1e-9),
+            "shown {shown}: the plane turned round: {planes:?}"
+        );
+    }
+}
+
 /// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
 #[test]
 fn section_details_keep_a_saved_section_on_the_plane_it_follows() {

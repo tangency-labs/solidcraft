@@ -504,6 +504,8 @@ pub struct ViewportState {
     physical_scale: f32,
     pub(crate) display: std::sync::Mutex<crate::sketch_display::DisplayCache>,
     failed_sketches: std::sync::Mutex<FailedSketches>,
+    /// The loose points of the finished sketches shown ([`standalone_sketch_points`]).
+    loose_points: std::sync::Mutex<LoosePoints>,
     pub(crate) hl_slot: SceneSlot,
     pub(crate) hl_key: u64,
     /// The model blocks the highlight drew whole bodies from, by key ([`lit_blocks`]): one of them
@@ -5671,6 +5673,11 @@ fn body_scene(
                 let mut look_of: Vec<u32> = Vec::new();
                 let mut looks: Vec<(crate::gpu::PaletteIndex, crate::gpu::InstanceLook)> = Vec::new();
                 let mut look_keys: Vec<([u8; 4], crate::gpu::TriClass, crate::gpu::Material)> = Vec::new();
+                // Only a face with a palette entry of its own has its cone there: an instance's faces
+                // share one, as all do once the palette is full, and their outlines are guessed.
+                let shared = instances.candidates.contains_key(&b.name) || !slots.own_faces();
+                let cones: std::collections::HashMap<u32, solidcraft_viewport::Cone> =
+                    if shared { Default::default() } else { solidcraft_engine::view::face_cones(&b.body).into_iter().collect() };
                 for f in 0..faces {
                     let look = face_looks.get(&f);
                     let color = look.map_or(base, look_color);
@@ -5693,6 +5700,8 @@ fn body_scene(
                         material.turn = turn.map(|t| [t.at.to_f32(), t.along.to_f32()]);
                         material.sphere = turn.is_some_and(|t| t.sphere);
                     }
+                    let cone = u32::try_from(f).ok().and_then(|f| cones.get(&f));
+                    material.cone = cone.map(|c| (c.along.to_f32(), c.half_angle as f32));
                     arena.set_material(slot, material);
                     face_colors.push(slot);
                     face_classes.push(class);
@@ -6007,6 +6016,7 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
+        cone: None,
     })
 }
 
@@ -9306,9 +9316,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // enabled face lies along the ray, and is picked as any face when none does.
     let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
-    // The corners of the mesh body's triangle in `bestf`, for an input that snaps to them.
+    // The corners of the mesh body's triangle in `bestf` and in `bestd`, for an input that snaps to them.
     let snap_corners = snapping_mesh_corners(app);
-    let mut corners: Option<(f64, [Vec3; 3])> = None;
+    let (mut corners, mut disabled_corners): (Option<[Vec3; 3]>, Option<[Vec3; 3]>) = (None, None);
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
@@ -9336,7 +9346,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             None => None,
         };
         let wanted = |face: usize| end_faces.is_none_or(|faces| faces.contains(&face));
-        let best = if app.session.body_disabled(&b.name) { &mut bestd } else { &mut bestf };
+        let (best, best_corners) = if app.session.body_disabled(&b.name) { (&mut bestd, &mut disabled_corners) } else { (&mut bestf, &mut corners) };
         // Bodies whose box the ray misses (or enters behind the best hit so far) are skipped.
         if let Some(bb) = body_box(i, b) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
@@ -9361,6 +9371,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         let hit = Hit::Face { body: b.name.clone(), index: crossing.face, point };
                         if best.as_ref().is_none_or(|(depth, _)| t < *depth) {
                             *best = Some((t, hit.clone()));
+                            *best_corners = None;
                         }
                         faces.offer(t, hit);
                     }
@@ -9387,7 +9398,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 *best = Some((t, hit.clone()));
                 if snap_corners {
                     let triangle = if b.body.is_mesh() { m.triangle_indices().get(ti).and_then(|c| m.tri(c)) } else { None };
-                    corners = triangle.map(|c| (t, c.map(|p| solidcraft_engine::doc::apply_point(&place, p))));
+                    *best_corners = triangle.map(|c| c.map(|p| solidcraft_engine::doc::apply_point(&place, p)));
                 }
             }
             if all {
@@ -9400,6 +9411,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A disabled placement's face is picked only when no enabled face lies along the ray.
     if bestf.is_none() {
         bestf = bestd;
+        corners = disabled_corners;
     }
     if crate::render_workspace::active(app) {
         return Some(if all { faces.sorted().into_iter().map(|(_, hit)| hit).collect() } else { bestf.into_iter().map(|(_, hit)| hit).collect() });
@@ -9545,15 +9557,53 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
+    // Whether a point is in view, looked at along its own ray: beside a step or on a steep face, the
+    // depth under the cursor says nothing of what lies over the point.
+    let in_view = |at: Vec3| -> Option<bool> {
+        let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+        let (o, d) = proj.ray(on_screen);
+        let depth = o.dist(at);
+        // Nearer than where the ray starts: nothing is in front of it.
+        if (o + d * depth).dist(at) > depth {
+            return Some(true);
+        }
+        let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
+        if let Some((t, _)) = cap {
+            // The cut of a disabled body hides no more than its faces do.
+            let mut passed = app.preview.effective_replaced().to_vec();
+            passed.extend(st.bodies.iter().filter(|b| app.session.body_disabled(&b.name)).map(|b| b.name.clone()));
+            if crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, &passed, &None).is_some() {
+                return Some(false);
+            }
+        }
+        for (i, b) in st.bodies.iter().enumerate() {
+            if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) || app.session.body_disabled(&b.name) {
+                continue;
+            }
+            // What counts as lying on a face is its body's own mesh error, as for its edges.
+            let bb = body_box(i, b);
+            let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
+            if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
+                continue;
+            }
+            let (m, place) = placed(b);
+            let index = app.viewport.pick_index.of(&m);
+            if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+                return None;
+            }
+            if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
     // The corners of the mesh triangle under the cursor. A smooth mesh has corners on no outline.
-    if let (Some((depth, corners)), Some((t, Hit::Face { body, .. }))) = (corners, &bestf)
-        && depth == *t
-    {
+    if let (Some(corners), Some((_, Hit::Face { body, .. }))) = (corners, &bestf) {
         for corner in corners {
             let Some(at) = proj.to_screen(corner) else { continue };
             let dd = apart(cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32);
             let key = corner_nearness(dd, along_ray(corner));
-            if dd < 7.0 && visible(corner, slack) && bestv.wants(key) {
+            if dd < 7.0 && bestv.wants(key) && (if through || wireframe { kept(corner) } else { in_view(corner)? }) {
                 bestv.offer(key, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
@@ -9652,44 +9702,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let selecting = app.tool.is_none() && app.dialog.is_none();
     // A dialog taking points still takes one a face hides, but not while another in view is as
     // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
-    // Each point is looked at along its own ray: beside a step, the face under the cursor is not
-    // the one the point lies on.
     if near_points.len() > 1 && !wireframe {
-        let in_view = |at: Vec3| -> Option<bool> {
-            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
-            let (o, d) = proj.ray(on_screen);
-            let depth = o.dist(at);
-            // Nearer than where the ray starts: nothing is in front of it.
-            if (o + d * depth).dist(at) > depth {
-                return Some(true);
-            }
-            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
-            if let Some((t, _)) = cap
-                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
-            {
-                return Some(false);
-            }
-            for (i, b) in st.bodies.iter().enumerate() {
-                if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
-                    continue;
-                }
-                // What counts as lying on a face is its body's own mesh error, as for its edges.
-                let bb = body_box(i, b);
-                let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
-                if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
-                    continue;
-                }
-                let (m, place) = placed(b);
-                let index = app.viewport.pick_index.of(&m);
-                if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
-                    return None;
-                }
-                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
-                    return Some(false);
-                }
-            }
-            Some(true)
-        };
         let picked =
             hits.iter().enumerate().find_map(|(i, h)| near_points.iter().find(|(_, near, _)| same_target(near, h)).map(|(_, _, at)| (i, *at)));
         if let Some((slot, at)) = picked
@@ -9997,6 +10010,8 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     // own command, with `save`, on the real session.
     if let Some(p) = p.as_object_mut() {
         p.remove("save");
+        // It names a plane of that saved section, and is refused without it.
+        p.remove("save_plane");
     }
     let on_show = app.session.section_state();
     // Every reader of a frame, and every frame until something it depends on changes, takes the
@@ -10472,7 +10487,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
 }
 
 /// `items` grouped by `key`, each group in the order of `items`.
-fn group_by_key<'a, T>(items: &'a [T], key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
+fn group_by_key<'a, T: 'a>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str) -> std::collections::HashMap<&'a str, Vec<&'a T>> {
     let mut groups: std::collections::HashMap<&str, Vec<&T>> = std::collections::HashMap::new();
     for item in items {
         groups.entry(key(item)).or_default().push(item);
@@ -18928,9 +18943,22 @@ fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_poin
     painter.galley(label.min, galley, color);
 }
 
+/// The loose points of each finished sketch shown, by its feature, with the solved sketch they were
+/// read from. That sketch is held weakly: it is freed with its design, and any change to it makes
+/// another allocation, so points are never taken for a sketch they were not read from.
+type LoosePoints = std::collections::HashMap<u64, (std::sync::Weak<solidcraft_engine::doc::SolvedSketch>, Vec<Vec3>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread worked out which points a finished sketch draws (tests).
+    static FINISHED_POINTS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Which of a sketch's points it draws once finished, one flag a point: those no curve uses, but
 /// not its origin or what it hides.
 fn finished_points_drawn(sk: &solidcraft_engine::sketch::Sketch) -> Vec<bool> {
+    #[cfg(test)]
+    FINISHED_POINTS_WALKS.with(|walks| walks.set(walks.get() + 1));
     let used: std::collections::HashSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
     let drawn = |i: usize, p| i != 0 && !sk.view.hide_points && !used.contains(&i) && visible.takes(p);
@@ -18951,6 +18979,9 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
     let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| crate::dialogs_move::placement_input(input.accept)));
+    // Only the sketches shown now are kept for the next frame.
+    let mut last = app.viewport.loose_points.lock().map(|mut kept| std::mem::take(&mut *kept)).unwrap_or_default();
+    let mut kept = LoosePoints::new();
     let mut out = Vec::new();
     for ss in &st.sketches {
         let sid = ss.feature;
@@ -18988,8 +19019,16 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                     .filter_map(|wire| wire.pts.first().copied()),
             );
         }
-        points.extend(sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)));
+        let loose = match last.remove(&sid) {
+            Some((of, loose)) if std::ptr::eq(of.as_ptr(), std::sync::Arc::as_ptr(ss)) => loose,
+            _ => sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)).collect(),
+        };
+        points.extend_from_slice(&loose);
+        kept.insert(sid, (std::sync::Arc::downgrade(ss), loose));
         out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
+    }
+    if let Ok(mut slot) = app.viewport.loose_points.lock() {
+        *slot = kept;
     }
     out
 }
@@ -35038,6 +35077,63 @@ mod standalone_point_tests {
         assert!(points[0].dist(Vec3::new(5.0, 4.0, 0.0)) < 1e-9, "{points:?}");
         app.session.visibility.hidden_folders.push("c0/sketches".into());
         assert!(standalone_points(&app).is_empty(), "sketches hidden");
+    }
+
+    /// #45913: a finished sketch is walked for its loose points once, not in every frame, and again
+    /// only when it changes.
+    #[test]
+    fn a_finished_sketch_is_walked_once_for_its_loose_points() {
+        /// The loose points `app` draws, and how many sketches it walked for them.
+        fn drawn(app: &SolveApp) -> (Vec<[f64; 2]>, usize) {
+            let before = FINISHED_POINTS_WALKS.with(std::cell::Cell::get);
+            let points = standalone_points(app).into_iter().map(|p| [p.x, p.y]).collect();
+            (points, FINISHED_POINTS_WALKS.with(std::cell::Cell::get) - before)
+        }
+        let design = |at: [f64; 2]| {
+            let mut s = solidcraft_engine_app::session();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "Drawing"})).unwrap();
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+            s.execute("sketch.point", &json!({"point": at})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s
+        };
+        let mut app = SolveApp::new(design([5.0, 4.0]), crate::Services::default());
+        let sketch = app.session.model.state().sketches[0].feature;
+        assert_eq!(drawn(&app), (vec![[5.0, 4.0]], 1));
+        for _ in 0..3 {
+            assert_eq!(drawn(&app), (vec![[5.0, 4.0]], 0), "nothing changed");
+        }
+
+        app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        app.run("sketch.point", json!({"point": [7, 6]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        assert_eq!(drawn(&app).0, [[5.0, 4.0], [7.0, 6.0]], "a point drawn in the sketch");
+        assert_eq!(drawn(&app).1, 0);
+        let points = |app: &SolveApp| app.session.model.state().sketch(sketch).unwrap().sketch.points.len();
+        let with_both = points(&app);
+        while points(&app) == with_both {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        if app.session.active_sketch.is_some() {
+            app.run("sketch.finish", json!({})).unwrap();
+        }
+        assert_eq!(drawn(&app).0, [[5.0, 4.0]], "undone");
+
+        app.run("sketch.options", json!({"sketch": sketch, "show_points": false})).unwrap();
+        assert!(drawn(&app).0.is_empty(), "the sketch hides its points");
+        app.run("sketch.options", json!({"sketch": sketch, "show_points": true})).unwrap();
+        assert_eq!(drawn(&app).0, [[5.0, 4.0]], "shown again");
+
+        app.session.visibility.hidden_sketches.push(sketch);
+        assert!(drawn(&app).0.is_empty(), "the sketch is hidden");
+        assert!(app.viewport.loose_points.lock().unwrap().is_empty(), "nothing is kept for a hidden sketch");
+        app.session.visibility.hidden_sketches.clear();
+        assert_eq!(drawn(&app).0, [[5.0, 4.0]]);
+
+        // Another design whose sketch has the same feature id.
+        app.session = design([1.0, 2.0]);
+        assert_eq!(app.session.model.state().sketches[0].feature, sketch);
+        assert_eq!(drawn(&app), (vec![[1.0, 2.0]], 1), "the other design's own point");
     }
 
     /// #15796: Intersect's points stay drawn after Finish Sketch, as they stay pickable.

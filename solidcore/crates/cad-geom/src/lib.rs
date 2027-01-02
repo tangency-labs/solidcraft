@@ -56,6 +56,9 @@ pub mod channel_cut;
 pub mod channel_walls;
 pub mod chord_step;
 pub mod circle_points;
+pub mod cleat_layout;
+#[cfg(test)]
+mod cleat_layout_tests;
 pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;
@@ -198,6 +201,7 @@ pub mod shadow_strips;
 pub mod shared_spread;
 pub mod sheet_corner;
 pub mod sheet_crossing;
+pub mod sheet_gain;
 pub mod sheet_round;
 pub mod sheet_section;
 pub mod sheet_side;

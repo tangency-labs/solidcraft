@@ -1,1 +1,0 @@
-| assets/locales/pending/surface-loft-handles-reason.json | SolidCraft contributors | Original message and translations for the reason the Surface Loft dialog shows no connector dots | MIT OR Apache-2.0 |

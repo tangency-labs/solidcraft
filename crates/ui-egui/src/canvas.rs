@@ -2428,6 +2428,17 @@ fn value_box_noted(
     value_box_full(ui, ids, label, value, (at, egui::Align2::LEFT_TOP), (select_all, false), (hint, note), place);
 }
 
+fn typed_box_id() -> egui::Id {
+    egui::Id::unique("sc_canvas_typed_box")
+}
+
+/// The label of the value box in the view that has the keyboard, untranslated. The form's row for the
+/// same value mostly has it too (`dialogs::row_of_box`).
+pub(crate) fn typed_box(ctx: &egui::Context) -> Option<String> {
+    let (id, label) = ctx.data(|d| d.get_temp::<(egui::Id, String)>(typed_box_id()))?;
+    ctx.memory(|m| m.has_focus(id)).then_some(label)
+}
+
 fn box_dropped_id() -> egui::Id {
     egui::Id::unique("sc_canvas_box_dropped")
 }
@@ -2734,6 +2745,9 @@ fn value_box_full(
                     let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                     st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
                     st.store(ui.ctx(), id);
+                }
+                if ui.memory(|m| m.has_focus(id)) {
+                    ui.data_mut(|d| d.insert_temp(typed_box_id(), (id, label.to_owned())));
                 }
                 if let Some(note) = note {
                     ui.label(egui::RichText::new(note).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption));
@@ -4973,7 +4987,7 @@ fn draw_revolve(
     } else if let Kind::Revolve { angle, .. } = &mut d.kind {
         let dragging = *angle != angle_before;
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
-        value_box(ui, solidcraft_ui_text::tr_label("Angle"), angle, box_at, focus || dragging, place);
+        value_box(ui, "Angle", angle, box_at, focus || dragging, place);
     }
 }
 
@@ -5591,7 +5605,10 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     };
     let st = crate::open_meshing::session_world(&app.session);
     let mut out = Vec::new();
-    for item in d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default() {
+    // Thicken's surfaces, and the faces of solids beside them.
+    let faces =
+        d.inputs.iter().skip(1).filter(|i| matches!(d.kind, Kind::Surface(Surf::Thicken { .. })) && i.label == crate::dialogs_surface::THICKEN_FACES);
+    for item in d.inputs.first().into_iter().chain(faces).flat_map(|i| i.items.iter()) {
         let (name, picks) = match item {
             Sel::Face { body, index, point } => (body, vec![(*index, *point)]),
             Sel::Body { name } => (name, st.body(name).map(|b| face_spots(&b.body)).unwrap_or_default()),

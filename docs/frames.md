@@ -663,6 +663,36 @@ Every built-in profile is SolidCraft's own parametric definition, built in code
 published table; for other stock you give the dimensions of what you buy. Any other section, a
 vendor's aluminium extrusion for example, comes from a sketch: draw it or insert the vendor's DXF.
 
+## Material
+
+`frame.member` and `frame.end_plate` take a `material`, by the name `material.list` gives it, or an
+`entry`, a library material's id, which is copied into the design with a receipt in the same undo
+step. The feature keeps it, so a piece the frame gains later (a cut, a longer line, another end) has
+it too.
+
+```json
+{"command": "frame.member", "params": {"sketch": 1, "profile": {"size": "SHS 100x100x5"}, "material": "Steel"}}
+```
+
+A body's material is the first of these that is there:
+
+1. its own (`material.assign`), `Default` included on a body of a frame or a connector;
+2. for a copy, the material of the body it was copied from;
+3. the one its Frame Member or Endplate Connector gives. A connector's `"member"` gives each plate
+   its own member's material;
+4. the default.
+
+- Left out, a Frame Member's material is not set and its bodies weigh as the default. A new Endplate
+  Connector's is `"member"`.
+- `null` is not set. An edit (`timeline.redefine`) that leaves `material` and `entry` out keeps the
+  feature's; one that gives `null` clears it.
+- A material called `member` is given as `{"named": "member"}`, which works for any name.
+- `material.assign` with `follow: true` takes a body's own material away, so that it has its frame's,
+  connector's or source body's again. It is refused for a body that comes from none.
+- `material.delete` counts the features that use a material; with `replace` they get the new one.
+- A connector saved before this has no material and stays that way: its plates weigh what they did.
+  Give it `"material": "member"` to have them follow their members.
+
 ## End caps
 
 **End Cap** (WELDMENTS › CREATE, `frame.end_cap`) closes open ends of members with plates, one

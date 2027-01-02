@@ -7180,6 +7180,7 @@ dependencies = [
  "dhat",
  "getrandom 0.2.17",
  "log",
+ "ref-cast",
  "serde",
  "serde_json",
  "sha1 0.10.7",
