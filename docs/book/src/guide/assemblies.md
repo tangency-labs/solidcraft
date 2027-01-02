@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -139,6 +141,8 @@ of another part that it faces and overlaps lands flush on it: both faces light u
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
 
+To choose between Move/Copy, Align and a joint, see [Move/Copy, Align or a joint?](features.md#movecopy-align-or-a-joint).
+
 **Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
 From: pick a flat face on the part to move, then a flat face on another part, and the part holding
 the first face is the one that moves. It turns and moves so the first face lies flush on the
@@ -207,7 +211,9 @@ into a design of its own: its sketches, features, bodies, subcomponents and the 
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
-of its own bodies. Components whose own history builds the same bodies are offered to
+of its own bodies. The new file has its annotations, notes and named selections too, and its
+subcomponents' go there with them. What a subcomponent's annotation plane has on another part stays, on a
+plane of the design's own. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
@@ -384,7 +390,19 @@ Combine takes both bodies, a screw sits in its tapped hole, or the pair was decl
 
 **Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
 design can keep what you decided about each clash, so the next check only has to show what is
-different. There is no window for this yet; it works from commands, scripts and agents.
+different. In the Interference window, select a pair in the list, give a short reason and choose:
+
+- **Accept**: the two are meant to meet, such as a press fit. This needs a reason.
+- **To fix**: this one has to change.
+- **Open**: not settled yet.
+
+**Save check** saves what the check of the whole design found, for later checks to compare with.
+From the first decision or saved check on, the list is grouped by what became of each pair, and
+accepted pairs are folded away. A changed pair says what changed and what was decided before, such as
+*Moved by 5.00 mm · Accepted: press fit*. **Unmark** takes an accepted pair's decision out again.
+Every decision and every saved check is one undo step.
+
+The same works from commands, scripts and agents:
 
 ```json
 {"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
@@ -392,11 +410,12 @@ different. There is no window for this yet; it works from commands, scripts and 
 {"command": "inspect.clearance", "params": {"review": true}}
 ```
 
-`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
-same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
-or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
-occurrence they are in. `save_check` checks the whole design and saves what it finds. With
-`review: true` the check says of each pair what became of it since:
+`set` decides on a pair: `accepted`, `to_fix` or `open`. Contacts marked as intended before are
+accepted ones. Each side is a body or an occurrence, which means every body in it; a decision for
+the two bodies counts over one for an occurrence they are in. `save_check` checks the whole design
+and saves what it finds, with the settings it ran with. `inspect.clearance` with `review: true` then
+says of each pair what became of it since. Settings you leave out, or give as `null`, are the saved
+check's, so that both look for the same; only `skip_within: null` means that no pair is skipped.
 
 | State | Meaning |
 |---|---|
@@ -536,9 +555,11 @@ outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
-`floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves. A joint on a part that isn't placed now, because the active
-configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
+`floating`. `inspect.sweep_clearance`, `joint.sweep` and `joint.find_limits` refuse such a joint with
+the same reason, as they would only measure parts that stand still. Ground a part of the chain, or
+join it to a grounded part (a rigid as-built joint keeps it where it is), and it moves. A joint on a
+part that isn't placed now, because the active configuration suppresses the part, is listed with
+`inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
 hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
@@ -665,7 +686,9 @@ contact sets don't stop it, and parts are tested at the samples only: a part tha
 through another between two samples is missed. By default it takes one sample per step, at most 1000 (`samples` sets another count); when that is fewer than
 the study's steps + 1, the reply's `note` says how many poses it was to check. Parts are told apart by occurrence, as contact
 sets tell them apart: an occurrence inside a sub-assembly placed twice is one part, so its two
-copies are not checked against each other. A check takes at most 256 bodies; on a large design,
+copies are not checked against each other. A check takes at most 32,640 pairs of bodies whose boxes
+meet where the parts stand (as many as 256 bodies all close together make), and 2048 bodies: parts
+far from each other cost next to nothing. Past that,
 list the `occurrences` to check (an arm, with `against` the parts it must miss). When the work
 runs out it says `truncated` and the step it `checked_to`, and it is not `clear`, even when nothing
 collided in the steps it checked. A mechanism with detailed parts, such as a gear train, can need
@@ -678,11 +701,10 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
-at each position. If the solid search runs out of work, it uses the distance between the pair's
-contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
-and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
-including both bodies' tessellation tolerances when their triangles were used. Pairs
+(0.01 mm by default) across it. The sweep measures gaps on the solids
+(`gap_method` is `"brep"`). A pair whose gap takes too long to settle to the last digit is
+measured to about a thousandth of its bodies' size for the rest of the sweep. `gap_tolerance_mm`
+gives the largest gap error allowance. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
@@ -845,7 +867,9 @@ parameter names to expressions (`component.insert_design {path, configuration, p
 **Update Links** builds the part with them, so `component.set_link_parameters {component,
 parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
 configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
-value outside it, naming the rule). The part's own file is never changed. Ordering-code
+value outside it, naming the rule). If the part's file changed since the assembly last read it,
+new values are refused until **Update Links** has taken those changes, so they never come in
+unnoticed. The part's own file is never changed. Ordering-code
 generators (`generator.insert`) use exactly this.
 
 To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
@@ -932,7 +956,7 @@ with its components.
   moves the whole occurrence. You cannot join two components of one rigid occurrence.
 - A **flexible** occurrence (**Make Flexible**, `component.link_mode {component, occurrence,
   flexible: true}`) has the joints of the linked design as joints of this design. **Drive
-  Joints** and motion studies then move its components. Each flexible occurrence has its own
+  Joints**, **Animate Joint** and motion studies then move its components. Each flexible occurrence has its own
   pose. For example, two occurrences of one gas strut can have different lengths. **Make
   Rigid** removes the joints and shows the saved pose again. It does not need the file of the
   linked design.
@@ -1076,7 +1100,21 @@ Right-click a component in the Browser and choose **Component → Properties**, 
 Properties** for the selected placement or the active component, to inspect material-aware
 mass, volume, surface area, centre of mass, first moments, moment of inertia and world bounds.
 While the window is open, the view marks the centre of mass with the three principal axes
-standing out of it. Descendants and
+standing out of it.
+
+Under **Moment of inertia**, **About** starts at **Center of mass**. Choose **Edge, axis or point** and
+click in the view to take the moment about something else, such as the shaft a part turns on:
+
+- a straight or circular edge, a round face, a construction or origin axis or a sketch line gives
+  the moment about that line and the **radius of gyration**;
+- a vertex, a construction point or an origin gives the whole tensor about that point, in world axes.
+
+The view marks the line or point. The part does not move and nothing goes on the Timeline. The
+pick follows the placement it was made on; when an edit takes the picked geometry away, the row
+says so and shows no value until you pick again. The ✕ goes back to the centre of mass, and so
+does opening the window again.
+
+Descendants and
 repeated instances contribute to assembly totals; pending moves are included. A component
 uses its first placement; `occurrence.properties` selects a specific instance. Root Properties
 measures the complete assembly. A placement that counts as a reference (a bill of materials
@@ -1206,7 +1244,9 @@ are rows of their own, so it weighs its own bodies, except a folded part (its ro
 one (all it holds) and an inseparable one (all but its purchased parts). A reference placement adds
 nothing. Every part is measured for it, once per definition, so it takes longer. It is `null` when nothing
 in the part has a body, a body can't be measured, or the definitions sharing the row's part number weigh
-differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). `path` writes them to a `.csv` file
+differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). A body
+without a usable physical material and without a mass of its own (`body.mass`) is weighed at the default density.
+`warnings` says so and names the first three such bodies; a new drawing prints no mass for them. A `material` typed in as a part property is text and gives no density. `path` writes them to a `.csv` file
 (the columns item, part_number, description, revision, count, definition, material, quantity and finish (a column added later goes last, so the others keep their places), every field
 quoted, and a field that a spreadsheet would run as a formula written with a `'` before it so the
 spreadsheet shows it as text; children follow their row) or a `.json` file. A formula field is one that
@@ -1296,7 +1336,7 @@ hole with its threads modelled — are not found.
 ## Finding things in the browser
 
 The magnifier in the Browser panel's header (or Ctrl+F with the pointer over the browser, unless you gave Ctrl+F to a command) opens a
-search box in the header, in place of the panel's title. The box holds the magnifier, the field, a filter and **×**. It finds components, bodies, sketches, joints, and construction planes, axes and points by name. It finds the text anywhere in a name,
+search box in the header, in place of the panel's title. The box holds the magnifier, the field, a filter and **×**. It finds components, bodies, sketches, joints, and construction planes, axes and points by name, and welds and their symbols by number, label or type. It finds the text anywhere in a name,
 ignoring case. With `*` (any text) or `?` (any one character) in it, the whole name must match:
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.

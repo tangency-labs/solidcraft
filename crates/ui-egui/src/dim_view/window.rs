@@ -439,7 +439,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(|i| crate::value_step::key_tenths(i, fine)) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                // The dimension window also steps independently of the general stepping switch.
+                // The dimension window also steps while the wheel setting is off.
                 let wheel_over = if crate::value_step::focused_only(ctx) {
                     crate::value_step::note_wheel_target(ctx, r.id, r.rect);
                     r.has_focus() && r.hovered()
@@ -484,6 +484,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     Some(true)
                 } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
+                } else if crate::ui_kit::typed_left(ui.ctx()) {
+                    // A save takes what was typed, as a click outside does.
+                    if e.live.is_none() && (e.owned || !e.params.is_empty()) {
+                        Some(true)
+                    } else {
+                        r.request_focus();
+                        None
+                    }
                 } else if e.fresh > 0
                     || on_window
                     || grabbed

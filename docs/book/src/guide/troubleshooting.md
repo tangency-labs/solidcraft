@@ -72,7 +72,7 @@ so the kept result is tested again.
 - **Open the previous save.** Every save keeps the version it replaced next to it as
   `<file>.bak` (see [Files](files.md)). Copy it to a new name ending in `.sc`, for
   example `bracket-previous.sc`, and open that. Work saved after the previous save is
-  not in it.
+  not in it. A save over an empty or cut-short `.sc` leaves a good `<file>.bak` as it is.
 - **Check the crash reports.** If SolidCraft crashed while the design was open, the newest report
   in the `crashes` folder (see the table below) usually holds a `design.sc` with the
   design as it was. `solidcraft-cli crashes` lists the reports.
@@ -97,7 +97,8 @@ a design with hundreds of bodies.
   the bodies that lacked it as rebuilt and tells you; Undo shows them as they were saved.
   A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
   says so. To see it as it was saved, open the file again before you save over it. Later edits
-  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  of earlier features don't change a kept body, and SolidCraft says so, also when you delete or
+  suppress a step it couldn't rebuild, and each time you open the design again. To see them, click
   **Use Rebuilt Body** in the message,
   or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.

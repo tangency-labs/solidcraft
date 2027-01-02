@@ -12,9 +12,7 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::EntityRef;
 use solidcore_record::brep as rec;
 
-use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
-};
+use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
 use crate::body::attribute_copies;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -202,6 +200,39 @@ fn void_tool(v: &rec::Brep) -> Result<Option<(Body, crate::Order)>> {
     }
 }
 
+/// Fills the voids of `body` whose walls are the faces `walls`, one list for each void: the walls
+/// are left out, and the space they bounded is part of the material round it. Every other face,
+/// edge and vertex stays as it is. `false`, `body` changed in part, where a wall doesn't have
+/// material on one side and empty space on the other.
+///
+/// Joining each void's own solid to the body gives the same, but every wall of it lies on a wall of
+/// the body, and on a free-form one the search for where two such faces meet took minutes
+/// (tangency-labs/solidcraft#4126).
+///
+/// # Errors
+/// The kernel's, from deleting a face.
+fn fill_voids(body: &Body, walls: &[Vec<solidcore::topology::FaceId>]) -> Result<bool> {
+    with_body("blend_past_voids", body, |k, b| {
+        for wall in walls {
+            let Some(&first) = wall.first() else {
+                return Ok(Ok(false));
+            };
+            let sides = solidcore::topology::face::p2::face_side_regions(b, first)?;
+            let mut material = Vec::new();
+            for r in sides.into_iter().flatten() {
+                if b.region(r)?.is_void() == 0 {
+                    material.push(r);
+                }
+            }
+            let [around] = material.as_slice() else {
+                return Ok(Ok(false));
+            };
+            crate::boolean::touching::without(k, b, wall, Some(*around))?;
+        }
+        Ok(Ok::<_, Error>(true))
+    })?
+}
+
 /// The attributes that the entities void `v` was read from carry in `part` (its record order
 /// `from`), each with the entity of the void's solid (its record order `to`) that stands for it.
 ///
@@ -267,7 +298,7 @@ pub fn with_voids_kept<T>(f: impl FnOnce() -> T) -> T {
 ///
 /// # Errors
 /// A cancellation, the session running out of fuel, or [`Error::ChangedMeanwhile`], from any
-/// step (the copies, the void solids' import, the booleans, the blend, the checks), passed up
+/// step (the copies, the void solids' import, the cuts, the blend, the checks), passed up
 /// as they are; [`Error::ChangedMeanwhile`] also where `body` changed while this was built.
 pub(super) fn blend_past_voids(
     body: &Body,
@@ -312,17 +343,26 @@ pub(super) fn blend_past_voids(
     let Some((mids, expect)) = found else {
         return Ok(None);
     };
-    // the part filled: each void's solid joined to it
-    let mut filled = snapshot.copy()?;
+    // the part filled: the walls of its voids left out
+    let (filled, order_in_filled) = snapshot.copy_with_order(&order_in_part)?;
+    let Some(walls) = voids
+        .iter()
+        .map(|v| {
+            let face = |&i| order_in_filled.faces.get(i).copied();
+            v.faces.iter().map(face).collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if !fill_voids(&filled, &walls)? {
+        return Ok(None);
+    }
     let mut tools = Vec::with_capacity(voids.len());
     for v in &voids {
         let Some((solid, order_in_void)) = void_tool(&v.record)? else {
             return Ok(None);
         };
-        let Some(joined) = crate::boolean::boolean(filled, solid.copy()?, BooleanOp::Union)? else {
-            return Ok(None);
-        };
-        filled = joined;
         // the walls the cut gives back are the part's own: they carry what the part's did
         let kept = void_attributes(&snapshot, &order_in_part, v, &order_in_void)?;
         with_body("blend_past_voids", &solid, |_, s| {
@@ -374,7 +414,6 @@ pub(super) fn blend_past_voids(
         Corners::Filled,
         inner,
         InTurn::Yes,
-        SplitEnds::No,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

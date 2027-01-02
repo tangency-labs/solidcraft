@@ -28,6 +28,11 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// A viewport Shift-click, consumed by the dialog's Apply path.
+    pub(super) next: Option<Sel>,
+    /// Shift is held, so the view offers supports for the next cut whichever field is active
+    /// ([`offer_next`]).
+    offers_next: bool,
     /// The plane already turned to the view ([`face_view`]): each is turned once.
     pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
@@ -51,11 +56,17 @@ impl Placement {
     }
 }
 
+/// The Distance as `inspect.section` reads it: a bare number in the design's unit, in a formula too.
+fn depth(s: &Session, offset: &str) -> Option<f64> {
+    let e = crate::length_input::expression(&s.doc, offset, ValueKind::Length);
+    solidcraft_engine::doc::Document::eval_as_features(&s.doc.evaluation_values(), &e, ValueKind::Length).ok()
+}
+
 /// A changed or deleted reference must not silently shift an existing section on Edit.
 pub(super) fn still_matches(s: &Session, d: &Dialog, saved: solidcraft_engine::SectionPlane) -> bool {
     let Kind::Section { offset, flip, slice, .. } = &d.kind else { return false };
     let Ok((cut, _)) = section_cut(s, d) else { return false };
-    let Ok(depth) = crate::length_input::eval(&s.doc, offset, ValueKind::Length) else { return false };
+    let Some(depth) = depth(s, offset) else { return false };
     let normal = if *flip && !*slice { -cut.normal() } else { cut.normal() };
     super::same_cut((cut.offset(-depth).origin, normal), (saved.origin, saved.normal))
 }
@@ -63,6 +74,182 @@ pub(super) fn still_matches(s: &Session, d: &Dialog, saved: solidcraft_engine::S
 pub(super) fn input() -> SelInput {
     SelInput::new("Plane", super::auto::PICKS | selection::SNAP_POINTS | selection::EXTERNAL_POINTS | selection::SKETCH_LINES, false)
         .tip("section.refs_tip")
+}
+
+/// The dialog is on the saved section `name`. Its id is kept too: it stays that section when it is
+/// renamed while the dialog is open.
+pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
+    forget_saved(d);
+    let saved = s.doc.saved_sections.iter().find(|x| x.name == name);
+    d.extra.insert("saved".into(), json!(name));
+    d.extra.insert("saved_id".into(), json!(saved.map_or(0, |x| x.id)));
+    if let Some(saved) = saved.filter(|x| x.id == 0) {
+        d.extra.insert("saved_as".into(), json!(saved.planes));
+        let twins = json!(twins(s, d, name));
+        d.extra.insert("saved_twins".into(), twins);
+    }
+}
+
+/// The names of the saved sections without an id that are as the dialog's own was when it opened, without
+/// the one named `but`.
+fn twins<'a>(s: &'a Session, d: &Dialog, but: &str) -> Vec<&'a str> {
+    let same = |x: &&solidcraft_engine::doc::SavedSection| x.id == 0 && x.name != but && d.extra.get("saved_as") == Some(&json!(x.planes));
+    s.doc.saved_sections.iter().filter(same).map(|x| x.name.as_str()).collect()
+}
+
+/// Save keeps the section the dialog was opened on, and only as it was opened: with the plane it edits, or
+/// the same box, still in it. Undo, or saving the section again, can have put other planes in its place, and
+/// one of an older design, which has no id, can't be told from another like it that got a new name since.
+/// Save then says so and changes nothing (#46082).
+pub(super) fn still_opened(s: &Session, d: &Dialog) -> Result<(), String> {
+    use serde_json::Value;
+    let Some(saved) = saved_now(s, d) else { return Ok(()) };
+    let boxed = d.extra.get("saved_box").and_then(Value::as_array);
+    let mut kept = ["edited_plane", "saved_plane"].into_iter().filter_map(|key| d.extra.get(key)).chain(boxed.into_iter().flatten());
+    let before: Vec<&str> = d.extra.get("saved_twins").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let known = saved.id != 0 || twins(s, d, &saved.name).iter().all(|name| before.contains(name));
+    if known && boxed.is_none_or(|planes| planes.len() == saved.planes.len()) && kept.all(|plane| plane_now(saved, plane).is_some()) {
+        return Ok(());
+    }
+    Err(tr!("section.saved_changed", name = &saved.name))
+}
+
+/// The saved section the dialog is on was renamed to `name` in its list. One of an older design has no
+/// id to find it by, so the dialog keeps its earlier names too: Undo brings them back.
+pub(crate) fn renamed_without_id(s: &Session, d: &mut Dialog, name: &str) {
+    let mut before = d.extra.remove("saved_before").and_then(|x| x.as_array().cloned()).unwrap_or_default();
+    before.extend(d.extra.get("saved").cloned());
+    let plane = ["saved_plane", "edited_plane", "saved_box"].map(|key| d.extra.remove_entry(key));
+    open_saved(s, d, name);
+    d.extra.extend(plane.into_iter().flatten());
+    d.extra.insert("saved_before".into(), json!(before));
+}
+
+/// The saved section `name` was picked in the dialog's list: Save keeps that one from here on, not the
+/// one the dialog was opened on (#46082).
+pub(super) fn picked_saved(s: &Session, d: &mut Dialog, name: &str) {
+    open_saved(s, d, name);
+}
+
+fn forget_saved(d: &mut Dialog) {
+    for key in ["saved", "saved_id", "saved_as", "saved_twins", "saved_before", "saved_plane", "edited_plane", "saved_box"] {
+        d.extra.remove(key);
+    }
+}
+
+/// The saved section the dialog was opened on, as the design has it now. `None` where it is gone: Save
+/// then makes a new one. Whether it still is what was opened, [`still_opened`] says.
+pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft_engine::doc::SavedSection> {
+    use serde_json::Value;
+    use solidcraft_engine::doc::SavedSection;
+    let name = d.extra.get("saved").and_then(Value::as_str)?;
+    let sections = &s.doc.saved_sections;
+    match d.extra.get("saved_id").and_then(Value::as_u64).filter(|id| *id != 0) {
+        Some(id) => sections.iter().find(|x| x.id == id),
+        // A section of an older design has no id. It goes by its planes and its name: the last one it
+        // had here that the design has now. Another section can have got that name since.
+        None => {
+            let before = d.extra.get("saved_before").and_then(Value::as_array).into_iter().flatten().rev().filter_map(Value::as_str);
+            let same = |x: &&SavedSection| x.id == 0 && d.extra.get("saved_as") == Some(&json!(x.planes));
+            std::iter::once(name).chain(before).find_map(|name| sections.iter().filter(same).find(|x| x.name == name))
+        }
+    }
+}
+
+/// The number that `kept`, a plane of the saved section as the dialog was opened on it, has in the section
+/// now. Saving the section again gives its planes new numbers and Undo the old ones, so it is known by what
+/// it cuts, or by what it follows, which a changed design moves, to a rounding: the Section card works a
+/// plane out again when only its hatch changes. `None` where the section has it no more.
+fn plane_now(saved: &solidcraft_engine::doc::SavedSection, kept: &serde_json::Value) -> Option<u64> {
+    use solidcraft_engine::doc::SavedSectionPlane;
+    let kept: SavedSectionPlane = serde_json::from_value(kept.clone()).ok()?;
+    let same_cut = cad_geom::plane_geom::same_half_space;
+    let same = |p: &&SavedSectionPlane| {
+        p.slice == kept.slice
+            && match (&p.attachment, &kept.attachment) {
+                (None, None) => same_cut((p.origin, p.normal), (kept.origin, kept.normal)),
+                (Some(a), Some(b)) => {
+                    let local = |a: &solidcraft_engine::doc::saved_sections::SectionAttachment| (a.local.origin, a.local.normal());
+                    a.support == b.support && a.offset == b.offset && a.flip == b.flip && same_cut(local(a), local(b))
+                }
+                _ => false,
+            }
+    };
+    let planes = || saved.planes.iter().filter(same);
+    planes().find(|p| p.id == kept.id).or_else(|| planes().next()).map(|p| p.id)
+}
+
+pub(super) fn on_show(s: &Session, id: u64) -> bool {
+    s.section.iter().chain(&s.section_hidden).any(|c| c.id == id)
+}
+
+/// The plane Save moves, of the one the dialog edits: none where that left with its saved section
+/// (#46082). Undo can bring both back, so the dialog keeps them. A plane only taken off show is still
+/// the one meant, and the command says that it isn't there. Taken off show and shown again, it can have
+/// another number: then that one is meant.
+fn edited(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Option<u64> {
+    let s = &app.session;
+    let edit = edit.filter(|id| on_show(s, *id) || !d.extra.contains_key("saved") || saved_now(s, d).is_some())?;
+    let now = d.extra.get("edited_plane").zip(saved_now(s, d)).and_then(|(kept, saved)| {
+        let own = plane_now(saved, kept)?;
+        let shown = s.section.iter().chain(&s.section_hidden).map(|c| c.id);
+        std::iter::once(edit).chain(shown).find(|id| super::saved_plane_of(app, &saved.name, *id) == Some(own))
+    });
+    Some(now.unwrap_or(edit))
+}
+
+/// What Save does with the dialog's plane.
+pub(super) struct Target {
+    /// The plane on show that it moves; none where it adds one.
+    pub replace: Option<u64>,
+    /// The plane of the saved section it is kept in place of, where that section has others.
+    pub over: Option<u64>,
+    /// It becomes a saved section of its own, though the dialog is on one: another cut took the number of
+    /// the plane edited, and the saved section would lose planes (#46082).
+    pub apart: bool,
+}
+
+pub(super) fn target(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Target {
+    let s = &app.session;
+    let replace = edited(app, d, edit);
+    let saved = saved_now(s, d);
+    let over = match replace {
+        Some(id) => saved.and_then(|saved| super::saved_plane_of(app, &saved.name, id)),
+        None => saved.zip(d.extra.get("saved_plane")).and_then(|(saved, kept)| plane_now(saved, kept)),
+    };
+    let kept = d.extra.get("edited_plane").filter(|_| replace.is_some());
+    let other = over.is_none() || saved.zip(kept).is_some_and(|(saved, kept)| over != plane_now(saved, kept));
+    if other && would_drop_planes(s, d, replace) {
+        return Target { replace: None, over: None, apart: true };
+    }
+    Target { replace, over, apart: false }
+}
+
+/// Whether saving the plane `edit` of the section on show (none: a new one), which is none of the saved
+/// section's own, would put it in place of that section's several planes (#46082). A box is saved as a
+/// plane on purpose. A plane that is not on show is left to the command, which says so.
+fn would_drop_planes(s: &Session, d: &Dialog, edit: Option<u64>) -> bool {
+    edit.is_none_or(|id| on_show(s, id))
+        && saved_now(s, d).is_some_and(|saved| saved.planes.len() > 1 && super::section_box::of_saved(&saved.planes).is_none())
+}
+
+/// A saved section was deleted in the dialog's list, and its planes left the section with it. A dialog
+/// that was editing one of them goes on as a new plane, and no longer saves over the section it was
+/// opened on if that is gone or has other planes (#32599).
+pub(crate) fn saved_deleted(app: &SolveApp, d: &mut Dialog) {
+    let s = &app.session;
+    let Kind::Section { edit: now, .. } = &d.kind else { return };
+    let gone = now.is_some() && !edited(app, d, *now).is_some_and(|id| on_show(s, id));
+    let mut lost = false;
+    if let Kind::Section { edit, .. } = &mut d.kind
+        && gone
+    {
+        *edit = None;
+        lost = true;
+    }
+    if !saved_now(s, d).is_some_and(|x| !lost || x.planes.len() == 1) {
+        forget_saved(d);
+    }
 }
 
 /// One pick keeps its name in the Plane field. Only a combination needs a list.
@@ -274,6 +461,107 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
     Ok(items)
 }
 
+fn shift_alone(held: crate::tool_modifiers::Held) -> bool {
+    use crate::tool_modifiers::{Match, ModifierCombo};
+    ModifierCombo::SHIFT.matches(held, Match::Exact)
+}
+
+/// Whether this is a new cut by a plane, complete, that a Shift-click may keep.
+fn can_start_next(s: &Session, d: &Dialog) -> bool {
+    let Kind::Section { placement, add: true, edit: None, .. } = &d.kind else { return false };
+    super::section_box::by_plane(&d.kind)
+        && !placement.waits_for_pick()
+        && placement.replace.is_none()
+        && d.inputs.first().is_some_and(|input| !input.items.is_empty() && !matches!(resolve(s, &input.items, placement), Ok(None)))
+}
+
+/// While Shift is held the view offers the supports a Shift-click starts the next cut from, also
+/// with another field than Plane active: it keeps the current cut, so nothing changes unseen
+/// (#33461, #44065). Called before the view looks what is under the pointer.
+pub(crate) fn offer_next(app: &mut SolveApp, held: crate::tool_modifiers::Held) {
+    let ready = shift_alone(held) && app.applying.is_none() && !crate::view_windows::is_clean(app);
+    let Some(d) = app.dialog.as_mut() else { return };
+    let offers = ready && can_start_next(&app.session, d);
+    if let Kind::Section { placement, .. } = &mut d.kind {
+        placement.offers_next = offers;
+    }
+}
+
+/// Whether the view offers `item` as the support of the next cut ([`offer_next`]).
+pub(super) fn is_next(s: &Session, d: &Dialog, item: &Sel) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.offers_next)
+        && matches!(reference(s, item), Some(Reference::Support(_)))
+        && !sels(d, 0).iter().any(|old| selection::same_item(old, item))
+}
+
+/// Only a new support starts another cut. Points, axes and replacing a row
+/// still build one frame, and an edit never saves on a pick.
+pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modifiers::Held) -> bool {
+    if !shift_alone(held) || app.applying.is_some() {
+        return false;
+    }
+    let clean = crate::view_windows::is_clean(app);
+    let Some(d) = app.dialog.as_mut() else { return false };
+    if !can_start_next(&app.session, d) || !matches!(reference(&app.session, sel), Some(Reference::Support(_))) {
+        return false;
+    }
+    let Kind::Section { placement, .. } = &mut d.kind else { return false };
+    let Some(input) = d.inputs.first() else { return false };
+    // Consume the gesture in Clean View without replacing the support or
+    // leaving a pick for the dialog to apply when it reappears.
+    if !clean && !input.items.iter().any(|old| selection::same_item(old, sel)) {
+        // A refused pick left the previous support intact. Check both cuts afresh.
+        d.error = None;
+        placement.next = Some(sel.clone());
+    }
+    true
+}
+
+/// Apply starts the next cut square to its support, turning about the view's centre.
+pub(super) fn reset_after_apply(d: &mut Dialog) {
+    if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
+        **placement = Default::default();
+        (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+        sync_list(d);
+        for key in ["turn0", "pivot", "pivot_grab"] {
+            d.extra.remove(key);
+        }
+    }
+}
+
+/// Try both cuts before committing either. The engine counts slice walls and
+/// hidden planes and rejects coincident cuts. Restoring a hidden cut is not an add.
+pub(super) fn check_next(app: &SolveApp, d: &Dialog, pick: &Sel) -> Result<(), String> {
+    let s = &app.session;
+    let refused = || tr!("section.apply_refused").to_owned();
+    if s.doc.saved_sections.len() + 2 > solidcraft_engine::doc::saved_sections::MAX_SAVED_SECTIONS {
+        return Err(refused());
+    }
+    let mut next = d.clone();
+    if let Some(input) = next.inputs.first_mut() {
+        input.items.clear();
+    }
+    reset_after_apply(&mut next);
+    next.pick(s, pick.clone());
+    let mut state = s.section_state();
+    for draft in [d, &next] {
+        let mut commands = super::apply_commands(app, draft)?;
+        let [(_, params)] = commands.as_mut_slice() else { return Err(refused()) };
+        // As in the viewport, avoid copying the design just to preview a fixed plane.
+        if let Some(fields) = params.as_object_mut()
+            && !fields.contains_key("follow")
+        {
+            fields.remove("save");
+        }
+        let count = state.planes.len() + state.hidden.len();
+        state = s.section_preview(state, params);
+        if state.planes.len() + state.hidden.len() != count + 1 {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
     let Kind::Section { placement, .. } = &d.kind else { return };
     d.error = None;
@@ -393,7 +681,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
         let to = cad_geom::affine::distance_along(p.into(), cut.normal().into(), cut.origin.into());
         if let Kind::Section { offset, .. } = &mut d.kind
             && to.is_finite()
-            && crate::length_input::eval(&s.doc, offset, ValueKind::Length).map_or(true, |v| (v - to).abs() > 1e-9)
+            && depth(s, offset).is_none_or(|v| (v - to).abs() > 1e-9)
         {
             *offset = crate::length_input::precise(&s.doc, to);
         }
@@ -412,7 +700,7 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
     let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
-    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    let depth = depth(s, distance)?;
     let cut = if placement.reattach {
         super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
     } else if placement.target != 0
@@ -484,6 +772,10 @@ pub(super) fn saved_point(d: &Dialog, item: &Sel, body: &str, point: Vec3) -> St
 fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
     let Kind::Section { placement, .. } = &d.kind else { return None };
     placement.point_types.iter().find_map(|(sel, id)| (sel == item).then(|| solidcraft_ui_text::tr_by_id(id)))
+}
+
+pub(super) fn apply_hint() -> Field<'static> {
+    Field::hint("section_apply", tr!("section.apply_hint")).with_help(tr!("section.apply_help"))
 }
 
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {

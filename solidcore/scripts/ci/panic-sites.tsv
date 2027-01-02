@@ -353,7 +353,9 @@ crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	Fille
 crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	FilletSession::keep_features_on	with_capacity	4	proven	Vec::with_capacity(blended_edges.len())	blended_edges.len(), an in-memory collection
 crates/solidcore-blend/src/blend/fillet_executive/session/keep_features.rs	points_on	Ord::clamp	1	proven	clamp(FEWEST_ALONG, MOST_ALONG)	constant bounds FEWEST_ALONG (2) <= MOST_ALONG (16)
 crates/solidcore-blend/src/blend/fillet_executive/session/surface.rs	SessionObjects::allocate_surface_surface_solver	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-blend/src/blend/fillet_executive/session/trim_at_creases.rs	extension_cuts_behind_protrusion	with_capacity	1	proven	Vec::with_capacity(ext.boundary.len())	ext.boundary.len(), an in-memory collection
 crates/solidcore-blend/src/blend/fillet_executive/session/two_offsets.rs	FilletSession::prepare_chamfers_along	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
+crates/solidcore-blend/src/blend/fillet_executive/session/two_offsets.rs	no_ball_at_widest	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
 crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	int-rem	1	open	(index + 2) % total_edges	
 crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-blend/src/blend/fillet_geom/p2.rs	FilletBrep::calc_rail_rail_interpolation_with_solvers	step_by	2	proven	step_by(2)	constant non-zero step
@@ -677,6 +679,7 @@ crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceInter
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	2	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	3	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	4	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
+crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	InteriorCurves::remove::cut	Vec::drain	1	proven	drain(from..to)	to is at most list.len() by the min just above, and it runs only where from < to.
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	split_at	1	proven	split_at_mut(k + 1)	k in 0..4, so k + 1 <= length of four-row array
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	swap	1	proven	swap(k, i_piv)	k and i_piv in 0..4 on fixed four-element arrays
 crates/solidcore-kernel/src/intersect/adv_surface_intersector/tangent_contacts.rs	tp_solve4	swap	2	proven	swap(k, i_piv)	k and i_piv in 0..4 on fixed four-element arrays
@@ -952,6 +955,8 @@ crates/solidcore-kernel/src/offset/construction/sheets.rs	span_of	windows	1	prov
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	Ord::clamp	1	proven	clamp(1, MAX_ORDER)	constant bounds 1 <= MAX_ORDER (3)
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	with_capacity	1	proven	Vec::with_capacity(gp.len())	the length of a Vec that already exists, so the capacity cannot overflow
 crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull_over	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
+crates/solidcore-offset/src/offset/offset_executive/open_lens.rs	rebuilt_sources	Vec::swap_remove	1	proven	swap_remove(i)	i comes from open.iter().enumerate() just before, with no change to open between
+crates/solidcore-offset/src/offset/offset_executive/open_lens.rs	rebuilt_sources	Vec::swap_remove	2	proven	swap_remove(i)	i comes from ownerless.iter().enumerate() just before, with no change to ownerless between
 crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
 crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full_as	with_capacity	1	open	Vec::with_capacity(faces.len())	
 crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
@@ -988,9 +993,14 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	seam_
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	walls_closing_at_apexes	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	with_tangent_planes	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
+crates/solidcore-kernel/src/prism/near_boxes.rs	BoxTree::new	chunks	1	proven	chunks_mut(strip)	strip is FAN (8) times a count plus one, so the chunk size is at least 8.
+crates/solidcore-kernel/src/prism/near_boxes.rs	BoxTree::new	chunks	2	proven	chunks(FAN)	FAN is the constant 8, so the chunk size is never zero.
 crates/solidcore-kernel/src/prism/profile.rs	distance_to_segment	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/primitive/primitive_creation/p3/sweeps.rs	split_curves_on_axis	with_capacity	1	proven	Vec::with_capacity(middle.len() + 1)	middle.len() + 1 <= at.len() + 1, an in-memory Vec length
 crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/query/api_queries.rs	nearest_faces	chunks	1	proven	chunks(batch)	batch ends in .max(1), so the chunk size is never zero.
+crates/solidcore-kernel/src/query/api_queries.rs	nearest_faces	chunks	2	proven	chunks_mut(batch)	batch ends in .max(1), so the chunk size is never zero.
+crates/solidcore-kernel/src/query/api_queries.rs	nearest_faces	int-div	1	proven	NEAREST_TABLE / faces.len().max(1)	The divisor is faces.len().max(1), so it is at least 1.
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	closed_circle_gap	with_capacity	1	proven	Vec::with_capacity(cn.n)	cn.n is the size of a curve already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	1	proven	Vec::with_capacity(r + 1)	r + 1 is at most the weight curve's control points, already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	2	proven	Vec::with_capacity(d + 1)	d + 1 is at most the trim curve's control points, already in memory
@@ -1254,8 +1264,8 @@ crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curv
 crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curve_identity_state	chunks	5	proven	chunks_exact(2)	constant non-zero size
 crates/solidcore-kernel/src/topology/brep/p9.rs	make_vertex_split_edge_with_curve_identity_state	int-rem	1	proven	original_uses.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/topology/brep/p9.rs	shell_post_insert	int-rem	1	proven	(i + 1) % members.len()	inside iteration over members, so len() > 0
-crates/solidcore-kernel/src/topology/brep/planar_section.rs	create_planar_section_curves	Vec::remove	1	proven	remove(index)	inside while index < curves_3d.len()
-crates/solidcore-kernel/src/topology/brep/planar_section.rs	create_planar_section_curves	Vec::remove	2	proven	remove(index)	uv_curves is resized to curves_3d.len(); removals and force_uv_curves pushes stay paired
+crates/solidcore-kernel/src/topology/brep/planar_section.rs	planar_section_curves	Vec::remove	1	proven	remove(index)	inside while index < curves_3d.len()
+crates/solidcore-kernel/src/topology/brep/planar_section.rs	planar_section_curves	Vec::remove	2	proven	remove(index)	uv_curves is resized to curves_3d.len(); removals and force_uv_curves pushes stay paired
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid/loops.rs	loop_	int-rem	1	proven	(idx1 + idx2) % n1	guarded by n1 > 1
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid/loops.rs	loop_	int-rem	2	proven	(n1 - i1 + off) % n1	guarded by n1 > 1
 crates/solidcore-kernel/src/topology/brep/validation/pointers.rs	Lists::new	int-rem	1	proven	(i + 1) % e.edgeuses.len()	inside e.edgeuses.iter().enumerate(), so e.edgeuses.len() > 0

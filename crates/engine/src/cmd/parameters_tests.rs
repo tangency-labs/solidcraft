@@ -406,6 +406,40 @@ fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
     assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
 }
 
+/// #39397: a sketch on a drawing sheet uses the design's parameters in its dimensions and point
+/// coordinates. Such a parameter looked unused, and deleting it left a drawing that can't be exported.
+#[test]
+fn a_parameter_read_by_a_sheet_sketch_lists_the_drawing_as_its_user_and_stays() {
+    let mut s = Session::default();
+    for (name, expression) in [("Width", "40 mm"), ("Up", "150 mm"), ("spare", "1 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    let made = run(&mut s, "drawing.create", json!({"name": "Plate"}));
+    let sheet_sketch = run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[60, "Up"], [140, "Up"]], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": [line["curves"][0]], "value": "2 * Width"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    let g = run(&mut s, "parameters.graph", json!({}));
+    for name in ["Width", "Up"] {
+        assert_eq!(row(&list, name)["used_by"], json!(["Drawing:Plate"]), "{list}");
+        assert!(g["edges"].as_array().unwrap().iter().any(|e| e[0] == "Drawing:Plate" && e[1] == name), "{g}");
+        let users = run(&mut s, "parameters.users", json!({"name": name}))["users"].clone();
+        assert_eq!(users.as_array().map(Vec::len), Some(1), "{users}");
+        assert_eq!(users[0]["type"], "sheet_sketch");
+        assert_eq!((&users[0]["drawing"], &users[0]["sketch"]), (&sheet_sketch["drawing"], &sheet_sketch["sketch"]), "{users}");
+        let why = err(&mut s, "parameters.delete", json!({"name": name}));
+        assert!(why.contains(&format!("`{name}` is used by sketch")) && why.contains("in drawing Plate"), "{why}");
+        assert!(s.doc.param(name).is_some());
+    }
+    assert_eq!(row(&list, "spare")["used_by"], json!([]), "{list}");
+    run(&mut s, "parameters.delete", json!({"name": "spare"}));
+    // Without the sketch, nothing holds the parameter any more.
+    run(&mut s, "drawing.delete", json!({"drawing": "Plate"}));
+    run(&mut s, "parameters.delete", json!({"name": "Width"}));
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]
@@ -759,6 +793,50 @@ fn favorites_survive_export_and_import() {
     let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
     assert!(refused.contains("favorite"), "{refused}");
     assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
+/// An import sets values as `parameters.change` does, so the configuration rules apply to it too:
+/// a switch parameter switches its features, and a limit marked `enforce_on_edit` holds.
+#[test]
+fn an_import_follows_the_configuration_rules_as_a_change_does() {
+    // A 10 mm cube with a 4 mm hole that `Enable` = 0 switches off; `W` is held between 5 and 40 mm.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 4, "name": "Hole"}));
+    let hole = s.doc.features.last().map_or(0, |f| f.id);
+    run(&mut s, "config.configure", json!({"params": ["Enable", "W"], "features": ["Hole"]}));
+    let off = json!({"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"});
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "off", "name": "Hole off", "enabled": true, "condition": off,
+            "effect": {"type": "drive_suppression", "feature": hole, "value": true}}}),
+    );
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "range", "name": "Width range", "enforce_on_edit": true, "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "W", "minimum": "5 mm", "maximum": "40 mm"}}}),
+    );
+    let drilled = volume(&mut s);
+    assert!(drilled < 900.0, "the hole is cut: {drilled}");
+
+    // A value outside the limit refuses the whole table, as `parameters.change` refuses the edit.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\nW,90 mm\n"}));
+    assert!(refused.contains("Width range"), "{refused}");
+    assert!(refused.contains("W = 90 mm"), "{refused}");
+    assert_eq!((expr_of(&mut s, "Enable"), expr_of(&mut s, "W")), ("1".to_string(), "10 mm".to_string()));
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
+
+    let r = run(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\n"}));
+    assert_eq!(r["switched"], json!([{"feature": hole, "name": "Hole", "suppressed": true}]), "{r}");
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9, "the hole is off: {}", volume(&mut s));
+    // One undo takes back the imported value and the switch.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "Enable"), "1");
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
 }
 
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
@@ -1171,6 +1249,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
         let mut t = Session::default();
         run(&mut t, "parameters.import", json!({"text": text}));
         assert_eq!(texts(&t), before, "{format}: {text}");
+    }
+}
+
+/// A comment keeps the spaces at its ends through `parameters.export` and `parameters.import`, in
+/// the default table and in the one with the model's own values (#41986).
+#[test]
+fn a_comment_keeps_the_spaces_at_its_ends_through_an_export_and_import() {
+    let comments = ["  indented ", " start", "end ", "   ", "\u{a0}no-break\u{a0}", " a, b ", " =x ", "plain"];
+    let mut s = Session::default();
+    for (i, comment) in comments.iter().enumerate() {
+        run(&mut s, "parameters.add", json!({"name": format!("p{i}"), "expression": "1", "comment": comment}));
+    }
+    let of = |s: &Session| s.doc.param_rows().into_iter().map(|r| r.comment).collect::<Vec<_>>();
+    assert_eq!(of(&s), comments);
+    for export in [json!({"format": "csv"}), json!({"format": "csv", "include_model": true}), json!({"format": "json"})] {
+        let text = run(&mut s, "parameters.export", export.clone())["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(of(&t), comments, "{export}: {text}");
     }
 }
 
@@ -3128,7 +3225,12 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
     assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
     assert_eq!(rewritten("max(w, 1) + 2"), None);
     assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w + 1/8*3"), None);
     assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    // A fraction is one number (#43694), where it is added and not where it scales.
+    assert_eq!(rewritten("w + 1/8").as_deref(), Some("w + 1/8 mm"));
+    assert_eq!(rewritten("1/8 + w * 1/2 - 3 / 4").as_deref(), Some("1/8 mm + w * 1/2 - 3 / 4 mm"));
+    assert_eq!(rewritten("(w + 2 1/8) * 2").as_deref(), Some("(w + 2 1/8 mm) * 2"));
     assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
 
     let mut s = Session::default();
@@ -3140,6 +3242,16 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
         run(&mut s, "document.units", json!({"units": unit}));
         assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
+
+    // From an inch design, where `w + 1/8` is 0.44 in: it was 8.125 mm after the change.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 1/8", "width": 1, "height": 1}));
+    let before = volume(&mut s);
+    assert!(rel(before, 11.175 * 25.4 * 25.4) < 1e-9, "{before}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
