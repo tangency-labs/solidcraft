@@ -228,6 +228,19 @@ thread_local! {
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
 
+/// Not upstream: a corner whose turn was left to [`TurnChoice::Auto`] and is mitred, since the
+/// swept turn does not build there ([`FilletSession::mitred_turn`]).
+///
+/// [`TurnChoice::Auto`]: crate::blend::blend_corner::TurnChoice::Auto
+#[derive(Debug, Clone, PartialEq)]
+pub struct MitredTurn {
+    /// The corner's vertex, in the body's frame; `None` where the turn is swept on its own and
+    /// the blend as a whole does not build with it.
+    pub at: Option<[f64; 3]>,
+    /// Why the swept turn does not build.
+    pub why: String,
+}
+
 /// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
 /// start (solidcraft#36808). For a caller whose blend was made without it and lost a boss or a
 /// hole.
@@ -909,6 +922,9 @@ struct SessionObjects<'target> {
     /// Not upstream: the corners step came to a blend corner whose event is a Turn, the one
     /// kind of corner whose making reads the turn choice ([`FilletSession::met_a_turn`]).
     met_a_turn: bool,
+    /// Not upstream: the first corner the corners step mitred because the swept turn Auto asks for
+    /// does not build there ([`FilletSession::mitred_turn`]).
+    mitred_turn: Option<MitredTurn>,
     /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
     /// ([`FilletSession::set_roll_over_at_joints`]).
     roll_over_at_joints: bool,
@@ -2875,6 +2891,7 @@ impl<'target> FilletSession<'target> {
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
+                mitred_turn: None,
                 roll_over_at_joints: false,
                 tubes_left_to_caller: false,
                 kept_a_side_at_a_joint: false,
@@ -3651,6 +3668,7 @@ impl<'target> FilletSession<'target> {
             narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
+            mitred_turn,
             ..
         } = &mut self.objects;
         let turns = *turns;
@@ -4198,7 +4216,20 @@ impl<'target> FilletSession<'target> {
                     match refusal {
                         None => blend.turn = crate::blend::blend_corner::BlendTurn::Swept,
                         // Auto: the Turn the Swept construction does not build is Mitred
-                        Some(_) if corner_turn == crate::blend::blend_corner::TurnChoice::Auto => {}
+                        Some(refusal)
+                            if corner_turn == crate::blend::blend_corner::TurnChoice::Auto =>
+                        {
+                            let at = crate::topology::vertex::point(target, vertex).ok();
+                            let why = refusal.comment.trim();
+                            let why = why
+                                .strip_prefix("Fillet Error:")
+                                .unwrap_or(why)
+                                .trim_start();
+                            mitred_turn.get_or_insert_with(|| MitredTurn {
+                                at: at.map(|p| [p.x, p.y, p.z]),
+                                why: why.to_owned(),
+                            });
+                        }
                         Some(refusal) => {
                             let location = crate::topology::vertex::point(target, vertex).ok();
                             return Ok(CornerCreation::Refused {
@@ -4734,6 +4765,14 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn met_a_turn(&self) -> bool {
         self.objects.met_a_turn
+    }
+
+    /// Not upstream: the first corner whose turn was left to
+    /// [`TurnChoice::Auto`](crate::blend::blend_corner::TurnChoice::Auto) and is mitred, since the
+    /// swept turn does not build there, with the reason.
+    #[must_use]
+    pub fn mitred_turn(&self) -> Option<&MitredTurn> {
+        self.objects.mitred_turn.as_ref()
     }
 
     /// Not upstream (solidcraft#20018): whether a side whose rail comes onto its own face at a

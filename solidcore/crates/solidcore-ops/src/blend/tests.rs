@@ -1432,6 +1432,7 @@ fn a_selected_run_out_keeps_its_build_failure() {
             dropped: vec![false],
             holes: Vec::new(),
             made: vec![3],
+            mitred: None,
         }))),
         Ok(Some(blend)) if blend.made == [3]
     ));

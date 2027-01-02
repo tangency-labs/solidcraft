@@ -292,6 +292,26 @@ impl Turn {
     }
 }
 
+/// A corner mitred because the swept turn that [`Turn::Auto`] asks for does not build there: its
+/// place, and why.
+pub use solidcore_ops::blend::MitredTurn;
+
+/// What [`Brep::blend_dropping`] says of its blend beside the body.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlendNotes {
+    /// For each edge picked, whether a larger round, overflowing its faces, removed it whole.
+    pub dropped: Vec<bool>,
+    /// The first corner mitred because the swept turn asked for does not build there.
+    pub mitred: Option<MitredTurn>,
+}
+
+impl BlendNotes {
+    /// Nothing to say yet of a blend of `picks` edges.
+    pub(crate) fn of_picks(picks: usize) -> Self {
+        Self { dropped: vec![false; picks], mitred: None }
+    }
+}
+
 /// Per-edge turn rule for [`Brep::blend_dropping_turns`]: at a two-round sharp-side-edge Turn
 /// corner, whichever blended edge carries the highest `group` chooses how the corner turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,7 +518,7 @@ impl Brep {
     /// its faces, removed whole: that edge is gone and not rounded (SMLib rounds the edges whose
     /// blends overflow first, then what is left of the others). Two rounds turn at a side edge as
     /// `turn` says; [`Turn::Swept`] is for [`Blend::Round`] only ([`Error::Argument`] otherwise).
-    pub fn blend_dropping(&self, kind: Blend, turn: Turn, edges: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping(&self, kind: Blend, turn: Turn, edges: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -523,7 +543,7 @@ impl Brep {
         edges: &[[f64; 3]],
         sizes: &[f64],
         tolerance: f64,
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
             return Err(Error::Argument);
         }
@@ -551,7 +571,7 @@ impl Brep {
         edge_turns: &[EdgeTurn],
         edges: &[usize],
         sizes: &[f64],
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
             return Err(Error::Argument);
         }
@@ -579,7 +599,7 @@ impl Brep {
         edges: &[[f64; 3]],
         sizes: &[f64],
         tolerance: f64,
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -598,7 +618,7 @@ impl Brep {
 
     /// [`Brep::blend_dropping_into_square_walls`] taking edge indices directly in SMLib's edge
     /// order instead of picking them by 3D proximity.
-    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -616,7 +636,7 @@ impl Brep {
 
     /// [`Brep::blend_dropping`] taking edge indices directly in SMLib's edge order instead of
     /// picking them by 3D proximity.
-    pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, BlendNotes)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }

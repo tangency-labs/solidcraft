@@ -1762,6 +1762,17 @@ fn fillet_fitted(
     }
 }
 
+/// The note of a corner that is mitred all the same in `rounded`, the constant rounds of `body` with
+/// `turn`: where, and why it is not swept. Only for swept turns on a surface body.
+pub(crate) fn unswept_note(body: &kernel::Body, turn: crate::FilletTurn, rounded: &kernel::Body) -> Option<String> {
+    if turn != crate::FilletTurn::Swept || !body.is_surface() {
+        return None;
+    }
+    let kernel::MitredTurn { at, why } = rounded.mitred_turn()?;
+    let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+    Some(format!("Not every corner is swept, and one that is not is mitred: the fillet's swept corner{at} is not built: {why}"))
+}
+
 /// [`fillet_fitted`]'s work.
 fn fillet_as_fitted(
     body: &kernel::Body,
@@ -1770,6 +1781,16 @@ fn fillet_as_fitted(
     fit: crate::FilletFit,
     turn: kernel::FilletTurn,
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
+    // Reduced, the default turn on a surface body is the mitre wherever a radius builds it, as in
+    // every release before such a corner could be swept (#46634): a design's later features were made
+    // on that corner. Swept turns come after every mitre. (One edge has no corner to turn.)
+    if fit == crate::FilletFit::Reduce && turn == kernel::FilletTurn::MitreFirst && edges.len() > 1 && body.is_surface() {
+        match fillet_as_fitted(body, edges, r, fit, kernel::FilletTurn::Mitre) {
+            Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => return Err(stopped),
+            Err(_) => {}
+            mitred => return mitred,
+        }
+    }
     let blended = || kernel::fillet_removing(body, edges, r, turn);
     // A reduced radius is searched from the size the refusal names, and the design keeps what the
     // search ends on: the search's own size is asked for, not the size a reader is told of.
@@ -25013,8 +25034,10 @@ fn with_failing_edge_hint(
             },
             (None, None) => ProbeKind::Chamfer,
         },
-        FeatureKind::Fillet { style, corner, setbacks, turn, .. } if style.is_constant() && corner.is_rolling() && setbacks.is_empty() => {
-            ProbeKind::Fillet(turn.kernel())
+        FeatureKind::Fillet { style, corner, setbacks, turn, swept_sheets, .. }
+            if style.is_constant() && corner.is_rolling() && setbacks.is_empty() =>
+        {
+            ProbeKind::Fillet(turn.on(*swept_sheets, body).kernel())
         }
         _ => return DocError::Kernel(failed),
     };
@@ -25273,19 +25296,23 @@ fn blend_body(
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
-    if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+    if let (FeatureKind::Fillet { turn, swept_sheets, .. }, Some(each)) = (&f.kind, each) {
+        let nb = kernel::fillet_each(&mb.body, edges, each, turn.on(*swept_sheets, &mb.body).kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
-    if let (FeatureKind::Fillet { turn, .. }, Some(own)) = (&f.kind, saved)
+    if let (FeatureKind::Fillet { turn, swept_sheets, .. }, Some(own)) = (&f.kind, saved)
         && let Some(now) = own.shapes.insert(crate::saved_radii::rounded_shapes(&mb.body, edges, r)?.unwrap_or_default()).get(..edges.len())
         && let Some(radii) = crate::SavedRadii::held(own.saved, r, own.count, now)
+        && let turn = turn.on(*swept_sheets, &mb.body)
         && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.kernel())?
     {
         let reduced = radii.iter().any(|x| *x < r);
         if reduced {
             append_warning(warning, saved_radii_note(&radii, r));
+        }
+        if let Some(note) = unswept_note(&mb.body, turn, &nb) {
+            append_warning(warning, note);
         }
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), reduced.then_some(radii), Vec::new()));
     }
@@ -25393,10 +25420,14 @@ fn blend_raw(
             tapered = edges.iter().copied().zip(tapers).filter_map(|(p, t)| Some((p, t?))).collect();
             (b, input)
         }
-        FeatureKind::Fillet { fit, turn, .. } => {
+        FeatureKind::Fillet { fit, turn, swept_sheets, .. } => {
+            let turn = turn.on(*swept_sheets, &mb.body);
             let (b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
+            }
+            if let Some(note) = unswept_note(&mb.body, turn, &b) {
+                append_warning(warning, note);
             }
             gone = removed;
             used = u;
@@ -41196,7 +41227,7 @@ fn replay_planned(
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
-                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                    (FeatureKind::Fillet { turn, swept_sheets, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(
                             st,
@@ -41208,11 +41239,13 @@ fn replay_planned(
                             chain,
                             None,
                             Some((&radii, r)),
-                            |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
+                            |mb, pts, all| {
+                                Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.on(*swept_sheets, &mb.body).kernel())?)))
+                            },
                         )
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
-                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                    (FeatureKind::Fillet { turn, swept_sheets, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(
@@ -41225,7 +41258,9 @@ fn replay_planned(
                             false,
                             None,
                             Some((&radii, r)),
-                            |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
+                            |mb, pts, all| {
+                                Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.on(*swept_sheets, &mb.body).kernel())?)))
+                            },
                         )
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
@@ -41321,18 +41356,20 @@ fn replay_planned(
                     PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
-                        (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        (FeatureKind::Fillet { turn, swept_sheets, .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
                             let (pts, radii) = if chain {
                                 expand_copy_chain_radii(&mb.body, &moved, &used, r).map_err(|e| copied_edge_missing(e, src, f))?
                             } else {
                                 (moved, used)
                             };
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &pts, &radii, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(
+                                kernel::fillet_each(&mb.body, &pts, &radii, turn.on(*swept_sheets, &mb.body).kernel())
+                                    .map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                            )
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
-                        (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
+                        (FeatureKind::Fillet { turn, swept_sheets, .. }, None) if each_r.is_some() => {
                             // Before its fillet has run (a pattern placed ahead of it): the radii
                             // pair with the picks, so their count is checked as the fillet checks it.
                             let all = each_r.as_deref().unwrap_or(&[]);
@@ -41344,8 +41381,10 @@ fn replay_planned(
                                 )));
                             }
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(
+                                kernel::fillet_each(&mb.body, &moved, &used, turn.on(*swept_sheets, &mb.body).kernel())
+                                    .map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                            )
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
@@ -52477,6 +52516,7 @@ mod chain_tests {
                 corner: Default::default(),
                 setbacks: Vec::new(),
                 turn: Default::default(),
+                swept_sheets: false,
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
@@ -52582,6 +52622,7 @@ mod chain_tests {
             corner: Default::default(),
             setbacks: Vec::new(),
             turn: Default::default(),
+            swept_sheets: false,
             tangent_chain,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
@@ -53876,6 +53917,7 @@ mod named_face_lookup_tests {
             corner: Default::default(),
             setbacks: Vec::new(),
             turn: Default::default(),
+            swept_sheets: false,
             tangent_chain: false,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,

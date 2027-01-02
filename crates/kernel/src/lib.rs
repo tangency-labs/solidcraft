@@ -425,6 +425,14 @@ pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     None
 }
 
+/// A corner mitred where a swept turn does not build: its place, and why.
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MitredTurn {
+    pub at: Option<[f64; 3]>,
+    pub why: String,
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]

@@ -171,6 +171,32 @@ fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symm
     kernel::failure::with_code(kernel::KernelError::Failed(words), code)
 }
 
+/// `refused`, a refusal to thicken `sheet`, with the way out said after it where a swept corner of a
+/// fillet is in it: there the round's tube touches the corner's axis (a torus of two equal radii), so
+/// no offset of it is found that closes, and half each way folds at that point. A mitred corner has no
+/// such point. Any other refusal is returned as it is.
+fn swept_corner_way_out(sheet: &Body, thickness: f64, refused: kernel::KernelError) -> kernel::KernelError {
+    use kernel::KernelError as E;
+    const WAY: &str = " The sheet has a corner that comes to a point, as a fillet's swept corner does, and a mitred corner does not: set that \
+                       fillet's turn to mitre, with a smaller radius where its mitre does not build.";
+    let touches_its_axis = |face| {
+        let found = kernel::face_surface(sheet, face);
+        matches!(found, Some(kernel::FaceSurface::Torus { major, minor, .. }) if (major - minor).abs() <= 1e-6 * minor)
+    };
+    // The fold at the point itself, not one where a wall is thicker than a face curves.
+    let at_a_point = matches!(&refused, E::WallFolds { largest: Some(w), .. } if *w < 1e-3 * thickness.abs());
+    let failed = matches!(refused, E::Failed(_) | E::Wrapper { .. });
+    if !((at_a_point || failed) && sheet.is_surface() && (0..sheet.face_count()).any(touches_its_axis)) {
+        return refused;
+    }
+    if at_a_point {
+        // (the words of a fold are for a face whose control points can be moved apart)
+        let code = kernel::failure::code_for(&refused);
+        return kernel::failure::with_code(E::Invalid(format!("{NO_CLOSED_WALL}{WAY}")), code);
+    }
+    kernel::failure::and_said(refused, WAY)
+}
+
 /// Prefer the two-sided history for a new symmetric wall. Direct thickening
 /// can build a valid solid while giving both offset skins the same origin,
 /// leaving neither skin with an unambiguous persistent face name.
@@ -580,8 +606,10 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric)
-                        .map_err(|e| kernel::failure::and_said(walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e), &note))?;
+                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| {
+                        let why = walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e);
+                        kernel::failure::and_said(swept_corner_way_out(&source.body, t, why), &note)
+                    })?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

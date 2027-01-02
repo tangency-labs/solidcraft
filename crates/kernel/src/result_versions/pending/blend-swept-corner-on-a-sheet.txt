@@ -1,0 +1,1 @@
+blend: a fillet's swept turn sweeps the corner of a surface body, where it was mitred before (#46634)

@@ -744,6 +744,8 @@ pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, Ru
 pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
 /// What [`chamfer_corner_scope`] holds.
 pub use solidcraft_smlib::ChamferCornerScope;
+/// A corner mitred where a swept turn does not build ([`Body::mitred_turn`]): its place, and why.
+pub use solidcraft_smlib::MitredTurn;
 /// What [`fillet_overflow_scope`] holds.
 pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;

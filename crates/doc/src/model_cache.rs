@@ -841,7 +841,12 @@ impl Writer {
                     solidcraft_kernel::FilletTurn::Auto => "auto",
                     solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
                 };
-                (before.clone(), json!({"edges": edges, "turn": turn}))
+                let mut record = json!({"edges": edges, "turn": turn});
+                // Releases up to 0.80.0 wrote `auto` for a surface body whose corners they mitred.
+                if turn == "auto" && at.is_surface() {
+                    record["sweeps_sheets"] = json!(true);
+                }
+                (before.clone(), record)
             } else if let Some((from, matrix)) = at.rounds_moved_from() {
                 (from.clone(), json!({"matrix": matrix}))
             } else {
@@ -2086,6 +2091,10 @@ impl SavedModel {
                 Some(v) => match v.as_str() {
                     Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
                     Some("swept") => solidcraft_kernel::FilletTurn::Swept,
+                    // A later round at one of its corners blends them all again, as they are.
+                    Some("auto") if r.get("sweeps_sheets").is_none() && self.bodies.get(body).is_some_and(Body::is_surface) => {
+                        solidcraft_kernel::FilletTurn::Mitre
+                    }
                     Some("auto") => solidcraft_kernel::FilletTurn::Auto,
                     Some("mitre_first") => solidcraft_kernel::FilletTurn::MitreFirst,
                     _ => return Err(refused()),
@@ -3717,6 +3726,7 @@ mod tests {
                 corner: Default::default(),
                 setbacks: Vec::new(),
                 turn: crate::FilletTurn::Auto,
+                swept_sheets: false,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
@@ -3785,6 +3795,7 @@ mod tests {
                 corner: Default::default(),
                 setbacks: Vec::new(),
                 turn: crate::FilletTurn::Auto,
+                swept_sheets: false,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
@@ -3842,6 +3853,7 @@ mod tests {
                 corner: Default::default(),
                 setbacks: Vec::new(),
                 turn: crate::FilletTurn::Auto,
+                swept_sheets: false,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
@@ -3906,6 +3918,7 @@ mod tests {
                 corner: Default::default(),
                 setbacks: Vec::new(),
                 turn: crate::FilletTurn::Auto,
+                swept_sheets: false,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
@@ -4494,6 +4507,7 @@ mod tests {
                     corner: Default::default(),
                     setbacks: Vec::new(),
                     turn: crate::FilletTurn::Auto,
+                    swept_sheets: false,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
@@ -4554,6 +4568,7 @@ mod tests {
                     corner: Default::default(),
                     setbacks: Vec::new(),
                     turn: crate::FilletTurn::Auto,
+                    swept_sheets: false,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,

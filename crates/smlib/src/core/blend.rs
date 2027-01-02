@@ -19,7 +19,7 @@ use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
 
 use super::Body;
-use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
+use crate::{Blend, BlendNotes, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
 
 /// Why solidcore refuses the 3x2 mixed-convexity corner whose rails cross
 /// ([`MIXED_CORNER_RAILS_CROSS`]): it builds no corner for it yet.
@@ -310,8 +310,9 @@ pub(crate) fn blend_edges(
 }
 
 /// `smlib_blend_dropping`: [`blend`] with one size per point, no corners, and per point whether it
-/// picked an edge that a larger round, overflowing its faces, removed whole.
-pub(crate) fn blend_dropping(body: &Body, kind: Blend, turn: Turn, points: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Body, Vec<bool>)> {
+/// picked an edge that a larger round, overflowing its faces, removed whole, with the rest of its
+/// [`BlendNotes`].
+pub(crate) fn blend_dropping(body: &Body, kind: Blend, turn: Turn, points: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Body, BlendNotes)> {
     blend_dropping_turns(body, kind, turn, &[], points, sizes, tolerance)
 }
 
@@ -324,8 +325,8 @@ pub(crate) fn blend_dropping_turns(
     points: &[[f64; 3]],
     sizes: &[f64],
     tolerance: f64,
-) -> Result<(Body, Vec<bool>)> {
-    let mut dropped = vec![false; points.len()];
+) -> Result<(Body, BlendNotes)> {
+    let mut notes = BlendNotes::of_picks(points.len());
     let (b, _) = blend_call(
         body,
         kind,
@@ -337,10 +338,10 @@ pub(crate) fn blend_dropping_turns(
         &[],
         &[],
         Corners::Filled,
-        &mut dropped,
+        &mut notes,
         false,
     )?;
-    Ok((b, dropped))
+    Ok((b, notes))
 }
 
 /// [`blend_dropping_turns`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -351,27 +352,27 @@ pub(crate) fn blend_dropping_turns_edges(
     edge_turns: &[crate::EdgeTurn],
     edges: &[usize],
     sizes: &[f64],
-) -> Result<(Body, Vec<bool>)> {
-    let mut dropped = vec![false; edges.len()];
-    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut dropped, false)?;
-    Ok((b, dropped))
+) -> Result<(Body, BlendNotes)> {
+    let mut notes = BlendNotes::of_picks(edges.len());
+    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut notes, false)?;
+    Ok((b, notes))
 }
 
 /// [`blend_dropping`] as a caller's last try (solidcore#3466): with
 /// `solidcore_ops::BlendOptions::square_wall_runs`, a blend refused as running into an open run
 /// of walls square to its face, that its edge runs into at its end, built cut off by them.
-pub(crate) fn blend_dropping_into_square_walls(body: &Body, kind: Blend, turn: Turn, edges: Edges<'_>, sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping_into_square_walls(body: &Body, kind: Blend, turn: Turn, edges: Edges<'_>, sizes: &[f64]) -> Result<(Body, BlendNotes)> {
     let tolerance = match edges {
         Edges::Nearest { tolerance, .. } => tolerance,
         Edges::Native(_) => 0.0,
     };
-    let mut dropped = vec![false; edges.len()];
-    let (b, _) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped, true)?;
-    Ok((b, dropped))
+    let mut notes = BlendNotes::of_picks(edges.len());
+    let (b, _) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, &mut notes, true)?;
+    Ok((b, notes))
 }
 
 /// [`blend_dropping`] taking SMLib edge indices directly instead of picking by 3D points.
-pub(crate) fn blend_dropping_edges(body: &Body, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping_edges(body: &Body, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Body, BlendNotes)> {
     blend_dropping_turns_edges(body, kind, turn, &[], edges, sizes)
 }
 
@@ -401,7 +402,7 @@ pub(crate) fn blend_holes(
         corners,
         setbacks,
         open,
-        &mut vec![false; points.len()],
+        &mut BlendNotes::of_picks(points.len()),
         false,
     )
 }
@@ -429,7 +430,7 @@ pub(crate) fn blend_holes_edges(
         corners,
         setbacks,
         open,
-        &mut vec![false; edges.len()],
+        &mut BlendNotes::of_picks(edges.len()),
         false,
     )
 }
@@ -455,7 +456,7 @@ fn blend_call(
     corners: &[[f64; 3]],
     setbacks: &[f64],
     open: Corners,
-    dropped: &mut [bool],
+    notes: &mut BlendNotes,
     square_wall_runs: bool,
 ) -> Result<(Body, Vec<Hole>)> {
     let one_size = sizes.len() == 1;
@@ -550,9 +551,10 @@ fn blend_call(
             e => e,
         })?;
     // Every point that picked an edge an overflowing round removed whole.
-    for (flag, &place) in dropped.iter_mut().zip(&picked.place) {
+    for (flag, &place) in notes.dropped.iter_mut().zip(&picked.place) {
         *flag = blended.dropped.get(place).copied().unwrap_or(false);
     }
+    notes.mitred = blended.mitred;
     // Each corner opened: the edges round its hole in the result's orders, once per corner point
     // (a vertex picked twice gives its hole twice).
     let mut holes = Vec::new();
