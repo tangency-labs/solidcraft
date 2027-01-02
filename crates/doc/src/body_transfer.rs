@@ -374,6 +374,11 @@ pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = 
     at.into_values()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRANSFER_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Moves the bodies in `st`, which the evaluator discards when this fails (so it is changed in
 /// place rather than copied: a copy of every body for each moved one was most of the cost). A body
 /// whose maker before `feature` is suppressed is left out with a warning, as Combine leaves out
@@ -384,6 +389,7 @@ pub(crate) fn evaluate(
     st: &mut ModelState,
     feature: &crate::Feature,
     bodies: &[String],
+    read_slots: &[usize],
     from: u64,
     to: u64,
     transform: Mat,
@@ -392,6 +398,8 @@ pub(crate) fn evaluate(
 ) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
     validate_pieces_left(pieces_left)?;
+    // Not from `read_slots`: no saved name proves those, and they can be another step's. A pattern that
+    // copies a Combine runs the step before that again with its own.
     let later = later_pieces(doc, st, bodies, from, pieces_left);
     let carried = |old: &ModelBody| -> Result<ModelBody> {
         let shape = if crate::is_identity(&transform) { old.body.clone() } else { solidcraft_kernel::transform_matrix(&old.body, transform)? };
@@ -410,8 +418,15 @@ pub(crate) fn evaluate(
     };
     let mut names = bodies.to_vec();
     let mut moved = Vec::with_capacity(bodies.len() + later.len());
-    for name in bodies {
-        let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
+    for (index, name) in bodies.iter().enumerate() {
+        // Feature::reads accepts only unique names and start_from preserves body order.
+        // Without that proof (including duplicate names), keep the first matching body.
+        let known = read_slots.get(index).and_then(|&i| st.bodies.get(i).filter(|b| b.name == *name).map(|b| (i, b)));
+        let Some((slot, old)) = known.or_else(|| {
+            #[cfg(test)]
+            TRANSFER_SEARCHES.with(|n| n.set(n.get() + 1));
+            st.bodies.iter().enumerate().find(|(_, b)| b.name == *name)
+        }) else {
             if crate::eval::body_made_by_suppressed_feature(doc, feature, name) {
                 crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
                 continue;
@@ -445,6 +460,31 @@ mod tests {
     use super::*;
     use crate::{BodyName, FeatureKind, IDENTITY, Model};
     use serde_json::json;
+
+    #[test]
+    fn transfer_uses_resolved_slots_in_request_order_and_falls_back_to_names() {
+        use cad_values::Vec3;
+
+        let mut doc = Document::new("transfer by slot");
+        let to = doc.add_component(Some("Destination"), 0).unwrap();
+        let kind =
+            crate::FeatureKind::BodyTransfer { bodies: vec!["C".into(), "A".into()], from: 0, to, transform: crate::IDENTITY, pieces_left: None };
+        let id = doc.add_feature(kind, None).unwrap();
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap();
+        let names = ["C".to_string(), "A".to_string()];
+        for slots in [&[2, 0][..], &[], &[1, usize::MAX]] {
+            let mut state = ModelState::default();
+            for name in ["A", "B", "C"] {
+                state.bodies.push(ModelBody::new(name.into(), block.clone(), 0));
+            }
+            let mut warning = None;
+            evaluate(&doc, &mut state, doc.feature(id).unwrap(), &names, slots, 0, to, crate::IDENTITY, None, &mut warning).unwrap();
+            assert!(warning.is_none());
+            let actual: Vec<_> = state.bodies.iter().map(|b| (b.name.as_str(), b.component, b.transferred)).collect();
+            assert_eq!(actual, [("A", to, true), ("B", 0, false), ("C", to, true)]);
+            assert!(state.bodies.iter().all(|b| b.body.same(&block)));
+        }
+    }
 
     #[test]
     fn a_transferred_coil_keeps_its_recorded_profile_frame() {
@@ -799,6 +839,34 @@ mod tests {
         assert_eq!(left("Bar"), [piece("Bar (1)", slot), piece("Bar (1) (1)", second)]);
         assert_eq!(left("Bar (1)"), [piece("Bar", slot), piece("Bar (1) (1)", second)]);
         assert_eq!(left("Bar (1) (1)"), [piece("Bar", slot), piece("Bar (1)", second)]);
+    }
+
+    /// The step takes the bodies it names from the slots it is given, where those hold them, and finds
+    /// the later piece itself: the slots can be another step's, as that of a pattern whose Combine is
+    /// copied. None of them moves a body that is no piece.
+    #[test]
+    fn a_later_piece_goes_along_whatever_slots_the_step_is_given() {
+        let (mut doc, _) = bar(10.0);
+        let other = doc.add_feature(box_kind([0.0, 50.0, 0.0], [5.0; 3], "new_body"), Some("Other")).unwrap();
+        doc.feature_mut(other).unwrap().body_names = vec!["Other".into()];
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        let moved = transfer(&mut doc, &["Bar"], 0, part, 100.0, Some(WHOLE));
+        let mut model = Model::new();
+        TRANSFER_SEARCHES.set(0);
+        model.evaluate(&doc);
+        assert_eq!(TRANSFER_SEARCHES.get(), 0, "the step knows its own slots");
+        let before = model.state_before(moved);
+        let [bar, piece, other] = ["Bar", "Bar (1)", "Other"].map(|name| before.bodies.iter().position(|b| b.name == name).unwrap());
+        let given: [(&[usize], usize); 5] = [(&[bar, piece], 0), (&[bar], 0), (&[bar, other], 0), (&[other, piece], 1), (&[], 1)];
+        for (slots, searches) in given {
+            let (mut state, mut warning) = ((*before).clone(), None);
+            TRANSFER_SEARCHES.set(0);
+            let step = doc.feature(moved).unwrap();
+            evaluate(&doc, &mut state, step, &names(&["Bar"]), slots, 0, part, up(100.0), Some(&[]), &mut warning).unwrap();
+            assert_eq!(TRANSFER_SEARCHES.get(), searches, "{slots:?}");
+            let expected = ["Bar (1) in Part at z 100: 4000", "Bar in Part at z 100: 6000", "Other in the design at z 0: 125"];
+            assert_eq!((told(&doc, &state), warning), (names(&expected), None), "{slots:?}");
+        }
     }
 
     /// Moved on into another component, the bar takes the later piece along there too. One that

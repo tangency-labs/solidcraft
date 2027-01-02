@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.save_typed_refused": "The design was not saved, because the value being typed can't be used: {reason}",
+    "ui.save_typed_unreadable": "The design was not saved, because the value being typed can't be read"
+  },
+  "ar": {
+    "ui.save_typed_refused": "لم يُحفظ التصميم، لأنه لا يمكن استخدام القيمة التي تجري كتابتها: {reason}",
+    "ui.save_typed_unreadable": "لم يُحفظ التصميم، لأنه لا يمكن قراءة القيمة التي تجري كتابتها"
+  },
+  "de": {
+    "ui.save_typed_refused": "Das Design wurde nicht gespeichert, weil der eingegebene Wert nicht verwendet werden kann: {reason}",
+    "ui.save_typed_unreadable": "Das Design wurde nicht gespeichert, weil der eingegebene Wert nicht gelesen werden kann"
+  },
+  "he": {
+    "ui.save_typed_refused": "התכן לא נשמר, כי אי אפשר להשתמש בערך המוקלד: {reason}",
+    "ui.save_typed_unreadable": "התכן לא נשמר, כי אי אפשר לקרוא את הערך המוקלד"
+  },
+  "ja": {
+    "ui.save_typed_refused": "入力中の値を使用できないため、デザインは保存されませんでした：{reason}",
+    "ui.save_typed_unreadable": "入力中の値を読み取れないため、デザインは保存されませんでした"
+  },
+  "ko": {
+    "ui.save_typed_refused": "입력 중인 값을 사용할 수 없어 디자인을 저장하지 않았습니다: {reason}",
+    "ui.save_typed_unreadable": "입력 중인 값을 읽을 수 없어 디자인을 저장하지 않았습니다"
+  },
+  "vi": {
+    "ui.save_typed_refused": "Thiết kế chưa được lưu vì không dùng được giá trị đang nhập: {reason}",
+    "ui.save_typed_unreadable": "Thiết kế chưa được lưu vì không đọc được giá trị đang nhập"
+  },
+  "zh": {
+    "ui.save_typed_refused": "设计未保存，因为正在输入的值无法使用：{reason}",
+    "ui.save_typed_unreadable": "设计未保存，因为无法读取正在输入的值"
+  }
+}

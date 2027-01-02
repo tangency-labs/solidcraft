@@ -329,18 +329,138 @@ pub(crate) fn surface_global_point_solve(
         .collect()
 }
 
-/// The single 3D surface foot among `sols`, collapsing multiple UV solutions that represent the
-/// same point on a periodic seam of `surface` (parameters differing only by full periods of
-/// `domain` in periodic directions, evaluating to the same 3D point within [`EFF_ZERO`]).
+/// Whether `uv` is a spurious boundary-clamped solution on a periodic seam of `surface`:
+/// it lies on a periodic domain boundary (`min` or `max`) and the squared distance
+/// `|surface(u, v) - target|^2 / 2` strictly decreases stepping across that seam onto the
+/// wrapped side (`(p - target) · S_u(u_max-) > 0` at `u_min` or `(p - target) · S_u(u_min+) < 0`
+/// at `u_max`, and symmetrically in `v`). Evaluating the wrapped-side derivative ensures a
+/// slightly kinked V-shaped seam whose true minimum sits at the seam is not discarded, while a
+/// true boundary clamp where distance decreases past the seam is rejected.
+///
+/// # Errors
+/// Those of [`Surface::evaluate`].
+#[allow(clippy::too_many_arguments)]
+fn is_periodic_seam_clamp(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    u_periodic: bool,
+    v_periodic: bool,
+    u_tol: f64,
+    v_tol: f64,
+    uv: Point2,
+    target: Point3,
+) -> Result<bool> {
+    let at_u_min = u_periodic && (uv.x - domain.min().x).abs() <= u_tol;
+    let at_u_max = u_periodic && (domain.max().x - uv.x).abs() <= u_tol;
+    let at_v_min = v_periodic && (uv.y - domain.min().y).abs() <= v_tol;
+    let at_v_max = v_periodic && (domain.max().y - uv.y).abs() <= v_tol;
+    if !(at_u_min || at_u_max || at_v_min || at_v_max) {
+        return Ok(false);
+    }
+    let inner_side = |coord: f64, min: f64, tol: f64| {
+        if (coord - min).abs() <= tol {
+            Side::Right
+        } else {
+            Side::Left
+        }
+    };
+    let decreases_across =
+        |wrapped: Point2, u_side: Side, v_side: Side, is_u: bool, at_min: bool| -> Result<bool> {
+            let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags {
+                u_side,
+                v_side,
+                only_upper_half: true,
+                non_zero_tangents: false,
+            };
+            let mat = surface.evaluate(k, wrapped, 1, 1, flags)?;
+            let p = mat.first().and_then(|r| r.first()).copied();
+            let deriv = if is_u {
+                mat.get(1).and_then(|r| r.first()).copied()
+            } else {
+                mat.first().and_then(|r| r.get(1)).copied()
+            };
+            let (Some(p), Some(deriv)) = (p, deriv) else {
+                return Ok(false);
+            };
+            let diff = p - target;
+            let diff_len = diff.length();
+            let deriv_len = deriv.length();
+            if !diff_len.is_finite() || diff_len <= crate::math::EFF_ZERO || !deriv_len.is_finite()
+            {
+                return Ok(false);
+            }
+            let dot = diff.dot(deriv);
+            if !dot.is_finite() {
+                return Ok(false);
+            }
+            let eps = crate::math::EFF_ZERO * diff_len * deriv_len;
+            Ok(if at_min { dot > eps } else { dot < -eps })
+        };
+    let other_v_side = inner_side(uv.y, domain.min().y, v_tol);
+    if at_u_min
+        && decreases_across(
+            Point2::new(domain.max().x, uv.y),
+            Side::Left,
+            other_v_side,
+            true,
+            true,
+        )?
+    {
+        return Ok(true);
+    }
+    if at_u_max
+        && decreases_across(
+            Point2::new(domain.min().x, uv.y),
+            Side::Right,
+            other_v_side,
+            true,
+            false,
+        )?
+    {
+        return Ok(true);
+    }
+    let other_u_side = inner_side(uv.x, domain.min().x, u_tol);
+    if at_v_min
+        && decreases_across(
+            Point2::new(uv.x, domain.max().y),
+            other_u_side,
+            Side::Left,
+            false,
+            true,
+        )?
+    {
+        return Ok(true);
+    }
+    if at_v_max
+        && decreases_across(
+            Point2::new(uv.x, domain.min().y),
+            other_u_side,
+            Side::Right,
+            false,
+            false,
+        )?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The single 3D surface foot of `target` among `sols`, discarding spurious periodic-seam
+/// boundary clamps (where distance strictly decreases across the periodic seam) and collapsing
+/// multiple UV solutions that represent the same point on a periodic seam of `surface`
+/// (parameters differing only by full periods of `domain` in periodic directions, evaluating to
+/// the same 3D point within [`EFF_ZERO`]).
 /// Returns `Ok(None)` when `sols` is empty or contains genuinely distinct 3D feet.
 ///
 /// # Errors
-/// Those of [`Surface::evaluate_point`].
+/// Those of [`Surface::evaluate`] and [`Surface::evaluate_point`].
 pub(crate) fn unique_surface_foot(
     k: &Kernel,
     surface: &Surface,
     periodic: [i32; 2],
     domain: &Extent2d,
+    target: Point3,
     sols: &[Point2],
 ) -> Result<Option<Point2>> {
     let Some((&first, rest)) = sols.split_first() else {
@@ -358,6 +478,20 @@ pub(crate) fn unique_surface_foot(
     let v_periodic = periodic[1] != 0 && dv.is_finite() && dv > 0.0;
     let u_tol = crate::math::EFF_ZERO * (1.0 + du.abs());
     let v_tol = crate::math::EFF_ZERO * (1.0 + dv.abs());
+    let mut kept = Vec::new();
+    for &s in sols {
+        if !is_periodic_seam_clamp(
+            k, surface, domain, u_periodic, v_periodic, u_tol, v_tol, s, target,
+        )? {
+            kept.push(s);
+        }
+    }
+    let Some((&first, rest)) = kept.split_first() else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
     let p0 = surface.evaluate_point(k, first)?;
     for &s in rest {
         let dx = (s.x - first.x).abs();
@@ -782,6 +916,7 @@ fn initial_setup(
             base2,
             surface2.surface.is_periodic(),
             &base2_domain,
+            pnt,
             &sols,
         )?
         else {
@@ -2722,22 +2857,155 @@ mod tests {
             Point2::new(dom.min().x, mid_v),
             Point2::new(dom.max().x, mid_v),
         ];
+        let on_seam = Point3::new(10.0, 0.0, 5.0);
         // Same 3D seam point on a u-periodic cylinder collapses to the first foot.
         assert_eq!(
-            unique_surface_foot(&k, &surf, [1, 0], &dom, &seam_feet).unwrap(),
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_seam, &seam_feet).unwrap(),
             Some(seam_feet[0])
         );
         // Non-periodic flag refuses multiple solutions even if 3D points match.
         assert_eq!(
-            unique_surface_foot(&k, &surf, [0, 0], &dom, &seam_feet).unwrap(),
+            unique_surface_foot(&k, &surf, [0, 0], &dom, on_seam, &seam_feet).unwrap(),
             None
         );
-        // Distinct 3D points on opposite sides of the cylinder are never collapsed.
+        // Distinct 3D points on opposite sides of the cylinder (target on axis) are never collapsed.
         let mid_u = 0.5 * (dom.min().x + dom.max().x);
         let distinct = [Point2::new(dom.min().x, mid_v), Point2::new(mid_u, mid_v)];
+        let on_axis = Point3::new(0.0, 0.0, 5.0);
         assert_eq!(
-            unique_surface_foot(&k, &surf, [1, 0], &dom, &distinct).unwrap(),
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_axis, &distinct).unwrap(),
             None
+        );
+        // Target just below the periodic seam: the clamped boundary foot at u_min is discarded
+        // because distance decreases stepping across the seam, returning the true interior foot.
+        let near_seam = Point3::new(10.0, -1.0e-3, 5.0);
+        let true_foot = Point2::new(dom.max().x - 5.0e-4, mid_v);
+        let clamped_and_true = [Point2::new(dom.min().x, mid_v), true_foot];
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, near_seam, &clamped_and_true).unwrap(),
+            Some(true_foot)
+        );
+    }
+
+    /// A slightly kinked closed B-spline seam where the true minimum sits at the V-shaped seam
+    /// keeps both seam names and collapses them to one foot; a near-seam clamp still drops only
+    /// the clamped name.
+    #[test]
+    fn unique_surface_foot_preserves_kinked_periodic_seam_minimum() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        // Closed 3-span quadratic B-spline tube with a slight outward V-kink at the seam (5.02, 0).
+        let ring = [
+            (5.02, 0.0),
+            (5.0, 5.0),
+            (0.0, 5.0),
+            (-5.0, 0.0),
+            (0.0, -5.0),
+            (5.0, -5.0),
+            (5.02, 0.0),
+        ];
+        let net: Vec<Vec<CPoint>> = ring
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)])
+            .collect();
+        let nurb = crate::nurbs::srf_basic::Surface::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surf = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mid_v = 0.5 * (dom.min().y + dom.max().y);
+        let seam_feet = [
+            Point2::new(dom.min().x, mid_v),
+            Point2::new(dom.max().x, mid_v),
+        ];
+        // Target directly outside the V-seam: both domain-side slopes point away from the seam,
+        // so wrapped-side evaluation keeps both names and collapses them to one foot.
+        let on_kink = Point3::new(10.0, 0.0, 5.0);
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_kink, &seam_feet).unwrap(),
+            Some(seam_feet[0])
+        );
+        // Target shifted below the seam: stepping left across u_min decreases distance, so u_min
+        // is discarded as a clamp while the interior foot survives.
+        let below_kink = Point3::new(10.0, -0.5, 5.0);
+        let interior = Point2::new(dom.max().x - 0.05, mid_v);
+        assert_eq!(
+            unique_surface_foot(
+                &k,
+                &surf,
+                [1, 0],
+                &dom,
+                below_kink,
+                &[Point2::new(dom.min().x, mid_v), interior],
+            )
+            .unwrap(),
+            Some(interior)
+        );
+    }
+
+    /// On a both-periodic torus, all four UV names of a seam corner collapse to one foot, while a
+    /// target just past both seams discards the corner and side clamps and returns the true foot.
+    #[test]
+    fn unique_surface_foot_handles_both_periodic_torus_corner() {
+        let mut k = Kernel::default();
+        let torus = crate::primitive::api_primitives::create_torus(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            2.0,
+        )
+        .unwrap();
+        let surf = torus
+            .faces()
+            .ids()
+            .filter_map(|f| crate::topology::face::p2::surface(&torus, f).ok().flatten())
+            .find(|s| matches!(s.kind(), SurfaceKind::Torus(_)))
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let corners = [
+            Point2::new(dom.min().x, dom.min().y),
+            Point2::new(dom.max().x, dom.min().y),
+            Point2::new(dom.min().x, dom.max().y),
+            Point2::new(dom.max().x, dom.max().y),
+        ];
+        let p_corner = surf.evaluate_point(&k, corners[0]).unwrap();
+        let n_corner = surf
+            .evaluate_normal(&k, corners[0], Side::Right, Side::Right)
+            .unwrap()
+            .unitize()
+            .unwrap();
+        let at_corner = p_corner + n_corner * 3.0;
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 1], &dom, at_corner, &corners).unwrap(),
+            Some(corners[0])
+        );
+
+        let true_foot = Point2::new(dom.max().x - 1.0e-3, dom.max().y - 1.0e-3);
+        let p_true = surf.evaluate_point(&k, true_foot).unwrap();
+        let n_true = surf
+            .evaluate_normal(&k, true_foot, Side::Left, Side::Left)
+            .unwrap()
+            .unitize()
+            .unwrap();
+        let near_corner = p_true + n_true * 3.0;
+        let with_clamps = [
+            Point2::new(dom.min().x, dom.min().y),
+            Point2::new(dom.min().x, true_foot.y),
+            Point2::new(true_foot.x, dom.min().y),
+            true_foot,
+        ];
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 1], &dom, near_corner, &with_clamps).unwrap(),
+            Some(true_foot)
         );
     }
 }

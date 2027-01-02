@@ -108,6 +108,9 @@ const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn 
 const CHANGED_AREA: &str = "its changed faces have an area of ";
 const CHANGED_VOLUME: &str = "volume ";
 const CHANGED_CENTRE: &str = "its centre of mass is at ";
+/// How the difference starts of a body whose saved shape cannot be measured, where the rebuilt one
+/// has a volume ([`changed_size`]). The saved one is not kept ([`keep_bodies`]).
+const GAINED_VOLUME: &str = "it had no volume that could be measured, ";
 /// How the difference starts of a body the rebuild makes in several pieces ([`in_pieces`]).
 const IN_PIECES: &str = "1 body saved, ";
 /// How many rim points of a face its inside points are spread towards.
@@ -446,7 +449,8 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// ([`without_same_faces`]), have their area measured, and none where all of
 /// those are planes, cylinders, cones, spheres and tori, which cannot fold between the same edges.
 /// The volume is measured then too only where a face points the other way ([`points_another_way`]).
-/// A body that cannot be measured is not said to differ.
+/// A saved solid that cannot be measured, one that faces inward, differs from a rebuilt one with a
+/// volume (#3058). Any other body that cannot be measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -496,7 +500,13 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     #[cfg(test)]
     MEASURED.with(|n| n.set(n.get() + 1));
-    let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
+    let mb = solidcraft_kernel::measure_mass(b).ok()?;
+    let ma = match solidcraft_kernel::measure_mass(a) {
+        Ok(ma) => ma,
+        // (stopped work says nothing of the body)
+        Err(solidcraft_kernel::KernelError::Stopped(_)) => return None,
+        Err(_) => return (mb.volume > 0.0).then(|| format!("{GAINED_VOLUME}{:.3} mm³ rebuilt", mb.volume)),
+    };
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
     if (ma.volume - mb.volume).abs() > volume_tol {
         return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
@@ -2360,7 +2370,7 @@ fn reached(doc: &Document, model: &solidcraft_doc::Model, feature: u64) -> BTree
 }
 
 /// The bodies a step of kind `kind` works on in `state`, by name or by the features that made them.
-fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
+pub(super) fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
     let mut names = kind.input_bodies();
     if let FeatureKind::Combine { tool_features: by, .. }
     | FeatureKind::BoundaryFill { tool_features: by, .. }
@@ -2987,6 +2997,14 @@ fn keep_bodies(
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
+                body.name
+            ));
+            continue;
+        }
+        // A saved shape without a volume is no use to later steps, which the kernel refuses on it.
+        if why.starts_with(GAINED_VOLUME) {
+            warnings.push(format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt",
                 body.name
             ));
             continue;
@@ -4158,6 +4176,44 @@ impl Session {
         self.keeping_row_checks(false, |s| Ok(s.take_recheck(wait))).unwrap_or_default()
     }
 
+    /// Take the rebuilds `done` took, a copy of this session ([`Session::scratch`]) a save ran on,
+    /// so that none of them runs here again and the next save has none to wait for (#45861). Each
+    /// is taken as [`Session::settle_recheck`] takes it, and only for the design it is of: one
+    /// edited since is rebuilt as it is now, as always. What they say, the save has said. Nothing
+    /// during a live edit or an open sketch, as there, and nothing where neither had one.
+    pub fn take_rebuilds_of(&mut self, done: &Session) {
+        if self.recheck.is_none() || done.rebuilds_taken.is_empty() {
+            return;
+        }
+        let mut took = false;
+        self.rebuilds_taken.clone_from(&done.rebuilds_taken);
+        while let Some(recheck) = self.recheck.clone().filter(|recheck| self.took_in_a_copy(recheck)) {
+            self.settle_recheck(false);
+            if self.recheck.as_ref().is_some_and(|left| Arc::ptr_eq(left, &recheck)) {
+                break;
+            }
+            took = true;
+        }
+        self.rebuilds_taken = Vec::new();
+        // The names the save pinned in the copy, which the file has.
+        if took && !self.rechecking() {
+            self.pin_body_names();
+            self.pin_dropped_link_names();
+        }
+    }
+
+    /// Whether a copy of this session took `recheck` ([`Session::take_rebuilds_of`]): it has ended.
+    fn took_in_a_copy(&self, recheck: &Arc<Recheck>) -> bool {
+        !self.is_copy && self.rebuilds_taken.iter().any(|taken| Arc::ptr_eq(taken, recheck))
+    }
+
+    /// Have `next`, a rebuild of the design as it is now, which has not started, run beside the
+    /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`]).
+    fn rebuild_again(&mut self, next: Option<Arc<Recheck>>) {
+        let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && !edited(&taken.doc, &self.doc)).cloned();
+        self.recheck = taken.or(next);
+    }
+
     fn take_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
@@ -4167,14 +4223,18 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, new, hardware, sketches, to_check, kept, ahead } = match recheck.rebuilt(wait) {
-            None => {
-                self.recheck = Some(recheck);
-                return Vec::new();
-            }
-            Some(None) => return Vec::new(),
-            Some(Some(rebuilt)) => rebuilt,
-        };
+        let Rebuilt { model: rebuilt, realigned, differs, refused, new, hardware, sketches, to_check, kept, ahead } =
+            match recheck.rebuilt(wait || self.took_in_a_copy(&recheck)) {
+                None => {
+                    self.recheck = Some(recheck);
+                    return Vec::new();
+                }
+                Some(None) => return Vec::new(),
+                Some(Some(rebuilt)) => rebuilt,
+            };
+        if self.is_copy {
+            self.rebuilds_taken.push(recheck.clone());
+        }
         let ids_fresh = self.issued_ids <= recheck.id_floor;
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
@@ -4214,7 +4274,8 @@ impl Session {
             if early.is_some() {
                 let steps = self.unsettled_steps();
                 let id_floor = self.issued_ids.max(self.doc.next_id);
-                self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation());
+                let next = Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation());
+                self.rebuild_again(next);
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return said_before(to_check, sketches, later);
             }
@@ -4225,7 +4286,8 @@ impl Session {
                     told.push((body, why));
                 }
             }
-            self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
+            let next = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
+            self.rebuild_again(next);
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return said_before(to_check, sketches, later);
         }
@@ -5739,6 +5801,56 @@ mod tests {
         let (outer, cavity) = (4500.0 - 80.0 * std::f64::consts::PI, 2352.0 - 108.0 * std::f64::consts::PI);
         let want = format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", outer + cavity, outer - cavity);
         assert_eq!(difference(&saved, Some(other)), Some(want));
+    }
+
+    /// `body` with the faces of its shells `turned` pointing the other way.
+    #[cfg(feature = "solidcore")]
+    fn shells_turned(body: &solidcraft_kernel::Body, turned: &[usize]) -> solidcraft_kernel::Body {
+        let mut record = body.record().clone();
+        for shell in turned {
+            let solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. } = &mut record.shells[*shell] else { panic!("a shell of faces") };
+            faces.iter_mut().for_each(|face| face.forward = !face.forward);
+        }
+        solidcraft_kernel::Body::from_record(record.canonical().unwrap().brep).unwrap()
+    }
+
+    /// #3058: a saved solid that faces inward has no volume to measure. Where the rebuilt one has
+    /// one, the open says so with it and shows the rebuilt body, with no undo step. Where neither
+    /// can be measured (`-20³ + 18³` and `-20³ - 18³`), nothing is said, though faces of the two
+    /// point different ways, so both were looked at.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_body_without_a_volume_is_said_only_where_the_rebuilt_one_has_one() {
+        let hollow = hollow_cube();
+        let with = |body: &solidcraft_kernel::Body| {
+            let mut s = hollow_cube();
+            Arc::make_mut(&mut s.model.results.last_mut().unwrap().state).bodies[0].body = body.clone();
+            s
+        };
+        let cube = hollow.model.state().body("Cube").unwrap().body.clone();
+        let (inward, both) = (shells_turned(&cube, &[0]), shells_turned(&cube, &[0, 1]));
+        for body in [&inward, &both] {
+            assert!(solidcraft_kernel::measure_mass(body).is_err(), "no volume to measure");
+        }
+        let opened = |was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body| {
+            let old = with(was);
+            let saved = old.model.saved(&old.doc).expect("saved model");
+            let mut s = with(now);
+            super::MEASURED.with(|n| n.set(0));
+            let steps = s.undo.len();
+            let said = super::keep_saved_model(&mut s, &saved);
+            assert!(super::MEASURED.with(std::cell::Cell::get) > 0, "the two are measured");
+            assert_eq!(s.undo.len(), steps, "nothing is kept as saved");
+            said
+        };
+        let said = opened(&inward, &cube);
+        let [line] = said.as_slice() else { panic!("one line: {said:?}") };
+        assert_eq!(
+            line,
+            "Cube came out differently when this version of SolidCraft rebuilt the design (it had no volume that could be measured, 2168.000 mm³ rebuilt): it is shown as rebuilt"
+        );
+        assert_eq!(opened(&both, &inward), Vec::<String>::new(), "neither can be measured");
+        assert_eq!(opened(&inward, &both), Vec::<String>::new(), "neither can be measured");
     }
 
     /// Opening a design whose saved model has the cavity filled says so. The saved body can't be
