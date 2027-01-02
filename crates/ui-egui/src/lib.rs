@@ -4522,16 +4522,17 @@ impl SolveApp {
             return;
         }
         // One selected placement opens Move/Copy on it the same way as its Browser menu (it
-        // moves by its placement), retaining the exact instance path and the grounding and
-        // rigid-group restrictions, and asking nothing about its pending move first. Selected
-        // bodies, or a component picked in the tree, open Move/Copy on those.
+        // moves by its placement), retaining the exact instance path and asking nothing about
+        // its pending move first. The menu row is off for a grounded or rigidly grouped one, and
+        // running it would do nothing without a word (#46595): the panel moves a grounded one,
+        // and says what holds the other. Selected bodies, or a component picked in the tree,
+        // open Move/Copy on those.
         if id == "solid.move"
             && let [solidcraft_engine::Sel::Occurrence { path }] = self.session.selection.as_slice()
         {
-            let target = context_menu::Target::Occurrence { path: path.clone() };
-            if let Some(item) = context_menu::items(self, &target).into_iter().find(|item| item.id == "ui.moveOccurrence") {
-                context_menu::run_item(self, &item, egui::Pos2::ZERO);
-            }
+            let path = path.clone();
+            joint_handles::close(self);
+            dialogs_move::open_on_occurrences(self, vec![path], false);
             return;
         }
         if matches!(id, "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check") {

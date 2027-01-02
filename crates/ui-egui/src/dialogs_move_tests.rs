@@ -4511,6 +4511,32 @@ fn a_grounded_component_moves_in_move_copy_and_stays_grounded() {
 }
 
 #[test]
+fn the_move_copy_command_opens_on_one_selected_component_that_is_held() {
+    // Grounded, as a design's first component is: the panel opens and can move it (#46595).
+    let (mut h, base, part, joint) = jointed_pair_harness("rigid", [0.0, 0.0, 1.0]);
+    h.app.session.selection = vec![occurrence(&[base])];
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_ref().expect("Move/Copy opens on a grounded component");
+    assert_eq!(placements(d), vec![vec![base]]);
+    assert!(can_edit_values(&h.app, d));
+    type_x(&mut h, "10 mm");
+    press_ok(&mut h);
+    let x = apply_point(&h.app.session.occurrence_placement(&[base]).unwrap().world, Vec3::ZERO).x;
+    assert!((x - 10.0).abs() < 1e-6, "the grounded component moved to {x}");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == base && o.grounded), "it stays grounded");
+    // In a rigid group: the panel opens too, and says what holds it.
+    h.app.run("joint.delete", json!({"joint": joint})).unwrap();
+    h.app.run("joint.rigid_group", json!({"occurrences": [base, part]})).unwrap();
+    h.app.session.selection = vec![occurrence(&[part])];
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_ref().expect("Move/Copy opens on a component of a rigid group");
+    assert_eq!(placements(d), vec![vec![part]]);
+    let c = constraint(&h.app, d);
+    assert!(matches!(c, MoveConstraint::FullyConstrained { .. }), "got {c:?}");
+    assert!(c.note().is_some_and(|note| !note.is_empty()), "the panel says why it can't move");
+}
+
+#[test]
 fn slider_joint_limits_triad_drag_and_drives_joint() {
     let (mut h, _, part, joint_id) = jointed_pair_harness("slider", [1.0, 0.0, 0.0]);
     open_on_occurrence(&mut h.app, vec![part], false);
