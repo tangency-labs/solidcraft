@@ -27,13 +27,16 @@ use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::nurbs_crv::{basis_eval, to_euclid};
 use crate::nurbs::srf_basic::Surface;
-use crate::sweep::skin_ends::prepared;
+use crate::sweep::skin_ends::{leave_fields, prepared, AskedTangents, EndTangent, Leave};
 use std::ops::Range;
 
 const OP: &str = "sweep::skin_through_stack";
 
 /// Why a loft is refused whose wall runs through itself however it is made, and what to do.
 pub const WALLS_CROSS: &str = "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart";
+
+/// As [`WALLS_CROSS`], for a loft asked to leave an end section in a certain way.
+pub const WALLS_CROSS_AT_END: &str = "loft walls cross between sections with the angle, strength or continuity asked for at an end: make one loft between each two neighbouring sections and join them";
 
 /// What becomes of a loft whose wall is shown to run through itself or back past a section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +49,16 @@ pub enum LoftWalls {
     Refused,
     /// The wall stays as it is, and is not looked at.
     AsTheyAre,
+}
+
+/// What counts against a wall that turns back in height at an inner section's plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Folds {
+    /// The turn itself ([`FOLD`]).
+    Count,
+    /// Only where its contours cross or turn inside out: a wall may hang over a section it runs
+    /// through and bound a solid all the same.
+    WhereTheyCross,
 }
 
 /// How finely a wall is sampled.
@@ -539,7 +552,7 @@ fn contours_at_each(wall: &Samples, heights: &[f64]) -> Vec<Contours> {
 
 /// Whether the closed wall `surface` (its sections U isoparameters) through the sections of
 /// `stack` is shown to be no wall of a solid through them: it passes the first or last plane by
-/// more than [`PAST`] of the gap beside it, folds through another section's plane ([`FOLD`]),
+/// more than [`PAST`] of the gap beside it, folds through another section's plane (as `folds` says),
 /// shrinks to a point between sections, or its contour at some height crosses itself or bounds
 /// an inside turned out ([`MARGIN`]). `false` proves nothing: a wall of more than
 /// [`MOST_POINTS`] is not looked at.
@@ -547,9 +560,10 @@ pub(crate) fn stack_skin_is_wrong(
     k: &Kernel,
     surface: &BSplineSurface,
     stack: &Stack<'_>,
+    folds: Folds,
 ) -> Result<bool> {
     for grid in GRIDS {
-        if !is_wrong_on(k, surface, stack, grid)? {
+        if !is_wrong_on(k, surface, stack, grid, folds)? {
             return Ok(false);
         }
     }
@@ -562,6 +576,7 @@ fn is_wrong_on(
     surface: &BSplineSurface,
     stack: &Stack<'_>,
     grid: Grid,
+    counts: Folds,
 ) -> Result<bool> {
     let Some(wall) = columns_of(k, surface, stack, grid)? else {
         return Ok(false);
@@ -599,7 +614,7 @@ fn is_wrong_on(
                 .flatten()
                 .any(|c| c.len() > 1)
         };
-        if folds(at - margin) && folds(at + margin) {
+        if counts == Folds::Count && folds(at - margin) && folds(at + margin) {
             return Ok(true);
         }
     }
@@ -781,8 +796,27 @@ fn eased(a: f64, b: f64) -> f64 {
 /// A layer's skin and where each section's knots went in it.
 pub(crate) type MappedSkin = (BSplineSurface, Option<Vec<Option<KnotMap>>>);
 
+/// How a loft's wall is asked to leave its end sections, for [`skinned_surfaces_through_stack`].
+#[derive(Clone, Copy)]
+pub(crate) enum StackEnds<'a> {
+    /// As the wall runs.
+    Free,
+    /// Along a direction at one end or both ([`EndTangent`]), of order 1. Where the speed asked for
+    /// would lift the wall by more than [`MOST_ROUNDING`] times an even rise it is less, along the
+    /// same direction: from about 3 times on the wall runs past the next section and turns back.
+    Tangents([Option<EndTangent>; 2]),
+    /// Turned and scaled from the wall without a condition ([`Leave`]): the walls of `free`, one
+    /// for each layer, or this module's own where there are none. Their direction counts; how fast
+    /// the wall rises at the end is this module's wall's.
+    Leaves {
+        leaves: [Leave; 2],
+        free: Option<&'a [MappedSkin]>,
+    },
+}
+
 /// Sections made compatible for [`skinned_surfaces_through_stack`]: one wall of the loft.
 struct Layer {
+    curves: Vec<Curve>,
     /// The parameter of each section, and the gaps between them.
     ts: Vec<f64>,
     gaps: Vec<f64>,
@@ -795,6 +829,8 @@ struct Layer {
     /// The steps between sections over their gaps.
     steps: Vec<Vec<(Vec3, f64)>>,
     maps: Option<Vec<Option<KnotMap>>>,
+    /// The derivatives across the end sections that are asked for as directions.
+    fields: [Option<Vec<CPoint>>; 2],
 }
 
 /// How far a whole section moves within its plane: its farthest control point.
@@ -811,21 +847,24 @@ fn sideways(stack: &Stack<'_>, d: &[(Vec3, f64)]) -> f64 {
 /// mix of its whole sections, so a bore that is a smaller copy of its block stays inside it.
 /// `ease` from 1 down to 0 scales the wall's lean at the sections; at 0 it meets every
 /// section square to its plane. The maps say where each section's knots went, as
-/// `skinned_surface_with_chord_ends` gives them.
+/// `skinned_surface_with_chord_ends` gives them. An end that `ends` asks for has its own
+/// derivative in the place of the wall's: each piece is a cubic by its ends' derivatives, so only the
+/// control row beside that end moves, and the wall is the same from the next section on.
 ///
 /// # Errors
 ///
 /// `InvalidInput` for other heights than one per section, in order, and those of making the
-/// sections compatible and of the surface.
+/// sections compatible, of the end derivatives and of the surface.
 pub(crate) fn skinned_surfaces_through_stack(
     layers: &[Vec<BSplineCurve>],
     stack: &Stack<'_>,
     ease: f64,
     want_maps: bool,
+    ends: StackEnds<'_>,
 ) -> Result<Vec<MappedSkin>> {
     let layers = layers
         .iter()
-        .map(|sections| layer_of(sections, stack, want_maps))
+        .map(|sections| layer_of(sections, stack, want_maps, ends))
         .collect::<Result<Vec<_>>>()?;
     let mut moves = vec![0.0_f64; stack.heights.len().saturating_sub(1)];
     for layer in &layers {
@@ -844,40 +883,166 @@ pub(crate) fn skinned_surfaces_through_stack(
         .iter()
         .map(|layer| inner_slopes(&layer.steps, &shares))
         .collect();
-    let longer: Vec<f64> = moves
-        .iter()
-        .zip(moves.iter().skip(1))
-        .enumerate()
-        .map(|(i, (g, h))| {
-            // Where the wall runs far sideways in a small gap and turns back at the section, it
-            // turns on a radius of the derivative squared over that run: a longer one rounds the
-            // rim. Up to 3 times a step's own derivative, a cubic between two values stays
-            // between them.
-            let steep = (g.max(*h) / stack.last.abs()).sqrt();
-            let slope = inner
-                .iter()
-                .filter_map(|slopes| slopes.get(i))
-                .map(|slope| sideways(stack, slope))
-                .fold(0.0, f64::max);
-            let lean = ease * slope / g.min(*h);
-            let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
-            let by = steep.min(most).min(MOST_ROUNDING);
-            if by > 1.0 {
-                by
-            } else {
-                1.0
-            }
-        })
-        .collect();
+    let longer = |ease: f64| -> Vec<f64> {
+        moves
+            .iter()
+            .zip(moves.iter().skip(1))
+            .enumerate()
+            .map(|(i, (g, h))| {
+                // Where the wall runs far sideways in a small gap and turns back at the section, it
+                // turns on a radius of the derivative squared over that run: a longer one rounds the
+                // rim. Up to 3 times a step's own derivative, a cubic between two values stays
+                // between them.
+                let steep = (g.max(*h) / stack.last.abs()).sqrt();
+                let slope = inner
+                    .iter()
+                    .filter_map(|slopes| slopes.get(i))
+                    .map(|slope| sideways(stack, slope))
+                    .fold(0.0, f64::max);
+                let lean = ease * slope / g.min(*h);
+                let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
+                let by = steep.min(most).min(MOST_ROUNDING);
+                if by > 1.0 {
+                    by
+                } else {
+                    1.0
+                }
+            })
+            .collect()
+    };
     layers
-        .into_iter()
+        .iter()
         .zip(&inner)
-        .map(|(layer, inner)| skin_of(layer, inner, &longer, stack, ease))
+        .enumerate()
+        .map(|(i, (layer, inner))| {
+            let skin = skin_of(layer, inner, &longer(ease), stack, ease)?;
+            let fields = match ends {
+                StackEnds::Free => return Ok(skin),
+                StackEnds::Tangents(_) => layer.fields.clone(),
+                StackEnds::Leaves { leaves, free } => {
+                    // (the direction it is turned from is the whole wall's, however this one is eased)
+                    let own = skin_of(layer, inner, &longer(1.0), stack, 1.0)?.0;
+                    let given = free.and_then(|free| free.get(i)).map(|(s, _)| s);
+                    left(layer, leaves, &own, given, stack)?.map(Some)
+                }
+            };
+            Ok((with_end_fields(layer, &skin.0, fields)?, skin.1))
+        })
         .collect()
 }
 
+/// The height a homogeneous derivative `d` at the point `p` lifts it by, along `stack`'s normal.
+fn rise(stack: &Stack<'_>, d: &CPoint, p: &CPoint) -> f64 {
+    let along = Vec3::new(d.x, d.y, d.z);
+    let moved = if d.w == NOW {
+        along
+    } else {
+        (along - p.to_euclid() * d.w) * (1.0 / p.w)
+    };
+    stack.unit.dot(moved)
+}
+
+/// The derivatives at the two ends of `layer` that `leaves` ask for, turned from the direction of
+/// the skin `given` and as fast as `own`, this module's; from `own` alone where `given` does not rise
+/// at an end or is made on other knots.
+fn left(
+    layer: &Layer,
+    leaves: [Leave; 2],
+    own: &BSplineSurface,
+    given: Option<&BSplineSurface>,
+    stack: &Stack<'_>,
+) -> Result<[Vec<CPoint>; 2]> {
+    let net = |s: &BSplineSurface| {
+        s.gw_nurb().cloned().ok_or(SolidError::PortInvariant {
+            operation: OP,
+            reason: "a skin made from its NURB has one",
+        })
+    };
+    let (own, plain) = (net(own)?, [Leave::default(); 2]);
+    let wanted = leave_fields(&layer.curves, &own, leaves)?;
+    let Some(given) = given.map(net).transpose()? else {
+        return Ok(wanted);
+    };
+    // How fast each rises at its ends without the leaves.
+    let rises = |skin: &Surface| -> Result<[f64; 2]> {
+        let fields = leave_fields(&layer.curves, skin, plain)?;
+        let ends = [layer.curves.first(), layer.curves.last()];
+        let at = |field: &[CPoint], end: Option<&Curve>| {
+            let (Some(d), Some(p)) = (field.first(), end.and_then(|c| c.cpts().first())) else {
+                return 0.0;
+            };
+            rise(stack, d, p) * stack.last.signum()
+        };
+        let [first, last] = &fields;
+        Ok([at(first, ends[0]), at(last, ends[1])])
+    };
+    let (Ok(own), Ok(rises), Ok(turned)) = (
+        rises(&own),
+        rises(&given),
+        leave_fields(&layer.curves, &given, leaves),
+    ) else {
+        return Ok(wanted);
+    };
+    let mut out = wanted;
+    for (((slot, turned), own), given) in out.iter_mut().zip(turned).zip(own).zip(rises) {
+        let by = own / given;
+        if given > 0.0 && by > 0.0 && by.is_finite() {
+            *slot = turned.iter().map(|d| d.scale(by)).collect();
+        }
+    }
+    Ok(out)
+}
+
+/// `skin` (of `layer`) with the derivatives `fields` across its end sections, each where there is one.
+fn with_end_fields(
+    layer: &Layer,
+    skin: &BSplineSurface,
+    fields: [Option<Vec<CPoint>>; 2],
+) -> Result<BSplineSurface> {
+    let wrong = || SolidError::PortInvariant {
+        operation: OP,
+        reason: "a skin through a stack has a control row beside each end section",
+    };
+    let nurb = skin.gw_nurb().ok_or_else(wrong)?;
+    let mut net: Vec<Vec<CPoint>> = nurb.rows().map(<[CPoint]>::to_vec).collect();
+    let last = net.len().checked_sub(1).ok_or_else(wrong)?;
+    let [first_field, last_field] = fields;
+    let gaps = [layer.gaps.first(), layer.gaps.last()];
+    for (field, at, beside, gap, toward) in [
+        (first_field, 0, 1, gaps[0], 1.0),
+        (last_field, last, last.saturating_sub(1), gaps[1], -1.0),
+    ] {
+        let Some(field) = field else { continue };
+        let (end, gap) = (net.get(at).ok_or_else(wrong)?, gap.ok_or_else(wrong)?);
+        if field.len() != end.len() {
+            return Err(wrong());
+        }
+        // (a third of the way into the gap along the derivative, in homogeneous coordinates)
+        let row = end
+            .iter()
+            .zip(&field)
+            .map(|(p, d)| CPoint::sum(*p, d.scale(toward * gap / 3.0)))
+            .collect();
+        *net.get_mut(beside).ok_or_else(wrong)? = row;
+    }
+    let skin = Surface::new(
+        net,
+        nurb.p(),
+        nurb.q(),
+        nurb.u_knots().to_vec(),
+        nurb.v_knots().to_vec(),
+    )?;
+    skin.weights_are_valid()?;
+    Ok(BSplineSurface::keeping_knots(&skin))
+}
+
 /// The sections of one wall, made compatible.
-fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool) -> Result<Layer> {
+fn layer_of(
+    cross_sections: &[BSplineCurve],
+    stack: &Stack<'_>,
+    want_maps: bool,
+    ends: StackEnds<'_>,
+) -> Result<Layer> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let mut curves: Vec<Curve> = cross_sections
         .iter()
@@ -889,11 +1054,20 @@ fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool)
             .map(|c| Some(KnotMap::identity(c.knots())))
             .collect()
     });
+    let asked = match ends {
+        StackEnds::Tangents(ends) => Some(AskedTangents::of(ends)?),
+        StackEnds::Free | StackEnds::Leaves { .. } => None,
+    };
+    let (mut riders, rider_of) = asked
+        .as_ref()
+        .map_or(Ok((Vec::new(), [None, None])), |asked| {
+            asked.riders(&curves)
+        })?;
     let ts = prepared(
         &mut curves,
         Some(stack.heights),
         maps.as_deref_mut(),
-        &mut Vec::new(),
+        &mut riders,
         true,
         false,
     )?;
@@ -937,7 +1111,26 @@ fn layer_of(cross_sections: &[BSplineCurve], stack: &Stack<'_>, want_maps: bool)
                 .collect()
         })
         .collect();
+    let mut fields = match &asked {
+        Some(asked) => asked.fields(&curves, &riders, rider_of, &ts)?,
+        None => [None, None],
+    };
+    let most = MOST_ROUNDING * stack.last.abs();
+    for (field, end) in fields.iter_mut().zip([curves.first(), curves.last()]) {
+        for (d, p) in field
+            .iter_mut()
+            .flatten()
+            .zip(end.map_or(&[][..], Curve::cpts))
+        {
+            let up = rise(stack, d, p).abs();
+            if up > most {
+                *d = d.scale(most / up);
+            }
+        }
+    }
     Ok(Layer {
+        curves,
+        fields,
         ts,
         gaps,
         degree,
@@ -969,7 +1162,7 @@ fn inner_slopes(steps: &[Vec<(Vec3, f64)>], shares: &[f64]) -> Vec<Vec<(Vec3, f6
 /// The skin of one wall: `inner` its derivatives at the inner sections, each taken `longer`
 /// times as long.
 fn skin_of(
-    layer: Layer,
+    layer: &Layer,
     inner: &[Vec<(Vec3, f64)>],
     longer: &[f64],
     stack: &Stack<'_>,
@@ -984,6 +1177,7 @@ fn skin_of(
         rows,
         steps,
         maps,
+        ..
     } = layer;
     let up = stack.unit * stack.last;
     // An end's derivative: its piece bends one way, from the inner section's on.
@@ -1009,7 +1203,7 @@ fn skin_of(
     slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
 
     let made = |p: Vec3, w: f64| {
-        if rational {
+        if *rational {
             CPoint::weighted(p, w)
         } else {
             let mut c = CPoint::from_point(p);
@@ -1050,11 +1244,11 @@ fn skin_of(
         across.extend([*t, *t]);
     }
     across.extend([t1; 4]);
-    let skin = Surface::new(net, 3, degree, across, knots)?;
+    let skin = Surface::new(net, 3, *degree, across, knots.clone())?;
     skin.weights_are_valid()?;
     // (on its own knots: moved apart, two close ones along the sections would leave the end
     // sections' edges off the caps')
-    Ok((BSplineSurface::keeping_knots(&skin), maps))
+    Ok((BSplineSurface::keeping_knots(&skin), maps.clone()))
 }
 
 #[cfg(test)]
@@ -1096,14 +1290,16 @@ mod tests {
             square(x, 4.0, 5.0),
             square(0.0, 4.0, 10.0),
         ];
-        let skins = skinned_surfaces_through_stack(&[block, bore], &stack, 1.0, false).unwrap();
+        let skins =
+            skinned_surfaces_through_stack(&[block, bore], &stack, 1.0, false, StackEnds::Free)
+                .unwrap();
         let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
         let [a, b] = walls.as_slice() else {
             panic!("two walls");
         };
         [
-            stack_skin_is_wrong(&k, a, &stack).unwrap(),
-            stack_skin_is_wrong(&k, b, &stack).unwrap(),
+            stack_skin_is_wrong(&k, a, &stack, Folds::Count).unwrap(),
+            stack_skin_is_wrong(&k, b, &stack, Folds::Count).unwrap(),
             stack_skins_cross(&k, &walls, &stack).unwrap(),
         ]
     }
@@ -1168,7 +1364,9 @@ mod tests {
             sections([4.0, 9.2, 10.85, 10.55]),
         ];
         for (ease, crossing) in [(1.0, true), (0.0, false)] {
-            let skins = skinned_surfaces_through_stack(&layers, &stack, ease, false).unwrap();
+            let skins =
+                skinned_surfaces_through_stack(&layers, &stack, ease, false, StackEnds::Free)
+                    .unwrap();
             let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
             assert_eq!(
                 stack_skins_cross(&k, &walls, &stack).unwrap(),

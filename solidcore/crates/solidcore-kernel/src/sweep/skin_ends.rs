@@ -1101,144 +1101,26 @@ pub(crate) fn skin_with_end_tangents(
     maps: Option<&mut [Option<KnotMap>]>,
 ) -> Result<Surface> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
-    let k = cur
-        .len()
-        .checked_sub(1)
-        .filter(|k| *k >= 1)
-        .ok_or_else(|| bad("a skin with an end condition needs two sections"))?;
+    if cur.len() < 2 {
+        return Err(bad("a skin with an end condition needs two sections"));
+    }
     if dir == Direction::UV {
         return Err(bad("the skinning direction is u or v"));
     }
-    let [start, end] = ends;
-    if start.is_none() && end.is_none() {
+    if ends.iter().all(Option::is_none) {
         return Err(bad("no end condition"));
     }
-    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64, bool)>> {
-        let Some(e) = e else { return Ok(None) };
-        // (written to accept: a NaN weight or direction fails the comparison)
-        if !(e.weight > 0.0 && e.weight.is_finite()) {
-            return Err(bad("an end condition's weight is a number above 0"));
-        }
-        if !(1..=SQUARE_MOST_ORDER).contains(&e.order) {
-            return Err(bad("an end condition fixes 1 to 3 derivatives"));
-        }
-        if e.angle.is_nan() || e.angle.abs() > DRAFT_MOST_ANGLE {
-            return Err(bad(
-                "an end condition's draft is a number within 85 degrees",
-            ));
-        }
-        let unit = e
-            .direction
-            .unitize()
-            .ok()
-            .filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite())
-            .ok_or_else(|| bad("an end condition's direction has no length"))?;
-        Ok(Some((unit, e.weight, e.angle, e.by_control_points)))
-    };
     let orders = ends.map(|e| e.map_or(0, |e| e.order));
-    let (start, end) = (leave(start)?, leave(end)?);
-    // A drafted end's directions, one per control point of its section as given (its unit
-    // field: the section moved by them), made compatible with the sections.
-    let mut riders = Vec::new();
-    let mut rider_of = [None, None];
-    for (slot, (e, at, toward)) in rider_of.iter_mut().zip([(start, 0, 1.0), (end, k, -1.0)]) {
-        if let Some((unit, _, angle, _)) = e.filter(|(_, _, a, _)| *a != 0.0) {
-            let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
-            *slot = Some(riders.len());
-            riders.push(drafted_rider(section, unit, angle * toward)?);
-        }
-    }
+    let asked = AskedTangents::of(ends)?;
+    let (mut riders, rider_of) = asked.riders(cur)?;
     let ts = prepared(cur, params, maps, &mut riders, false, homogeneous_spacing)?;
-
-    // The derivative field of an end: each control point's own derivative, homogeneous (the
-    // section's point moved by it, less the point: the weight does not change across the end).
-    let field = |at: usize,
-                 beside: usize,
-                 (unit, weight, _, by_control_points): (Vec3, f64, f64, bool),
-                 last: bool,
-                 rider: Option<usize>| {
-        let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
-        let neighbour = cur.get(beside).ok_or_else(|| bad("an end section"))?;
-        let (ta, tb) = match (ts.get(at), ts.get(beside)) {
-            (Some(a), Some(b)) => (*a, *b),
-            _ => return Err(bad("an end section's parameter")),
-        };
-        let dt = (tb - ta).abs();
-        if !(dt > 0.0 && dt.is_finite()) {
-            return Err(bad("no parameter step between an end section and the next"));
-        }
-        if neighbour.cpts().len() != section.cpts().len() {
-            return Err(bad("the sections are not compatible"));
-        }
-        if let Some(r) = rider {
-            // A drafted end: one length for the section, the weight times the mean speed of
-            // its rows, along each point's drafted direction (the rider less the section).
-            let rider = riders.get(r).ok_or_else(|| bad("an end section"))?;
-            if rider.cpts().len() != section.cpts().len() {
-                return Err(bad("the sections are not compatible"));
-            }
-            let mut sum = 0.0;
-            for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
-                sum += dist_pt_pt(p.to_euclid(), q.to_euclid());
-            }
-            #[allow(clippy::cast_precision_loss)] // a section's control points
-            let length = weight * sum / (dt * section.cpts().len() as f64);
-            if !(length > 0.0 && length.is_finite()) {
-                return Err(bad("an end derivative that is not a finite number"));
-            }
-            let mut out = Vec::new();
-            for (p, m) in section.cpts().iter().zip(rider.cpts()) {
-                let d = CPoint::diff(*m, *p).scale(length);
-                if ![d.x, d.y, d.z].iter().all(|c| c.is_finite()) {
-                    return Err(bad("an end derivative that is not a finite number"));
-                }
-                // (the weight does not change across the end)
-                out.push(CPoint::new(
-                    d.x,
-                    d.y,
-                    d.z,
-                    if p.w == NOW { NOW } else { 0.0 },
-                ));
-            }
-            return Ok(out);
-        }
-        let speeds = end_speeds(section, neighbour, dt, by_control_points)?;
-        let mut out = Vec::new();
-        for (p, speed) in section.cpts().iter().zip(speeds) {
-            // (a finite weight over a tiny step, or a point near the largest coordinate, can
-            // still overflow: refused, never carried into the field)
-            let length = weight * speed;
-            if !length.is_finite() {
-                return Err(bad("an end derivative that is not a finite number"));
-            }
-            let d = unit * length;
-            // The first section's derivative runs from the point moved back by it to the
-            // point, the last section's from the point to the point moved on.
-            let (from, to) = if last {
-                (*p, p.translate(d))
-            } else {
-                (p.translate(-d), *p)
-            };
-            let moved = if last { to } else { from };
-            if ![moved.x, moved.y, moved.z, moved.w]
-                .iter()
-                .all(|c| c.is_finite())
-            {
-                return Err(bad("an end derivative that is not a finite number"));
-            }
-            out.push(CPoint::diff(to, from));
-        }
-        Ok(out)
-    };
-    let [r0, r1] = rider_of;
-    let f0 = start.map(|e| field(0, 1, e, false, r0)).transpose()?;
-    let f1 = end.map(|e| field(k, k - 1, e, true, r1)).transpose()?;
+    let fields = asked.fields(cur, &riders, rider_of, &ts)?;
     // A tangent alone at each end is the skin as it always was; a higher order fixes the
     // derivatives past the first too.
     if orders.iter().all(|o| *o <= 1) {
-        return skin_through_fields(cur, [f0, f1], deg, es, dir, &ts);
+        return skin_through_fields(cur, fields, deg, es, dir, &ts);
     }
-    let [o0, o1] = orders;
+    let ([f0, f1], [o0, o1]) = (fields, orders);
     skin_through_hermite(
         cur,
         [f0.map(|f| (f, o0)), f1.map(|f| (f, o1))],
@@ -1246,6 +1128,175 @@ pub(crate) fn skin_with_end_tangents(
         dir,
         &ts,
     )
+}
+
+/// The end tangents a skin is asked for, checked: of each its unit direction, weight, draft and
+/// whether the speeds are measured between control points.
+pub(super) struct AskedTangents([Option<(Vec3, f64, f64, bool)>; 2]);
+
+impl AskedTangents {
+    /// `ends`, checked.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a weight, an order, a draft or a direction no end can have.
+    pub(super) fn of(ends: [Option<EndTangent>; 2]) -> Result<Self> {
+        let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+        let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64, bool)>> {
+            let Some(e) = e else { return Ok(None) };
+            // (written to accept: a NaN weight or direction fails the comparison)
+            if !(e.weight > 0.0 && e.weight.is_finite()) {
+                return Err(bad("an end condition's weight is a number above 0"));
+            }
+            if !(1..=SQUARE_MOST_ORDER).contains(&e.order) {
+                return Err(bad("an end condition fixes 1 to 3 derivatives"));
+            }
+            if e.angle.is_nan() || e.angle.abs() > DRAFT_MOST_ANGLE {
+                return Err(bad(
+                    "an end condition's draft is a number within 85 degrees",
+                ));
+            }
+            let unit = e
+                .direction
+                .unitize()
+                .ok()
+                .filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite())
+                .ok_or_else(|| bad("an end condition's direction has no length"))?;
+            Ok(Some((unit, e.weight, e.angle, e.by_control_points)))
+        };
+        let [start, end] = ends;
+        Ok(Self([leave(start)?, leave(end)?]))
+    }
+
+    /// A drafted end's directions, one per control point of its section as given (its unit
+    /// field: the section moved by them), to be made compatible with the sections `cur`, and
+    /// which of them is which end's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`drafted_rider`].
+    pub(super) fn riders(&self, cur: &[Curve]) -> Result<(Vec<Curve>, [Option<usize>; 2])> {
+        let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+        let (k, [start, end]) = (cur.len().saturating_sub(1), self.0);
+        let mut riders = Vec::new();
+        let mut rider_of = [None, None];
+        for (slot, (e, at, toward)) in rider_of.iter_mut().zip([(start, 0, 1.0), (end, k, -1.0)]) {
+            if let Some((unit, _, angle, _)) = e.filter(|(_, _, a, _)| *a != 0.0) {
+                let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
+                *slot = Some(riders.len());
+                riders.push(drafted_rider(section, unit, angle * toward)?);
+            }
+        }
+        Ok((riders, rider_of))
+    }
+
+    /// The homogeneous derivative across each end section that is asked for, one per control
+    /// point, along the skinning parameter at both ends: `cur` the compatible sections at `ts`,
+    /// `riders` and `rider_of` from [`Self::riders`], made compatible with them.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for sections that are not compatible, without a step between them, or a
+    /// derivative that is not finite; those of the curves' evaluation.
+    pub(super) fn fields(
+        &self,
+        cur: &[Curve],
+        riders: &[Curve],
+        rider_of: [Option<usize>; 2],
+        ts: &[f64],
+    ) -> Result<[Option<Vec<CPoint>>; 2]> {
+        let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+        let k = cur
+            .len()
+            .checked_sub(1)
+            .filter(|k| *k >= 1)
+            .ok_or_else(|| bad("a skin with an end condition needs two sections"))?;
+        let [start, end] = self.0;
+        // The derivative field of an end: each control point's own derivative, homogeneous (the
+        // section's point moved by it, less the point: the weight does not change across the end).
+        let field = |at: usize,
+                     beside: usize,
+                     (unit, weight, _, by_control_points): (Vec3, f64, f64, bool),
+                     last: bool,
+                     rider: Option<usize>| {
+            let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
+            let neighbour = cur.get(beside).ok_or_else(|| bad("an end section"))?;
+            let (ta, tb) = match (ts.get(at), ts.get(beside)) {
+                (Some(a), Some(b)) => (*a, *b),
+                _ => return Err(bad("an end section's parameter")),
+            };
+            let dt = (tb - ta).abs();
+            if !(dt > 0.0 && dt.is_finite()) {
+                return Err(bad("no parameter step between an end section and the next"));
+            }
+            if neighbour.cpts().len() != section.cpts().len() {
+                return Err(bad("the sections are not compatible"));
+            }
+            if let Some(r) = rider {
+                // A drafted end: one length for the section, the weight times the mean speed of
+                // its rows, along each point's drafted direction (the rider less the section).
+                let rider = riders.get(r).ok_or_else(|| bad("an end section"))?;
+                if rider.cpts().len() != section.cpts().len() {
+                    return Err(bad("the sections are not compatible"));
+                }
+                let mut sum = 0.0;
+                for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
+                    sum += dist_pt_pt(p.to_euclid(), q.to_euclid());
+                }
+                #[allow(clippy::cast_precision_loss)] // a section's control points
+                let length = weight * sum / (dt * section.cpts().len() as f64);
+                if !(length > 0.0 && length.is_finite()) {
+                    return Err(bad("an end derivative that is not a finite number"));
+                }
+                let mut out = Vec::new();
+                for (p, m) in section.cpts().iter().zip(rider.cpts()) {
+                    let d = CPoint::diff(*m, *p).scale(length);
+                    if ![d.x, d.y, d.z].iter().all(|c| c.is_finite()) {
+                        return Err(bad("an end derivative that is not a finite number"));
+                    }
+                    // (the weight does not change across the end)
+                    out.push(CPoint::new(
+                        d.x,
+                        d.y,
+                        d.z,
+                        if p.w == NOW { NOW } else { 0.0 },
+                    ));
+                }
+                return Ok(out);
+            }
+            let speeds = end_speeds(section, neighbour, dt, by_control_points)?;
+            let mut out = Vec::new();
+            for (p, speed) in section.cpts().iter().zip(speeds) {
+                // (a finite weight over a tiny step, or a point near the largest coordinate, can
+                // still overflow: refused, never carried into the field)
+                let length = weight * speed;
+                if !length.is_finite() {
+                    return Err(bad("an end derivative that is not a finite number"));
+                }
+                let d = unit * length;
+                // The first section's derivative runs from the point moved back by it to the
+                // point, the last section's from the point to the point moved on.
+                let (from, to) = if last {
+                    (*p, p.translate(d))
+                } else {
+                    (p.translate(-d), *p)
+                };
+                let moved = if last { to } else { from };
+                if ![moved.x, moved.y, moved.z, moved.w]
+                    .iter()
+                    .all(|c| c.is_finite())
+                {
+                    return Err(bad("an end derivative that is not a finite number"));
+                }
+                out.push(CPoint::diff(to, from));
+            }
+            Ok(out)
+        };
+        let [r0, r1] = rider_of;
+        let f0 = start.map(|e| field(0, 1, e, false, r0)).transpose()?;
+        let f1 = end.map(|e| field(k, k - 1, e, true, r1)).transpose()?;
+        Ok([f0, f1])
+    }
 }
 
 /// The speed each control point of the end section `section` leaves at for a weight of 1:
@@ -1660,11 +1711,12 @@ pub(crate) fn skin_leaving(
             ));
         }
     }
-    let k = cur
-        .len()
-        .checked_sub(1)
-        .filter(|k| *k >= 1)
-        .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
+    if cur.len() < 2 {
+        return Err(SolidError::invalid_input(
+            OP_LEAVE,
+            "a loft end needs two sections",
+        ));
+    }
     let ts = prepared(
         cur,
         params,
@@ -1673,6 +1725,27 @@ pub(crate) fn skin_leaving(
         false,
         homogeneous_spacing,
     )?;
+    let fields = leave_fields(cur, natural, leaves)?.map(Some);
+    skin_through_fields(cur, fields, 3, es, Direction::U, &ts)
+}
+
+/// The derivatives of `natural`, a skin through the compatible sections `cur`, across its first and
+/// its last section (homogeneous, along u), turned and scaled as `leaves` ask ([`skin_leaving`]).
+///
+/// # Errors
+///
+/// As [`skin_leaving`]'s for a section off its plane, a direction turned flat and a `natural` that
+/// is not such a skin.
+pub(super) fn leave_fields(
+    cur: &[Curve],
+    natural: &Surface,
+    leaves: [Leave; 2],
+) -> Result<[Vec<CPoint>; 2]> {
+    let k = cur
+        .len()
+        .checked_sub(1)
+        .filter(|k| *k >= 1)
+        .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
@@ -1682,7 +1755,7 @@ pub(crate) fn skin_leaving(
     let mut d1: Option<Curve> = None;
     cross_bound_deriv_crv_non_rat_srf(natural, Boundary::Left, &mut d0)?;
     cross_bound_deriv_crv_non_rat_srf(natural, Boundary::Right, &mut d1)?;
-    let mut fields: [Option<Vec<CPoint>>; 2] = [None, None];
+    let mut fields = [Vec::new(), Vec::new()];
     for (end, (derivative, at)) in [(d0, 0), (d1, k)].into_iter().enumerate() {
         let derivative = derivative.ok_or_else(not_today)?;
         let section = cur.get(at).ok_or_else(not_today)?;
@@ -1705,10 +1778,10 @@ pub(crate) fn skin_leaving(
             .map(|d| d.scale(leave.strength * sign))
             .collect();
         if let Some(slot) = fields.get_mut(end) {
-            *slot = Some(out);
+            *slot = out;
         }
     }
-    skin_through_fields(cur, fields, 3, es, Direction::U, &ts)
+    Ok(fields)
 }
 
 /// The conditioned skin `skin` ([`skin_leaving`]) proved regular: its reduced normal does not

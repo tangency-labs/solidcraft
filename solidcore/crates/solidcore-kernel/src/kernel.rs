@@ -5582,6 +5582,12 @@ impl Kernel {
         (out, self.caches.loft_walls_remade.replace(held))
     }
 
+    /// What becomes of a loft whose wall runs through itself ([`Self::with_loft_walls_noted`]).
+    #[must_use]
+    pub fn loft_walls(&self) -> crate::sweep::skin_through_stack::LoftWalls {
+        self.caches.loft_walls.get()
+    }
+
     /// Notes that a loft's wall was made again ([`Self::with_loft_walls_noted`]).
     pub(crate) fn note_loft_walls_remade(&self) {
         self.caches.loft_walls_remade.set(true);

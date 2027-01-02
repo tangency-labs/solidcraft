@@ -299,11 +299,15 @@ fn stretched_walls_that_cross_are_refused_by_the_names_of_their_sections() {
         turned: turned.map(String::from),
     };
     let crossed = || Err(KernelError::Failed(format!("loft: skin: {}", solidcore_ops::sweep::WALLS_CROSS)));
+    // With a smooth end, which a railed loft takes.
+    let crossed_at_end = || Err(KernelError::Failed(format!("loft: skin: {}", solidcore_ops::sweep::WALLS_CROSS_AT_END)));
     let turned = rows(Some("section 1 and section 2"));
     for sheet in [false, true] {
-        match turned.refuse_crossed(crossed(), sheet) {
-            Err(KernelError::Invalid(m)) => assert!(m.contains("between section 1 and section 2 that its walls run through each other"), "{m}"),
-            other => panic!("{other:?}"),
+        for crossed in [crossed(), crossed_at_end()] {
+            match turned.refuse_crossed(crossed, sheet) {
+                Err(KernelError::Invalid(m)) => assert!(m.contains("between section 1 and section 2 that its walls run through each other"), "{m}"),
+                other => panic!("{other:?}"),
+            }
         }
         match turned.refuse_crossed(Err(KernelError::Failed("loft: another reason".into())), sheet) {
             Err(KernelError::Failed(m)) => assert_eq!(m, "loft: another reason"),

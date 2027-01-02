@@ -76,12 +76,13 @@ use solidcore::sweep::skin_flat_walls::refuse_crossed_sections;
 use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
 /// with.
-pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS};
+pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS, WALLS_CROSS_AT_END};
 
-/// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`]).
+/// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`],
+/// [`WALLS_CROSS_AT_END`]).
 #[must_use]
 pub fn is_walls_cross(e: &Error) -> bool {
-    matches!(e, Error::Refused { reason, .. } if *reason == WALLS_CROSS)
+    matches!(e, Error::Refused { reason, .. } if *reason == WALLS_CROSS || *reason == WALLS_CROSS_AT_END)
 }
 
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
@@ -2944,8 +2945,7 @@ pub fn loft_leaving(
     loft_leaving_with(sections, degree, cap, leaves, homogeneous_spacing, walls)
 }
 
-/// [`loft_leaving`] with `walls` as [`LoftOptions::walls`]. A loft with a leave that is not the
-/// default takes no notice of it.
+/// [`loft_leaving`] with `walls` as [`LoftOptions::walls`].
 ///
 /// # Errors
 /// As [`loft_leaving`].
@@ -3009,7 +3009,7 @@ fn skinned_loft(
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         };
         if remade && !stopped {
-            return checked_remade(k, done?);
+            return checked_remade(k, done?, ends == [SkinEnd::Free; 2]);
         }
         done
     })
@@ -3019,7 +3019,7 @@ fn skinned_loft(
 /// (tangency-labs/solidcraft#38194). Between sections it can only just join up, the new wall turns on
 /// too sharp a rim or doubles back; the body is then no solid or fails the check, whose words
 /// say nothing of the sections. Such a loft is refused with what to do about them.
-fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep>> {
+fn checked_remade(k: &mut Kernel, made: Out<Brep>, free: bool) -> solidcore::Result<Out<Brep>> {
     if let Ok(mut b) = made {
         match check_brep(k, &mut b, CheckLevel::Level2) {
             Ok(c) if c.pointers.is_passed() && c.assert_valid == Some(true) => return Ok(Ok(b)),
@@ -3027,7 +3027,12 @@ fn checked_remade(k: &mut Kernel, made: Out<Brep>) -> solidcore::Result<Out<Brep
             Ok(_) | Err(_) => {}
         }
     }
-    Ok(Err(status(SolidError::invalid_input("loft", WALLS_CROSS))))
+    let why = if free {
+        WALLS_CROSS
+    } else {
+        WALLS_CROSS_AT_END
+    };
+    Ok(Err(status(SolidError::invalid_input("loft", why))))
 }
 
 /// A loft of two sections of lines in equal number (three or more), each one closed loop,
@@ -3757,6 +3762,22 @@ pub fn loft_with_ends(
     ends: [LoftEnd; 2],
     homogeneous_spacing: bool,
 ) -> Result<Body> {
+    let walls = LoftWalls::default();
+    loft_with_ends_with(sections, cap, ends, homogeneous_spacing, walls)
+}
+
+/// [`loft_with_ends`] with `walls` as [`LoftOptions::walls`]. A loft with a square end that keeps
+/// the speeds it was made with (`by_control_points`) keeps its wall as it is whatever they say.
+///
+/// # Errors
+/// As [`loft_with_ends`].
+pub fn loft_with_ends_with(
+    sections: &[Vec<Curve>],
+    cap: bool,
+    ends: [LoftEnd; 2],
+    homogeneous_spacing: bool,
+    walls: LoftWalls,
+) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
     }
@@ -3770,7 +3791,28 @@ pub fn loft_with_ends(
             return Ok(Err(Error::Argument));
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
-        match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
+        let curves = made.refs();
+        let walls = if ends.iter().any(|end| {
+            matches!(
+                end,
+                LoftEnd::Square {
+                    by_control_points: true,
+                    ..
+                }
+            )
+        }) {
+            LoftWalls::AsTheyAre
+        } else {
+            walls
+        };
+        let (skin, remade) = k.with_loft_walls_noted(walls, |k| {
+            skin_with_ends(k, &counts, &curves, cap, ends, homogeneous_spacing)
+        });
+        match skin {
+            Ok(Ok(b)) if remade => {
+                let done = finish_strengthened_loft(k, b, cap, ends)?;
+                checked_remade(k, done, false)
+            }
             Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),

@@ -70,7 +70,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::skin_flat_walls::wall_flatness;
-use crate::sweep::skin_through_stack::WALLS_CROSS;
+use crate::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS, WALLS_CROSS_AT_END};
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -258,7 +258,7 @@ pub fn create_loft_primitive(
     ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
-    let mut skin = spline_skin_primitive(
+    let skin = spline_skin_primitive(
         k,
         curves_in_each_profile,
         curves_3d,
@@ -267,7 +267,27 @@ pub fn create_loft_primitive(
         ends,
         starts,
         None,
-    )?;
+    );
+    let mut skin = match skin {
+        Ok(skin) => skin,
+        Err(e) if is_walls_cross_at_end(&e) && k.loft_walls() == LoftWalls::MadeAgain => {
+            // Where the checks below have a nearer reason against the wall as it is, that is the one
+            // to give. (Made as it is, the wall isn't looked at, so this goes no deeper.)
+            let (as_it_is, _) = k.with_loft_walls_noted(LoftWalls::AsTheyAre, |k| {
+                create_loft_primitive(
+                    k,
+                    curves_in_each_profile,
+                    curves_3d,
+                    degree,
+                    cap_ends,
+                    ends,
+                    starts,
+                )
+            });
+            return Err(as_it_is.err().unwrap_or(e));
+        }
+        Err(e) => return Err(e),
+    };
     // Every wall as the spline it was made, so that a flat one still has its profile rows.
     let mut nets = Vec::new();
     for &face in &skin.side_faces {
@@ -651,6 +671,11 @@ fn crosses_where_it_turns_round(
         changed = changed.max(-gap);
     }
     Ok(crossed && in_order.min(changed) >= TURNED_PIECE)
+}
+
+/// Whether `e` refuses a loft for its wall with an end condition ([`WALLS_CROSS_AT_END`]).
+fn is_walls_cross_at_end(e: &SolidError) -> bool {
+    matches!(e, SolidError::InvalidInput { reason, .. } if *reason == WALLS_CROSS_AT_END)
 }
 
 /// The refusal of a loft whose walls pass through each other.

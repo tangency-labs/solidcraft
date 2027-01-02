@@ -5827,14 +5827,19 @@ fn stacked_circles(z: &[f64], r: &[f64]) -> (Body, f64) {
 }
 
 /// The volume of the solid of revolution whose rim passes radius `r[i]` at height `z[i]`, and
-/// between two heights runs as a cubic in both, with the derivatives there `s` times 1 in the
-/// height and `m` in the radius (over the height's own parameter). `m` is at an inner height
+/// between two heights runs as a cubic in both, with the derivatives [`rim_slopes`] there.
+fn hermite_revolution(z: &[f64], r: &[f64]) -> f64 {
+    rim_volume(z, r, &rim_slopes(z, r))
+}
+
+/// The derivatives of a rim at the heights `z`, `s` times `m` in the radius and `s` times 1 in the
+/// height (over the height's own parameter), as `[s m, s]`. `m` is at an inner height
 /// the harmonic mean of the slopes `d` of the straight lines on either side, or 0 where one rises
 /// and the other falls, and at an end `(3 d - m) / 2`, `m` the slope at the next height. `s` is
 /// 1 at the ends and, at an inner height, the root of the steeper slope there (of the corners of
 /// the circles' squares, which move sqrt 2 times as far), from 1 to 2.4 and to 3 times the flatter
-/// slope over `m`. Simpson's rule in 2000 steps a piece.
-fn hermite_revolution(z: &[f64], r: &[f64]) -> f64 {
+/// slope over `m`.
+fn rim_slopes(z: &[f64], r: &[f64]) -> Vec<[f64; 2]> {
     let n = z.len();
     let d: Vec<f64> = (1..n)
         .map(|i| (r[i] - r[i - 1]) / (z[i] - z[i - 1]))
@@ -5853,17 +5858,24 @@ fn hermite_revolution(z: &[f64], r: &[f64]) -> f64 {
     }
     m[0] = (3.0 * d[0] - m[1]) / 2.0;
     m[n - 1] = (3.0 * d[n - 2] - m[n - 2]) / 2.0;
+    m.iter().zip(&s).map(|(m, s)| [m * s, *s]).collect()
+}
+
+/// The volume within the rim of cubics through `r` at `z` with the derivatives `slopes`, Simpson's
+/// rule in 2000 steps a piece.
+fn rim_volume(z: &[f64], r: &[f64], slopes: &[[f64; 2]]) -> f64 {
+    let n = z.len();
     let mut volume = 0.0;
     for i in 1..n {
         let h = z[i] - z[i - 1];
-        let (r0, r1, a, b) = (r[i - 1], r[i], s[i - 1] * h, s[i] * h);
+        let (r0, r1) = (r[i - 1], r[i]);
+        let ([out0, up0], [out1, up1]) = (slopes[i - 1].map(|s| s * h), slopes[i].map(|s| s * h));
         let ring = |t: f64| {
             let u = 1.0 - t;
-            let radius = r0 * (1.0 + 2.0 * t) * u * u
-                + m[i - 1] * a * t * u * u
-                + r1 * t * t * (3.0 - 2.0 * t)
-                - m[i] * b * t * t * u;
-            let rise = 6.0 * h * t * u + a * u * (1.0 - 3.0 * t) - b * t * (2.0 - 3.0 * t);
+            let radius =
+                r0 * (1.0 + 2.0 * t) * u * u + out0 * t * u * u + r1 * t * t * (3.0 - 2.0 * t)
+                    - out1 * t * t * u;
+            let rise = 6.0 * h * t * u + up0 * u * (1.0 - 3.0 * t) - up1 * t * (2.0 - 3.0 * t);
             radius * radius * rise
         };
         let steps = 2000;
@@ -5966,6 +5978,171 @@ fn a_loft_through_three_squares_that_stays_between_them_is_as_it_was() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (v, truth) = (b.volume(1e-9).unwrap(), 48346.8089);
     assert!((v - truth).abs() < 1e-3, "{v} against {truth}");
+}
+
+/// The lean of the wall of `b` at its end section at height `z`, in the middle of a side: how far it
+/// runs outward for 1 upward. `b` stands about the z axis.
+fn lean_at(b: &Body, z: f64) -> f64 {
+    let (record, _) = b.to_record().unwrap();
+    for face in 0..faces(b) {
+        let wall = solidcore_ops::face_surface::FaceSurface::of(&record, face).unwrap();
+        let [[u0, u1], [v0, v1]] = wall.domain();
+        let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        for uv in [[u0, v], [u1, v], [u, v0], [u, v1]] {
+            let (p, n) = (wall.point(uv).unwrap(), wall.normal(uv).unwrap());
+            let out = (n[0] * p[0] + n[1] * p[1]) / p[0].hypot(p[1]);
+            if (p[2] - z).abs() < 1e-9 && n[2].abs() < 1.0 - 1e-7 {
+                return -n[2] / out;
+            }
+        }
+    }
+    panic!("no wall ends at {z}")
+}
+
+/// An end asked to lean, to be stronger or to leave square to its section
+/// (tangency-labs/solidcraft#46680): the three close sections of #46555, whose wall ran past an end
+/// section or through itself with every one of these. The wall is made again as without them, and
+/// the end leaves as asked. Worked out apart from the kernel: between two sections it is a cubic by
+/// the derivatives at both, and only the end's changes. An angle turns it from the way the loft
+/// leaves without one and a strength makes it longer. A square end leaves straight up, as fast as
+/// the straight way to the next section is long (a square's corner moves sqrt 2 times as far as its
+/// side), but at 2.4 times an even rise at most.
+#[test]
+fn a_loft_through_three_close_sections_leaves_its_ends_as_asked() {
+    rig_fixes();
+    let (z, r) = ([0.0, 1.0, 40.0], [30.0, 3.0, 10.0]);
+    let free = rim_slopes(&z, &r);
+    // The end's derivative turned outward by `deg`, seen on the way into the loft.
+    let turned = |end: usize, deg: f64| {
+        let [out, up] = free[end];
+        let (s, c) = deg.to_radians().sin_cos();
+        let side = if end == 0 { 1.0 } else { -1.0 };
+        [out * c + side * up * s, up * c - side * out * s]
+    };
+    let leaves = |end: usize, angle: f64, strength: f64| {
+        let mut both = [LoftLeave::default(); 2];
+        both[end / 2] = LoftLeave {
+            angle: angle.to_radians(),
+            strength,
+        };
+        both
+    };
+    for round in [false, true] {
+        let sections: Vec<Vec<Curve>> = z
+            .iter()
+            .zip(r)
+            .map(|(&z, r)| {
+                if round {
+                    vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)]
+                } else {
+                    square(-r, -r, 2.0 * r, z)
+                }
+            })
+            .collect();
+        let whole = if round { 1.0 } else { 4.0 / PI };
+        let made = |b: Body, slopes: &[[f64; 2]], end: usize, what: &str| {
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what} round {round}: {}", report.text);
+            let (v, truth) = (b.volume(1e-9).unwrap(), rim_volume(&z, &r, slopes) * whole);
+            assert!(
+                (v - truth).abs() < 1e-6 * truth,
+                "{what} round {round}: {v} against {truth}"
+            );
+            let (lean, asked) = (lean_at(&b, z[end]), slopes[end][0] / slopes[end][1]);
+            assert!(
+                (lean.atan() - asked.atan()).abs() < 1e-6,
+                "{what} round {round}: leans {lean}, asked {asked}"
+            );
+        };
+        for (end, angle, strength) in [
+            (0, 20.0, 1.0),
+            (2, 20.0, 1.0),
+            (2, -20.0, 1.0),
+            (2, 30.0, 1.0),
+            (0, 0.0, 2.0),
+            (0, 10.0, 0.8),
+            (2, 0.0, 0.8),
+            (2, 0.0, 2.0),
+        ] {
+            let mut slopes = free.clone();
+            slopes[end] = turned(end, angle).map(|s| s * strength);
+            let b = loft_leaving(&sections, 2, true, leaves(end, angle, strength), false)
+                .unwrap_or_else(|e| panic!("{end} {angle} {strength} round {round}: {e}"));
+            made(
+                b,
+                &slopes,
+                end,
+                &format!("end {end} by {angle} times {strength}"),
+            );
+        }
+        let square_end = LoftEnd::Square {
+            weight: 1.0,
+            order: 1,
+            by_control_points: false,
+        };
+        for (end, ends) in [
+            (0, [square_end, LoftEnd::Free]),
+            (2, [LoftEnd::Free, square_end]),
+        ] {
+            let (h, out) = if end == 0 { (1.0, 27.0) } else { (39.0, 7.0) };
+            let side = if round { out } else { 2.0_f64.sqrt() * out };
+            let mut slopes = free.clone();
+            slopes[end] = [0.0, (side.hypot(h) / h).min(2.4)];
+            let b = loft_with_ends(&sections, true, ends, false)
+                .unwrap_or_else(|e| panic!("square at {end} round {round}: {e}"));
+            made(b, &slopes, end, &format!("square at {end}"));
+        }
+    }
+}
+
+/// The same sections with an end that also holds its curvature (G2), which no wall is made again
+/// for yet: the loft ran past its end section without a word. It is refused, and says what to do; done
+/// so, as two lofts that meet at the middle section, both build. An angle that turns the wall past
+/// the first section's plane is refused for that. Farther apart, where the wall stays between the
+/// sections, the G2 end builds as it did.
+#[test]
+fn a_loft_that_cannot_leave_an_end_as_asked_is_refused_with_a_way_round() {
+    rig_fixes();
+    let squares = |sizes: &[(f64, f64)]| -> Vec<Vec<Curve>> {
+        sizes
+            .iter()
+            .map(|&(z, h)| square(-h, -h, 2.0 * h, z))
+            .collect()
+    };
+    let g2 = LoftEnd::Square {
+        weight: 1.0,
+        order: 2,
+        by_control_points: false,
+    };
+    let near = squares(&[(0.0, 30.0), (1.0, 3.0), (40.0, 10.0)]);
+    let said = loft_with_ends(&near, true, [LoftEnd::Free, g2], false).expect_err("the wall folds");
+    assert!(solidcore_ops::sweep::is_walls_cross(&said), "{said}");
+    assert!(
+        said.to_string()
+            .contains("make one loft between each two neighbouring sections"),
+        "{said}"
+    );
+    for two in [
+        loft(&near[..2], 2, true).unwrap(),
+        loft_with_ends(&near[1..], true, [LoftEnd::Free, g2], false).unwrap(),
+    ] {
+        assert!(two.check(CheckLevel::All).unwrap().is_valid());
+    }
+    let inward = LoftLeave {
+        angle: -20.0_f64.to_radians(),
+        strength: 1.0,
+    };
+    let said = loft_leaving(&near, 2, true, [inward, LoftLeave::default()], false)
+        .expect_err("the wall leaves below the first section");
+    assert!(
+        said.to_string()
+            .contains("turns the loft into the section's plane"),
+        "{said}"
+    );
+    let apart = squares(&[(0.0, 20.0), (20.0, 12.0), (40.0, 16.0)]);
+    let b = loft_with_ends(&apart, true, [LoftEnd::Free, g2], false).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(lean_at(&b, 40.0).abs() < 1e-7);
 }
 
 /// Between the second and third of these circles the radius of the skin spaced by the sections'
