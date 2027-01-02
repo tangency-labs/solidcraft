@@ -24,8 +24,8 @@ use super::{
     BodyList, CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureComponents, FeatureKind,
     FeatureResult, FrameBodies, IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Start, Value,
     absorb_sheet_cuts, along, append_warning, check_kept, checked_contexts, copy_instances, depth_digest, eval_feature, fingerprint, naming_feature,
-    note_cut_cavity, note_cut_removed, note_join_apart, now, overlap, own_copies, own_inputs, param_names, same_context_but_checks,
-    track_altered_sheets, with_named_face_points,
+    note_cut_removed, note_solids_made, now, overlap, own_copies, own_inputs, param_names, same_context_but_checks, track_altered_sheets,
+    with_named_face_points,
 };
 
 #[cfg(test)]
@@ -683,8 +683,7 @@ fn eval_component_chain(
                     }
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
-                note_join_apart(doc, &state, &next, f, &mut warning);
-                note_cut_cavity(doc, &state, &next, f, &mut warning);
+                note_solids_made(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
                 absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
