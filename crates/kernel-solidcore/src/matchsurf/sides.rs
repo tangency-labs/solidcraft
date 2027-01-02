@@ -287,8 +287,8 @@ fn parts_from(r: &b::Brep, face: usize, e: &b::Edge) -> bool {
     let mid = ExactCurve::read(e.parameters()).ok().and_then(|c| c.at(e.interval, 0.5)).map(|(p, _)| p);
     let normal = |f: usize| Patch::of(r, f).ok()?.normal_near(mid?).map(|(n, _)| n);
     let Some(own) = normal(face) else { return false };
-    let others = e.uses.iter().map(|u| u.face as usize).filter(|f| *f != face);
-    others.into_iter().all(|f| normal(f).is_some_and(|n| angle_deg(own, n) > 1.0))
+    let mut others = e.uses.iter().map(|u| u.face as usize).filter(|f| *f != face);
+    others.all(|f| normal(f).is_some_and(|n| angle_deg(own, n) > 1.0))
 }
 
 /// What counts as held by a match of `body` to `seams`: the gap the modelling tolerance or the

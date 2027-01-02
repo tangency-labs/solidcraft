@@ -440,7 +440,7 @@ fn a_side_beside_a_disagreement_is_still_held() {
     let wave = graph(|i, j, _, y| match (i, j) {
         (0, 0) => 2.0 - 2.0 * det::cos(y / 4.0),
         // The j-th derivative of -2 cos(y / 4).
-        (0, j) => -2.0 * 0.25f64.powi(j as i32) * turn(y / 4.0, j).1,
+        (0, j) => -2.0 * det::powi(0.25, j as i32) * turn(y / 4.0, j).1,
         _ => 0.0,
     });
     let mut right = beside_square(Boundary::Right, 1, wave);
