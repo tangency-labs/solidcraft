@@ -326,8 +326,8 @@ pub(super) fn default_name_prefix(c: Constraint) -> String {
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
     let label = default_name_prefix(c);
-    let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
-    let n = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
+    let names = s.doc.joint_names();
+    let n = (1..=names.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
     format!("{label}{n}")
 }
 

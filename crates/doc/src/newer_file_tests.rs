@@ -450,3 +450,146 @@ fn an_unknown_equation_field_stays_with_its_curve_when_the_list_moves() {
         assert_eq!(later(&opened), [(second, Value::Null), (first, json!("in"))], "{tag}, {others} other curves");
     }
 }
+
+/// Two parts on three joints, a motion link and a study on the last two, as a newer build wrote
+/// them: `Hinge2` is of a kind this version doesn't know.
+fn with_unknown_joint() -> Value {
+    let mut d = design();
+    let parts: Vec<u64> = ["Arm", "Base"].iter().map(|name| d.add_component(Some(name), 0).unwrap()).collect();
+    let on: Vec<u64> = parts.iter().map(|part| d.occurrence_of(*part).unwrap().id).collect();
+    let side = |occurrence: u64| json!({"occurrence": occurrence, "snap": {"type": "point", "point": [0, 0, 0]}});
+    let ids: Vec<u64> = (0..5).map(|_| d.allocate_id().unwrap()).collect();
+    let joint = |i: usize, name: &str, kind: &str| json!({"id": ids[i], "name": name, "kind": kind, "a": side(on[0]), "b": side(on[1])});
+    let mut file = saved(&d);
+    file["format"] = json!(newer());
+    file["format_pending"] = json!(["a-later-change"]);
+    file["assembly"] = json!({
+        "joints": [joint(0, "Hinge1", "revolute"), joint(1, "Hinge2", "magnetic"), joint(2, "Hinge3", "revolute")],
+        "links": [{"a": ids[0], "b": ids[2], "ratio": 2.0}, {"a": ids[0], "b": ids[1], "ratio": 3.0}],
+        "studies": [
+            {"id": ids[3], "name": "Swing", "steps": 10, "keys": [{"joint": ids[0], "points": [[0.0, 0.0]]}]},
+            {"id": ids[4], "name": "Pull", "steps": 10, "keys": [{"joint": ids[1], "points": [[0.0, 0.0]]}]},
+        ],
+    });
+    file
+}
+
+/// The ids of the saved joints and studies, and the saved links' ratios, in no order.
+fn saved_assembly(v: &Value) -> [Vec<String>; 3] {
+    [("joints", "name"), ("studies", "name"), ("links", "ratio")].map(|(list, key)| {
+        let mut all: Vec<String> = v["assembly"][list].as_array().into_iter().flatten().map(|x| x[key].to_string()).collect();
+        all.sort();
+        all
+    })
+}
+
+#[test]
+fn a_long_name_of_a_joint_left_out_is_cut_in_the_notice_and_kept_in_the_file() {
+    let mut file = with_unknown_joint();
+    let long = "Hängelager".repeat(10_000);
+    file["assembly"]["joints"][1]["name"] = json!(long);
+    file["assembly"]["studies"][1]["name"] = json!(long);
+    let link = file["assembly"]["links"][1].clone();
+    file["assembly"]["links"].as_array_mut().unwrap().extend(vec![link; 200]);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    let cut = format!("{}…", "Hängelager".repeat(6));
+    assert!(said.iter().any(|what| what.starts_with(&format!("joint `{cut}` ("))), "{}", said.len());
+    assert!(said.contains(&format!("motion study `{cut}` (it uses joint `{cut}`)")));
+    assert_eq!(said.iter().filter(|what| **what == format!("a motion link (it uses joint `{cut}`)")).count(), 201);
+    assert!(said.iter().map(String::len).sum::<usize>() < 100_000);
+    assert_eq!(saved_assembly(&saved(&opened)), saved_assembly(&file), "whole in the file");
+}
+
+#[test]
+fn a_joint_that_doesnt_read_leaves_the_others_and_is_kept_through_an_edit() {
+    let file = with_unknown_joint();
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    let names = |d: &Document| d.assembly.joints.iter().map(|j| j.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&opened), ["Hinge1", "Hinge3"]);
+    assert_eq!(opened.assembly.links.len(), 1, "the link on the joint left out is left out with it");
+    assert_eq!(opened.assembly.studies.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Swing"]);
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(said.iter().any(|what| what.starts_with("joint `Hinge2` (unknown variant `magnetic`")), "{said:?}");
+    assert!(said.iter().any(|what| what == "a motion link (it uses joint `Hinge2`)"), "{said:?}");
+    assert!(said.iter().any(|what| what == "motion study `Pull` (it uses joint `Hinge2`)"), "{said:?}");
+    assert!(!said.iter().any(|what| what.contains("section `assembly`")), "{said:?}");
+    assert_eq!(saved_assembly(&saved(&opened)), saved_assembly(&file));
+    assert_eq!(opened.joint_names().into_iter().collect::<Vec<_>>(), ["Hinge1", "Hinge2", "Hinge3"], "no new joint is named like it");
+    // A joint made here doesn't cost the one left out, nor take its id.
+    let mut made = opened.assembly.joints[0].clone();
+    made.id = opened.allocate_id().unwrap();
+    made.name = "Hinge4".into();
+    opened.assembly.joints.push(made);
+    assert!(crate::newer_file::not_kept(&opened).is_empty());
+    let after = saved(&opened);
+    let all = after["assembly"]["joints"].as_array().unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.iter().map(|j| j["id"].as_u64().unwrap()).collect::<std::collections::BTreeSet<_>>().len(), 4);
+    let (before, kept) = (&file["assembly"]["joints"][1], all.iter().find(|j| j["name"] == "Hinge2").unwrap());
+    assert_eq!(kept, before, "as it came");
+    assert_eq!(names(&Document::from_json(&after.to_string()).unwrap()), ["Hinge1", "Hinge3", "Hinge4"]);
+}
+
+#[test]
+fn a_joint_left_out_takes_no_id_that_is_given_out_again() {
+    let mut file = with_unknown_joint();
+    file["assembly"]["joints"][1]["id"] = json!(5_000);
+    file["assembly"].as_object_mut().unwrap().retain(|key, _| key == "joints");
+    let mut opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.allocate_id().unwrap() > 5_000);
+    // Nor is it given to what gets its id while the file is read: a component placed nowhere.
+    file["next_id"] = json!(5_000);
+    file["occurrences"].as_array_mut().unwrap().pop();
+    file["assembly"]["joints"].as_array_mut().unwrap().retain(|joint| joint["id"] == 5_000);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.occurrences.len(), 2, "the component is placed again");
+    assert!(opened.occurrences.iter().all(|o| o.id != 5_000), "{:?}", opened.occurrences);
+}
+
+#[test]
+fn a_record_left_out_doesnt_go_back_without_an_occurrence_it_names() {
+    let side = |occurrence: u64, inside: &[u64]| json!({"occurrence": occurrence, "inside": inside});
+    for (list, record) in [
+        ("joints", json!({"a": side(1, &[9]), "b": side(0, &[])})),
+        ("origins", json!({"origin": side(1, &[9])})),
+        ("traces", json!({"occurrence": [1], "point": side(1, &[9])})),
+        ("contact_sets", json!({"occurrences": [1, 9]})),
+        ("intended_contacts", json!({"a": {"occurrence": 1}, "b": {"occurrence": 9}})),
+        ("exploded", json!({"moves": [[1, [0, 0, 0]], [9, [0, 0, 0]]]})),
+        ("rigid_groups", json!({"members": [1, 9]})),
+        ("mirrors", json!({"occurrence": 9, "source": 1})),
+    ] {
+        let newer = crate::format::Newer { format: FORMAT + 1, reads_up_to: FORMAT, unknown_changes: Vec::new() };
+        let mut kept = crate::newer_file::newer_file(&newer);
+        kept.keep_within("assembly", list, record, list.into());
+        for (there, back) in [(json!([{"id": 1}, {"id": 9}]), 1), (json!([{"id": 1}]), 0)] {
+            let mut value = json!({"occurrences": there});
+            let lost = crate::newer_file::restore_left_out(&kept, &mut value);
+            assert_eq!(value["assembly"][list].as_array().map_or(0, Vec::len), back, "{list} with {there}");
+            assert_eq!(lost.len(), 1 - back, "{list} with {there}: {lost:?}");
+        }
+    }
+}
+
+#[test]
+fn a_joint_left_out_goes_with_the_part_it_was_on() {
+    let mut opened = Document::from_json(&with_unknown_joint().to_string()).unwrap();
+    let gone = opened.assembly.joints[0].b.occurrence;
+    opened.occurrences.retain(|o| o.id != gone);
+    opened.assembly = Default::default();
+    let lost = crate::newer_file::not_kept(&opened);
+    assert!(lost.iter().any(|what| what.contains("Hinge2") && what.contains("deleted here")), "{lost:?}");
+    assert_eq!(saved_assembly(&saved(&opened)), [const { Vec::<String>::new() }; 3]);
+}
+
+#[test]
+fn an_assembly_that_doesnt_read_without_its_unknown_records_is_left_out_whole() {
+    let mut file = with_unknown_joint();
+    file["assembly"]["contact_enabled"] = json!("in a later way");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert!(opened.assembly.joints.is_empty());
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(said.iter().any(|what| what.contains("section `assembly`")), "{said:?}");
+    assert_eq!(saved(&opened)["assembly"], file["assembly"]);
+}
