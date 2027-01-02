@@ -48,47 +48,52 @@ fn a_round_keeps_a_boss_at_the_requested_radius_with_either_fit() {
 /// the inside of the top, which meets the inner walls in four upright edges.
 fn stem_in_a_shell_over_a_loft() -> Session {
     let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C", "offset": "-12.0"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10.0}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "O", "offset": "0"}));
+    build_stem_in_a_shell(&mut s);
+    s
+}
+
+/// The part of [`stem_in_a_shell_over_a_loft`] in the empty design `s`, on the kernel it runs on.
+pub(crate) fn build_stem_in_a_shell(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "C", "offset": "-12.0"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10.0}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "O", "offset": "0"}));
     run(
-        &mut s,
+        s,
         "sketch.arc.center_point",
         json!({"center": [20.0, 0], "start": [22.857142857142858, -7.472398188926869], "end": [22.857142857142858, 7.472398188926869], "id": "r"}),
     );
     run(
-        &mut s,
+        s,
         "sketch.arc.center_point",
         json!({"center": [0, -52.306787322488084], "start": [22.857142857142858, 7.472398188926869], "end": [-22.857142857142858, 7.472398188926869], "id": "t"}),
     );
     run(
-        &mut s,
+        s,
         "sketch.arc.center_point",
         json!({"center": [-20.0, 0], "start": [-22.857142857142858, 7.472398188926869], "end": [-22.857142857142858, -7.472398188926869], "id": "l"}),
     );
     run(
-        &mut s,
+        s,
         "sketch.arc.center_point",
         json!({"center": [0, 52.306787322488084], "start": [-22.857142857142858, -7.472398188926869], "end": [22.857142857142858, -7.472398188926869], "id": "b"}),
     );
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "O", "distance": 12.0, "operation": "new", "name": "E"}));
-    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "C"}, {"sketch": "O"}], "operation": "join", "name": "L"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "O", "distance": 12.0, "operation": "new", "name": "E"}));
+    run(s, "solid.loft", json!({"sections": [{"sketch": "C"}, {"sketch": "O"}], "operation": "join", "name": "L"}));
     run(
-        &mut s,
+        s,
         "solid.shell",
         json!({"body": "Body1", "faces": [[1.0, 1.0, -12.0], [0, 10.846606338755958, -6.0], [0, -10.846606338755958, -6.0], [19.0, 0, -6.0], [-19.0, 0, -6.0]], "tangent_chain": true, "thickness": "3.0"}),
     );
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S", "offset": "-16.0"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 11.0}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 26.5, "operation": "join", "name": "Stem"}));
-    s
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S", "offset": "-16.0"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 11.0}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 26.5, "operation": "join", "name": "Stem"}));
 }
 
 /// One of those edges.
-const STEM_EDGE: [f64; 3] = [7.2656364954634585, -8.258966419340224, 1.0];
+pub(crate) const STEM_EDGE: [f64; 3] = [7.2656364954634585, -8.258966419340224, 1.0];
 /// The part's volume, and what a round of 0.502 on that edge adds: the region between the stem, the
 /// wall and the ball filled from the loft's side face up to the inside of the top. Integrated apart
 /// from the kernel for a radius of 0.505 it is 7.725164 (#40184), and so near it goes with the
