@@ -5036,6 +5036,8 @@ pub enum FeatureKind {
     /// are lengthened to meet it (else the extension's sides run square to the edge).
     /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
     /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
+    /// Law off edges between two faces (a solid's edges, a sheet's seams) makes the strip alone a
+    /// new body and leaves `body` as it is (#35407); `face` picks the face it leaves.
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -5047,6 +5049,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        /// Law mode only: a point on the face beside the edges the strip leaves and its angle is
+        /// measured from (#35407), named as the edges are, so it follows its face as they follow
+        /// theirs. Unset: the face beside the most picked edges, as Ruled Surface takes it; a
+        /// boundary edge has only the one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<FacePick>,
         // A face it goes up to is picked (and named), so the extension follows it (#38548).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9126,12 +9134,40 @@ pub struct LinkTree {
     /// link is flexible.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub nested: std::collections::BTreeSet<u64>,
+    /// The linked design's folders of placements, each with the folder kept for it here
+    /// ([`LinkFolder`]). An empty list records that it had none. Older links have no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folders: Option<Vec<LinkFolder>>,
+}
+
+/// A folder of placements in the linked design, as it was at the last read, and the browser
+/// group kept for it here. Update Links applies only what the design has changed since, so
+/// what was changed here stays.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkFolder {
+    /// The group's id in the linked design.
+    pub source: ObjectId,
+    /// The group here.
+    pub group: ObjectId,
+    /// Its name in the linked design.
+    pub name: String,
+    /// The group that holds it in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ObjectId>,
+    /// The placements directly in it, in its order, by their ids in the linked design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<u64>,
 }
 
 impl LinkTree {
     /// Update Links must read the source to learn which of these parts were switched off.
     pub fn missing_suppressions(&self) -> bool {
         !self.components.is_empty() && self.suppressing.is_none()
+    }
+
+    /// Update Links must read the source to learn which folders it keeps its parts in.
+    pub fn missing_folders(&self) -> bool {
+        !self.components.is_empty() && self.folders.is_none()
     }
 }
 
@@ -11270,7 +11306,8 @@ impl Document {
         let owners = self.model_body_components(state);
         let face_overrides = authored_faces.then(|| self.face_overrides_by_body());
         let creators = BodyCreators::indexed(self);
-        for (b, owner) in st.bodies.iter_mut().zip(owners) {
+        for (i, owner) in owners.into_iter().enumerate() {
+            let Some(b) = state.bodies.get(i) else { break };
             let look = self.model_body_look_in(b, owner, &creators);
             let c = look.as_ref().map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color));
             let face_colors = match &face_overrides {
@@ -11290,9 +11327,7 @@ impl Document {
             // The browser folder it sits in goes as its layer (a STEP layer), so it comes back as a folder.
             let layer = self.model_body_folder(b);
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
-            if c != b.body.color() || b.body.paint() != Some(&paint) {
-                b.body = b.body.clone().with_color(c).with_paint(Some(paint));
-            }
+            let mut painted = (c != b.body.color() || b.body.paint() != Some(&paint)).then(|| b.body.clone().with_color(c).with_paint(Some(paint)));
             // Its physical material, unless it is the default, goes as a STEP material property, so
             // it comes back on import and another program can weigh the part (#25169). A body with
             // an assignment (or a copy's inherited one) under its own name has that; a placed copy
@@ -11304,7 +11339,12 @@ impl Document {
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
             if b.body.material() != material.as_ref() {
-                b.body = b.body.clone().with_material(material);
+                painted = Some(painted.unwrap_or_else(|| b.body.clone()).with_material(material));
+            }
+            if let Some(body) = painted
+                && let Some(b) = st.bodies.get_mut(i)
+            {
+                b.body = body;
             }
         }
         st
