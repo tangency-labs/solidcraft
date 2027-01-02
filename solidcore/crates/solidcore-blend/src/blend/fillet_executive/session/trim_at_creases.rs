@@ -3224,6 +3224,7 @@ impl SessionObjects<'_> {
                 let solver_tol = base.approx_tol_3d;
                 let ang_tol = base.this_ang_tol_rad();
                 let tangency_tol = base.tangency_tolerance();
+                let beside = base.blended_beside.clone();
                 let eu = base.edgeuse(0)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
                 let fil_edge =
                     eu1::edge(&*self.target, eu)?.ok_or_else(|| null_defect(SOLVER_EDGE))?;
@@ -3270,6 +3271,7 @@ impl SessionObjects<'_> {
                         end_face,
                         &sheet,
                         &sheet_faces,
+                        &beside,
                         solver_tol,
                     ) {
                         Err(e) if e.is_cancelled() => return Err(e),

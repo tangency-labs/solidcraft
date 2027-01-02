@@ -2949,6 +2949,7 @@ fn pass_at_its_tolerance(
     let before = face_set(b);
     let mut fit_edge = None;
     let barred = faces_not_rolled_onto(b);
+    let apart = picked_apart(b, p.edges);
     let done = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
@@ -2972,6 +2973,10 @@ fn pass_at_its_tolerance(
         // read as the faces are trimmed
         for &f in &barred {
             s.bar_rolls_onto(f);
+        }
+        // read as the traces are lengthened and the ends are cut
+        for &e in &apart {
+            s.add_edge_blended_apart(e);
         }
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
@@ -3318,6 +3323,20 @@ fn picked_under(b: &Brep, e: EdgeId, tag: u64) -> Option<(AttributeHandle, usize
         .into_iter()
         .find(|(_, a)| a.attribute_id() == tag)?;
     a.application_value::<Picked>().map(|p| (h, p.0))
+}
+
+/// The asked edges of `b` that a pass of `edges` leaves to another pass of the same blend.
+fn picked_apart(b: &Brep, edges: &[EdgeId]) -> Vec<EdgeId> {
+    let asked = |e| {
+        b.entity_attributes(EntityRef::Edge(e))
+            .iter()
+            .any(|(_, a)| [PICKED_ID, PASS_PICKED_ID, SIDE_PICKED_ID].contains(&a.attribute_id()))
+    };
+    b.edge_list()
+        .iter()
+        .copied()
+        .filter(|&e| !edges.contains(&e) && asked(e))
+        .collect()
 }
 
 /// `b` with [`Picked`] off its edges.

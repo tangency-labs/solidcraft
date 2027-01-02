@@ -723,6 +723,9 @@ pub struct FilletSolver {
     /// Contact curves of continued end faces, in the corresponding rail face's UV.
     /// The two ends can have different seams. The target's trims keep their original bounds.
     pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
+    /// Not upstream (#42221): the other edges blended with this one, in its session or in another
+    /// pass of the same blend. An end is not run on past a valley onto a face beside one of them.
+    pub(crate) blended_beside: Vec<EdgeId>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -1002,6 +1005,7 @@ impl FilletSolver {
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
             foot_trims: std::collections::BTreeMap::new(),
+            blended_beside: Vec::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,

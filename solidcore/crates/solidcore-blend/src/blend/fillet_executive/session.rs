@@ -787,6 +787,8 @@ struct SessionObjects<'target> {
     past_walls: PastWalls,
     /// Not upstream: see [`FilletSession::bar_rolls_onto`].
     not_beyond_an_edge: Vec<FaceId>,
+    /// Not upstream: see [`FilletSession::add_edge_blended_apart`].
+    blended_apart: Vec<EdgeId>,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -1044,6 +1046,31 @@ impl SessionObjects<'_> {
             return Err(invalid("mapping edge is not actual pseudo topology"));
         };
         self.pseudo.fillet_edge(edge)
+    }
+
+    /// Each solver told of the edges blended beside its own ([`FilletSolver::blended_beside`]):
+    /// those of the session's other solvers and those another pass blends
+    /// ([`FilletSession::add_edge_blended_apart`]).
+    fn note_blends_beside(&mut self) -> Result<()> {
+        use crate::topology::edgeuse::p1 as eu1;
+
+        let mut blended = self.blended_apart.clone();
+        let mut own = Vec::new();
+        for solver in &self.solvers {
+            let edge = match solver.as_ref().map(|s| s.base().edgeuse(0)).transpose()? {
+                Some(Some(eu)) => eu1::edge(&*self.target, eu)?,
+                _ => None,
+            };
+            own.push(edge);
+            blended.extend(edge);
+        }
+        for (solver, edge) in self.solvers.iter_mut().zip(own) {
+            if let (Some(solver), Some(edge)) = (solver, edge) {
+                let beside = blended.iter().copied().filter(|&e| e != edge);
+                solver.base_mut().blended_beside = beside.collect();
+            }
+        }
+        Ok(())
     }
 
     fn solver(&self, id: FilletSolverId) -> Result<&SolverObject> {
@@ -2778,6 +2805,7 @@ impl<'target> FilletSession<'target> {
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 point_rides: Vec::new(),
+                blended_apart: Vec::new(),
                 rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
@@ -3539,6 +3567,7 @@ impl<'target> FilletSession<'target> {
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
+        self.objects.note_blends_beside()?;
         // (not upstream, #2541, #30466) a lone round's solver takes the rims it ends on, so
         // it keeps the edges past a wall it is bigger than, before the corners trace it
         self.end_round_on_outline(k)?;
@@ -4612,6 +4641,13 @@ impl<'target> FilletSession<'target> {
     /// For the caller that builds a blend in turns, `face` made by an earlier one.
     pub fn bar_rolls_onto(&mut self, face: FaceId) {
         self.objects.not_beyond_an_edge.push(face);
+    }
+
+    /// Not upstream (#42221): `edge`, an edge of the target this session does not blend, is
+    /// blended by another pass of the same blend, so that no blend here runs on past its own end
+    /// onto a face beside it. Set it before [`Self::create_corners`].
+    pub fn add_edge_blended_apart(&mut self, edge: EdgeId) {
+        self.objects.blended_apart.push(edge);
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a

@@ -667,7 +667,8 @@ pub(crate) fn extend_trace_to_its_rails(
         }
         _ => BlendSize::Radius(middle),
     };
-    let past_valleys = match reach_past_valleys(k, target, edge_id, size) {
+    let beside = &solver.base().blended_beside;
+    let past_valleys = match reach_past_valleys(k, target, edge_id, size, beside) {
         Ok(reach) => reach,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => 0.0,

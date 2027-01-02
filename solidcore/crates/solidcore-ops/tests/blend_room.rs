@@ -8492,3 +8492,154 @@ fn a_spoke_s_round_ends_square_at_a_rim_s_or_hub_s_kink_that_would_take_its_edge
         }
     }
 }
+
+/// A block 10 high whose front steps back by `step` at x = 20 and then leans back by 1 in 5.
+fn block_with_a_low_step(step: f64) -> Body {
+    let side = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, step),
+        (40.0, step + 4.0),
+        (40.0, 20.0),
+        (0.0, 20.0),
+    ];
+    prism(&side, 10.0)
+}
+
+/// The top edges in front of and behind a step lower than the blend, blended together
+/// (tangency-labs/solidcraft#42221). The step and the leaning wall behind it meet in a valley at
+/// the end of the front edge. Its blend does not run on past it there, where the wall's own edge is
+/// blended: both end on the step's plane x = 20. The other ends lie on planes x = constant too, so
+/// each takes off its section times the length of its edge, whatever its size. So it is in two
+/// steps, in either order.
+#[test]
+fn blends_of_both_edges_beside_a_low_step_end_at_the_step() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let leaning = det::sqrt(416.0);
+    let section = |kind: Blend, s: f64| {
+        s * s
+            * if kind == Blend::Chamfer {
+                0.5
+            } else {
+                1.0 - PI / 4.0
+            }
+    };
+    // the blend, the step, the sizes of the straight and of the leaning edge, and the order:
+    // together, the straight one first, the leaning one first
+    for (kind, step, front, behind, orders) in [
+        (Blend::Round, 1.0, 2.0, 2.0, &[0, 1, 2][..]),
+        (Blend::Chamfer, 1.0, 2.0, 2.0, &[0, 2]),
+        (Blend::Chamfer, 0.1, 0.5, 0.5, &[0, 2]),
+        (Blend::Round, 1.0, 2.0, 3.0, &[0]),
+        (Blend::Chamfer, 1.0, 2.0, 3.0, &[0]),
+        (Blend::Round, 1.0, 2.0, 1.0, &[0]),
+    ] {
+        let whole = 10.0 * (20.0 * 20.0 + 20.0 * (18.0 - step));
+        let want = whole - 20.0 * section(kind, front) - leaning * section(kind, behind);
+        let edges = [
+            ([10.0, 0.0, 10.0], front),
+            ([30.0, step + 2.0, 10.0], behind),
+        ];
+        for &order in orders {
+            let what = format!("{kind:?} {front} and {behind}, step {step}, order {order}");
+            let b = block_with_a_low_step(step);
+            let passes: &[&[usize]] = match order {
+                0 => &[&[0, 1]],
+                1 => &[&[0], &[1]],
+                _ => &[&[1], &[0]],
+            };
+            for pass in passes {
+                let picks: Vec<usize> = pass.iter().map(|&i| edge_at(&b, edges[i].0)).collect();
+                let sizes: Vec<f64> = pass.iter().map(|&i| edges[i].1).collect();
+                blend(&b, kind, &picks, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// The same with the block's left and back edges picked too: four rounds of r = 2. At the two
+/// square corners on the left the rounds meet in a mitre, where both take off the lesser of their
+/// depths: with f(t) the depth at t from the wall, the integral of 2 t f(t) from 0 to r, which is
+/// r^3 (5 / 3 - pi / 2), counts twice in the sum of the lengths.
+#[test]
+fn rounds_of_four_top_edges_beside_a_low_step_end_at_the_step() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let b = block_with_a_low_step(1.0);
+    let edges = [
+        [10.0, 0.0, 10.0],
+        [30.0, 3.0, 10.0],
+        [20.0, 20.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &edges, &[2.0; 4], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let lengths = 20.0 + det::sqrt(416.0) + 40.0 + 20.0;
+    let want = 7400.0 - (4.0 - PI) * lengths + 2.0 * 8.0 * (5.0 / 3.0 - PI / 2.0);
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// The block 40 x 40 under a folded top, 30 high at the fold x = 38: away from it the top rises by
+/// `left` for each unit towards x = 0 and by `right` towards the upright edge at (40, 0).
+fn block_under_a_fold(left: f64, right: f64) -> Body {
+    let side = [
+        (40.0, 30.0 + 2.0 * right),
+        (38.0, 30.0),
+        (0.0, 30.0 + 38.0 * left),
+        (0.0, 0.0),
+        (40.0, 0.0),
+    ];
+    let xz = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    prism_in(xz, &side, -40.0, 40.0)
+}
+
+/// The upright edge under a folded top and the top's own edge past the fold, both picked
+/// (tangency-labs/solidcraft#42221). The top is flat up to the fold and rises by 1 in 2 from there
+/// to the upright edge. With `u` the distance from the edge's wall x = 40 and `y` that from y = 0:
+/// - the upright chamfer of 3 takes 4.5 of each unit of the 30 under the fold, and above it
+///   (2 - u) / 2 high and 3 - u wide for u up to 2, which is 7 / 3;
+/// - the top edge's chamfer of `t` is t - y deep and ends under the rising face carried on, which is
+///   (38 - x) / 2 down: 38 g - g^2 for each depth g, from 0 to t, which is 19 t^2 - t^3 / 3;
+/// - both take the corner past the fold, u from 2 to 3, (u - 2) / 2 deep and 3 - u wide: 1 / 12.
+#[test]
+fn an_upright_edge_and_the_top_s_edge_past_a_fold_are_chamfered_together() {
+    all_fixes();
+    for t in [3.0, 1.5] {
+        let b = block_under_a_fold(0.0, 0.5);
+        let edges = [[40.0, 0.0, 15.0], [19.0, 0.0, 30.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &edges, &[3.0, t], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{t}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{t}");
+        let (upright, both) = (4.5 * 30.0 + 7.0 / 3.0, 1.0 / 12.0);
+        let want = 48_040.0 - upright - (19.0 * t * t - t * t * t / 3.0) + both;
+        let got = volume(&b);
+        assert!((got - want).abs() < 1e-5, "{t}: {got} vs {want}");
+    }
+}
+
+/// The top's edge past the fold rounded first, r = 2.5, and then the upright edge, r = 5: the
+/// first round lies past the valley at the upright edge's end and goes on smoothly from the wall
+/// y = 0, so the second does not run on over it. The volume is integrated apart from the kernel,
+/// over the sections x = constant: the upright round to the top of the part, and beside it the
+/// first round, its depth across the slope of 3 times sqrt(10), no lower than the face beside the
+/// edge (which falls by 0.2) carried on.
+#[test]
+fn an_upright_edge_s_round_ends_beside_a_round_past_the_fold() {
+    all_fixes();
+    let b = block_under_a_fold(3.0, -0.2);
+    for (at, r) in [([19.0, 0.0, 87.0], 2.5), ([40.0, 0.0, 15.0], 5.0)] {
+        let edge = edge_at(&b, at);
+        blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = volume(&b);
+    assert!((got - 134_305.495_9).abs() < 3e-4, "{got}");
+}
