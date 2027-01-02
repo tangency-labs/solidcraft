@@ -31,6 +31,8 @@ pub(crate) struct ContentSource {
 pub(crate) struct FeatureDrag {
     pub(crate) source: ContentSource,
     pub(crate) features: Vec<u64>,
+    /// The timeline folders moved with them, each as one block (#33865).
+    pub(crate) groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
     /// Where the drag started across the rows: at a folder's end, dragging right of it keeps the
     /// rows in the folder (#24336).
     pub(crate) origin_x: f32,

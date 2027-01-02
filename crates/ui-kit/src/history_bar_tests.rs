@@ -42,6 +42,8 @@ enum Between {
 struct Steps {
     labels: Vec<&'static str>,
     folded: Option<(usize, usize)>,
+    /// The folded chip can be dragged, and takes what is dropped on it.
+    movable: bool,
     /// Done just before the step in this slot.
     between: Option<(usize, Between)>,
     /// Each step's state and whether it failed, by slot (default: neither).
@@ -52,17 +54,30 @@ struct Steps {
     scope: Option<egui::Id>,
 }
 
+/// The folded chip, as its drags name it.
+fn folded_chip() -> egui::Id {
+    egui::Id::unique("test_folded_chip")
+}
+
 impl Contents for Steps {
     fn entries(&mut self, strip: &mut Strip<'_, '_>) {
         self.scope = Some(strip.ui().scope_id());
         let mut slot = 0;
         while let Some(label) = self.labels.get(slot).copied() {
             if let Some((start, end)) = self.folded.filter(|(start, _)| *start == slot) {
-                strip.chip(start, end, false, 0, |ui, _, at| {
+                let mut grabbed = false;
+                let movable = self.movable;
+                let rect = strip.chip(start, end, false, 0, |ui, _, at| {
                     solidcraft_ui_registry::publish_handle("test:folded", at + vec2(20.0, 14.0));
-                    let _ = ui;
+                    if movable {
+                        let rect = Rect::from_min_size(at, vec2(40.0, 28.0));
+                        grabbed = ui.interact(rect, folded_chip(), Sense::click_and_drag()).drag_started();
+                    }
                     40.0
                 });
+                if movable {
+                    strip.movable(folded_chip(), rect, grabbed, true);
+                }
                 slot = end;
                 continue;
             }
@@ -106,6 +121,7 @@ struct Rig {
     rect: Rect,
     labels: Vec<&'static str>,
     folded: Option<(usize, usize)>,
+    movable: bool,
     between: Option<(usize, Between)>,
     marks: Vec<(StepState, bool)>,
     /// The handle names the steps bring ready, by slot (empty: the bar builds them).
@@ -123,6 +139,7 @@ impl Rig {
             rect: Rect::from_min_size(pos2(0.0, 100.0), vec2(700.0, 40.0)),
             labels: labels.to_vec(),
             folded: None,
+            movable: false,
             between: None,
             marks: Vec::new(),
             ready: Vec::new(),
@@ -153,8 +170,15 @@ impl Rig {
         };
         let output = crate::test_support::raw_frame(&self.ctx, input, |ui| {
             let ready = self.ready.clone();
-            let mut steps =
-                Steps { labels: self.labels.clone(), folded: self.folded, between: self.between, marks: self.marks.clone(), ready, scope: None };
+            let mut steps = Steps {
+                labels: self.labels.clone(),
+                folded: self.folded,
+                movable: self.movable,
+                between: self.between,
+                marks: self.marks.clone(),
+                ready,
+                scope: None,
+            };
             let out = strip(ui, &self.bar, self.rect, self.rect, "test_strip", &mut steps);
             self.hovered.set(out.hovered);
             self.scope.set(steps.scope);
@@ -513,6 +537,23 @@ fn a_folded_chip_of_the_apps_own_takes_its_slots_and_the_marker_inside_it_goes_a
     assert_eq!(rig.drag(d, folded - vec2(20.0, 0.0)), vec![Action::Reorder { step: 4, slot: 1, before: true }]);
 }
 
+/// A chip of the app's own that moves is dropped in a slot as a step is, or left where it is when
+/// let go on itself; what is dropped on it goes into it, but on its left end before it (#33865).
+#[test]
+fn a_movable_chip_is_dropped_in_a_slot_and_takes_what_is_dropped_on_it() {
+    let mut rig = Rig::new(&["A", "B", "C", "D"], 4);
+    rig.folded = Some((1, 3));
+    rig.movable = true;
+    rig.frame(Vec::new());
+    let (a, folded, d) = (rig.at("test:A"), rig.at("test:folded"), rig.at("test:D"));
+    let chip = folded_chip();
+    assert_eq!(rig.drag(folded, a - vec2(12.0, 0.0)), vec![Action::MoveChip { chip, slot: 0, before: true }]);
+    assert_eq!(rig.drag(folded, d + vec2(12.0, 0.0)), vec![Action::MoveChip { chip, slot: 4, before: true }]);
+    assert_eq!(rig.drag(folded, folded + vec2(12.0, 0.0)), Vec::new(), "let go on itself, it stays");
+    assert_eq!(rig.drag(d, folded), vec![Action::PutInto { item: Item::Step(4), into: chip }]);
+    assert_eq!(rig.drag(d, folded - vec2(18.0, 0.0)), vec![Action::Reorder { step: 4, slot: 1, before: true }], "on its left end: before it");
+}
+
 /// An open chip's first slot is a drop's place both before its tray and after the chip: left of
 /// the chip the bar goes before the tray, on the chip or after it, before its first step (#18471).
 #[test]
@@ -810,7 +851,7 @@ fn a_focused_or_dragged_step_out_of_view_stays_alive_and_an_open_popup_keeps_eve
     assert_eq!(alive(&rig), plain, "the focus gone, it is left out again");
     // S35 (id 36) is being dragged.
     let drag_id = scope.with("tl_drag");
-    rig.ctx.data_mut(|d| d.insert_temp(drag_id, Drag::Step(36)));
+    rig.ctx.data_mut(|d| d.insert_temp(drag_id, Drag::Item(Item::Step(36))));
     let dragged = alive(&rig);
     assert!(dragged.contains(&"S35") && !dragged.contains(&"S34"), "{dragged:?}");
     rig.ctx.data_mut(|d| d.remove::<Drag>(drag_id));

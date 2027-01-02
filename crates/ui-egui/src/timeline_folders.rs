@@ -324,7 +324,8 @@ pub(crate) fn group(app: &mut SolveApp, features: &[u64], groups: &[ObjectId], p
 }
 
 /// Draws a folder's chip with its top left at `at`; a click shows what it holds or folds it, and
-/// its menu also renames, ungroups or selects it, or rolls the marker after it. Returns its width.
+/// its menu also renames, ungroups or selects it, or rolls the marker after it. Returns its width
+/// and whether a drag of it starts now.
 pub(crate) fn folder_chip(
     app: &mut SolveApp,
     ui: &mut egui::Ui,
@@ -333,7 +334,7 @@ pub(crate) fn folder_chip(
     folder: &Folder,
     history: &History,
     strip: &Strip,
-) -> f32 {
+) -> (f32, bool) {
     let name = history.folders.name(folder.id).to_string();
     let weld_part = crate::timeline::weld_part_of(app, folder.id);
     // While the bar shows one component's features, a folder counts those and its own joints.
@@ -364,7 +365,7 @@ pub(crate) fn folder_chip(
         accent: strip.accent,
     };
     let rect = egui::Rect::from_min_size(at, chip.size(p));
-    let response = ui.interact(rect, ui.scope_id().with(("feature_folder", folder.id)), egui::Sense::click());
+    let response = ui.interact(rect, ui.scope_id().with(("feature_folder", folder.id)), egui::Sense::click_and_drag());
     if let Some(status) = joint_status {
         crate::scenario::publish_handle(&format!("timeline-folder-joint-status:{}:{name}", status.icon()), rect.center());
     }
@@ -398,8 +399,53 @@ pub(crate) fn folder_chip(
     } else if response.clicked() {
         set_open(app, folder.id, !folder.open);
     }
+    let grabbed = response.drag_started_by(egui::PointerButton::Primary);
     folder_menu(app, &response, folder, &history.view, rect.left_bottom());
-    rect.width()
+    (rect.width(), grabbed)
+}
+
+/// The chip of folder `id` on the History bar, as its drags name it.
+pub(crate) fn chip_id(id: ObjectId) -> egui::Id {
+    egui::Id::unique(("history_folder_chip", id))
+}
+
+/// Whether what is dropped on a folder's chip goes into the folder: on a folded one, or one with
+/// no features to drop between. Not when the folder is in the one being `dragged`.
+pub(crate) fn chip_takes(folders: &[TimelineGroup], folder: &Folder, dragged: Option<egui::Id>) -> bool {
+    (!folder.open || folder.start == folder.end)
+        && dragged.and_then(|chip| folder_of_chip(folders, chip)).is_none_or(|moving| crate::timeline_left::can_hold(folders, &[moving], folder.id))
+}
+
+fn folder_of_chip(folders: &[TimelineGroup], chip: egui::Id) -> Option<ObjectId> {
+    folders.iter().map(|g| g.id).find(|id| chip_id(*id) == chip)
+}
+
+/// Drops the folder of `chip` at the design's `slot`, in folder `target` (`None`: outside every
+/// folder), before the history marker when `active`. Dropped among what it holds, it stays.
+pub(crate) fn drop_folder(app: &mut SolveApp, chip: egui::Id, target: Option<ObjectId>, slot: usize, active: bool) {
+    let folders = &app.session.doc.timeline_groups;
+    let Some(id) = folder_of_chip(folders, chip) else { return };
+    if target.is_none_or(|target| crate::timeline_left::can_hold(folders, &[id], target)) {
+        let _ = app.run_heavy("timeline.move_many", json!({ "groups": [id], "group": target, "position": slot, "active": active }));
+    }
+}
+
+/// Puts what was dropped on the chip `into` in its folder, as Move to Folder in the menu does, and
+/// shows what the folder holds.
+pub(crate) fn put_into(app: &mut SolveApp, item: crate::ui_kit::history_bar::Item, into: egui::Id) {
+    use crate::ui_kit::history_bar::Item as Dropped;
+    let folders = &app.session.doc.timeline_groups;
+    let Some(target) = folder_of_chip(folders, into) else { return };
+    let params = match item {
+        Dropped::Step(feature) => moving(&[feature], &[], "group", Some(target)),
+        Dropped::Chip(chip) => match folder_of_chip(folders, chip) {
+            Some(folder) => moving(&[], &[folder], "group", Some(target)),
+            None => return,
+        },
+    };
+    if app.run_heavy("timeline.move_to_group", params).is_ok() {
+        set_open(app, target, true);
+    }
 }
 
 /// `n` things: "1 feature", "3 features".
