@@ -1,1 +1,0 @@
-offset: a round that Move or Offset Faces puts back shares the fillet code that can now ride a sharp edge partway (blend-ride-sharp-edge-partway); a put-back never asks for the ride, so none is expected to change (#16948)

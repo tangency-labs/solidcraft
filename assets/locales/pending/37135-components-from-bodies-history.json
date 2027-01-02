@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.components_from_bodies_history": "Move history along",
+    "ui.components_from_bodies_history_hint": "The features and sketches that built each body go into its component too. History that something else depends on stays where it is, and a message says why."
+  },
+  "ar": {
+    "ui.components_from_bodies_history": "نقل السجل معه",
+    "ui.components_from_bodies_history_hint": "تنتقل الميزات والرسومات التي أنشأت كل جسم إلى مكوّنه أيضًا. يبقى السجل الذي يعتمد عليه شيء آخر في مكانه، وتوضح رسالة السبب."
+  },
+  "de": {
+    "ui.components_from_bodies_history": "Verlauf mitnehmen",
+    "ui.components_from_bodies_history_hint": "Die Merkmale und Skizzen, aus denen jeder Körper entstand, kommen mit in seine Komponente. Ein Verlauf, von dem etwas anderes abhängt, bleibt, wo er ist, und eine Meldung nennt den Grund."
+  },
+  "he": {
+    "ui.components_from_bodies_history": "העברת ההיסטוריה יחד",
+    "ui.components_from_bodies_history_hint": "הפיצ'רים והסקיצות שבנו כל גוף עוברות גם הן לרכיב שלו. היסטוריה שמשהו אחר תלוי בה נשארת במקומה, והודעה מסבירה מדוע."
+  },
+  "ja": {
+    "ui.components_from_bodies_history": "履歴も移動",
+    "ui.components_from_bodies_history_hint": "各ボディを作成したフィーチャーとスケッチも、そのコンポーネントに移動します。他のものが依存している履歴は元の場所に残り、理由がメッセージで表示されます。"
+  },
+  "ko": {
+    "ui.components_from_bodies_history": "기록도 함께 이동",
+    "ui.components_from_bodies_history_hint": "각 바디를 만든 피처와 스케치도 해당 구성 요소로 이동합니다. 다른 항목이 의존하는 기록은 그대로 남고, 그 이유가 메시지로 표시됩니다."
+  },
+  "vi": {
+    "ui.components_from_bodies_history": "Chuyển cả lịch sử",
+    "ui.components_from_bodies_history_hint": "Các tính năng và bản phác thảo tạo nên mỗi vật thể cũng được chuyển vào thành phần của nó. Lịch sử mà thứ khác phụ thuộc vào sẽ ở nguyên chỗ cũ, và một thông báo cho biết lý do."
+  },
+  "zh": {
+    "ui.components_from_bodies_history": "同时移动历史记录",
+    "ui.components_from_bodies_history_hint": "创建每个实体的特征和草图也会移入其组件。其他内容所依赖的历史记录保持原位，并会显示消息说明原因。"
+  }
+}

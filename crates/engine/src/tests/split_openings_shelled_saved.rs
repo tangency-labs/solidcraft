@@ -113,7 +113,8 @@ fn a_shell_open_at_a_split_dome_saved_by_0_70_0_gets_its_rim_back() {
 /// the loft holds 4900.211660 and the cavity 2521.401571, so the shell 2378.810089. It has 5
 /// faces: the wall, its offset, the bottom, the cavity's floor and the ring at the top.
 ///
-/// The design opens as saved, the note names the Dish, and Undo shows it shelled.
+/// The design opens as saved, then shelled, the note naming the shell and the Dish, and Undo shows it
+/// as saved.
 #[test]
 fn a_loft_shell_with_its_seam_at_the_start_refused_by_0_69_0_builds_on_open() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-loft-seam-at-start-refused-0.69.0.sc");
@@ -124,9 +125,9 @@ fn a_loft_shell_with_its_seam_at_the_start_refused_by_0_69_0_builds_on_open() {
     let solid = [("Dish", 4_900.211_660, 3)];
     holds(&mut s, "shown as saved", &solid);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Dish came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Dish");
     holds(&mut s, "kept as saved", &solid);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let (got, want) = (volume(&mut s), 2_378.810_089);
     assert!(rel(got, want) < 1e-6, "rebuilt: {got} against {want}");

@@ -12,7 +12,7 @@ Make a ball from a diameter: a tooling ball, a ball end on a shaft, or, with Cut
 | --- | --- | --- |
 | Point | A vertex, edge, face or point for the center. Leave it empty to use X, Y and Z. | The end of a shaft, for a ball end. |
 | Size | Whether you type a Diameter or a Radius. | Diameter, to match a ball's size. |
-| Diameter | The sphere's diameter (or Radius, if Size is set to Radius). It starts at 20 mm. | 0.500 in for a tooling ball. |
+| Diameter | The sphere's diameter (or Radius, if Size is set to Radius). It starts at 20 mm. Type it, or pull the arrow on the sphere's side in the model. | 0.500 in for a tooling ball. |
 | Placement, X, Y, Z | Placement is always Center. X, Y and Z set the center when no point is picked. | 0, 0, 0. |
 | Operation | It starts at New Body. New Body makes a separate body. Join adds it to a body it touches. Cut takes it out. Intersect keeps only the material inside both. | New Body for a ball. Cut for a ball seat or a detent pocket. |
 

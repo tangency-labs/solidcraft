@@ -1,0 +1,74 @@
+{
+  "en": {
+    "forms.edit_face.column": "Column",
+    "forms.edit_face.column_help": "Pick every point on the net columns of the picked points.",
+    "forms.edit_face.grow": "Grow to",
+    "forms.edit_face.region": "Region",
+    "forms.edit_face.region_help": "Pick every net point between the picked points.",
+    "forms.edit_face.row": "Row",
+    "forms.edit_face.row_help": "Pick every point on the net rows of the picked points."
+  },
+  "ar": {
+    "forms.edit_face.column": "عمود",
+    "forms.edit_face.column_help": "تحديد كل النقاط على أعمدة الشبكة التي تقع عليها النقاط المحددة.",
+    "forms.edit_face.grow": "توسيع إلى",
+    "forms.edit_face.region": "منطقة",
+    "forms.edit_face.region_help": "تحديد كل نقاط الشبكة الواقعة بين النقاط المحددة.",
+    "forms.edit_face.row": "صف",
+    "forms.edit_face.row_help": "تحديد كل النقاط على صفوف الشبكة التي تقع عليها النقاط المحددة."
+  },
+  "de": {
+    "forms.edit_face.column": "Spalte",
+    "forms.edit_face.column_help": "Wählt alle Punkte in den Netzspalten der gewählten Punkte.",
+    "forms.edit_face.grow": "Erweitern auf",
+    "forms.edit_face.region": "Bereich",
+    "forms.edit_face.region_help": "Wählt alle Netzpunkte zwischen den gewählten Punkten.",
+    "forms.edit_face.row": "Zeile",
+    "forms.edit_face.row_help": "Wählt alle Punkte in den Netzzeilen der gewählten Punkte."
+  },
+  "he": {
+    "forms.edit_face.column": "עמודה",
+    "forms.edit_face.column_help": "בחירת כל הנקודות בעמודות הרשת של הנקודות שנבחרו.",
+    "forms.edit_face.grow": "הרחבה אל",
+    "forms.edit_face.region": "אזור",
+    "forms.edit_face.region_help": "בחירת כל נקודות הרשת שבין הנקודות שנבחרו.",
+    "forms.edit_face.row": "שורה",
+    "forms.edit_face.row_help": "בחירת כל הנקודות בשורות הרשת של הנקודות שנבחרו."
+  },
+  "ja": {
+    "forms.edit_face.column": "列",
+    "forms.edit_face.column_help": "選択した点があるネットの列の点をすべて選択します。",
+    "forms.edit_face.grow": "選択を拡張",
+    "forms.edit_face.region": "領域",
+    "forms.edit_face.region_help": "選択した点の間にあるネットの点をすべて選択します。",
+    "forms.edit_face.row": "行",
+    "forms.edit_face.row_help": "選択した点があるネットの行の点をすべて選択します。"
+  },
+  "ko": {
+    "forms.edit_face.column": "열",
+    "forms.edit_face.column_help": "선택한 점이 있는 네트 열의 모든 점을 선택합니다.",
+    "forms.edit_face.grow": "선택 확장",
+    "forms.edit_face.region": "영역",
+    "forms.edit_face.region_help": "선택한 점 사이에 있는 네트의 모든 점을 선택합니다.",
+    "forms.edit_face.row": "행",
+    "forms.edit_face.row_help": "선택한 점이 있는 네트 행의 모든 점을 선택합니다."
+  },
+  "vi": {
+    "forms.edit_face.column": "Cột",
+    "forms.edit_face.column_help": "Chọn mọi điểm trên các cột lưới của những điểm đã chọn.",
+    "forms.edit_face.grow": "Mở rộng tới",
+    "forms.edit_face.region": "Vùng",
+    "forms.edit_face.region_help": "Chọn mọi điểm lưới nằm giữa những điểm đã chọn.",
+    "forms.edit_face.row": "Hàng",
+    "forms.edit_face.row_help": "Chọn mọi điểm trên các hàng lưới của những điểm đã chọn."
+  },
+  "zh": {
+    "forms.edit_face.column": "列",
+    "forms.edit_face.column_help": "选择所选点所在网格列上的所有点。",
+    "forms.edit_face.grow": "扩展到",
+    "forms.edit_face.region": "区域",
+    "forms.edit_face.region_help": "选择所选点之间的所有网格点。",
+    "forms.edit_face.row": "行",
+    "forms.edit_face.row_help": "选择所选点所在网格行上的所有点。"
+  }
+}

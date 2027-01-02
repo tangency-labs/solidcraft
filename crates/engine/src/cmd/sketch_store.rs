@@ -66,7 +66,7 @@ pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
 pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sketch> {
     if s.sheet_sketching() {
         let entry = sheet_target(s, p, cmd)?;
-        return Ok(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?.sketch);
+        return Ok(s.drawing(cmd)?.open_sheet_sketch(&s.doc, entry.sketch)?.sketch);
     }
     Ok(read(&s.doc, target(s, p, cmd)?)?.clone())
 }
@@ -76,6 +76,16 @@ pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
     sk.validate_spline_handles()?;
     *doc.sketch_mut(id)? = sk;
     Ok(())
+}
+
+/// Store how the section link `link` of sketch `id` is read ([`super::old_sections`]): nothing the
+/// sketch draws changes, so nothing of it is checked.
+pub(super) fn settle_section(doc: &mut Document, id: u64, link: &str, section: solidcraft_sketch::SectionReading) {
+    if let Ok(sketch) = doc.sketch_mut(id)
+        && let Some(link) = sketch.links.iter_mut().find(|l| l.id == link)
+    {
+        link.section = section;
+    }
 }
 
 /// Change sketch `id` on a copy of the document, then keep both: the link and text commands'
@@ -145,7 +155,7 @@ pub(super) fn edit_sheet<T>(
 ) -> Result<(T, Option<crate::schema::frame::SketchSolve>)> {
     let entry = sheet_target(s, p, cmd)?;
     let design = s.doc.clone();
-    let mut candidate = s.drawing(cmd)?.solve_sheet_sketch(&design, entry.sketch)?.sketch;
+    let mut candidate = s.drawing(cmd)?.open_sheet_sketch(&design, entry.sketch)?.sketch;
     let mut source = (*design).clone();
     let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;

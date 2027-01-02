@@ -13,14 +13,15 @@ use serde_json::Value;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
-use solidcraft_geom::paper::line::LineKind;
-use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
+use solidcraft_geom::Aabb2;
+use solidcraft_geom::paper::line::{LineKind, Pen};
+use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, ObjectKind, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
 use solidcraft_io::paper::{DPI, Lines, MAX_PICTURE_DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
-use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, sheet_id};
+use crate::drawing_scene::{FillStatus, SheetScene, SketchStatus, Status, ViewOmission, sheet_id};
 use crate::params::bad;
 use crate::schema::drawing_check::Finding;
 use crate::schema::drawing_export::{ExportColour, ExportFormat, ExportParams, ExportReport, ExportResult, PrintParams};
@@ -81,8 +82,8 @@ fn drawn_sheet(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> {
     let failed: Vec<String> = built
         .views
         .iter()
-        .filter_map(|v| match &v.status {
-            Status::Failed(why) => Some(format!("{} ({why})", ids::encode(v.view))),
+        .filter_map(|v| match (&v.status, &v.left_out) {
+            (Status::Failed(why), _) | (_, Some(ViewOmission::Tessellation(why))) => Some(format!("{} ({why})", ids::encode(v.view))),
             _ => None,
         })
         .collect();
@@ -315,12 +316,15 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
     let (document, grid, pixels) = match (request.format, png) {
         (ExportFormat::Dxf, _) => {
             // Each stroke is read against its own view's line group, or its sheet's.
-            let sheet_group = d.sheets.iter().find(|s| s.id == sheet).and_then(|s| s.line_group).unwrap_or(d.line_group);
+            let sheet_pens = d.sheet_pens(sheet);
             let wide = |object: u64| {
                 // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
-                let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
-                let group = d.resolve_view(view).map_or(sheet_group, |view| view.line_group.value);
-                LineKind::Visible.width_mm(group)
+                let symbol = d.placed_symbols.by_id(object);
+                let view = symbol.and_then(|placed| placed.anchor.view()).unwrap_or(object);
+                let pens = d.resolve_view(view).map_or(sheet_pens, |view| view.pens());
+                // A symbol's wide lines stay its line group's, wherever it is anchored; a view's are
+                // its visible layer's.
+                if symbol.is_some() { LineKind::Visible.width_mm(pens.group) } else { pens.width_mm(Pen::Visible) }
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;
             pictures_left_out = Some(report.pictures_left_out);
@@ -449,9 +453,16 @@ fn stamp_sheets(
     stamp.drawing = Some(d.name.clone()).filter(|name| !name.is_empty());
     stamp.revision = sheets.first().and_then(|sheet| super::export_stamp::sheet_revision(d, *sheet));
     let mut lines = Vec::with_capacity(sheets.len());
-    for &sheet in sheets {
+    for (&sheet, built) in sheets.iter().zip(drawn.iter()) {
         let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
-        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
+        // The line keeps clear of the tables as the sheet drew them, rows read and columns fitted.
+        let tables: Vec<Aabb2> = built
+            .objects
+            .iter()
+            .filter(|object| matches!(object.kind, ObjectKind::RevisionTable | ObjectKind::PartsList))
+            .map(|object| object.bounds_mm)
+            .collect();
+        let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line, &tables)?;
         lines.push((line, group, fonts));
     }
     // A sheet drawn up to the paper scene's record limit has no room for the line: every sheet is

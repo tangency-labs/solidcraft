@@ -80,13 +80,6 @@ pub enum FusionShape {
 }
 
 impl FusionShape {
-    /// The shape a weld tool starts with: tapered for a beam process (laser, electron beam),
-    /// straight for arc.
-    #[must_use]
-    pub const fn of_process(beam: bool) -> Self {
-        if beam { Self::Tapered } else { Self::Straight }
-    }
-
     /// The zone's half widths for a weld `w` wide: at the top face and at its bottom.
     #[must_use]
     pub fn zone_radii(self, w: f64) -> (f64, f64) {

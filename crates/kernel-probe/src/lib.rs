@@ -294,6 +294,15 @@ impl HeldBody for ProbeBox {
         Some(Ok(FaceExact { surface: Surface::Plane { origin, u_axis, v_axis }, form: None }))
     }
 
+    fn face_domain(&self, face: u64) -> Option<Result<[[f64; 2]; 2], BackendError>> {
+        let Some(f) = index_of(face, 6, face_id) else { return Some(Err(BackendError::Invalid(format!("no face {face}")))) };
+        // The plane's origin is one corner of the face, its axes run along the sides from there.
+        let (origin, u, v) = self.plane(f);
+        let across = sub(self.corner(face_corners(f)[2]), origin);
+        let along = |axis: [f64; 3]| across.iter().zip(axis).map(|(d, a)| d * a).sum::<f64>();
+        Some(Ok([[0.0, along(u)], [0.0, along(v)]]))
+    }
+
     fn face_sense(&self, face: u64) -> Option<Result<bool, BackendError>> {
         // Each face's plane is held with its normal out of the box.
         Some(index_of(face, 6, face_id).map(|_| true).ok_or_else(|| BackendError::Invalid(format!("no face {face}"))))
@@ -372,7 +381,7 @@ impl HeldBody for ProbeBox {
             let on = (0..3).filter(|&i| i != k).all(|i| p[i] >= self.min[i] - TOLERANCE && p[i] <= self.max[i] + TOLERANCE);
             let len = (direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]).sqrt();
             if on {
-                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len });
+                hits.push(FaceHit { face: face_id(f) as usize, point: p, distance: t * len, enters: None });
             }
         }
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -697,6 +706,24 @@ mod tests {
             assert_eq!(cross, normal, "face {id}");
             assert!(b.face_sense(id).unwrap().unwrap(), "face {id} faces its plane's way");
         }
+    }
+
+    /// Each face's box on its plane's parameters is the face: its corners there are the face's own.
+    #[test]
+    fn a_probe_box_gives_each_face_its_parameter_box() {
+        let b = probe();
+        for f in 0..6 {
+            let id = face_id(f);
+            let FaceExact { surface: Surface::Plane { origin, u_axis, v_axis }, .. } = b.face_exact(id).unwrap().unwrap() else { panic!("a plane") };
+            let [us, vs] = b.face_domain(id).unwrap().unwrap();
+            assert!(us[0] < us[1] && vs[0] < vs[1], "face {id}");
+            let at = |u: f64, v: f64| [0, 1, 2].map(|k| origin[k] + u * u_axis[k] + v * v_axis[k]);
+            let corners = face_corners(f).map(|c| b.corner(c));
+            for p in [at(us[0], vs[0]), at(us[1], vs[0]), at(us[1], vs[1]), at(us[0], vs[1])] {
+                assert!(corners.iter().any(|c| distance(*c, p) < 1e-12), "face {id}: {p:?} of {corners:?}");
+            }
+        }
+        assert!(b.face_domain(0).unwrap().is_err(), "no such face");
     }
 
     /// The probe never gives a record, and counts each ask.

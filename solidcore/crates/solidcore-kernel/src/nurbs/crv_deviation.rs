@@ -244,8 +244,8 @@ fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> 
     let q = a.degree().max(b.degree());
     let size = largest_coordinate(a).max(largest_coordinate(b));
     let moved = gamma(2) * size;
-    let (pa, ea) = pieces(a, b, &[], q, size, op)?;
-    let (pb, eb) = pieces(b, a, &[], q, size, op)?;
+    let (pa, ea) = pieces(a, b, &[], q, size, op, || Ok(()))?;
+    let (pb, eb) = pieces(b, a, &[], q, size, op, || Ok(()))?;
     let (ea, eb) = (ea + moved, eb + moved);
     let gaps = span_gaps(&pa, &pb, op)?;
     // one rounding term and one factor for every span, each formed as the whole curves'
@@ -293,6 +293,25 @@ fn by_span(a: &Curve, b: &Curve, op: &'static str) -> Result<Vec<SpanDistance>> 
 /// number not finite, reversed, or not inside its curve's domain, and for intervals that share
 /// no more than a point.
 pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> Result<f64> {
+    certified_hausdorff_with_poll(a, ia, b, ib, || Ok(()))
+}
+
+/// [`certified_hausdorff`], the same bound to the bit, asking `poll` as it goes: once for each
+/// curve before its knots are inserted, once or more for each Bézier piece as it is taken out,
+/// and once for each piece raised to the other curve's degree. The first error of `poll` ends
+/// the work and is returned, so a caller can stop it by the kernel's cancel token however many
+/// spans the curves have.
+///
+/// # Errors
+///
+/// Those of [`certified_hausdorff`], and `poll`'s.
+pub(crate) fn certified_hausdorff_with_poll(
+    a: &Curve,
+    ia: [f64; 2],
+    b: &Curve,
+    ib: [f64; 2],
+    poll: impl Fn() -> Result<()>,
+) -> Result<f64> {
     check(a, OP_HAUSDORFF)?;
     check(b, OP_HAUSDORFF)?;
     let inside = |c: &Curve, [lo, hi]: [f64; 2]| {
@@ -321,8 +340,8 @@ pub fn certified_hausdorff(a: &Curve, ia: [f64; 2], b: &Curve, ib: [f64; 2]) -> 
     let size = largest_coordinate(a).max(largest_coordinate(b));
     let moved = gamma(2) * size;
     let ends = [ia[0], ia[1], ib[0], ib[1]];
-    let (pa, ea) = pieces(a, b, &ends, q, size, OP_HAUSDORFF)?;
-    let (pb, eb) = pieces(b, a, &ends, q, size, OP_HAUSDORFF)?;
+    let (pa, ea) = pieces(a, b, &ends, q, size, OP_HAUSDORFF, &poll)?;
+    let (pb, eb) = pieces(b, a, &ends, q, size, OP_HAUSDORFF, &poll)?;
     let (ea, eb) = (ea + moved, eb + moved);
     // the pieces over [lo, hi]; every interval end is a breakpoint of both curves' pieces
     let over = |p: &[Curve], lo: f64, hi: f64| -> Vec<Curve> {
@@ -441,7 +460,15 @@ pub fn certified_segment_hausdorff(
     let end = Vec3::new(a1.x - a0.x, a1.y - a0.y, a1.z - a0.z);
     let size = largest_coordinate(&local).max(end.x.abs().max(end.y.abs()).max(end.z.abs()));
     let moved = gamma(2) * size;
-    let (all, eb) = pieces(&local, &local, &[lo, hi], local.degree(), size, OP_SEGMENT)?;
+    let (all, eb) = pieces(
+        &local,
+        &local,
+        &[lo, hi],
+        local.degree(),
+        size,
+        OP_SEGMENT,
+        || Ok(()),
+    )?;
     let over: Vec<&Curve> = all
         .iter()
         .filter(|x| {
@@ -1004,7 +1031,8 @@ fn largest_coordinate(c: &Curve) -> f64 {
 
 /// The Bézier pieces of `c` over the union of its breakpoints, `other`'s and `ends`, each
 /// raised to degree `q`, and the error each of their coordinates may carry (module docs),
-/// `size` the largest coordinate of both nets.
+/// `size` the largest coordinate of both nets. The first error of `poll`, asked before the
+/// refinement, by the extraction and before each piece is raised, ends the work.
 fn pieces(
     c: &Curve,
     other: &Curve,
@@ -1012,7 +1040,9 @@ fn pieces(
     q: usize,
     size: f64,
     op: &'static str,
+    poll: impl Fn() -> Result<()>,
 ) -> Result<(Vec<Curve>, f64)> {
+    poll()?;
     let (Some(&lo), Some(&hi)) = (c.knots().first(), c.knots().last()) else {
         return Err(SolidError::invalid_input(op, "a curve without knots"));
     };
@@ -1043,7 +1073,7 @@ fn pieces(
         c.refine(&missing)?
     };
     let p = c.degree();
-    let pieces = refined.decompose_bez()?;
+    let pieces = refined.decompose_bez_with_poll(&poll)?;
     // knots inserted: those of the pieces' joined knot vector, 2 (p + 1) + (s - 1) p, past c's
     let joined = pieces
         .len()
@@ -1059,7 +1089,10 @@ fn pieces(
     err += gamma(q.saturating_mul(8)) * (size + err);
     let raised = pieces
         .iter()
-        .map(|piece| piece.elevate_degree(raise))
+        .map(|piece| {
+            poll()?;
+            piece.elevate_degree(raise)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok((raised, err))
 }
@@ -1360,6 +1393,42 @@ mod tests {
         }
     }
 
+    /// The bound asks its poll at least once for each Bezier piece of each curve, and an error of
+    /// the poll, at whichever of them it comes, ends it with that error; left alone, the bound is
+    /// `certified_hausdorff`'s to the bit. The curves have three spans each, their inner knots
+    /// 1/3 and 2/3 and one of them also cut at 1/2, so eight pieces in all, and the lower degree
+    /// is raised.
+    #[test]
+    fn a_stop_during_the_hausdorff_bound_is_its_error() {
+        use std::cell::Cell;
+        let a = spline(&WAVE, 3);
+        let b = a.elevate_degree(1).unwrap().insert_knot(0.5, 1).unwrap();
+        let whole = [0.0, 1.0];
+        let run = |stop: usize| {
+            let asked = Cell::new(0_usize);
+            let bound = certified_hausdorff_with_poll(&a, whole, &b, whole, || {
+                asked.set(asked.get() + 1);
+                if asked.get() == stop {
+                    return Err(SolidError::Cancelled { operation: "test" });
+                }
+                Ok(())
+            });
+            (bound, asked.get())
+        };
+        let (bound, asked) = run(usize::MAX);
+        let plain = certified_hausdorff(&a, whole, &b, whole).unwrap();
+        assert_eq!(bound.unwrap().to_bits(), plain.to_bits());
+        assert!(asked >= 8, "{asked}");
+        for stop in 1..=asked {
+            let (stopped, last) = run(stop);
+            assert!(
+                matches!(stopped, Err(SolidError::Cancelled { operation: "test" })),
+                "{stop}: {stopped:?}"
+            );
+            assert_eq!(last, stop);
+        }
+    }
+
     #[test]
     fn rational_or_other_domains_are_refused() {
         let c = spline(&WAVE, 3);
@@ -1557,8 +1626,8 @@ mod tests {
         let q = a.degree().max(b.degree());
         let size = largest_coordinate(&a).max(largest_coordinate(&b));
         let moved = gamma(2) * size;
-        let (pa, ea) = pieces(&a, &b, &[], q, size, OP).unwrap();
-        let (pb, eb) = pieces(&b, &a, &[], q, size, OP).unwrap();
+        let (pa, ea) = pieces(&a, &b, &[], q, size, OP, || Ok(())).unwrap();
+        let (pb, eb) = pieces(&b, &a, &[], q, size, OP, || Ok(())).unwrap();
         let (ea, eb) = (ea + moved, eb + moved);
         let mut largest = 0.0_f64;
         for (x, y) in pa.iter().zip(&pb) {

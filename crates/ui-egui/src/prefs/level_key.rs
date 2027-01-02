@@ -99,9 +99,9 @@ impl LevelKey {
             LevelKey::Off => None,
             LevelKey::Modifier(key) => {
                 let is = |id: &str| FreeOrbitKey::parse(id) == Some(key);
-                if is(&prefs.free_orbit_key) {
+                if is(&prefs.navigation.free_orbit_key) {
                     Some(Taken::Holding("nav.free_orbit_key.label"))
-                } else if is(&prefs.roll_key) {
+                } else if is(&prefs.navigation.roll_key) {
                     Some(Taken::Holding("nav.roll_key.label"))
                 } else {
                     // A command can have the bare modifier as its shortcut, alone or with Shift.
@@ -187,7 +187,7 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context) {
 fn mouse_use(prefs: &Prefs, key: FreeOrbitKey) -> Option<NavMode> {
     let mode = |button: NavButton, mods: Modifiers| match nav_choice(prefs, button) {
         Some(choice) => choice.mode.filter(|_| choice.keys.held(mods)),
-        None => nav_preset(&prefs.nav).mode(button, mods),
+        None => nav_preset(&prefs.navigation.nav).mode(button, mods),
     };
     let extra = if key == FreeOrbitKey::Alt { Modifiers::ALT } else { Modifiers::COMMAND };
     // A two-finger orbit is read without the key; with Ctrl/Cmd the same fingers zoom.

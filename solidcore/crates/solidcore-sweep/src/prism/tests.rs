@@ -19,7 +19,7 @@ use super::extrude::{
 use super::extrude::{half_planes_about, HOLDS_AXIS};
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
-use super::placement::LoopPlacement;
+use super::placement::{nesting, LoopPlacement, Nesting};
 use super::profile::rational_curve;
 use super::profile::{
     check_regions, curve_on_frame, largest_arc_sweep, smallest_arc_sweep, Loop2, ProfileRefusal,
@@ -360,6 +360,52 @@ fn distance_to_a_line_or_an_arc_is_exact_and_a_curve_has_none() {
     // Not a number: none, never a NaN.
     assert_eq!(line.distance_to(p(f64::NAN, 1.0)), None);
     assert_eq!(arc.distance_to(p(f64::INFINITY, 0.0)), None);
+}
+
+/// Loops nested one in the next are told from loops that cross, touch, lie beside each other or
+/// turn from growing to shrinking, with lines, arcs and free-form curves. The ellipse of
+/// half-axes 3 and 2 holds the circle of radius 1.9 and touches that of radius 2; the circle of
+/// radius 2.5 crosses it, and that of radius 3.1 holds it.
+#[test]
+fn nesting_names_the_first_loops_that_are_not_one_inside_the_next() {
+    let tol = 1e-5;
+    let square = |x: f64, h: f64| polygon(&[p(x - h, -h), p(x + h, -h), p(x + h, h), p(x - h, h)]);
+    let round = |r: f64| circle(p(0.0, 0.0), r);
+    let oval = || ellipse(p(0.0, 0.0), 3.0, 2.0);
+    let (a, b, c) = (square(0.0, 10.0), square(0.0, 20.0), square(0.0, 30.0));
+    for (loops, want) in [
+        (vec![a.clone(), b.clone(), c.clone()], Nesting::Nested),
+        (vec![c.clone(), b.reversed(), a.clone()], Nesting::Nested),
+        (
+            vec![a.clone(), b.clone(), square(0.0, 15.0)],
+            Nesting::HoldsBoth(1),
+        ),
+        (
+            vec![b.clone(), a.clone(), square(0.0, 15.0)],
+            Nesting::InsideBoth(1),
+        ),
+        (vec![a.clone(), square(15.0, 10.0)], Nesting::Meets(0)),
+        (vec![a.clone(), square(50.0, 10.0)], Nesting::Meets(0)),
+        // touching along a side, from inside
+        (
+            vec![a.clone(), c.clone(), square(5.0, 25.0)],
+            Nesting::Meets(1),
+        ),
+        // free-form
+        (vec![round(1.9), oval(), round(3.1)], Nesting::Nested),
+        (vec![oval(), round(1.9)], Nesting::Nested),
+        (vec![round(2.0), oval()], Nesting::Meets(0)),
+        (vec![oval(), round(2.5)], Nesting::Meets(0)),
+        (
+            vec![ellipse(p(9.0, 0.0), 3.0, 2.0), round(1.0)],
+            Nesting::Meets(0),
+        ),
+        (vec![round(1.0), oval(), round(1.5)], Nesting::HoldsBoth(1)),
+    ] {
+        assert_eq!(nesting(&loops, tol), Some(want), "{loops:?}");
+    }
+    assert_eq!(nesting(&[a.clone(), Loop2 { segs: Vec::new() }], tol), None);
+    assert_eq!(nesting(&[a, b], f64::NAN), None);
 }
 
 #[test]

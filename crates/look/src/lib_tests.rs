@@ -128,6 +128,20 @@ fn every_builtin_theme_keeps_text_and_icons_readable_on_their_surfaces() {
     assert!(failures.is_empty(), "below the floor:\n{}", failures.join("\n"));
 }
 
+#[test]
+fn cadmium_status_marks_are_readable_on_their_fills() {
+    install_tables();
+    let themes = theme_files::read_builtin(themes::BUILTIN).unwrap_or_else(|e| panic!("the built-in themes read: {e}"));
+    for id in ["cadmium-dark", "cadmium-light"] {
+        let theme = themes.iter().find(|theme| theme.id == id).unwrap_or_else(|| panic!("missing {id}"));
+        let t = theme_files::resolve(theme);
+        for (mark, ink, fill) in [("error", t.form_error, t.form_error_fill), ("success", t.form_success, t.form_success_fill)] {
+            let ratio = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(ratio >= 3.0, "{id} {mark} on its fill: {ratio:.2}:1");
+        }
+    }
+}
+
 /// The app bar's edit palette keeps its three levels apart and its hovered text readable on Onyx,
 /// which sets the app bar's own colours over Dark. The kit checks its Dark and Light the same way
 /// (`app_bar_edit_palette_has_three_distinct_levels_and_readable_foreground`), and the theme files

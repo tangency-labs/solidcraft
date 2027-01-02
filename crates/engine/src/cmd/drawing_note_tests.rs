@@ -1176,3 +1176,45 @@ fn a_notes_wrap_width_is_added_edited_and_taken_off() {
     let (wide, high) = tall(&one_line);
     assert!(wide > 60.0 && high < 5.0, "{one_line}: one line again");
 }
+
+/// A note's rotation is set when it is added, kept as a view's turn is, read back by inspect, changed
+/// by an edit in one step and taken off with 0; the sheet draws it as inspect says, and a turn that
+/// isn't a number is refused with nothing changed (#34834).
+#[test]
+fn a_notes_rotation_is_added_edited_and_taken_off() {
+    let (mut s, ..) = placed();
+    let added = run(&mut s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [100, 60], "content": "FOLD LINE", "rotation": -270}));
+    assert_eq!(added["record"]["rotation"], json!(90.0), "{added}");
+    let corners = laid_out(&added).2.unwrap_or_else(|| panic!("no text box: {added}"));
+    // It starts at its place and reads up the sheet.
+    assert!((corners[0].y - 60.0).abs() < 1e-9 && (corners[1].x - corners[0].x).abs() < 1e-9 && corners[1].y > 70.0, "{added}");
+    assert_eq!(drawn_parts(&sheet_now(&s), &added).2, vec![corners[0]], "{added}");
+    let (id, steps) = (added["note"].clone(), s.undo.len());
+    let reply = run(&mut s, EDIT, json!({"note": id, "set": {"rotation": 30.004}}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["rotation"]), steps + 1));
+    assert_eq!(run(&mut s, INSPECT, json!({"note": id}))["record"]["rotation"], json!(30.0));
+    assert_eq!(run(&mut s, EDIT, json!({"note": id, "set": {"rotation": 390}}))["changed"], json!([]));
+    for bad in [json!("30"), json!(null)] {
+        let e = refused(&mut s, EDIT, json!({"note": id, "set": {"rotation": bad}}));
+        assert!(e.contains("rotation"), "{e}");
+    }
+    assert_eq!(s.undo.len(), steps + 1, "a refused turn changes nothing");
+    let reply = run(&mut s, EDIT, json!({"note": id, "set": {"rotation": 0}}));
+    assert_eq!(reply["changed"], json!(["rotation"]));
+    let level = run(&mut s, INSPECT, json!({"note": id}));
+    assert_eq!(level["record"].get("rotation"), None, "{level}");
+    let corners = laid_out(&level).2.unwrap_or_else(|| panic!("no text box: {level}"));
+    assert!((corners[1].y - corners[0].y).abs() < 1e-9, "{level}");
+}
+
+/// A note turned to stand up the sheet near its top runs off the paper, which its warning says.
+#[test]
+fn a_turned_note_that_runs_off_the_paper_is_warned_about() {
+    let (mut s, ..) = placed();
+    let height = s.drawing("test").unwrap().sheets[0].sheet.size_mm().unwrap().y;
+    let add = |s: &mut Session, rotation: f64| {
+        let p = json!({"anchor": {"sheet": "Sheet 1"}, "at": [100, height - 5.0], "content": "ALONG THE FOLD", "rotation": rotation});
+        run(s, ADD, p).get("warnings").map(ToString::to_string).unwrap_or_default().contains("runs off the paper")
+    };
+    assert_eq!([add(&mut s, 0.0), add(&mut s, 90.0), add(&mut s, 270.0)], [false, true, false]);
+}

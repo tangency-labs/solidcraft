@@ -5,6 +5,7 @@ use crate::{
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
 use cad_geom::det::DetMath;
+use solidcraft_engine::schema::surface_analysis::ZebraPattern;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
@@ -148,7 +149,13 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     }
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
-        StatusSetting::Zebra { stripes } => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
+        StatusSetting::Zebra { stripes, pattern, .. } => {
+            let text = match pattern {
+                ZebraPattern::Reflection => "ui.viewport_status_stripes",
+                ZebraPattern::Isophote => "ui.viewport_status_isophotes",
+            };
+            formatted(text, "count", stripes.to_string())
+        }
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
             Text::User(format!("{} · {angle_deg}°", direction(pull)))
         }
@@ -372,12 +379,21 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     let focus = app.viewport_status.focus_field.clone();
     let session_uid = app.session.uid;
     let mut edits = Vec::new();
+    // Down to the navigation bar, when that stands at the bottom.
+    let navigation = app.viewport.layout.as_ref().map(|layout| layout.navigation);
+    let floor =
+        navigation.filter(|bar| bar.is_positive() && bar.center().y > free.center().y).map_or(free.bottom(), |bar| bar.top().min(free.bottom()));
     let key_contents = |ui: &mut egui::Ui, id: &str| {
         if let Some((_, description)) = descriptions.iter().find(|(owner, _)| owner == id) {
+            // A list of findings or values can be long and scrolls in part of the view. Settings and a
+            // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
+            // the room below the pill, less the card's lower margin and a gap.
+            let listed = !description.findings.is_empty() || !description.readout.is_empty();
+            let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
+            // (in a very low window some of the card shows, over the navigation bar if it must)
+            let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };
             ui.push_id(session_uid, |ui| {
-                edits.extend(
-                    ui_kit::details(ui, id, description, free.height() * 0.6, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)),
-                );
+                edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
             });
         }
     };

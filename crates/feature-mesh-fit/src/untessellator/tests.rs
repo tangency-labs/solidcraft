@@ -94,7 +94,17 @@ fn build_with_bare_facets(bare: &Facets, parts: &[(&Facets, super::surface::Surf
     }
     let mut mesh = mesh::Mesh::new(flat).unwrap();
     mesh.set_tolerance(0.05).unwrap();
-    let painted = Painted { groups, owner: Vec::new(), fills: 0, second_opinions: 0, absorbed: 0, unpainted: 0, joined: 0, supergroups: Vec::new() };
+    let painted = Painted {
+        groups,
+        owner: Vec::new(),
+        fills: 0,
+        second_opinions: 0,
+        absorbed: 0,
+        unpainted: 0,
+        joined: 0,
+        supergroups: Vec::new(),
+        or_else: None,
+    };
     brep::build(&mesh, &painted).unwrap()
 }
 
@@ -353,4 +363,279 @@ fn a_box_with_a_needle_step_converts() {
     let made = reconstruct(&positions, &triangles, 0.05).unwrap();
     let volume = closed_volume(&made.brep);
     assert!((volume - 1000.0).abs() < 200.0 * h, "volume {volume}");
+}
+
+/// A 20 mm square plate with a round boss of radius 4 and height `step` on it, `n` facets round.
+fn plate_with_a_low_boss(step: f64, n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let (half, top) = (10.0, 3.175);
+    let mut positions = Vec::new();
+    for z in [0.0, top] {
+        positions.extend([[-half, -half, z], [half, -half, z], [half, half, z], [-half, half, z]]);
+    }
+    for z in [top, top + step] {
+        for i in 0..n {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            positions.push([4.0 * a.det_cos(), 4.0 * a.det_sin(), z]);
+        }
+    }
+    positions.push([0.0, 0.0, top + step]);
+    let (low, high, tip) = (8, 8 + n, 8 + 2 * n);
+    let mut triangles = vec![[0, 2, 1], [0, 3, 2]];
+    for k in 0..4 {
+        let j = (k + 1) % 4;
+        triangles.extend([[k, j, 4 + j], [k, 4 + j, 4 + k]]);
+        // the plate's corner k is nearest the quarter of the rim about it
+        let quarter = n / 4;
+        let first = (k * quarter + n / 2) % n;
+        for i in 0..quarter {
+            let a = (first + i) % n;
+            triangles.push([4 + k, low + (a + 1) % n, low + a]);
+        }
+        triangles.push([4 + k, 4 + j, low + (first + quarter) % n]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        triangles.extend([[low + i, low + j, high + j], [low + i, high + j, high + i], [tip, high + i, high + j]]);
+    }
+    (positions, triangles)
+}
+
+/// #28876: one plane holds the plate's top and the end of a boss lower than the tolerance, which left the boss's wall
+/// with no height and its two rims in one place. Each flat face is on its own plane, and the boss keeps its height.
+#[test]
+fn a_boss_lower_than_the_tolerance_keeps_its_height() {
+    for step in [0.01, 0.025, 0.04, 0.06] {
+        let (positions, triangles) = plate_with_a_low_boss(step, 64);
+        let b = reconstruct(&positions, &triangles, 0.05).unwrap().brep;
+        assert_eq!((b.surface_faces(), b.facet_faces(), b.demoted), (8, 0, 0), "step {step}");
+        let mut heights: Vec<f64> = b
+            .faces
+            .iter()
+            .filter_map(|f| match f.surface {
+                FaceSurface::Plane { frame } if frame.axis[2] > 0.5 => Some(frame.origin[2]),
+                _ => None,
+            })
+            .collect();
+        heights.sort_by(f64::total_cmp);
+        assert!((heights[0] - 3.175).abs() < 1e-9 && (heights[1] - 3.175 - step).abs() < 1e-9, "step {step}: {heights:?}");
+        // the rims are where their planes are
+        let on = |z: f64| b.vertices.iter().filter(|v| (v[2] - z).abs() < 1e-9).count();
+        assert_eq!((on(0.0), on(3.175), on(3.175 + step)), (4, 5, 1), "step {step}: {:?}", b.vertices);
+        // a solid said to meet within more than half the step is read with its two rims in one place
+        let (least, most) = if step < 0.05 { (0.2 * step, 0.3 * step) } else { (0.049, 0.051) };
+        assert!((least..most).contains(&b.tolerance), "step {step}: {}", b.tolerance);
+    }
+}
+
+/// #28876: the same with a square boss, whose four walls are all pressed flat at once: each wall stays one flat face.
+#[test]
+fn a_square_boss_lower_than_the_tolerance_keeps_its_walls() {
+    // 0.2 mm is above the tolerance: what the lower ones have to come out as.
+    for step in [0.2, 0.04, 0.025] {
+        let (positions, triangles) = plate_with_a_low_boss(step, 4);
+        let b = reconstruct(&positions, &triangles, 0.05).unwrap().brep;
+        assert_eq!((b.surface_faces(), b.facet_faces(), b.demoted), (11, 0, 0), "step {step}");
+    }
+}
+
+/// A shaft of radius 14.98, a ball's zone, and a round of 3.039 mm up to a thinner shaft. Ball and round meet in two
+/// circles. The mesh has the edge between them on the one of radius 12.1277, `sqrt(15.014895² - (14.093365 - 5.240927)²)`,
+/// and it came out on the other, of radius 9.1687: the solid had the right surfaces and 1.3 % too little volume.
+#[test]
+fn the_edge_of_a_ball_and_a_round_is_on_the_right_one_of_their_two_circles() {
+    // the ball's middle and radius, and the round's foot, which is on the ball, its middle circle and its size
+    let (middle, ball) = (5.240927_f64, 15.014895_f64);
+    let (foot, inner, size) = (14.093365_f64, 9.088713_f64, 3.039_f64);
+    let mut rings = vec![(0.0, 14.98)];
+    let (from, to) = (((6.264 - middle) / ball).det_asin(), ((foot - middle) / ball).det_asin());
+    rings.extend((0..=8).map(|i| {
+        let (sin, cos) = (from + (to - from) * f64::from(i) / 8.0).det_sin_cos();
+        (middle + ball * sin, ball * cos)
+    }));
+    rings.extend((1..=12).map(|i| {
+        let (sin, cos) = (std::f64::consts::FRAC_PI_2 * f64::from(i) / 12.0).det_sin_cos();
+        (foot + size * sin, inner + size * cos)
+    }));
+    let top = foot + size + 2.063;
+    rings.push((top, inner));
+    let n = 96;
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    for &(z, r) in &rings {
+        positions.extend((0..n).map(|i| {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            [r * cos, r * sin, z]
+        }));
+    }
+    let last = n * (rings.len() as u32 - 1);
+    positions.extend([[0.0; 3], [0.0, 0.0, top]]);
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for a in (0..last).step_by(n as usize) {
+            triangles.extend([[a + i, a + k, a + n + k], [a + i, a + n + k, a + n + i]]);
+        }
+        triangles.extend([[last + n, k, i], [last + n + 1, last + i, last + k]]);
+    }
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let mut circles: Vec<f64> = Vec::new();
+    for e in &made.brep.edges {
+        let brep::EdgeCurve::Circle { radius, .. } = e.curve else { panic!("an edge that is no circle") };
+        circles.push(radius);
+    }
+    circles.sort_by(f64::total_cmp);
+    let rim = (ball * ball - (foot - middle) * (foot - middle)).sqrt();
+    assert!((rim - 12.1277).abs() < 1e-4, "{rim}");
+    let want = [inner, inner, rim, 14.98, 14.98];
+    assert!(circles.len() == 5 && circles.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.01), "{circles:?}, not {want:?}");
+}
+
+/// Closed shaft mesh of `(z, r)` rings, `n` points per ring, capped at both ends.
+fn turned_mesh(rings: &[(f64, f64)], n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let mut positions = Vec::new();
+    for &(z, r) in rings {
+        for i in 0..n {
+            let (s, c) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.push([r * c, r * s, z]);
+        }
+    }
+    let m = rings.len() as u32;
+    let (bottom, top) = (m * n, m * n + 1);
+    positions.push([0.0, 0.0, rings[0].0]);
+    positions.push([0.0, 0.0, rings[rings.len() - 1].0]);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        for row in 0..m - 1 {
+            let (a, b) = (row * n, (row + 1) * n);
+            triangles.push([a + i, a + j, b + j]);
+            triangles.push([a + i, b + j, b + i]);
+        }
+        triangles.push([bottom, j, i]);
+        triangles.push([top, (m - 1) * n + i, (m - 1) * n + j]);
+    }
+    (positions, triangles)
+}
+
+/// #41169: a straight foot in one row of facets below a ball whose middle sits about half-way up
+/// the foot has both end circles on the ball within tolerance, while the middles of the foot's
+/// sides lie well inside the ball. It must be reconstructed as a cylinder, a sphere, and two
+/// planes, never one sphere swallowing the foot.
+#[test]
+fn a_shafts_straight_foot_under_a_ball_stays_a_cylinder() {
+    let build = |r_foot: f64, h_foot: f64, r_ball: f64, z_center: f64, top_deg: f64, rows: u32| -> Vec<(f64, f64)> {
+        let low_rad = ((h_foot - z_center) / r_ball).det_asin();
+        let high_rad = top_deg.to_radians();
+        let mut rings = vec![(0.0, r_foot)];
+        for k in 0..=rows {
+            let a = low_rad + (high_rad - low_rad) * f64::from(k) / f64::from(rows);
+            let (s, c) = a.det_sin_cos();
+            rings.push((z_center + r_ball * s, r_ball * c));
+        }
+        rings
+    };
+    let cases = [
+        // #41169 main repro
+        ("issue_41169", 23.299, 7.364, 23.595, 3.638_329, 43.0, 9, 96u32),
+        // #41169 comment 1 (ball center exactly half-way up foot)
+        ("comment_1", 30.0, 9.58, 30.38, 4.79, 45.0, 9, 96u32),
+        // #41169 comment 2 (ball center exactly half-way up foot)
+        ("comment_2", 12.0, 3.81, 12.15, 1.905, 40.0, 9, 96u32),
+        // Coarser ring count where circumferential crease (15 deg) exceeds foot/ball seam (11 deg)
+        ("coarse_24", 23.299, 7.364, 23.595, 3.638_329, 43.0, 9, 24u32),
+    ];
+    for (name, r_foot, h_foot, r_ball, z_c, top_deg, rows, n) in cases {
+        let rings = build(r_foot, h_foot, r_ball, z_c, top_deg, rows);
+        for upside_down in [false, true] {
+            let (bottom, top) = (rings[0].0, rings[rings.len() - 1].0);
+            let used: Vec<(f64, f64)> = if upside_down { rings.iter().map(|&(z, r)| (bottom + top - z, r)).collect() } else { rings.clone() };
+            let (positions, mut triangles) = turned_mesh(&used, n);
+            if upside_down {
+                for t in &mut triangles {
+                    t.swap(1, 2);
+                }
+            }
+            let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+            let faces = &made.brep.faces;
+            let cyls: Vec<f64> = faces
+                .iter()
+                .filter_map(|f| match f.surface {
+                    FaceSurface::Cylinder { radius, .. } => Some(radius),
+                    _ => None,
+                })
+                .collect();
+            let spheres: Vec<f64> = faces
+                .iter()
+                .filter_map(|f| match f.surface {
+                    FaceSurface::Sphere { radius, .. } => Some(radius),
+                    _ => None,
+                })
+                .collect();
+            let planes = faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+            assert_eq!(
+                (cyls.len(), spheres.len(), planes, faces.len()),
+                (1, 1, 2, 4),
+                "{name} (upside_down={upside_down}): got cyls={cyls:?}, spheres={spheres:?}, planes={planes}, total={}",
+                faces.len()
+            );
+            assert!((cyls[0] - r_foot).abs() < 1e-3, "{name} (upside_down={upside_down}): cyl radius {} vs {r_foot}", cyls[0]);
+            assert!((spheres[0] - r_ball).abs() < 1e-3, "{name} (upside_down={upside_down}): sphere radius {} vs {r_ball}", spheres[0]);
+            assert_eq!(made.also_round, 0, "{name} (upside_down={upside_down}): unexpected also_round");
+        }
+    }
+
+    // Upside down and rigidly rotated + translated: same cylinder, sphere, and two planes.
+    let rings = build(23.299, 7.364, 23.595, 3.638_329, 43.0, 9);
+    let flipped: Vec<(f64, f64)> = rings.iter().rev().map(|&(z, r)| (rings[rings.len() - 1].0 - z, r)).collect();
+    let (positions, triangles) = turned_mesh(&flipped, 96);
+    // Rotate by 90 deg about X then translate by (10, -5, 3).
+    let tilted: Vec<[f64; 3]> = positions.iter().map(|&[x, y, z]| [x + 10.0, -z - 5.0, y + 3.0]).collect();
+    let made = reconstruct(&tilted, &triangles, 0.05).unwrap();
+    let cyls = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cylinder { .. })).count();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cyls, spheres, planes, made.brep.faces.len()), (1, 1, 2, 4), "tilted flipped");
+
+    // Tapered cone foot under a ball whose both end circles lie on the ball: cone + sphere + 2 planes.
+    let cone_low = (-12.0_f64).to_radians().det_sin_cos();
+    let mut cone_rings = vec![(3.638_329 + 23.595 * cone_low.0, 23.595 * cone_low.1)];
+    cone_rings.extend_from_slice(&rings[1..]);
+    let (positions, triangles) = turned_mesh(&cone_rings, 96);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let cones = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cone { .. })).count();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cones, spheres, planes, made.brep.faces.len()), (1, 1, 2, 4), "cone foot under ball");
+
+    // Straight foot under a torus whose tube centre sits half-way up the foot: cylinder + torus + 2 planes.
+    let (major, minor) = (5.0, 20.0);
+    let low_rad = 10.0_f64.to_radians();
+    let high_rad = 45.0_f64.to_radians();
+    let r_foot = major + minor * low_rad.det_cos();
+    let z_c = minor * low_rad.det_sin();
+    let mut torus_rings = vec![(0.0, r_foot)];
+    for k in 0..=9u32 {
+        let a = low_rad + (high_rad - low_rad) * f64::from(k) / 9.0;
+        let (s, c) = a.det_sin_cos();
+        torus_rings.push((z_c + minor * s, major + minor * c));
+    }
+    let (positions, triangles) = turned_mesh(&torus_rings, 96);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let cyls = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Cylinder { .. })).count();
+    let tori = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Torus { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((cyls, tori, planes, made.brep.faces.len()), (1, 1, 2, 4), "straight foot under torus");
+
+    // Negative check: a multi-row ball with a cut-short last row stays one sphere + two planes.
+    let short_ball: Vec<(f64, f64)> = [15.0_f64, 30.0, 45.0, 60.0, 65.4]
+        .into_iter()
+        .map(|deg| {
+            let (s, c) = deg.to_radians().det_sin_cos();
+            (14.71 * s, 14.71 * c)
+        })
+        .collect();
+    let (positions, triangles) = turned_mesh(&short_ball, 24);
+    let made = reconstruct(&positions, &triangles, 0.05).unwrap();
+    let spheres = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Sphere { .. })).count();
+    let planes = made.brep.faces.iter().filter(|f| matches!(f.surface, FaceSurface::Plane { .. })).count();
+    assert_eq!((spheres, planes, made.brep.faces.len()), (1, 2, 3), "ball with cut-short last row");
 }

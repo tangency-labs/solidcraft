@@ -1,5 +1,5 @@
 {
-  "description": "Issue #10: fuzzer seed 158. Box, chamfer, join/cut cylinders, join box, join cylinder, then shell. The shell step fails with \"SMLib shell: operation: SMLib failed (status 1001)\". Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a regression test that fails without the fix.",
+  "description": "Issue #10: fuzzer seed 158. Box, chamfer, join/cut cylinders, join box, join cylinder, then shell. The shell step used to fail with \"SMLib shell: operation: SMLib failed (status 1001)\"; it now refuses with \"the offset is refused at face 7: a gap in its offset's loops cannot be bridged within tolerance\". Every failing seed of the boolean fuzzer is a reproducible bug, fixed with a regression test that fails without the fix.",
   "commands": [
     {"command": "solid.box", "params": {"height": 10.0, "length": 27.5, "width": 57.5}},
     {"command": "solid.chamfer", "params": {"distance": 0.5, "edges": [[27.5, 0.0, 5.0]]}},

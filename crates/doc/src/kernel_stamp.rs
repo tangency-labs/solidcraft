@@ -9,8 +9,130 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solidcraft_kernel::held_kernel::{WorkKernel, held_to, on_the_programs, work};
 
 use crate::eval::{Model, ModelBody};
+use crate::{Feature, FeatureKind};
+
+/// The kernel an open design runs on, whatever the program is set to: its features, its commands
+/// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
+/// on their own.
+#[derive(Clone, Debug, Default)]
+pub struct RunsOn(Option<WorkKernel>);
+
+impl RunsOn {
+    /// `kernel`, whatever the program is set to.
+    #[must_use]
+    pub fn only(kernel: WorkKernel) -> RunsOn {
+        RunsOn(Some(kernel))
+    }
+
+    /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
+    /// as a linked design is, is built on the kernel of the design that asks for it.
+    #[must_use]
+    pub fn as_here() -> RunsOn {
+        RunsOn(work())
+    }
+
+    /// The kernel's name; `None` for the program's.
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        self.0.as_ref().map(WorkKernel::name)
+    }
+
+    /// `f`, work of this design, run on its kernel. A design that has none of its own runs on the
+    /// program's, also where the work of another design asks for it.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.0 {
+            Some(kernel) => kernel.run(f),
+            None => on_the_programs(f),
+        }
+    }
+}
+
+impl PartialEq for RunsOn {
+    fn eq(&self, other: &RunsOn) -> bool {
+        self.name() == other.name()
+    }
+}
+
+/// Which kernel makes bodies on this thread now, for the key of a result kept in memory: a result
+/// of one kernel is never given to work on another. Work held to one kernel is told apart from
+/// the program's route that asks the same kernel first, where solidcore may have helped out.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelKey {
+    route: BTreeMap<String, String>,
+    alone: bool,
+}
+
+impl KernelKey {
+    #[must_use]
+    pub fn here() -> KernelKey {
+        let route = solidcraft_kernel::route_spelling();
+        KernelKey { alone: !route.is_empty() && work().is_some(), route }
+    }
+
+    /// Whether solidcore alone makes the bodies, as in every build that has no other kernel.
+    #[must_use]
+    pub fn is_solidcore(&self) -> bool {
+        self.route.is_empty()
+    }
+}
+
+/// The bodies of a design that runs on one kernel which another kernel holds, as they are before a
+/// feature: what [`BodiesBefore::none_changed_hands`] compares the feature's bodies with. The
+/// design's own kernel's are left out, so an ordinary design copies and compares none.
+pub(crate) struct BodiesBefore(Option<(WorkKernel, Vec<ModelBody>)>);
+
+impl BodiesBefore {
+    pub(crate) fn of(bodies: &[ModelBody]) -> BodiesBefore {
+        BodiesBefore(held_to().map(|kernel| {
+            let others = bodies.iter().filter(|b| holder(b).is_some_and(|by| by != kernel.name())).cloned().collect();
+            (kernel, others)
+        }))
+    }
+
+    /// Whether every body `f` made or changed is the design's kernel's: the one place each
+    /// feature's result passes, so a body that solidcore made past the router, or from the record
+    /// of the other kernel's body, does not enter the design unseen. A body made from one that
+    /// another kernel held already may stay with that kernel. A body of triangles is no kernel's.
+    ///
+    /// Not seen: which of a feature's inputs a body was made from. Where a feature also names a
+    /// body solidcore holds, a body of the design's own kernel that solidcore changed past the
+    /// router passes.
+    ///
+    /// # Errors
+    /// [`solidcraft_kernel::KernelError::Refused`], naming the body and whose it is.
+    pub(crate) fn none_changed_hands(&self, f: &Feature, after: &[ModelBody]) -> crate::Result<()> {
+        let Some((kernel, before)) = &self.0 else { return Ok(()) };
+        let has = |all: &[ModelBody], b: &ModelBody| all.iter().any(|other| other.body.same_shape(&b.body));
+        let inputs = f.kind.input_bodies();
+        for made in after {
+            let Some(by) = holder(made).filter(|by| *by != kernel.name()) else { continue };
+            if has(before, made) {
+                continue;
+            }
+            // A feature that repeats others names no body it works on.
+            let repeats = inputs.is_empty() && matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
+            let from_its_own =
+                before.iter().filter(|b| holder(b) == Some(by)).any(|b| repeats || b.name == made.name || inputs.contains(&b.name) || !has(after, b));
+            if !from_its_own {
+                return Err(solidcraft_kernel::KernelError::Refused {
+                    op: f.name.clone(),
+                    kernel: kernel.name().to_owned(),
+                    why: format!("does not make {} (it would be {by}'s)", made.name),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The kernel that holds `b`; `None` for a body of triangles.
+fn holder(b: &ModelBody) -> Option<&'static str> {
+    (!b.body.is_mesh()).then(|| b.body.held_body().map_or(solidcraft_kernel::api::route::SOLIDCORE, |held| held.backend().0))
+}
 
 /// What a design records of the route that built it ([`stamp`]). Left out on the all-solidcore
 /// route, so every design built there keeps its bytes.
@@ -186,6 +308,86 @@ mod tests {
         assert!(said[0].contains("\"alt first, solidcore the rest\"") && said[0].contains("\"all solidcore\""), "{said:?}");
         assert!(said[1].contains(&format!("(F{a})")) && !said[1].contains(&format!("F{b}")), "{said:?}");
         assert!(said[2].ends_with("F999"), "{said:?}");
+    }
+
+    /// Two designs evaluated at the same time run each on its own kernel, and a design with none of
+    /// its own on the program's. The same model evaluated for the design on another kernel is made
+    /// anew, not reused; asked again on the same one, it is reused. Back on the first, the result
+    /// that kernel made before comes back from the model's cache, never the other's. The choice is
+    /// not saved.
+    #[test]
+    fn two_open_designs_each_run_on_their_own_kernel() {
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let mut doc = Document::new("own kernel");
+        let id = feature(
+            &mut doc,
+            serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "20", "height": "5", "operation": "new_body"}),
+        );
+        let on_probe = |doc: &Document| Document { runs_on: RunsOn::only(WorkKernel::only(std::sync::Arc::new(ProbeKernel))), ..doc.clone() };
+        let probe = on_probe(&doc);
+        assert_eq!((doc.runs_on.name(), probe.runs_on.name()), (None, Some(NAME)));
+        let holder = |model: &Model| {
+            let result = model.results.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(result.error, None);
+            result.state.bodies[0].body.held_body().map(|h| h.backend().0)
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                for (doc, by) in [(&doc, None), (&probe, Some(NAME))] {
+                    threads.spawn(move || {
+                        let mut model = Model::new();
+                        model.evaluate(doc);
+                        assert_eq!(holder(&model), by);
+                    });
+                }
+            }
+        });
+        let mut model = Model::new();
+        for (doc, by, made) in [(&doc, None, 1), (&probe, Some(NAME), 1), (&probe, Some(NAME), 0), (&doc, None, 0)] {
+            model.evaluate(doc);
+            assert_eq!((holder(&model), model.last_recomputed), (by, made));
+        }
+        // The work of one design that asks for another's runs that one on its own.
+        probe.runs_on.run(|| {
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert_eq!(holder(&model), None);
+        });
+        assert_eq!(probe.to_json(), doc.to_json(), "not saved");
+        assert_ne!(probe, doc, "but not the same open design");
+    }
+
+    /// In a design on the probe a body solidcore holds may be worked on by solidcore, and stays
+    /// its own; one that comes from nowhere does not enter, nor in a design on solidcore one of
+    /// the probe's.
+    #[test]
+    fn a_new_body_is_the_designs_kernels_unless_it_comes_from_the_others() {
+        let mut doc = Document::new("hands");
+        let make =
+            serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "20", "height": "5", "operation": "new_body"});
+        feature(&mut doc, make.clone());
+        let mut twice = doc.clone();
+        feature(&mut twice, make);
+        let bodies = |doc: &Document| {
+            let mut model = Model::new();
+            model.evaluate(doc);
+            model.state().bodies.clone()
+        };
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let (one, two) = (bodies(&doc), bodies(&twice));
+        let probes = bodies(&Document { runs_on: RunsOn::only(probe.clone()), ..doc.clone() });
+        let mut changed = vec![two[1].clone()];
+        changed[0].name.clone_from(&one[0].name);
+        let f = &doc.features[0];
+        probe.run(|| {
+            assert!(BodiesBefore::of(&one).none_changed_hands(f, &changed).is_ok(), "worked on where it is held");
+            assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok());
+            let refused = BodiesBefore::of(&[]).none_changed_hands(f, &one).unwrap_err().to_string();
+            assert!(refused.contains(&one[0].name) && refused.contains("solidcore's"), "{refused}");
+            assert!(BodiesBefore::of(&probes).none_changed_hands(f, &changed).is_err(), "the probe's body, changed by solidcore");
+        });
+        assert!(WorkKernel::solidcore().run(|| BodiesBefore::of(&[]).none_changed_hands(f, &probes)).is_err());
+        assert!(BodiesBefore::of(&[]).none_changed_hands(f, &probes).is_ok(), "no kernel of its own: the program's route decides");
     }
 
     /// The field reads back as saved, and a design without it saves none.

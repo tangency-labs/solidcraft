@@ -294,3 +294,16 @@ fn reference_roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b
     let (fresh_lines, fresh_leaving) = line_roles(&incoming, fresh_curves, b)?;
     Some(Roles { old, fresh, old_normal, fresh_normal, old_lines, fresh_lines, old_leaving, fresh_leaving })
 }
+
+/// Three rims a hair apart, the last within the tolerance of the second only: that one is a copy
+/// already, so the last stands for itself, and every curve is on a boundary.
+#[test]
+fn a_rim_near_a_copy_alone_is_a_rim_of_its_own() {
+    let curves: Vec<LCurve> = [4.0, 4.000000075, 4.00000015].into_iter().map(|r| LCurve::Circle(0, r)).collect();
+    let round = |r: f64| Shape::Round { c: Vec2::ZERO, r, start: 0.0, sweep: TAU };
+    assert_eq!(drawn_before(&[round(4.0), round(4.000000075), round(4.00000015)]), [None, Some(0), None]);
+    let loops = boundaries(&curves, &[Vec2::ZERO]).expect("two circles, one inside the other");
+    let mut held: Vec<usize> = loops.iter().flat_map(|b| b.curves.iter().copied()).collect();
+    held.sort_unstable();
+    assert_eq!(held, [0, 1, 2]);
+}

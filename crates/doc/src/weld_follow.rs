@@ -136,6 +136,12 @@ pub struct DocumentWeld {
     pub saved: bool,
 }
 
+/// How many welds are built at a time: half of the cores and at most 8, as a curved weld shares out
+/// its own joints, the rest left to the window.
+pub fn weld_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8))
+}
+
 /// Follows every weld of `doc` onto `state`, its model at the end of its timeline (welds are
 /// built on the final model, Q283), and saves each weld's followed picks back into `doc`. A weld
 /// that would be lost because the pick it lost is made by a feature that is suppressed or rolled
@@ -144,10 +150,27 @@ pub struct DocumentWeld {
 pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWeld> {
     let parts: Vec<&ModelBody> = state.bodies.iter().collect();
     let out = left_out(&doc.features, doc.marker);
+    // several at a time: no weld reads another, and each is saved below in the design's order
+    let found = solidcraft_kernel::map_on_threads(&doc.welds, weld_workers(), |record| {
+        if record.settings.path.is_some() {
+            return Ok((follow_floating(&record.settings, state), None));
+        }
+        // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
+        match hidden_in_flat(&record.settings, &doc.features, doc.marker) {
+            Some(why) => Err(WeldStatus::Suppressed(why)),
+            None => Ok(follow(&record.settings, &parts)),
+        }
+    });
     let mut followed = Vec::with_capacity(doc.welds.len());
-    for record in &mut doc.welds {
+    for (record, found) in doc.welds.iter_mut().zip(found) {
+        let (f, lost) = match found.unwrap_or_else(|| Err(WeldStatus::Failed("its build broke off".into()))) {
+            Ok(found) => found,
+            Err(status) => {
+                followed.push(DocumentWeld { id: record.id, status, built: None, saved: false });
+                continue;
+            }
+        };
         if let Some(path) = &record.settings.path {
-            let f = follow_floating(&record.settings, state);
             // a sketch a suppressed or rolled back feature is: it comes back with the feature
             let status = match (f.status, out.get(&path.sketch)) {
                 (WeldStatus::Lost(_), Some((sketch, why))) => WeldStatus::Suppressed(format!("its sketch `{}` is {why}", sketch.name)),
@@ -156,12 +179,6 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
             followed.push(DocumentWeld { id: record.id, status, built: f.built, saved: false });
             continue;
         }
-        // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
-        if let Some(why) = hidden_in_flat(&record.settings, &doc.features, doc.marker) {
-            followed.push(DocumentWeld { id: record.id, status: WeldStatus::Suppressed(why), built: None, saved: false });
-            continue;
-        }
-        let (f, lost) = follow(&record.settings, &parts);
         // only the pick that was lost says why: another pick's feature being left out does not
         let status = match (f.status, lost) {
             (WeldStatus::Lost(why), Some(pick)) => match left_out_by(&pick, &out, &parts) {
@@ -181,7 +198,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
 
 /// Why the weld `settings` describe is hidden: a part it is picked on is unfolded flat at the end
 /// of the timeline (`features`, rolled back to `marker`) by an Unfold the design keeps, with no
-/// Refold of it after (WS1, Alexander 18 Dec: welds are hidden in the flat and back on refold, and
+/// Refold of it after (WS1, AlexanderMech 18 Dec: welds are hidden in the flat and back on refold, and
 /// none is converted to a body while flat). `None` where none of its parts is flat.
 // shortcut: an Unfold or Refold that names no body (the design's one sheet) is not followed; name
 // the body if such a design is welded

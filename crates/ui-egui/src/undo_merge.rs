@@ -36,6 +36,11 @@ impl GestureStart {
         GestureStart(Arc::new(UndoMark::of(undo)))
     }
 
+    /// Whether no step was made since.
+    pub(crate) fn is_at(&self, undo: &[Snapshot]) -> bool {
+        self.0.is_at(undo)
+    }
+
     /// Keep only the first of the steps made since: it goes back to before the gesture.
     pub(crate) fn fold(&self, undo: &mut Vec<Snapshot>) {
         undo.truncate(self.first(undo) + 1);

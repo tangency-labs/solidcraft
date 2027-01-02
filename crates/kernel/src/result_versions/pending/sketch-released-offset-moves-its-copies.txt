@@ -1,0 +1,1 @@
+sketch: a new distance of an offset released by a fillet, chamfer or trim moves its copies and leaves the curves it follows in place (#10658)

@@ -384,6 +384,10 @@ pub enum SweepFailure {
     /// A closed loft of rational sections whose interpolated weights are not all above 0, so
     /// the skin has no rational form there. [`ErrorKind::InvalidInput`].
     LoftClosedWeights,
+    /// A closed loft two of whose neighbouring sections coincide, or lie so near each other for
+    /// the length of the loft that the kernel would move the knot of one
+    /// ([`crate::sweep::skin_closed`]). [`ErrorKind::InvalidInput`].
+    LoftClosedSectionsTooNear,
     /// A closed loft through sections with holes: each loop closes into a shell of its own, and
     /// the shells are not yet made one solid with the hole's facing in. [`ErrorKind::InvalidInput`].
     LoftClosedHoles,
@@ -575,6 +579,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedSectionsTooNear
             | Self::LoftClosedHoles
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
@@ -651,6 +656,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedSectionsTooNear
             | Self::LoftClosedHoles
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
@@ -711,6 +717,7 @@ impl SweepFailure {
                 | Self::LoftClosedWithEnds
                 | Self::LoftClosedFacesBack
                 | Self::LoftClosedWeights
+                | Self::LoftClosedSectionsTooNear
                 | Self::LoftClosedHoles
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
@@ -765,6 +772,8 @@ impl core::fmt::Display for ProfileCurveStep {
 }
 
 impl core::fmt::Display for SweepFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::NullTarget => f.write_str("the sweep's targets name a null entity"),
@@ -1041,6 +1050,9 @@ impl core::fmt::Display for SweepFailure {
             Self::LoftClosedWeights => f.write_str(
                 "the closed loft's weights through the sections are not all above 0"
             ),
+            Self::LoftClosedSectionsTooNear => f.write_str(
+                "two neighbouring sections of the closed loft coincide, or are too near each other for the length of the loft: no parameter step between them"
+            ),
             Self::LoftMatchTooLarge { segments, most } => write!(
                 f,
                 "matching loft sections would give a section {segments} segments, more than the {most} allowed"
@@ -1056,6 +1068,8 @@ impl core::fmt::Display for SweepFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a sweep routine that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn sweep(operation: &'static str, failure: SweepFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -1063,6 +1077,8 @@ impl crate::SolidError {
     /// A sweep failure that answers with `status` in place of its cause's default (rule 1:
     /// the site's status is kept).
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn sweep_with_status(
         operation: &'static str,
         failure: SweepFailure,
@@ -1075,6 +1091,8 @@ impl crate::SolidError {
 
     /// A reviewed sweep defect ([`SweepFailure::Defect`]) with status [`SM_ERR`].
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn sweep_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep(operation, SweepFailure::Defect { why })
     }
@@ -1083,6 +1101,8 @@ impl crate::SolidError {
     /// [`SM_ERR_NULL_POINTER`]: a link or result the kernel keeps is missing where upstream
     /// dereferences a `NULL` pointer.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn sweep_null_defect(operation: &'static str, why: &'static str) -> Self {
         Self::sweep_with_status(operation, SweepFailure::Defect { why }, SM_ERR_NULL_POINTER)
     }

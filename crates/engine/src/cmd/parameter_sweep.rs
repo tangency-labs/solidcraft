@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
 use crate::schema::parameter_sweep::{
-    FeatureFailed, FeatureWarned, JointFlipped, JointLost, JointSide, MAX_VALUES, MAX_VARIANT_PARAMETERS, MAX_VARIANTS, ParameterSweep,
-    ParameterSweepParams, ParameterVariants, ParameterVariantsParams, SketchFailed, SketchFlipped, SweepChanges, SweepResult, SweepSummary,
-    VariantMetrics, VariantResult, VariantValue,
+    FeatureFailed, FeatureWarned, JointFlipped, JointLost, JointSide, MAX_VALUES, MAX_VARIANT_FEATURES, MAX_VARIANT_PARAMETERS, MAX_VARIANTS,
+    ParameterSweep, ParameterSweepParams, ParameterVariants, ParameterVariantsParams, SketchFailed, SketchFlipped, SweepChanges, SweepResult,
+    SweepSummary, VariantMetrics, VariantResult, VariantValue,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -45,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&VARIANTS_CONTRACT)
         .output(output_schema_for::<ParameterVariants>)
-        .params("variants: [{name, set: {parameter: number | expression}}] (1 to 12; up to 16 existing parameters each). Rebuild each set together in a separate copy of the open design. Returns baseline and ordered results with volume, mass, body counts and rebuild regressions. No edits are kept."),
+        .params("variants: [{name, set?: {parameter: number | expression}, suppress?: {feature name or id: bool}}] (1 to 12; `set`, `suppress` or both, up to 16 existing parameters and 16 existing features each; suppress: true switches the feature off, false on, after `set`). Rebuild each variant's changes in a separate copy of the open design. Returns baseline and ordered results with volume, mass, body counts and rebuild regressions. No edits are kept."),
 ];
 
 /// A frame's origin and z axis, in its occurrence's coordinates.
@@ -181,21 +181,69 @@ fn metrics(s: &mut Session) -> Result<VariantMetrics> {
     })
 }
 
+/// The features a variant switches: those to switch off, then those to switch on.
+#[derive(Default)]
+struct Switched {
+    off: Vec<u64>,
+    on: Vec<u64>,
+}
+
+/// The features `suppress` names, each once (a name and an id may name the same one).
+fn switched_features(s: &Session, suppress: Option<&BTreeMap<String, bool>>) -> Result<Switched> {
+    let mut switched = Switched::default();
+    let Some(suppress) = suppress else { return Ok(switched) };
+    if suppress.is_empty() || suppress.len() > MAX_VARIANT_FEATURES {
+        return Err(bad(VARIANTS_CMD, format!("`suppress` must contain 1…{MAX_VARIANT_FEATURES} features")));
+    }
+    for (name, off) in suppress {
+        let id = s.doc.resolve_feature_name_in(name, s.active_component).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?.id;
+        if switched.off.contains(&id) || switched.on.contains(&id) {
+            return Err(bad(VARIANTS_CMD, format!("`suppress` names feature {id} twice")));
+        }
+        if *off { switched.off.push(id) } else { switched.on.push(id) }
+    }
+    Ok(switched)
+}
+
+/// Makes a variant's changes in its copy. The parameters go first: a configuration rule may switch
+/// a feature by them, and what the variant says about that feature has the last word. Features go
+/// off before others come on, since one may stand in the way of another (`timeline.suppress`
+/// refuses to bring back a sheet metal change that a later feature would drop).
+fn apply_variant(trial: &mut Session, set: Option<&BTreeMap<String, VariantValue>>, switched: &Switched) -> Result<()> {
+    if let Some(set) = set {
+        trial.execute("parameters.change", &json!({"changes": set}))?;
+    }
+    // Behind the history marker nothing is built, so the variant couldn't say whether it works.
+    if let Some(f) = trial.doc.features.iter().skip(trial.doc.marker.unwrap_or(usize::MAX)).find(|f| switched.on.contains(&f.id)) {
+        return Err(bad(VARIANTS_CMD, format!("{} is behind the history marker, so it isn't built: move the marker past it first", f.name)));
+    }
+    for (features, suppressed) in [(&switched.off, true), (&switched.on, false)] {
+        if !features.is_empty() {
+            trial.execute("timeline.suppress", &json!({"features": features, "suppressed": suppressed}))?;
+        }
+    }
+    Ok(())
+}
+
 fn variants(s: &mut Session, p: &Value) -> Result<Value> {
     let input: ParameterVariantsParams = serde_json::from_value(p.clone()).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?;
     if input.variants.is_empty() || input.variants.len() > MAX_VARIANTS {
         return Err(bad(VARIANTS_CMD, format!("`variants` must list 1…{MAX_VARIANTS} candidates")));
     }
     let mut labels = BTreeSet::new();
+    let mut switches = Vec::with_capacity(input.variants.len());
     for variant in &input.variants {
         let label = variant.name.trim();
         if label.is_empty() || variant.name.len() > 80 || !labels.insert(label) {
             return Err(bad(VARIANTS_CMD, "each variant needs a distinct nonblank name (at most 80 bytes)"));
         }
-        if variant.set.is_empty() || variant.set.len() > MAX_VARIANT_PARAMETERS {
+        if variant.set.is_none() && variant.suppress.is_none() {
+            return Err(bad(VARIANTS_CMD, "each variant needs `set` (parameters), `suppress` (features) or both"));
+        }
+        if variant.set.as_ref().is_some_and(|set| set.is_empty() || set.len() > MAX_VARIANT_PARAMETERS) {
             return Err(bad(VARIANTS_CMD, format!("`set` must contain 1…{MAX_VARIANT_PARAMETERS} parameters")));
         }
-        for (name, value) in &variant.set {
+        for (name, value) in variant.set.iter().flatten() {
             if name != name.trim() || !super::parameters::known(s, name) {
                 return Err(bad(VARIANTS_CMD, format!("no parameter `{name}` (parameters.list)")));
             }
@@ -207,19 +255,20 @@ fn variants(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(VARIANTS_CMD, "each value must be a finite number or a nonblank expression of at most 1000 bytes"));
             }
         }
+        switches.push(switched_features(s, variant.suppress.as_ref())?);
     }
 
     let base = look(s);
     let baseline = metrics(&mut s.scratch())?;
     let mut results = Vec::with_capacity(input.variants.len());
-    for variant in input.variants {
+    for (variant, switched) in input.variants.into_iter().zip(switches) {
         let mut trial = s.scratch();
         let start = web_time::Instant::now();
-        let changed = trial.execute("parameters.change", &json!({"changes": variant.set}));
+        let changed = apply_variant(&mut trial, variant.set.as_ref(), &switched);
         let ms = (start.elapsed().as_secs_f64() * 1e4).round() / 10.0;
         let mut result = VariantResult { name: variant.name, ms, ok: false, error: None, diagnostics: None, metrics: None };
         match changed {
-            Ok(_) => {
+            Ok(()) => {
                 let diagnostics = compare(&base, &look(&trial));
                 if !has_regressions(&diagnostics) {
                     match metrics(&mut trial) {

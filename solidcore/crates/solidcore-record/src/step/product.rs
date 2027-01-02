@@ -1148,6 +1148,13 @@ impl ProductStructure {
     /// definition just placed, in occurrence order. A definition used `n` times is `n` instances.
     /// Refused past [`MAX_VISITS`] instances.
     pub fn instances(&self) -> R<Vec<Instance>> {
+        self.instances_with(|_| Ok(()))
+    }
+
+    /// As [`Self::instances`], asking the caller before adding each row, at
+    /// its depth (zero for a root). A cancellation or a shared limit stops
+    /// the expansion before the next subtree is visited.
+    pub fn instances_with(&self, mut visit: impl FnMut(usize) -> R<()>) -> R<Vec<Instance>> {
         let mut below: Vec<Vec<usize>> = vec![Vec::new(); self.definitions.len()];
         for (i, o) in self.occurrences.iter().enumerate() {
             if let Some(b) = below.get_mut(o.parent) {
@@ -1156,21 +1163,25 @@ impl ProductStructure {
         }
         let mut out = Vec::new();
         for &root in &self.roots {
-            self.expand(&below, root, None, None, 0, &mut out)?;
+            let row = Instance {
+                definition: root,
+                occurrence: None,
+                parent: None,
+            };
+            self.expand(&below, row, 0, &mut out, &mut visit)?;
         }
         Ok(out)
     }
 
-    /// Adds the instance of `definition` and, below it, its occurrences' instances. Recursion is
+    /// Adds `row` and, below it, its occurrences' instances. Recursion is
     /// bounded by `depth` (refused past [`MAX_ASSEMBLY_DEPTH`], which [`read`] has checked).
     fn expand(
         &self,
         below: &[Vec<usize>],
-        definition: usize,
-        occurrence: Option<usize>,
-        parent: Option<usize>,
+        row: Instance,
         depth: usize,
         out: &mut Vec<Instance>,
+        visit: &mut dyn FnMut(usize) -> R<()>,
     ) -> R<()> {
         if depth > MAX_ASSEMBLY_DEPTH {
             return Err("assembly nested too deeply".into());
@@ -1178,15 +1189,17 @@ impl ProductStructure {
         if out.len() >= MAX_VISITS {
             return Err(format!("more than {MAX_VISITS} assembly instances"));
         }
+        visit(depth)?;
         let me = out.len();
-        out.push(Instance {
-            definition,
-            occurrence,
-            parent,
-        });
-        for &o in below.get(definition).map_or(&[][..], Vec::as_slice) {
+        out.push(row);
+        for &o in below.get(row.definition).map_or(&[][..], Vec::as_slice) {
             if let Some(occ) = self.occurrences.get(o) {
-                self.expand(below, occ.child, Some(o), Some(me), depth + 1, out)?;
+                let child = Instance {
+                    definition: occ.child,
+                    occurrence: Some(o),
+                    parent: Some(me),
+                };
+                self.expand(below, child, depth + 1, out, visit)?;
             }
         }
         Ok(())

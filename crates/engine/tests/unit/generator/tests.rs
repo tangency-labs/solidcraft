@@ -315,6 +315,41 @@ fn hidden_files_beside_the_tables_are_not_read_as_tables() {
 }
 
 #[test]
+fn a_table_whose_extension_is_in_capitals_is_read() {
+    let dir = nut_package(Some(MANIFEST.replace("row_from = [\"size\"]\n", "").as_str()));
+    std::fs::create_dir(dir.path().join("tables")).unwrap();
+    std::fs::write(
+        dir.path().join("generator.rhai"),
+        r#"
+        fn resolve(f) {
+            let t = table("sizes", f.size);
+            #{ configuration: t.row, parameters: #{ length: f.length.to_string() + " mm" } }
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("tables/sizes.CSV"), "key,row\nM6,M6\n").unwrap();
+    let r = load(&dir).parse("TN-M6-60").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(r.configuration.as_deref(), Some("M6"));
+}
+
+#[test]
+fn one_table_in_two_files_is_refused() {
+    let dir = nut_package(None);
+    let tables = dir.path().join("tables");
+    std::fs::create_dir(&tables).unwrap();
+    std::fs::write(tables.join("sizes.CSV"), "key,row\nM6,M6\n").unwrap();
+    std::fs::write(tables.join("sizes.csv"), "key,row\nM6,M4\n").unwrap();
+    // A file system that ignores case keeps one file, and that one is read once.
+    if std::fs::read_dir(&tables).unwrap().count() == 1 {
+        assert!(Package::load(dir.path()).is_ok(), "{:?}", Package::load(dir.path()).err());
+        return;
+    }
+    let error = format!("{:?}", Package::load(dir.path()).err().expect("two files for one table"));
+    assert!(error.contains("sizes.CSV") && error.contains("sizes.csv"), "{error}");
+}
+
+#[test]
 fn table_directory_read_errors_are_not_treated_as_absent_tables() {
     let dir = nut_package(None);
     assert!(Package::load(dir.path()).is_ok());

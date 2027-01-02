@@ -52,3 +52,39 @@ fn a_shell_beside_a_slight_turn_builds_at_every_wall() {
     let got = shelled(3.0, wall).unwrap_or_else(|e| panic!("at 3 degrees: {e}"));
     assert!(rel(got, 0.5 * want) < 3e-5, "at 3 degrees: {got}, not {}", 0.5 * want);
 }
+
+/// `shell-beside-a-turn-beyond-the-corners-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run
+/// --save`): an imported STEP block 40 x 30 x 20 with a cubic corner 2.95 x 2.07 on each upright edge,
+/// written on a spline that turns by 0.38 degrees where the corner ends (#41305), and a Shell open at the
+/// top, its wall the parameter `wall`, set to 1 after the Shell. 0.73.0 refused that wall, so the block was
+/// saved whole. It opens as saved; checked, it is shown shelled, since the block follows its STEP file, and
+/// the note says that the Shell failed when the design was saved.
+///
+/// The wall takes from the profile, of area `a` and length `l`, all but its parallel 1 inside, of area
+/// `a - l + pi` (Steiner's formula: the profile is convex and bends nowhere tighter than 1). A corner is
+/// drawn here in 4,000 chords, which leaves less than 1e-7 of its area and length out.
+#[test]
+fn a_shell_0_73_0_refused_beside_a_turn_beyond_its_faces_builds_on_opening() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-beside-a-turn-beyond-the-corners-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (rx, ry) = (2.95, 2.07);
+    let corner = |i: u32| {
+        let t = f64::from(i) / 4000.0;
+        let (q, r) = (1.0 - t, 3.0 * t * (1.0 - t));
+        (rx * (0.4 * r * t + t * t * t), ry * (q * q * q + 0.4 * r * q))
+    };
+    let (mut off, mut long) = (0.0, 0.0);
+    for i in 0..4000 {
+        let ((x0, y0), (x1, y1)) = (corner(i), corner(i + 1));
+        off += 0.5 * (x1 * y0 - x0 * y1);
+        long += ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt();
+    }
+    let (a, l) = (40.0 * 30.0 - 4.0 * off, 2.0 * (40.0 + 30.0) - 4.0 * (rx + ry) + 4.0 * long);
+    let (whole, shelled) = (20.0 * a, 20.0 * a - 19.0 * (a - l + PI));
+    assert!(rel(volume(&mut s), whole) < 1e-7, "as saved: {}, not {whole}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("block came out differently") && said.contains("Shell1 failed when this design was saved"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), shelled) < 1e-7, "shelled: {}, not {shelled}", volume(&mut s));
+}

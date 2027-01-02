@@ -267,6 +267,139 @@ fn offset_curve_flip_goes_to_the_other_side_of_the_face_point() {
     assert!(e.contains("flip"), "{e}");
 }
 
+/// The offset stays on the side picked when a parameter moves the source curve past the face
+/// point (#37146). The line x = `xc` = 20 is offset 10 with face points at x = 22 and x = 18:
+/// x = 30 and x = 10. At `xc` = 25 both points are left of the line, and at `xc` = 22 one is on
+/// it: the offsets are still `xc` + 10 and `xc` - 10.
+#[test]
+fn offset_curve_stays_on_its_side_when_the_curve_moves_past_the_face_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "xc", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let line =
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [["xc", 0], ["xc", 15], ["xc", 30]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Offsets"}));
+    let call = |x: f64, d: f64| json!({"face": [x, 15, 0], "body": "Plate", "from": {"sketch": "Mark", "curve": line}, "distance": d});
+    let right = run(&mut s, "surface.offset_curve", call(22.0, 10.0));
+    let left = run(&mut s, "surface.offset_curve", call(18.0, 10.0));
+    let is_at = |s: &Session, reply: &Value, x: f64| {
+        let p = wire_points(s, reply, 4).concat();
+        assert!(p.iter().all(|q| (q.x - x).abs() < 1e-6 && q.z.abs() < 1e-9), "not at x = {x}: {p:?}");
+    };
+    is_at(&s, &right, 30.0);
+    is_at(&s, &left, 10.0);
+    for xc in [22.0, 25.0] {
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "xc", "expression": format!("{xc} mm")}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Offsets"}));
+        is_at(&s, &right, xc + 10.0);
+        is_at(&s, &left, xc - 10.0);
+    }
+    let link = right["link"].as_str().unwrap().to_string();
+    // A link saved before the side was: the face point decides, as it did (x = 25 - 10).
+    let mut saved = serde_json::to_value(the_link(&s, &link)).unwrap();
+    assert!(saved.as_object_mut().unwrap().remove("side").is_some(), "{saved}");
+    let older: solidcraft_sketch::LinkSource = serde_json::from_value(saved).unwrap();
+    let (_, _, offset) = solidcraft_doc::project::face_offset(&s.model.state(), &older).unwrap();
+    let (curve, [t, _]) = &offset.curves[0];
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    assert!((solidcraft_kernel::record_curve(curve).unwrap().point(*t).unwrap().x - 15.0).abs() < 1e-6);
+    // Only the distance changed, with the same face point: the side stays, and Flip is the other.
+    let mut edit = call(22.0, 5.0);
+    edit["link"] = json!(link);
+    let r = run(&mut s, "surface.offset_curve", edit.clone());
+    is_at(&s, &r, 30.0);
+    edit["flip"] = json!(true);
+    let r = run(&mut s, "surface.offset_curve", edit.clone());
+    is_at(&s, &r, 20.0);
+    edit["flip"] = json!(false);
+    // A distance that does not fit on the kept side is refused, not put on the other side (x = 29),
+    // and one that fits stays: the line at 35, the face point still at 22, the plate's edge at 40.
+    edit["distance"] = json!(2);
+    run(&mut s, "surface.offset_curve", edit.clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "xc", "expression": "35 mm"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Offsets"}));
+    is_at(&s, &right, 37.0);
+    edit["distance"] = json!(6);
+    let before = the_link(&s, &link);
+    s.execute("surface.offset_curve", &edit).unwrap_err();
+    assert_eq!(the_link(&s, &link), before);
+    edit["distance"] = json!(3);
+    let r = run(&mut s, "surface.offset_curve", edit);
+    is_at(&s, &r, 38.0);
+    // An older version picks another face point and leaves the side it does not know: the new
+    // point decides (x = 35 - 3), not the side of the old one.
+    let mut picked = serde_json::to_value(the_link(&s, &link)).unwrap();
+    picked["at"] = serde_json::to_value(Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let picked: solidcraft_sketch::LinkSource = serde_json::from_value(picked).unwrap();
+    let (_, _, offset) = solidcraft_doc::project::face_offset(&s.model.state(), &picked).unwrap();
+    let (curve, [t, _]) = &offset.curves[0];
+    assert!((solidcraft_kernel::record_curve(curve).unwrap().point(*t).unwrap().x - 32.0).abs() < 1e-6);
+    // A face point picked elsewhere picks its own side.
+    let mut moved = call(10.0, 5.0);
+    moved["link"] = json!(link);
+    let r = run(&mut s, "surface.offset_curve", moved);
+    is_at(&s, &r, 30.0);
+}
+
+/// Reverse Spline Direction moves nothing: offsets on both sides of the spline stay, and so do an
+/// offset from a projected copy of it and an offset from an offset; so does Undo.
+#[test]
+fn offset_curves_stay_when_their_source_spline_is_reversed() {
+    for control in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        let top = json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Mark"});
+        run(&mut s, "sketch.create", top.clone());
+        let kind = if control { "sketch.spline.control_point" } else { "sketch.spline.fit_point" };
+        let spline = run(&mut s, kind, json!({"points": [[20, 5], [20, 12], [20, 18], [20, 25]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut copy = top;
+        copy["name"] = json!("Copy");
+        run(&mut s, "sketch.create", copy);
+        let copied = run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Mark", "curve": spline}]}))["links"][0]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Off"}));
+        let from = |sketch: &str, curve: &str, x: f64, d: f64| json!({"face": [x, 15, 10], "body": "P", "from": {"sketch": sketch, "curve": curve}, "distance": d});
+        let right = run(&mut s, "surface.offset_curve", from("Mark", &spline, 23.0, 5.0));
+        let left = run(&mut s, "surface.offset_curve", from("Mark", &spline, 17.0, 5.0));
+        let of_copy = run(&mut s, "surface.offset_curve", from("Copy", &copied, 23.0, 7.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Again"}));
+        let again = run(&mut s, "surface.offset_curve", from("Off", right["wires"][0].as_str().unwrap(), 27.0, 4.0));
+        run(&mut s, "sketch.finish", json!({}));
+        let expect = |s: &mut Session, when: &str| {
+            for (sketch, made) in [("Off", vec![(&right, 25.0), (&left, 15.0), (&of_copy, 27.0)]), ("Again", vec![(&again, 29.0)])] {
+                run(s, "sketch.edit", json!({"sketch": sketch}));
+                for (reply, x) in made {
+                    let p = wire_points(s, reply, 4).concat();
+                    assert!(p.iter().all(|q| (q.x - x).abs() < 1e-6), "{sketch}, control {control}, {when}: not at x = {x}: {p:?}");
+                }
+                run(s, "sketch.finish", json!({}));
+            }
+        };
+        expect(&mut s, "as made");
+        let before = s.doc.to_json();
+        run(&mut s, "sketch.spline.reverse", json!({"sketch": "Mark", "curve": spline}));
+        let reversed = s.doc.to_json();
+        assert_ne!(reversed, before);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "one undo step takes the spline and the sides back");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), reversed);
+        expect(&mut s, "reversed");
+    }
+}
+
 /// `link`: an offset curve changed in place keeps its link and 3D curve ids, in one undo step.
 #[test]
 fn offset_curve_link_changes_an_offset_curve_in_place() {
@@ -383,6 +516,12 @@ fn offset_curve_refusals() {
     assert!(e.contains("`from` must be"), "{e}");
     let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 5, "tolerance": -1}));
     assert!(e.contains("tolerance"), "{e}");
+    // A tolerance past what a design file holds was saved in the link, and the design then did not
+    // open again: "damaged design: the number 10000000000 is out of range".
+    for tolerance in [json!(1e10), json!(1e300)] {
+        let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"edge": [0, 0, 15]}, "distance": 5, "tolerance": tolerance}));
+        assert!(e.contains("`tolerance`") && e.contains("below 1e9"), "{tolerance}: {e}");
+    }
     // A line of a sketch (made before this one) that does not lie on the sheet.
     let e = err(&mut s, json!({"face": [20, 8, 15], "from": {"sketch": "Off", "curve": off}, "distance": 5}));
     assert!(e.contains("not on the face"), "{e}");

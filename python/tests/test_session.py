@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock
@@ -85,6 +86,41 @@ def test_numpy_values_are_sent_as_numbers(d):
     d.cmd.solid.box(length=np.float64(10), width=np.int64(20), height=np.array(30.0), corner=np.zeros(3))
     bb = d.measure(summary=True)["bodies"][0]["bbox"]
     assert bb == {"min": [0.0, 0.0, 0.0], "max": [10.0, 20.0, 30.0]}
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["call", "cmd"])
+def test_omitted_sheet_settings_are_kept_and_none_clears_them(d, typed):
+    d.call("solid.box", length=60, width=40, height=8)
+    d.call("drawing.create")
+    set_sheet = d.cmd.drawing.sheet.set if typed else partial(d.call, "drawing.sheet.set")
+    set_sheet(sheet="Sheet 1", scale="1:2", title_block="built-in")
+    set_sheet(sheet="Sheet 1", dpi=600)
+    sheet = d.call("drawing.inspect")["sheets"][0]
+    assert sheet["scale"] == "1:2" and sheet["title_block"] is not None
+
+    set_sheet(sheet="Sheet 1", scale=None, title_block=None, dpi=None)
+    sheet = d.call("drawing.inspect")["sheets"][0]
+    assert sheet["scale"] is None and sheet["title_block"] is None
+    assert sheet["dpi"] == 600  # dpi does not accept null, so None still omits it.
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["call", "cmd"])
+def test_required_group_can_be_cleared_with_none(d, typed):
+    d.call("parameters.add", name="len", expression="60 mm")
+    group = d.call("parameters.group.create", name="Mount")["group"]["id"]
+    assign = d.cmd.parameters.group.assign if typed else partial(d.call, "parameters.group.assign")
+    assert assign(name="len", group=group)["group"] == group
+    assert assign(name="len", group=None)["group"] is None
+
+
+@pytest.mark.parametrize("typed", [False, True], ids=["call", "cmd"])
+def test_nullable_field_in_an_alternative_is_sent_as_null(typed):
+    transport = Mock(server_version="")
+    transport.call_tool.return_value = ({}, [], [])
+    session = sc.Session(transport)
+    select = session.cmd.view.render_select if typed else partial(session.call, "view.render_select")
+    select(kind="nothing", id=None)
+    transport.call_tool.assert_called_once_with("execute", {"command": "view.render_select", "params": {"kind": "nothing", "id": None}})
 
 
 def test_mistakes_fail_where_they_were_written(d):

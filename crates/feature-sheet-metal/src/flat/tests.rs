@@ -51,7 +51,7 @@ fn rip_edges(dev: &Development, panel: usize, joint: usize) -> Vec<Seg2> {
 /// A straight rip along a joint's anchors, `length` long, the sheet turning `turn` across it.
 fn rip_along(joint: &Joint, length: f64, turn: f64, lap: Lap) -> JointKind {
     let line = |a: &Anchor| vec![a.origin, a.origin + a.dir * length];
-    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap })
+    JointKind::Rip(Rip { edges: (line(&joint.a), line(&joint.b)), curves: (Vec::new(), Vec::new()), turns: vec![turn, turn], lap, source: None })
 }
 
 fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
@@ -968,7 +968,7 @@ fn half_round_sheet(exact: bool, lap: Lap) -> Sheet {
         joints: vec![Joint {
             a: Anchor { panel: 0, origin: Vec2::new(r, 23.0), dir: Vec2::new(-1.0, 0.0) },
             b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::Y },
-            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap }),
+            kind: JointKind::Rip(Rip { edges: (along, round), curves, turns: vec![-FRAC_PI_2; n], lap, source: None }),
         }],
         corners: Vec::new(),
         cuts: Vec::new(),
@@ -1253,6 +1253,32 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
     let turn = (0.75 * r / rn).det_atan() - (0.75f64).det_atan();
     assert!((turn.to_degrees() - 9.2992).abs() < 1e-3, "{}", turn.to_degrees());
+}
+
+/// A tapered end runs straight across the zone, from (−3, 4) on the plate's tangent line to
+/// (3, 4 − BA) on the flange's, whichever way the bend turns: one line, with no corner at the
+/// sharp's place mid-zone.
+#[test]
+fn a_tapered_free_end_runs_straight_across_the_zone() {
+    let ba = FRAC_PI_2 * (R + 0.44 * T);
+    for toward in [true, false] {
+        let mut sheet = slanted_bracket(Relief::Taper);
+        if let Some(Joint { kind: JointKind::Bend(b), .. }) = sheet.joints.first_mut() {
+            b.toward_material = toward;
+        }
+        let dev = match develop(&sheet, &[(0, Rigid2::IDENTITY)]) {
+            Ok(d) => d,
+            Err(e) => panic!("the bracket lays out (toward {toward}): {e:?}"),
+        };
+        let [zone] = dev.zones.as_slice() else { panic!("one zone: {dev:?}") };
+        // Turned away from the material the setback is R, not R + T.
+        let near_y = if toward { R + T } else { R };
+        let (from, to) = (Vec2::new(-3.0, near_y), Vec2::new(3.0, near_y - ba));
+        let ends: Vec<&Seg2> = zone.region.outer.segs.iter().filter(|s| s.start().x < 50.0 && s.end().x < 50.0).collect();
+        let [Seg2::Line { a, b }] = ends.as_slice() else { panic!("one line at the start (toward {toward}): {ends:?}") };
+        let (hi, lo) = if a.y > b.y { (a, b) } else { (b, a) };
+        assert!(hi.dist(from) < 1e-9 && lo.dist(to) < 1e-9, "toward {toward}: {hi:?} to {lo:?}");
+    }
 }
 
 /// The bracket of [`slanted_bracket`] with its plate's slanted side made a slit's, as where a
@@ -1969,16 +1995,30 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
         let dev = corner(&side);
         assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");
     }
-    // A cut-out's inner corner rounded by 1 mm and by 5 mm still leaves a strip, 1 mm deep.
-    for r in [1.0, 5.0] {
+    // A cut-out's inner corner rounded by 1 mm and by 5 mm still leaves a strip, 1 mm deep. So does
+    // one just under the tangent line (y = 3), rounded by about the bend's size (#38093): one of 4.5 mm
+    // is at y = 7.4 - sqrt(4.5^2 - 2.5^2) = 3.66 where it crosses the relief's far side (x = 102), inside
+    // the relief, which reaches y = 4, and has turned by only 12 degrees at the tangent line.
+    for (deep, r) in [(1.0, 1.0), (1.0, 5.0), (2.9, 1.8), (2.9, 3.0), (2.9, 3.5), (2.9, 4.5), (2.9, 6.0), (2.9, 12.0)] {
         let dev = corner(&[
-            Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, 1.0) },
-            Seg2::Line { a: Vec2::new(150.0, 1.0), b: Vec2::new(100.0 + r, 1.0) },
-            Seg2::Arc { center: Vec2::new(100.0 + r, 1.0 + r), radius: r, start: -FRAC_PI_2, sweep: -FRAC_PI_2 },
-            Seg2::Line { a: Vec2::new(100.0, 1.0 + r), b: Vec2::new(100.0, 40.0) },
+            Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, deep) },
+            Seg2::Line { a: Vec2::new(150.0, deep), b: Vec2::new(100.0 + r, deep) },
+            Seg2::Arc { center: Vec2::new(100.0 + r, deep + r), radius: r, start: -FRAC_PI_2, sweep: -FRAC_PI_2 },
+            Seg2::Line { a: Vec2::new(100.0, deep + r), b: Vec2::new(100.0, 40.0) },
         ]);
-        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "rounded by {r}: {:?}", dev.overhangs);
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{deep} deep, rounded by {r}: {:?}", dev.overhangs);
+        assert_eq!(dev.trims.iter().filter(|t| t.panel == 0).count(), 2, "{deep} deep, rounded by {r}: the band, and the slot");
     }
+    // And one whose side leans on by 30 degrees from the end of a 3 mm round (60 degrees of it).
+    let (center, turned) = (Vec2::new(103.5, 5.9), PI / 3.0);
+    let end = center - Vec2::new(3.0 * turned.det_sin(), 3.0 * turned.det_cos());
+    let dev = corner(&[
+        Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, 2.9) },
+        Seg2::Line { a: Vec2::new(150.0, 2.9), b: Vec2::new(103.5, 2.9) },
+        Seg2::Arc { center, radius: 3.0, start: -FRAC_PI_2, sweep: -turned },
+        Seg2::Line { a: end, b: end + Vec2::new(-20.0 * turned.det_cos(), 20.0 * turned.det_sin()) },
+    ]);
+    assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "a leaning side: {:?}", dev.overhangs);
     // So does one rounded by 3 mm and drawn as four lines from the strip's top on, each turning 11 or
     // 22 degrees, cut 4 mm into the bend.
     let mut drawn = vec![(150.0, 0.0), (150.0, 1.0)];

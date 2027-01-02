@@ -134,7 +134,7 @@ fn a_surface_loft_is_closed_and_opened_again_from_its_window() {
 /// Lofts saved by a script, closed or not, stay exactly as they were when opened and closed with OK.
 #[test]
 fn a_saved_surface_loft_opened_and_closed_with_ok_keeps_closed_as_it_was() {
-    for params in [json!({"closed": true}), json!({}), json!({"continuity": ["g1", "g0"]})] {
+    for params in [json!({"closed": true}), json!({}), json!({"continuity": ["g1", "g0"]}), json!({"keep_between": [1, 2]})] {
         let mut h = Harness::new();
         ring(&mut h);
         scripted(&mut h, "Loft", &params);
@@ -185,6 +185,33 @@ fn surface_loft_closed_shows_only_where_the_loft_can_close() {
     }
     new_loft(&mut h, picks);
     assert!(!shown(CLOSED), "3D sketches");
+}
+
+/// A loft kept between two sections does not close, and a closed one is not cut at its sections:
+/// each switch hides the other, and the values stay their own.
+#[test]
+fn surface_loft_closed_and_keep_part_between_sections_hide_each_other() {
+    const KEEP: &str = "ui.surface_loft_keep_between";
+    let mut h = Harness::new();
+    let rings = ring(&mut h);
+    new_loft(&mut h, rings.into_iter().map(profile).collect());
+    let keep = |h: &mut Harness, kept: Option<[usize; 2]>| {
+        let Some(Dialog { kind: Kind::Surface(Surf::Loft { keep_between, .. }), .. }) = &mut h.app.dialog else { panic!("a Surface Loft") };
+        *keep_between = kept;
+        h.frames(3);
+    };
+    assert!(shown(CLOSED) && shown(KEEP));
+    keep(&mut h, Some([1, 2]));
+    assert!(!shown(CLOSED) && shown(KEEP), "only a part is kept");
+    let p = sent(&h);
+    assert_eq!((&p["closed"], &p["keep_between"]), (&json!(false), &json!([1, 2])));
+    keep(&mut h, None);
+    click_closed(&mut h);
+    assert!(is_on(&h) && shown(CLOSED) && !shown(KEEP), "a closed loft is not cut");
+    let p = sent(&h);
+    assert_eq!((&p["closed"], p.get("keep_between")), (&json!(true), None));
+    click_closed(&mut h);
+    assert!(shown(CLOSED) && shown(KEEP));
 }
 
 /// Connectors and an end angle do not go with a closed loft: with the switch on none are sent, so

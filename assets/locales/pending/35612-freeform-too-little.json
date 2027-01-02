@@ -30,9 +30,9 @@
     "refused_faces.freeform_less_advice_many": "Góc thoát theo mặt phân khuôn không thể nghiêng mặt tự do. Giữ không vát góc thoát nếu nó rút ra được khỏi khuôn; nếu không, hãy tạo góc thoát trong các tính năng đã tạo ra chúng."
   },
   "ar": {
-    "refused_faces.freeform_less": "أوجه حرة الشكل بسحب غير كافٍ",
-    "refused_faces.freeform_less_advice": "لا يمكن لـ«سحب من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون سحب إن كانت تخرج من القالب؛ وإلا فأضف السحب في {feature}.",
-    "refused_faces.freeform_less_advice_many": "لا يمكن لـ«سحب من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون سحب إن كانت تخرج من القالب؛ وإلا فأضف السحب في الميزات التي صنعتها."
+    "refused_faces.freeform_less": "أوجه حرة الشكل بميل غير كافٍ",
+    "refused_faces.freeform_less_advice": "لا يمكن لـ«ميل من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون ميل إن كانت تنفصل عن القالب؛ وإلا فاجعل الميل جزءًا من {feature}.",
+    "refused_faces.freeform_less_advice_many": "لا يمكن لـ«ميل من مستوى الفصل» إمالة الأوجه حرة الشكل. أبقها دون ميل إن كانت تنفصل عن القالب؛ وإلا فاجعل الميل جزءًا من الميزات التي أنشأتها."
   },
   "he": {
     "refused_faces.freeform_less": "פאות חופשיות עם שיפוע שליפה קטן מדי",

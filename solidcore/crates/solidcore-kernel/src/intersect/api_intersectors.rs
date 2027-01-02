@@ -79,7 +79,7 @@ use crate::intersect::surface_intersector::p1::SurfaceIntersector;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
-use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches};
+use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices};
 use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind, TsectCurveType};
@@ -1205,38 +1205,38 @@ pub(crate) fn intersect_curve_face_within(
     f: FaceId,
     tolerance: f64,
 ) -> Result<CurveHits> {
-    intersect_curve_face_keeping(k, curve, b, f, tolerance, &mut FaceCaches::new())
+    intersect_curve_face_on(k, curve, &BrepFaceServices::new(b), f, tolerance)
 }
 
-/// (Not upstream) [`intersect_curve_face_within`] with the face's trimmed cache in `caches`,
-/// made there when it is not, for the next solve of the same B-rep.
+/// (Not upstream) [`intersect_curve_face_within`] on the B-rep `services` holds: the face's
+/// trimmed cache is the one `services` keeps, made there when it is not, for the next solve of
+/// the same B-rep.
 ///
 /// # Errors
 ///
 /// Those of [`intersect_curve_face`].
-pub(crate) fn intersect_curve_face_keeping(
+pub(crate) fn intersect_curve_face_on(
     k: &Kernel,
     curve: &Curve,
-    b: &mut Brep,
+    services: &BrepFaceServices<'_>,
     f: FaceId,
     tolerance: f64,
-    caches: &mut FaceCaches,
 ) -> Result<CurveHits> {
-    // (an evaluation copy of the face's surface: same owner and cache slot)
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| {
-            // the caller's face (rule 9), keeping upstream's SM_ERR
-            Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
-                .with_status(SM_ERR)
-                .into_error()
-        })?
-        .clone_for_evaluation()?;
-    let uv_domain = crate::topology::face::p2::uv_domain(b, f)?;
-    let services = BrepFaceServices::with_caches(b, std::mem::take(caches));
-    let solutions = curve_face_solutions(k, curve, &services, f, &surface, &uv_domain, tolerance)?;
+    let (surface, uv_domain) = services.with_brep(|b| {
+        // (an evaluation copy of the face's surface: same owner and cache slot)
+        let surface = crate::topology::face::p2::surface(b, f)?
+            .ok_or_else(|| {
+                // the caller's face (rule 9), keeping upstream's SM_ERR
+                Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
+                    .with_status(SM_ERR)
+                    .into_error()
+            })?
+            .clone_for_evaluation()?;
+        Ok((surface, crate::topology::face::p2::uv_domain(b, f)?))
+    })?;
+    let solutions = curve_face_solutions(k, curve, services, f, &surface, &uv_domain, tolerance)?;
     let mut hits = CurveHits::default();
-    append_curve_surface_hits(k, curve, &solutions, Some((&services, f)), false, &mut hits)?;
-    *caches = services.into_caches();
+    append_curve_surface_hits(k, curve, &solutions, Some((services, f)), false, &mut hits)?;
     found(hits, OP_CURVE_FACE)
 }
 
@@ -1667,6 +1667,68 @@ mod tests {
         assert!(!covers(&[r(f64::NAN, 2.0)], &whole));
         assert!(!covers(&[r(0.0, f64::NAN)], &whole));
         assert!(!covers(&[r(0.0, 1.0), r(f64::NAN, 2.0)], &whole));
+    }
+
+    /// A curve that lies in the plane over one span and leaves it in a low wave (#41551): over the
+    /// part past that span it only touches the plane at both ends, with the wave 0.004 deep
+    /// between. A solve that takes the touches gives no range there; any other takes the wave for
+    /// on the plane, and notes how far it is from it.
+    #[test]
+    fn a_low_wave_between_two_touches_is_no_range() {
+        use crate::kernel::{AddedCrossings, ContactReadings};
+
+        let k = Kernel::default();
+        let plane = Surface::from(
+            Plane::create_canonical(&Axis2Placement::from_stored(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ))
+            .unwrap(),
+        );
+        let heights = [
+            0.0, -0.01956, 0.0, 0.0, 0.0, 0.0, -0.005589, -0.002743, 0.0, 0.0,
+        ];
+        let points: Vec<[f64; 3]> = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &z)| [i as f64, 0.0, z])
+            .collect();
+        let c = curve(&points);
+        let knots = c.knots(&k, None).unwrap().0;
+        let past = Extent1d::from_min_max(knots[3], knots[7]);
+        let low = c.evaluate_point(&k, past.evaluate(0.4)).unwrap().z;
+        assert!(low < -0.003, "{low}");
+        for tol in [1e-5, 2e-6] {
+            for crossings in [AddedCrossings::default(), AddedCrossings::with_touches()] {
+                let mut k = Kernel::default();
+                k.set_contact_readings(ContactReadings::default().with_crossings(&crossings));
+                let sols = plane
+                    .global_curve_intersect(
+                        &k,
+                        [Operand::Curve(&c), Operand::Surface(&plane)],
+                        &plane.natural_uv_domain_with_nurb(&k).unwrap(),
+                        &c,
+                        &past,
+                        tol,
+                    )
+                    .unwrap();
+                let long = sols.as_slice().iter().any(|sol| {
+                    sol.solution_type == SolutionType::RangeOfValues
+                        && sol.end.parameters[0] - sol.start.parameters[0] > 0.2 * past.length()
+                });
+                let deepest = crossings
+                    .withheld()
+                    .iter()
+                    .map(|dip| dip.at[2])
+                    .fold(0.0, f64::min);
+                if crossings.takes_touches() {
+                    assert!(!long && crossings.withheld().is_empty(), "{tol}");
+                } else {
+                    assert!(long && deepest < -0.003, "{tol} {deepest}");
+                }
+            }
+        }
     }
 
     /// A cubic B-spline whose first four control points lie in Z = 0 lies in that

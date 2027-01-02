@@ -1217,7 +1217,9 @@ fn trim_integrand(
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        let eval = iso.piece(k, p0.x, v0, v1)?;
+        let line = iso.piece(k, p0.x, v0, v1)?;
+        let span = line.knot_span(0.5 * (v0 + v1));
+        let eval = line.with_knot_span(span.as_ref());
         let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
             eval.evaluate(v, scratch)?;
             for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
@@ -1429,7 +1431,9 @@ where
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
+    // (the values at `-x` and at `x` of a node)
+    let mut below = vec![0.0; n];
+    let mut above = vec![0.0; n];
     let mut centre = vec![0.0; n];
     // the pieces still to integrate, the leftmost last (depth with each)
     let mut stack = vec![(a, b, 0_u32)];
@@ -1447,31 +1451,27 @@ where
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
         integrand(mid, &mut centre)?;
-        if !centre.iter().all(|v| v.is_finite()) {
+        if !all_finite(&centre) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
+        let mut accepted = true;
         for (i, &x) in nodes.iter().enumerate().skip(1) {
             let wk = kronrod_weights.get(i).copied().unwrap_or(0.0);
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
-            for side in [-1.0, 1.0] {
+            for (side, dy) in [(-1.0, &mut below), (1.0, &mut above)] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
-                if !dy.iter().all(|v| v.is_finite()) {
+                integrand(mid + side * x * half, dy)?;
+                if !all_finite(dy) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
-                for (((kv, gv), d), c) in kronrod
-                    .iter_mut()
-                    .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
-                {
-                    let off = *d - *c;
-                    *kv += wk * off;
-                    *gv += wg * off;
-                }
+            }
+            // (values so far apart that their difference overflows meet no accuracy)
+            accepted &= add_node(&mut kronrod, wk, &below, &above, &centre);
+            // (off the Gauss nodes the weight is zero, and adds nothing to a finite sum)
+            if wg != 0.0 {
+                add_node(&mut gauss, wg, &below, &above, &centre);
             }
         }
-        let mut accepted = true;
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
@@ -1501,6 +1501,26 @@ where
     }
     Ok(())
 }
+
+/// Whether every value is finite, without a branch at each.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |all, v| all & v.is_finite())
+}
+
+/// Adds one node `±x` of a [`kronrod_parts_with`] piece to a rule's `sums`: `weight` times
+/// each component's value about the `centre` node's, first at `-x` (`below`), then at `x`
+/// (`above`). Whether every one of those differences is finite.
+fn add_node(sums: &mut [f64], weight: f64, below: &[f64], above: &[f64], centre: &[f64]) -> bool {
+    let mut finite = true;
+    let nodes = below.iter().zip(above).zip(centre);
+    for (sum, ((b, a), c)) in sums.iter_mut().zip(nodes) {
+        let (b, a) = (*b - *c, *a - *c);
+        finite &= b.is_finite() & a.is_finite();
+        *sum = (*sum + weight * b) + weight * a;
+    }
+    finite
+}
+
 /// Not upstream (tangency-labs/solidcore#3325): the integral of `integrand` (writing `dy` at
 /// `x`) from `a` to `b` added into `y`, by one piece of the 3-point Gauss rule embedded in
 /// [`KRONROD_NODES`] (nodes `0, ±sqrt(3/5)`), exact on polynomials of degree 5: no error
@@ -1900,7 +1920,9 @@ fn integrate_piece(
                 // (the band's height, piece by piece between any v knots inside it)
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
-                    let eval = iso.piece(k, u, v0, v1)?;
+                    let line = iso.piece(k, u, v0, v1)?;
+                    let span = line.knot_span(0.5 * (v0 + v1));
+                    let eval = line.with_knot_span(span.as_ref());
                     let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {

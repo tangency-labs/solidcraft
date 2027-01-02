@@ -8,6 +8,8 @@
 #[derive(Default)]
 pub(crate) struct ControlClick {
     pub(crate) enabled: bool,
+    /// Where Control and a click is a click of its own: step arrows, with Control for fine steps.
+    pub(crate) keeps: Vec<egui::Rect>,
     press: Option<(egui::Pos2, egui::Modifiers)>,
 }
 
@@ -17,7 +19,7 @@ impl ControlClick {
     /// sent alone and what followed it waits a frame, so the drag starts as any drag does, on a
     /// frame of its own, and orbits by the whole move.
     pub(crate) fn remap(&mut self, events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
-        if !self.enabled || (self.press.is_none() && !events.iter().any(control_press)) {
+        if !self.enabled || (self.press.is_none() && !events.iter().any(|e| self.held(e))) {
             return Vec::new();
         }
         let slop = egui::InputOptions::default().max_click_dist;
@@ -25,7 +27,7 @@ impl ControlClick {
         let mut rest = events.drain(..);
         while let Some(event) = rest.next() {
             let Some((at, modifiers)) = self.press else {
-                if control_press(&event)
+                if self.held(&event)
                     && let egui::Event::PointerButton { pos, modifiers, .. } = event
                 {
                     self.press = Some((pos, modifiers));
@@ -57,6 +59,13 @@ impl ControlClick {
         drop(rest);
         *events = out;
         Vec::new()
+    }
+}
+
+impl ControlClick {
+    /// Whether `event` is a press to hold back, off what keeps its own Control+click.
+    fn held(&self, event: &egui::Event) -> bool {
+        control_press(event) && !matches!(event, egui::Event::PointerButton { pos, .. } if self.keeps.iter().any(|r| r.contains(*pos)))
     }
 }
 

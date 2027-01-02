@@ -1,1 +1,0 @@
-make: a connector on a surface loft through 3D sketch curves, on a line that starts up to 0.001 mm off the end of the line before it, stands at its place on the line as drawn, not on the line moved to close the gap (#38429)

@@ -1,0 +1,82 @@
+{
+  "en": {
+    "forms.prototype.pipe_end": "End",
+    "forms.prototype.pipe_end_flat": "Flat",
+    "forms.prototype.pipe_end_open": "Open",
+    "forms.prototype.pipe_end_point": "Point",
+    "forms.prototype.pipe_end_round": "Round",
+    "forms.prototype.pipe_end_soft": "Soft",
+    "forms.prototype.pipe_ends_help": "Start and End finish the free ends of the path, which no other segment meets; the dot marks where the selected segment starts. Soft closes an end with a grid the surface rounds off, Flat with a flat face behind a sharp rim, Round with a half sphere, and Point with a cone to a pointed tip. Open leaves it open, and the finished Form is a surface.",
+    "forms.prototype.pipe_start": "Start"
+  },
+  "ar": {
+    "forms.prototype.pipe_end": "النهاية",
+    "forms.prototype.pipe_end_flat": "مسطح",
+    "forms.prototype.pipe_end_open": "مفتوح",
+    "forms.prototype.pipe_end_point": "مدبب",
+    "forms.prototype.pipe_end_round": "مستدير",
+    "forms.prototype.pipe_end_soft": "ناعم",
+    "forms.prototype.pipe_ends_help": "تحدد البداية والنهاية شكل الأطراف الحرة للمسار، أي الأطراف التي لا يلتقي بها أي مقطع آخر؛ وتبيّن النقطة موضع بداية المقطع المحدد. يُغلق ناعم الطرف بشبكة يدوّر السطح حافتها، ومسطح بوجه مستوٍ خلف حافة حادة، ومستدير بنصف كرة، ومدبب بمخروط ينتهي برأس مدبب. أما مفتوح فيترك الطرف مفتوحًا، فيكون الشكل الحر المكتمل سطحًا.",
+    "forms.prototype.pipe_start": "البداية"
+  },
+  "de": {
+    "forms.prototype.pipe_end": "Ende",
+    "forms.prototype.pipe_end_flat": "Flach",
+    "forms.prototype.pipe_end_open": "Offen",
+    "forms.prototype.pipe_end_point": "Spitze",
+    "forms.prototype.pipe_end_round": "Rund",
+    "forms.prototype.pipe_end_soft": "Weich",
+    "forms.prototype.pipe_ends_help": "Anfang und Ende schließen die freien Enden des Pfads ab, an die kein anderer Abschnitt anschließt; der Punkt markiert, wo der gewählte Abschnitt anfängt. Weich schließt ein Ende mit einem Raster, das die Fläche abrundet, Flach mit einer ebenen Fläche hinter einer scharfen Kante, Rund mit einer Halbkugel und Spitze mit einem Kegel, der spitz zuläuft. Offen lässt es offen, und die fertige Form ist eine Fläche.",
+    "forms.prototype.pipe_start": "Anfang"
+  },
+  "he": {
+    "forms.prototype.pipe_end": "סוף",
+    "forms.prototype.pipe_end_flat": "שטוח",
+    "forms.prototype.pipe_end_open": "פתוח",
+    "forms.prototype.pipe_end_point": "מחודד",
+    "forms.prototype.pipe_end_round": "מעוגל",
+    "forms.prototype.pipe_end_soft": "רך",
+    "forms.prototype.pipe_ends_help": "התחלה וסוף קובעים את צורת נקודות הקצה החופשיות של המסלול, שאף מקטע אחר אינו מתחבר אליהן; הנקודה המסומנת מראה היכן מתחיל המקטע הנבחר. רך סוגר את הקצה ברשת שהמשטח מעגל את שפתה, שטוח בפאה שטוחה מאחורי שפה חדה, מעוגל בחצי כדור ומחודד בחרוט שמסתיים בחוד מחודד. פתוח משאיר את הקצה פתוח, והצורה החופשית הגמורה היא משטח.",
+    "forms.prototype.pipe_start": "התחלה"
+  },
+  "ja": {
+    "forms.prototype.pipe_end": "終端",
+    "forms.prototype.pipe_end_flat": "平面",
+    "forms.prototype.pipe_end_open": "開放",
+    "forms.prototype.pipe_end_point": "尖端",
+    "forms.prototype.pipe_end_round": "半球",
+    "forms.prototype.pipe_end_soft": "ソフト",
+    "forms.prototype.pipe_ends_help": "始端と終端は、ほかのセグメントがつながらない経路の自由端の形状を決めます。点は選択したセグメントが始まる位置を示します。ソフトはサーフェスが縁を丸める格子で端を閉じ、平面はシャープな縁の内側の平らな面で、半球は半球で、尖端は先のとがった円錐で閉じます。開放は端を開いたままにし、完成したフォームはサーフェスになります。",
+    "forms.prototype.pipe_start": "始端"
+  },
+  "ko": {
+    "forms.prototype.pipe_end": "끝",
+    "forms.prototype.pipe_end_flat": "평면",
+    "forms.prototype.pipe_end_open": "열림",
+    "forms.prototype.pipe_end_point": "뾰족하게",
+    "forms.prototype.pipe_end_round": "반구",
+    "forms.prototype.pipe_end_soft": "부드럽게",
+    "forms.prototype.pipe_ends_help": "시작과 끝은 다른 구간이 이어지지 않는 경로의 자유 끝을 마무리합니다. 점은 선택한 구간이 시작하는 위치를 표시합니다. 부드럽게는 곡면이 가장자리를 둥글게 하는 격자로 끝을 닫고, 평면은 날카로운 가장자리 안쪽의 평평한 면으로, 반구는 반구로, 뾰족하게는 뾰족한 끝으로 모이는 원뿔로 닫습니다. 열림은 끝을 열어 두며, 완성된 자유형 형상은 곡면이 됩니다.",
+    "forms.prototype.pipe_start": "시작"
+  },
+  "vi": {
+    "forms.prototype.pipe_end": "Cuối",
+    "forms.prototype.pipe_end_flat": "Phẳng",
+    "forms.prototype.pipe_end_open": "Hở",
+    "forms.prototype.pipe_end_point": "Nhọn",
+    "forms.prototype.pipe_end_round": "Tròn",
+    "forms.prototype.pipe_end_soft": "Mềm",
+    "forms.prototype.pipe_ends_help": "Đầu và Cuối hoàn thiện các đầu tự do của đường dẫn, nơi không có đoạn nào khác nối vào; dấu chấm cho biết đoạn đang chọn bắt đầu ở đâu. Mềm đóng đầu bằng một lưới mà bề mặt bo tròn mép, Phẳng bằng một mặt phẳng sau mép sắc, Tròn bằng nửa hình cầu, và Nhọn bằng hình nón đến một mũi nhọn. Hở để đầu mở, và hình hoàn tất là một bề mặt.",
+    "forms.prototype.pipe_start": "Đầu"
+  },
+  "zh": {
+    "forms.prototype.pipe_end": "终点",
+    "forms.prototype.pipe_end_flat": "平面",
+    "forms.prototype.pipe_end_open": "开放",
+    "forms.prototype.pipe_end_point": "尖端",
+    "forms.prototype.pipe_end_round": "半球",
+    "forms.prototype.pipe_end_soft": "柔和",
+    "forms.prototype.pipe_ends_help": "起点和终点设定路径自由端的形状，即没有其他路径段相接的端点；圆点标出所选路径段的起点。柔和用曲面会圆滑其边缘的网格封闭端部，平面用尖锐边缘内的平面封闭，半球用半球封闭，尖端用收成尖顶的圆锥封闭。开放则保持端部开口，完成的造型为曲面。",
+    "forms.prototype.pipe_start": "起点"
+  }
+}

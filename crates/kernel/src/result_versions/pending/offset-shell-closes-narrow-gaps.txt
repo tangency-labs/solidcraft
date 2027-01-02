@@ -1,1 +1,0 @@
-offset: a shell whose offset faces do not merge because a corner needs a tolerance that reaches another one is offset again with the narrow gaps in the faces' outlines closed, and builds where it was refused (#37182)

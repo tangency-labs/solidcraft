@@ -41,13 +41,31 @@ pub fn open(app: &mut SolveApp) {
     app.sketch_report = Some(SketchReport { revision: app.session.revision, sketch, result });
 }
 
-/// The names of the entries in `list` that are not fully constrained, as the report shows them.
+/// The stable names of entries that are not fully constrained, also used in scenario handles.
 pub fn loose(v: &Value, list: &str) -> Vec<String> {
-    loose_entries(v, list).into_iter().map(|(_, name)| name).collect()
+    loose_entries(v, list).into_iter().map(|(id, kind)| row_name(&id, kind)).collect()
 }
 
-/// The entries in `list` that are not fully constrained: each one's id and the name shown.
-fn loose_entries(v: &Value, list: &str) -> Vec<(String, String)> {
+fn row_name(id: &str, kind: Option<&str>) -> String {
+    kind.map_or_else(|| id.to_string(), |kind| format!("{id} ({kind})"))
+}
+
+/// Translate the curve type for the cell only. The id belongs to the design.
+fn shown_name(id: &str, kind: Option<&str>) -> String {
+    let kind = match kind {
+        Some("line") => tr!("ui.line"),
+        Some("circle") => tr!("ui.circle"),
+        Some("arc") => tr!("ui.arc"),
+        Some("ellipse") => tr!("ui.ellipse"),
+        Some("spline") => tr!("ui.spline"),
+        Some("conic") => tr!("ui.conic_curve"),
+        _ => return row_name(id, kind),
+    };
+    tr!("ui.sketch_report.curve_name", id = id, kind = kind)
+}
+
+/// Keep the id and the optional curve type separate until the report draws the row.
+fn loose_entries<'a>(v: &'a Value, list: &str) -> Vec<(String, Option<&'a str>)> {
     v[list]
         .as_array()
         .map(|a| {
@@ -55,11 +73,7 @@ fn loose_entries(v: &Value, list: &str) -> Vec<(String, String)> {
                 .filter(|e| !e["fully_constrained"].as_bool().unwrap_or(false))
                 .map(|e| {
                     let id = e["id"].as_str().map(str::to_string).unwrap_or_else(|| e["id"].to_string());
-                    let name = match e["type"].as_str() {
-                        Some(kind) => format!("{id} ({kind})"),
-                        None => id.clone(),
-                    };
-                    (id, name)
+                    (id, e["type"].as_str())
                 })
                 .collect()
         })
@@ -96,9 +110,11 @@ fn count(v: &Value, list: &str) -> usize {
     v[list].as_array().map_or(0, Vec::len)
 }
 
-/// The solver status as a word ("well", "under", …).
+/// A solved sketch can still have degrees of freedom.
 fn status(v: &Value) -> String {
     match &v["status"] {
+        Value::String(s) if s == "solved" => tr!("ui.sketch_report.solved").to_string(),
+        Value::String(s) if s == "failed" => tr!("ui.sketch_report.failed").to_string(),
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
@@ -124,13 +140,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             Ok(v) => {
                 let name = v["name"].as_str().unwrap_or_default();
-                ui_kit::row(ui, solidcraft_ui_text::tr_label("Sketch"), |ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
+                ui_kit::row(ui, solidcraft_ui_text::tr_label("Sketch"), |ui| ui_kit::text(ui, &crate::i18n::tr_name(name), ui_kit::Text::Cell));
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Status"), |ui| ui_kit::text(ui, &status(v), ui_kit::Text::Cell));
                 let dof = v["dof"].as_u64().map(|d| d.to_string()).unwrap_or_else(|| v["dof"].to_string());
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Degrees of freedom"), |ui| ui_kit::text(ui, &dof, ui_kit::Text::Cell));
                 let construction = v["curves"].as_array().map_or(0, |a| a.iter().filter(|c| c["construction"].as_bool() == Some(true)).count());
-                let curves =
-                    if construction > 0 { format!("{} ({construction} construction)", count(v, "curves")) } else { count(v, "curves").to_string() };
+                let total = count(v, "curves").to_string();
+                let curves = if construction > 0 {
+                    tr!("ui.sketch_report.construction_count", count = &total, construction = &construction.to_string())
+                } else {
+                    total
+                };
                 ui_kit::row(ui, solidcraft_ui_text::tr_label("Curves"), |ui| ui_kit::text(ui, &curves, ui_kit::Text::Cell));
                 for (label, list) in [("Points", "points"), ("Constraints", "constraints"), ("Profiles", "profiles")] {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| ui_kit::text(ui, &count(v, list).to_string(), ui_kit::Text::Cell));
@@ -147,14 +167,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         ];
                         ui_kit::report_list(ui, "sketch_loose", ui_kit::table_row_height() * LIST_ROWS, &columns, "", |ui, table| {
                             // A click on a row selects that curve or point and frames it.
-                            for (label, list, entries) in [("Curve", "curves", &curves), ("Point", "points", &points)] {
-                                for (id, name) in entries {
+                            for (label, caption, list, entries) in
+                                [("Curve", tr!("ui.sketch_report.curve"), "curves", &curves), ("Point", tr!("ui.point"), "points", &points)]
+                            {
+                                for (id, kind) in entries {
                                     let sel = row_sel(list, id);
+                                    let name = row_name(id, *kind);
                                     // The text cells take the click over the row, so each counts.
                                     let mut hit = false;
                                     let response = table.row(ui, &format!("{label}:{name}"), selected.contains(&sel), |row| {
-                                        hit |= row.cell(|ui| ui_kit::text(ui, solidcraft_ui_text::tr_label(label), ui_kit::Text::Cell)).clicked();
-                                        hit |= row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell)).clicked();
+                                        hit |= row.cell(|ui| ui_kit::text(ui, caption, ui_kit::Text::Cell)).clicked();
+                                        hit |= row.cell(|ui| ui_kit::text(ui, &shown_name(id, *kind), ui_kit::Text::Cell)).clicked();
                                     });
                                     if hit || response.clicked() {
                                         clicked = Some(sel);
@@ -183,6 +206,25 @@ mod tests {
     use serde_json::json;
 
     use crate::scenario::Harness;
+
+    #[test]
+    fn french_report_translates_the_result_and_curve_types_but_keeps_the_command_data() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [24, 3]], "ids": ["edge"], "construction": true})).unwrap();
+        h.step(&json!({"start": "sketch.inspect"})).unwrap();
+        h.frames(3);
+        let report = h.app.sketch_report.as_ref().unwrap().result.as_ref().unwrap();
+        assert_eq!(report["status"], "solved");
+        assert_eq!(report["curves"][0]["type"], "line");
+        assert_eq!(super::loose(report, "curves"), ["edge (line)"]);
+        assert!(crate::scenario::rect_of("dialog:table:sketch_loose:Curve:edge (line)").is_some());
+        for text in ["Esquisse1", "Résolution réussie", "1 (dont 1 de construction)", "Courbe", "edge (Ligne)"] {
+            assert!(h.widget(text).is_some(), "{text}");
+        }
+    }
 
     #[test]
     fn the_ribbon_button_opens_a_report_that_follows_the_sketch() {
@@ -225,7 +267,9 @@ mod tests {
         h.step(&json!({"start": "sketch.inspect"})).unwrap();
         h.frames(4);
         let v = h.app.sketch_report.as_ref().and_then(|r| r.result.as_ref().ok()).expect("the report is open").clone();
-        let (id, name) = super::loose_entries(&v, "curves").into_iter().find(|(id, _)| id == "short").expect("the short line is listed");
+        let (id, kind) = super::loose_entries(&v, "curves").into_iter().find(|(id, _)| id == "short").expect("the short line is listed");
+        let name = super::row_name(&id, kind);
+        assert_eq!(name, "short (line)");
         let at = crate::scenario::rect_of(&format!("dialog:table:sketch_loose:Curve:{name}")).expect("its row is drawn").center();
         // The squared distance from the camera target to the short line's middle.
         let far = |c: cad_values::Vec3| (c.x - 300.5) * (c.x - 300.5) + (c.y - 300.0) * (c.y - 300.0);

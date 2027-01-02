@@ -76,7 +76,7 @@
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
 use crate::geom::extent1d::{Extent1d, ExtentNd};
@@ -90,6 +90,7 @@ use crate::math::det;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::query::brep::LazyBrep;
 use crate::surface::surface::p2::DropCurveFail;
 use crate::surface::surface::p7::drop_points_to_tangent_plane;
 use crate::surface::surface::Surface;
@@ -97,9 +98,11 @@ use crate::topology::edgeuse::p1::{
     brep_handle, drop_curve_fail, edge, edge_brep, edge_is_lamina, face, faceuse, mate,
     orientation, radial, set_uv_trim_curve, uv_trim_curve, FindStepOff, UvTrimCurveArg,
 };
-use crate::topology::edgeuse::p3::{create_uv_trim_curve, evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{
+    create_uv_trim_curve, evaluate_binormal, evaluate_binormal_in, BinormalOptions,
+};
 use crate::topology::topology::{self as topo, TopologyRecords};
-use crate::topology::{Brep, EdgeuseId, ObjectHandle};
+use crate::topology::{Brep, BrepEdit, EdgeuseId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p2";
 
@@ -341,16 +344,16 @@ pub fn evaluate_binormal_step_off(
 /// # Errors
 ///
 /// As [`evaluate_binormal_step_off`].
-pub fn evaluate_binormal_step_off_into(
+pub fn evaluate_binormal_step_off_into<'a>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'a>>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
     options: &StepOffOptions,
     out: &mut BinormalEval,
 ) -> Result<()> {
-    match step_off_into(k, b, eu, parameter, step_off_distance, options, out)? {
+    match step_off_into(k, b.into(), eu, parameter, step_off_distance, options, out)? {
         Some(left_face) => Err(left_face),
         None => Ok(()),
     }
@@ -379,7 +382,15 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
         uv: Point2::UNDEF,
     };
     Ok(
-        match step_off_into(k, b, eu, parameter, step_off_distance, options, &mut out)? {
+        match step_off_into(
+            k,
+            b.into(),
+            eu,
+            parameter,
+            step_off_distance,
+            options,
+            &mut out,
+        )? {
             Some(left_face) => Err(left_face),
             None => Ok(out),
         },
@@ -390,7 +401,7 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
 // domain (the error the entry returns for it); `out` then holds the values at the edge.
 fn step_off_into(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
@@ -398,14 +409,15 @@ fn step_off_into(
     out: &mut BinormalEval,
 ) -> Result<Option<SolidError>> {
     // evaluate binormal at the edge - set outputs for stepOffDistance = 0.0
-    let at_edge = evaluate_binormal(
+    let at_edge = evaluate_binormal_in(
         k,
-        b,
+        &mut LazyBrep::Edit(b.reborrow()),
         eu,
         parameter,
         !options.ok_to_make_uv_trim_curve,
-        &BinormalOptions::default(),
-    )?;
+        BinormalOptions::default(),
+    )?
+    .eval;
     *out = at_edge;
     let uv = at_edge.uv;
     let tangent = at_edge.tangent;
@@ -418,7 +430,7 @@ fn step_off_into(
     // edgeuse locals
     // an edge use of a wire has no face to step into: the caller's edge use
     let f =
-        face(b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
+        face(&b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
     let face_rec = b.face(f)?;
     let surface = face_rec
         .surface
@@ -521,7 +533,7 @@ fn step_off_into(
     let uv_found = Point2::new(solution_vector[0], solution_vector[1]);
 
     let mut normal = surface.evaluate_normal(k, uv_found, Side::Left, Side::Left)?;
-    let fu = faceuse(b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
+    let fu = faceuse(&b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
     if b.faceuse(fu)?.orientation == OrientType::Opposite {
         normal = -normal;
     }
@@ -940,7 +952,8 @@ pub struct EdgeuseSide {
 /// sides (to the larger of the surface's zone tolerance and the edge's tolerance, the edge's
 /// counted up to the contact tolerance, mapped to UV in U and in V, [`zone_reach_3d`];
 /// upstream to twice the surface zone tolerance; not upstream: a periodic side, a seam,
-/// to the edge's own tolerance, docs/booleans.md "Seams and poles";
+/// to the edge's own tolerance, docs/booleans.md "Seams and poles", on the side its UV trim
+/// curve runs along where it has one there;
 /// nor upstream: a sample that close to two opposite sides lies on the nearer, WR-18540).
 /// A sample off every side answers `true` at once. Otherwise the edge use runs along a
 /// side: a degenerate edge (its sample box below twice the zone tolerance) is `true`, and else
@@ -1079,6 +1092,23 @@ pub fn is_edgeuse_side_in_surface(
             Some(_) => (),
             None => return Ok(out),
         }
+        // (not upstream, solidcraft#41231) an edge along a closed surface's seam lies a hair to
+        // either side of it, and past the seam its point drops at the domain's other end: the
+        // trim curve says which end this edge use is at, so the drop is read a period on, there
+        if let Some(trim) = uv_trim_curve.and(guess) {
+            uv_drop_point = Point2::new(
+                beside_trim(
+                    uv_drop_point.x,
+                    trim.x,
+                    periodic_u.then(|| uv_domain.x_length()),
+                ),
+                beside_trim(
+                    uv_drop_point.y,
+                    trim.y,
+                    periodic_v.then(|| uv_domain.y_length()),
+                ),
+            );
+        }
 
         // Tol  2d mapping of Surface ZoneTol3d (not upstream: a periodic side is a seam,
         // which bounds no material, so the edge runs along it only within the edge's own
@@ -1117,6 +1147,22 @@ pub fn is_edgeuse_side_in_surface(
         // directions)
         let uv_loc_u = uv_domain.point_boundaries(uv_drop_point, tol_2d_u) & (SS_UMIN | SS_UMAX);
         let uv_loc_v = uv_domain.point_boundaries(uv_drop_point, tol_2d_v) & (SS_VMIN | SS_VMAX);
+        // (not upstream, tangency-labs/solidcraft#41283: the two sides of a seam are one place in
+        // space, so a drop beside it says that the edge runs along the seam, not on which side
+        // the face lies; the edge use's trim does. An edge a cut made one with the seam keeps
+        // the cut's own curve, up to its tolerance beyond the seam, where its drop is a whole
+        // period from the trim)
+        let of_trim = |periodic: bool, loc: u32, tol_2d, sides: u32| match guess {
+            Some(at) if periodic && loc != 0 && uv_trim_curve.is_some() => {
+                match uv_domain.point_boundaries(at, tol_2d) & sides {
+                    0 => loc,
+                    side => side,
+                }
+            }
+            _ => loc,
+        };
+        let uv_loc_u = of_trim(periodic_u, uv_loc_u, tol_2d_u, SS_UMIN | SS_UMAX);
+        let uv_loc_v = of_trim(periodic_v, uv_loc_v, tol_2d_v, SS_VMIN | SS_VMAX);
         // (not upstream, WR-18540: a sample within the band of both opposite sides, where the
         // domain is narrower than twice the band, lies on the nearer of the two, and on neither
         // when it is midway; upstream keeps both, and its direction test then holds the edge to
@@ -1203,6 +1249,21 @@ pub fn is_edgeuse_side_in_surface(
     // all done
     out.in_surface = rtn;
     Ok(out)
+}
+
+/// The parameter `dropped` of a point on a surface with the period `period` (`None` for one that is
+/// not closed that way), moved by a period where that brings it nearer the trim curve's `trim`.
+fn beside_trim(dropped: f64, trim: f64, period: Option<f64>) -> f64 {
+    let Some(period) = period else {
+        return dropped;
+    };
+    if dropped - trim > period / 2.0 {
+        dropped - period
+    } else if trim - dropped > period / 2.0 {
+        dropped + period
+    } else {
+        dropped
+    }
 }
 
 /// The result of [`has_dog_leg_near_pole`].
@@ -1433,15 +1494,6 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
 
     // all done
     Ok(out)
-}
-
-/// Ignores a status upstream ignores ([`SolidError::Unported`] still propagates).
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 #[cfg(test)]

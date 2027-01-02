@@ -218,6 +218,33 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
     assert!((volume - (saved + 1.0)).abs() < 1e-6, "{volume} against {saved} and the box");
 }
 
+/// #29743: `draft-leaning-side-refused-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --allow-errors --save`), is a 20 mm cube whose +x side is drafted 5° about z = 0 (Lean), then 3°
+/// more (Lean More). Lean More was made while Lean was suppressed, on the upright side. With Lean
+/// back, 0.70.0 refused it because the side already leans, and saved the cube with Lean alone.
+///
+/// A side leaning `a` about z = 0 takes a wedge 20 wide, 20 high and `20 tan a` deep off the cube:
+/// `4000 tan a`. The design opens as saved (5°), then shows the side at 5° + 3° = 8° with no step
+/// failing, the note naming the draft, and Undo shows it as saved.
+#[test]
+fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
+    let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-leaning-side-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str, degrees: f64| {
+        let now = body_volumes(s);
+        assert!(matches!(&now[..], [(name, v)] if name == "Block" && (v - leaning(degrees)).abs() < 1e-6), "{when}: {now:?}");
+    };
+    holds(&mut s, "shown as saved", 5.0);
+    let said = s.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
+    holds(&mut s, "kept as saved", 5.0);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", 8.0);
+}
+
 /// A side drawn as a spline through 40 points on a straight 900 mm line, 19 m from the origin and
 /// turned: rounding leaves the spline's points off the line by more than 1e-12 mm, which is no
 /// bend. The wall is flat, so Offset Face moves it: 900 x 450 x 10, then 1 more on the 900 x 10
@@ -344,9 +371,9 @@ fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
     assert!(rel(volume(&mut opened), plate) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "U" && r.error.is_some()), "0.69.0 refused the extrude");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Plate");
     assert!(rel(volume(&mut opened), plate) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }

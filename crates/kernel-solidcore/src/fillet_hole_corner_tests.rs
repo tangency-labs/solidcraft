@@ -203,3 +203,24 @@ fn a_top_round_ending_just_outside_a_bore_builds_at_every_gap() {
         assert!(m.shells == 1 && (m.volume - expected).abs() < 1e-6 * expected, "gap {gap}: {} is not {expected}", m.volume);
     }
 }
+
+/// A post with a boss out of its side: the boss's foot is rounded high enough to reach the bands
+/// of the rounds on the post's two rims. Each rim's round leaves the post's wall beside the
+/// foot's round, where the two surfaces cross at less than a thousandth of a radian. The part is
+/// its own mirror image top to bottom, so one rim's round takes away what the other's does, and
+/// the two together twice that.
+#[test]
+fn a_posts_rims_round_beside_the_round_of_a_boss_foot() {
+    let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (boss, foot, rim) in [(5.0, 4.0, 1.5), (5.0, 4.0, 2.3), (4.0, 4.0, 2.8)] {
+        let side = cylinder(Vec3::Z * 10.0, -Vec3::Y, boss, 20.0).unwrap();
+        let joined = boolean(&post, &side, BoolOp::Union).unwrap().unwrap();
+        let footed = fillet(&joined, &[Vec3::new(0.0, -10.0, 10.0 + boss)], foot).unwrap();
+        let (top, bottom) = (Vec3::new(-8.0, 6.0, 20.0), Vec3::new(-8.0, 6.0, 0.0));
+        let taken = |rims: &[Vec3]| volume(&footed) - volume(&fillet(&footed, rims, rim).unwrap());
+        let (one, other, both) = (taken(&[top]), taken(&[bottom]), taken(&[top, bottom]));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        assert!(one > 0.0 && near(one, other) && near(both, 2.0 * one), "boss {boss}, foot {foot}, rim {rim}: {one}, {other}, {both}");
+    }
+}

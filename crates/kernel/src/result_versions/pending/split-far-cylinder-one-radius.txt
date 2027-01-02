@@ -1,1 +1,0 @@
-split: a cylinder face read far from the origin whose two end radii differ only by the rounding of its coordinates keeps one radius and is no longer read as a cone with its tip 1e12 away (#31451)

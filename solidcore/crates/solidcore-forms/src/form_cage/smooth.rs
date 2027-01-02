@@ -348,27 +348,8 @@ fn moved(points: &[Vec3], site: &Site<'_>, mode: Smoothing) -> Result<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::form_cage::grid;
     use solidcore_kernel::math::det;
-
-    /// A flat grid of `columns` by `rows` points, 10 mm apart, numbered row by row from the
-    /// origin, and its quads.
-    fn grid(columns: usize, rows: usize) -> (Vec<Vec3>, Vec<Vec<usize>>) {
-        let points = (0..rows)
-            .flat_map(|row| {
-                (0..columns)
-                    .map(move |column| Vec3::new(10.0 * column as f64, 10.0 * row as f64, 0.0))
-            })
-            .collect();
-        let faces = (0..rows - 1)
-            .flat_map(|row| {
-                (0..columns - 1).map(move |column| {
-                    let first = row * columns + column;
-                    vec![first, first + 1, first + columns + 1, first + columns]
-                })
-            })
-            .collect();
-        (points, faces)
-    }
 
     /// A tube of `sides` faces about Z, open at both ends: the ring 0..sides at z = 0 and the ring
     /// above it at z = 5, both of radius 20, point `k` of a ring at `k` steps of a full turn.

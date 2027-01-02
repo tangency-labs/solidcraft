@@ -144,6 +144,21 @@ fn a_leg_off_its_face_is_refused() {
 }
 
 #[test]
+fn a_face_ending_at_the_root_is_given_no_legs_that_fit() {
+    // a plate 0.15 mm high, less than the 0.2 mm flush mark: no legs to build instead; 3 mm high,
+    // legs of 3
+    let fits = |h: f64| {
+        let p = parts(0.0, h);
+        match weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()) {
+            Err(FilletRefusal::LegPastFace { part: 1, fits, .. }) => fits,
+            got => panic!("{h} high: {:?}", got.map(|w| w.legs)),
+        }
+    };
+    assert_eq!(fits(0.15), None);
+    assert!(fits(3.0).is_some_and(|f| (f - 3.0).abs() < 1e-3), "{:?}", fits(3.0));
+}
+
+#[test]
 fn a_leg_past_its_face_s_oblique_end_is_trimmed_along_it() {
     // a plate turned 30° stands across the 60 mm base and past it, so the joint meets the base's
     // sides obliquely and at one end the leg on the base (6) runs 3 mm past its side (Test_Frame:

@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::check::whole;
 use super::types::{not_blank_pattern, present};
@@ -14,8 +14,10 @@ use super::types::{not_blank_pattern, present};
 pub const MAX_VALUES: usize = 200;
 pub const MAX_VARIANTS: usize = 12;
 pub const MAX_VARIANT_PARAMETERS: usize = 16;
+pub const MAX_VARIANT_FEATURES: usize = 16;
 
-/// Compare independent sets of parameter values without editing the design.
+/// Compare independent sets of parameter values, and of features switched on or off, without editing
+/// the design.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParameterVariantsParams {
@@ -24,15 +26,38 @@ pub struct ParameterVariantsParams {
     pub variants: Vec<ParameterVariant>,
 }
 
+/// Give `set`, `suppress` or both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = variant_changes_something)]
 pub struct ParameterVariant {
     /// A unique nonblank label, at most 80 bytes.
     #[schemars(length(min = 1, max = 80))]
     pub name: String,
     /// One to 16 existing parameters. Expressions are evaluated together.
+    #[serde(default, deserialize_with = "present")]
     #[schemars(schema_with = "variant_set_schema")]
-    pub set: BTreeMap<String, VariantValue>,
+    pub set: Option<BTreeMap<String, VariantValue>>,
+    /// One to 16 existing features, each by name or by its id as text: true switches the feature
+    /// off, false switches it on. Applied after `set`, so it wins over a configuration rule that
+    /// a changed parameter switches.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(schema_with = "variant_suppress_schema")]
+    pub suppress: Option<BTreeMap<String, bool>>,
+}
+
+/// The handler refuses a variant that changes nothing, with its own message.
+fn variant_changes_something(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["set"]}, {"required": ["suppress"]}]));
+}
+
+fn variant_suppress_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "object",
+        "minProperties": 1,
+        "maxProperties": MAX_VARIANT_FEATURES,
+        "additionalProperties": {"type": "boolean"},
+    })
 }
 
 fn variant_set_schema(generator: &mut SchemaGenerator) -> Schema {

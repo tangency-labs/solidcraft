@@ -189,6 +189,204 @@ fn grid(dom: [[f64; 2]; 2], n: usize) -> Vec<[f64; 2]> {
     out
 }
 
+/// A net put on a plane ([`form::on_plane`]) has each control point dropped square onto it, by hand
+/// on the plane through (0, 0, 1) along x and (0, 4, 3), whose unit normal is n = (0, -3, 4)/5:
+/// (2, 5, 0) is (5·(-3) + (0 - 1)·4)/5 = -3.8 from it and lands on (2, 5 - 0.6·3.8, 0.8·3.8) =
+/// (2, 2.72, 3.04); (1, 0, 1) and (3, 4, 4) are on it and stay; (0, 0, 6) is 4 above it and lands on
+/// (0, 2.4, 2.8). With weights w the homogeneous points are w times these. Knots, weights and places
+/// stay, whichever way the plane is given. A net on z = 7 put on that plane is itself, bit for bit;
+/// a surface that is no spline, a plane that is none and axes with no normal have no answer.
+#[test]
+fn a_net_put_on_a_plane_has_each_point_dropped_square_onto_it() {
+    let planes = [
+        Surface::Plane {
+            origin: [0.0, 0.0, 1.0],
+            u_axis: [2.0, 0.0, 0.0],
+            v_axis: [0.0, 4.0, 3.0],
+        },
+        Surface::PlaneThrough {
+            origin: [0.0, 0.0, 1.0],
+            u_point: [1.0, 0.0, 1.0],
+            v_point: [0.0, 4.0, 4.0],
+        },
+    ];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let off = [
+        [[2.0, 5.0, 0.0], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 0.0, 6.0]],
+    ];
+    let on = [
+        [[2.0, 2.72, 3.04], [1.0, 0.0, 1.0]],
+        [[3.0, 4.0, 4.0], [0.0, 2.4, 2.8]],
+    ];
+    let weights = [[1.0, 0.5], [2.0, 0.25]];
+    let spline = |points: [[[f64; 3]; 2]; 2]| Surface::Spline {
+        u_knots: knots(),
+        v_knots: knots(),
+        points: points.iter().map(|row| row.to_vec()).collect(),
+    };
+    let rational = Surface::RationalSpline {
+        u_knots: knots(),
+        v_knots: knots(),
+        homogeneous: (0..2)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let ([x, y, z], w) = (off[i][j], weights[i][j]);
+                        [x * w, y * w, z * w, w]
+                    })
+                    .collect()
+            })
+            .collect(),
+    };
+    for plane in &planes {
+        let Some(Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        }) = form::on_plane(&spline(off), plane)
+        else {
+            panic!("a polynomial net stays one");
+        };
+        assert_eq!((u_knots, v_knots), (knots(), knots()));
+        let Some(Surface::RationalSpline { homogeneous, .. }) = form::on_plane(&rational, plane)
+        else {
+            panic!("a rational net stays one");
+        };
+        for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let (want, w) = (on[i][j], weights[i][j]);
+            let (p, h) = (points[i][j], homogeneous[i][j]);
+            assert_eq!(h[3], w, "the weight of {i}, {j}");
+            for c in 0..3 {
+                assert!((p[c] - want[c]).abs() <= 1e-14, "{i}, {j}: {p:?}");
+                assert!((h[c] - want[c] * w).abs() <= 1e-14, "{i}, {j}: {h:?}");
+            }
+        }
+    }
+    let level = Surface::Plane {
+        origin: [0.3, -0.7, 7.0],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let flat = spline([
+        [[0.1, 0.2, 7.0], [0.1, 9.7, 7.0]],
+        [[5.3, 0.2, 7.0], [4.9, 9.7, 7.0]],
+    ]);
+    assert_eq!(form::on_plane(&flat, &level), Some(flat.clone()));
+    let folded = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [2.0, 0.0, 0.0],
+    };
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert_eq!(form::on_plane(&flat, &folded), None);
+    assert_eq!(form::on_plane(&flat, &cylinder), None);
+    assert_eq!(form::on_plane(&level, &level), None);
+}
+
+/// A plane's NURBS form ([`form::plane`]) is the plane on the plane's own parameters: the
+/// bilinear interpolation of an affine map is that map, so at every (u, v) of the box the form's
+/// point is the plane's and its partials are the plane's axes, to the rounding of the four corner
+/// evaluations and the blend (coordinates of size 100 here: a few units in the last place,
+/// < 1e-12). Its knots are the box it is asked over ([`form::bilinear`]), its corners included.
+/// A plane through three points the same; another kind, an empty or reversed box, and a box that
+/// is not finite have none.
+#[test]
+fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
+    let planes = [
+        Surface::Plane {
+            origin: [100.0, -20.0, 3.0],
+            u_axis: [0.6, 0.8, 0.0],
+            v_axis: [0.0, 0.0, 2.0],
+        },
+        Surface::PlaneThrough {
+            origin: [1.0, 2.0, 3.0],
+            u_point: [4.0, 2.0, 3.0],
+            v_point: [1.0, 2.0, -7.0],
+        },
+    ];
+    let dom = [[-12.5, 40.0], [3.0, 17.25]];
+    for s in &planes {
+        let form = form::plane(s, dom).unwrap();
+        let Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } = &form
+        else {
+            panic!("a plane's form is a polynomial spline: {form:?}");
+        };
+        assert_eq!(u_knots, &vec![-12.5, -12.5, 40.0, 40.0]);
+        assert_eq!(v_knots, &vec![3.0, 3.0, 17.25, 17.25]);
+        assert_eq!((points.len(), points[0].len()), (2, 2));
+        let (a, b) = (
+            SurfaceEval::new(s).unwrap(),
+            SurfaceEval::new(&form).unwrap(),
+        );
+        let corners = [
+            [dom[0][0], dom[1][0]],
+            [dom[0][0], dom[1][1]],
+            [dom[0][1], dom[1][0]],
+            [dom[0][1], dom[1][1]],
+        ];
+        for uv in grid(dom, 12).into_iter().chain(corners) {
+            let (p, pu, pv) = a.derivs(uv[0], uv[1]).unwrap();
+            let (q, qu, qv) = b.derivs(uv[0], uv[1]).unwrap();
+            assert!(close(p, q, 1e-12), "{s:?} at {uv:?}: {p:?} vs {q:?}");
+            assert!(
+                close(pu, qu, 1e-12) && close(pv, qv, 1e-12),
+                "{s:?} at {uv:?}: partials"
+            );
+        }
+    }
+    let cylinder = Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    };
+    assert!(form::plane(&cylinder, dom).is_none());
+    for bad in [
+        [[1.0, 1.0], [0.0, 1.0]],
+        [[2.0, 1.0], [0.0, 1.0]],
+        [[0.0, 1.0], [0.0, f64::INFINITY]],
+        [[f64::NAN, 1.0], [0.0, 1.0]],
+    ] {
+        assert!(form::plane(&planes[0], bad).is_none(), "{bad:?}");
+    }
+}
+
+/// The box a face's trims reach ([`form::reach`]) is its own box grown to the dehomogenised
+/// control points: over the box [0, 1] × [0, 2], a polynomial point (1.5, 0.5) takes u to 1.5,
+/// the rational [−1, 3, 2] is (−0.5, 1.5) and takes u down to −0.5, and [1, 5, 2] is (0.5, 2.5)
+/// and takes v up to 2.5 (all exact in binary), so the box is [−0.5, 1.5] × [0, 2.5]. Points
+/// inside leave the box as it is. A weight of zero, a negative or non-finite one, a coordinate
+/// that is not finite and a point whose division overflows give none.
+#[test]
+fn a_face_s_reach_is_its_box_grown_to_its_pcurves_control_points() {
+    let dom = [[0.0, 1.0], [0.0, 2.0]];
+    assert_eq!(
+        form::reach(dom, [[1.5, 0.5, 1.0], [-1.0, 3.0, 2.0], [1.0, 5.0, 2.0]]),
+        Some([[-0.5, 1.5], [0.0, 2.5]])
+    );
+    assert_eq!(
+        form::reach(dom, [[0.5, 1.0, 1.0], [1.0, 2.0, 2.0]]),
+        Some(dom)
+    );
+    assert_eq!(form::reach(dom, []), Some(dom));
+    for bad in [
+        [0.5, 0.5, 0.0],
+        [0.5, 0.5, -1.0],
+        [0.5, 0.5, f64::NAN],
+        [f64::INFINITY, 0.5, 1.0],
+        [0.5, f64::NAN, 1.0],
+        [1e300, 0.0, 1e-10],
+    ] {
+        assert_eq!(form::reach(dom, [bad]), None, "{bad:?}");
+    }
+}
+
 /// Each analytic kind, in closed form and as its exact NURBS form on NLib, lies on its exact
 /// surface with its exact normal and principal curvatures, to rounding. (Bench, 160 × 160
 /// samples: point ≤ 1.1e-15, normal ≤ 2.7e-15 rad, curvature ≤ 1.9e-14 per size for every
@@ -1306,6 +1504,16 @@ fn curve_derivatives_are_exact_to_the_fourth() {
         );
         assert!(close(d[2], second, 1e-14), "{d:?}");
     }
+    // So its curvature vector there, the part of r'' across (1, 1, 0) over |r'|² = 2, is
+    // (−1/2, 1/2, 0) arriving and (1, −1, 0) leaving.
+    for (below, bend) in [
+        (true, Vec3::new(-0.5, 0.5, 0.)),
+        (false, Vec3::new(1., -1., 0.)),
+    ] {
+        let j = kinked.jet_from(1.0, below).unwrap();
+        assert!(close(j.curvature, bend, 1e-14), "below {below}: {j:?}");
+    }
+    assert_eq!(kinked.jet(1.0), kinked.jet_from(1.0, false));
     // The planes y = 0 and z = 0 meet on the X axis, traced from a straight leader over [0, 1]:
     // at t = 2 the point (2, 0, 0) is the traced point's, which needs no tangent of the leader.
     let plane = |u: [f64; 3], v: [f64; 3]| {
@@ -2792,6 +3000,128 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
         assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
+}
+
+/// Where a face's boundary runs along a knot, the partials are those of the span on the face's
+/// side. The bilinear sheet `(x(u), 0, v)`, `x` through -1, 0 and 2 at `u` = -1, 0 and 1, has
+/// `S_u = (1, 0, 0)` below the knot `u = 0` and `(2, 0, 0)` above it. Its natural normal is
+/// `x × z = -y`, so a boundary running up (+z) has the face on its left at lower `x`. The strip
+/// over the triangle (0, 0), (4, 0), (0, 3), closed in `u` over [0, 3], leaves its first corner
+/// along (4, 0) and comes back to it along (0, -3), so its ends are such a knot.
+#[test]
+fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
+    let sheet = |u_knots: Vec<f64>, row: &[[f64; 2]]| {
+        SurfaceEval::new(&Surface::Spline {
+            u_knots,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: row
+                .iter()
+                .map(|&[x, y]| vec![[x, y, 0.0], [x, y, 1.0]])
+                .collect(),
+        })
+        .unwrap()
+    };
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    // `S_u` on the kept side, the same whichever way the line across the boundary is walked.
+    let su = |s: &SurfaceEval, u: f64, run: Vec3| {
+        let (_, across, _) = s.derivs(u, 0.5).unwrap();
+        let [there, back] =
+            [across, -across].map(|w| s.partials_kept([u, 0.5], run, w).map(|d| d[1][0]));
+        assert_eq!(there, back, "{u}");
+        there
+    };
+    let open = sheet(
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        &[[-1.0, 0.0], [0.0, 0.0], [2.0, 0.0]],
+    );
+    // A parameter a rounding off the knot, on either side of it, is at the knot.
+    for u in [-1e-13, 0.0, 1e-13] {
+        assert_eq!(su(&open, u, up), Some(Vec3::new(1.0, 0.0, 0.0)), "{u}");
+        assert_eq!(su(&open, u, -up), Some(Vec3::new(2.0, 0.0, 0.0)), "{u}");
+    }
+    // Inside a span and at an open end there is no knot to choose a side of.
+    for u in [-1.0, -0.5, 0.5, 1.0] {
+        assert_eq!(su(&open, u, up), None, "{u}");
+    }
+    // The same sheet with its `u` starting at 2^20 reads the same: a boundary 5e-4 past the knot is
+    // inside the span, and one a few units in the last place (2^-32) off it is at the knot.
+    let start = f64::from(1 << 20);
+    let far = sheet(
+        [-1.0, -1.0, 0.0, 1.0, 1.0].map(|u| start + u).to_vec(),
+        &[[-1.0, 0.0], [0.0, 0.0], [2.0, 0.0]],
+    );
+    for (s, start) in [(&open, 0.0), (&far, start)] {
+        for u in [-5e-4, 5e-4] {
+            assert_eq!(su(s, start + u, up), None, "{start} + {u}");
+        }
+        let near = 1.0 / f64::from(1_u32 << 31);
+        for u in [-near, 0.0, near] {
+            let at = if start == 0.0 { u * 1e-4 } else { start + u };
+            for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+                let d = su(s, at, run).unwrap();
+                assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{at}: {d:?}");
+            }
+        }
+    }
+    // Of two knots within rounding of each other, neither side reads the sliver between them,
+    // where `x` runs 5 a unit: 1 a unit below both and (2 - 5e-10) / (1 - 1e-10) above.
+    let sliver = sheet(
+        vec![-1.0, -1.0, 0.0, 1e-10, 1.0, 1.0],
+        &[[-1.0, 0.0], [0.0, 0.0], [5e-10, 0.0], [2.0, 0.0]],
+    );
+    for u in [0.0, 5e-11, 1e-10] {
+        for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+            let d = su(&sliver, u, run).unwrap();
+            assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{u}: {d:?}");
+        }
+    }
+    // A boundary that crosses the knot has the face on both sides of it.
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    for run in [x, x + up] {
+        assert!(open.partials_kept([0.0, 0.5], run, up).is_none());
+    }
+
+    let closed = sheet(
+        vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+        &[[0.0, 0.0], [4.0, 0.0], [0.0, 3.0], [0.0, 0.0]],
+    );
+    let (first, last) = (Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, -3.0, 0.0));
+    // The seam from its first side, where the normal is -y, and from its last, where it is -x:
+    // running up, the face is on the last span's side of both.
+    for u in [0.0, 3.0] {
+        assert_eq!(su(&closed, u, up), Some(last), "{u}");
+        assert_eq!(su(&closed, u, -up), Some(first), "{u}");
+    }
+}
+
+/// A second knot that crosses the boundary is read alike from both sides of it. The sheet
+/// `(x(u) + v, f(v), v)`, `x` through -1, 0 and 2 at `u` = -1, 0 and 1 and `f` 0 below `v = 0` and
+/// `v^2` above it, has skew parameter lines: into the face at lower `u`, `v` grows, and into the
+/// one at higher `u` it falls. `S_u` is that of each face's own side; `S_vv` jumps from 0 to
+/// `(0, 2, 0)` along `v = 0`, inside both faces, and is the plain reading's for both.
+#[test]
+fn partials_kept_read_a_knot_across_the_boundary_alike_from_both_sides() {
+    let sheet = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .iter()
+            .map(|x| {
+                [(-1.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (1.0, 1.0)]
+                    .map(|(v, f)| [x + v, f, v])
+                    .to_vec()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (run, along) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(1.0, 0.0, -1.0));
+    let plain = sheet.partials(0.0, 0.0).unwrap()[0][2];
+    assert_eq!(plain, Vec3::new(0.0, 2.0, 0.0));
+    for (run, speed) in [(run, 1.0), (-run, 2.0)] {
+        let d = sheet.partials_kept([0.0, 0.0], run, along).unwrap();
+        assert_eq!(d[1][0], Vec3::new(speed, 0.0, 0.0), "{run:?}");
+        assert_eq!(d[0][2], plain, "{run:?}");
+    }
 }
 
 /// Spline knots retain their own domain when a trim window is unwrapped by a period.

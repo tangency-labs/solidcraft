@@ -164,6 +164,32 @@ fn a_rule_pack_imports_into_the_personal_rules_and_they_export_as_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Importing a pack whose value adds a number without a unit names it, and so does exporting a
+/// personal rule that has one from an earlier version (#39398).
+#[test]
+fn a_pack_with_an_added_number_without_a_unit_is_named_at_import_and_export() {
+    let dir = folder("unit");
+    let (pack, out) = (dir.join("shop.csv"), dir.join("mine.csv"));
+    std::fs::write(&pack, "name,thickness,k_factor,bend_radius\nOld,0.06 in,0.44,Thickness + 0.02\nNew,0.06 in,0.44,Thickness + 0.02 in\n").unwrap();
+    let mut h = manager();
+    let (chosen, saved) = (pack.to_string_lossy().into_owned(), out.to_string_lossy().into_owned());
+    h.app.services.pick_file = Some(Box::new(move |_, _| {
+        let result = Some(chosen.clone());
+        Box::pin(async move { result })
+    }));
+    h.app.services.pick_save = Some(Box::new(move |_, _| {
+        let result = Some(saved.clone());
+        Box::pin(async move { result })
+    }));
+    for step in ["import", "export"] {
+        h.step(&json!({"click":{"handle":format!("dialog:sheet.library:{step}")}})).unwrap();
+        h.frames(4);
+        assert!(status(&h).contains("Old (bend_radius)") && !status(&h).contains("New"), "{step}: {}", status(&h));
+    }
+    assert_eq!(h.app.preferences.personal_sheet_rules.sheet_rules().0.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A library pick gives a thickness and a K-factor, and a 90° bend deduction is a chart's value
 /// for one thickness: a manager showing Bend Deduction goes back to K Factor on a pick, and OK
 /// makes a rule that unfolds from the pick's K-factor (#6794).

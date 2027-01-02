@@ -1,0 +1,1 @@
+offset: the fit of an offset face that a step at a knot would keep above its tolerance, or that would by estimate need more than half a million patches for the jumps at its knots alone, reads the end of each patch on its own side of a knot and joins the sides midway, so such a wall can have another net

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/draft-leaning-side-refused-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated 20 mm cube with one side drafted twice, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

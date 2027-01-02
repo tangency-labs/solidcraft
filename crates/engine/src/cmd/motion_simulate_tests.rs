@@ -123,7 +123,7 @@ fn ball_reporting_refuses_degrees_that_would_overflow() {
     // Inject that internal branch directly; public joint commands already bound their values.
     map.initial_values.insert(joint, vec![f64::MAX / 4.0, 0.0, 0.0]);
     let mut near = std::collections::BTreeMap::new();
-    let error = super::sample(&map, first, first, &mut near).unwrap_err().to_string();
+    let error = super::sample(&map, first, first, &[], &mut near).unwrap_err().to_string();
     assert!(error.contains("invalid values") && error.contains(&joint.to_string()), "{error}");
     assert!(near.is_empty(), "a rejected sample must not update the Ball branch");
 }
@@ -280,6 +280,34 @@ fn a_free_block_falls_freely() {
     // Gravity can be given, here along +X at 1000 mm/s².
     let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "output_interval": 0.5, "gravity": [1000, 0, 0]}));
     assert!((num(&r["samples"][2]["groups"][0]["origin"][0]) - 500.0).abs() < 1e-6, "{}", r["samples"][2]);
+}
+
+#[test]
+fn closure_between_output_samples_is_checked_for_both_motion_commands() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a":"Left hinge","b":"Right hinge","ra":20,"rb":10}));
+    // The shafts agree at both reported instants, but the follower makes a
+    // quarter turn and comes back while the driver is held still.
+    let mut sim = json!({"duration":1.0, "output_interval":1.0, "step":0.01, "gravity":[0,0,0], "drives":[
+        {"joint":"Left hinge","profile":{"type":"constant","value":0}},
+        {"joint":"Right hinge","profile":{"type":"table","points":[[0,0],[0.5,90],[1,0]]}}
+    ]});
+    let loads = |params: &Value| json!({"occurrence":"Left", "simulation":params});
+    for (cmd, params) in [("motion.simulate", sim.clone()), ("motion.load_case", loads(&sim))] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("came apart") && error.contains("Right hinge") && error.contains("require_closure: false"), "{cmd}: {error}");
+    }
+    sim["require_closure"] = json!(false);
+    let diagnostic = run(&mut s, "motion.simulate", sim.clone());
+    assert_eq!(diagnostic["samples"].as_array().unwrap().len(), 2);
+    assert!(diagnostic["max_constraint_error"].as_f64().unwrap() < 1e-6);
+    assert!(diagnostic["warnings"].to_string().contains("came apart"));
+    let part = run(&mut s, "motion.load_case", loads(&sim));
+    assert_eq!(part["balance"]["complete"], false);
+    assert!(part["warnings"].to_string().contains("came apart"));
 }
 
 #[test]
@@ -623,6 +651,22 @@ fn a_table_drive_holds_its_points() {
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         assert!((joint_value(smp, 0) - 40.0 * t.min(0.5)).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+}
+
+#[test]
+fn a_driven_angle_counts_from_the_first_key_even_if_it_starts_on_another_turn() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let params = json!({"duration":1.0, "output_interval":0.1, "step":0.001, "gravity":[0,0,0],
+        "drives":[{"joint":"Arm hinge","profile":{"type":"table","points":[[0,450],[1,810]]}}]});
+    let run = run(&mut s, "motion.simulate", params);
+    let samples = run["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 11);
+    for sample in samples {
+        let t = num(&sample["time"]);
+        assert!((joint_value(sample, 0) - (450.0 + 360.0 * t)).abs() < 1e-6, "{sample}");
+        assert!((num(&sample["drives"][0]["velocity"]) - 360.0).abs() < 1e-6, "{sample}");
     }
 }
 

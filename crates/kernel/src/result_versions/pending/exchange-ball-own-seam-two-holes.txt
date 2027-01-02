@@ -1,1 +1,0 @@
-exchange: a STEP ball with two holes, one touching the sphere's seam and one across it, comes in whole, where it could come in as the walls of its holes alone (#39255)

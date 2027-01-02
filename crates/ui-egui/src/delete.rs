@@ -16,18 +16,33 @@ const MAX_LISTED: usize = 20;
 /// A delete waiting for confirmation: its parameters and the dry run's report.
 #[derive(Clone, Debug)]
 pub struct Pending {
+    /// The design asked about ([`solidcraft_engine::Session::uid`]). Its ids name other things in
+    /// another one, so the card waits, hidden, until this design is shown again.
+    pub session: u64,
     pub params: Value,
     pub report: Value,
     /// What the dry run computed ahead, for the delete to find (#9917).
     pub kept: Option<Arc<KeptResults>>,
 }
 
-/// What Delete acts on now: the selection (bodies not locked), plus the components picked in
+/// What Delete acts on now: the selection (bodies locked on no placement), plus the components picked in
 /// the browser (their occurrences).
 pub fn selection_params(app: &SolveApp) -> Value {
     use solidcraft_engine::Sel;
     let mut items: Vec<Sel> = Vec::new();
-    for s in app.session.selection.iter().filter(|s| !matches!(s, Sel::Body { name } if app.session.visibility.locked_bodies.contains(name))) {
+    let locked = app.session.locked_on_any_placement(app.session.selection.iter().filter_map(|s| match s {
+        Sel::Body { name } | Sel::Face { body: name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    let stays = |s: &&Sel| match s {
+        Sel::Body { name } => locked.contains(name),
+        // A face of a mesh stands for the whole mesh.
+        Sel::Face { body, .. } => {
+            locked.contains(body) && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh())
+        }
+        _ => false,
+    };
+    for s in app.session.selection.iter().filter(|s| !stays(s)) {
         // A MidPoint glyph shared by lines whose midpoints meet removes every constraint it
         // shows, and the point they shared when nothing else holds it.
         let group = match s {
@@ -91,6 +106,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::browser::delete_selected_weld(app) {
         return;
     }
+    // A section picked by its row in the Analysis folder goes as its menu's Delete takes it.
+    if crate::section_look_at::delete_picked(app) {
+        return;
+    }
     if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
@@ -121,6 +140,7 @@ pub fn nothing_to_delete(app: &SolveApp) -> bool {
         && app.viewport.notes.selected.is_none()
         && crate::drawing_sheet_page::auto_marks::picked(app).is_none()
         && crate::browser::weld_to_delete(app).is_none()
+        && !crate::section_look_at::deletable(app)
 }
 
 /// The joint the open Edit Joint dialog edits.
@@ -176,6 +196,11 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck::Selection(params));
 }
 
+/// The names a delete's report lists under `key`.
+pub(crate) fn names(report: &Value, key: &str) -> Vec<String> {
+    report[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
 /// [`request`] once its dry run's report is in.
 pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, String>, kept: Option<Arc<KeptResults>>) {
     let report = match report {
@@ -192,8 +217,8 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
-    if extra || fails || shared {
-        app.menu.confirm = Some(Pending { params, report, kept });
+    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() {
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
     } else {
         run(app, &params, kept);
     }
@@ -210,9 +235,15 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             // What was skipped, and what a Delete Face took beyond the faces picked.
             let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
             let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
-            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            let mut lines: Vec<String> = skipped.into_iter().chain(grown).collect();
             if !lines.is_empty() {
+                // Beside a released sketch pattern, which offers Undo (#39672).
+                let released = r["released_patterns"].as_array().is_some_and(|patterns| !patterns.is_empty());
+                if released {
+                    lines.insert(0, tr!("sketch.delete_pattern_released").into());
+                }
                 app.set_status(lines.join(" "), false);
+                app.status_undo = released;
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
@@ -228,7 +259,7 @@ pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
 
 /// Answer the confirmation (also `ui.confirm`): delete, or keep everything.
 pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
-    let Some(p) = app.menu.confirm.take() else { return false };
+    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return false };
     if accept {
         run(app, &p.params, p.kept);
     }
@@ -237,10 +268,8 @@ pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
 
 /// The confirmation card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(p) = app.menu.confirm.clone() else { return };
-    let list = |k: &str| -> Vec<String> {
-        p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
-    };
+    let Some(p) = app.menu.confirm.clone().filter(|p| p.session == app.session.uid) else { return };
+    let list = |k: &str| names(&p.report, k);
     let (mut deleted, fails) = (list("deleted"), list("would_fail"));
     // A drawing's views are listed by the names the browser gives them: those that go beyond the
     // ones selected, as the report's ids say.
@@ -291,6 +320,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let more = (names.len() - MAX_LISTED).to_string();
                     ui_kit::text(ui, &tr!("delete.and_more", count = &more), ui_kit::Text::Report(&format!("{key}:more"), error));
                 }
+            }
+            let canvases = list("lost_canvases");
+            if !canvases.is_empty() {
+                let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
+                ui_kit::text(ui, &lost, ui_kit::Text::Report("lost_canvases", true));
             }
         });
     match action {

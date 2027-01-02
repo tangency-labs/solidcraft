@@ -761,13 +761,48 @@ fn explicit_host_centring_preserves_zoom_and_only_falls_back_to_the_selected_foc
     }
 }
 
+/// A short arc about the focus, 100 away: both are in view where the zoom has room for them, and
+/// closer up, where it hasn't, the arc is.
+#[test]
+fn explicit_host_centring_keeps_the_focus_of_an_arc_in_view_where_both_fit() {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, crate::toolbar::APP_BAR_HEIGHT), pos2(1000.0, 700.0));
+    let obstacles = [Rect::from_min_size(pos2(0.0, viewport.top()), vec2(260.0, 220.0)), Rect::from_min_size(pos2(450.0, 300.0), vec2(180.0, 160.0))];
+    let usable = resolve_usable_region(logical_rect(viewport), &obstacles.map(logical_rect)).unwrap();
+    let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, bar_rect(viewport), true);
+    let safe = layout.usable.as_ref().unwrap();
+    let focus = Vec3::new(0.0, 0.0, 10.0);
+    let arc = Aabb3 { min: Vec3::new(99.0, -5.0, 10.0), max: Vec3::new(100.0, 5.0, 10.0) };
+    for fov in [0.0, 0.6] {
+        // The view is over 300 high at the first distance, and less than 75 wide at the second.
+        for (distance, both) in [(500.0, true), (60.0, false)] {
+            let mut camera = Camera::default();
+            camera.set_view(StandardView::Top);
+            (camera.target, camera.distance, camera.fov) = (focus, distance, fov);
+            let centred = centre_host_camera(camera, Some(&arc), &layout, &usable, fov).unwrap();
+            assert_eq!(centred.distance.to_bits(), camera.distance.to_bits());
+            let project = |point| {
+                let (x, y, _) = centred.to_screen(point, f64::from(viewport.width()), f64::from(viewport.height()), 2000.0).unwrap();
+                pos2(viewport.left() + x as f32, viewport.top() + y as f32)
+            };
+            let mut footprint = Rect::NOTHING;
+            for point in [arc.min, arc.max] {
+                footprint.extend_with(project(point));
+            }
+            assert!(safe.contains_rect(logical_rect(footprint)), "{fov} {distance}: {footprint:?}");
+            let shown = safe.free.iter().any(|piece| egui_rect(*piece).contains(project(focus)));
+            assert_eq!(shown, both, "{fov} {distance}");
+        }
+    }
+}
+
 #[test]
 fn host_normal_to_keeps_distance_and_selection_while_generic_view_follow_remains_exact() {
     for scale in [1.0, 2.0] {
         for perspective in [false, true] {
             let mut h = Harness::new();
             h.app.home.open = false;
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.call("ui.resize", json!({"width":1400,"height":900}));
             h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
             h.settle();
@@ -874,12 +909,12 @@ fn fit_home_animation_and_manual_takeover_use_one_layout_solution() {
         h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":1})).unwrap();
         h.settle();
         for view in ["fit", "home"] {
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.app.animate_view(view);
             h.settle();
             let immediate = h.app.cam;
             h.app.cam.pan(50.0, 10.0, 400.0);
-            h.app.preferences.look_at_anim = true;
+            h.app.preferences.navigation.look_at_anim = true;
             h.app.animate_view(view);
             h.settle();
             assert_eq!(h.app.cam, immediate);
@@ -902,7 +937,7 @@ fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
                 let mut h = Harness::new();
                 h.call("ui.set", json!({"layout":mode}));
                 h.call("ui.prefs", json!({"navigator_style":style}));
-                h.app.preferences.look_at_anim = false;
+                h.app.preferences.navigation.look_at_anim = false;
                 h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
                 h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":1})).unwrap();
                 h.call("ui.prefs", json!({"ui_scale":scale}));
@@ -1023,7 +1058,7 @@ fn turn_around_clicks_compose_with_the_animation_target_and_keep_fitting_and_loc
     h.settle();
     assert!(h.app.cam.back().dist(before.back()) < 1e-9);
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
-    h.app.preferences.navigator_fit = true;
+    h.app.preferences.navigation.navigator_fit = true;
     h.app.run("view.navigate", json!({"camera":before,"action":"turn_around","fit":true})).unwrap();
     assert!(h.app.pending_fit.is_some());
     h.frame();
@@ -1438,7 +1473,7 @@ fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
             ("fusion", PointerButton::Middle, Modifiers::SHIFT),
         ] {
             let mut h = Harness::new();
-            h.app.preferences.nav = preset.into();
+            h.app.preferences.navigation.nav = preset.into();
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
             h.app.run("sketch.finish", json!({})).unwrap();
@@ -1488,7 +1523,7 @@ fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
 /// preview shown, and a point of empty space in the view.
 fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {
     let mut h = Harness::new();
-    h.app.preferences.nav = nav.into();
+    h.app.preferences.navigation.nav = nav.into();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0, 0],"p1":[10, 10]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();

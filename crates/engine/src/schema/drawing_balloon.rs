@@ -94,6 +94,7 @@ pub struct EditParams {
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct BalloonSet {
+    /// The balloon's centre on paper, in millimetres from the view's centre, as add takes it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "[f64; 2]")]
     pub at: Option<[f64; 2]>,

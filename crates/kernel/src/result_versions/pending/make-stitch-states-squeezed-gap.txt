@@ -1,0 +1,1 @@
+make: a stitch that squeezes out a tiny edge gives the vertex that stays a tolerance that covers it, so two trimmed sheets build where they were refused (#37170)

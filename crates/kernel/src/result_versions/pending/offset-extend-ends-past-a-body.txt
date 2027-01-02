@@ -1,0 +1,1 @@
+offset: Surface Extend up to a whole body names an end that stays open past the body, where it said nothing, and goes to the surface of a sheet it passes beside, where it was refused (#31077)

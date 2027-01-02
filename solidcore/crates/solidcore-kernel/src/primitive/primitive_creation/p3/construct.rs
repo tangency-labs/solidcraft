@@ -46,7 +46,9 @@
 //! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
-//! joining. Parallel sections with coherent winding retain their correspondence.
+//! joining. Seam comparisons carry one section onto the next by the same least rotation
+//! as closed-section matching, about their centroids. Parallel sections retain their
+//! comparison in space; matched sections retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
 //! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
@@ -92,10 +94,18 @@ use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::skin_closed::{skinned_surface_closed, CLOSED_SKIN_FEWEST_SECTIONS};
+use crate::sweep::ring_walls::{ring_walls, RingWalls};
+use crate::sweep::skin_closed::{
+    skinned_surface_closed, skinned_surface_closed_again, CLOSED_SKIN_FEWEST_SECTIONS,
+};
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SectionMatch, SkinEnd,
+    SkinStarts,
+};
+use crate::sweep::skin_through_stack::{
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls,
+    LoftWallsFound, MappedSkin, Stack, WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -264,6 +274,74 @@ fn faces_back(before: f64, after: f64, within: f64) -> bool {
     (before < -within && after > within) || (before > within && after < -within)
 }
 
+/// How near a section's plane the end of a closed skin's `step` counts as in it (not upstream):
+/// the B-rep's `tolerance`, or [`EFF_ZERO_DEG`] over the step's length.
+fn facing_within(tolerance: f64, step: Vec3) -> f64 {
+    tolerance.max(step.length() * EFF_ZERO_DEG.to_radians())
+}
+
+/// The normal of section `face`'s surface at the middle of its box.
+fn section_normal(a: &impl PrimitiveAccess, brep: BrepId, face: FaceRef) -> Result<Vec3> {
+    let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
+    section_surface(a, face)?.evaluate_normal(
+        a.kernel(brep)?,
+        domain.evaluate(0.5, 0.5),
+        Side::Left,
+        Side::Left,
+    )
+}
+
+/// The section of a closed skin its sections are wound and started from, each by the one before
+/// it (not upstream, #34056): the one after the last step that lies in the plane of a section it
+/// joins ([`facing_within`]). Such a step (across a half ring, whose two ends share a plane) says
+/// nothing of which way a section faces. Followed last, as the step that closes the chain, it is
+/// not asked, and the loft is the same whichever section is given first. 0, the first given,
+/// where every step tells, where the closing step already is such a one, and for sections not
+/// all planar.
+fn closed_chain_start(
+    a: &mut impl PrimitiveAccess,
+    brep: BrepId,
+    faces: &[FaceRef],
+) -> Result<usize> {
+    let mut planes = Vec::new();
+    for &face in faces {
+        let surface = section_surface(a, face)?;
+        if !matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::Plane(_)
+        ) {
+            return Ok(0);
+        }
+        let normal = section_normal(a, brep, face)?;
+        planes.push((integrated_centroid(a, face)?, normal));
+    }
+    let tolerance = a.brep(brep)?.tolerance();
+    let silent = |from: &(Point3, Vec3), to: &(Point3, Vec3)| {
+        let step = to.0 - from.0;
+        let within = facing_within(tolerance, step);
+        from.1.dot(step).abs() <= within || to.1.dot(step).abs() <= within
+    };
+    if let (Some(first), Some(last)) = (planes.first(), planes.last()) {
+        if silent(last, first) {
+            return Ok(0);
+        }
+    }
+    let mut start = 0;
+    for (i, (from, to)) in planes.iter().zip(planes.iter().skip(1)).enumerate() {
+        if silent(from, to) {
+            start = i + 1;
+        }
+    }
+    Ok(start)
+}
+
+/// `items` with the first `by` of them moved to the end, in order.
+fn moved_round<T>(items: Vec<T>, by: usize) -> Vec<T> {
+    let mut rest = items.into_iter();
+    let head: Vec<T> = rest.by_ref().take(by).collect();
+    rest.chain(head).collect()
+}
+
 /// The centre of a loop that is one full circle (one segment, a circle of a whole turn); `None`
 /// for any other loop.
 fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
@@ -323,13 +401,28 @@ fn circle_turned_to(
 
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
+///
+/// The section starts where it lies nearest `previous`: as the two lie in space or, with `planes`
+/// (each one's middle and normal), as they lie with `previous` laid over it. In space the inner side
+/// of a section is nearer to every point of one turned from it than that point's own counterpart
+/// is, so a section whose outer side has as much of the loop's range as its inner side (a half
+/// disc on a block, a third of a turn on) could be started half a loop away.
 fn align_section_loop(
     k: &crate::kernel::Kernel,
     composite: &mut CompositeCurve,
     edges: &mut Vec<crate::topology::EdgeId>,
     previous: &BSplineCurve,
     reverse: bool,
+    planes: Option<[(Point3, Vec3); 2]>,
 ) -> Result<()> {
+    // Only the comparison moves: the section curves and their provenance stay in space.
+    let comparison = if let Some([(before, from), (after, to)]) = planes {
+        let [_, x, y] = from.make_unit_ortho_vectors(None)?;
+        let u = crate::geom::plane_height::carry_section_axis(x, from, to);
+        Some((before, after, x, y, u, to.cross(u)))
+    } else {
+        None
+    };
     // A closed B-spline can hold an entire loop in one edge. Its knot parameters
     // are seam candidates too; every piece retains that edge's source.
     if composite.num_segments() == 1 {
@@ -417,6 +510,12 @@ fn align_section_loop(
             for t in [start, (start + end) * 0.5] {
                 let fraction = (t - domain.min()) / range;
                 let p = previous.evaluate_point(previous_domain.evaluate(fraction))?;
+                let p = if let Some((before, after, x, y, u, v)) = comparison {
+                    let d = p - before;
+                    after + u * d.dot(x) + v * d.dot(y)
+                } else {
+                    p
+                };
                 score += (joined.evaluate_point(t)? - p).length();
             }
         }
@@ -818,6 +917,123 @@ impl SectionPlanes {
     }
 }
 
+/// What [`through_stack`] and [`round_ring`] find of the skins they are given.
+enum ThroughStack {
+    /// None is shown wrong, or, for an open skin, the sections are no stack of planes in order.
+    AsTheyAre,
+    /// They are kept, though one could not be looked at closely enough ([`LoftWallsFound`]).
+    Unsure(LoftWallsFound),
+    /// One is, and these are the skins to take for them.
+    Again(Vec<MappedSkin>),
+    /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
+    AllWrong,
+}
+
+/// The skins through sections on parallel planes in order, made so that they neither fold back
+/// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+fn through_stack(
+    a: &impl PrimitiveAccess,
+    k: &crate::kernel::Kernel,
+    faces: &[FaceRef],
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    let Some(planes) = SectionPlanes::of(a, faces)? else {
+        return Ok(ThroughStack::AsTheyAre);
+    };
+    let stack = Stack {
+        origin: planes.origin,
+        unit: planes.unit,
+        last: planes.last,
+        heights: planes.params(),
+    };
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if stack_skin_is_wrong(k, s, &stack)? {
+                return Ok(true);
+            }
+        }
+        stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
+        if !wrong(&again)? {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
+/// [`through_stack`] for a closed skin (#34056), whose sections need be no stack: where the skin
+/// as it is is shown to run through itself ([`ring_walls`]) it is made again
+/// ([`skinned_surface_closed_again`]), leaning at the sections as their neighbours have it or, where
+/// that is wrong too, square there: as [`through_stack`] chooses. Whether a wall runs through itself
+/// depends on all of it at once, so each is measured, whole, before one is taken. What cannot be made
+/// one way cannot be made the other (the lean plays no part in it), and is not tried again.
+fn round_ring(
+    k: &crate::kernel::Kernel,
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    tolerance: f64,
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    // (one skin: sections with holes are refused)
+    let found = |skins: &[MappedSkin]| -> Result<RingWalls> {
+        for (s, _) in skins {
+            let found = ring_walls(k, s, tolerance)?;
+            if found != RingWalls::NotWrong {
+                return Ok(found);
+            }
+        }
+        Ok(RingWalls::NotWrong)
+    };
+    match found(surfaces)? {
+        RingWalls::Wrong => {}
+        RingWalls::NotWrong => return Ok(ThroughStack::AsTheyAre),
+        RingWalls::Unconfirmed => return Ok(ThroughStack::Unsure(LoftWallsFound::Unconfirmed)),
+        RingWalls::Unchecked => return Ok(ThroughStack::Unsure(LoftWallsFound::Unchecked)),
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let made = layer_curves
+            .iter()
+            .map(|curves| skinned_surface_closed_again(curves, ease, want_maps))
+            .collect::<Result<Vec<_>>>();
+        let again = match made {
+            // (two neighbouring sections about one middle)
+            Err(SolidError::InvalidInput { .. }) => return Ok(ThroughStack::AllWrong),
+            made => made?,
+        };
+        if found(&again)? == RingWalls::NotWrong {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
+/// What an error of [`through_stack`] or [`round_ring`] does to the loft. A closed one's is passed
+/// on: its skin may be known to run through itself by then. An open one's skins are kept as they
+/// are, as they were before anything looked at them, unless the error is never to be dropped.
+fn walls_failed(e: SolidError, closed: bool) -> Result<()> {
+    if closed || e.is_unported_or_cancelled() {
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -826,6 +1042,55 @@ fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
         below.lo.max(above.lo).max(0.0),
         below.hi.max(above.hi).max(0.0),
     )
+}
+
+/// A linear function's B-spline coefficients are its values at the Greville
+/// abscissae. Compare every coefficient, not samples of the skin: by partition
+/// of unity the largest discrepancy bounds the change everywhere. Keep the
+/// section basis untouched, including the knot maps used for face tracing.
+fn reduce_affine_skin(surface: &mut BSplineSurface) -> Result<()> {
+    use crate::nurbs::math::gamma;
+    use crate::nurbs::srf_basic;
+
+    let Some(net) = surface.gw_nurb() else {
+        return Ok(());
+    };
+    // A single Bezier span has no breaks to remove. Keep its degree so
+    // adjacent panels retain matching bases for shared-edge edits.
+    if net.n() <= net.p() || net.is_rational() || net.p() == 0 {
+        return Ok(());
+    }
+    let (Some(first), Some(last)) = (net.rows().next(), net.rows().last()) else {
+        return Ok(());
+    };
+    // Free skins are clamped on [0,1]. Limit the reduction to roundoff
+    // relative to the local run, never the distance to the world origin.
+    let knots = net.u_knots();
+    if !knots.iter().take(net.p() + 1).all(|&u| u == 0.0)
+        || !knots.iter().rev().take(net.p() + 1).all(|&u| u == 1.0)
+    {
+        return Ok(());
+    }
+    for (i, row) in net.rows().enumerate().skip(1).take(net.n() - 1) {
+        let t = surface.greville_abscissa(SurfParamType::U, i)?;
+        for ((a, b), p) in first.iter().zip(last).zip(row) {
+            let d = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+            let r = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z) - d * t;
+            let limit = gamma(32) * d.length();
+            if !(limit.is_finite() && r.length() <= limit) {
+                return Ok(());
+            }
+        }
+    }
+    let ruled = srf_basic::Surface::new(
+        vec![first.to_vec(), last.to_vec()],
+        1,
+        net.q(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        net.v_knots().to_vec(),
+    )?;
+    *surface = BSplineSurface::from_nurb(ruled, false);
+    Ok(())
 }
 
 fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
@@ -978,6 +1243,7 @@ impl PrimitiveCreation {
             degree,
             [SkinEnd::Free; 2],
             SkinStarts::default(),
+            None,
             new_faces,
             None,
         )
@@ -993,12 +1259,18 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says which sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
-    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
-    /// match's pairing: the match winds by the planes' normals, not by that step.
+    /// cyclic shift nearest with the planes laid over one another (`align_section_loop`). Either
+    /// would undo the caller's chosen correspondence. [`SectionMatch::Turns`] keeps such a
+    /// section alone, and starts the others as if they came unmatched.
+    ///
+    /// With `leave_out_lines` a wall within its distance of one straight line, which has no area,
+    /// is left out, and the walls beside it are made (tangency-labs/solidcraft#32998). Its surface
+    /// goes on the list, after the number of `new_faces` made before it: a cap is bounded by its
+    /// end curve too. Where all walls of a layer lie on lines, none is left out.
     ///
     /// # Errors
     ///
@@ -1017,6 +1289,7 @@ impl PrimitiveCreation {
         degree: usize,
         ends: [SkinEnd; 2],
         starts: SkinStarts,
+        mut leave_out_lines: Option<(f64, &mut Vec<(usize, Surface)>)>,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1056,14 +1329,16 @@ impl PrimitiveCreation {
         // integrated or a polygon's)
         let mut section_radii: Vec<f64> = Vec::new();
         let mut previous_radius = 0.0;
-        for (i, &face) in faces.iter().enumerate() {
-            let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
-            let normal = section_surface(a, face)?.evaluate_normal(
-                a.kernel(brep)?,
-                domain.evaluate(0.5, 0.5),
-                Side::Left,
-                Side::Left,
-            )?;
+        // Not upstream (#34056): a closed skin's sections are followed from the one its facing
+        // is told from, then put back in the order given.
+        let chain_start = if closed {
+            closed_chain_start(a, brep, faces)?
+        } else {
+            0
+        };
+        let chain = moved_round(faces.to_vec(), chain_start);
+        for (i, &face) in chain.iter().enumerate() {
+            let normal = section_normal(a, brep, face)?;
             let planar = matches!(
                 section_surface(a, face)?.kind(),
                 crate::surface::surface::SurfaceKind::Plane(_)
@@ -1090,6 +1365,7 @@ impl PrimitiveCreation {
             section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
+            let mut alignment_planes = None;
             if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
@@ -1101,7 +1377,7 @@ impl PrimitiveCreation {
                 // integrated, as upstream takes them
                 let margin = radius + previous_radius;
                 if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
-                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| faces.get(j)) {
+                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| chain.get(j)) {
                         point = integrated_centroid(a, previous_face)?;
                         if let Some(Some(plane)) =
                             i.checked_sub(1).and_then(|j| section_planes.get_mut(j))
@@ -1125,12 +1401,24 @@ impl PrimitiveCreation {
                     before = previous_normal.dot(direction);
                     after = normal.dot(direction);
                 }
-                reverse = faces_back(before, after, 0.0);
-                // Preserve the caller's correspondence byte for byte on ordinary
-                // parallel sections. Turns need a new seam as well as winding.
-                align = reverse || !previous_normal.is_parallel_to(normal, EFF_ZERO_DEG);
+                // (a closed skin's steps are all judged as the one that closes it)
+                let within = if closed {
+                    facing_within(a.brep(brep)?.tolerance(), direction)
+                } else {
+                    0.0
+                };
+                reverse = faces_back(before, after, within);
+                // Parallel sections keep their existing comparison, including a winding
+                // reversal. Turning planes compare with their centroids superposed.
+                let parallel = previous_normal.is_parallel_to(normal, EFF_ZERO_DEG);
+                align = reverse || !parallel;
                 if reverse {
                     section = Some((centroid, -normal));
+                }
+                // (a closed skin's parallel sections, wound alike by now, too: none was saved
+                // with the comparison in space, #34056)
+                if !parallel || closed {
+                    alignment_planes = section.map(|next| [(point, previous_normal), next]);
                 }
             }
             if i == 0 {
@@ -1148,8 +1436,15 @@ impl PrimitiveCreation {
             let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
+                let round =
+                    circle.is_some() || previous_circles.get(j).is_some_and(Option::is_some);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !starts.matched {
+                let kept = match starts.matched {
+                    SectionMatch::Unmatched => false,
+                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !round,
+                    SectionMatch::All => true,
+                };
+                if align && !kept {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1157,10 +1452,11 @@ impl PrimitiveCreation {
                             &mut edges,
                             previous,
                             reverse,
+                            alignment_planes,
                         )?;
                     }
                 } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
-                    starts.matched,
+                    starts.matched == SectionMatch::All,
                     starts.align_circle_seams,
                     circle,
                     previous_circles.get(j),
@@ -1205,8 +1501,8 @@ impl PrimitiveCreation {
         if closed && layer_count > 1 {
             return Err(SolidError::sweep(OP, SweepFailure::LoftClosedHoles));
         }
-        // Not upstream (#34056): the closing step, from the last section back to the first, is
-        // judged as each step was: a section facing back from the one before is turned round,
+        // Not upstream (#34056): the closing step, from the chain's last section back to its first,
+        // is judged as each step was: a section facing back from the one before is turned round,
         // but the first section is paired with the second as given, so a last section that
         // faces back from it would fold the skin where it closes.
         if closed {
@@ -1220,7 +1516,7 @@ impl PrimitiveCreation {
                 let margin = section_radii.first().copied().unwrap_or(0.0)
                     + section_radii.last().copied().unwrap_or(0.0);
                 if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
-                    if let (Some(&first_face), Some(&last_face)) = (faces.first(), faces.last()) {
+                    if let (Some(&first_face), Some(&last_face)) = (chain.first(), chain.last()) {
                         first = integrated_centroid(a, first_face)?;
                         last = integrated_centroid(a, last_face)?;
                         step = first - last;
@@ -1229,14 +1525,17 @@ impl PrimitiveCreation {
                 }
                 // A half ring's last section lies in its first one's plane, facing the other way,
                 // so the closing step lies in both: which side rounding puts it on says nothing.
-                let within = a
-                    .brep(brep)?
-                    .tolerance()
-                    .max(step.length() * EFF_ZERO_DEG.to_radians());
+                let within = facing_within(a.brep(brep)?.tolerance(), step);
                 if faces_back(before, after, within) {
                     return Err(SolidError::sweep(OP, SweepFailure::LoftClosedFacesBack));
                 }
             }
+        }
+        if chain_start > 0 {
+            // (one loop a section: holes were refused above)
+            let back = faces.len().saturating_sub(chain_start);
+            skin_curves = moved_round(skin_curves, back);
+            loop_spans = moved_round(loop_spans, back);
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
@@ -1455,6 +1754,35 @@ impl PrimitiveCreation {
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(SkinPlan::ChordLength) | Err(_) => {}
         }
+        // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
+        // inside out between two sections, is made again as one that cannot, every layer alike
+        // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
+        // the way there is [`walls_failed`]'s.
+        // The caller may ask for the skins as they are, or for the refusal at once. A closed skin is
+        // asked by a rule of its own (#34056): it is cubic whatever the degree, it closes, and its
+        // sections need not be parallel.
+        let walls = a.kernel(brep)?.caches.loft_walls.get();
+        if free_ends && (closed || degree >= 3) && walls != LoftWalls::AsTheyAre {
+            let k = a.kernel(brep)?;
+            let found = if closed {
+                let tolerance = a.brep(brep)?.tolerance();
+                round_ring(k, &surfaces, &layer_curves, tolerance, want_maps, walls)
+            } else {
+                through_stack(&*a, k, faces, &surfaces, &layer_curves, want_maps, walls)
+            };
+            match found {
+                Ok(ThroughStack::Again(again)) => {
+                    surfaces = again;
+                    a.kernel(brep)?.note_loft_walls(LoftWallsFound::MadeAgain);
+                }
+                Ok(ThroughStack::Unsure(found)) => a.kernel(brep)?.note_loft_walls(found),
+                Ok(ThroughStack::AllWrong) => {
+                    return Err(SolidError::invalid_input(OP, WALLS_CROSS));
+                }
+                Err(e) => walls_failed(e, closed)?,
+                Ok(ThroughStack::AsTheyAre) => {}
+            }
+        }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
         if let Some(leaves) = leaves {
@@ -1485,6 +1813,9 @@ impl PrimitiveCreation {
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
         for (surface, _) in &mut surfaces {
+            if free_ends {
+                reduce_affine_skin(surface)?;
+            }
             if let Some(refined) = refined_across_sections(a.kernel(brep)?, surface)? {
                 *surface = refined;
             }
@@ -1513,7 +1844,14 @@ impl PrimitiveCreation {
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
-            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
+            let mut left_out = Vec::new();
+            let reach = leave_out_lines.as_ref().map(|(d, _)| *d);
+            let lines = reach.zip(Some(&mut left_out));
+            a.skin_faces(brep, surface, domain, &vertices, lines, &mut made)?;
+            if let Some((_, all)) = &mut leave_out_lines {
+                let before = new_faces.len();
+                all.extend(left_out.into_iter().map(|(at, wall)| (before + at, wall)));
+            }
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
@@ -2685,6 +3023,117 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::extent1d::Extent1d;
     use crate::kernel::Kernel;
+
+    /// #34056: an error met after a closed skin was shown to run through itself is the loft's
+    /// answer, with its cause: the skin it was to replace is not built. An open loft keeps its
+    /// skins as before (#38194), but for the errors that are never dropped.
+    #[test]
+    fn an_error_making_a_closed_wall_again_is_passed_on() {
+        let cause = SweepFailure::LoftClosedWeights;
+        let e = walls_failed(SolidError::sweep("t", cause), true).unwrap_err();
+        assert_eq!(e.sweep_failure(), Some(&cause));
+        assert!(walls_failed(SolidError::sweep("t", cause), false).is_ok());
+        let unported = SolidError::unported("t", "t");
+        assert!(unported.is_unported_or_cancelled());
+        assert!(walls_failed(unported, false).is_err());
+    }
+
+    #[test]
+    fn affine_sections_need_one_span_but_an_interior_bow_needs_its_rows() {
+        let k = Kernel::default();
+        for (count, taper, bow) in [
+            (4, 0.0, 0.0),
+            (5, 0.0, 0.0),
+            (16, 0.0, 0.0),
+            (50, 0.0, 0.0),
+            (50, 2.0, 0.0),
+            (50, 2.0, 1e-6),
+        ] {
+            let curves: Vec<_> = (0..count)
+                .map(|i| {
+                    let t = f64::from(i) / f64::from(count - 1);
+                    let y = -18.0 + 8.0 * t;
+                    let z = 120.0 * t;
+                    let change = if i == count / 2 { bow } else { 0.0 };
+                    canonical(
+                        2,
+                        &[
+                            Vec3::new(-20.0, y, z),
+                            Vec3::new(0.0, y + 4.0 + taper * t + change, z),
+                            Vec3::new(20.0, y, z),
+                        ],
+                        &[3, 3],
+                        &[0.0, 1.0],
+                        None,
+                    )
+                })
+                .collect();
+            let mut surface = BSplineSurface::create_skinned_surface(
+                &k,
+                &curves,
+                SkinnedSurfaceOptions {
+                    degree: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let before = surface.control_point_net().unwrap();
+            reduce_affine_skin(&mut surface).unwrap();
+            let after = surface.control_point_net().unwrap();
+            if bow == 0.0 && count > 4 {
+                assert_eq!(after.u_count, 2);
+                assert_eq!(after.v_count, 3);
+                assert_eq!(after.points[..3], before.points[..3]);
+                assert_eq!(after.points[3..], before.points[before.points.len() - 3..]);
+            } else {
+                assert_eq!(after.points, before.points);
+            }
+        }
+    }
+
+    #[test]
+    fn a_taper_to_a_rotated_tip_can_be_ruled_but_a_steady_twist_is_not() {
+        use crate::math::det;
+        let k = Kernel::default();
+        let angle = 5.0_f64.to_radians();
+        for twist in [false, true] {
+            let curves: Vec<_> = (0..50)
+                .map(|i| {
+                    let t = f64::from(i) / 49.0;
+                    let (c, s) = if twist {
+                        let scale = 1.4 - t;
+                        (scale * det::cos(angle * t), scale * det::sin(angle * t))
+                    } else {
+                        (
+                            1.4 * (1.0 - t) + 0.4 * t * det::cos(angle),
+                            0.4 * t * det::sin(angle),
+                        )
+                    };
+                    let points = [(-20.0, 0.0), (0.0, 4.0), (20.0, 0.0)].map(|(x, y)| {
+                        Vec3::new(c * x - s * y, -18.0 + 8.0 * t + s * x + c * y, 120.0 * t)
+                    });
+                    canonical(2, &points, &[3, 3], &[0.0, 1.0], None)
+                })
+                .collect();
+            let mut surface = BSplineSurface::create_skinned_surface(
+                &k,
+                &curves,
+                SkinnedSurfaceOptions {
+                    degree: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let original = surface.control_point_net().unwrap();
+            reduce_affine_skin(&mut surface).unwrap();
+            let net = surface.control_point_net().unwrap();
+            if twist {
+                assert_eq!(net.points, original.points);
+            } else {
+                assert_eq!(net.u_count, 2);
+            }
+        }
+    }
 
     fn canonical(
         degree: usize,

@@ -16,8 +16,8 @@
 //!
 //! Sizes with no chamfer on that section (an angle's line that misses the other face, distances
 //! whose feet leave the wedge, a chord longer than the faces allow, offsets whose setbacks on the
-//! straight section fold at the wedge) are not an error: [`Section::NoChamfer`] says so, and
-//! the caller measures the size on the straight section instead.
+//! straight section fold at the wedge) give [`Section::NoChamfer`]. For a fixed angle the
+//! distance that fits is then limited by the same section ([`angle_limit`]).
 //!
 //! A cone's section square to an edge is no circle, and it changes along the edge as the cone
 //! narrows. Beside a flat its two distances are measured on that section itself, at the one
@@ -38,7 +38,15 @@ pub(crate) const STRAIGHT: f64 = 1e-12;
 type V = [f64; 2];
 
 /// Why a setback has no foot: the face's circle is not that far across.
-const LONGER_THAN_ACROSS: &str = "a setback is longer than the face's curve is across";
+const LONGER_THAN_ACROSS: SectionFailure =
+    SectionFailure::MissingFoot("a setback is longer than the face's curve is across");
+
+/// Whether a section lacks a foot or its two feet give no usable offsets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SectionFailure {
+    MissingFoot(&'static str),
+    Offsets(&'static str),
+}
 
 fn invalid(why: &'static str) -> SolidError {
     SolidError::invalid_input(OP, why)
@@ -50,7 +58,7 @@ pub(crate) enum Section {
     /// The offsets `r_1`, `r_2` of the chamfer, the first along support 1.
     Fits([f64; 2]),
     /// No chamfer of these sizes on the section, and why.
-    NoChamfer(&'static str),
+    NoChamfer(SectionFailure),
 }
 
 fn dot(a: V, b: V) -> f64 {
@@ -183,13 +191,15 @@ fn stand_off(
     b: &Support,
     fa: f64,
     fb: f64,
-) -> std::result::Result<[f64; 2], &'static str> {
+) -> std::result::Result<[f64; 2], SectionFailure> {
     let (ma, mb) = (a.inward(fa), b.inward(fb));
     // r_a m_a - r_b m_b = F_b - F_a
     let rhs = sub(b.point(fb), a.point(fa));
     let det = cross(ma, scale(mb, -1.0));
     if !(det.is_finite() && det.abs() > 1e-12) {
-        return Err("the chamfer's normals at its feet are parallel");
+        return Err(SectionFailure::Offsets(
+            "the chamfer's normals at its feet are parallel",
+        ));
     }
     Ok([cross(rhs, scale(mb, -1.0)) / det, cross(ma, rhs) / det])
 }
@@ -208,9 +218,9 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     // towards the other face). A positive offset is taken as before.
     let stands_off = |f: &Support, r: f64| r > 0.0 || (r < 0.0 && 1.0 - f.kappa * r > 0.0);
     if !(ra.is_finite() && rb.is_finite() && stands_off(a, ra) && stands_off(b, rb)) {
-        return Section::NoChamfer(
+        return Section::NoChamfer(SectionFailure::Offsets(
             "the chamfer's distances fold on the faces' curves: its feet leave the wedge",
-        );
+        ));
     }
     // The offsets are held as the setbacks on the straight section that give them
     // (`ChamferDefinition::of_offsets`): `(r_b + r_a cos w) / sin w` and `(r_a + r_b cos w) /
@@ -219,9 +229,9 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
     let (s, c) = sin_cos;
     let held = [(rb + ra * c) / s, (ra + rb * c) / s];
     if !held.iter().all(|d| d.is_finite() && *d > 0.0) {
-        return Section::NoChamfer(
+        return Section::NoChamfer(SectionFailure::Offsets(
             "the chamfer's offsets put a setback on the straight section behind the edge",
-        );
+        ));
     }
     Section::Fits([ra, rb])
 }
@@ -280,18 +290,36 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
         return Err(invalid("the wedge is between 0 and pi"));
     }
     let [a, b] = supports(wedge, kappa);
-    let (fa, fb) = match size {
+    let (fa, fb) = match feet(&a, &b, wedge, size) {
+        Ok(feet) => feet,
+        Err(why) => return Ok(Section::NoChamfer(why)),
+    };
+    if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
+        return Err(invalid("the chamfer's setbacks are positive"));
+    }
+    Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
+}
+
+/// The arc lengths along `a` and `b`, a wedge `wedge` apart, to the feet of a chamfer of `size`,
+/// the first size along `a`; or why there are none.
+fn feet(
+    a: &Support,
+    b: &Support,
+    wedge: f64,
+    size: ChamferSize,
+) -> std::result::Result<(f64, f64), SectionFailure> {
+    Ok(match size {
         ChamferSize::Distances([da, db]) => match (a.arc_at(da), b.arc_at(db)) {
             (Some(fa), Some(fb)) => (fa, fb),
-            _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+            _ => return Err(LONGER_THAN_ACROSS),
         },
         ChamferSize::DistanceAngle { distance, angle } => {
             let Some(fa) = a.arc_at(distance) else {
-                return Ok(Section::NoChamfer(LONGER_THAN_ACROSS));
+                return Err(LONGER_THAN_ACROSS);
             };
             let from = a.point(fa);
-            let Some(db) = ray_meets(&b, from, a.leaving(fa, angle)) else {
-                return Ok(Section::NoChamfer(
+            let Some(db) = ray_meets(b, from, a.leaving(fa, angle)) else {
+                return Err(SectionFailure::MissingFoot(
                     "the chamfer's line does not meet the other face",
                 ));
             };
@@ -308,14 +336,14 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             let mut hi = (c / (2.0 * det::sin(0.5 * wedge))).min(across);
             let mut grown = 0;
             loop {
-                match chord_at(&a, &b, hi) {
+                match chord_at(a, b, hi) {
                     Some(x) if x >= c => break,
                     Some(_) if hi < across && grown < 60 && (2.0 * hi).is_finite() => {
                         hi = (2.0 * hi).min(across);
                         grown += 1;
                     }
                     _ => {
-                        return Ok(Section::NoChamfer(
+                        return Err(SectionFailure::MissingFoot(
                             "the chamfer's chord does not fit the faces",
                         ));
                     }
@@ -325,7 +353,7 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             for _ in 0..200 {
                 let mid = 0.5 * (lo + hi);
                 // up to `hi` every setback has its feet, and the chord grows with it there
-                if chord_at(&a, &b, mid).is_some_and(|x| x < c) {
+                if chord_at(a, b, mid).is_some_and(|x| x < c) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -334,14 +362,234 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
             let d = 0.5 * (lo + hi);
             match (a.arc_at(d), b.arc_at(d)) {
                 (Some(fa), Some(fb)) => (fa, fb),
-                _ => return Ok(Section::NoChamfer(LONGER_THAN_ACROSS)),
+                _ => return Err(LONGER_THAN_ACROSS),
             }
         }
+    })
+}
+
+/// The requested contacts on the crossing opposite the edge's local crossing, in each
+/// support's own frame: along its tangent and towards the other support. The two circle/line
+/// offsets can cross twice. Their normals' determinant has opposite signs at those crossings;
+/// compare it with the determinant at the edge to identify the other one.
+/// Keep the existing initialization on the local crossing, including a chamfer tangent to a
+/// support at its contact: replacing that seed can lose a valid limiting section.
+/// Uses the same chord-to-arc conversion as [`offsets`], including angle and chord sizes.
+/// `None` on the local crossing or where the size has no feet; callers retain these only for
+/// [`Section::Fits`].
+pub(crate) fn contact_coordinates(
+    wedge: f64,
+    kappa: [f64; 2],
+    size: ChamferSize,
+) -> Option<[[f64; 2]; 2]> {
+    let [a, b] = supports(wedge, kappa);
+    let (fa, fb) = feet(&a, &b, wedge, size).ok()?;
+    let other_crossing = cross(a.inward(fa), b.inward(fb)) * cross(a.m, b.m) < 0.0;
+    if !other_crossing {
+        return None;
+    }
+    Some([point_along(a.kappa, fa), point_along(b.kappa, fb)])
+}
+
+/// A chamfer on the section of a convex edge, as the line that cuts it off ([`cut`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cut {
+    /// The chamfer's end on each face, from the edge, along support 1 and square to it towards support 2.
+    pub(crate) feet: [V; 2],
+    /// A point between the chamfer's line and the edge, off both faces, straight across the
+    /// line from its middle.
+    pub(crate) inside: V,
+    /// Whether the chamfer has offsets that hold it ([`Section::Fits`]).
+    pub(crate) held: bool,
+}
+
+impl Cut {
+    /// Whether the chamfer takes off `x`, between the supports [`cut`] was given: past the
+    /// chamfer's line by more than `near`, and on neither support's far side by more than that.
+    pub(crate) fn takes(&self, wedge: f64, kappa: [f64; 2], x: V, near: f64) -> bool {
+        let [p, q] = self.feet;
+        let line = sub(q, p);
+        // the edge is on the left of the line
+        if cross(line, sub(x, p)) <= near * dot(line, line).sqrt() {
+            return false;
+        }
+        let [a, b] = supports(wedge, kappa);
+        let on_side = |f: &Support| dot(x, f.m) - 0.5 * f.kappa * dot(x, x) >= -near;
+        // Past its end a face that bends away comes back to the line: what is cut there ends at
+        // the straight line from the edge to that end.
+        let before = |f: &Support, turn: f64, end: V| {
+            f.kappa > -STRAIGHT || turn >= -near * dot(end, end).sqrt()
+        };
+        on_side(&a) && on_side(&b) && before(&a, cross(p, x), p) && before(&b, cross(x, q), q)
+    }
+}
+
+/// Where a chamfer of `size` ends on the curves of supports `wedge` apart that bend towards the
+/// other face by `kappa` (as [`offsets`]), in the section's coordinates. `None` where it has no
+/// ends there.
+pub(crate) fn ends(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Option<[V; 2]> {
+    let [a, b] = supports(wedge, kappa);
+    let (fa, fb) = feet(&a, &b, wedge, size).ok()?;
+    Some([a.point(fa), b.point(fb)])
+}
+
+/// The chamfer of `size` between supports of wedge `wedge` that bend towards the other face by
+/// `kappa` (as [`offsets`]), as the line between its two ends. A chamfer can have its ends on both
+/// faces and still have no offsets: the normals at its ends meet past the centre of a face, or
+/// where the straight section has no setbacks. `None` where the size has no ends on the faces'
+/// curves, where the line between them runs through a face, or where it passes outside the edge.
+///
+/// # Errors
+///
+/// As [`offsets`].
+pub(crate) fn cut(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Option<Cut>> {
+    let held = matches!(offsets(wedge, kappa, size)?, Section::Fits(_));
+    let [a, b] = supports(wedge, kappa);
+    let Ok((fa, fb)) = feet(&a, &b, wedge, size) else {
+        return Ok(None);
+    };
+    let (p, q) = (a.point(fa), b.point(fb));
+    // positive where `x` is on the other face's side of `f`'s curve
+    let off = |f: &Support, x: V| dot(x, f.m) - 0.5 * f.kappa * dot(x, x);
+    // The line leaves its end on `f` on the other face's side, and its other end is on that side
+    // too. On a face that bends towards the other one the points between are then on it as well;
+    // on one that bends away they are where it leaves so.
+    let clear = |f: &Support, foot: V, arc: f64, other: V| {
+        off(f, other) > 0.0 && dot(sub(other, foot), f.inward(arc)) > 0.0
+    };
+    let line = sub(q, p);
+    let length = dot(line, line).sqrt();
+    if !(length > 0.0 && length.is_finite() && clear(&a, p, fa, q) && clear(&b, q, fb, p)) {
+        return Ok(None);
+    }
+    // The edge is off the line, on the side of what is cut: beside a thin wedge the line can pass
+    // outside the edge and leave the corner standing.
+    if cross(p, q) <= 1e-9 * length * length {
+        return Ok(None);
+    }
+    let middle = scale(add(p, q), 0.5);
+    // the edge is on the left of the line from support 1 to support 2
+    let to_edge = [-line[1] / length, line[0] / length];
+    // a fiftieth of the line's length: no face's circle, which runs through one end of the line,
+    // lies wholly between its middle and that point
+    let mut step = 0.02 * length;
+    for _ in 0..40 {
+        let inside = add(middle, scale(to_edge, step));
+        if off(&a, inside) > 0.0 && off(&b, inside) > 0.0 {
+            return Ok(Some(Cut {
+                feet: [p, q],
+                inside,
+                held,
+            }));
+        }
+        step *= 0.5;
+    }
+    Ok(None)
+}
+
+/// Whether `distance` at `angle` lies on the edge-connected `Fits` branch starting at `0+`.
+/// At the edge the inward normals satisfy `det = cross(m_a, -m_b) = sin(wedge) > 0`; a point on
+/// the connected branch cannot cross a parallel-normals pole (`det == 0`) to `det <= 0`.
+fn on_edge_branch(
+    a: &Support,
+    b: &Support,
+    sin_cos: (f64, f64),
+    distance: f64,
+    angle: f64,
+) -> bool {
+    let Some(fa) = a.arc_at(distance) else {
+        return false;
+    };
+    let Some(fb) = ray_meets(b, a.point(fa), a.leaving(fa, angle)) else {
+        return false;
     };
     if !(fa.is_finite() && fb.is_finite() && fa > 0.0 && fb > 0.0) {
-        return Err(invalid("the chamfer's setbacks are positive"));
+        return false;
     }
-    Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
+    let det = cross(a.inward(fa), scale(b.inward(fb), -1.0));
+    if !(det.is_finite() && det > 1e-12) {
+        return false;
+    }
+    matches!(offsets_at(a, b, fa, fb, sin_cos), Section::Fits(_))
+}
+
+/// The open limit on the distance at a fixed angle, given a distance the exact section
+/// refused. Bracket the edge-connected fitting branch starting at the edge before bisecting,
+/// keeping the angle at the moving foot. A tangent ray, a missing foot, parallel normals, or a
+/// setback fold can each end that branch before a later disconnected island. Keep the failing
+/// end to identify the support in the way at the limit.
+pub(crate) fn angle_limit(
+    wedge: f64,
+    kappa: [f64; 2],
+    distance: f64,
+    angle: f64,
+) -> Result<(f64, Option<usize>)> {
+    const SCAN_STEPS: usize = 256;
+    if !(wedge.is_finite() && wedge > 0.0 && wedge < crate::math::PI) {
+        return Err(invalid("the wedge is between 0 and pi"));
+    }
+    let size = |distance| ChamferSize::DistanceAngle { distance, angle };
+    let [a, b] = supports(wedge, kappa);
+    let sin_cos = det::sin_cos(wedge);
+    let fits = |d: f64| on_edge_branch(&a, &b, sin_cos, d, angle);
+
+    // Cap the search at the curved support's geometric domain so the bracket does not depend on
+    // how far past the limit the caller asked.
+    let mut hi_cap = distance;
+    if a.kappa.abs() >= STRAIGHT {
+        let dom = (2.0 / a.kappa.abs()) * (1.0 + 1e-9);
+        if dom.is_finite() && dom < hi_cap && !fits(dom) {
+            hi_cap = dom;
+        }
+    } else if b.kappa.abs() >= STRAIGHT {
+        let sin_a = det::sin(angle);
+        if sin_a > 1e-12 {
+            let cb = scale(b.m, 1.0 / b.kappa);
+            let dir = [-det::cos(angle), sin_a];
+            let dom = ((cross(cb, dir) + 1.0 / b.kappa.abs()) / sin_a) * (1.0 + 1e-9);
+            if dom.is_finite() && dom > 0.0 && dom < hi_cap && !fits(dom) {
+                hi_cap = dom;
+            }
+        }
+    }
+
+    // Walk outward from the edge first so any gap before a second Fits island stops the scan.
+    let mut first_fail = hi_cap;
+    let mut probe = hi_cap * 1e-12;
+    if probe > 0.0 {
+        while probe < hi_cap {
+            if !fits(probe) {
+                first_fail = probe;
+                break;
+            }
+            probe *= 1.25;
+        }
+    }
+
+    let mut lo = 0.0;
+    let mut hi = first_fail;
+    for step in 1..=SCAN_STEPS {
+        let d = first_fail * (step as f64 / SCAN_STEPS as f64);
+        if fits(d) {
+            lo = d;
+        } else {
+            hi = d;
+            break;
+        }
+    }
+
+    for _ in 0..100 {
+        let mid = lo + 0.5 * (hi - lo);
+        if mid == lo || mid == hi {
+            break;
+        }
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok((lo, blocked_by(wedge, kappa, size(hi))))
 }
 
 /// The offsets of a knife edge's chamfer of distances `[d_1, d_2]` (the first along support 1),
@@ -371,9 +619,9 @@ pub(crate) fn knife(kappa: [f64; 2], distances: [f64; 2]) -> Result<Section> {
         Ok([ra, rb]) if ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0 => {
             Section::Fits([ra, rb])
         }
-        Ok(_) => Section::NoChamfer(
+        Ok(_) => Section::NoChamfer(SectionFailure::Offsets(
             "the knife edge's chamfer would stand off a face on its far side: its feet cross",
-        ),
+        )),
         Err(why) => Section::NoChamfer(why),
     })
 }
@@ -569,7 +817,7 @@ mod tests {
     fn fits(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> [f64; 2] {
         match offsets(wedge, kappa, size).unwrap() {
             Section::Fits(r) => r,
-            Section::NoChamfer(why) => panic!("no chamfer: {why}"),
+            Section::NoChamfer(why) => panic!("no chamfer: {why:?}"),
         }
     }
 
@@ -650,6 +898,27 @@ mod tests {
         for kappa in [[0.0, -ring], [0.0, 0.0]] {
             let size = distances([7.0, 7.0]);
             assert_eq!(blocked_by(wedge, kappa, size), None);
+        }
+    }
+
+    /// Two bars of radii a and b with centres 5 apart. At the last possible foot
+    /// the chamfer is tangent to b. Its normal projects the first radius to
+    /// a cos(angle) and the line of centres to b - a cos(angle). The turn from
+    /// the original radius to that foot therefore follows from two cosines.
+    #[test]
+    fn a_chamfer_between_bars_is_limited_by_the_tangent_to_the_other_bar() {
+        let angle = crate::math::PI / 4.0;
+        let wedge = det::acos(-0.2);
+        for (a, b) in [(2.0, 5.0), (5.0, 2.0)] {
+            let bends = [-1.0 / a, -1.0 / b];
+            let start = det::acos((b * b - a * a - 25.0) / (10.0 * a));
+            let turn = start - angle - det::acos((b - a * det::cos(angle)) / 5.0);
+            let tangent = 2.0 * a * det::sin(0.5 * turn);
+            for distance in [4.8, 4.1, 3.0] {
+                let (limit, side) = angle_limit(wedge, bends, distance, angle).unwrap();
+                assert!(close(limit, tangent), "{a} first: {limit} vs {tangent}");
+                assert_eq!(side, Some(1));
+            }
         }
     }
 
@@ -786,6 +1055,52 @@ mod tests {
         assert!(rb < 0.0);
     }
 
+    /// At the bored ball's rim `E = (6, 8)`, the inward normals' determinant is `-4/5`.
+    /// At the 12 mm contacts `Q = (234/25, -88/25)` and `P = (6, -4)` it is `44/125`:
+    /// the other crossing. In the sphere's frame `(4/5, -3/5), (-3/5, -4/5)`, `Q - E`
+    /// has coordinates `(48/5, 36/5)`; on the bore `P - E` is `(12, 0)`.
+    /// Swapping supports swaps the coordinates and reverses both determinants, keeping
+    /// their product. The 4 mm neighbour has Q above the equator and uses the local seed.
+    #[test]
+    fn only_the_other_offset_crossing_replaces_the_edge_seed() {
+        let wedge = det::acos(0.6);
+        for (bends, want) in [
+            ([0.1, 0.0], [[48.0 / 5.0, 36.0 / 5.0], [12.0, 0.0]]),
+            ([0.0, 0.1], [[12.0, 0.0], [48.0 / 5.0, 36.0 / 5.0]]),
+        ] {
+            let feet =
+                contact_coordinates(wedge, bends, ChamferSize::Distances([12.0; 2])).unwrap();
+            for (got, want) in feet.into_iter().flatten().zip(want.into_iter().flatten()) {
+                assert!(close(got, want), "{got} vs {want}");
+            }
+            assert_eq!(
+                contact_coordinates(wedge, bends, ChamferSize::Distances([4.0; 2])),
+                None
+            );
+        }
+    }
+
+    /// A ring of tube radius 3 on a plate, chamfered 3 on both supports, has contacts
+    /// `(3, 0)` on the plate and `(-3/2, 3 sqrt(3)/2)` on the wall, relative to the edge.
+    /// The chord is tangent to the wall there. Its normal determinant is half the edge's,
+    /// with the same sign, so it retains the local seed, also with the supports exchanged.
+    /// Unconditional contact seeding broke this valid end section in the operation test
+    /// `a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`.
+    #[test]
+    fn a_tangent_wall_contact_keeps_the_local_seed() {
+        for bends in [[0.0, -1.0 / 3.0], [-1.0 / 3.0, 0.0]] {
+            let size = ChamferSize::Distances([3.0; 2]);
+            assert!(matches!(
+                offsets(0.5 * crate::math::PI, bends, size),
+                Ok(Section::Fits(_))
+            ));
+            assert_eq!(
+                contact_coordinates(0.5 * crate::math::PI, bends, size),
+                None
+            );
+        }
+    }
+
     /// Sizes the section has no chamfer for are a [`Section::NoChamfer`], not an error: a
     /// chord of 5 at a wedge of 1 between faces that bend away from each other on circles of
     /// radius 1, whose points are never more than 2 + 2 cos(1/2) = 3.76 apart, and distances 3
@@ -898,5 +1213,162 @@ mod tests {
             let got = beside_a_cone(at, inward, down, &narrowing(), size);
             assert_eq!(got, None, "{size:?}");
         }
+    }
+
+    #[test]
+    fn angle_limit_brackets_the_edge_connected_branch_on_curved_supports() {
+        // Mixed flat/curved section: accepts 0.49, rejects 0.6 (setback behind edge), and has a
+        // disconnected island around 0.8..1.0. Any oversized request must report the same ~0.5
+        // limit on the branch starting at the edge.
+        let pi = crate::math::PI;
+        let (lim_a, _) = angle_limit(pi / 6.0, [0.0, 1.0], 2.8, pi / 4.0).unwrap();
+        let (lim_b, _) = angle_limit(pi / 6.0, [0.0, 1.0], 3.6, pi / 4.0).unwrap();
+        assert!((lim_a - 0.5).abs() < 1e-6, "got {lim_a}");
+        assert!((lim_a - lim_b).abs() < 1e-12, "{lim_a} vs {lim_b}");
+        for k in 1..32 {
+            let d = lim_a * (f64::from(k) / 32.0);
+            assert!(
+                matches!(
+                    offsets(
+                        pi / 6.0,
+                        [0.0, 1.0],
+                        ChamferSize::DistanceAngle {
+                            distance: d,
+                            angle: pi / 4.0,
+                        }
+                    )
+                    .unwrap(),
+                    Section::Fits(_)
+                ),
+                "expected Fits at {d}"
+            );
+        }
+
+        // Right-angle section of R = 0.2 cylinders: the edge-connected branch ends near 0.0789,
+        // well below the disconnected island near 0.398. Subtracting 0.01 must still fit.
+        let (lim_c, _) = angle_limit(0.5 * pi, [5.0, 5.0], 0.796, pi / 6.0).unwrap();
+        assert!(lim_c > 0.07 && lim_c < 0.08, "got {lim_c}");
+        assert!(matches!(
+            offsets(
+                0.5 * pi,
+                [5.0, 5.0],
+                ChamferSize::DistanceAngle {
+                    distance: lim_c - 0.01,
+                    angle: pi / 6.0,
+                }
+            )
+            .unwrap(),
+            Section::Fits(_)
+        ));
+
+        // Flat/curved section where the normals cross parallel (det == 0) before the ray misses:
+        // the edge-connected branch must stop at that pole (~0.1318), not cross it.
+        let (lim_p, _) = angle_limit(
+            0.4418549329049143,
+            [0.0, 3.2384382967441034],
+            18.97,
+            1.5806108879846377,
+        )
+        .unwrap();
+        assert!(lim_p > 0.12 && lim_p < 0.135, "got {lim_p}");
+        for k in 1..32 {
+            let d = lim_p * (f64::from(k) / 32.0);
+            assert!(
+                matches!(
+                    offsets(
+                        0.4418549329049143,
+                        [0.0, 3.2384382967441034],
+                        ChamferSize::DistanceAngle {
+                            distance: d,
+                            angle: 1.5806108879846377,
+                        }
+                    )
+                    .unwrap(),
+                    Section::Fits(_)
+                ),
+                "expected Fits at {d}"
+            );
+        }
+    }
+
+    /// A chamfer has its ends at the asked distances whether or not it has offsets.
+    #[test]
+    fn a_chamfer_with_no_offsets_still_has_its_ends_where_asked() {
+        // a flat 0.973 from the middle of a shaft of radius 2.182
+        let (radius, off) = (2.182_f64, 0.973_f64);
+        let wedge = det::acos(off / radius);
+        let size = ChamferSize::Distances([0.359, 1.124]);
+        let kappa = [0.0, 1.0 / radius];
+        assert!(matches!(
+            offsets(wedge, kappa, size).unwrap(),
+            Section::NoChamfer(_)
+        ));
+        let made = cut(wedge, kappa, size).unwrap().unwrap();
+        assert!(!made.held);
+        for (foot, d) in made.feet.into_iter().zip([0.359, 1.124]) {
+            assert!(
+                close(det::hypot(foot[0], foot[1]), d),
+                "{foot:?} against {d}"
+            );
+        }
+        // the shaft's end is on its circle
+        let [x, y] = made.feet[1];
+        let m = [det::sin(wedge), -det::cos(wedge)];
+        assert!(close(
+            det::hypot(x - radius * m[0], y - radius * m[1]),
+            radius
+        ));
+        // the point inside is between the flat and the chamfer's line
+        assert!(made.inside[1] > 0.0);
+    }
+
+    /// What a chamfer takes off is what lies between its line and the faces' own curves: on a face
+    /// that bulges past the straight line to its end the bulge too, and on a hollow one nothing of
+    /// what lies across the hollow.
+    #[test]
+    fn a_cut_takes_what_lies_between_its_line_and_the_faces() {
+        let right = 0.5 * crate::math::PI;
+        let takes = |bend: f64, sizes: [f64; 2], x: V| {
+            let kappa = [0.0, bend];
+            let made = cut(right, kappa, ChamferSize::Distances(sizes)).unwrap();
+            made.unwrap().takes(right, kappa, x, 1e-6)
+        };
+        // two flats: the triangle, the points on the flats with it, its own two ends not
+        assert!(takes(0.0, [1.0, 1.0], [0.3, 0.3]));
+        assert!(takes(0.0, [1.0, 1.0], [0.5, 0.0]));
+        for x in [[0.6, 0.6], [-0.1, 0.1], [1.0, 0.0], [0.0, 1.0]] {
+            assert!(!takes(0.0, [1.0, 1.0], x), "{x:?}");
+        }
+        // a bar of radius 1 round (1, 0): its wall is past the straight line to the chamfer's end
+        assert!(takes(1.0, [0.5, 1.2], [0.2, 0.6]));
+        assert!(!takes(1.0, [0.5, 1.2], [0.1, 0.6]));
+        // a hollow of radius 1 round (-1, 0): nothing in it, and nothing on its far side
+        assert!(takes(-1.0, [2.0, 1.0], [0.1, 0.3]));
+        assert!(!takes(-1.0, [2.0, 1.0], [-0.3, 0.3]));
+        assert!(!takes(-1.0, [2.0, 1.0], [-3.0, 1.0]));
+    }
+
+    /// No cut where there is no such chamfer: a distance wider than the circle, a line that misses
+    /// the other face, one that runs through a face, and one that passes outside the edge (a thin
+    /// crescent, radii 7.618 and 6.81, 4.391 apart, chamfered 9.522 by 0.857).
+    #[test]
+    fn a_size_that_does_not_exist_has_no_cut() {
+        let right = 0.5 * crate::math::PI;
+        let none = |wedge, kappa, size| cut(wedge, kappa, size).unwrap().is_none();
+        assert!(none(right, [1.0, 0.0], ChamferSize::Distances([2.1, 1.0])));
+        assert!(none(
+            101.54_f64.to_radians(),
+            [-0.5, -0.2],
+            ChamferSize::DistanceAngle {
+                distance: 3.0,
+                angle: 45.0_f64.to_radians(),
+            }
+        ));
+        assert!(none(right, [-1.0, 0.0], ChamferSize::Distances([1.0, 0.1])));
+        assert!(none(
+            34.868_607_f64.to_radians(),
+            [1.0 / 7.618, -1.0 / 6.81],
+            ChamferSize::Distances([9.522, 0.857])
+        ));
     }
 }

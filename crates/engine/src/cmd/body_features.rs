@@ -1,7 +1,7 @@
 //! Which timeline features built each body (#11945): the data behind `model.body_features` and
 //! the Browser's optional features-under-bodies tree.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
@@ -21,40 +21,37 @@ impl Session {
     /// record), never on a mesh.
     pub fn body_features(&self) -> BTreeMap<String, Vec<u64>> {
         let order: HashMap<u64, usize> = self.doc.features.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
-        // Each body before the feature being looked at: its geometry, its creator and its features.
-        // Kept from one feature to the next and changed only where a body changed: most features
-        // change one body, and copying every body's entry at every feature cost features × bodies
-        // (a quarter of a second at 1,500 features and 743 bodies, #33250).
-        let mut before: HashMap<String, (solidcraft_doc::kernel::Body, u64, Vec<u64>)> = HashMap::new();
-        let mut changed: Vec<(String, (solidcraft_doc::kernel::Body, u64, Vec<u64>))> = Vec::new();
-        for r in &self.model.results {
+        // Each body before the feature being looked at: its creator and its features. Kept from
+        // one feature to the next and changed only where a body changed: most features change one
+        // body, and copying every body's entry at every feature cost features × bodies (a quarter
+        // of a second at 1,500 features and 743 bodies, #33250). Which bodies those are is kept
+        // from one command to the next (#24011).
+        let mut before: HashMap<&str, (u64, Vec<u64>)> = HashMap::new();
+        let mut changed: Vec<(&str, (u64, Vec<u64>))> = Vec::new();
+        for (r, step) in self.model.results.iter().zip(self.model.body_steps()) {
             let id = r.id;
-            let after = &r.state.bodies;
-            let names: HashSet<&str> = after.iter().map(|b| b.name.as_str()).collect();
             // What the feature consumed: bodies there before and gone after.
             let consumed: Vec<u64> =
-                before.iter().filter(|(name, _)| !names.contains(name.as_str())).flat_map(|(_, (_, _, list))| list.iter().copied()).collect();
+                step.gone.iter().filter_map(|name| before.get(name.as_str())).flat_map(|(_, list)| list.iter().copied()).collect();
             // Every entry is worked out from the bodies before this feature, then applied.
             changed.clear();
-            for b in after {
-                let list = match before.get(&b.name) {
-                    // Passed through unchanged: its entry stays as it is.
-                    Some((old, creator, _)) if old.same(&b.body) && *creator == b.feature => continue,
+            for b in step.changed.iter().filter_map(|&i| r.state.bodies.get(i)) {
+                let list = match before.get(b.name.as_str()) {
                     // Changed: it keeps what built it so far.
-                    Some((_, creator, list)) if *creator == b.feature => touched(list.clone(), &consumed, id, &order),
+                    Some((creator, list)) if *creator == b.feature => touched(list.clone(), &consumed, id, &order),
                     // Made by this feature.
                     _ if b.feature == id => touched(Vec::new(), &consumed, id, &order),
                     // A piece of a body made earlier (a split): what built the bodies of its creator.
                     _ => {
                         let inherited =
-                            before.values().filter(|(_, creator, _)| *creator == b.feature).flat_map(|(_, _, list)| list.iter().copied()).collect();
+                            before.values().filter(|(creator, _)| *creator == b.feature).flat_map(|(_, list)| list.iter().copied()).collect();
                         touched(inherited, &consumed, id, &order)
                     }
                 };
-                changed.push((b.name.clone(), (b.body.clone(), b.feature, list)));
+                changed.push((&b.name, (b.feature, list)));
             }
-            if before.len() != names.len() || before.keys().any(|n| !names.contains(n.as_str())) {
-                before.retain(|n, _| names.contains(n.as_str()));
+            for name in &step.gone {
+                before.remove(name.as_str());
             }
             before.extend(changed.drain(..));
         }
@@ -63,7 +60,7 @@ impl Session {
             .state()
             .bodies
             .iter()
-            .map(|b| (b.name.clone(), before.get(&b.name).map(|(_, _, list)| list.clone()).unwrap_or_else(|| vec![b.feature])))
+            .map(|b| (b.name.clone(), before.get(b.name.as_str()).map(|(_, list)| list.clone()).unwrap_or_else(|| vec![b.feature])))
             .collect()
     }
 }

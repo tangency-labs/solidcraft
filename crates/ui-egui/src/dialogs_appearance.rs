@@ -7,7 +7,10 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::emissive::Emissive;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
+use solidcraft_engine::doc::{Document, ModelState};
+use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -23,6 +26,8 @@ pub struct Look {
     pub color: [u8; 3],
     pub opacity: f64,
     pub pbr: Option<PbrParameters>,
+    /// Its glow: kept through the dialog, which has no control for it yet.
+    pub emissive: Option<Emissive>,
 }
 
 /// Transient library admission metadata, never saved as a second catalog.
@@ -69,7 +74,25 @@ fn library_look(x: &Value) -> Option<Look> {
         color: parse_color(x.get("color")?)?,
         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        emissive: x.get("emissive").and_then(parse_emissive),
     })
+}
+
+/// The glow of a look as the appearance commands report it.
+pub(crate) fn parse_emissive(x: &Value) -> Option<Emissive> {
+    Emissive::new(parse_color(x.get("color")?)?, x.get("strength")?.as_f64()?).ok().flatten()
+}
+
+/// A glow as the appearance commands take and report it.
+fn emissive_json(glow: Emissive) -> Value {
+    json!({"color": hex(glow.color()), "strength": glow.strength()})
+}
+
+/// Adds the glow to a look's parameters; without one they stay as they are, which gives no glow.
+pub(crate) fn add_emissive(params: &mut Value, emissive: Option<Emissive>) {
+    if let Some(glow) = emissive {
+        params["emissive"] = emissive_json(glow);
+    }
 }
 
 fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
@@ -81,6 +104,7 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
     k.color = look.color;
     k.opacity = look.opacity;
     k.pbr = look.pbr;
+    k.emissive = look.emissive;
     if let Some(parameters) = look.pbr {
         k.opaque_parameters = parameters;
     } else {
@@ -96,7 +120,7 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
 /// Whether a library swatch shows as the dialog's look: the whole look matches, not only its
 /// name, so an imported "Steel - Satin" in another colour does not light up the library's (#14856).
 fn library_swatch_picked(k: &Ap, l: &Look) -> bool {
-    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr
+    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr && k.emissive == l.emissive
 }
 
 fn preset_available(look: &Look) -> bool {
@@ -125,9 +149,13 @@ pub(crate) const FAVORITES: usize = 1;
 
 /// The id a favorite look is kept under in `Prefs::render_library_favorites`, as the Render
 /// library and `appearance.favorite` key it (`render_workspace_library::appearance_id`): a preset's
-/// id, else the look's name, colour, opacity and surface response.
+/// id, else the look's name, colour, opacity, surface response and, when it has one, glow.
 pub(crate) fn favorite_id(look: &Look) -> String {
-    look.preset.as_ref().map_or_else(|| json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(), |preset| preset.id.clone())
+    match (&look.preset, look.emissive) {
+        (Some(preset), _) => preset.id.clone(),
+        (None, Some(glow)) => json!([look.name, hex(look.color), look.opacity, look.pbr, emissive_json(glow)]).to_string(),
+        (None, None) => json!([look.name, hex(look.color), look.opacity, look.pbr]).to_string(),
+    }
 }
 
 /// The looks of `lib` and of the loaded local library that are marked as favorites.
@@ -138,8 +166,15 @@ pub(crate) fn favorites(app: &SolveApp, lib: Vec<Look>, k: &Ap) -> Vec<Look> {
 
 /// Built-in looks, used until the engine offers a library (`appearance.library`).
 pub(crate) fn builtin() -> Vec<Look> {
-    let l =
-        |cat: &str, name: &str, c: [u8; 3], o: f64| Look { preset: None, name: name.into(), category: cat.into(), color: c, opacity: o, pbr: None };
+    let l = |cat: &str, name: &str, c: [u8; 3], o: f64| Look {
+        preset: None,
+        name: name.into(),
+        category: cat.into(),
+        color: c,
+        opacity: o,
+        pbr: None,
+        emissive: None,
+    };
     vec![
         l("Metal", "Aluminum - Satin", [196, 199, 204], 1.0),
         l("Metal", "Steel - Brushed", [160, 164, 170], 1.0),
@@ -202,6 +237,8 @@ pub struct Ap {
     pub color: [u8; 3],
     pub opacity: f64,
     pub pbr: Option<PbrParameters>,
+    /// The look's glow, given back unchanged with its other values.
+    pub emissive: Option<Emissive>,
     translucent_opacity: f64,
     opaque_parameters: PbrParameters,
     /// The look picked last (its name), if the colour came from one.
@@ -220,6 +257,17 @@ pub struct Ap {
     pub live: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
+    /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
+    used: Option<DesignList>,
+}
+
+/// `appearance.list` reads both the document and its evaluated bodies; like the Render
+/// workspace's library, the list is tied to their identities (weak, so a closed design can go).
+#[derive(Clone, Debug)]
+struct DesignList {
+    document: Weak<Document>,
+    model: Weak<ModelState>,
+    looks: Vec<(Look, usize, Vec<String>)>,
 }
 
 /// The dialog for the Appearance command.
@@ -253,6 +301,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 color: existing.as_ref().map_or([196, 199, 204], |l| l.color),
                 opacity: existing.as_ref().map_or(1.0, |l| l.opacity),
                 pbr: existing.as_ref().and_then(|l| l.pbr),
+                emissive: existing.as_ref().and_then(|l| l.emissive),
                 translucent_opacity: existing.as_ref().map_or(1.0, |l| l.opacity),
                 opaque_parameters: existing.as_ref().and_then(|l| l.pbr).unwrap_or_default(),
                 look: existing.map(|l| l.name),
@@ -263,6 +312,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 applied: None,
                 live: false,
                 note: None,
+                used: None,
             }),
             vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
         )
@@ -324,6 +374,7 @@ pub(super) fn selected_params(k: &Ap, items: &[Sel]) -> Option<Value> {
     }?;
     // All entry points apply the complete owned response, including explicit clearing.
     p["pbr"] = json!(k.pbr);
+    add_emissive(&mut p, k.emissive);
     if let Some(id) = &k.preset_id {
         if let Some(object) = p.as_object_mut() {
             object.remove("name");
@@ -346,6 +397,7 @@ pub(crate) fn without_look(mut p: Value) -> Value {
         obj.remove("color");
         obj.remove("opacity");
         obj.remove("pbr");
+        obj.remove("emissive");
     }
     p
 }
@@ -360,15 +412,28 @@ fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `in_design` ran, for the tests.
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The looks in this design (colour, how many items show it, and where it comes from:
 /// `assigned`, `material`, `imported`): the engine's list when it has one, else the body colours.
 fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
+    in_design_listed(app).0
+}
+
+/// `in_design`, and whether the engine's list answered (the body-colour fallback is not worth keeping).
+fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, bool) {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     if let Ok(v) = app.session.execute("appearance.list", &json!({}))
         && let Some(list) = v.get("in_design").and_then(Value::as_array)
     {
         let count =
             |x: &Value| IN_DESIGN_USERS.iter().filter_map(|k| x.get(*k).and_then(Value::as_array)).map(Vec::len).fold(0, usize::saturating_add);
-        return list
+        let looks = list
             .iter()
             .filter_map(|x| {
                 Some((
@@ -379,22 +444,50 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
                         color: parse_color(x.get("color")?)?,
                         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
                         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
+                        emissive: x.get("emissive").and_then(parse_emissive),
                     },
                     count(x),
                     x.get("sources").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
                 ))
             })
             .collect();
+        return (looks, true);
     }
     let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
-        let look = Look { preset: None, name: l.name.clone(), category: "In This Design".into(), color: l.color, opacity: l.opacity, pbr: l.pbr };
+        let look = Look {
+            preset: None,
+            name: l.name.clone(),
+            category: "In This Design".into(),
+            color: l.color,
+            opacity: l.opacity,
+            pbr: l.pbr,
+            emissive: l.emissive,
+        };
         match out.iter_mut().find(|(x, ..)| *x == look) {
             Some(e) => e.1 += 1,
             None => out.push((look, 1, vec!["assigned".into()])),
         }
     }
-    out
+    (out, false)
+}
+
+/// `in_design`, asked again only when the document or its evaluated bodies have been replaced.
+fn design_looks(app: &mut SolveApp, k: &mut Ap) -> Vec<(Look, usize, Vec<String>)> {
+    let same = |app: &SolveApp, kept: &DesignList| {
+        kept.document.as_ptr() == Arc::as_ptr(&app.session.doc) && kept.model.as_ptr() == Arc::as_ptr(&app.session.model.state())
+    };
+    if let Some(kept) = k.used.as_ref().filter(|kept| same(app, kept)) {
+        return kept.looks.clone();
+    }
+    let (looks, listed) = in_design_listed(app);
+    // A refused listing is asked again next frame rather than kept as an incomplete list.
+    k.used = listed.then(|| {
+        // A model-reading command can finish a pending evaluation before it answers.
+        let (document, model) = (Arc::downgrade(&app.session.doc), Arc::downgrade(&app.session.model.state()));
+        DesignList { document, model, looks: looks.clone() }
+    });
+    looks
 }
 
 /// The lists of an `appearance.list` `in_design` entry that name the items showing its look.
@@ -418,7 +511,10 @@ pub(crate) fn sources_text(app: &SolveApp, sources: &[String]) -> String {
 pub(crate) fn replacement_library(app: &mut SolveApp) -> Vec<Look> {
     let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, ..)| look).collect();
     for look in library(app).into_iter().filter(preset_available) {
-        if !looks.iter().any(|saved| saved.name == look.name && saved.color == look.color && saved.opacity == look.opacity && saved.pbr == look.pbr) {
+        let same = |saved: &Look| {
+            (&saved.name, saved.color, saved.opacity, saved.pbr, saved.emissive) == (&look.name, look.color, look.opacity, look.pbr, look.emissive)
+        };
+        if !looks.iter().any(same) {
             looks.push(look);
         }
     }
@@ -451,10 +547,10 @@ fn selected_swatches(host: &mut impl ToolBody, k: &mut Ap, chosen: Option<String
 }
 
 /// What the user sets in the dialog: a change of it is previewed on the picked objects.
-type LookState = (String, f64, Option<PbrParameters>, Option<String>, Option<String>);
+type LookState = (String, f64, Option<PbrParameters>, Option<Emissive>, Option<String>, Option<String>);
 
 fn look_state(k: &Ap) -> LookState {
-    (hex(k.color), k.opacity, k.pbr, k.look.clone(), k.preset_id.clone())
+    (hex(k.color), k.opacity, k.pbr, k.emissive, k.look.clone(), k.preset_id.clone())
 }
 
 /// Shows the look on the picked objects now (as Fusion does): the earlier preview is taken back
@@ -627,7 +723,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
     crate::dialogs_library::rows(app, host, k, inputs);
     let before = look_state(k);
     // In this design.
-    let used = in_design(app);
+    let used = design_looks(app, k);
     if !used.is_empty() {
         let (mut chosen, mut dragged) = (None, None);
         let items = used
@@ -637,7 +733,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
                 swatch_descriptor(
                     i.to_string(),
                     look,
-                    k.color == look.color && k.opacity == look.opacity && k.pbr == look.pbr,
+                    (k.color, k.opacity, k.pbr, k.emissive) == (look.color, look.opacity, look.pbr, look.emissive),
                     format!("{} · {count} item(s)\n{}", look.name, sources_text(app, sources)),
                 )
             })
@@ -699,6 +795,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
             if let Some(pbr) = look.pbr {
                 p["pbr"] = json!(pbr);
             }
+            add_emissive(&mut p, look.emissive);
             if let Some(id) = &k.preset_id {
                 if let Some(object) = p.as_object_mut() {
                     object.remove("name");
@@ -773,6 +870,25 @@ mod tests {
         assert_eq!(k.opacity, 1.0);
         let params = selected_params(k, &h.app.dialog.as_ref().unwrap().inputs[0].items).unwrap();
         assert_eq!(params["pbr"]["roughness"], 0.5);
+    }
+
+    /// The list of looks in the design is read once per design revision, not once per frame.
+    #[test]
+    fn in_design_list_is_kept_until_the_design_changes() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(2);
+        let before = LISTINGS.with(std::cell::Cell::get);
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), before, "an unchanged design is not listed again");
+        h.app.run("appearance.assign", json!({"bodies": ["Body1"], "color": "#abcdef"})).unwrap();
+        h.frames(3);
+        let after = LISTINGS.with(std::cell::Cell::get);
+        assert!(after > before, "a design change refreshes the list");
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), after, "and it is kept again");
     }
 
     #[test]
@@ -1326,6 +1442,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The dialog has no control for a glow, so changing the colour of a glowing look keeps it.
+    #[test]
+    fn a_new_colour_keeps_the_glow() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#101010","emissive":{"color":"#ff2800","strength":3}})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.color = [20, 30, 40];
+        let params = selected_params(k, &[Sel::Body { name: "Body1".into() }]).unwrap();
+        h.app.run("appearance.assign", params).unwrap();
+        let look = &h.app.session.doc.appearances.bodies["Body1"];
+        assert_eq!((look.color, look.emissive), ([20, 30, 40], Emissive::new([255, 40, 0], 3.0).unwrap()));
     }
 
     #[test]

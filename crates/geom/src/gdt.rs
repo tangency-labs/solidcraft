@@ -86,6 +86,11 @@ impl Characteristic {
         }
     }
 
+    /// Runout controls a surface of revolution, never a derived feature.
+    pub fn is_runout(self) -> bool {
+        matches!(self, Self::CircularRunout | Self::TotalRunout)
+    }
+
     fn is_form(self) -> bool {
         matches!(self, Self::Straightness | Self::Flatness | Self::Roundness | Self::Cylindricity)
     }
@@ -111,6 +116,20 @@ impl Characteristic {
 pub enum Feature {
     Surface,
     DerivedFeatureOfSize,
+    /// A feature of size given by its diameter. What a characteristic controls there is
+    /// [`Feature::under`]'s: runout the surface of revolution, any other its derived feature.
+    DiameterOfSize,
+}
+
+impl Feature {
+    /// What `characteristic` controls on this feature: a surface or a derived feature of size.
+    pub fn under(self, characteristic: Characteristic) -> Feature {
+        match self {
+            Self::DiameterOfSize if characteristic.is_runout() => Self::Surface,
+            Self::DiameterOfSize => Self::DerivedFeatureOfSize,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +187,10 @@ pub struct Frame {
     pub characteristic: Characteristic,
     pub feature: Feature,
     pub zone: Zone,
+    /// Words or a mark beside the tolerance value, in its compartment ([`check_tolerance_text`]):
+    /// empty for none. The rules above don't read it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tolerance_text: String,
     pub datums: Vec<DatumReference>,
 }
 
@@ -184,6 +207,25 @@ pub struct DatumIdentifier {
 pub struct Invalid(pub &'static str);
 
 pub type Result<T> = std::result::Result<T, Invalid>;
+
+/// Why runout is refused on a size that is not a diameter.
+pub const RUNOUT_NEEDS_SURFACE: &str = "runout controls a surface: pick its face, its edge or, on a drawing, its diameter dimension";
+
+/// Why a text beside the tolerance is refused.
+pub const TOLERANCE_TEXT_RULE: &str =
+    "a text beside the tolerance is at most 24 capital letters A to Z, digits, spaces and . , - / ( ) * and starts with a letter, a bracket or *";
+
+/// The most characters of a text beside the tolerance: a layout limit, not a standards rule.
+pub const MAX_TOLERANCE_TEXT: usize = 24;
+
+/// Whether `text` can stand beside a tolerance value: characters the lettering has, and no digit,
+/// point or dash first, which would read as part of the number. Empty is no text.
+pub fn check_tolerance_text(text: &str) -> Result<()> {
+    let known = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || " .,-/()*".contains(c);
+    let starts = text.starts_with(|c: char| c.is_ascii_uppercase() || c == '(' || c == '*');
+    let stands = text.len() <= MAX_TOLERANCE_TEXT && starts && !text.ends_with(' ') && text.chars().all(known);
+    require(text.is_empty() || stands, TOLERANCE_TEXT_RULE)
+}
 
 fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
@@ -221,7 +263,8 @@ impl Frame {
             identifier(&datum.identifier)?;
             require(!self.datums.iter().take(i).any(|d| d.identifier == datum.identifier), "a datum cannot recur in an ordered datum system")?;
         }
-        let derived = self.feature == Feature::DerivedFeatureOfSize;
+        let derived = self.feature.under(self.characteristic) == Feature::DerivedFeatureOfSize;
+        require(!derived || !self.characteristic.is_runout(), RUNOUT_NEEDS_SURFACE)?;
         let derived_allowed = matches!(
             self.characteristic,
             Straightness | Flatness | Parallelism | Perpendicularity | Angularity | Position | Concentricity | Symmetry
@@ -259,7 +302,7 @@ impl Frame {
             require(self.zone.shape != ZoneShape::SphericalDiameter, "a spherical zone cannot be projected")?;
             require(positive_length(height), "projected height is finite and 1e-9 to 10000 mm")?;
         }
-        Ok(())
+        check_tolerance_text(&self.tolerance_text)
     }
 
     pub fn warnings(&self) -> Result<Vec<Warning>> {
@@ -274,7 +317,7 @@ impl Frame {
     /// Compartments in reading order. This is a transcription, not a parser or interchange format.
     pub fn compartments(&self) -> Result<Vec<String>> {
         self.validate()?;
-        let mut cells = vec![self.characteristic.text().into(), self.zone.text()];
+        let mut cells = vec![self.characteristic.text().into(), self.zone.text(&self.tolerance_text)];
         cells.extend(self.datums.iter().map(|d| {
             let mut text = d.identifier.clone();
             if let Some(material) = d.material {
@@ -296,7 +339,7 @@ impl Frame {
     /// explicitly zero tolerance at maximum material.
     pub fn formatted_compartments(&self, format_number: impl Fn(f64) -> Result<(String, f64)>) -> Result<Vec<String>> {
         self.validate()?;
-        let mut cells = vec![self.characteristic.text().into(), self.zone.formatted_text(&format_number)?];
+        let mut cells = vec![self.characteristic.text().into(), self.zone.formatted_text(&self.tolerance_text, &format_number)?];
         cells.extend(self.datums.iter().map(|d| {
             let mut text = d.identifier.clone();
             if let Some(material) = d.material {
@@ -312,8 +355,16 @@ impl Frame {
     }
 }
 
+fn push_beside(text: &mut String, beside: &str) {
+    if !beside.is_empty() {
+        text.push(' ');
+        text.push_str(beside);
+    }
+}
+
 impl Zone {
-    fn text(&self) -> String {
+    /// The compartment, with `beside` right after the value.
+    fn text(&self, beside: &str) -> String {
         let mut text = match self.shape {
             ZoneShape::Width => String::new(),
             ZoneShape::Diameter => "⌀".into(),
@@ -321,6 +372,7 @@ impl Zone {
         };
         // Normalise negative zero; no accepted finite value is rounded away.
         text.push_str(&if self.value_mm == 0.0 { "0".into() } else { self.value_mm.to_string() });
+        push_beside(&mut text, beside);
         if let Some(material) = self.material {
             text.push_str(material.text());
         }
@@ -330,7 +382,7 @@ impl Zone {
         text
     }
 
-    fn formatted_text(&self, format_number: &impl Fn(f64) -> Result<(String, f64)>) -> Result<String> {
+    fn formatted_text(&self, beside: &str, format_number: &impl Fn(f64) -> Result<(String, f64)>) -> Result<String> {
         let (val_text, val_rounded) = format_number(if self.value_mm == 0.0 { 0.0 } else { self.value_mm })?;
         require(val_rounded.is_finite() && val_rounded >= 0.0, "formatted tolerance must be finite and non-negative")?;
         if self.value_mm == 0.0 {
@@ -346,6 +398,7 @@ impl Zone {
             ZoneShape::SphericalDiameter => "S⌀".into(),
         };
         text.push_str(&val_text);
+        push_beside(&mut text, beside);
         if let Some(material) = self.material {
             text.push_str(material.text());
         }

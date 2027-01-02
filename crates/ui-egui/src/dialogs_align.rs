@@ -1,4 +1,6 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
+pub(crate) mod cumulative;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};

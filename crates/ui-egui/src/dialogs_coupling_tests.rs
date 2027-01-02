@@ -142,6 +142,28 @@ fn picked_gear_faces_choose_their_joints_and_radii() {
     assert!((l.ratio + 2.0).abs() < 1e-9, "{l:?}");
 }
 
+/// In an inch design a picked face's radius reads in inches.
+#[test]
+fn a_picked_radius_reads_in_the_designs_unit() {
+    let mut app = discs();
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.start("joint.gear");
+    let mut d = app.dialog.take().unwrap();
+    let pick = wall(&app, Vec3::new(50.0, 0.0, 2.5));
+    d.pick(&app.session, pick);
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let frame = |app: &mut SolveApp| {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| crate::dialogs::show(app, ui.ctx()))
+    };
+    frame(&mut app);
+    let out = frame(&mut app);
+    let shown: Vec<_> = crate::test_support::text_shapes(&out).map(|t| t.galley.text().to_string()).collect();
+    assert!(shown.iter().any(|t| t.starts_with("0.787402 in")), "{shown:?}");
+}
+
 /// Two instances of one gear (a copied component) are two occurrences, each on its own joint:
 /// picks on each choose each one's joint, and the engine finds each pick on its own instance.
 #[test]

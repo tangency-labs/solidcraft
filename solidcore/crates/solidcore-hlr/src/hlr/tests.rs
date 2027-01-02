@@ -9659,3 +9659,108 @@ fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
     assert!(!surface::apart([[3., 4.]; 4], 5.1));
     assert!(surface::apart([[3., 4.]; 4], 4.9));
 }
+
+#[test]
+fn a_face_prepared_alone_has_the_silhouettes_the_whole_body_gives_it() {
+    // Faces 0 and 1 are the halves of a sphere, 2 and 3 those of a torus, 4 to 6 a cone's side
+    // and caps, 7 a free-form patch.
+    let parts = [
+        sphere(2.),
+        torus(20., 5.),
+        turned(1., 2., 3.),
+        twisted_patch(),
+    ];
+    let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+    let (body, _) = Brep { shells }.body();
+    let o = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let views = [
+        View::new(Vec3::new(1., 0.3, -0.05), Vec3::new(0., 0., 1.)).unwrap(),
+        View::new(Vec3::new(0.3, -0.5, -1.), Vec3::new(0., 1., 0.)).unwrap(),
+    ];
+    // As text: a float's Debug text is exact.
+    let traced = |def: &Prepared, face: usize| -> Vec<String> {
+        views
+            .iter()
+            .flat_map(|v| silhouettes(def, &identity(0, [0.; 3]), v, &o).unwrap())
+            .filter(|s| s.face == face)
+            .map(|s| format!("{s:?}"))
+            .collect()
+    };
+    let whole = super::prepare(&body, &o).unwrap();
+    assert_eq!(whole.faces.len(), 8);
+    assert!(whole.report.unsupported_trims.is_empty());
+    for face in [0, 2, 4, 7] {
+        assert!(!traced(&whole, face).is_empty(), "face {face} has none");
+    }
+    let mut prior: Option<Prepared> = None;
+    let mut asked = [false; 8];
+    for face in 0..8 {
+        let on_its_surface = |f: usize| f == face || (f < 4 && f / 2 == face / 2);
+        let alone = prepare_face(&body, face, None, &o).unwrap();
+        let next = prepare_face(&body, face, prior.as_ref(), &o).unwrap();
+        // A boundary sampled before is shared.
+        for (f, (now, then)) in next
+            .faces
+            .iter()
+            .zip(prior.iter().flat_map(|p| &p.faces))
+            .enumerate()
+        {
+            assert!(!asked[f] || Arc::ptr_eq(&now.trim, &then.trim), "{f}");
+        }
+        for (f, a) in asked.iter_mut().enumerate() {
+            *a |= on_its_surface(f);
+            assert_eq!(alone.prepared_face(f), on_its_surface(f), "{f} for {face}");
+            assert_eq!(next.prepared_face(f), *a, "{f} after {face}");
+        }
+        for def in [&alone, &next] {
+            assert_eq!(traced(def, face), traced(&whole, face), "face {face}");
+            assert!(def.report.unsupported_trims.is_empty());
+            assert_eq!(
+                def.report.max_trim_chord.to_bits(),
+                whole.report.max_trim_chord.to_bits()
+            );
+            assert_eq!((def.lo, def.hi), (whole.lo, whole.hi));
+            for (f, w) in def.faces.iter().zip(&whole.faces) {
+                assert_eq!((f.lo, f.hi), (w.lo, w.hi));
+                assert_eq!((f.trim.lo, f.trim.hi), (w.trim.lo, w.trim.hi));
+                assert_eq!(f.trim.chord_error.to_bits(), w.trim.chord_error.to_bits());
+            }
+        }
+        prior = Some(next);
+    }
+    assert!(matches!(
+        prepare_face(&body, 8, None, &o),
+        Err(HlrError::Invalid("face"))
+    ));
+}
+
+#[test]
+fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
+    let body_of = |parts: &[Brep]| {
+        let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+        Brep { shells }.body().0
+    };
+    let o = Options::default();
+    let body = body_of(&[torus(20., 3.), torus(20., 5.)]);
+    let whole = super::prepare(&body, &o).unwrap();
+    // The same faces elsewhere, and other faces around the same place.
+    let there = super::prepare(&body.moved([1., 0., 0.]).unwrap(), &o).unwrap();
+    let ring = super::prepare(&body_of(&[torus(20., 5.)]), &o).unwrap();
+    assert!(there.faces.len() == whole.faces.len() && there.offset != whole.offset);
+    assert!(ring.faces.len() != whole.faces.len() && ring.offset == whole.offset);
+    for other in [&there, &ring] {
+        let alone = prepare_face(&body, 0, Some(other), &o).unwrap();
+        for (f, face) in alone.faces.iter().enumerate() {
+            assert_eq!(alone.prepared_face(f), f < 2, "{f}");
+            assert!(other
+                .faces
+                .iter()
+                .all(|p| !Arc::ptr_eq(&face.trim, &p.trim)));
+            let t = &whole.faces[f].trim;
+            assert_eq!((face.trim.lo, face.trim.hi), (t.lo, t.hi), "{f}");
+        }
+    }
+}

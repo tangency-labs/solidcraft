@@ -11,6 +11,19 @@ pub fn largest_fit_note(size: &str, largest: f64) -> String {
     format!("the largest {size} that fits is {} mm", trimmed_mm(largest))
 }
 
+/// A fixed-angle chamfer with both feet on the faces but no usable pair of offsets.
+pub const CHAMFER_BUILD_LIMIT: &str = "SolidCraft can't build a chamfer of this size here";
+const BUILD_DISTANCE: &str = "the largest distance it can build is ";
+
+/// Keep the original distinction when a search supplies or replaces a distance.
+pub fn chamfer_distance_note(why: &str, distance: f64) -> String {
+    if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
+        format!("{BUILD_DISTANCE}{} mm", trimmed_mm(distance))
+    } else {
+        largest_fit_note("distance", distance)
+    }
+}
+
 /// The note naming the largest scale of a two-sided chamfer's distances that fits: "the largest
 /// that fits is 0.6 times the distances given".
 pub fn scale_fit_note(scale: f64) -> String {
@@ -37,7 +50,7 @@ fn fit_note_start(why: &str) -> Option<usize> {
 /// Whether a refusal already names a smaller size: the largest that fits
 /// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
 pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ") || why.contains(BUILDS_AT)
+    why.contains("that fits is ") || why.contains(BUILD_DISTANCE) || why.contains(BUILDS_AT)
 }
 
 /// Whether a failure's words are a blend's refusal as too large for its faces
@@ -45,6 +58,7 @@ pub fn names_largest_fit(why: &str) -> bool {
 pub fn blend_too_large(why: &str) -> bool {
     [
         "larger than the faces beside its edges allow",
+        CHAMFER_BUILD_LIMIT,
         // a variable round's room
         "the room for the blend runs out",
         "close to a point at both ends",
@@ -60,7 +74,8 @@ pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
     let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
-    format!("{head}{}{tail}", largest_fit_note(size, largest))
+    let note = if size == "distance" { chamfer_distance_note(why, largest) } else { largest_fit_note(size, largest) };
+    format!("{head}{note}{tail}")
 }
 
 /// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
@@ -109,7 +124,7 @@ impl BlendFit {
 /// largest radius that fits is 3 mm" or "...; it builds at a radius of 3 mm". `None` where it
 /// names none, or names a scale ("2 times the distances").
 pub fn named_fit(why: &str) -> Option<f64> {
-    let rest = match why.split_once("that fits is ") {
+    let rest = match why.split_once("that fits is ").or_else(|| why.split_once(BUILD_DISTANCE)) {
         Some((_, rest)) => rest,
         None => why.split_once(BUILDS_AT)?.1.split_once(" of ")?.1,
     };
@@ -131,6 +146,10 @@ pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
             "distance" => Some(BlendFit::Distance(size)),
             _ => None,
         };
+    }
+    if let Some((_, after)) = why.split_once(BUILD_DISTANCE) {
+        let (number, _) = after.split_once(" mm")?;
+        return positive(number).map(BlendFit::Distance);
     }
     let (_, rest) = why.split_once("the largest ")?;
     if let Some(after) = rest.strip_prefix("radius that fits is ") {
@@ -155,6 +174,19 @@ pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chamfer_build_limit_preserves_its_wording_when_the_fit_changes() {
+        let why = CHAMFER_BUILD_LIMIT;
+        assert!(blend_too_large(why));
+        assert!(!names_largest_fit(why));
+        let refusal = format!("{why}; {}", chamfer_distance_note(why, 0.432813));
+        assert!(names_largest_fit(&refusal));
+        assert_eq!(named_fit(&refusal), Some(0.432813));
+        assert_eq!(named_blend_fit(&refusal), Some(BlendFit::Distance(0.432813)));
+        assert_eq!(with_fit_note(&refusal, "distance", 0.4), format!("{why}; the largest distance it can build is 0.4 mm"));
+        assert_eq!(without_fit_note(&refusal), why);
+    }
 
     /// The words, byte for byte, as solidcore's adapter wrote them before they moved here, and
     /// the readers that take the size back out of them.

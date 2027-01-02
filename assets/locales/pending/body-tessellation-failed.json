@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.body_tessellation_failed": "Tessellation failed for this body.",
+    "ui.sheet_page.left_out": "Left out of this view: {reason}"
+  },
+  "ar": {
+    "diagnostic.body_tessellation_failed": "تعذّر إنشاء شبكة مثلثات لهذا الجسم.",
+    "ui.sheet_page.left_out": "مستبعد من هذا المسقط: {reason}"
+  },
+  "de": {
+    "diagnostic.body_tessellation_failed": "Die Tessellierung dieses Körpers ist fehlgeschlagen.",
+    "ui.sheet_page.left_out": "In dieser Ansicht ausgelassen: {reason}"
+  },
+  "he": {
+    "diagnostic.body_tessellation_failed": "יצירת רשת משולשים לגוף זה נכשלה.",
+    "ui.sheet_page.left_out": "הושמט מתצוגה זו: {reason}"
+  },
+  "ja": {
+    "diagnostic.body_tessellation_failed": "このボディのテッセレーションに失敗しました。",
+    "ui.sheet_page.left_out": "このビューから除外されました：{reason}"
+  },
+  "ko": {
+    "diagnostic.body_tessellation_failed": "이 본체의 테셀레이션에 실패했습니다.",
+    "ui.sheet_page.left_out": "이 뷰에서 제외됨: {reason}"
+  },
+  "vi": {
+    "diagnostic.body_tessellation_failed": "Không thể tạo lưới tam giác cho khối này.",
+    "ui.sheet_page.left_out": "Đã bỏ qua trong hình chiếu này: {reason}"
+  },
+  "zh": {
+    "diagnostic.body_tessellation_failed": "此实体的三角网格生成失败。",
+    "ui.sheet_page.left_out": "此视图中已省略：{reason}"
+  }
+}

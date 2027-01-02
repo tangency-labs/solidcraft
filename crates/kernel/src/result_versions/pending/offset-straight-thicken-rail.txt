@@ -1,0 +1,1 @@
+offset: thickening a sheet keeps a straight side wall edge in one span when a surface knot almost coincides with the end of the edge (#38888)

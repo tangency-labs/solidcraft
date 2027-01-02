@@ -1,1 +1,0 @@
-offset: a chamfer put back by Move or Offset Faces on a slanted round rim that a notch interrupts has its set size all along it (#37799)

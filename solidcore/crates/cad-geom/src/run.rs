@@ -105,6 +105,35 @@ pub fn off_corner(run: [[f64; 3]; 2], air: [f64; 3], by: f64, back: bool) -> [[f
     run.map(|p| add(p, by))
 }
 
+/// An inside corner's `run` moved up its rising face to `above` past the plane of the face it lies
+/// over, and `inside` into the part that rising face bounds: that part goes on past the face where
+/// it holds the moved run. `gap` is the run's distance off the face at its two ends (negative into
+/// it), `air` the way into the corner's open space, `base` and `rising` two directions in the plane
+/// of each face. None for a run of no length, or a rising face that runs along the other.
+#[must_use]
+pub fn past_face(
+    run: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    base: [[f64; 3]; 2],
+    rising: [[f64; 3]; 2],
+    above: f64,
+    inside: f64,
+) -> Option<[[f64; 3]; 2]> {
+    let n = normalized(cross(base[0], base[1]))?;
+    let m = normalized(cross(rising[0], rising[1]))?;
+    let up = normalized(cross(sub(run[1], run[0]), m))?;
+    // the open space lies up the rising face and out of its part
+    let up = times(up, if dot(up, air) < 0.0 { -1.0 } else { 1.0 });
+    let into = times(m, if dot(m, air) < 0.0 { inside } else { -inside });
+    let rise = dot(up, n).abs();
+    if rise <= 1e-9 {
+        return None;
+    }
+    let at = |p: [f64; 3], gap: f64| add(add(p, times(up, (above - gap) / rise)), into);
+    Some([at(run[0], gap[0]), at(run[1], gap[1])])
+}
+
 /// The unit direction across `run`, square to it and to `air`; None when the run has no
 /// length or runs along `air`.
 #[must_use]
@@ -268,6 +297,33 @@ mod tests {
             ),
             run
         );
+    }
+
+    /// A plate's foot edge 2 deep in the face z = 0, its side the plane y = 0, the open space at
+    /// y < 0: 0.2 past the face and 0.1 into the plate is (x, 0.1, 0.2). Leaning 60° to the face,
+    /// its side goes 2.2 / tan 60° along while it rises 2.2.
+    #[test]
+    fn a_sunk_run_moved_past_its_face_lies_in_the_rising_part() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let base = [x, y];
+        let run = [[0.0, 0.0, -2.0], [10.0, 0.0, -2.0]];
+        let moved =
+            |air, side, inside| past_face(run, [-2.0; 2], air, base, [x, side], 0.2, inside);
+        let half = 0.5_f64.sqrt();
+        let square = [0.0, -half, half];
+        let [p, q] = moved(square, [0.0, 0.0, 1.0], 0.1).unwrap();
+        for (got, along) in [(p, 0.0), (q, 10.0)] {
+            close(got[0], along);
+            close(got[1], 0.1);
+            close(got[2], 0.2);
+        }
+        let (c, s) = (0.5, 0.75_f64.sqrt());
+        for q in moved([0.0, -c, s], [0.0, c, s], 0.0).unwrap() {
+            close(q[1], 2.2 * c / s);
+            close(q[2], 0.2);
+        }
+        let along = moved(square, y, 0.1);
+        assert_eq!(along, None, "a rising face along the other never leaves it");
     }
 
     /// A tapered run: `air` does not halve the corner. With |`air` · n| 0.795768 off the base and

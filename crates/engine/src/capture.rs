@@ -104,19 +104,30 @@ pub fn coming(on: bool) {
 /// up ([`coming`]). → whether one is installed. Returns at once when none is coming, so it never
 /// waits where no renderer will be (a browser, a CLI without a GPU). Not for the window's thread.
 pub fn wait_for_renderer(within: Duration) -> bool {
-    let (lock, ready) = &COMING;
-    let Ok(mut c) = lock.lock() else { return installed().is_some() };
-    if *c && installed().is_none() {
-        let end = Instant::now() + within;
-        while *c && installed().is_none() {
-            let Some(left) = end.checked_duration_since(Instant::now()) else { break };
-            match ready.wait_timeout(c, left) {
-                Ok((next, _)) => c = next,
-                Err(_) => return installed().is_some(),
-            }
+    wait_for_renderer_unless(within, &|| false)
+}
+
+/// [`wait_for_renderer`], given up as soon as `stopped` says so: a thread whose picture is no longer
+/// wanted must not keep a closing app waiting for its graphics.
+pub fn wait_for_renderer_unless(within: Duration, stopped: &dyn Fn() -> bool) -> bool {
+    wait_until_installed(&COMING, &|| installed().is_some(), within, stopped)
+}
+
+/// How often a wait for the renderer asks whether it is still wanted.
+const ASK_STOPPED: Duration = Duration::from_millis(50);
+
+fn wait_until_installed(coming: &(Mutex<bool>, Condvar), installed: &dyn Fn() -> bool, within: Duration, stopped: &dyn Fn() -> bool) -> bool {
+    let (lock, ready) = coming;
+    let Ok(mut c) = lock.lock() else { return installed() };
+    let end = Instant::now() + within;
+    while *c && !installed() && !stopped() {
+        let Some(left) = end.checked_duration_since(Instant::now()) else { break };
+        match ready.wait_timeout(c, left.min(ASK_STOPPED)) {
+            Ok((next, _)) => c = next,
+            Err(_) => return installed(),
         }
     }
-    installed().is_some()
+    installed()
 }
 
 /// Pictures being drawn, and whether the process has stopped drawing them: a picture still on
@@ -207,10 +218,14 @@ pub fn png_with_body_labels(
 ) -> Result<(Png, BodyLabels), String> {
     let world = session.world_state().map_err(|e| e.to_string())?;
     let bodies = snapshot_body_refs(session, &world)?;
-    if bodies.len() != scene.meshes.len() {
+    // The scene draws the welds' beads after the bodies. A bead is no body: it covers what is
+    // behind it and gets no label.
+    let drawn = session.drawn_world_state().map_err(|e| e.to_string())?;
+    if view::visible_body_meshes(session, &drawn).count() != scene.meshes.len() {
         return Err("the scene meshes do not match the design's shown bodies".into());
     }
-    let visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    let mut visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    visibility.truncate(bodies.len());
     let renderer = installed();
     let Picture { mut rgba, renderer } = if transparent {
         rgba_transparent_with(renderer.as_deref(), scene, cam, width, height)?
@@ -394,6 +409,37 @@ mod tests {
         assert_eq!((warning("cpu"), warning("gpu"), warning("gpu-software")), (Some(CPU_WARNING), None, None));
     }
 
+    /// A weld's bead is drawn after the bodies and is no body: a labelled picture of a welded
+    /// design labels the two plates and nothing else.
+    #[test]
+    fn a_labelled_picture_of_a_welded_design_labels_the_bodies_and_not_the_bead() {
+        let mut session = Session::default();
+        for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+            let [length, width, height] = size;
+            let params = json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"});
+            session.execute("solid.box", &params).unwrap();
+        }
+        let world = session.world_state().unwrap();
+        let face = |name: &str, normal: [f64; 3], at: [f64; 3]| {
+            let body = &world.body(name).unwrap().body;
+            let level = |f| body.face_square_level(f, normal.into(), at.into()).unwrap();
+            let index = (0..body.face_count()).find(|&f| level(f).is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+            json!({"face": at, "body": name, "index": index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        session.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}})).unwrap();
+
+        let cam = Camera::default();
+        let mut scene = view::scene(&session, &cam).unwrap();
+        assert_eq!(scene.meshes.len(), 3, "the two plates and the bead are drawn");
+        install_test_renderer();
+        let (_, labels) = png_with_body_labels(&session, &mut scene, &cam, 320, 200, false).unwrap();
+        let mut named: Vec<&str> = labels.labelled.iter().map(|l| l.body.body.as_str()).collect();
+        named.sort_unstable();
+        assert_eq!(named, ["Plate", "Stem"]);
+        assert_eq!((labels.unlabelled, labels.hidden), (Vec::new(), Vec::new()));
+    }
+
     /// The desktop app shows its start page while its renderer is still being set up: a picture
     /// asked for meanwhile, off the window's thread, waits for it instead of failing (#1210).
     #[test]
@@ -410,6 +456,19 @@ mod tests {
         let t = Instant::now();
         let _ = wait_for_renderer(Duration::from_secs(10));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The Start page's picture thread is told to stop when the app closes, also while the renderer is still being
+    /// set up: it leaves the wait at once, without a renderer, instead of after the whole minute (#36829 review).
+    #[test]
+    fn a_picture_thread_told_to_stop_no_longer_waits_for_the_renderer() {
+        let coming = (Mutex::new(true), Condvar::new());
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stopped = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
+        let t = Instant::now();
+        assert!(!wait_until_installed(&coming, &|| false, Duration::from_secs(60), &stopped));
+        assert!(t.elapsed() < Duration::from_secs(30), "waited {:?}", t.elapsed());
+        assert_eq!(asked.into_inner(), 3, "asked before each wait, and not again once stopped");
     }
 
     #[test]

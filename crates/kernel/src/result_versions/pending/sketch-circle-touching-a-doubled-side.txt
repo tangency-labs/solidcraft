@@ -1,1 +1,0 @@
-sketch: a circle that touches a side with a second line drawn on it from the touch is a region again, so an Extrude of every region fills it, where the disc was left out before

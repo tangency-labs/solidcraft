@@ -1,0 +1,160 @@
+//! The size of a fillet the general builder is asked for where the size asked does not fit: the largest that
+//! builds, found in few whole beads, and its telling in mm (AlexanderMech, 22 Dec: refused only where none
+//! fits), W377. The direct prisms and rings have their own ([`super::fitted`]).
+
+use std::f64::consts::FRAC_1_SQRT_2;
+
+use solidcraft_kernel::Body;
+
+use super::{END_FIT, FilletFace, FilletPick, FilletSize, WeldNotice, dot, fillet_size, joint_faces, leg_room, quick_fillet};
+use crate::weld::WeldSettings;
+
+/// The share of a size that ends right on a face's edge tried where that size itself does not build, as the
+/// size a kernel's refusal names always was.
+const UNDER: f64 = 0.98;
+
+/// The smallest share of the size tried where neither a face's edge nor the kernel says how far a leg reaches,
+/// and the smallest that all the joints of a weld take for the sake of a narrow one ([`one_size`]).
+const LEAST: f64 = 0.5;
+
+/// The most whole beads built between one that fits and one that does not: from the steps of a quarter of the
+/// size to a 64th of it. Each takes a tenth of a second on a straight joint, seconds on a round one.
+const MOST_HALVINGS: usize = 4;
+
+/// The sizes to try, as shares of the size asked.
+pub(super) struct Tries {
+    /// Largest first.
+    steps: Vec<f64>,
+    /// The share whose leg ends on a face's edge, or that the kernel names: none larger fits.
+    end: Option<f64>,
+    /// The longer leg of the size asked (mm).
+    leg: f64,
+}
+
+/// The sizes to try along `picks`, one for them all: where the first leg runs off its face ([`leg_room`]) or as
+/// long as the kernel's refusal says (`told`, mm), a little under it, the thinner sheet's thickness (`sheet`),
+/// the shares a bend tighter than the leg leaves (`bends`, an end where the bead is swept round it: true), and
+/// three quarters and half of the size.
+pub(super) fn tries(
+    picks: &[FilletPick],
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+    told: Option<f64>,
+    sheet: Option<f64>,
+    (bends, swept): (Vec<f64>, bool),
+) -> Tries {
+    // half the corner's angle as its cosine: a throat, and a concave face's dip, over its legs
+    let half = picks
+        .iter()
+        .find_map(|pick| joint_faces(pick, parts))
+        .map(|(_, on)| ((1.0 - dot(on[0].2, on[1].2)) / 2.0).max(0.0).sqrt())
+        .filter(|half| *half > 1e-6)
+        .unwrap_or(FRAC_1_SQRT_2);
+    let dip = if let FilletFace::Concave { depth } = face { depth } else { 0.0 };
+    let (leg, share): (f64, Box<dyn Fn(f64) -> f64>) = match size {
+        FilletSize::Legs([z1, z2]) => (z1.max(z2), Box::new(move |leg| leg / z1.max(z2))),
+        FilletSize::Throat(a) => ((a + dip) / half, Box::new(move |leg| (leg * half - dip) / a)),
+    };
+    let fits = |k: &f64| *k > 0.0 && *k < 1.0;
+    let room = picks.iter().filter_map(|pick| leg_room(pick, parts, size, face)).map(|room| room.share).reduce(f64::min);
+    // (the kernel's search stops up to END_FIT, its own fit tolerance, short of an edge it cannot prove a toe to
+    // lie right on: the leg it names there is the edge's, which builds a hair shorter and is told in full)
+    let legs = |k: f64| match size {
+        FilletSize::Legs([z1, z2]) => [k * z1, k * z2],
+        FilletSize::Throat(a) => [(k * a + dip) / half; 2],
+    };
+    let at_edge = told.zip(room).is_some_and(|(leg, k): (f64, f64)| legs(k).iter().any(|own| (own - leg).abs() <= 1.1 * END_FIT));
+    let named = told.map(&share);
+    let limit = named.filter(|_| !at_edge);
+    let end = room.into_iter().chain(limit).chain(bends.iter().copied().filter(|_| swept).reduce(f64::max)).filter(fits).reduce(f64::min);
+    let mut steps: Vec<f64> = end.into_iter().chain(named).flat_map(|k| [k, UNDER * k]).chain([0.75, LEAST]).collect();
+    steps.extend(bends);
+    // (a sheet's thickness is read to a hundredth: the least it may be too)
+    steps.extend(sheet.into_iter().flat_map(|t| [share(t), share(t - 0.5 * END_FIT)]));
+    steps.retain(|k| fits(k) && end.is_none_or(|end| *k <= end));
+    steps.sort_by(|a, b| b.total_cmp(a));
+    steps.dedup();
+    Tries { steps, end, leg }
+}
+
+impl Tries {
+    /// These sizes and no others, largest first.
+    pub(super) fn only(steps: Vec<f64>) -> Self {
+        Self { end: steps.first().copied(), steps, leg: 0.0 }
+    }
+
+    /// The largest share `build` makes a bead of, and that bead. One or two builds where an
+    /// edge or the kernel names the end and it holds, at most eight steps and [`MOST_HALVINGS`] more otherwise.
+    pub(super) fn largest<T>(&self, mut build: impl FnMut(f64) -> Option<T>) -> Option<(f64, T)> {
+        let mut bad = 1.0;
+        let (mut good, mut made) = self.steps.iter().find_map(|&k| {
+            let made = build(k);
+            if made.is_none() {
+                bad = k;
+            }
+            Some((k, made?))
+        })?;
+        // (at the end named, or just under it)
+        if self.end.is_some_and(|end| good >= UNDER * end) {
+            return Some((good, made));
+        }
+        for _ in 0..MOST_HALVINGS {
+            if (bad - good) * self.leg <= END_FIT {
+                break;
+            }
+            let k = 0.5 * (good + bad);
+            match build(k) {
+                Some(larger) => (good, made) = (k, larger),
+                None => bad = k,
+            }
+        }
+        Some((good, made))
+    }
+}
+
+/// Whether joints too narrow for `size` still take half of it or more, each where a face's edge ends its leg:
+/// all of `picks` are then laid at one size that fits, none left bare (B12-6).
+pub(super) fn one_size(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> bool {
+    picks.iter().filter_map(|pick| leg_room(pick, parts, size, face)).map(|room| room.share).reduce(f64::min).is_some_and(|k| k >= LEAST)
+}
+
+/// The bead of each of `picks` alone where its own narrow face ends its leg, and the notice that names the
+/// face; those with no such bead left out.
+pub(super) fn each_alone(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Vec<(Body, WeldNotice)> {
+    let alone = |pick: &FilletPick| {
+        let room = leg_room(pick, parts, size, face).filter(|room| room.share < 1.0)?;
+        let fitted = match size {
+            FilletSize::Legs(legs) => FilletSize::Legs(legs.map(|z| z * room.share)),
+            FilletSize::Throat(a) => FilletSize::Throat(a * room.share),
+        };
+        let part = parts.get(room.part)?.0.to_owned();
+        let bead = quick_fillet(pick, parts, fitted, face, None)?;
+        Some((bead, WeldNotice::LegCapped { part, rising: room.rising, asked: room.asked, legs: room.fits }))
+    };
+    picks.iter().filter_map(alone).collect()
+}
+
+/// How the size built is named after the notice that it is not the one asked.
+const NAMED: &str = "The largest size that fits";
+
+/// The size in mm said beside `notices`' [`WeldNotice::SizeReduced`], and which side it is where the other
+/// (`far`) may have its own (B41-10). Said again, the new one stands.
+pub(super) fn told(s: &WeldSettings, far: bool, notices: &mut Vec<WeldNotice>) {
+    notices.retain(|n| !matches!(n, WeldNotice::Curved(words) if words.starts_with(NAMED)));
+    let reduced = |(i, n): (usize, &WeldNotice)| if let WeldNotice::SizeReduced { share } = n { Some((i, *share)) } else { None };
+    let (Some((at, share)), Ok(size)) = (notices.iter().enumerate().find_map(reduced), fillet_size(s)) else { return };
+    // (down to a hundredth: typed as the size, it fits)
+    let mm = |asked: f64| (100.0 * share * asked + 1e-6).floor() / 100.0;
+    let words = match size {
+        FilletSize::Throat(a) => format!("a {:.2} mm, not {a:.2} mm", mm(a)),
+        FilletSize::Legs([z, wide]) if (z - wide).abs() < 1e-9 => format!("z {:.2} mm, not {z:.2} mm", mm(z)),
+        FilletSize::Legs([z1, z2]) => format!("z1 {:.2} and z2 {:.2} mm, not {z1:.2} and {z2:.2} mm", mm(z1), mm(z2)),
+    };
+    let side = match (far, s.both_sides) {
+        (true, _) => " on the other side",
+        (false, true) => " on the arrow side",
+        (false, false) => "",
+    };
+    notices.insert(at + 1, WeldNotice::Curved(format!("{NAMED}{side}: {words}.")));
+}

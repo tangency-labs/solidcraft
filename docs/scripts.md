@@ -74,11 +74,26 @@ With this option, `run`, `eval` and its alias `inspect` exit with status 1 if
 the STEP, mesh or point cloud reader reports any warning, even a minor repair.
 A STEP part that the check of the imported parts repaired, or finds needs repair,
 is a warning too. That check ends after the read, and the command waits for it
-with or without this option.
+with or without this option. Without it, a part that needs repair is still
+named on stderr.
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
 their normal behavior.
+
+## Stop on a warning in the timeline
+
+A feature can compute and still carry a warning, for example an extrude whose joined piece doesn't
+touch the body it joins. The app shows a yellow sign on it. `eval` has it in its report, as the
+feature's `warning` in `timeline`, and exits with status 0. To keep a design free of warnings in CI, use
+
+```sh
+solidcraft-cli eval design.sc --fail-on-warnings --quiet
+```
+
+With this option, `eval` and its alias `inspect` list every feature that has a warning on stderr, one
+per line, and exit with status 1 after the report, even with `--allow-errors`. A linked design's own
+warnings are not listed: check each file by itself.
 
 ## A design another build saved
 
@@ -97,6 +112,15 @@ part.sc: warning: L came out differently when this version of SolidCraft rebuilt
 Press-in hardware in a sheet metal body that came out the same has a line of its own when its length
 changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
 "it is shown as rebuilt".
+
+A body the saved model does not have, which this build makes from the same steps, has a line too: its
+volume, and that it is used. (Opened in the app, or by a `doc.open` step, it is left out where its step
+built when the design was saved, and the app says how to bring it in.)
+
+A sketch the rebuild has somewhere else, or no longer solves, has a line too, with how far its points or
+radii moved at most. It ends the same way. A design with no body keeps no model: there only sketches with
+a line or circle tangent to a spline, conic or ellipse are compared, with the design an older version
+stored, and the line is on stderr alone.
 
 The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
 only when something differs. When `run --results` prints a plain list of results (without `--timings` or

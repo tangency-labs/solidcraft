@@ -52,6 +52,7 @@ mod browser {
         color: Option<[f32; 3]>,
         display_only_edges: bool,
         smooth_edges: Vec<bool>,
+        tangent_edges: Vec<bool>,
         sharp_edges: Vec<bool>,
     }
 
@@ -159,6 +160,7 @@ mod browser {
                     color: entry.color,
                     display_only_edges: entry.mesh.display_only_edges,
                     smooth_edges: entry.mesh.smooth_edges.clone(),
+                    tangent_edges: entry.mesh.tangent_edges.clone(),
                     sharp_edges: entry.mesh.sharp_edges.clone(),
                     mesh: entry.mesh,
                 })
@@ -177,10 +179,11 @@ mod browser {
             let entries = self
                 .entries
                 .into_iter()
-                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, sharp_edges }| {
+                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, tangent_edges, sharp_edges }| {
                     let m = Arc::make_mut(&mut mesh);
                     m.display_only_edges = display_only_edges;
                     m.smooth_edges = smooth_edges;
+                    m.tangent_edges = tangent_edges;
                     m.sharp_edges = sharp_edges;
                     context::Entry { name, index: None, mesh, color, exact: None, detached_companion: false }
                 })
@@ -324,7 +327,7 @@ pub(super) fn result(app: &SolveApp) -> Option<&Result<Preview, String>> {
 }
 
 pub(super) fn ready(app: &SolveApp) -> Option<&Preview> {
-    if extrusion::preview(app).is_some() {
+    if extrusion::preview(app).is_some() || cage::draws_cage(app) {
         return None;
     }
     if edit_face(app) && key(app).is_some() {
@@ -551,6 +554,7 @@ mod tests {
                 actual.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count(),
                 expected.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count()
             );
+            assert_eq!(actual.mesh.tangent_edges, expected.mesh.tangent_edges);
             assert_eq!(
                 actual.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count(),
                 expected.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count()
@@ -668,9 +672,24 @@ mod tests {
         assert!(!combined.is_empty(), "the actual combined CAD result still renders");
         assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
         assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
+        let lit = |app: &SolveApp| crate::viewport::build_highlight(app).merged().tris;
+        let plain = lit(&app);
+        app.session.execute("inspect.zebra", &json!({})).unwrap();
+        assert_eq!(lit(&app), plain, "Zebra does not light the source surface's faces over the result");
+        app.session.execute("inspect.zebra", &json!({"clear":true})).unwrap();
+        assert!(app.session.analysis.is_none());
         app.forms_prototype.show_combination = false;
         let (restored, _) = draw(&mut app);
         assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");
+        // Cage only draws the cage, the box's six faces of four triangles, not the result, and
+        // Base comes back beside it. What Finish makes and its report stay.
+        app.forms_prototype.show_combination = true;
+        (app.ui.forms_cage, app.ui.forms_cage_only) = (true, true);
+        assert!(ready(&app).is_none() && matches!(result(&app), Some(Ok(_))));
+        assert_eq!(controls::commit_params(&app).unwrap()["operation"], "join");
+        let (caged, replaced) = draw(&mut app);
+        assert_eq!(caged.len(), 6 * 4 * 3 * crate::gpu::TRI_SIZE);
+        assert!(!replaced.iter().any(|name| name == "Base"), "{replaced:?}");
     }
 
     /// Edit Face in Form mode previews the Edit Face Finish adds, not the cage's subdivision

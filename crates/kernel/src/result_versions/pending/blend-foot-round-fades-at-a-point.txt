@@ -1,0 +1,1 @@
+blend: The round of a foot beside a face that closes to a point is built and gets thinner until it ends in the point; it was refused, or made at a smaller radius (#16948).

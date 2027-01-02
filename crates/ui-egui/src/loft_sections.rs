@@ -212,9 +212,10 @@ fn joins(s: &Session, kind: &Kind, picks: &[Sel], sections: &[Vec<usize>], order
 }
 
 /// Whether the picks of a Surface Loft can close back onto the first section (#34056): three or
-/// more sections, all of flat sketches, both ends at Position and nothing in the rail rows.
+/// more sections, all of flat sketches, both ends at Position, nothing in the rail rows and the whole
+/// loft kept (#36116).
 fn can_close(s: &Session, d: &Dialog) -> bool {
-    let Kind::Surface(Surf::Loft { continuity, .. }) = &d.kind else { return false };
+    let Kind::Surface(Surf::Loft { continuity, keep_between: None, .. }) = &d.kind else { return false };
     let Some((sections, rails)) = d.inputs.split_first() else { return false };
     let picks = &sections.items;
     if picks.len() < 3 || *continuity != [Continuity::G0; 2] || rails.iter().any(|rail| !rail.items.is_empty()) {

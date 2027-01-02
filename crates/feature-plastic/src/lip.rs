@@ -175,7 +175,7 @@ fn asm_edges(asm: &Assembly, lp: &[AUse]) -> Result<Vec<RimEdge>> {
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
             let (s, t) = asm.ends(u).ok_or_else(|| fail("edge"))?;
             let (a, b) = (asm.point(s).ok_or_else(|| fail("vertex"))?, asm.point(t).ok_or_else(|| fail("vertex"))?);
-            Ok(RimEdge { a, b, forward: u.forward, curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval })
+            Ok(RimEdge { a, b, forward: u.forward, curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval })
         })
         .collect()
 }
@@ -385,7 +385,7 @@ fn form_above(asm: &mut Assembly, e: u32, forward: bool, a: u32, b: u32, up: Vec
     let (s, t) = if forward { (a, b) } else { (b, a) };
     let top = asm.edge(curve, interval, s, t)?;
     if let Some(x) = asm.edges.get_mut(top as usize) {
-        x.nurbs = Some(moved);
+        x.nurbs = Some(moved.into());
     }
     Ok(Some((AUse { edge: top, forward, given: None }, swept)))
 }
@@ -436,7 +436,7 @@ fn wall(p: &Piece, n: Vec3, bottom: &AUse, top: &AUse, up_a: u32, up_b: u32, rig
     // On the swept form of the edge below, the natural normal is the edge's direction × n: out
     // on the right of a use that runs the edge's way.
     let natural_out = if form.is_some() { bottom.forward == right } else { natural_out };
-    Ok(AFace { surface, nurbs: form, natural_out, loops: vec![lp], shell, domain: None })
+    Ok(AFace { surface, nurbs: form.map(Into::into), natural_out, loops: vec![lp], shell, domain: None })
 }
 
 /// Raise the band of the planar face at `at` that runs `width` wide along its outer loop

@@ -1,0 +1,56 @@
+{
+  "en": {
+    "measure.area_centroid": "Centroid",
+    "measure.area_moments": "Second moments of area",
+    "measure.area_x_axis": "X axis",
+    "measure.area_y_axis": "Y axis"
+  },
+  "de": {
+    "measure.area_centroid": "Schwerpunkt",
+    "measure.area_moments": "Flächenträgheitsmomente",
+    "measure.area_x_axis": "X-Achse",
+    "measure.area_y_axis": "Y-Achse"
+  },
+  "ko": {
+    "measure.area_centroid": "도심",
+    "measure.area_moments": "단면 2차 모멘트",
+    "measure.area_x_axis": "X축",
+    "measure.area_y_axis": "Y축"
+  },
+  "ar": {
+    "measure.area_centroid": "المركز الهندسي",
+    "measure.area_moments": "عزوم المساحة الثانية",
+    "measure.area_x_axis": "المحور X",
+    "measure.area_y_axis": "المحور Y"
+  },
+  "he": {
+    "measure.area_centroid": "מרכז השטח",
+    "measure.area_moments": "מומנטים שניים של השטח",
+    "measure.area_x_axis": "ציר X",
+    "measure.area_y_axis": "ציר Y"
+  },
+  "ja": {
+    "measure.area_centroid": "図心",
+    "measure.area_moments": "断面二次モーメント",
+    "measure.area_x_axis": "X 軸",
+    "measure.area_y_axis": "Y 軸"
+  },
+  "vi": {
+    "measure.area_centroid": "Trọng tâm",
+    "measure.area_moments": "Mô men quán tính diện tích",
+    "measure.area_x_axis": "Trục X",
+    "measure.area_y_axis": "Trục Y"
+  },
+  "zh": {
+    "measure.area_centroid": "形心",
+    "measure.area_moments": "截面二次矩",
+    "measure.area_x_axis": "X 轴",
+    "measure.area_y_axis": "Y 轴"
+  },
+  "fr": {
+    "measure.area_centroid": "Centre de gravité",
+    "measure.area_moments": "Moments quadratiques",
+    "measure.area_x_axis": "Axe X",
+    "measure.area_y_axis": "Axe Y"
+  }
+}

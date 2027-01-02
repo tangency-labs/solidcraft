@@ -33,3 +33,24 @@ fn two_pipes_0_70_0_saved_parting_from_one_circle_far_out_open_the_same() {
     let now = measured(&mut s, "volume_mm3");
     assert!(same(now), "the rebuild: {now:?}");
 }
+
+/// `notched-post-one-stretch-rounded-0.70.0.sc`, saved by SolidCraft 0.70.0: a post of radius 4, 12 high,
+/// two notches 1.4 wide cutting its rim into two stretches, the short one rounded 0.3 and the top then
+/// moved up by 1 (#38796). 0.70.0 rounded the long stretch too: 14 faces. Opened, it is shown and kept
+/// as saved, and Undo shows the post with one round, 13 faces. Its volume is the
+/// post's less the notches' and the round's, as `offset_over_features.rs` derives it.
+#[test]
+fn a_notched_post_0_70_0_rounded_on_both_stretches_has_one_round_when_the_step_runs_again() {
+    let mut s = opened("notched-post-one-stretch-rounded-0.70.0.sc");
+    let is = |(volume, faces): (f64, u64), want: f64, count: u64| (volume - want).abs() < 1e-4 && faces == count;
+    let saved = 631.087_813_090;
+    let shown = measured(&mut s, "volume_mm3");
+    assert!(is(shown, saved, 14), "shown as 0.70.0 saved it: {shown:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo"), "{said}");
+    let kept = measured(&mut s, "volume_mm3");
+    assert!(is(kept, saved, 14), "kept as saved: {kept:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let now = measured(&mut s, "volume_mm3");
+    assert!(is(now, 631.418_593, 13), "the rebuild: {now:?}");
+}

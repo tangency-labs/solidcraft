@@ -1,1 +1,0 @@
-blend: where a fillet or chamfer runs out and the face behind it is moved to fill the gap, an open edge whose second end is cut at its first end's point, a rounding of the coordinates along its curve, closes to that point, so the fill is made where the move was refused (#32275)

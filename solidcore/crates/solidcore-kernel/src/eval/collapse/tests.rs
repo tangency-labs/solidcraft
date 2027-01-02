@@ -1568,6 +1568,39 @@ fn a_strip_shift_bound_covers_the_speed_over_the_strip() {
     assert!(strip_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], f64::NAN).is_err());
 }
 
+/// A move within a strip on one knot span is bounded by the surface's speed over that span: on
+/// a net straight in u of legs `h` over [0, 0.5] and `4 h` over [0.5, 1] (speeds 2 h and 8 h), a
+/// move of `o` just before 0.5 is bounded by about `2 h o` by the span's own pieces, where
+/// [`strip_shift_bound`] takes the speed of every column (`8 h o`); with weights it holds too (a
+/// rational quarter cylinder of radius 3, about 4.24 at its end). An empty strip, a strip off the
+/// range across and a move that is not finite are refused.
+#[test]
+fn a_piece_shift_bound_follows_the_span_the_strip_lies_on() {
+    let (o, h) = (1e-3, 0.25);
+    let row = |x: f64| vec![([x, 0.0, 0.0], 1.0), ([x, 0.0, 1.0], 1.0)];
+    let s = spline([1, 1], &[row(0.0), row(h), row(5.0 * h)]);
+    let b = piece_shift_bound(&s, 0, [0.5 - o, 0.5], [0.0, 1.0], o).unwrap();
+    assert!(b >= 2.0 * h * o && b < 2.0 * h * o * (1.0 + 1e-9), "{b}");
+    let b = piece_shift_bound(&s, 0, [0.5, 0.5 + o], [0.0, 1.0], o).unwrap();
+    assert!(b >= 8.0 * h * o && b < 8.0 * h * o * (1.0 + 1e-9), "{b}");
+    let all = strip_shift_bound(&s, 0, [0.5 - o, 0.5], [0.0, 1.0], o).unwrap();
+    assert!(all >= 8.0 * h * o, "{all}");
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let s = spline(
+        [2, 1],
+        &[
+            vec![([3.0, 0.0, 0.0], 1.0), ([3.0, 0.0, 2.0], 1.0)],
+            vec![([3.0, 3.0, 0.0], w), ([3.0, 3.0, 2.0], w)],
+            vec![([0.0, 3.0, 0.0], 1.0), ([0.0, 3.0, 2.0], 1.0)],
+        ],
+    );
+    let b = piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], o).unwrap();
+    assert!(b >= o * 2.0 * w * 3.0 && b < o * 20.0, "{b}");
+    assert!(piece_shift_bound(&s, 0, [1.0, 1.0], [0.0, 1.0], o).is_err());
+    assert!(piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.5], o).is_err());
+    assert!(piece_shift_bound(&s, 0, [1.0 - o, 1.0], [0.0, 1.0], f64::NAN).is_err());
+}
+
 /// A dense periodic wavy loft-like B-spline (361 x 12 control points, closed in u) certifies as
 /// non-collapsed in O(1), still refuses off-range parameters, and handles sub-range queries;
 /// a dense pinched B-spline with one collapsed boundary row still reports its pole there.

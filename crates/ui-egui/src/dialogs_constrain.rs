@@ -7,7 +7,7 @@
 //! in place of a single reference. A line says how free the moving part is with the previewed rule.
 
 use crate::dialogs::tool_body::ToolBody;
-use crate::tool_form::{Control, Field};
+use crate::tool_form::{Accessory, Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::joints::{self, Constraint, RefShape};
@@ -15,7 +15,7 @@ use solidcraft_engine::doc::{Document, expr};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, picked_snap, side_pick, snap_in};
+use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, neither_moves, picked_snap, side_pick, snap_in};
 use crate::length_input;
 use crate::selection::{PLANAR_FACES, SelInput, same_item};
 
@@ -434,18 +434,73 @@ fn editing(f: &ConstrainForm, inputs: &[SelInput]) -> Option<u64> {
     inputs.iter().map(|i| i.items.first()).eq(sides.iter().map(Option::as_ref)).then_some(*id)
 }
 
+/// The rule the dialog is making: Center while Center is on, whatever Type was left at.
+fn rule_shown(f: &ConstrainForm) -> Option<Constraint> {
+    if f.center { Some(Constraint::Center) } else { f.rule }
+}
+
+/// A new rule between two parts that are both held moves neither, as the Joint dialog says it
+/// (#12867): said under the picks, where it shows without scrolling, with a button to unground one,
+/// so the preview shows the rule placing it.
+fn grounded_note(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &[SelInput]) {
+    let Some(rule) = rule_shown(f).filter(|_| editing(f, inputs).is_none()) else { return };
+    let parts = command_and_parts(app, f, inputs).1;
+    let Some(held) = parts.and_then(|pair| neither_moves(&app.session.doc, label(rule), pair)) else { return };
+    let mut unground = false;
+    let button = tr!("joint.unground_part", occurrence = &held.name);
+    host.show([
+        Field::warning("both_grounded", &held.why),
+        Field::action("unground", &button, true, &mut unground).target("dialog:constrain_unground"),
+    ]);
+    if unground {
+        f.error = app.run("occurrence.ground", json!({"occurrence": held.occurrence, "grounded": false})).err();
+    }
+}
+
+/// A rule in the list of those between the two parts, and which of its buttons was clicked.
+struct ListedRule {
+    id: u64,
+    /// The ids of its two lines in the dialog.
+    lines: [String; 2],
+    text: String,
+    suppressed: bool,
+    targets: [String; 3],
+    clicked: [bool; 3],
+}
+
+impl ListedRule {
+    fn new((id, name, rule, suppressed): (u64, String, Constraint, bool)) -> Self {
+        let targets = ["edit", "suppress", "delete"].map(|action| format!("dialog:{action}:{name}"));
+        let lines = ["label", "actions"].map(|line| format!("constraint_{id}_{line}"));
+        Self { id, lines, text: format!("{name} ({})", label(rule)), suppressed, targets, clicked: [false; 3] }
+    }
+
+    /// Its name, then Edit, Suppress and Delete.
+    fn fields(&mut self) -> [Field<'_>; 2] {
+        let [edit, toggle, delete] = &mut self.clicked;
+        let suppress = if self.suppressed { "Unsuppress" } else { "Suppress" };
+        let buttons = vec![
+            (self.targets[0].as_str(), solidcraft_ui_text::tr_label("Edit"), true, edit),
+            (self.targets[1].as_str(), solidcraft_ui_text::tr_label(suppress), true, toggle),
+            (self.targets[2].as_str(), solidcraft_ui_text::tr_label("Delete"), true, delete),
+        ];
+        [Field::hint(&self.lines[0], &self.text), Field::control(&self.lines[1], Control::Actions { buttons })]
+    }
+}
+
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
+    grounded_note(app, host, f, inputs);
     if !fit.is_empty() {
         offer_recalled(app, f, &fit);
         let kept = f.rule.and_then(|r| fit.iter().position(|c| *c == r));
         let mut pos = kept.unwrap_or(0);
-        let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
-        host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
+        let options: Vec<(&str, &str)> = fit.iter().map(|c| (label(*c), rule_icon(*c))).collect();
+        host.show([Field::accessory("constrain_type", Accessory::IconChoice { label: tr!("constrain.type"), options, selected: &mut pos })]);
         // A rule chosen in the Type row stays; one the row fell back to may give way to the
         // recalled rule when the picks change.
         if pos != kept.unwrap_or(0) {
@@ -515,31 +570,28 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
             host.show([if waiting { Field::hint("waiting", &message) } else { Field::error_status("problem", &message) }]);
         }
     }
-    // The rules already between the two parts, and how free the moving one is.
+    // How free the moving part is, then the rules already between the two parts.
     if let Some((a, b)) = parts.or(f.pair) {
+        // A root datum is held even when picked on the second side.
+        let moving = if b == 0 { a } else { b };
+        let (text, warn) = match app.preview.placed.as_ref().filter(|_| parts.is_some()) {
+            Some(reply) => freedom(&app.session.doc, reply, moving),
+            None => saved_freedom(app, f, moving),
+        };
+        host.show([if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
         let rules = between(&app.session.doc, (a, b));
-        if !rules.is_empty() {
-            host.show([Field::hint("between", tr!("constrain.between"))]);
+        let mut listed: Vec<ListedRule> = rules.into_iter().map(ListedRule::new).collect();
+        if !listed.is_empty() {
+            let count = listed.len();
+            // The name on its own line, its buttons under it: a long name keeps them in the panel.
+            let children = listed.iter_mut().flat_map(ListedRule::fields).collect();
+            host.show([Field::accessory(
+                "constrain_between",
+                Accessory::CountedSection { label: tr!("constrain.between"), expanded: true, count, children },
+            )]);
         }
         let mut load_id = None;
-        for (id, name, rule, suppressed) in rules {
-            // The name on its own line, its buttons under it: a long name keeps them in the panel.
-            let text = format!("{name} ({})", label(rule));
-            let (mut edit, mut toggle, mut delete) = (false, false, false);
-            let targets = ["edit", "suppress", "delete"].map(|action| format!("dialog:{action}:{name}"));
-            host.show([
-                Field::hint(&format!("constraint_{id}_label"), &text),
-                Field::control(
-                    &format!("constraint_{id}_actions"),
-                    Control::Actions {
-                        buttons: vec![
-                            (&targets[0], solidcraft_ui_text::tr_label("Edit"), true, &mut edit),
-                            (&targets[1], solidcraft_ui_text::tr_label(if suppressed { "Unsuppress" } else { "Suppress" }), true, &mut toggle),
-                            (&targets[2], solidcraft_ui_text::tr_label("Delete"), true, &mut delete),
-                        ],
-                    },
-                ),
-            ]);
+        for ListedRule { id, suppressed, clicked: [edit, toggle, delete], .. } in listed {
             if edit {
                 load_id = Some(id);
             }
@@ -553,13 +605,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         if let Some(id) = load_id {
             load(app, f, inputs, active, id);
         }
-        // A root datum is held even when picked on the second side.
-        let moving = if b == 0 { a } else { b };
-        let (text, warn) = match app.preview.placed.as_ref().filter(|_| parts.is_some()) {
-            Some(reply) => freedom(&app.session.doc, reply, moving),
-            None => saved_freedom(app, f, moving),
-        };
-        host.show([if warn { Field::error_status("freedom", &text) } else { Field::hint("freedom", &text) }.target("dialog:constrain_status")]);
     }
     if let Some(e) = &f.error {
         host.show([Field::error_status("constraint_error", e)]);
