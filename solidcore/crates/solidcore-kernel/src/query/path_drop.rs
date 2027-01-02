@@ -13,6 +13,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::query::face::p1::point_on_face;
+use crate::query::line_beside_axis::Beside;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -86,7 +87,8 @@ pub enum DroppedPath {
 
 /// The `path`'s curves dropped onto face `face` of `b` square to its surface, each within
 /// `tolerance`, and checked against the feet of points along each of them. A curve whose drop
-/// lost a stretch is dropped again in halves.
+/// lost a stretch is dropped again in halves. The feet of a straight line close beside the axis of a
+/// round wall are given by their closed form instead ([`Beside`]).
 ///
 /// # Errors
 ///
@@ -119,7 +121,10 @@ pub fn drop_path(
             .number_control_points()
             .map_or(MOST[0], |n| u32::try_from(n).unwrap_or(MOST[0]));
         let spans = points.saturating_mul(4).max(32).min(most);
-        all.add(onto.drop(k, b, c, c.natural_interval(), Look::over(spans))?);
+        all.add(match Beside::of(k, &onto.surface, c, onto.at_once())? {
+            Some(line) => onto.beside(k, b, c, &line, spans)?,
+            None => onto.drop(k, b, c, c.natural_interval(), Look::over(spans))?,
+        });
         if all.on && all.off {
             return Ok(DroppedPath::RunsOff);
         }
@@ -211,6 +216,31 @@ impl Onto {
         (JUMP * self.tolerance).min(AT_ONCE)
     }
 
+    /// The feet of `c`, a straight line close beside the axis, by their closed form, held against the
+    /// feet found on the face as a drop is: whether all, some or none of them lie on it.
+    fn beside(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        line: &Beside,
+        spans: u32,
+    ) -> Result<Dropped> {
+        let Some(feet) = line.feet(k, self.tolerance)? else {
+            return Ok(Dropped {
+                on: true,
+                lost: true,
+                ..Dropped::default()
+            });
+        };
+        let (over, at) = (c.natural_interval(), places(spans, true));
+        let (mut out, _) = self.against_feet(k, b, c, &over, vec![feet], &at)?;
+        if !out.on {
+            out.pieces.clear();
+        }
+        Ok(out)
+    }
+
     /// `c` over `interval`, dropped and held against its feet as `look` says.
     fn drop(
         &self,
@@ -246,33 +276,11 @@ impl Onto {
                 }
             }
         };
-        let mut out = Dropped {
-            pieces,
-            ..Dropped::default()
-        };
-        let mut feet: Vec<Foot> = Vec::new();
-        for at in places(spans, beside) {
-            let t = interval.evaluate(at);
-            let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
-                out.off = true;
-                feet.clear();
-                continue;
-            };
-            out.on = true;
-            out.lost |= foot.of.is_empty();
-            if let Some(before) = feet.last().filter(|_| !out.lost) {
-                match self.joined(k, b, c, before.clone(), &foot, &out.pieces)? {
-                    Joined::Yes => {}
-                    Joined::Off => out.off = true,
-                    Joined::Lost => out.lost = true,
-                }
-            }
-            if out.on && out.off {
-                return Ok(out);
-            }
-            feet.push(foot);
+        let (mut out, feet) =
+            self.against_feet(k, b, c, &interval, pieces, &places(spans, beside))?;
+        if out.on && out.off {
+            return Ok(out);
         }
-        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
         let mut long = false;
         if !out.lost {
             out.pieces = self.each_once(k, &feet, out.pieces)?;
@@ -336,6 +344,47 @@ impl Onto {
             Extent1d::from_min_max(middle, interval.max()),
         ];
         self.parts(k, b, c, parts, look)
+    }
+
+    /// `pieces` held against the feet of `c` at the `places` of `interval`, and those feet: whether each
+    /// lies on a piece, the pieces run on from one to the next, and all of them lie on the surface.
+    fn against_feet(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        pieces: Vec<Curve>,
+        places: &[f64],
+    ) -> Result<(Dropped, Vec<Foot>)> {
+        let mut out = Dropped {
+            pieces,
+            ..Dropped::default()
+        };
+        let mut feet: Vec<Foot> = Vec::new();
+        for &at in places {
+            let t = interval.evaluate(at);
+            let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
+                out.off = true;
+                feet.clear();
+                continue;
+            };
+            out.on = true;
+            out.lost |= foot.of.is_empty();
+            if let Some(before) = feet.last().filter(|_| !out.lost) {
+                match self.joined(k, b, c, before.clone(), &foot, &out.pieces)? {
+                    Joined::Yes => {}
+                    Joined::Off => out.off = true,
+                    Joined::Lost => out.lost = true,
+                }
+            }
+            if out.on && out.off {
+                return Ok((out, feet));
+            }
+            feet.push(foot);
+        }
+        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
+        Ok((out, feet))
     }
 
     /// [`Self::drop`] over each of `parts` of an interval that `look` was for.

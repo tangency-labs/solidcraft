@@ -41,6 +41,7 @@ pub mod farthest_point;
 pub mod flush_contact;
 pub mod joint_offset;
 pub mod like_features;
+pub mod line_beside_axis;
 pub mod line_contact;
 mod line_meeting;
 pub mod r#loop;
