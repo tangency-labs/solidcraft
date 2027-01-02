@@ -1402,29 +1402,34 @@ fn move_features_keeps_a_picture_and_a_mirrored_part_on_the_moved_face() {
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
     let picture = crate::tests::image_file(&png.into_inner());
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block", "name": "Block"}));
-    run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 8}));
-    let foot = run(&mut s, "component.create", json!({"name": "Foot", "activate": true}))["component"].as_u64().unwrap();
-    run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Pad"}));
-    run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "solid.mirror", json!({"components": ["Foot:1"], "plane": {"face": [40, 15, 5]}}));
-    let part = new_part(&mut s, false);
-    run(&mut s, "component.move_features", json!({"features": ["Block"], "component": part}));
-    // The picture's height, and the lower end in X of the mirror image of the foot's box.
-    let stand = |s: &Session| {
-        let canvas = &s.doc.canvases[0];
-        let plane = s.doc.canvas_plane_local(&s.doc.param_values().0, canvas, &s.model.state());
-        let feet = s.doc.placements().into_iter().filter(|(c, ..)| *c == foot);
-        let ends = feet.flat_map(|(.., m)| [60.0, 65.0].map(|x| solidcraft_doc::apply_point(&m, Vec3::new(x, 0.0, 0.0)).x));
-        (plane.map(|p| p.origin.z), ends.fold(f64::INFINITY, f64::min))
-    };
-    let (height, image) = stand(&s);
-    assert!((height.unwrap() - 10.0).abs() < 1e-9 && (image - 15.0).abs() < 1e-9, "{image}");
-    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "20 mm", "length": "50 mm"}}));
-    let (height, image) = stand(&s);
-    assert!((height.unwrap() - 20.0).abs() < 1e-9, "the picture follows the top face");
-    assert!((image - 35.0).abs() < 1e-9, "the mirrored part follows the side face: {image}");
+    for elsewhere in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block", "name": "Block"}));
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 8}));
+        let foot = run(&mut s, "component.create", json!({"name": "Foot", "activate": true}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Pad"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.mirror", json!({"components": ["Foot:1"], "plane": {"face": [40, 15, 5]}}));
+        // The picture's plane, and the lower end in X of the mirror image of the foot's box.
+        let stand = |s: &Session| {
+            let plane = s.doc.canvas_plane(&s.doc.param_values().0, &s.doc.canvases[0], &s.model.state()).unwrap();
+            let feet = s.doc.placements().into_iter().filter(|(c, ..)| *c == foot);
+            let ends = feet.flat_map(|(.., m)| [60.0, 65.0].map(|x| solidcraft_doc::apply_point(&m, Vec3::new(x, 0.0, 0.0)).x));
+            ([plane.origin, plane.x, plane.normal()], ends.fold(f64::INFINITY, f64::min))
+        };
+        let (before, image) = stand(&s);
+        assert!((before[0].z - 10.0).abs() < 1e-9 && (image - 15.0).abs() < 1e-9, "{before:?} {image}");
+        let part = new_part(&mut s, elsewhere);
+        run(&mut s, "component.move_features", json!({"features": ["Block"], "component": part}));
+        let (now, image) = stand(&s);
+        assert!(same_plane(now, before), "elsewhere {elsewhere}: the picture was at {before:?} and is at {now:?}");
+        assert!((image - 15.0).abs() < 1e-9, "elsewhere {elsewhere}: {image}");
+        run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": "20 mm", "length": "50 mm"}}));
+        let (now, image) = stand(&s);
+        let higher = [before[0] + Vec3::new(0.0, 0.0, 10.0), before[1], before[2]];
+        assert!(same_plane(now, higher), "elsewhere {elsewhere}: the picture follows the top face: {now:?}");
+        assert!((image - 35.0).abs() < 1e-9, "elsewhere {elsewhere}: the mirrored part follows the side face: {image}");
+    }
 }
 
 /// With `history`, a plane on the body's own face, and what is built from it back into the body, go

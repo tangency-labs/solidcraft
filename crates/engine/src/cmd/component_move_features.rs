@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::construct::ConstructGeom;
-use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, PlaneRef, is_identity, mat_inverse, mat_mul};
+use solidcraft_doc::{Document, FaceAnchor, Feature, FeatureKind, Mat, ModelBody, PlaneRef, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::{CopiedProfile, Turned, explicit_planes, external_plane_placement, keep_axes_with_profiles};
@@ -410,6 +410,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(name) = displaced_plane(s, &scratch, &before_errors) {
         return Err(bad(cmd, format!("moving would shift the plane {name}")));
     }
+    keep_pictures(s, &mut scratch);
     s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
@@ -521,6 +522,39 @@ fn displaced_plane(before: &Session, after: &Session, errors: &BTreeMap<u64, boo
     let mut compared = before.doc.features.iter().filter(on_face).filter(|f| !errors.get(&f.id).copied().unwrap_or(false));
     let shifted = |f: &&Feature| place(before, f.id).zip(place(after, f.id)).is_some_and(|(was, is)| !same_place(&was, &is));
     compared.find(shifted).map(|f| f.name.clone())
+}
+
+/// Keeps each picture whose face `after` has in another component where `before` has it. Its place is
+/// measured from the face's own frame, which on some faces starts where the component's origin falls
+/// on them, so that frame lies elsewhere on the face now. A picture whose face was or is not found
+/// stays as it is.
+fn keep_pictures(before: &Session, after: &mut Session) {
+    let (was, now) = (before.model.state(), after.model.state());
+    let places: Vec<_> = before
+        .doc
+        .canvases
+        .iter()
+        .zip(&after.doc.canvases)
+        .map(|(old, new)| {
+            let (old_anchor, new_anchor) = (anchor(&old.plane)?, anchor(&new.plane)?);
+            if old_anchor == new_anchor {
+                return None;
+            }
+            let place = before.doc.resolve_face_anchor(old_anchor, old.component, &was).ok()?;
+            let start = FaceAnchor { coordinates: [0.0, 0.0], x_axis: [1.0, 0.0], ..new_anchor.clone() };
+            let frame = after.doc.resolve_face_anchor(&start, new.component, &now).ok()?;
+            let (at, along) = (frame.to_local(place.origin), frame.dir_to_local(place.x));
+            Some(([at.x, at.y], [along.x, along.y]))
+        })
+        .collect();
+    if places.iter().all(Option::is_none) {
+        return;
+    }
+    for (canvas, place) in after.doc_mut().canvases.iter_mut().zip(places) {
+        if let (Some(anchor), Some((coordinates, x_axis))) = (anchor_mut(&mut canvas.plane), place) {
+            (anchor.coordinates, anchor.x_axis) = (coordinates, x_axis);
+        }
+    }
 }
 
 /// Why the move of `moving` is refused when it would shift body `name`, with what to move too: the
