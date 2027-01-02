@@ -7396,6 +7396,12 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     {
         parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
     }
+    if let FeatureKind::SurfaceMidsurface { straight_on, .. } = &old.kind
+        && cid == "surface.midsurface"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("straight_on").or_insert_with(|| json!(straight_on));
+    }
     // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
     if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
         && cid == "surface.stitch"
@@ -8390,6 +8396,10 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         && before == after
     {
         *form_half_walls = Some(saved.clone());
+    }
+    // So does it keep where the edge between two nearly flat faces lies (#43010): later features picked it.
+    if let (FeatureKind::Thicken { creases_meet: before, .. }, FeatureKind::Thicken { creases_meet, .. }) = (&old.kind, &mut new.kind) {
+        *creases_meet = *before;
     }
     // A perforation keeps its outline through an edit that names no sketch (the Perforate dialog has no outline).
     if let (FeatureKind::SheetPerforate { sketch: Some(before), profiles: picked, .. }, FeatureKind::SheetPerforate { sketch, profiles, .. }) =

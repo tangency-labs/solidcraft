@@ -6238,6 +6238,7 @@ mod tests {
             stitch: true,
             faces_one_way: false,
             bridge_root_fillets: false,
+            straight_on: false,
             remove_original: false,
             tolerance: None,
         };

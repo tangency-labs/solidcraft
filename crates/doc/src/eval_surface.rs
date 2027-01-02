@@ -483,6 +483,7 @@ pub(super) fn eval(
             symmetric,
             form_half_walls,
             form_planar_walls,
+            creases_meet,
             operation,
             targets,
             target_features,
@@ -580,7 +581,8 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric)
+                    let thicken = if *creases_meet { kernel::thicken_creases_meet } else { kernel::thicken };
+                    let thickened = thicken(&source.body, t, *symmetric)
                         .map_err(|e| kernel::failure::and_said(walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e), &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
@@ -2132,6 +2134,7 @@ pub(super) fn eval(
             tolerance,
             bridge_root_fillets,
             faces_one_way,
+            straight_on,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -2177,8 +2180,13 @@ pub(super) fn eval(
                 ..defaults
             };
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let mid::Built { bodies, notes, numbers } =
-                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
+            let sew = match (*stitch, *faces_one_way, *straight_on) {
+                (false, ..) => None,
+                (true, false, _) => Some(mid::Sew::InOrder),
+                (true, true, false) => Some(mid::Sew::OneWay),
+                (true, true, true) => Some(mid::Sew::StraightOn),
+            };
+            let mid::Built { bodies, notes, numbers } = mid::build_at(&mb.body, &opts, &points, &build, sew, *bridge_root_fillets)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();

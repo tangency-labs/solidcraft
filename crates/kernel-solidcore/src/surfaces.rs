@@ -2266,6 +2266,16 @@ pub fn stitch_sheets(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, Sew::Sheets, false, None)
 }
 
+/// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever order
+/// `bodies` come in: the two that run straightest on into each other
+/// (`solidcore_ops::stitch::stitch_sheets_straight_on`). The faces are numbered in the order of
+/// `bodies`, those that are joined together: the sewing's own order goes by which sheets it joins
+/// first, and that changes with the angle between them.
+pub fn stitch_sheets_straight_on(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let places: Vec<usize> = (0..bodies.len()).collect();
+    stitch_using(bodies, tol, Sew::StraightOn, false, Some(&places))
+}
+
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. A gap
 /// wider than a body may have is refused ([`within_widest_gap`]). With no limit requested (`tol`
 /// not positive) it joins as [`stitch`] does: the working tolerance is this adapter's own choice,
@@ -2301,6 +2311,8 @@ enum Sew {
     Uncovered,
     /// Sheets a user sees each side of ([`stitch_sheets`]).
     Sheets,
+    /// Midsurface's ([`stitch_sheets_straight_on`]).
+    StraightOn,
     /// The Sew command's ([`stitch_at_requested_tolerance`]).
     Requested,
     /// The Sew command's, for sheets a user sees each side of
@@ -2499,12 +2511,33 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exemp
 /// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
 /// solid.
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-    thicken_walls(body, thickness, symmetric, false)
+    thicken_walls(body, thickness, symmetric, Walls::default())
 }
 
-/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges is recorded
-/// as made in place of each of them ([`crate::offset_backend::thicken_walls`]).
-pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+/// [`thicken`], and where two flat faces of the sheet turn by less than half a degree beside
+/// another sheet, their offsets share the edge they meet in ([`Walls::creases_meet`]). A wall that
+/// stands on several edges says so at every angle ([`Walls::every_wall`]): two nearly flat faces'
+/// walls are made one by one and two others' by SMLib, which leaves theirs without an origin.
+///
+/// # Errors
+/// Those of [`thicken`].
+pub fn thicken_creases_meet(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_walls(body, thickness, symmetric, Walls { creases_meet: true, every_wall: true })
+}
+
+/// What [`thicken_walls`] does beyond [`thicken`], which saved designs were made with.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Walls {
+    /// A wall that stands on several of the sheet's edges is recorded as made in place of each of
+    /// them ([`crate::offset_backend::thicken_walls`]).
+    pub(crate) every_wall: bool,
+    /// Walls that unite with an edge beside the line its two flat faces meet in
+    /// ([`has_misplaced_crease`]) are made again with the edge on it (#43010).
+    pub(crate) creases_meet: bool,
+}
+
+/// [`thicken`], as `how` says.
+pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, how: Walls) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
@@ -2534,20 +2567,20 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
         }
         if sheets.count > 1 {
             let walls =
-                thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, every_wall).map_err(|refused| with_ways_out(body, symmetric, refused))?;
+                thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, how).map_err(|refused| with_ways_out(body, symmetric, refused))?;
             // Only a centred wall can recover a mitre across an open seam. Keep
             // junctions (#37023) and walls that stayed apart sheet by sheet.
             if !symmetric || !meetings.is_empty() || walls.material_region_count() >= sheets.count {
                 return Ok(walls);
             }
-            return match mitred_walls(body, thickness, &walls, every_wall) {
+            return match mitred_walls(body, thickness, &walls, how.every_wall) {
                 Ok(Some(whole)) => Ok(whole),
                 Err(e @ KernelError::Stopped(_)) => Err(e),
                 Ok(None) | Err(_) => Ok(walls),
             };
         }
     }
-    let in_runs = || match thicken_run_by_run(body, thickness, symmetric, every_wall) {
+    let in_runs = || match thicken_run_by_run(body, thickness, symmetric, how) {
         Ok(Some(whole)) => Some(Ok(whole)),
         Err(e @ KernelError::Stopped(_)) => Some(Err(e)),
         Ok(None) | Err(_) => None,
@@ -2555,7 +2588,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
     // (each refusal's code is read at once: what is tried next may fail in the kernel too, with a
     // code of its own)
-    let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, every_wall) {
+    let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, how.every_wall) {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
@@ -2617,9 +2650,9 @@ fn loses_a_face(sheet: &Body, wall: &Body) -> bool {
 /// past the end or doesn't close. Both walls along a smooth seam end on the surface square to the
 /// sheet there, so the runs' walls meet on it whole and are together the sheet's wall. Cut first
 /// only at the seams that run into the end of a fold, then at every smooth seam. `None` where no
-/// fold ends at a smooth seam, or the runs don't unite into one solid that has every face. `every_wall`
-/// as [`thicken_walls`] has it.
-fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Option<Body>> {
+/// fold ends at a smooth seam, or the runs don't unite into one solid that has every face. `how` as
+/// [`thicken_walls`] has it.
+fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, how: Walls) -> Result<Option<Body>> {
     if !body.is_surface() {
         return Ok(None);
     }
@@ -2635,7 +2668,7 @@ fn thicken_run_by_run(body: &Body, thickness: f64, symmetric: bool, every_wall: 
             continue;
         }
         tried = runs.count;
-        match thicken_sheet_by_sheet(body, &runs, thickness, symmetric, every_wall) {
+        match thicken_sheet_by_sheet(body, &runs, thickness, symmetric, how) {
             Ok(whole) if !whole.is_surface() && whole.material_region_count() == 1 && !loses_a_face(body, &whole) => {
                 match with_every_face(body, &|_| thickness, symmetric, whole) {
                     Ok(whole) => return Ok(Some(whole)),
@@ -2775,10 +2808,38 @@ fn faces_thicken_one_by_one(body: &Body) -> bool {
 /// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
 /// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
 /// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it: each rim
-/// edge has a wall of its own, so `every_wall` ([`thicken_walls`]) asks for nothing more here.
+/// edge has a wall of its own, so `every_wall` ([`Walls`]) asks for nothing more here.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
-    use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
+    use cad_geom::sheet_walls::thickened_sheet;
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+    let faces = flat_faces(body)?;
+    let sheet = body.kernel_record();
+    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
+    let mut sides = Vec::new();
+    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
+    for wall in &walls {
+        let loops: Vec<ProfileCurve> = wall
+            .corners
+            .iter()
+            .zip(wall.corners.iter().cycle().skip(1))
+            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
+            .collect();
+        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
+    }
+    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
+    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
+    if !solid {
+        return None;
+    }
+    let history = wall_history(sheet, &made, &walls, symmetric);
+    Some(made.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// The faces of the sheet `body`, each flat with one loop of straight edges, their corners by the
+/// sheet's vertices. `None` for any other body.
+fn flat_faces(body: &Body) -> Option<Vec<cad_geom::sheet_walls::SheetFace>> {
+    use cad_geom::sheet_walls::{SheetFace, runs_along_segment};
 
     if !body.is_surface() {
         return None;
@@ -2808,25 +2869,30 @@ fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
             .collect::<Option<Vec<_>>>()?;
         faces.push(SheetFace { corners, normal: [normal.x, normal.y, normal.z] });
     }
-    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
-    let mut sides = Vec::new();
-    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
-    for wall in &walls {
-        let loops: Vec<ProfileCurve> = wall
-            .corners
-            .iter()
-            .zip(wall.corners.iter().cycle().skip(1))
-            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
-            .collect();
-        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
-    }
-    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
-    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
-    if !solid {
-        return None;
-    }
-    let history = wall_history(sheet, &made, &walls, symmetric);
-    Some(made.with_checked_history(history, &record::counts(&[body])))
+    Some(faces)
+}
+
+/// Whether two flat faces of the sheet `body` meet at a crease the kernel takes for smooth, though
+/// their offsets come apart there ([`cad_geom::sheet_walls::has_shallow_crease`]).
+fn turns_too_little(body: &Body, thickness: f64, symmetric: bool) -> bool {
+    let reach = if symmetric { 0.5 * thickness } else { thickness };
+    body.face_count() > 1
+        && flat_faces(body).is_some_and(|faces| cad_geom::sheet_walls::has_shallow_crease(&faces, reach, solidcore_ops::stitch::SMOOTH_ANGLE))
+}
+
+/// Whether two flat faces of `body` that turn by less than the kernel tells from smooth share an edge
+/// that lies beside the line they meet in ([`cad_geom::sheet_walls::beside_shallow_crease`]).
+fn has_misplaced_crease(body: &Body) -> bool {
+    let record = body.record();
+    let planes: Vec<Option<[[f64; 3]; 2]>> =
+        (0..body.face_count()).map(|face| body.planar_face(face).map(|plane| [a3(plane.origin), a3(plane.normal())])).collect();
+    let plane = |face: u32| planes.get(face as usize).copied().flatten();
+    record.edges.iter().any(|edge| {
+        let [one, other] = edge.uses.as_slice() else { return false };
+        let Some(planes) = plane(one.face).zip(plane(other.face)).filter(|_| one.face != other.face) else { return false };
+        let ends = edge.vertices.iter().filter_map(|&v| record.vertices.get(v as usize));
+        ends.into_iter().any(|end| cad_geom::sheet_walls::beside_shallow_crease(end.point, planes.into(), solidcore_ops::stitch::SMOOTH_ANGLE))
+    })
 }
 
 /// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
@@ -3036,7 +3102,7 @@ fn refused_where_sheet_comes_back(body: &Body, at: Vec3) -> KernelError {
 /// Thickening together can fill the notches left by the union, but also lose a wall
 /// (#40614) or fill a cavity. Preserve the union's separate solids and cavities, and
 /// require both skins of every face, even when the total volume looks right. `every_wall` as
-/// [`thicken_walls`] has it.
+/// [`Walls`] has it.
 fn mitred_walls(body: &Body, thickness: f64, walls: &Body, every_wall: bool) -> Result<Option<Body>> {
     let whole = imp::thicken(body, thickness, true, every_wall)?;
     if whole.is_surface() || whole.material_region_count() != walls.material_region_count() || whole.shell_count() != walls.shell_count() {
@@ -3066,38 +3132,110 @@ const MOST_RUNS: usize = 64;
 
 /// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
-/// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
+/// thicken each sheet on its own and unite the walls where they overlap. `how` as
 /// [`thicken_walls`] has it.
-fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+///
+/// SMLib takes a crease of less than half a degree for smooth: it leaves the faces' offsets apart
+/// there and widens the edge to cover the gap (#43010). The union with the wall that stands on it can
+/// fail on that, or leave the edge beside the line the two offsets meet in, and a fillet over it is
+/// then refused. Where the walls don't unite, or into a body its check refuses, or, asked for
+/// [`Walls::creases_meet`], into one with such an edge ([`has_misplaced_crease`]), the sheets with such a crease are thickened as [`flat_walls`]
+/// does it, and the walls united again. What unites into a body with its edges in place stays as it
+/// is, in the certified run that follows a fast one's refusal too.
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, how: Walls) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
     for (f, piece) in sheets.piece.iter().enumerate() {
         let group = piece.and_then(|i| groups.get_mut(i)).ok_or_else(|| invalid("thicken: a face has no sheet"))?;
         group.push((f, false));
     }
-    let mut made: Option<Body> = None;
-    for picked in &groups {
-        let part = taken(body, r, picked)?;
-        let wall = thicken_walls(&part, thickness, symmetric, every_wall)?;
-        // The wall's history over `body`, through the sheet taken from it.
+    // The wall's history over `body`, through the sheet taken from it.
+    let over_body = |wall: Body, part: &Body| {
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
-        let wall = wall.with_checked_history(history, &record::counts(&[body]));
-        made = Some(match made {
-            None => wall,
-            Some(so_far) => {
-                let joined =
-                    crate::boolean(&so_far, &wall, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
-                let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
-                    h.substitute(1, b).ok()?;
-                    h.substitute(0, a).ok()?;
-                    h.renumber(&[Some(0), Some(0)], 1).ok()?;
-                    Some(h)
-                });
-                joined.with_checked_history(history, &record::counts(&[body]))
-            }
-        });
+        wall.with_checked_history(history, &record::counts(&[body]))
+    };
+    let parts = groups.iter().map(|picked| taken(body, r, picked)).collect::<Result<Vec<_>>>()?;
+    let mut walls = Vec::with_capacity(parts.len());
+    for part in &parts {
+        walls.push(over_body(thicken_walls(part, thickness, symmetric, how)?, part));
     }
-    made.ok_or_else(|| invalid("thicken: no faces"))
+    let shallow: Vec<bool> = parts.iter().map(|part| turns_too_little(part, thickness, symmetric)).collect();
+    let checked = shallow.contains(&true) && !crate::validation::skipped();
+    let last = !crate::rigor::certified_retry_follows();
+    let made = walls_united(body, &walls, last, checked);
+    let passes = match &made {
+        Err(KernelError::Stopped(_)) => return made.map(|(made, _)| made),
+        Ok((whole, true)) if !how.creases_meet || !shallow.contains(&true) || !has_misplaced_crease(whole) => return made.map(|(made, _)| made),
+        Ok((_, passes)) => *passes,
+        Err(_) => false,
+    };
+    if !passes && !last {
+        crate::rigor::worded_by_rigor();
+        return Err(made.err().unwrap_or_else(|| failed("thicken: the check refuses the union of the sheets' walls")));
+    }
+    let mut mitred = false;
+    for ((part, wall), _) in parts.iter().zip(&mut walls).zip(shallow).filter(|(_, shallow)| *shallow) {
+        let Some(flat) = flat_walls(part, thickness, symmetric) else { continue };
+        match with_every_face(part, &|_| thickness, symmetric, flat) {
+            Ok(flat) => (*wall, mitred) = (over_body(flat, part), true),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Err(_) => {}
+        }
+    }
+    if mitred {
+        match walls_united(body, &walls, last, checked) {
+            Ok((whole, true)) if !passes || !has_misplaced_crease(&whole) => return Ok(whole),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    // (work cancelled in one of these attempts is no refusal of the walls)
+    if crate::blend::cancelled() {
+        return Err(KernelError::Stopped("thicken: cancelled".into()));
+    }
+    // (one its check refuses is refused where the feature ends, with the check's reason)
+    made.map(|(made, _)| made)
+}
+
+/// The `walls` thickened from the sheets of `body`, united one after the other, and whether the
+/// result passes the check it is kept on, asked only where `checked` (else it is taken to pass).
+/// Which of two comes first can decide whether they unite, where one stands on the other within
+/// the tolerance (#43010): where `either_way`, two that don't are tried the other way round
+/// before the refusal stands.
+fn walls_united(body: &Body, walls: &[Body], either_way: bool, checked: bool) -> Result<(Body, bool)> {
+    let Some((first, rest)) = walls.split_first() else { return Err(invalid("thicken: no faces")) };
+    let mut made = (first.clone(), true);
+    for (i, wall) in rest.iter().enumerate() {
+        let (so_far, _) = made;
+        let unite = |one: &Body, other: &Body| -> Result<(Body, bool)> {
+            let joined = united(body, one, other)?;
+            let passes = !checked || i + 1 < rest.len() || crate::validation::would_keep("SMLib boolean", &joined, &[one, other])?;
+            Ok((joined, passes))
+        };
+        let as_given = unite(&so_far, wall);
+        made = if !either_way || matches!(as_given, Ok((_, true)) | Err(KernelError::Stopped(_))) {
+            as_given?
+        } else {
+            match unite(wall, &so_far) {
+                Ok(swapped @ (_, true)) => swapped,
+                Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+                Ok(_) | Err(_) => as_given?,
+            }
+        };
+    }
+    Ok(made)
+}
+
+/// The union of two walls thickened from sheets of `body`, with its history over `body`.
+fn united(body: &Body, one: &Body, other: &Body) -> Result<Body> {
+    let joined = crate::boolean(one, other, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
+    let history = joined.history().cloned().zip(one.history()).zip(other.history()).and_then(|((mut h, a), b)| {
+        h.substitute(1, b).ok()?;
+        h.substitute(0, a).ok()?;
+        h.renumber(&[Some(0), Some(0)], 1).ok()?;
+        Some(h)
+    });
+    Ok(joined.with_checked_history(history, &record::counts(&[body])))
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join
@@ -6442,6 +6580,7 @@ mod imp {
             Sew::Construction => tagged.stitch(tol),
             Sew::Uncovered => tagged.stitch_uncovered(tol),
             Sew::Sheets => tagged.stitch_sheets(tol),
+            Sew::StraightOn => tagged.stitch_sheets_straight_on(tol),
             Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
             Sew::RequestedSheets => tagged.stitch_sheets_at_requested_tolerance(tol),
             Sew::Imported => tagged.stitch_imported(tol),
@@ -9766,6 +9905,134 @@ mod tests {
         is_the_wall(&flat_walls(&sheet, 0.6, true).unwrap(), "face by face");
     }
 
+    /// Two floors 50 x 60 that turn down by a small angle a at the edge they share, thickened half
+    /// each way and joined to the wall that stands on that edge, 22 high and as thick. The floors'
+    /// wall has the volume 2·50·60·t: the mitre gives one floor what it takes from the other. With
+    /// h = t/2, the wall adds 60·t·(22 − h), and where the floor falls away under it the triangle
+    /// from the mitre at h·tan(a/2) to its side at h: 60·½·(h − h·tan(a/2))²·tan a. In both orders
+    /// it is one solid of 11 faces and 27 edges, and no edge of the floors' wall is wider than the
+    /// floors' own (#43010).
+    #[test]
+    fn two_floors_that_are_nearly_flat_are_mitred_and_join_the_wall_on_their_edge() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let widest = |body: &Body| body.record().edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.001_f64, 0.003, 0.005, 0.01, 0.02, 0.1, 0.45, 1.0] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let floors = stitch(&[&left, &right], 0.0).unwrap();
+            for t in [0.5, 1.0, 2.0] {
+                let case = format!("{degrees} degrees, {t} mm");
+                assert_eq!(turns_too_little(&floors, t, true), degrees < 0.5, "{case}");
+                let (floor, wall) = (flat_walls(&floors, t, true).unwrap(), thicken(&upright, t, true).unwrap());
+                let v = measure(&floor).unwrap().volume;
+                assert!(rel(v, 6000.0 * t) < 1e-9 && floor.validity().is_empty(), "{case}: {v}");
+                assert!(widest(&floor) <= widest(&floors), "{case}: {}", widest(&floor));
+                let h = 0.5 * t;
+                let under = 30.0 * (h - h * cad_geom::det::tan(0.5 * degrees.to_radians())).det_powi(2) * (sin / cos).abs();
+                let want = 6000.0 * t + 60.0 * t * (22.0 - h) + under;
+                for (one, other) in [(&floor, &wall), (&wall, &floor)] {
+                    let made = crate::boolean(one, other, crate::BoolOp::Union).unwrap().unwrap();
+                    let v = measure(&made).unwrap().volume;
+                    assert!((v - want).abs() < 1e-6, "{case}: {v}, not {want}");
+                    assert!(made.validity().is_empty() && !made.is_surface(), "{case}");
+                    assert_eq!((made.face_count(), made.edge_count()), (11, 27), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The two floors above and the wall on their edge, sewn in all six orders and thickened by 1 mm,
+    /// half each way: the lower faces' planes z = -h and x·sin a + z·cos a = -h (h = 0.5) meet at
+    /// x = -h·tan(a/2), and that is where the one edge between them lies. SMLib left it anywhere from
+    /// there to three times as far, by the order (#43010). The sheets keep their order at each angle.
+    #[test]
+    fn nearly_flat_floors_under_a_wall_share_the_edge_their_lower_faces_meet_in() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.01_f64, 0.03, 0.05, 0.1, 0.3, 0.45] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let want = -0.5 * cad_geom::det::tan(0.5 * degrees.to_radians());
+            let (l, r, w) = (&left, &right, &upright);
+            for (order, sheets) in [[l, r, w], [l, w, r], [r, l, w], [r, w, l], [w, l, r], [w, r, l]].iter().enumerate() {
+                let sewn = stitch_sheets_straight_on(sheets, 0.0).unwrap();
+                // The faces come as the sheets do.
+                let numbered: Vec<_> = sewn.history().unwrap().faces.iter().flat_map(|f| f.origins.clone()).collect();
+                assert_eq!(numbered, [0, 1, 2].map(|operand| FaceOrigin::Face { operand, face: 0 }), "{degrees} degrees, order {order}");
+                let made = thicken_creases_meet(&sewn, 1.0, true).unwrap();
+                let record = made.kernel_record();
+                let at: Vec<f64> = record
+                    .edges
+                    .iter()
+                    .filter_map(|e| {
+                        let [a, b] = e.vertices.map(|v| record.vertices.get(v as usize).map(|v| v.point));
+                        a.zip(b)
+                    })
+                    .filter(|(a, b)| (a[1] - b[1]).abs() > 59.0 && [a, b].iter().all(|p| p[0].abs() < 0.1 && (p[2] + 0.5).abs() < 0.1))
+                    .flat_map(|(a, b)| [a[0], b[0]])
+                    .collect();
+                assert!(at.len() == 2 && at.iter().all(|x| (x - want).abs() < 1e-7), "{degrees} degrees, order {order}: {at:?}, not {want}");
+            }
+        }
+    }
+
+    /// The two floors above, 0.003 to 0.02 degrees off flat, and the wall on their edge sewn into
+    /// one sheet and thickened by 1 mm, half each way, cancelled after each tenth of the times the
+    /// work asks whether it was: the answer is the cancel, never a refusal of the walls (#43010).
+    #[test]
+    fn a_cancel_while_nearly_flat_floors_thicken_is_passed_on() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct After(usize, AtomicUsize);
+        impl crate::watch::Watch for After {
+            fn cancelled(&self) -> bool {
+                self.1.fetch_add(1, Ordering::Relaxed) >= self.0
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let upright = face([[0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [0.0, 60.0, 22.0], [0.0, 0.0, 22.0]]);
+        let left = face([[-50.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 60.0, 0.0], [-50.0, 60.0, 0.0]]);
+        for degrees in [0.003_f64, 0.01, 0.02] {
+            let (sin, cos) = cad_geom::det::sin_cos(-degrees.to_radians());
+            let right = face([[0.0, 0.0, 0.0], [50.0 * cos, 0.0, 50.0 * sin], [50.0 * cos, 60.0, 50.0 * sin], [0.0, 60.0, 0.0]]);
+            let sheet = stitch_sheets_straight_on(&[&left, &right, &upright], 0.0).unwrap();
+            let run = |after: usize| {
+                let watch = Arc::new(After(after, AtomicUsize::new(0)));
+                let made = crate::watch::watching(watch.clone(), || thicken(&sheet, 1.0, true));
+                (made, watch.1.load(Ordering::Relaxed))
+            };
+            let (whole, asked) = run(usize::MAX);
+            assert!(measure(&whole.unwrap()).unwrap().volume > 7_000.0 && asked > 0, "{degrees} degrees: asked {asked} times");
+            for tenth in 0..10 {
+                let (made, _) = run(asked * tenth / 10);
+                let said = made.map(|b| b.face_count()).map_err(|e| e.to_string());
+                assert!(said.as_ref().is_err_and(|e| e.contains("cancelled")), "{degrees} degrees, {tenth} tenths of {asked}: {said:?}");
+            }
+        }
+    }
+
     /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
     /// (0,0)-(56,0)-(56,42) at z = 20, through 3D paths, through sketch segments, and through a
     /// third section half way, (0,0)-(48,0)-(48,36) at z = 10, which lies on the same two planes
@@ -10252,7 +10519,7 @@ mod tests {
         let b = open_rectangle(Vec3::Y * g, Vec3::Z, Vec3::Y, 18.5, 25.0);
         let sheet = stitch(&[&a, &b], 1e-5).unwrap();
         for (every_wall, unnamed, on_two_edges) in [(false, 2, 0), (true, 0, 2)] {
-            let wall = thicken_walls(&sheet, 1.0, true, every_wall).unwrap();
+            let wall = thicken_walls(&sheet, 1.0, true, Walls { every_wall, ..Walls::default() }).unwrap();
             let volume = measure(&wall).unwrap().volume;
             assert!(rel(volume, (31.0 + 25.0 + 2.0 * g) * 18.5) < 1e-9, "every wall {every_wall}: {volume}");
             let faces = &wall.history().expect("a history").faces;

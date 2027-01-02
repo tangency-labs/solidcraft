@@ -53,6 +53,7 @@ use solidcraft_kernel::midsurface::{
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, direction_cosine, extend_surface, face_surface, offset_surface,
     patch_region, planar_regions_boolean, reverse_faces, smooth_picks, split_sheet_where_it_cuts, stitch, stitch_order, stitch_ranked, stitch_sheets,
+    stitch_sheets_straight_on,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -4738,16 +4739,15 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
 /// ([`bodies_and_patches`]), or why none could be. Sheets cut at a step ([`split_at_steps`]) that
 /// cannot be made bodies (the kernel refuses to sew them) are built uncut, and those are sewn: the
 /// cut never fails a build that does without it. Where that fails too, the first answer stands.
-/// Work that was stopped is not tried again. With `one_way`, the sheets sewn face one way
-/// ([`surface_body_facing_one_way`]).
+/// Work that was stopped is not tried again.
 ///
 /// # Errors
 /// Those of [`sheets_with`].
-fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: bool, one_way: bool) -> Result<(Vec<Sheet>, Result<(Vec<Body>, Vec<Patch>)>)> {
+fn sheets_and_bodies(body: &Body, pairs: &[Pair], build: &Build, sew: Option<Sew>) -> Result<(Vec<Sheet>, Result<(Vec<Body>, Vec<Patch>)>)> {
     let made = |cut: bool| -> Result<(Vec<Sheet>, bool, Result<(Vec<Body>, Vec<Patch>)>)> {
         let (built, joining) = make_sheets(body, pairs, build, Run::Build(carry_ends), cut)?;
         let sheets: Vec<Sheet> = built.into_iter().map(|(_, s)| s).collect();
-        let bodies = bodies_and_patches(&sheets, sew.then_some(if one_way { Sew::OneWay } else { Sew::InOrder }));
+        let bodies = bodies_and_patches(&sheets, sew);
         Ok((sheets, joining.cut, bodies))
     };
     let (sheets, cut, bodies) = made(true)?;
@@ -7197,12 +7197,6 @@ pub fn surface_body(sheets: &[Sheet]) -> Result<Body> {
     only_body(surface_bodies(sheets, true)?)
 }
 
-/// [`surface_body`] with no sheet facing the opposite way to the one it runs on into across a seam
-/// a wall's sheet stands on ([`stitch_sheets`]).
-pub fn surface_body_facing_one_way(sheets: &[Sheet]) -> Result<Body> {
-    only_body(bodies_and_patches(sheets, Some(Sew::OneWay))?.0)
-}
-
 /// The one body the sheets were sewn into.
 fn only_body(mut bodies: Vec<Body>) -> Result<Body> {
     match (bodies.pop(), bodies.is_empty()) {
@@ -7241,8 +7235,8 @@ pub struct Built {
 
 /// The surface bodies of a Midsurface of `body` and what they leave out, in words
 /// ([`report_chosen`]): the pairs [`analyze`] finds with `opts` whose faces hold `points`
-/// ([`pairs_at`]), their sheets built as `build` says ([`sheets_with`]) and sewn when `sew`
-/// ([`surface_bodies`]), facing one way with `one_way` ([`surface_body_facing_one_way`]).
+/// ([`pairs_at`]), their sheets built as `build` says ([`sheets_with`]) and sewn with `sew`
+/// ([`Sew`]).
 ///
 /// With `bridge`, walls joined by a root fillet are carried to the sharp corner behind it, where their
 /// sheets meet. Some of those joints cannot be sewn (a rib from a hole in its plate to the plate's edge
@@ -7255,10 +7249,10 @@ pub struct Built {
 /// # Errors
 /// As [`analyze`], [`pairs_at`], [`sheets_with`] and [`surface_bodies`]; [`DocError::Invalid`] when there
 /// is no sheet to build ([`something_built`]).
-pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: bool, one_way: bool, bridge: bool) -> Result<Built> {
+pub fn build_at(body: &Body, opts: &Options, points: &[[[f64; 3]; 2]], build: &Build, sew: Option<Sew>, bridge: bool) -> Result<Built> {
     let made = |analysis: &Analysis| -> Result<(Built, Vec<Patch>)> {
         let chosen = pairs_at(body, analysis, points)?;
-        let (sheets, bodies) = sheets_and_bodies(body, &chosen, build, sew, one_way)?;
+        let (sheets, bodies) = sheets_and_bodies(body, &chosen, build, sew)?;
         let notes = report_chosen(analysis, &chosen, &sheets);
         something_built(&sheets, &notes)?;
         let (bodies, patches) = bodies?;
@@ -7461,11 +7455,14 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 
 /// How sheets are sewn.
 #[derive(Clone, Copy)]
-enum Sew {
-    /// In the order they come ([`stitch`]).
+pub enum Sew {
+    /// In the order they come ([`stitch`]): designs of 0.75.0 and older.
     InOrder,
-    /// None facing the opposite way to the one it runs on into ([`stitch_sheets`]).
+    /// None facing the opposite way to the one it runs on into ([`stitch_sheets`]): 0.76.0's.
     OneWay,
+    /// And at a seam more than two end on, the two that run straightest on into each other joined,
+    /// whatever order they come in ([`stitch_sheets_straight_on`]).
+    StraightOn,
 }
 
 /// [`surface_bodies`], sewn with `sew` (a body per sheet without), and the patches they are made
@@ -7520,6 +7517,7 @@ fn bodies_and_patches(sheets: &[Sheet], sew: Option<Sew>) -> Result<(Vec<Body>, 
                 }
                 (None, Sew::InOrder) => stitch(&refs, 0.0),
                 (None, Sew::OneWay) => stitch_sheets(&refs, 0.0),
+                (None, Sew::StraightOn) => stitch_sheets_straight_on(&refs, 0.0),
             };
             vec![sewn.map_err(|e| stop_or(e, |e| bad(format!("sewing the sheets: {e}"))))?]
         }
@@ -13253,56 +13251,59 @@ pub(crate) mod tests {
     #[test]
     fn a_rib_whose_joint_cannot_be_sewn_is_built_without_bridging_its_root_fillets() {
         let plate = cuboid([0.0, 0.0, 0.0], [100.0, 60.0, 4.0]);
-        let make = |part: &Body| {
-            let a = analyze(part, &opts(7.0)).unwrap();
-            let picks: Vec<[[f64; 3]; 2]> = confident(&a).iter().map(|p| p.points).collect();
-            let made = build_at(part, &opts(7.0), &picks, &Build::default(), true, true, true);
-            (picks, made)
-        };
-        let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
-        let [_, through] = plate_with_a_rib(&plate, [0.0, 60.0]);
-        let (_, made) = make(&through);
-        let Built { bodies, notes, numbers } = made.unwrap();
-        // Each face keeps the number its wall has without bridging: the plate's left and right, the rib.
-        let mids: Vec<f64> = (0..3)
-            .map(|n| {
-                let at = numbers.as_ref().map_or(Some(n), |m| m.iter().position(|&k| k == n)).unwrap();
-                let of = bodies[0].face_boxes().unwrap()[at];
-                (of.min.x + of.max.x) / 2.0
-            })
-            .collect();
-        assert!(mids.iter().zip([25.0, 75.0, 50.0]).all(|(m, x)| (m - x).abs() < 1e-3), "{mids:?} {numbers:?}");
-        assert!((area(&bodies) - (6000.0 + 60.0 * 22.0)).abs() < 1e-6, "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
+        // As 0.76.0 sewed the sheets, and as a new Midsurface does.
+        for sew in [Sew::OneWay, Sew::StraightOn] {
+            let make = |part: &Body| {
+                let a = analyze(part, &opts(7.0)).unwrap();
+                let picks: Vec<[[f64; 3]; 2]> = confident(&a).iter().map(|p| p.points).collect();
+                let made = build_at(part, &opts(7.0), &picks, &Build::default(), Some(sew), true);
+                (picks, made)
+            };
+            let area = |bodies: &[Body]| bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum::<f64>();
+            let [_, through] = plate_with_a_rib(&plate, [0.0, 60.0]);
+            let (_, made) = make(&through);
+            let Built { bodies, notes, numbers } = made.unwrap();
+            // Each face keeps the number its wall has without bridging: the plate's left and right, the rib.
+            let mids: Vec<f64> = (0..3)
+                .map(|n| {
+                    let at = numbers.as_ref().map_or(Some(n), |m| m.iter().position(|&k| k == n)).unwrap();
+                    let of = bodies[0].face_boxes().unwrap()[at];
+                    (of.min.x + of.max.x) / 2.0
+                })
+                .collect();
+            assert!(mids.iter().zip([25.0, 75.0, 50.0]).all(|(m, x)| (m - x).abs() < 1e-3), "{mids:?} {numbers:?}");
+            assert!((area(&bodies) - (6000.0 + 60.0 * 22.0)).abs() < 1e-6, "{notes:?}");
+            assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), "{notes:?}");
 
-        for (rounded, part) in plate_with_a_rib(&plate, [0.0, 40.0]).iter().enumerate() {
-            let Built { bodies, notes, .. } = make(part).1.unwrap();
-            let shape = solidcraft_kernel::measure(&bodies[0]).unwrap();
-            assert!(bodies.len() == 1 && (shape.faces, shape.shells) == (2, 1), "{shape:?} {notes:?}");
-            assert!((shape.area - (6000.0 + 22.0 * 40.0)).abs() < 1e-6, "{shape:?} {notes:?}");
-            assert_eq!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), rounded == 1, "{notes:?}");
-            assert!(notes.iter().any(|n| n.contains("runs on under a wall") && n.contains("are not sewn")), "{notes:?}");
-        }
-
-        let holed = cut(&plate, &cuboid([40.0, 10.0, -1.0], [60.0, 20.0, 5.0]));
-        let [_, part] = plate_with_a_rib(&holed, [20.0, 60.0]);
-        let (picks, made) = make(&part);
-        let Built { bodies, notes, .. } = made.unwrap();
-        assert!((area(&bodies) - (6000.0 - 200.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
-        assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were not bridged")), "{notes:?}");
-        assert!(!notes.iter().any(|n| n.contains("were bridged")), "{notes:?}");
-
-        let mut spent = 0;
-        for polls in [1, 10, 100, 1000, 10_000, 100_000] {
-            match solidcraft_kernel::within_polls(polls, || build_at(&part, &opts(7.0), &picks, &Build::default(), true, true, true)) {
-                (Err(e), true) => {
-                    assert!(matches!(e, DocError::Kernel(KernelError::Stopped(_))), "{polls}: {e:?}");
-                    spent += 1;
-                }
-                (made, stopped) => assert!(!stopped && made.is_ok_and(|b| b.bodies.len() == bodies.len() && b.notes == notes), "{polls}"),
+            for (rounded, part) in plate_with_a_rib(&plate, [0.0, 40.0]).iter().enumerate() {
+                let Built { bodies, notes, .. } = make(part).1.unwrap();
+                let shape = solidcraft_kernel::measure(&bodies[0]).unwrap();
+                assert!(bodies.len() == 1 && (shape.faces, shape.shells) == (2, 1), "{shape:?} {notes:?}");
+                assert!((shape.area - (6000.0 + 22.0 * 40.0)).abs() < 1e-6, "{shape:?} {notes:?}");
+                assert_eq!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were bridged")), rounded == 1, "{notes:?}");
+                assert!(notes.iter().any(|n| n.contains("runs on under a wall") && n.contains("are not sewn")), "{notes:?}");
             }
+
+            let holed = cut(&plate, &cuboid([40.0, 10.0, -1.0], [60.0, 20.0, 5.0]));
+            let [_, part] = plate_with_a_rib(&holed, [20.0, 60.0]);
+            let (picks, made) = make(&part);
+            let Built { bodies, notes, .. } = made.unwrap();
+            assert!((area(&bodies) - (6000.0 - 200.0 - 7.0 * 40.0 + 18.0 * 40.0)).abs() < 1e-6, "{notes:?}");
+            assert!(notes.iter().any(|n| n.starts_with("2 root fillet faces") && n.contains("were not bridged")), "{notes:?}");
+            assert!(!notes.iter().any(|n| n.contains("were bridged")), "{notes:?}");
+
+            let mut spent = 0;
+            for polls in [1, 10, 100, 1000, 10_000, 100_000] {
+                match solidcraft_kernel::within_polls(polls, || build_at(&part, &opts(7.0), &picks, &Build::default(), Some(sew), true)) {
+                    (Err(e), true) => {
+                        assert!(matches!(e, DocError::Kernel(KernelError::Stopped(_))), "{polls}: {e:?}");
+                        spent += 1;
+                    }
+                    (made, stopped) => assert!(!stopped && made.is_ok_and(|b| b.bodies.len() == bodies.len() && b.notes == notes), "{polls}"),
+                }
+            }
+            assert!(spent > 0, "no build was stopped part way");
         }
-        assert!(spent > 0, "no build was stopped part way");
     }
 
     /// A 60 x 60 x 4 floor with two walls 3 thick up to z = 24 along x = 0 and y = 0, only the upright

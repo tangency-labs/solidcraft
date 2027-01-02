@@ -59,7 +59,7 @@ pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, t
     let n = plane.normal();
     // Past the largest thickness by as much again, so that every cut crosses the walls between
     // the near skin and the far one, clear of both.
-    let slab = crate::surfaces::thicken_walls(body, 2.0 * largest, symmetric, true)?;
+    let slab = crate::surfaces::thicken_walls(body, 2.0 * largest, symmetric, crate::surfaces::Walls { every_wall: true, creases_meet: false })?;
     let mut made = slab;
     let faces = body.face_count();
     let cuts: &[f64] = if symmetric { &[0.5, -0.5] } else { &[1.0] };

@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "pairs",
             "participants",
             "stitch",
+            "straight_on",
             "suppress_holes_below",
             "tolerance",
         ],
@@ -1392,6 +1393,198 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once_behind_root_fillets() {
                 let made = measured(&s, "Thick").volume;
                 assert!((made - volume).abs() < 1e-6, "filleted {filleted}: {made} against {volume}");
             }
+        }
+    }
+}
+
+/// #43010: a floor 100 x 60 x 2 (sheet at z = 1) and a wall 3 thick and 20 high, 6 thick from y = 15
+/// to 45, where its span needs a decision and is not built. Each thin length stands on the seam of
+/// the floor's two sheets, at x = 51.5, and which two of the three were joined there went by the
+/// order the wall was joined in: with the floors joined at one seam and a wall and a floor at the
+/// other, Thicken refused. The floor's sheets are 48.5 x 60 and 47 x 60 + 4.5 x 30, the walls
+/// 30 x 21: 6495 mm². Half a millimetre to each side of them is 6495 mm³ less the 1 x 0.5 each
+/// thin length shares with the floor, 15: the same with the wall's boxes the other way round and
+/// with the part mirrored, at 40, 100 and 400 mm.
+#[test]
+fn a_stepped_walls_midsurface_thickens_in_every_order_it_was_joined_in() {
+    for scale in [0.4, 1.0, 4.0] {
+        for (swapped, mirrored) in [(false, false), (true, false), (false, true), (true, true)] {
+            let block = |[x, y, z]: [f64; 3], length: f64, width: f64, height: f64| {
+                let x = if mirrored { 100.0 - x - length } else { x };
+                json!({"corner": [scale * x, scale * y, scale * z], "length": scale * length, "width": scale * width, "height": scale * height})
+            };
+            let mut walls = [block([50.0, 0.0, 2.0], 3.0, 60.0, 20.0), block([47.0, 15.0, 2.0], 3.0, 30.0, 20.0)];
+            if swapped {
+                walls.reverse();
+            }
+            let mut floor = block([0.0, 0.0, 0.0], 100.0, 60.0, 2.0);
+            floor["body_name"] = json!("P");
+            let mut commands = vec![("solid.box", floor)];
+            for mut wall in walls {
+                wall["operation"] = json!("join");
+                wall["targets"] = json!(["P"]);
+                commands.push(("solid.box", wall));
+            }
+            let mut s = design(&commands);
+            let what = format!("{} mm, swapped {swapped}, mirrored {mirrored}", 100.0 * scale);
+            let mut made = |command: &str, p: Value, name: &str| {
+                s.execute(command, &p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+                let state = s.model.state();
+                let body = &state.body(name).unwrap_or_else(|| panic!("{what}: no {name}")).body;
+                assert_eq!(solidcraft_kernel::failing_check(body), Ok(solidcraft_kernel::Checked::Passed), "{what}: {name}");
+                solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let mid = made("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 9.0 * scale}), "Mid");
+            let slab = made("surface.thicken", json!({"bodies": ["Mid"], "thickness": scale, "symmetric": true, "body_name": "Slab"}), "Slab");
+            let (area, volume) = (mid.area / (scale * scale), slab.volume / (scale * scale * scale));
+            assert!((area - 6_495.0).abs() < 1e-6, "{what}: {area}");
+            assert!((volume - 6_480.0).abs() < 1e-6, "{what}: {volume}");
+        }
+    }
+}
+
+/// Every order three parts can be joined in.
+const ORDERS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+
+/// Two floors 50 x 60 x 4, the right one turned down by `angle` degrees, and a wall 3 thick and 22
+/// high on the edge between them, joined in `order`, with their Midsurface `Mid`. The angle is the
+/// parameter `turn`.
+fn nearly_flat_floors(angle: f64, order: [usize; 3]) -> Session {
+    let names = ["Left", "Right", "Wall"];
+    let boxes = [([-50.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([0.0, 0.0, -2.0], [50.0, 60.0, 4.0]), ([-1.5, 0.0, 0.0], [3.0, 60.0, 22.0])];
+    let mut commands = vec![("parameters.add", json!({"name": "turn", "expression": format!("{angle} deg")}))];
+    for part in order {
+        let (corner, [length, width, height]) = boxes[part];
+        commands.push(("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": names[part]})));
+        if part == 1 {
+            commands.push(("solid.move", json!({"bodies": ["Right"], "axis": [0, 1, 0], "angle": "turn"})));
+        }
+    }
+    let [first, second, third] = order.map(|part| names[part]);
+    commands.push(("solid.combine", json!({"operation": "join", "target": first, "tools": [second, third]})));
+    commands.push(("surface.midsurface", json!({"body": first, "body_name": "Mid", "max_thickness": 6})));
+    design(&commands)
+}
+
+/// #43010: two floors that turn by a few thousandths of a degree at the wall between them, joined in
+/// all six orders. The floors run straightest on, so they are one sheet. Half a millimetre to each
+/// side of it and the wall is 2·50·60 + 60·(22 - 0.5) = 7290 mm³. All to one side it is 7260, the
+/// wall's foot in the floor, or 7320, the wall standing on it; the turn adds or takes less than 0.03.
+#[test]
+fn nearly_flat_floors_beside_a_wall_thicken_in_every_order_they_were_joined_in() {
+    for angle in [0.001, 0.005, 0.01, 0.02] {
+        for order in ORDERS {
+            let mut s = nearly_flat_floors(angle, order);
+            let [centred, one_sided] = [true, false].map(|symmetric| {
+                let what = format!("{angle} degrees, {order:?}, symmetric {symmetric}");
+                let p = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": symmetric, "body_name": "Slab"});
+                s.execute("surface.thicken", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+                assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+                s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{what}: {e}"));
+                solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume
+            });
+            assert!((centred - 7_290.0 - 7.5 * angle.to_radians()).abs() < 1e-5, "{angle} {order:?}: {centred}");
+            assert!([7_260.0, 7_320.0].iter().any(|v| (one_sided - v).abs() < 0.03), "{angle} {order:?}: {one_sided}");
+        }
+    }
+}
+
+/// #43010: the slab above, its floors turned by 0.01 to 0.45 degrees, with the 100 mm edge along the
+/// front of its underside rounded by 0.2, over the edge the two floors share. Under the wall's half
+/// 0.5 thick the turned floor's top lies at z = 0.5/cos a - x·tan a, so the wall is longer there by
+/// ∫(x·tan a - 0.5·(1/cos a - 1)) over 0 to 0.5: 60·(tan a/8 - (1/cos a - 1)/4) mm³ more than 7290. The
+/// round takes (1 - π/4)·0.2²·100, and its mitre in the middle less than 5e-5. The Fillet was refused wherever
+/// that shared edge lay beside the line the two lower faces meet in, which went by the order.
+#[test]
+fn a_fillet_runs_over_nearly_flat_floors_in_every_order_they_were_joined_in() {
+    let round = (1.0 - std::f64::consts::FRAC_PI_4) * 0.04 * 100.0;
+    for angle in [0.01, 0.03, 0.05, 0.1, 0.3, 0.45] {
+        for order in ORDERS {
+            let mut s = nearly_flat_floors(angle, order);
+            let what = format!("{angle} degrees, {order:?}");
+            let slab = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "Slab"});
+            s.execute("surface.thicken", &slab).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let fillet = json!({"body": "Slab", "edges": [[-5, 0, -0.5]], "radius": 0.2});
+            s.execute("solid.fillet", &fillet).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+            assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+            let volume = solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume;
+            let (sin, cos) = cad_geom::det::sin_cos(angle.to_radians());
+            let want = 7_290.0 + 60.0 * (0.125 * sin / cos - 0.25 * (1.0 / cos - 1.0)) - round;
+            assert!((volume - want).abs() < 5e-5, "{what}: {volume}, not {want}");
+        }
+    }
+}
+
+/// #43010: on the slab above, a pin 0.2 in radius and 3 long on its front at x = -30, and then the
+/// Fillet of the test above. Editing the angle leaves both where they were picked, up and down across
+/// half a degree and on either side of it, in every order. The sewn sheets were numbered by which of
+/// them were joined first, and the slab's front by its sheets' lowest edge number, so an edit could
+/// lose either pick. The pin adds π·0.2²·3; the mitre shortens the round by less than 0.01 mm.
+#[test]
+fn picks_on_a_thickened_midsurface_stay_when_the_angle_of_its_floors_is_edited() {
+    let round = (1.0 - std::f64::consts::FRAC_PI_4) * 0.04 * 100.0;
+    let pin = std::f64::consts::PI * 0.04 * 3.0;
+    for (before, after) in [(0.3_f64, 0.8_f64), (0.8, 0.3), (0.01, 0.02), (0.55, 0.8)] {
+        for order in ORDERS {
+            let mut s = nearly_flat_floors(before, order);
+            let what = format!("{before} to {after} degrees, {order:?}");
+            let slab = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "Slab"});
+            s.execute("surface.thicken", &slab).unwrap_or_else(|e| panic!("{what}: {e}"));
+            // The floors lie in the slab with their fronts in the same plane, so the pick says which face.
+            let boxes = s.model.state().body("Slab").and_then(|b| b.body.face_boxes()).unwrap_or_else(|| panic!("{what}: no boxes"));
+            let front = boxes.iter().position(|b| b.max.y < 0.01 && b.min.x < -30.0).unwrap_or_else(|| panic!("{what}: no front"));
+            for (command, p) in [
+                ("sketch.create", json!({"plane": {"face": [-30, 0, 0], "body": "Slab", "index": front, "fixed": true}, "name": "Front"})),
+                ("sketch.circle.center", json!({"center": [-30, 0], "radius": 0.2})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "Front", "distance": 3, "operation": "join", "targets": ["Slab"]})),
+                ("solid.fillet", json!({"body": "Slab", "edges": [[-5, 0, -0.5]], "radius": 0.2})),
+                ("parameters.change", json!({"name": "turn", "expression": format!("{after} deg")})),
+            ] {
+                s.execute(command, &p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+            }
+            // Below half a degree Midsurface notes that it draws no joint line; nothing else is said.
+            let said: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+            let said: Vec<_> = said.into_iter().filter(|w| !(w.starts_with("Midsurface: ") && w.contains("no joint line is made"))).collect();
+            assert!(said.is_empty(), "{what}: {said:?}");
+            let body = s.model.state().body("Slab").unwrap_or_else(|| panic!("{what}: no slab")).body.clone();
+            assert_eq!(solidcraft_kernel::failing_check(&body), Ok(solidcraft_kernel::Checked::Passed), "{what}");
+            let volume = solidcraft_kernel::measure(&body).unwrap_or_else(|e| panic!("{e}")).volume;
+            let (sin, cos) = cad_geom::det::sin_cos(after.to_radians());
+            let want = 7_290.0 + 60.0 * (0.125 * sin / cos - 0.25 * (1.0 / cos - 1.0)) - round + pin;
+            assert!((volume - want).abs() < 1.5e-4, "{what}: {volume}, not {want}");
+            let boxes = body.face_boxes().unwrap_or_else(|| panic!("{what}: no boxes"));
+            let ends: Vec<f64> = boxes.iter().filter(|b| b.max.y < -2.9).map(|b| 0.5 * (b.min.x + b.max.x)).collect();
+            assert!(matches!(ends.as_slice(), [x] if (x + 30.0).abs() < 1e-6), "{what}: the pin ends at {ends:?}");
+        }
+    }
+}
+
+/// #43010: with the wall joined second, a turn of about 0.1 degrees changes which side the floors'
+/// sheet faces, so an edit across it can end the Fillet above on the slab's other side. It may never do
+/// so silently: the Fillet builds and asks for a check of its edge. #43074 (the side a sheet faces) may
+/// later put it on the edge it was picked on, without the message; until then the message is what counts.
+#[test]
+fn a_pick_that_ends_on_the_slabs_other_side_after_an_edit_of_the_angle_says_so() {
+    for (before, after) in [(0.02_f64, 0.3_f64), (0.3, 0.02)] {
+        for order in [[0, 2, 1], [1, 2, 0]] {
+            let mut s = nearly_flat_floors(before, order);
+            let what = format!("{before} to {after} degrees, {order:?}");
+            let slab = json!({"bodies": ["Mid"], "thickness": 1, "symmetric": true, "body_name": "Slab"});
+            s.execute("surface.thicken", &slab).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let fillet = json!({"body": "Slab", "edges": [[-5, 0, -0.5]], "radius": 0.2});
+            let id = s.execute("solid.fillet", &fillet).unwrap_or_else(|e| panic!("{what}: {e}"))["feature"].as_u64();
+            let id = id.unwrap_or_else(|| panic!("{what}: no Fillet"));
+            let said = |s: &Session| s.model.result(id).map(|r| (r.error.clone(), r.warning.clone())).unwrap_or_default();
+            assert_eq!(said(&s), (None, None), "{what}: as picked");
+            let turn = json!({"name": "turn", "expression": format!("{after} deg")});
+            s.execute("parameters.change", &turn).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (error, warning) = said(&s);
+            assert_eq!(error, None, "{what}");
+            let warning = warning.unwrap_or_else(|| panic!("{what}: moved without a message"));
+            assert!(warning.contains("was found by geometry, not exact history; check it"), "{what}: {warning}");
         }
     }
 }

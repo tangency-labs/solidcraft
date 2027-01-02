@@ -42,8 +42,10 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore::geom::tol::ANG_TOL_RAD;
 use solidcore::heal::stitch::parted::{
-    face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
+    face_pair, joined_smoothly, parted_seams, shared_edges, straightest_pairs, JoinFirst,
+    PartedSeam, SharedEdge,
 };
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
@@ -83,6 +85,10 @@ use crate::session::{note, note_back, read_body, run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
+
+/// The most two faces may turn at the edge they share, in radians, for the kernel to take the edge
+/// as smooth.
+pub const SMOOTH_ANGLE: f64 = ANG_TOL_RAD;
 
 /// `body`'s faces sewn along the vertices and edges that coincide within `tolerance` (finite,
 /// positive), then oriented; with whether the result is a closed solid (no lamina edge left and
@@ -146,6 +152,23 @@ pub fn stitch_sheets(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, how)
 }
 
+/// [`stitch_sheets`] with every seam more than two sheets end on joined by one rule, whatever
+/// order they are stored in: the two that run straightest on into each other, and the others left
+/// beside them ([`straightest_pairs`]). A plate cut by the seams of the walls on it stays one
+/// sheet, and each wall is one of its own, so no sheet comes back to a seam by way of another.
+/// Sheets that cannot be sewn so come out as [`stitch_sheets`] makes them.
+///
+/// # Errors
+/// Those of [`stitch`].
+pub fn stitch_sheets_straight_on(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+    let how = How {
+        sheets: true,
+        straight_on: true,
+        ..How::construction(tolerance)
+    };
+    stitch_with(body, how)
+}
+
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
 /// ([`cover_widest_tolerance`]): the body keeps its own tolerance, as Repair Part needs, which
 /// sews parts whose check already fails the tolerance-bound tests. The edges sewn are raised to
@@ -191,6 +214,8 @@ struct How {
     /// Sew seams again whose sheets run on into each other facing opposite ways
     /// ([`with_smooth_seams_joined`]).
     sheets: bool,
+    /// Join the straightest two at every seam first ([`stitch_sheets_straight_on`]).
+    straight_on: bool,
     /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
     imported: bool,
 }
@@ -203,6 +228,7 @@ impl How {
             cover: true,
             requested: false,
             sheets: false,
+            straight_on: false,
             imported: false,
         }
     }
@@ -259,7 +285,15 @@ fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(B
     if let Some((unsewn, copies)) = unsewn {
         // a sewing tried and given up is no refusal of this one
         let noted = note();
-        sewn = with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?;
+        let straight = if how.straight_on {
+            unless_stopped(sewn_straight_on(k, &sewn, &unsewn, &copies, how))?.flatten()
+        } else {
+            None
+        };
+        sewn = match straight {
+            Some(made) => made,
+            None => with_smooth_seams_joined(k, sewn, &unsewn, &copies, how)?,
+        };
         note_back(noted);
     }
     let closed = sewn.lamina == 0 && is_manifold_solid(&sewn.brep)?;
@@ -775,6 +809,53 @@ fn seams_of(
         shared,
         enclosures,
     }))
+}
+
+/// `unsewn` sewn with the straightest two joined first at every seam of `today` that more than
+/// two sheets end on ([`straightest_pairs`]). `None` where `today` has them joined already, where
+/// one of them does not get joined, where two faces then disagree across an edge, or where the
+/// check of a stitched body refuses the result.
+fn sewn_straight_on(
+    k: &mut Kernel,
+    today: &Sheets,
+    unsewn: &Brep,
+    copies: &CopyBrepMap<EntityRef>,
+    how: How,
+) -> solidcore::Result<Option<Sheets>> {
+    // (a shared-edge closing's copy has ids of its own, which `copies` does not know)
+    let b = &today.brep;
+    if today.lamina == 0 || today.renumbered || bl::regions(b, None)?.len() > 1 {
+        return Ok(None);
+    }
+    let pairs = straightest_pairs(k, b, how.tolerance)?;
+    if pairs.iter().all(|pair| pair.joined) {
+        return Ok(None);
+    }
+    k.check_cancelled("stitch::sewn_straight_on")?;
+    let (copy, again) = brep_copy_mapped(k, unsewn)?;
+    let copied = |f| copy_of(&again, copy_of(copies, f)?);
+    let asked = pairs.iter().map(|pair| {
+        let [x, y] = pair.join.faces;
+        Some(JoinFirst {
+            faces: face_pair(copied(x)?, copied(y)?),
+            ..pair.join
+        })
+    });
+    let Some(asked) = asked.collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    let Ok(made) = sewn(k, copy, how, &asked)? else {
+        return Ok(None);
+    };
+    if !straightest_pairs(k, &made.brep, how.tolerance)?
+        .iter()
+        .all(|pair| pair.joined)
+        || shared_edges(&made.brep)?.iter().any(|edge| !edge.agrees)
+        || !passes_check(k, &made.brep)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(made))
 }
 
 /// A copy of `unsewn` sewn with the pairs `asked` (its own faces) joined first, and its

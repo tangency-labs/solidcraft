@@ -4659,6 +4659,12 @@ pub enum FeatureKind {
         /// curves instead of offsetting the fitted surface in the kernel.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_planar_walls: Option<Vec<bool>>,
+        /// Where two flat faces of the sheet turn by less than half a degree beside another sheet,
+        /// their offsets share the edge they meet in, so a Fillet runs over it (#43010). Written for
+        /// every Thicken made since. Missing in older designs, whose edge stays where it was, so that
+        /// what a later feature picked on it is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        creases_meet: bool,
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
@@ -5011,6 +5017,12 @@ pub enum FeatureKind {
         /// so that what a later feature picked on them is still there.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faces_one_way: bool,
+        /// With `faces_one_way`: at every seam more than two sheets end on, the two that run
+        /// straightest on into each other are joined, whatever order the part was built in
+        /// (#43010). Written for every Midsurface made since. Missing in older designs, whose
+        /// sheets are joined as they were, so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        straight_on: bool,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the
