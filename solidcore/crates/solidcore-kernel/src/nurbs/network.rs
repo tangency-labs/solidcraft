@@ -5773,56 +5773,85 @@ fn flip_ring(t: &mut Track, row: &mut [Crossing]) {
     }
 }
 
-/// Unit normal of the oriented area enclosed by the closed ring `t`, or `None` when the ring
-/// encloses negligible net area (degenerate or self-crossing).
-fn ring_area_normal(t: &mut Track) -> Step<Option<Vec3>> {
-    const SAMPLES: u32 = 64;
-    let first = t.point(0.0)?;
-    let mut prev = first;
-    let mut area = Vec3::ZERO;
-    let mut perim = 0.0;
-    for k in 1..=SAMPLES {
-        let p = if k == SAMPLES {
-            first
-        } else {
-            t.point(f64::from(k) / f64::from(SAMPLES))?
-        };
-        area += (prev - first).cross(p - first);
-        perim += prev.distance(p);
-        prev = p;
-    }
-    let mag = area.length();
-    if mag > 1e-6 * perim * perim {
-        Ok(Some(area * (1.0 / mag)))
-    } else {
-        Ok(None)
-    }
+/// Symmetric unit tangent of a closed ring `t` at parameter `s` (wrapping modulo 1 so flipping
+/// the ring negates the tangent even at a sharp corner). `None` when the difference is degenerate.
+fn ring_tangent(t: &mut Track, s: f64) -> Step<Option<Vec3>> {
+    let h = t.step.min(0.05);
+    let p_plus = t.point((s + h).rem_euclid(1.0))?;
+    let p_minus = t.point((s - h).rem_euclid(1.0))?;
+    let d = p_plus - p_minus;
+    let len = d.length();
+    Ok((len > 0.0 && len.is_finite()).then(|| d * (1.0 / len)))
 }
 
-/// Mean alignment of the crossing curves `vs` with the closed ring `u`'s oriented area normal at
-/// `u`'s crossings `row`, each curve's tangent read within its kept span `spans`. `None` when `u`
-/// has no well-defined area normal or no crossing curve gives a finite direction.
-fn ring_flow(
-    u: &mut Track,
-    vs: &mut [Track],
-    row: &[Crossing],
-    spans: &[[f64; 2]],
-) -> Step<Option<f64>> {
-    let Some(normal) = ring_area_normal(u)? else {
+/// Parallel-transports `vec` along the crossing curve `v` from parameter `r_from` to `r_to`
+/// (within `span`) using minimal rotations between consecutive unit tangents (Bishop /
+/// rotation-minimizing frame). Returns `None` if `v` has a degenerate tangent or hairpin step.
+fn transport_along(
+    v: &mut Track,
+    r_from: f64,
+    r_to: f64,
+    span: [f64; 2],
+    mut vec: Vec3,
+) -> Step<Option<Vec3>> {
+    const STEPS: u32 = 32;
+    let sign = if r_to >= r_from { 1.0 } else { -1.0 };
+    let unit_tangent = |v: &mut Track, r: f64| -> Step<Option<Vec3>> {
+        let (d1, _) = v.ders(r, span)?;
+        let len = d1.length();
+        Ok((len > 0.0 && len.is_finite()).then(|| d1 * (sign / len)))
+    };
+    let Some(mut prev_t) = unit_tangent(v, r_from)? else {
         return Ok(None);
     };
+    for k in 1..=STEPS {
+        let f = f64::from(k) / f64::from(STEPS);
+        let r = r_from + f * (r_to - r_from);
+        let Some(curr_t) = unit_tangent(v, r)? else {
+            return Ok(None);
+        };
+        let c = prev_t.dot(curr_t);
+        if c <= -1.0 + 1e-12 {
+            return Ok(None);
+        }
+        let axis = prev_t.cross(curr_t);
+        vec = vec + axis.cross(vec) + axis.cross(axis.cross(vec)) * (1.0 / (1.0 + c));
+        prev_t = curr_t;
+    }
+    let len = vec.length();
+    Ok((len > 0.0 && len.is_finite()).then(|| vec * (1.0 / len)))
+}
+
+/// Mean dot product between ring `j`'s unit tangents parallel-transported along each crossing
+/// curve `vs[m]` to ring `i`, and ring `i`'s own unit tangents at those crossings. Invariant to
+/// curve pick order, section order, and section start/orientation; works for straight tubes,
+/// bent elbows, flat washers, and arched annuli alike.
+fn ring_transport_alignment(
+    us: &mut [Track],
+    vs: &mut [Track],
+    row_j: &[Crossing],
+    row_i: &[Crossing],
+    spans: &[[f64; 2]],
+    j: usize,
+    i: usize,
+) -> Step<Option<f64>> {
     let mut sum = 0.0;
     let mut count = 0_u32;
-    for ((v, c), &span) in vs.iter_mut().zip(row).zip(spans) {
+    for (((v, cj), ci), &span) in vs.iter_mut().zip(row_j).zip(row_i).zip(spans) {
         if v.point {
             continue;
         }
-        let (d1, _) = v.ders(c.r, span)?;
-        let len = d1.length();
-        if len > 0.0 && len.is_finite() {
-            sum += normal.dot(d1) / len;
-            count += 1;
-        }
+        let Some(uj) = ring_tangent(track(us, j)?, cj.s)? else {
+            continue;
+        };
+        let Some(ui) = ring_tangent(track(us, i)?, ci.s)? else {
+            continue;
+        };
+        let Some(transported) = transport_along(v, cj.r, ci.r, span, uj)? else {
+            continue;
+        };
+        sum += transported.dot(ui);
+        count += 1;
     }
     Ok((count > 0).then(|| sum / f64::from(count)))
 }
@@ -5854,14 +5883,15 @@ fn flip_by_two_crossings(us: &mut [Track], j: usize, i: usize, s_j: f64, s_i: f6
 }
 
 /// With fewer than three curves across, which way round each ring runs is not read from its
-/// crossings (two crossings, or one, are in order either way): when crossing curves pass cleanly
-/// through consecutive rings' planes, each ring is oriented to keep the same handedness around the
-/// flow of the crossing curves (independent of which curve is first and of how a bent tube turns);
-/// otherwise, with two curves across, points are compared along both arcs between the crossings,
-/// and with fewer, at the same arc length from their seams.
+/// crossings (two crossings, or one, are in order either way): when crossing curves are present,
+/// ring `j`'s unit tangent at each crossing is parallel-transported along the crossing curve to
+/// ring `i` (rotation-minimizing frame), orienting ring `i` to align with the transported tangents
+/// (independent of curve pick order, section order, and whether the guides bend as an elbow or
+/// arch across an annulus); otherwise, with two curves across, points are compared along both arcs
+/// between the crossings, and with fewer, at the same arc length from their seams.
 fn ring_directions(us: &mut [Track], vs: &mut [Track], x: &mut [Vec<Crossing>]) -> Step<()> {
     const SAMPLES: u32 = 32;
-    const FLOW_FLOOR: f64 = 0.1;
+    const ALIGN_FLOOR: f64 = 0.1;
     let nv = vs.len();
     let spans: Vec<[f64; 2]> = (0..nv)
         .map(|m| {
@@ -5879,22 +5909,21 @@ fn ring_directions(us: &mut [Track], vs: &mut [Track], x: &mut [Vec<Crossing>]) 
             }
         })
         .collect();
-    let mut prev: Option<(usize, Option<f64>)> = None;
+    let mut prev: Option<usize> = None;
     for i in 0..us.len() {
         if track(us, i)?.point {
             continue;
         }
-        let mut flow_i = if nv >= 1 {
-            let row = x.get(i).ok_or_else(|| internal("a ring's crossings"))?;
-            ring_flow(track(us, i)?, vs, row, &spans)?
-        } else {
-            None
-        };
-        if let Some((j, flow_j)) = prev {
-            let flip = match (flow_j, flow_i) {
-                (Some(fj), Some(fi)) if fj.abs() > FLOW_FLOOR && fi.abs() > FLOW_FLOOR => {
-                    fj * fi < 0.0
-                }
+        if let Some(j) = prev {
+            let align = if nv >= 1 {
+                let row_j = x.get(j).ok_or_else(|| internal("a ring's crossings"))?;
+                let row_i = x.get(i).ok_or_else(|| internal("a ring's crossings"))?;
+                ring_transport_alignment(us, vs, row_j, row_i, &spans, j, i)?
+            } else {
+                None
+            };
+            let flip = match align {
+                Some(a) if a.abs() > ALIGN_FLOOR => a < 0.0,
                 _ if nv == 2 => {
                     let s_j = cross_at(x, j, 1)?.s;
                     let s_i = cross_at(x, i, 1)?.s;
@@ -5915,10 +5944,9 @@ fn ring_directions(us: &mut [Track], vs: &mut [Track], x: &mut [Vec<Crossing>]) 
             if flip {
                 let row = x.get_mut(i).ok_or_else(|| internal("a ring's crossings"))?;
                 flip_ring(track(us, i)?, row);
-                flow_i = flow_i.map(|f| -f);
             }
         }
-        prev = Some((i, flow_i));
+        prev = Some(i);
     }
     Ok(())
 }
@@ -11509,5 +11537,69 @@ mod tests {
             "flat washer: {w_ab:.4} vs {w_ba:.4} (exact {:.4})",
             300.0 * PI
         );
+
+        // 8. Arched annulus (#46833 review): two concentric XY circles (r = 10 and r = 20 at z = 0)
+        // joined by two semicircular guides rising into +z and descending onto the outer circle
+        // (opposite area-normal flows +1 and -1, yet both circles run the same way around +Z).
+        // Parallel-transporting the ring tangent keeps the untwisted arched annulus regardless of
+        // curve order or outer-circle orientation: at v = 1/3 the surface stays wide open
+        // (max |y| ≈ 13.33, whereas flipping the outer circle collapses v = 1/3 onto y = 0).
+        let arch_pos = || {
+            curve(|t| {
+                let a = PI * t;
+                v(15.0 - 5.0 * det::cos(a), 0.0, 5.0 * det::sin(a))
+            })
+        };
+        let arch_neg = || {
+            curve(|t| {
+                let a = PI * t;
+                v(-15.0 + 5.0 * det::cos(a), 0.0, 5.0 * det::sin(a))
+            })
+        };
+        let arch_cases = [
+            (
+                vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, false)],
+                vec![arch_pos(), arch_neg()],
+            ),
+            (
+                vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, false)],
+                vec![arch_neg(), arch_pos()],
+            ),
+            (
+                vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, true)],
+                vec![arch_pos(), arch_neg()],
+            ),
+            (
+                vec![circle_xy(0.0, 10.0, false), circle_xy(0.0, 20.0, true)],
+                vec![arch_neg(), arch_pos()],
+            ),
+        ];
+        let mut arch_areas = Vec::new();
+        for (idx, (us, vs)) in arch_cases.into_iter().enumerate() {
+            let s = network_surface(&Kernel::default(), us, vs, TOL)
+                .unwrap()
+                .unwrap();
+            let n = s.nurb.as_ref().unwrap();
+            let (du, dv) = domain(n);
+            let vm = dv[0] + (dv[1] - dv[0]) / 3.0;
+            let max_y = (0..64_u32)
+                .map(|ku| {
+                    let u = du[0] + (du[1] - du[0]) * (f64::from(ku) / 64.0);
+                    eval(n, u, vm).y.abs()
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_y > 12.0,
+                "arched annulus case {idx}: v = 1/3 collapsed (max |y| = {max_y:.4}, expected ~13.33)"
+            );
+            arch_areas.push(approx_area(&s, 128));
+        }
+        for (idx, &a) in arch_areas.iter().enumerate() {
+            assert!(
+                (a - arch_areas[0]).abs() < 1e-2,
+                "arched annulus case {idx}: area {a:.4} differs from case 0 ({:.4})",
+                arch_areas[0]
+            );
+        }
     }
 }
