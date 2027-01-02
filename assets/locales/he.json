@@ -6330,6 +6330,7 @@
   "prefs.plugin_slot_ribbon": "רצועת כלים: {name} (כרטיסיות לא מוכרות מופיעות תחת תוספים)",
   "prefs.plugin_theme_unavailable": "הנושא {name} אינו זמין (התוסף שלו כבוי או הוסר, או שאי אפשר לקרוא את הקובץ שלו); נושא ברירת המחדל פעיל.",
   "prefs.plugin_themes": "נושאים: {names}",
+  "prefs.plugin_view_listener": "רענון כשהתצוגה נעצרת ({entry}); ללא עריכה, כתיבת קבצים או הפעלת משימות",
   "prefs.plugins_advanced_limits": "הצגת מגבלות דלק וזיכרון מתקדמות",
   "prefs.plugins_advanced_limits_tip": "מציג את מגבלות הדלק והזיכרון החלות על כל התוספים. כבוי: הן נשארות מקופלות.",
   "prefs.plugins_enabled": "מופעל",

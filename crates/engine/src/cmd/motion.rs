@@ -20,6 +20,7 @@ use super::joints::{
     apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
     effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
 };
+use super::optional_flag;
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -1237,7 +1238,7 @@ fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 }
 
 fn enable_sets(s: &mut Session, p: &Value) -> Result<Value> {
-    let enabled = bool_(p, "enabled").unwrap_or(true);
+    let enabled = optional_flag(p, "enabled", true, "contact.enable_sets")?;
     s.doc_mut().assembly.contact_enabled = enabled;
     typed_reply("contact.enable_sets", ContactSwitch { enabled, all: None, param_warnings: Vec::new() })
 }

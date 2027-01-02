@@ -1083,11 +1083,11 @@ pub fn split_sheet_face_name(name: &str) -> Option<(&str, &str)> {
     Some((body, rest.get(body.len() + 1..)?))
 }
 
-/// Persistent names of the sheet edges at each world point (empty when none): on a sheet made
-/// from surfaces (#6748), the model's name for the edge of its body at a free edge of the sheet
-/// (`<face A>|<face B>`, #7990), as every feature's edges are named.
+/// Persistent names of the sheet edges an edge flange takes at each world point (empty when none):
+/// on a sheet made from surfaces (#6748), the model's name for the edge of its body at a free edge
+/// of the sheet (`<face A>|<face B>`, #7990), as every feature's edges are named.
 pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
-    sheet_edge_names_in(st, pts, |_| true)
+    sheet_edge_names_in(st, pts, true, |_| true)
 }
 
 /// Persistent names of the free edges at `pts` of the one sheet a feature on them works on: the
@@ -1095,10 +1095,17 @@ pub fn sheet_edge_names(st: &crate::ModelState, pts: &[Vec3]) -> Vec<String> {
 /// Empty where that is none, or not one.
 pub fn sheet_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
     let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
-    sheet_edge_names_in(st, pts, |s| found.is_some_and(|sheet| sheet.body == s.body))
+    sheet_edge_names_in(st, pts, false, |s| found.is_some_and(|sheet| sheet.body == s.body))
 }
 
-fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
+/// [`sheet_edge_names_for`] for an edge flange, which also takes what an earlier flange on part of
+/// an edge leaves of it (#46502). A hem or a path flange doesn't.
+pub fn flange_edge_names_for(doc: &crate::Document, st: &crate::ModelState, body: &Option<crate::BodyName>, owner: u64, pts: &[Vec3]) -> Vec<String> {
+    let found = pts.first().and_then(|p| crate::eval::edge_sheet(doc, st, body, *p, owner)).and_then(|i| st.surface_sheets.get(i));
+    sheet_edge_names_in(st, pts, true, |s| found.is_some_and(|sheet| sheet.body == s.body))
+}
+
+fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], flange: bool, allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Vec<String> {
     pts.iter()
         .map(|p| {
             st.surface_sheets
@@ -1107,7 +1114,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .find_map(|s| {
                     // A free edge of the outline, or one a cut across a joint left inside a
                     // panel, which the flange takes into the outline (#25042).
-                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
+                    // Or, for a flange, what an earlier one on part of an edge leaves of it (#46502).
+                    let left = || flange && s.parted_beside_flanges().is_some_and(|s| matches!(s.free_edge_at(*p), Ok(Some(_))));
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some() || left()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })

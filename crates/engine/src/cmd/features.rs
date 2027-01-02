@@ -14,6 +14,7 @@ use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use super::optional_flag;
 use crate::params::{
     UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, name_or_id_values, opt_vec3, pattern_skip, req_expr, str_, string_list,
     string_list_or_default, vec2, vec3,
@@ -1662,26 +1663,27 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Resu
     add_feature_in(s, p, kind, true)
 }
 
-/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
-/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
-/// `old`, already has, which stays as it was there: the one at its point, else one whose name
-/// finds it there now (where `timeline.redefine` moves the point a window sends back), else one
-/// with its name. Two pieces of an end can share a name, so a name alone comes last.
-pub(super) fn flange_open_picks(
+/// For each of an edge flange's `edges`, named `names` in the model `st` before it, which edge of
+/// the flange being edited, `old`, it is (see [`FeatureKind::SheetFlange`]); `None` for a new
+/// pick. The one at its point, else one whose name finds it there now (where `timeline.redefine`
+/// moves the point a window sends back), else, `by_name`, one with its name. Two pieces of an end
+/// can share a name, so a name alone comes last.
+fn flange_edges_it_had(
     st: &solidcraft_doc::ModelState,
     old: Option<&solidcraft_doc::Feature>,
     edges: &[solidcraft_doc::FlangeEdge],
     names: &[String],
-) -> Vec<bool> {
+    by_name: bool,
+) -> Vec<Option<usize>> {
     let had = old.and_then(|f| match &f.kind {
-        FeatureKind::SheetFlange { edges, open_picks, .. } => Some((edges, open_picks, &f.edge_names)),
+        FeatureKind::SheetFlange { edges, .. } => Some((edges, &f.edge_names)),
         _ => None,
     });
-    let open: Vec<bool> = edges
+    edges
         .iter()
         .enumerate()
         .map(|(k, e)| {
-            let Some((was, open, was_named)) = had else { return true };
+            let (was, was_named) = had?;
             let point = e.point.0;
             let named = |j: usize| was_named.get(j).filter(|n| !n.is_empty());
             let found_here = |(j, o): (usize, &solidcraft_doc::FlangeEdge)| {
@@ -1689,16 +1691,55 @@ pub(super) fn flange_open_picks(
                     st.bodies.iter().any(|b| solidcraft_doc::naming::find_edge(b, n, o.point.0).is_ok_and(|at| at.dist(point) < 1e-6))
                 })
             };
-            let same = was
-                .iter()
+            was.iter()
                 .position(|o| o.point.0.dist(point) < 1e-9)
                 .or_else(|| was.iter().enumerate().position(found_here))
-                .or_else(|| (0..was.len()).find(|j| named(*j).is_some_and(|n| names.get(k) == Some(n))));
-            same.is_none_or(|j| open.get(j) == Some(&true))
+                .or_else(|| (0..was.len()).find(|j| by_name && named(*j).is_some_and(|n| names.get(k) == Some(n))))
         })
-        .collect();
+        .collect()
+}
+
+/// An edge flange's `open_picks` for its `edges`, named `names` in the model `st` before it (see
+/// [`FeatureKind::SheetFlange`]). Each is a new pick, save one that the flange being edited,
+/// `old`, already has, which stays as it was there ([`flange_edges_it_had`]).
+pub(super) fn flange_open_picks(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<bool> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { open_picks, .. } => Some(open_picks),
+        _ => None,
+    });
+    let same = flange_edges_it_had(st, old, edges, names, true);
+    let open: Vec<bool> = same.into_iter().map(|j| j.is_none_or(|j| had.is_some_and(|open| open.get(j) == Some(&true)))).collect();
     // All read as before is saved as nothing, so an edit of an older flange adds no key.
     if open.contains(&true) { open } else { Vec::new() }
+}
+
+/// An edge flange's `setback_from` for its `edges`, as [`flange_open_picks`] has its `open_picks`:
+/// an edge the flange already had keeps what it says, and a new pick says what it is measured from
+/// now ([`solidcraft_doc::new_setback_from`], #46502). The same edge picked at another place is a
+/// new pick: that is how a flange that ran into the other one before is put right.
+pub(super) fn flange_setback_from(
+    st: &solidcraft_doc::ModelState,
+    old: Option<&solidcraft_doc::Feature>,
+    edges: &[solidcraft_doc::FlangeEdge],
+    names: &[String],
+) -> Vec<[solidcraft_doc::SetbackFrom; 2]> {
+    let had = old.and_then(|f| match &f.kind {
+        FeatureKind::SheetFlange { setback_from, .. } => Some(setback_from),
+        _ => None,
+    });
+    let same = flange_edges_it_had(st, old, edges, names, false);
+    let from: Vec<_> = (edges.iter().zip(same).enumerate())
+        .map(|(k, (e, same))| match same {
+            Some(j) => had.and_then(|from| from.get(j)).copied().unwrap_or_default(),
+            None => solidcraft_doc::new_setback_from(st, names.get(k), e.point.0),
+        })
+        .collect();
+    if from.iter().flatten().all(|from| *from == solidcraft_doc::SetbackFrom::AsSaved) { Vec::new() } else { from }
 }
 
 /// Whether the edge flange `old`, edited into `new`, stays on its sheet in the model `st` before
@@ -1844,7 +1885,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let points: Vec<_> = edges.iter().map(|e| e.point).collect();
             (
                 Vec::new(),
-                solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
+                solidcraft_doc::sheet::flange_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(&points)),
             )
         }
         FeatureKind::SheetHem { edges, body, .. } => (
@@ -1901,8 +1942,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let new = solidcraft_doc::Feature { kind: kind.clone(), edge_names: names.clone(), component: s.active_component, ..(*old).clone() };
             flange_stays_on_sheet(s, &st, old, &new)
         });
-        if let FeatureKind::SheetFlange { edges, open_picks, .. } = &mut kind {
+        if let FeatureKind::SheetFlange { edges, open_picks, setback_from, .. } = &mut kind {
             *open_picks = flange_open_picks(&st, edited, edges, &names);
+            *setback_from = flange_setback_from(&st, edited, edges, &names);
         }
     }
     let face_names = {
@@ -4663,7 +4705,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     // (#24659). A variable or spline radius runs from the picked edge on a closed chain, where
     // the edge does matter.
     let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
-        && bool_(p, "tangent_chain").unwrap_or(true)
+        && optional_flag(p, "tangent_chain", true, cmd)?
         && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
@@ -5623,7 +5665,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
+    let tangent_chain = optional_flag(p, "tangent_chain", !full_round && !between, cmd)?;
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
