@@ -9028,6 +9028,110 @@ fn a_fillet_on_a_corner_s_outer_faces_says_what_to_click() {
     assert!(!why.is_empty() && !why.contains("level with each other"), "{why}");
 }
 
+/// W237: two plates whose top edges are rounded by 4, butted with a gap: filled through the whole gap, as with a bevel, and not
+/// only between the roundings, as the flare-V of two bars side by side is. By hand the thickness times the gap, and outside each
+/// rounding 4² (1 - π/4), along 300. With no gap it is the flare-V between them. A fillet picked on the two roundings is made as the same
+/// weld, as far apart as a flare-V bridges them (3 mm).
+#[test]
+fn plates_with_rounded_edges_are_filled_through_their_gap_w237() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    let across = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    // (`side` 1 or -1: the plate from its edge at `at` on out, the edge's top rounded)
+    let plate = |t: f64, at: f64, side: f64| {
+        let v = |y: f64, z: f64| Vec2::new(at + side * y, z);
+        let (start, sweep) = if side > 0.0 { (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2) } else { (0.0, std::f64::consts::FRAC_PI_2) };
+        let arc = Seg2::Arc { center: v(4.0, t - 4.0), radius: 4.0, start, sweep };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let segs = if side > 0.0 {
+            vec![
+                line(v(0.0, 0.0), v(100.0, 0.0)),
+                line(v(100.0, 0.0), v(100.0, t)),
+                line(v(100.0, t), v(4.0, t)),
+                arc,
+                line(v(0.0, t - 4.0), v(0.0, 0.0)),
+            ]
+        } else {
+            vec![
+                line(v(100.0, 0.0), v(0.0, 0.0)),
+                line(v(0.0, 0.0), v(0.0, t - 4.0)),
+                arc,
+                line(v(4.0, t), v(100.0, t)),
+                line(v(100.0, t), v(100.0, 0.0)),
+            ]
+        };
+        solidcraft_kernel::extrude_planar_regions(&across, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 300.0).unwrap()
+    };
+    let outside = 2.0 * 16.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    for (t, gap) in [(8.0, 0.0), (8.0, 0.5), (8.0, 1.0), (8.0, 3.0), (8.0, 3.1), (12.0, 2.0)] {
+        let (a, b) = (plate(t, gap / 2.0, 1.0), plate(t, -gap / 2.0, -1.0));
+        let parts = [("a", &a), ("b", &b)];
+        // (the walls picked, then the plates' tops)
+        for (way_a, p, way_b, q) in
+            [([0.0, -1.0, 0.0], [150.0, gap / 2.0, 2.0], [0.0, 1.0, 0.0], [150.0, -gap / 2.0, 2.0]), (UP, [150.0, 50.0, t], UP, [150.0, -50.0, t])]
+        {
+            let groove = vec![face("a", face_at(&a, way_a, p), p), face("b", face_at(&b, way_b, q), q)];
+            let mut s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+            s.groove = super::groove_shape_of(&s, &parts).unwrap_or_else(|| panic!("{t} thick, gap {gap}: no groove read")).into();
+            assert_eq!(s.groove, if gap == 0.0 { "flare_v" } else { "u" }, "{t} thick, gap {gap}");
+            let (got, want) = (volume_of(&built(&s, &parts)), (t * gap + outside) * 300.0);
+            assert!((got - want).abs() < 1e-5 * want, "{t} thick, gap {gap}: {got} against {want}");
+        }
+        // (half way round each rounding)
+        let half = 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let [p, q] = [1.0, -1.0].map(|side| [150.0, side * (gap / 2.0 + 4.0 - half), t - 4.0 + half]);
+        let line = vec![face("a", a.nearest_face(p.into()).unwrap().1, p), face("b", b.nearest_face(q.into()).unwrap().1, q)];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
+        let made = super::rods_as_flare(&s, &parts);
+        assert_eq!(made.is_some(), gap <= 3.0, "{t} thick, gap {gap}: a fillet on the roundings");
+        if let Some(s) = made {
+            assert_eq!((s.weld_type.as_str(), s.groove.as_str()), ("butt", if gap == 0.0 { "flare_v" } else { "u" }), "{t} thick, gap {gap}");
+            s.validate().unwrap();
+            assert!(s.symbol().is_ok(), "its symbol is drawn");
+            let (got, want) = (volume_of(&built(&s, &parts)), (t * gap + outside) * 300.0);
+            assert!((got - want).abs() < 1e-5 * want, "{t} thick, gap {gap}, from a fillet: {got} against {want}");
+        }
+    }
+}
+
+/// W237: what is round itself stays the flare-V with a gap too, filled as deep as the rounds reach: two bars r 10, and two channels 80 x 40 x 4
+/// back to back with bends r 8, their inside corners sharp or r 4, picked on their bottom flats or on their webs. 200 long, by hand
+/// twice r² (1 - π/4) and r times the gap.
+#[test]
+fn bars_and_channels_side_by_side_stay_a_flare_v_with_a_gap_w237() {
+    use solidcraft_kernel::api::{Plane, Vec3};
+    let across = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let cut = |a: &Body, b: Body| solidcraft_kernel::boolean(a, &b, BoolOp::Cut).unwrap().unwrap();
+    for gap in [0.0, 1.0, 2.5] {
+        let half = gap / 2.0;
+        let bar = |s: f64| solidcraft_kernel::cylinder([0.0, s * (10.0 + half), 0.0].into(), [1.0, 0.0, 0.0].into(), 10.0, 200.0).unwrap();
+        let channel = |s: f64, rounded: bool| {
+            let span = |a: f64, b: f64| if s > 0.0 { [a + half, b + half] } else { [-b - half, -a - half] };
+            // (8 past its 40, cut off with the inside, so its flanges end square)
+            let ([y0, y1], [c0, c1], [e0, e1]) = (span(0.0, 48.0), span(4.0, 54.0), span(40.0, 55.0));
+            let outside = rounded_bar(across, [y0, 0.0], [y1, 80.0], 8.0, 0.0, 200.0);
+            let inside =
+                if rounded { rounded_bar(across, [c0, 4.0], [c1, 76.0], 4.0, -1.0, 201.0) } else { block([-1.0, c0, 4.0], [201.0, c1, 76.0]) };
+            cut(&cut(&outside, inside), block([-1.0, e0, -1.0], [201.0, e1, 81.0]))
+        };
+        let [sharp, rounded] = [false, true].map(|inside| [1.0, -1.0].map(|s| channel(s, inside)));
+        for (what, r, [a, b], p) in [
+            ("bars", 10.0, &[bar(1.0), bar(-1.0)], [100.0, 10.0 + half, 10.0]),
+            ("channels, sharp inside, flats", 8.0, &sharp, [100.0, 20.0, 0.0]),
+            ("channels, sharp inside, webs", 8.0, &sharp, [100.0, half, 12.0]),
+            ("channels, rounded inside, flats", 8.0, &rounded, [100.0, 20.0, 0.0]),
+            ("channels, rounded inside, webs", 8.0, &rounded, [100.0, half, 12.0]),
+        ] {
+            let (parts, q) = ([("a", a), ("b", b)], [p[0], -p[1], p[2]]);
+            let groove = vec![face("a", a.nearest_face(p.into()).unwrap().1, p), face("b", b.nearest_face(q.into()).unwrap().1, q)];
+            let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.groove, s.face) = ("v".into(), "flat".into()));
+            assert_eq!(super::groove_shape_of(&s, &parts), Some("flare_v"), "{what}, gap {gap}");
+            let beads = built(&super::rods_as_flare(&s, &parts).unwrap_or_else(|| panic!("{what}, gap {gap}: no flare-V")), &parts);
+            let (got, want) = (volume_of(&beads), (2.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4) + r * gap) * 200.0);
+            assert!((got - want).abs() < 1e-5 * want, "{what}, gap {gap}: {got} against {want}");
+        }
+    }
+}
+
 /// B19-10 (AlexanderMech, 22 Dec): a fillet picked on two round bars side by side is made as the
 /// flare-V between them: two bars r 5 touching, 10 x 5 between their axes and their tops less two
 /// quarter discs, along 60. Both sides fills both channels. Bars 10 mm apart
