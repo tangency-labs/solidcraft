@@ -42,16 +42,25 @@ curve the profile segment lies on exactly; nothing is sampled.
   faces around them that the others lack: `F2:top#[F2:side:l4,F4:side:l4]` is the piece of the
   block's top bounded by its left wall and the slot's left wall. That survives the slot moving,
   growing or shrinking. Pieces nothing around them tells apart are numbered (`#1`, `#2`): by what
-  they came from when that differs (the two halves of a circle's wall), else by where they lie,
-  along the axis they spread furthest along, and then unverified. Once a feature refers to such a
-  piece (a picked face or edge, a plane or construction reference, a sketch link, an Align frame),
-  the feature that numbered it keeps that direction (`piece_axes`, with the way three flat faces of
-  the body pointed, so it turns with the body), and the numbers stay when a dimension makes another
-  axis the longest. The axis is chosen anew where the body has no two flat faces that are not
-  parallel, where the numbers follow no single axis, and where all of those faces turned but not
-  together. A shell's inner wall over a piece of a face that an earlier feature split names that
-  piece inside its parentheses (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over
-  the whole face (`F3:inner(F2:top)`), as a piece of the wall split after the shell
+  they came from when that differs (the two halves of a circle's wall), then, for the pieces of one
+  round wall (a cylinder or a cone) that stand in one row, by their order round its axis from the
+  gap in the wall (`wall_pieces_in_order`, on features made since #45240; it is exact, as moving,
+  turning or resizing the wall does not change it), else by where they lie, along the axis they
+  spread furthest along, and then unverified. A round wall that closes on itself has no first piece
+  and is numbered by where its pieces lie. So is a wall parted into several stretches (two bosses on
+  one disc), with the walls it borders and the walls those border, also where an earlier feature had
+  numbered its pieces in order: each such piece keeps its number by place beside its name for that
+  (`FaceInfo::placed`). Once a feature refers to a piece numbered by where it lies (a picked face or
+  edge, a plane or construction reference, a sketch link, an Align frame), the feature that numbered
+  it keeps that direction (`piece_axes`, with the way three flat faces of the body pointed, so it
+  turns with the body), and the numbers stay when a dimension makes another axis the longest. A
+  round wall then stays numbered by place on that feature, on a body without such flat faces too, so
+  that one number does not mean a piece by place and later one in order. The axis is chosen anew
+  where the body has no two flat faces that are not parallel, where the numbers follow no single
+  axis, and where all of those faces turned but not together. A shell's inner wall over a piece of a
+  face that an earlier feature split names that piece inside its parentheses
+  (`F3:inner(F2:top#[F4:side:l1])`), and is a piece of the wall over the whole face
+  (`F3:inner(F2:top)`), as a piece of the wall split after the shell
   (`F3:inner(F2:top)#[F5:side:l1]`) is.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).

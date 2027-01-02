@@ -6,6 +6,10 @@
 //! it keeps the directions it counted along ([`crate::Feature::piece_axes`]). The way two or three
 //! flat faces of the body pointed is kept with them: a sketch put on another plane or a Move turns
 //! those faces and the count alike. A wall that tilts by itself turns nothing.
+//!
+//! The pieces of a round wall can be numbered in order round it instead (`history_names::in_wall_order`).
+//! Once a feature refers to one numbered by place, the wall stays numbered so: its entry says it, on a
+//! body without two such flat faces as well (a disc), where it has no faces and turns nothing.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +27,8 @@ pub struct PieceAxis {
     /// where they lie level along it.
     pub along: [[f64; 3]; 2],
     /// Flat faces of the body with their outward normals at that time: two that are not parallel,
-    /// and a third off the plane of those two where the body has one.
+    /// and a third off the plane of those two where the body has one. None for a round wall of a body
+    /// without two such faces: its pieces are counted along their spread.
     pub faces: Vec<(String, [f64; 3])>,
 }
 
@@ -95,9 +100,12 @@ fn turned(kept: &PieceAxis, now: &[Option<[f64; 3]>]) -> Option<[[f64; 3]; 2]> {
     }))
 }
 
-/// Whether a face of `b` is named `pieces` and a number.
+/// Whether a face of `b` is named `pieces` and a number, and not in order round its wall: such a
+/// number follows no direction.
 pub fn has_numbered_pieces(b: &ModelBody, pieces: &str) -> bool {
-    crate::naming::face_names(b).iter().any(|name| number_of(name, pieces).is_some())
+    let names = crate::naming::names(b);
+    let in_order = |i: usize| names.info.get(i).is_some_and(|info| info.placed.is_some());
+    names.faces.iter().enumerate().any(|(i, name)| number_of(name, pieces).is_some() && !in_order(i))
 }
 
 /// The number of the piece `name` among those named `pieces`.
@@ -107,7 +115,8 @@ fn number_of(name: &str, pieces: &str) -> Option<u32> {
 
 /// How `b`, as the feature that numbered them left it, counts its faces named `pieces` and a number.
 /// `None` when it has no two of them, when their numbers do not follow one world axis, or when the body
-/// has no two flat faces that are not parallel.
+/// has no two flat faces that are not parallel, unless they are pieces of a round wall: then the entry
+/// has no faces.
 pub fn counted_along(b: &ModelBody, pieces: &str) -> Option<PieceAxis> {
     // A body put into its component's place has the numbers it was given before that.
     let mut b = b;
@@ -129,12 +138,20 @@ pub fn counted_along(b: &ModelBody, pieces: &str) -> Option<PieceAxis> {
         .collect();
     flat.sort_unstable();
     let mut flat = flat.into_iter().filter_map(|(_, name, i)| Some((name.to_string(), outward(b, i)?)));
-    let first = flat.next()?;
-    // The faces after the second that were passed over are parallel to the first: none is a third.
-    let second = flat.find(|(_, n)| cad_geom::vector::length(cad_geom::vector::cross(first.1, *n)) >= LEAST_SINE)?;
-    let [_, _, off] = cad_geom::frame::frame(first.1, second.1)?;
-    let third = flat.find(|(_, n)| cad_geom::vector::dot(off, *n).abs() >= LEAST_SINE);
-    let faces = [first, second].into_iter().chain(third).collect();
+    let mut facing = || {
+        let first = flat.next()?;
+        // The faces after the second that were passed over are parallel to the first: none is a third.
+        let second = flat.find(|(_, n)| cad_geom::vector::length(cad_geom::vector::cross(first.1, *n)) >= LEAST_SINE)?;
+        let [_, _, off] = cad_geom::frame::frame(first.1, second.1)?;
+        let third = flat.find(|(_, n)| cad_geom::vector::dot(off, *n).abs() >= LEAST_SINE);
+        Some([first, second].into_iter().chain(third).collect())
+    };
+    let round = || {
+        use solidcraft_kernel::FaceSurface::{Cone, Cylinder};
+        let on = |(_, i): &(u32, usize)| matches!(solidcraft_kernel::face_surface(&b.body, *i), Some(Cylinder { .. } | Cone { .. }));
+        numbered.iter().all(on)
+    };
+    let faces: Vec<(String, [f64; 3])> = facing().or_else(|| round().then(Vec::new))?;
 
     let centres = crate::naming::face_centres(b).ok()?;
     let at: Vec<(usize, Vec3)> = numbered.iter().map(|(_, i)| Some((*i, *centres.get(*i)?))).collect::<Option<_>>()?;

@@ -712,6 +712,11 @@ impl Writer {
         if !earlier.is_empty() {
             record["earlier"] = json!(earlier);
         }
+        // The names a round wall's pieces have counted by place (`FaceInfo::placed`), beside `info` as well.
+        let placed: Vec<(usize, &(String, bool))> = names.info.iter().enumerate().filter_map(|(face, i)| Some((face, i.placed.as_ref()?))).collect();
+        if !placed.is_empty() {
+            record["placed"] = json!(placed);
+        }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
@@ -1493,6 +1498,12 @@ impl SavedModel {
                 let earlier: Vec<(usize, std::collections::BTreeMap<String, bool>)> = decode(earlier).map_err(|_| bad("saved model: names"))?;
                 for (face, had) in earlier {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.earlier = had;
+                }
+            }
+            if let Some(placed) = n.get("placed") {
+                let placed: Vec<(usize, (String, bool))> = decode(placed).map_err(|_| bad("saved model: names"))?;
+                for (face, name) in placed {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.placed = Some(name);
                 }
             }
             names.push(Arc::new(Names::new(faces, info)));

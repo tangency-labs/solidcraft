@@ -2029,6 +2029,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         f.network_face_history = network_face_history;
+        // A feature with an operation (join, cut, ...), a Combine or a Hole made now numbers the pieces of a round
+        // wall in their order round it (#45240). `feature_operation` leaves a Combine's operation out.
+        f.wall_pieces_in_order =
+            solidcraft_doc::feature_operation(f).is_some() || matches!(f.kind, FeatureKind::Combine { .. } | FeatureKind::Hole { .. });
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
         f.name_kept_by = solidcraft_doc::records_kept_piece(f).then(Vec::new);
         f.participants = participants;
