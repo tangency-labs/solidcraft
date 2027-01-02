@@ -122,37 +122,56 @@ fn corner_at(b: &Body, p: Vec3) -> bool {
 #[test]
 fn a_tied_chamfer_has_its_first_distance_along_the_surface_sewn_first_however_it_was_drawn() {
     let half = 0.5f64.sqrt();
-    for drawn in [0.0, -15.0, 30.0, -80.0, 45.0, 100.0, 180.0, 250.0] {
-        let (s, c) = (f64::to_radians(drawn).det_sin(), f64::to_radians(drawn).det_cos());
-        let at = |x: f64, y: f64, z: f64| Vec3::new(x, c * y - s * z, s * y + c * z);
-        let plane = |y: Vec3| Plane::new(Vec3::ZERO, Vec3::X, y).unwrap();
-        for past in [0.0, 5.0] {
-            // Each reaches 15 past the other; a wall that ends inside the floor does not cut it.
-            let over = if past > 0.0 { 0.0 } else { 15.0 };
-            let floor = rect(&plane(at(0.0, 1.0, 0.0)), -past, -over, 20.0 + past, 30.0);
-            let wall = rect(&plane(at(0.0, 0.0, 1.0)), 0.0, -10.0, 20.0, over);
-            let (floor, wall) = if past > 0.0 {
-                (floor, wall)
-            } else {
-                mutual_trim(&floor, &wall, TrimKeep::Side(at(10.0, 20.0, 0.0)), TrimKeep::Side(at(10.0, 0.0, -8.0)), false).unwrap()
-            };
-            for floor_first in [true, false] {
-                let sewn = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 0.0).unwrap();
-                let apart = seam_ends_set_apart(&sewn).unwrap();
-                assert_eq!(apart.is_some(), past > 0.0);
-                let body = apart.as_ref().map_or(&sewn, |a| &a.kept);
-                let seam = [Vec3::new(10.0, 0.0, 0.0)];
-                for (flip, off) in [false, true].into_iter().flat_map(|flip| [0.0, 3e-16, -3e-16].map(|off| (flip, off))) {
-                    let what = format!("drawn at {drawn}, {past} past, floor first {floor_first}, flip {flip}, {off:e} off");
-                    let first = FirstFace { along: Some(at(0.0, -half + off, half)), flip, sewn_from: None };
-                    let b =
-                        chamfer_sides_carrying_face(body, &seam, 3.0, ChamferSide::Distance(1.5), first).unwrap_or_else(|e| panic!("{what}: {e}"));
-                    let (on_floor, on_wall) = if floor_first == flip { (1.5, 3.0) } else { (3.0, 1.5) };
-                    assert!(corner_at(&b, at(0.0, on_floor, 0.0)) && corner_at(&b, at(0.0, 0.0, -on_wall)), "{what}");
-                }
-            }
+    let angles = [0.0, -15.0, 30.0, -80.0, 45.0, 100.0, 180.0, 250.0];
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(angles.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= angles.len() {
+                            break;
+                        }
+                        let drawn = angles[idx];
+                        let (s, c) = (f64::to_radians(drawn).det_sin(), f64::to_radians(drawn).det_cos());
+                        let at = |x: f64, y: f64, z: f64| Vec3::new(x, c * y - s * z, s * y + c * z);
+                        let plane = |y: Vec3| Plane::new(Vec3::ZERO, Vec3::X, y).unwrap();
+                        for past in [0.0, 5.0] {
+                            // Each reaches 15 past the other; a wall that ends inside the floor does not cut it.
+                            let over = if past > 0.0 { 0.0 } else { 15.0 };
+                            let floor = rect(&plane(at(0.0, 1.0, 0.0)), -past, -over, 20.0 + past, 30.0);
+                            let wall = rect(&plane(at(0.0, 0.0, 1.0)), 0.0, -10.0, 20.0, over);
+                            let (floor, wall) = if past > 0.0 {
+                                (floor, wall)
+                            } else {
+                                mutual_trim(&floor, &wall, TrimKeep::Side(at(10.0, 20.0, 0.0)), TrimKeep::Side(at(10.0, 0.0, -8.0)), false).unwrap()
+                            };
+                            for floor_first in [true, false] {
+                                let sewn = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 0.0).unwrap();
+                                let apart = seam_ends_set_apart(&sewn).unwrap();
+                                assert_eq!(apart.is_some(), past > 0.0);
+                                let body = apart.as_ref().map_or(&sewn, |a| &a.kept);
+                                let seam = [Vec3::new(10.0, 0.0, 0.0)];
+                                for (flip, off) in [false, true].into_iter().flat_map(|flip| [0.0, 3e-16, -3e-16].map(|off| (flip, off))) {
+                                    let what = format!("drawn at {drawn}, {past} past, floor first {floor_first}, flip {flip}, {off:e} off");
+                                    let first = FirstFace { along: Some(at(0.0, -half + off, half)), flip, sewn_from: None };
+                                    let b = chamfer_sides_carrying_face(body, &seam, 3.0, ChamferSide::Distance(1.5), first)
+                                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                                    let (on_floor, on_wall) = if floor_first == flip { (1.5, 3.0) } else { (3.0, 1.5) };
+                                    assert!(corner_at(&b, at(0.0, on_floor, 0.0)) && corner_at(&b, at(0.0, 0.0, -on_wall)), "{what}");
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// #32436: a chamfer of 3 and 1.5 along the surface it names, on a floor (y 0..30) that runs on past

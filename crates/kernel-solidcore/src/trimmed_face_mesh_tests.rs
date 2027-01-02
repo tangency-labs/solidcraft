@@ -56,6 +56,16 @@ fn per_face(body: &Body, mesh: &solidcraft_geom::Mesh) -> Vec<(f64, f64)> {
     out
 }
 
+/// Each face's mesh area (without projecting centroids onto surfaces).
+fn per_face_area(face_count: usize, mesh: &solidcraft_geom::Mesh) -> Vec<f64> {
+    let mut out = vec![0.0; face_count];
+    for (t, &f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let ([a, b, c], Some(slot)) = (mesh.tri(t).unwrap(), out.get_mut(f as usize)) else { continue };
+        *slot += (b - a).cross(c - a).len() / 2.0;
+    }
+    out
+}
+
 /// A lofted tube whose side faces are ruled across (straight section edges) and long along
 /// the loft, joined to a cylinder that trims their ends: the display mesh of a trimmed side
 /// fanned one trimming node to boundary nodes hundreds of millimetres away (Delaunay in raw
@@ -66,9 +76,12 @@ fn trimmed_ruled_loft_faces_mesh_on_their_surfaces() {
     let shell = cylinder(Vec3::new(0.0, -36.5, 0.0), Vec3::Y, 23.0, 73.0).unwrap();
     let joined = boolean(&tube, &shell, BoolOp::Union).unwrap().unwrap();
     let tol = (joined.size() * 1e-3).max(1e-3);
-    let display = per_face(&joined, &joined.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap());
-    let fine = per_face(&joined, &joined.mesh(&crate::MeshTolerance::chord(tol / 8.0)).unwrap());
-    for (fi, ((area, off), (fine_area, _))) in display.iter().zip(&fine).enumerate() {
+    let (display, fine) = std::thread::scope(|scope| {
+        let h_fine = scope.spawn(|| per_face_area(joined.face_count(), &joined.mesh(&crate::MeshTolerance::chord(tol / 8.0)).unwrap()));
+        let display = per_face(&joined, &joined.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap());
+        (display, h_fine.join().unwrap())
+    });
+    for (fi, ((area, off), fine_area)) in display.iter().zip(&fine).enumerate() {
         // A centroid sags at most about the chord tolerance (the bad sheet was 7 mm off at 0.6).
         assert!(*off < 2.0 * tol, "face {fi}: a triangle lies {off:.2} mm off the surface (tolerance {tol:.2})");
         // Covered once: the area of a much finer mesh (the bad face had two and a half times it).

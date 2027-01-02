@@ -649,21 +649,46 @@ fn a_ring_whose_flat_lies_a_hair_off_its_edge_is_still_the_ring() {
     let (at, along) = ("#138=CARTESIAN_POINT('',(23.0,0.0,0.0));", "#139=DIRECTION('',(1.0,0.0,0.0));");
     let backwards = ("#144=ORIENTED_EDGE('',*,*,#134,.F.);", "#144=ORIENTED_EDGE('',*,*,#134,.T.);");
     assert!([at, along, backwards.0].iter().all(|line| file.contains(line)));
-    for off in [1e-6, 5e-6, 1e-5, 1e-4, 1e-3, 3e-3] {
+    let mut jobs: Vec<(String, String, f64, f64, bool)> = Vec::new();
+    for off in [1e-6_f64, 5e-6, 1e-5, 1e-4, 1e-3, 3e-3] {
         for x in [23.0 - off, 23.0 + off] {
             let moved = file.replace(at, &format!("#138=CARTESIAN_POINT('',({x:?},0.0,0.0));"));
             let near = 0.06 + 160.0 * off;
-            let (got, turned) = volume(&format!("flat at {x}"), &moved);
-            assert!((got - ring).abs() < near && !turned, "flat at {x}: {got} for {ring}");
-            let (got, _) = volume(&format!("flat at {x}, backwards"), &moved.replace(backwards.0, backwards.1));
-            assert!((got - piece).abs() < near, "flat at {x}, its loop backwards on the ring: {got} for {piece}");
+            let moved_back = moved.replace(backwards.0, backwards.1);
+            jobs.push((format!("flat at {x}"), moved, ring, near, true));
+            jobs.push((format!("flat at {x}, backwards"), moved_back, piece, near, false));
         }
     }
-    for lean in [1e-5, 1e-4] {
+    for lean in [1e-5_f64, 1e-4] {
         let leaning = file.replace(along, &format!("#139=DIRECTION('',(1.0,0.0,{lean:?}));"));
-        let (got, turned) = volume(&format!("flat leaning {lean}"), &leaning);
-        assert!((got - ring).abs() < 0.06 + 160.0 * 4.0 * lean && !turned, "flat leaning {lean}: {got} for {ring}");
+        jobs.push((format!("flat leaning {lean}"), leaning, ring, 0.06 + 160.0 * 4.0 * lean, true));
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((what, text, want, near, check_not_turned)) = jobs.get(idx) else { break };
+                            let (got, turned) = volume(what, text);
+                            if *check_not_turned {
+                                assert!((got - want).abs() < *near && !turned, "{what}: {got} for {want}");
+                            } else {
+                                assert!((got - want).abs() < *near, "{what}, its loop backwards on the ring: {got} for {want}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// So is a ball's flat (#39138): the ball of radius 5 cut at z = 3 with its axis along x or y,
@@ -674,6 +699,7 @@ fn a_ring_whose_flat_lies_a_hair_off_its_edge_is_still_the_ring() {
 fn a_ball_whose_flat_lies_a_hair_off_its_edge_is_still_the_ball() {
     use std::f64::consts::PI;
     let ball = 448.0 * PI / 3.0;
+    let mut jobs: Vec<(&'static str, f64, String)> = Vec::new();
     for (what, axis, reference) in [("x", "1.,0.,0.", "0.,0.,1."), ("y", "0.,1.,0.", "1.,0.,0."), ("z", "0.,0.,1.", "1.,0.,0.")] {
         let text = ball_cut_flat("0.,0.,1.", ".T.", ".F.", axis, reference);
         let plane = "#5=PLANE('',#4);";
@@ -683,12 +709,33 @@ fn a_ball_whose_flat_lies_a_hair_off_its_edge_is_still_the_ball() {
                 plane,
                 &format!("#90=CARTESIAN_POINT('',(0.,0.,{:?}));\n#91=AXIS2_PLACEMENT_3D('',#90,#2,#3);\n#5=PLANE('',#91);", 3.0 + off),
             );
-            let imp = step_import(&moved).unwrap_or_else(|e| panic!("{what}, {off}: {e}"));
-            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}, {off}: {:?}", imp.warnings);
-            let got = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}, {off}: {e}")).volume;
-            assert!((got - ball).abs() < 1e-3 + 16.0 * PI * off.abs() * 1.01, "{what}, {off}: {got} for {ball}");
+            jobs.push((what, off, moved));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((what, off, moved)) = jobs.get(idx) else { break };
+                            let imp = step_import(moved).unwrap_or_else(|e| panic!("{what}, {off}: {e}"));
+                            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}, {off}: {:?}", imp.warnings);
+                            let got = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}, {off}: {e}")).volume;
+                            assert!((got - ball).abs() < 1e-3 + 16.0 * PI * off.abs() * 1.01, "{what}, {off}: {got} for {ball}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The same on a sphere (#25090): a ball of radius 5 cut flat by the plane z = 3, written as the
@@ -1324,35 +1371,60 @@ fn a_tube_bent_through_two_torus_faces_imports_whole_whichever_loop_disagrees() 
     use std::f64::consts::{FRAC_PI_2, PI};
     let volume = PI * (64.0 - 25.0) * 30.0 * PI;
     let area = 2.0 * PI * 13.0 * 30.0 * PI + 2.0 * PI * (64.0 - 25.0);
-    let mut failed = Vec::new();
-    for against in [[false, false], [true, false], [false, true], [true, true]] {
-        for seam in [0.0, FRAC_PI_2, PI] {
-            let what = format!("inner loops against same_sense {against:?}, seam at tube angle {seam:.3}");
-            let imp = match step_import(&bent_tube_step(&[8.0, 5.0], &[FRAC_PI_2, FRAC_PI_2], &against, seam)) {
-                Ok(imp) => imp,
-                Err(e) => {
-                    failed.push(format!("{what}: {e}"));
-                    continue;
-                }
-            };
-            let body = imp.bodies.first().filter(|b| imp.bodies.len() == 1 && b.closed && b.refused.is_none() && !b.body.is_surface());
-            let m = body.and_then(|b| measure(&b.body).ok());
-            let fits = m.as_ref().is_some_and(|m| {
-                let (lo, hi) = (m.bbox.min, m.bbox.max);
-                let corners = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
-                rel(m.volume, volume) < 1e-6
-                    && rel(m.area, area) < 1e-6
-                    && corners.iter().zip([0.0, -68.0, -8.0, 38.0, 8.0, 8.0]).all(|(a, b)| (a - b).abs() < 1e-4)
-            });
-            if !fits {
-                failed.push(format!(
-                    "{what}: {:?} against volume {volume}, area {area}: {:?}",
-                    m.map(|m| (m.faces, m.volume, m.area, m.bbox)),
-                    imp.warnings
-                ));
-            }
+    let cases: Vec<([bool; 2], f64)> = [[false, false], [true, false], [false, true], [true, true]]
+        .into_iter()
+        .flat_map(|against| [0.0, FRAC_PI_2, PI].into_iter().map(move |seam| (against, seam)))
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cases = &cases;
+                let next = &next;
+                let failed = &failed;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(against, seam)) = cases.get(idx) else { break };
+                            let what = format!("inner loops against same_sense {against:?}, seam at tube angle {seam:.3}");
+                            let imp = match step_import(&bent_tube_step(&[8.0, 5.0], &[FRAC_PI_2, FRAC_PI_2], &against, seam)) {
+                                Ok(imp) => imp,
+                                Err(e) => {
+                                    failed.lock().unwrap().push(format!("{what}: {e}"));
+                                    continue;
+                                }
+                            };
+                            let body =
+                                imp.bodies.first().filter(|b| imp.bodies.len() == 1 && b.closed && b.refused.is_none() && !b.body.is_surface());
+                            let m = body.and_then(|b| measure(&b.body).ok());
+                            let fits = m.as_ref().is_some_and(|m| {
+                                let (lo, hi) = (m.bbox.min, m.bbox.max);
+                                let corners = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+                                rel(m.volume, volume) < 1e-6
+                                    && rel(m.area, area) < 1e-6
+                                    && corners.iter().zip([0.0, -68.0, -8.0, 38.0, 8.0, 8.0]).all(|(a, b)| (a - b).abs() < 1e-4)
+                            });
+                            if !fits {
+                                failed.lock().unwrap().push(format!(
+                                    "{what}: {:?} against volume {volume}, area {area}: {:?}",
+                                    m.map(|m| (m.faces, m.volume, m.area, m.bbox)),
+                                    imp.warnings
+                                ));
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -1366,7 +1438,7 @@ fn a_tube_bent_through_two_torus_faces_imports_whole_whichever_loop_disagrees() 
 #[test]
 fn a_rod_bent_through_three_to_five_torus_faces_imports_whole_whichever_loops_disagree() {
     use std::f64::consts::{FRAC_PI_2, PI};
-    let mut failed = Vec::new();
+    let mut jobs: Vec<(&[f64], Vec<f64>, Vec<bool>, f64, f64, f64)> = Vec::with_capacity(112);
     for degrees in [&[30.0, 90.0, 30.0][..], &[30.0, 40.0, 50.0, 30.0], &[30.0; 5]] {
         let bends: Vec<f64> = degrees.iter().map(|d| d * PI / 180.0).collect();
         let length = 30.0 * bends.iter().sum::<f64>();
@@ -1374,26 +1446,55 @@ fn a_rod_bent_through_three_to_five_torus_faces_imports_whole_whichever_loops_di
         for wrong in 0..1_u32 << bends.len() {
             let against: Vec<bool> = (0..bends.len()).map(|j| wrong >> j & 1 == 1).collect();
             for seam in [0.0, FRAC_PI_2] {
-                let what = format!("bends {degrees:?}, loops against same_sense {against:?}, seam at tube angle {seam:.3}");
-                let imp = match step_import(&bent_tube_step(&[8.0], &bends, &against, seam)) {
-                    Ok(imp) => imp,
-                    Err(e) => {
-                        failed.push(format!("{what}: {e}"));
-                        continue;
-                    }
-                };
-                let body = imp.bodies.first().filter(|b| imp.bodies.len() == 1 && b.closed && b.refused.is_none() && !b.body.is_surface());
-                let m = body.and_then(|b| measure(&b.body).ok());
-                if !m.as_ref().is_some_and(|m| rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6) {
-                    failed.push(format!(
-                        "{what}: {:?} against volume {volume}, area {area}: {:?}",
-                        m.map(|m| (m.faces, m.volume, m.area)),
-                        imp.warnings
-                    ));
-                }
+                jobs.push((degrees, bends.clone(), against.clone(), seam, volume, area));
             }
         }
     }
+    let failed = std::sync::Mutex::new(Vec::<(usize, String)>::new());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let ji = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((degrees, bends, against, seam, volume, area)) = jobs.get(ji) else { break };
+                            let what = format!("bends {degrees:?}, loops against same_sense {against:?}, seam at tube angle {seam:.3}");
+                            let imp = match step_import(&bent_tube_step(&[8.0], bends, against, *seam)) {
+                                Ok(imp) => imp,
+                                Err(e) => {
+                                    failed.lock().unwrap().push((ji, format!("{what}: {e}")));
+                                    continue;
+                                }
+                            };
+                            let body =
+                                imp.bodies.first().filter(|b| imp.bodies.len() == 1 && b.closed && b.refused.is_none() && !b.body.is_surface());
+                            let m = body.and_then(|b| measure(&b.body).ok());
+                            if !m.as_ref().is_some_and(|m| rel(m.volume, *volume) < 1e-6 && rel(m.area, *area) < 1e-6) {
+                                failed.lock().unwrap().push((
+                                    ji,
+                                    format!(
+                                        "{what}: {:?} against volume {volume}, area {area}: {:?}",
+                                        m.map(|m| (m.faces, m.volume, m.area)),
+                                        imp.warnings
+                                    ),
+                                ));
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort_by_key(|(ji, _)| *ji);
+    let failed: Vec<String> = failed.into_iter().map(|(_, msg)| msg).collect();
     let volume = PI * 64.0 * 30.0 * (150.0 * PI / 180.0);
     assert!((volume - 15791.367).abs() < 1e-3, "{volume}");
     assert!(failed.is_empty(), "{} of 112 imports: {failed:#?}", failed.len());
@@ -2069,39 +2170,66 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
         ("a cut flat", origin, &|b| b.cut(y, z, 8.0), 2, vec![flat(8.0)]),
         ("a square pocket", origin, &|b| b.square_pocket(2.0, 6.0), 6, Vec::new()),
     ];
-    let mut failed = Vec::new();
-    for (case, centre, holes, faces, taken) in cases {
-        let imp = match step_import(&ball(centre, holes)) {
-            Ok(imp) => imp,
-            Err(e) => {
-                failed.push(format!("{case}: {e}"));
-                continue;
-            }
-        };
-        let body = imp.bodies.first();
-        let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
-        let m = body.and_then(|b| measure(&b.body).ok());
-        let volume = 4.0 / 3.0 * PI * radius.det_powi(3) - taken.iter().map(|t| t.0).sum::<f64>();
-        let area = 4.0 * PI * radius * radius + taken.iter().map(|t| t.1).sum::<f64>();
-        // The pocket's walls are cut by the sphere: its volume lies between its prism's to the
-        // rim's corners, at √(R² − 8), and to the sphere's top.
-        let fits = m.as_ref().is_some_and(|m| {
-            m.faces == faces
-                && if taken.is_empty() {
-                    volume - 16.0 * (radius - 6.0) < m.volume && m.volume < volume - 16.0 * ((radius * radius - 8.0).sqrt() - 6.0)
-                } else {
-                    rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6
-                }
-        });
-        let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
-        if !closed || !fits || !sound {
-            failed.push(format!(
-                "{case}: closed {closed}, {:?} against {faces} faces, volume {volume}, area {area}: {:?}",
-                m.map(|m| (m.faces, m.volume, m.area)),
-                imp.warnings
-            ));
-        }
-    }
+    // Generate STEP files upfront, then run the 13 independent imports in parallel (heaviest first).
+    let texts: Vec<(&str, String, usize, Vec<(f64, f64)>)> =
+        cases.into_iter().map(|(c, ctr, holes, faces, taken)| (c, ball(ctr, holes), faces, taken)).collect();
+    let order = [10usize, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(texts.len());
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let texts = &texts;
+        let order = &order;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if slot >= order.len() {
+                                break;
+                            }
+                            let (case, ref text, faces, ref taken) = texts[order[slot]];
+                            let imp = match step_import(text) {
+                                Ok(imp) => imp,
+                                Err(e) => {
+                                    local.push(format!("{case}: {e}"));
+                                    continue;
+                                }
+                            };
+                            let body = imp.bodies.first();
+                            let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+                            let m = body.and_then(|b| measure(&b.body).ok());
+                            let volume = 4.0 / 3.0 * PI * radius.det_powi(3) - taken.iter().map(|t| t.0).sum::<f64>();
+                            let area = 4.0 * PI * radius * radius + taken.iter().map(|t| t.1).sum::<f64>();
+                            // The pocket's walls are cut by the sphere: its volume lies between its prism's to the
+                            // rim's corners, at √(R² − 8), and to the sphere's top.
+                            let fits = m.as_ref().is_some_and(|m| {
+                                m.faces == faces
+                                    && if taken.is_empty() {
+                                        volume - 16.0 * (radius - 6.0) < m.volume && m.volume < volume - 16.0 * ((radius * radius - 8.0).sqrt() - 6.0)
+                                    } else {
+                                        rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6
+                                    }
+                            });
+                            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+                            if !closed || !fits || !sound {
+                                local.push(format!(
+                                    "{case}: closed {closed}, {:?} against {faces} faces, volume {volume}, area {area}: {:?}",
+                                    m.map(|m| (m.faces, m.volume, m.area)),
+                                    imp.warnings
+                                ));
+                            }
+                        }
+                        local
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -2152,27 +2280,48 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
 #[test]
 fn a_ball_with_a_hole_edge_just_past_its_pole_reads_back_whole() {
     let ball = sphere(Vec3::ZERO, 10.0).unwrap();
-    for (tilt, past, volume) in [
-        (0.0, 0.00003, 3815.196994),
+    let cases = [
+        (0.0_f64, 0.00003, 3815.196994),
         (0.0, 0.0001, 3815.196258),
         (0.0, 0.001, 3815.186796),
         (0.3, 0.00003, 3833.022445),
         (0.3, 0.0001, 3833.021669),
         (0.3, 0.001, 3833.011691),
-    ] {
-        let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
-        let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
-        let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
-        let body = boolean(&ball, &hole, BoolOp::Cut).unwrap().unwrap();
-        let text = step_export(&[&body], "test").unwrap();
-        assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
-        let imp = step_import(&text).unwrap();
-        assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
-        assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
-        let m = measure(&imp.bodies[0].body).unwrap();
-        assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
-        assert_eq!(m.faces, 2, "{tilt} {past}");
-    }
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).clamp(1, 6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let ball = &ball;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(tilt, past, volume)) = cases.get(idx) else { break };
+                            let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
+                            let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
+                            let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
+                            let body = boolean(ball, &hole, BoolOp::Cut).unwrap().unwrap();
+                            let text = step_export(&[&body], "test").unwrap();
+                            assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
+                            let imp = step_import(&text).unwrap();
+                            assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
+                            assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
+                            let m = measure(&imp.bodies[0].body).unwrap();
+                            assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
+                            assert_eq!(m.faces, 2, "{tilt} {past}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
@@ -2197,24 +2346,52 @@ fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
         assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-4, "{what}: {} vs {whole}", m.volume);
     };
     let clipped = include_str!("../../../../tests/step-regressions/ball_through_hole_and_flat_axes_turned.step");
-    read(clipped, whole(25.0, 7.5, 9.214), "the flat clips the hole");
     let beside = include_str!("../../../../tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step");
+    let clipped_volume = whole(25.0, 7.5, 9.214);
     let volume = whole(1.0, 0.3, 0.481);
-    read(beside, volume, "the flat misses the hole");
     let (axis, x_axis) = (
         "#115=DIRECTION('',(-0.5790056249621937,-0.22803613785108062,-0.7827847763568876));",
         "#116=DIRECTION('',(0.26209627724066037,-0.9611894115803594,0.08614207173262904));",
     );
     assert!(beside.contains(axis) && beside.contains(x_axis));
-    for k in 0..24 {
-        // Axes all round the ball, each with an x axis square to it.
-        let (s, c) = (0.13 + 0.117 * f64::from(k)).det_sin_cos();
-        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
-        let turned = beside
-            .replace(axis, &format!("#115=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
-            .replace(x_axis, &format!("#116=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
-        read(&turned, volume, &format!("axes {k}"));
-    }
+    let total = 26u32;
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            match idx {
+                                0 => read(clipped, clipped_volume, "the flat clips the hole"),
+                                1 => read(beside, volume, "the flat misses the hole"),
+                                _ => {
+                                    let k = idx - 2;
+                                    // Axes all round the ball, each with an x axis square to it.
+                                    let (s, c) = (0.13 + 0.117 * f64::from(k)).det_sin_cos();
+                                    let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+                                    let turned = beside
+                                        .replace(axis, &format!("#115=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+                                        .replace(x_axis, &format!("#116=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+                                    read(&turned, volume, &format!("axes {k}"));
+                                }
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
@@ -2239,21 +2416,43 @@ fn a_ball_whose_own_seam_is_not_along_its_axis_imports_whole() {
     let text = include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step");
     let (axis, x_axis) = ("#449=DIRECTION('',(0.0,-0.0,1.0));", "#448=DIRECTION('',(1.0,6.129543372433333E-16,0.0));");
     assert!(text.contains(axis) && text.contains(x_axis));
-    let mut wrong = Vec::new();
-    for k in 0..40 {
-        // Axes all round the ball, each with an x axis square to it.
-        let (s, c) = (0.13 + 0.07 * f64::from(k)).det_sin_cos();
-        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
-        let turned = text
-            .replace(axis, &format!("#449=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
-            .replace(x_axis, &format!("#448=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
-        let imp = step_import(&turned).unwrap();
-        let [body] = imp.bodies.as_slice() else { panic!("axes {k}: {:?}", imp.warnings) };
-        let m = measure(&body.body).unwrap();
-        if !(body.closed && imp.warnings.is_empty() && m.faces == 3 && rel(m.volume, 3_739.897_664) < 1e-6) {
-            wrong.push((k, body.closed, m.volume, m.faces, imp.warnings));
+    let wrong = std::sync::Mutex::new(Vec::<(u32, bool, f64, usize, Vec<String>)>::new());
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 8);
+    let next = std::sync::atomic::AtomicU32::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k >= 40 {
+                                break;
+                            }
+                            // Axes all round the ball, each with an x axis square to it.
+                            let (s, c) = (0.13 + 0.07 * f64::from(k)).det_sin_cos();
+                            let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+                            let turned = text
+                                .replace(axis, &format!("#449=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+                                .replace(x_axis, &format!("#448=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+                            let imp = step_import(&turned).unwrap();
+                            let [body] = imp.bodies.as_slice() else { panic!("axes {k}: {:?}", imp.warnings) };
+                            let m = measure(&body.body).unwrap();
+                            if !(body.closed && imp.warnings.is_empty() && m.faces == 3 && rel(m.volume, 3_739.897_664) < 1e-6) {
+                                wrong.lock().unwrap().push((k, body.closed, m.volume, m.faces, imp.warnings));
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(k, ..)| *k);
     assert!(wrong.is_empty(), "{} of 40: {wrong:?}", wrong.len());
 }
 
@@ -2287,6 +2486,7 @@ fn a_ball_whose_rims_are_joined_by_seams_of_several_edges_imports_whole() {
     let inner: f64 = 12.5 * 12.5 - 8.863207988483653 * 8.863207988483653;
     let hole = 4.0 / 3.0 * PI * inner * inner.sqrt() - cap(12.5, 3.8318898139938735);
     let flats = 4.0 / 3.0 * PI - cap(1.0, 0.5540088262701404) - cap(1.0, 0.8279239644406157);
+    let mut jobs: Vec<(&str, String, f64, usize)> = Vec::new();
     for (what, text, whole) in [
         (
             "seams in two and three edges",
@@ -2299,14 +2499,40 @@ fn a_ball_whose_rims_are_joined_by_seams_of_several_edges_imports_whole() {
         let list = text.split("EDGE_LOOP('',(").skip(1).filter_map(|l| l.split(')').next()).max_by_key(|l| l.len()).unwrap();
         let mut edges: Vec<&str> = list.split(',').collect();
         for start in 0..edges.len() {
-            let imp = step_import(&text.replace(list, &edges.join(","))).unwrap();
-            assert_eq!(imp.bodies.len(), 1, "{what} from {start}: {:?}", imp.warnings);
-            assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what} from {start}: {:?}", imp.warnings);
-            let m = measure(&imp.bodies[0].body).unwrap();
-            assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-6, "{what} from {start}: {} vs {whole}", m.volume);
+            jobs.push((what, text.replace(list, &edges.join(",")), whole, start));
             edges.rotate_left(1);
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let jobs = &jobs;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (what, ref rotated, whole, start) = jobs[idx];
+                            let imp = step_import(rotated).unwrap();
+                            assert_eq!(imp.bodies.len(), 1, "{what} from {start}: {:?}", imp.warnings);
+                            assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what} from {start}: {:?}", imp.warnings);
+                            let m = measure(&imp.bodies[0].body).unwrap();
+                            assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-6, "{what} from {start}: {} vs {whole}", m.volume);
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
@@ -5912,36 +6138,47 @@ fn first_fill_weighs_parts_on_threads_and_seeds_the_same_parts() {
             box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap()
         })
         .collect();
-    let (four, two, one) = (rounded_box(4), rounded_box(2), rounded_box(1));
+    let (four, two, one) = std::thread::scope(|scope| {
+        let h4 = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || rounded_box(4)).unwrap();
+        let h2 = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || rounded_box(2)).unwrap();
+        let one = rounded_box(1);
+        (h4.join().unwrap(), h2.join().unwrap(), one)
+    });
     for (at, body) in [(140, &two), (150, &four), (155, &one), (160, &two), (170, &four), (175, &one), (180, &two), (190, &four)] {
         bodies[at] = body.clone();
     }
     let text = step_export(&bodies.iter().collect::<Vec<_>>(), "weighed seeds").unwrap();
-    let reading = StepReading::with_workers(&text, 1).unwrap();
-    let ex = reading.rd.ex.clone();
-    let plan = distinct_plan(&reading);
-    assert_eq!(plan.len(), bodies.len());
-    let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
-    assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
-    assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
+    let (imp1, imp4) = std::thread::scope(|scope| {
+        let text = &text;
+        let h1 = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, move || step_import_with_workers(text, 1).unwrap()).unwrap();
+        let h4 = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, move || step_import_with_workers(text, 4).unwrap()).unwrap();
+        let reading = StepReading::with_workers(text, 1).unwrap();
+        let ex = reading.rd.ex.clone();
+        let plan = distinct_plan(&reading);
+        assert_eq!(plan.len(), bodies.len());
+        let weight = |at: usize| parallel::item_weight(&ex, plan[at]);
+        assert!(weight(150) > weight(140) && weight(140) > weight(155) && weight(155) > weight(0), "rounding edges adds weight");
+        assert_eq!((weight(150), weight(140)), (weight(190), weight(180)), "equal parts weigh the same");
 
-    for workers in [1, 2, 4, 5] {
-        let mut queue = parallel::Queue::test_queue(workers, 0);
-        queue.fill(&reading.rd);
-        let expected = expected_first_fill(&ex, &plan, workers);
-        let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
-        let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
-        assert_eq!(seeded, wanted, "{workers} workers");
-        assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
-    }
-    // Four workers: the three heaviest, then the earliest of the next weight.
-    let mut queue = parallel::Queue::test_queue(4, 0);
-    queue.fill(&reading.rd);
-    let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
-    assert_eq!(seeded_late, [140, 150, 170, 190]);
+        for workers in [1, 2, 4, 5] {
+            let mut queue = parallel::Queue::test_queue(workers, 0);
+            queue.fill(&reading.rd);
+            let expected = expected_first_fill(&ex, &plan, workers);
+            let seeded: Vec<usize> = (0..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+            let wanted: Vec<usize> = (0..plan.len()).filter(|&at| expected.contains(&plan[at])).collect();
+            assert_eq!(seeded, wanted, "{workers} workers");
+            assert_eq!(queue.pending_len(), 2 * MAX_WINDOW - 1);
+            if workers == 4 {
+                // Four workers: the three heaviest, then the earliest of the next weight.
+                let seeded_late: Vec<usize> = (2 * MAX_WINDOW..plan.len()).filter(|&at| queue.pending_contains(plan[at])).collect();
+                assert_eq!(seeded_late, [140, 150, 170, 190]);
+            }
+        }
+        (h1.join().unwrap(), h4.join().unwrap())
+    });
 
     // The assembled import is the same with one worker as with several.
-    assert_same_import(&step_import_with_workers(&text, 1).unwrap(), &step_import_with_workers(&text, 4).unwrap());
+    assert_same_import(&imp1, &imp4);
 }
 
 /// Time of the first fill of an assembly's queue, which weighs every distinct part before any
@@ -6850,8 +7087,7 @@ fn torus_capped_cylinder(torus: &str, major: f64, minor: f64, tip: Tip) -> Strin
 /// The one closed body of `text`, its volume and area against the closed forms; `warnings`
 /// the import's warnings. `fails_check`: SMLib's full check fails the body, and the import's
 /// last warning is the one that says so, built from that check; otherwise the check passes.
-fn assert_closed_measures(text: &str, volume: f64, area: f64, warnings: &[&str], fails_check: bool) {
-    let imp = step_import(text).unwrap();
+fn assert_closed_measures_import(imp: &StepImport, volume: f64, area: f64, warnings: &[&str], fails_check: bool) {
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let check = crate::validation::failing_check(&imp.bodies[0].body).unwrap().into_failure();
     assert_eq!(check.is_some(), fails_check, "{check:?}");
@@ -6865,6 +7101,11 @@ fn assert_closed_measures(text: &str, volume: f64, area: f64, warnings: &[&str],
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.volume, volume) < 1e-3, "volume {} vs {volume}", m.volume);
     assert!(rel(m.area, area) < 1e-3, "area {} vs {area}", m.area);
+}
+
+fn assert_closed_measures(text: &str, volume: f64, area: f64, warnings: &[&str], fails_check: bool) {
+    let imp = step_import(text).unwrap();
+    assert_closed_measures_import(&imp, volume, area, warnings, fails_check);
 }
 
 /// A horn torus (major radius = minor, its tube touching its axis) as a round of radius 1 on a
@@ -7283,7 +7524,7 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     // The note gives the gap itself, in three digits: the sag, less its rounding, to 1 % over.
     assert!((sag * 0.999..sag * 1.01).contains(&most), "{note:?}: the sag is {sag:e}");
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
-    assert_closed_measures(&t, volume, area, &[&note], true);
+    assert_closed_measures_import(&imp, volume, area, &[&note], true);
 }
 
 /// No warning that a face was left out or that the solid came in as surfaces.
@@ -7878,17 +8119,30 @@ fn a_block_with_a_4400_point_spline_lid_imports_whole_facing_out() {
 /// 1,368-point edge (a trim of exactly 4,096 points) imported closed before, and still does.
 #[test]
 fn a_spline_top_split_by_an_edge_with_a_trim_past_4096_points_imports_closed() {
-    for poles in [1_368, 5_000] {
-        let mut w = Synthetic::default();
-        let block = w.split_top_block(poles);
-        let imp = step_import(&w.file(&[block])).unwrap();
-        assert_eq!(imp.bodies.len(), 1, "{poles}: {:?}", imp.warnings);
-        assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("as surfaces")), "{poles}: {:?}", imp.warnings);
-        let body = &imp.bodies[0];
-        assert!(body.closed && !body.body.is_surface(), "{poles}: {:?}", imp.warnings);
-        let m = measure(&body.body).unwrap();
-        assert!(rel(m.volume, 100_000.0) < 1e-9, "{poles}: volume {} vs 100000", m.volume);
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [1_368_usize, 5_000_usize]
+            .into_iter()
+            .map(|poles| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut w = Synthetic::default();
+                        let block = w.split_top_block(poles);
+                        let imp = step_import(&w.file(&[block])).unwrap();
+                        assert_eq!(imp.bodies.len(), 1, "{poles}: {:?}", imp.warnings);
+                        assert!(!imp.warnings.iter().any(|m| m.contains("left out") || m.contains("as surfaces")), "{poles}: {:?}", imp.warnings);
+                        let body = &imp.bodies[0];
+                        assert!(body.closed && !body.body.is_surface(), "{poles}: {:?}", imp.warnings);
+                        let m = measure(&body.body).unwrap();
+                        assert!(rel(m.volume, 100_000.0) < 1e-9, "{poles}: volume {} vs 100000", m.volume);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The same block, its splitting edge of 5,000 control points rippled by 1 µm so that no 4,096 of
@@ -8480,33 +8734,65 @@ fn step_conformance_parts_read_back_their_exact_shape() {
         ("torus_ring_nurbs", include_str!("../../../../tests/step-conformance/torus_ring_nurbs.step"), 4934.802, [-25.0, -25.0, 0.0, 25.0, 25.0, 5.0], 2, 1, 1),
         ("washer", include_str!("../../../../tests/step-conformance/washer.step"), 3534.292, [-20.0, -20.0, 0.0, 20.0, 20.0, 3.0], 4, 1, 2),
     ];
-    for (name, text, volume, bbox, faces, bodies, seams) in parts {
-        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        // A face that winds around its surface without a seam edge (a cone or a dome bounded by
-        // its base circle alone, a cylinder by its two rims) gets one, and the import says so.
-        let added: Option<usize> = imp
-            .warnings
-            .iter()
-            .map(|w| w.strip_suffix(" seam edges added to faces that wind around their surface")?.rsplit(": ").next()?.parse::<usize>().ok())
-            .sum();
-        assert_eq!(added, Some(seams), "{name}: {:?}", imp.warnings);
-        assert_eq!(imp.bodies.len(), bodies, "{name}");
-        let (mut v, mut n) = (0.0, 0);
-        let mut b = solidcraft_geom::Aabb3::EMPTY;
-        for body in &imp.bodies {
-            let m = measure(&body.body).unwrap_or_else(|e| panic!("{name}: {e}"));
-            v += m.volume;
-            n += m.faces;
-            b = b.union(&m.bbox);
+    // Schedule heaviest parts (`grooved_shaft`, `plate_100_holes`) first for balanced work-stealing.
+    let order = [11usize, 12, 15, 7, 16, 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 13, 14];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(parts.len());
+    std::thread::scope(|scope| {
+        let parts = &parts;
+        let order = &order;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if slot >= order.len() {
+                                break;
+                            }
+                            let (name, text, volume, bbox, faces, bodies, seams) = parts[order[slot]];
+                            let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+                            // A face that winds around its surface without a seam edge (a cone or a dome bounded by
+                            // its base circle alone, a cylinder by its two rims) gets one, and the import says so.
+                            let added: Option<usize> = imp
+                                .warnings
+                                .iter()
+                                .map(|w| {
+                                    w.strip_suffix(" seam edges added to faces that wind around their surface")?
+                                        .rsplit(": ")
+                                        .next()?
+                                        .parse::<usize>()
+                                        .ok()
+                                })
+                                .sum();
+                            assert_eq!(added, Some(seams), "{name}: {:?}", imp.warnings);
+                            assert_eq!(imp.bodies.len(), bodies, "{name}");
+                            let (mut v, mut n) = (0.0, 0);
+                            let mut b = solidcraft_geom::Aabb3::EMPTY;
+                            for body in &imp.bodies {
+                                let m = measure(&body.body).unwrap_or_else(|e| panic!("{name}: {e}"));
+                                v += m.volume;
+                                n += m.faces;
+                                b = b.union(&m.bbox);
+                            }
+                            assert!(rel(v, volume) < 1e-3, "{name}: volume {v} vs {volume}");
+                            assert_eq!(n, faces, "{name}: faces");
+                            let [x0, y0, z0, x1, y1, z1] = bbox;
+                            let size = Vec3::new(x1 - x0, y1 - y0, z1 - z0).len();
+                            for (got, want) in [(b.min, Vec3::new(x0, y0, z0)), (b.max, Vec3::new(x1, y1, z1))] {
+                                assert!(got.dist(want) <= size * 1e-3, "{name}: box corner {got:?} vs {want:?}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert!(rel(v, volume) < 1e-3, "{name}: volume {v} vs {volume}");
-        assert_eq!(n, faces, "{name}: faces");
-        let [x0, y0, z0, x1, y1, z1] = bbox;
-        let size = Vec3::new(x1 - x0, y1 - y0, z1 - z0).len();
-        for (got, want) in [(b.min, Vec3::new(x0, y0, z0)), (b.max, Vec3::new(x1, y1, z1))] {
-            assert!(got.dist(want) <= size * 1e-3, "{name}: box corner {got:?} vs {want:?}");
-        }
-    }
+    });
 }
 
 /// Synthetic parts (`tests/synthetic-step`, written entity by entity from formulas by
@@ -8533,28 +8819,48 @@ fn synthetic_parts_read_back_their_formula_truth() {
         ("cr_washer_0008", include_str!("../../../../tests/synthetic-step/step/cr_washer_0008.step")),
     ];
     assert_eq!(truth.as_object().map(serde_json::Map::len), Some(files.len()), "truth.json lists the files below");
-    for (name, text) in files {
-        let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
-        let bodies = truth[name]["bodies"].as_array().unwrap();
-        assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
-        for t in bodies {
-            let label = t["name"].as_str().unwrap();
-            let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
-            assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
-            let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
-            assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
-            let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-            let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
-            let size = hi.dist(lo);
-            for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
-                assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
-            }
-            if let Some(volume) = t["volume_mm3"].as_f64() {
-                assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
-            }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(files.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let truth = &truth;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(name, text)) = files.get(idx) else { break };
+                            let imp = step_import(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+                            assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{name}: {:?}", imp.warnings);
+                            let bodies = truth[name]["bodies"].as_array().unwrap();
+                            assert_eq!(imp.bodies.len(), bodies.len(), "{name}");
+                            for t in bodies {
+                                let label = t["name"].as_str().unwrap();
+                                let body = imp.bodies.iter().find(|b| b.name == label).unwrap_or_else(|| panic!("{name}: no body {label}"));
+                                assert_eq!(body.closed, !t["open"].as_bool().unwrap_or(false), "{label}: closed");
+                                let m = measure(&body.body).unwrap_or_else(|e| panic!("{label}: {e}"));
+                                assert_eq!(t["faces"], serde_json::json!(m.faces), "{label}: faces");
+                                let bbox: Vec<f64> = t["bbox_mm"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                                let (lo, hi) = (Vec3::new(bbox[0], bbox[1], bbox[2]), Vec3::new(bbox[3], bbox[4], bbox[5]));
+                                let size = hi.dist(lo);
+                                for (got, want) in [(m.bbox.min, lo), (m.bbox.max, hi)] {
+                                    assert!(got.dist(want) <= size * 1e-6, "{label}: box corner {got:?} vs {want:?}");
+                                }
+                                if let Some(volume) = t["volume_mm3"].as_f64() {
+                                    assert!(rel(m.volume, volume) < 1e-6, "{label}: volume {} vs {volume}", m.volume);
+                                }
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// `tiny_rounds_coarse_tolerance` (tests/step-regressions): a pin's quarter round, a corner ball
@@ -9297,35 +9603,61 @@ fn step_conformance_parts_read_into_smlib() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
     // (file, exact volume (mm³) and faces of its solid items: cylinder_twice places its one
     // cylinder twice)
+    // LPT order: heaviest parts (`grooved_shaft`, `plate_100_holes`) first so workers balance cleanly.
     #[rustfmt::skip]
     let parts: [(&str, f64, usize); 17] = [
+        ("grooved_shaft", 153532.251, 753), ("plate_100_holes", 71588.321, 110), ("torus_ring_nurbs", 4934.802, 2),
+        ("dome_nurbs", 16755.161, 2), ("cylinder_nurbs", 9424.778, 3), ("sheet_disc", 193396443.755, 3),
         ("cone_point", 1000.0 * std::f64::consts::PI, 2), ("cone_point_vertex", 1000.0 * std::f64::consts::PI, 2),
-        ("cylinder", 9424.778, 3), ("cylinder_inch", 9424.778, 3), ("cylinder_nurbs", 9424.778, 3),
-        ("cylinder_placed", 9424.778, 3), ("cylinder_seam", 9424.778, 3), ("cylinder_twice", 9424.778, 3),
-        ("dome", 16755.161, 2), ("dome_nurbs", 16755.161, 2), ("far_cylinder", 9424.778, 3),
-        ("grooved_shaft", 153532.251, 753), ("plate_100_holes", 71588.321, 110), ("sheet_disc", 193396443.755, 3),
-        ("tiny_pin", std::f64::consts::FRAC_PI_8, 3), ("torus_ring_nurbs", 4934.802, 2), ("washer", 3534.292, 4),
+        ("cylinder", 9424.778, 3), ("cylinder_inch", 9424.778, 3), ("cylinder_placed", 9424.778, 3),
+        ("cylinder_seam", 9424.778, 3), ("cylinder_twice", 9424.778, 3), ("dome", 16755.161, 2),
+        ("far_cylinder", 9424.778, 3), ("tiny_pin", std::f64::consts::FRAC_PI_8, 3), ("washer", 3534.292, 4),
     ];
-    for (name, volume, faces) in parts {
-        let text = std::fs::read_to_string(dir.join(format!("{name}.step"))).unwrap();
-        let ex = solidcore_step::p21::parse(&text).unwrap();
-        // The file's one representation context, as the import reads it.
-        let ctx = ex.entities.iter().find(|(_, e)| e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT").is_some()).map(|(id, _)| *id);
-        let units = context_units(&ex, ctx, &mut HashMap::new());
-        let mut items: Vec<u64> = ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
-        items.sort_unstable();
-        let (mut v, mut n) = (0.0, 0);
-        for item in items {
-            let (part, _) = parallel::smlib_part(&ex, item, units, false).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
-            assert_eq!(part.face_origin.len(), part.body.face_count(), "{name}");
-            assert!(part.face_origin.iter().all(|f| ex.get(*f).is_some_and(|e| e.name() == "ADVANCED_FACE")), "{name}: {:?}", part.face_origin);
-            let m = measure(&part.body).unwrap_or_else(|e| panic!("{name}: {e}"));
-            v += m.volume;
-            n += m.faces;
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(parts.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let dir = &dir;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(name, volume, faces)) = parts.get(idx) else { break };
+                            let text = std::fs::read_to_string(dir.join(format!("{name}.step"))).unwrap();
+                            let ex = solidcore_step::p21::parse(&text).unwrap();
+                            // The file's one representation context, as the import reads it.
+                            let ctx = ex.entities.iter().find(|(_, e)| e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT").is_some()).map(|(id, _)| *id);
+                            let units = context_units(&ex, ctx, &mut HashMap::new());
+                            let mut items: Vec<u64> =
+                                ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
+                            items.sort_unstable();
+                            let (mut v, mut n) = (0.0, 0);
+                            for item in items {
+                                let (part, _) = parallel::smlib_part(&ex, item, units, false).unwrap_or_else(|f| panic!("{name}: {}", f.msg));
+                                assert_eq!(part.face_origin.len(), part.body.face_count(), "{name}");
+                                assert!(
+                                    part.face_origin.iter().all(|f| ex.get(*f).is_some_and(|e| e.name() == "ADVANCED_FACE")),
+                                    "{name}: {:?}",
+                                    part.face_origin
+                                );
+                                let m = measure(&part.body).unwrap_or_else(|e| panic!("{name}: {e}"));
+                                v += m.volume;
+                                n += m.faces;
+                            }
+                            assert!(rel(v, volume) < 1e-3, "{name}: volume {v} vs {volume}");
+                            assert_eq!(n, faces, "{name}: faces");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert!(rel(v, volume) < 1e-3, "{name}: volume {v} vs {volume}");
-        assert_eq!(n, faces, "{name}: faces");
-    }
+    });
 }
 
 /// A domed cubic patch 30 mm across whose four edges, cubic B-splines on its boundary rows,
@@ -11085,41 +11417,64 @@ fn a_barrel_whose_torus_leans_a_hair_and_starts_beside_its_rims_keeps_its_side()
             -3.872075935119872e-07,
         ),
     ];
-    for (a, b, ends, lean, start) in barrels {
-        let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
-        let across = |z: f64| (b * b - z * z).sqrt();
-        let mut w = Entities::default();
-        let rims = ends.map(|z| {
-            let radius: f64 = a + across(z);
-            let v = w.vertex([radius, 0.0, z]);
-            let axis = w.axis([0.0, 0.0, z], up, x);
-            let circle = w.add(format!("CIRCLE('',#{axis},{radius:?})"));
-            w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
-        });
-        let axis = w.axis([0.0; 3], [lean[0], lean[1], 1.0], [1.0, start, 0.0]);
-        let torus = w.add(format!("TOROIDAL_SURFACE('',#{axis},{a:?},{b:?})"));
-        let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
-            let used = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
-            let l = w.add(format!("EDGE_LOOP('',(#{used}))"));
-            w.add(format!("FACE_BOUND('',#{l},.T.)"))
-        });
-        let mut faces = vec![w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]))];
-        for (z, normal, rim, way) in [(ends[0], down, rims[0], false), (ends[1], up, rims[1], true)] {
-            let axis = w.axis([0.0, 0.0, z], normal, x);
-            let plane = w.add(format!("PLANE('',#{axis})"));
-            faces.push(w.face(&[(rim, way)], plane));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(barrels.len());
+    std::thread::scope(|scope| {
+        let barrels = &barrels;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= barrels.len() {
+                                break;
+                            }
+                            let (a, b, ends, lean, start) = barrels[idx];
+                            let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+                            let across = |z: f64| (b * b - z * z).sqrt();
+                            let mut w = Entities::default();
+                            let rims = ends.map(|z| {
+                                let radius: f64 = a + across(z);
+                                let v = w.vertex([radius, 0.0, z]);
+                                let axis = w.axis([0.0, 0.0, z], up, x);
+                                let circle = w.add(format!("CIRCLE('',#{axis},{radius:?})"));
+                                w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+                            });
+                            let axis = w.axis([0.0; 3], [lean[0], lean[1], 1.0], [1.0, start, 0.0]);
+                            let torus = w.add(format!("TOROIDAL_SURFACE('',#{axis},{a:?},{b:?})"));
+                            let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+                                let used = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+                                let l = w.add(format!("EDGE_LOOP('',(#{used}))"));
+                                w.add(format!("FACE_BOUND('',#{l},.T.)"))
+                            });
+                            let mut faces = vec![w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]))];
+                            for (z, normal, rim, way) in [(ends[0], down, rims[0], false), (ends[1], up, rims[1], true)] {
+                                let axis = w.axis([0.0, 0.0, z], normal, x);
+                                let plane = w.add(format!("PLANE('',#{axis})"));
+                                faces.push(w.face(&[(rim, way)], plane));
+                            }
+                            let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+                            let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
+                            let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
+                            let case = format!("ring {a}, tube {b}");
+                            let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+                            assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+                            let body = &imp.bodies[0];
+                            assert!(body.closed && body.face_origin.len() == 3, "{case}: {:?}", imp.warnings);
+                            let got = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}")).volume;
+                            assert!(rel(got, volume) < 1e-7, "{case}: volume {got}, by hand {volume}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
-        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
-        let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
-        let case = format!("ring {a}, tube {b}");
-        let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
-        assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
-        let body = &imp.bodies[0];
-        assert!(body.closed && body.face_origin.len() == 3, "{case}: {:?}", imp.warnings);
-        let got = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}")).volume;
-        assert!(rel(got, volume) < 1e-7, "{case}: volume {got}, by hand {volume}");
-    }
+    });
 }
 
 /// A ball end cut by a plane, its sphere split in two along a meridian plane through its pole,
@@ -13150,16 +13505,30 @@ fn a_coil_spring_wire_with_a_surface_off_its_edges_measures_the_wire_below_its_e
 fn a_coil_spring_wire_cut_by_a_plane_tangent_to_its_tube_imports_closed() {
     let (pitch, cut) = (1.125_f64, 8.995_466_109_045_587_f64);
     let expected = coil_wire_volume_below(pitch, pitch / (2.0 * std::f64::consts::PI) * cut);
-    for scale in [1.0, 0.998, 1.002] {
-        let imported = step_import(&coil_wire_file(pitch, 22, scale, cut)).unwrap();
-        assert_eq!(imported.bodies.len(), 1, "{scale}: {:?}", imported.warnings);
-        let body = &imported.bodies[0];
-        assert!(body.closed && body.refused.is_none(), "{scale}: {:?}", imported.warnings);
-        assert!(!imported.warnings.iter().any(|w| w.contains("were not completed")), "{scale}: {:?}", imported.warnings);
-        let volume = measure(&body.body).unwrap().volume;
-        assert!(rel(volume, expected) < 0.01, "{scale}: {volume} against {expected}");
-        assert_face_domains_hold_their_trims(&body.body);
-    }
+    let scales = [1.0_f64, 0.998, 1.002];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = scales
+            .into_iter()
+            .map(|scale| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let imported = step_import(&coil_wire_file(pitch, 22, scale, cut)).unwrap();
+                        assert_eq!(imported.bodies.len(), 1, "{scale}: {:?}", imported.warnings);
+                        let body = &imported.bodies[0];
+                        assert!(body.closed && body.refused.is_none(), "{scale}: {:?}", imported.warnings);
+                        assert!(!imported.warnings.iter().any(|w| w.contains("were not completed")), "{scale}: {:?}", imported.warnings);
+                        let volume = measure(&body.body).unwrap().volume;
+                        assert!(rel(volume, expected) < 0.01, "{scale}: {volume} against {expected}");
+                        assert_face_domains_hold_their_trims(&body.body);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Every face's stored domain is around the control points of all its loops' pcurves (the
@@ -16273,8 +16642,8 @@ fn seam_split_tube_volume() -> f64 {
 fn a_closed_spline_tube_split_on_or_near_its_seam_imports_closed_at_its_volume() {
     let expected = seam_split_tube_volume();
     assert!(rel(expected, 307.962_288_600_337_7) < 1e-12, "{expected}");
-    for (bottom, top) in [
-        (0.0, -1e-4),
+    let pairs = [
+        (0.0_f64, -1e-4),
         (-1e-4, 0.0),
         (0.0, -1e-3),
         (0.0, -1e-6),
@@ -16286,18 +16655,38 @@ fn a_closed_spline_tube_split_on_or_near_its_seam_imports_closed_at_its_volume()
         (1e-6, 1e-6),
         (-1e-4, -1e-4),
         (0.0, 0.0),
-    ] {
-        let imported = step_import(&seam_split_tube_file(bottom, top)).unwrap();
-        assert_eq!(imported.bodies.len(), 1, "{bottom} {top}: {:?}", imported.warnings);
-        let body = &imported.bodies[0];
-        assert!(body.closed && body.refused.is_none(), "{bottom} {top}: {:?}", imported.warnings);
-        // Both wall faces kept: four faces, or five where the seam completion cuts one at the seam.
-        assert!((4..=5).contains(&body.face_origin.len()), "{bottom} {top}: {:?}", imported.warnings);
-        assert!(!imported.warnings.iter().any(|w| w.contains("left out")), "{bottom} {top}: {:?}", imported.warnings);
-        let volume = measure(&body.body).unwrap().volume;
-        assert!(rel(volume, expected) < 1e-6, "{bottom} {top}: {volume} against {expected}: {:?}", imported.warnings);
-        assert_face_domains_hold_their_trims(&body.body);
-    }
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(pairs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(bottom, top)) = pairs.get(idx) else { break };
+                            let imported = step_import(&seam_split_tube_file(bottom, top)).unwrap();
+                            assert_eq!(imported.bodies.len(), 1, "{bottom} {top}: {:?}", imported.warnings);
+                            let body = &imported.bodies[0];
+                            assert!(body.closed && body.refused.is_none(), "{bottom} {top}: {:?}", imported.warnings);
+                            // Both wall faces kept: four faces, or five where the seam completion cuts one at the seam.
+                            assert!((4..=5).contains(&body.face_origin.len()), "{bottom} {top}: {:?}", imported.warnings);
+                            assert!(!imported.warnings.iter().any(|w| w.contains("left out")), "{bottom} {top}: {:?}", imported.warnings);
+                            let volume = measure(&body.body).unwrap().volume;
+                            assert!(rel(volume, expected) < 1e-6, "{bottom} {top}: {volume} against {expected}: {:?}", imported.warnings);
+                            assert_face_domains_hold_their_trims(&body.body);
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A kept import decodes its B-reps on threads (#28643): what comes back, and the first error of a

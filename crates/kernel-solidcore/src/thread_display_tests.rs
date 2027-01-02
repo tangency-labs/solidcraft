@@ -116,14 +116,21 @@ fn ridge_volume(major: f64, pitch: f64, turns: f64) -> f64 {
 
 /// The thread, as made and after a STEP round trip (which is how such a thread reaches us).
 fn threads() -> Vec<(String, Body, f64, f64, f64)> {
-    let mut out = Vec::new();
-    for (d, p, turns) in [(10.0, 1.5, 6.0), (12.0, 1.75, 8.0)] {
-        let b = ridge_thread(d, p, turns);
-        let step = crate::step_import(&crate::step_export(&[&b], "thread").unwrap()).unwrap().bodies.remove(0).body;
-        out.push((format!("M{d}x{p}"), b, d, p, turns));
-        out.push((format!("M{d}x{p} from STEP"), step, d, p, turns));
-    }
-    out
+    let specs = [(10.0, 1.5, 6.0), (12.0, 1.75, 8.0)];
+    let pairs: Vec<Vec<(String, Body, f64, f64, f64)>> = std::thread::scope(|scope| {
+        let hs: Vec<_> = specs
+            .into_iter()
+            .map(|(d, p, turns)| {
+                scope.spawn(move || {
+                    let b = ridge_thread(d, p, turns);
+                    let step = crate::step_import(&crate::step_export(&[&b], "thread").unwrap()).unwrap().bodies.remove(0).body;
+                    vec![(format!("M{d}x{p}"), b, d, p, turns), (format!("M{d}x{p} from STEP"), step, d, p, turns)]
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    pairs.into_iter().flatten().collect()
 }
 
 /// Issue 1289: a modelled thread's faces turn several times around the shaft. The core and the
@@ -132,59 +139,87 @@ fn threads() -> Vec<(String, Body, f64, f64, f64)> {
 /// the surfaces.
 #[test]
 fn thread_display_mesh_stays_on_its_surfaces() {
-    for (name, b, d, p, turns) in threads() {
-        let tol = tol(&b);
-        let plan =
-            b.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
-        let mesh = plan.evaluate_mesh();
-        let q = quality(&TessPlan::from_data(&plan), &mesh);
-        assert!(q.worst_sag <= 1.5 * tol, "{name}: a triangle lies {} mm off its surface (tolerance {tol})", q.worst_sag);
-        // Every vertex of the cylinders on its cylinder, every triangle centre within the
-        // tolerance inside it.
-        let h = p * 3f64.sqrt() / 2.0;
-        let (rc, rm) = (d / 2.0 - 5.0 * h / 8.0, d / 2.0);
-        for (ti, t) in mesh.triangles.iter().enumerate() {
-            let r = |v: Vec3| (v.x * v.x + v.y * v.y).sqrt();
-            let [a, b2, c] = t.map(|i| mesh.positions[i as usize]);
-            let (ra, rb, rcn) = (r(a), r(b2), r(c));
-            let centre = r((a + b2 + c) * (1.0 / 3.0));
-            // An end disc is flat: its triangles are its boundary's, and one with its three
-            // corners on the rim (at r = rc) lies on the disc, not on a cylinder.
-            let end_disc = [a, b2, c].iter().all(|v| v.z.abs() < 1e-9) || [a, b2, c].iter().all(|v| (v.z - (turns + 2.0) * p).abs() < 1e-9);
-            for want in [rc, rm] {
-                if !end_disc && [ra, rb, rcn].iter().all(|x| (x - want).abs() < 1e-4) {
-                    assert!(centre > want - 2.0 * tol, "{name}: triangle {ti} on the r = {want} cylinder cuts in to {centre}");
-                }
-            }
-            assert!(end_disc || (centre > rc - 2.0 * tol && centre < rm + 1e-6), "{name}: triangle {ti} at radius {centre}, outside {rc}…{rm}");
+    let items = threads();
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = items
+            .iter()
+            .map(|(name, b, d, p, turns)| {
+                let (d, p, turns) = (*d, *p, *turns);
+                scope.spawn(move || {
+                    let tol = tol(b);
+                    let plan = b
+                        .mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) })
+                        .unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
+                    let mesh = plan.evaluate_mesh();
+                    let q = quality(&TessPlan::from_data(&plan), &mesh);
+                    assert!(q.worst_sag <= 1.5 * tol, "{name}: a triangle lies {} mm off its surface (tolerance {tol})", q.worst_sag);
+                    // Every vertex of the cylinders on its cylinder, every triangle centre within the
+                    // tolerance inside it.
+                    let h = p * 3f64.sqrt() / 2.0;
+                    let (rc, rm) = (d / 2.0 - 5.0 * h / 8.0, d / 2.0);
+                    for (ti, t) in mesh.triangles.iter().enumerate() {
+                        let r = |v: Vec3| (v.x * v.x + v.y * v.y).sqrt();
+                        let [a, b2, c] = t.map(|i| mesh.positions[i as usize]);
+                        let (ra, rb, rcn) = (r(a), r(b2), r(c));
+                        let centre = r((a + b2 + c) * (1.0 / 3.0));
+                        // An end disc is flat: its triangles are its boundary's, and one with its three
+                        // corners on the rim (at r = rc) lies on the disc, not on a cylinder.
+                        let end_disc =
+                            [a, b2, c].iter().all(|v| v.z.abs() < 1e-9) || [a, b2, c].iter().all(|v| (v.z - (turns + 2.0) * p).abs() < 1e-9);
+                        for want in [rc, rm] {
+                            if !end_disc && [ra, rb, rcn].iter().all(|x| (x - want).abs() < 1e-4) {
+                                assert!(centre > want - 2.0 * tol, "{name}: triangle {ti} on the r = {want} cylinder cuts in to {centre}");
+                            }
+                        }
+                        assert!(
+                            end_disc || (centre > rc - 2.0 * tol && centre < rm + 1e-6),
+                            "{name}: triangle {ti} at radius {centre}, outside {rc}…{rm}"
+                        );
+                    }
+                    // A mesh within the tolerance of the surfaces is within area × tolerance of the volume.
+                    let m = mesh.measure();
+                    let want = ridge_volume(d, p, turns);
+                    assert!((m.volume - want).abs() < m.area * tol, "{name}: display mesh volume {}, the thread's {want}", m.volume);
+                    // The reference mesh (picking, measuring, the viewport without GPU tessellation) is the same.
+                    let reference = b.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap();
+                    assert_eq!(reference.triangles.len(), mesh.triangles.len(), "{name}");
+                    let measured = b.mesh(&crate::MeshTolerance::chord(tol * 0.1)).unwrap().measure().volume;
+                    assert!((measured - want).abs() < want * 1e-3, "{name}: measured volume {measured}, the thread's {want}");
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
         }
-        // A mesh within the tolerance of the surfaces is within area × tolerance of the volume.
-        let m = mesh.measure();
-        let want = ridge_volume(d, p, turns);
-        assert!((m.volume - want).abs() < m.area * tol, "{name}: display mesh volume {}, the thread's {want}", m.volume);
-        // The reference mesh (picking, measuring, the viewport without GPU tessellation) is the same.
-        let reference = b.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap();
-        assert_eq!(reference.triangles.len(), mesh.triangles.len(), "{name}");
-        let measured = b.mesh(&crate::MeshTolerance::chord(tol * 0.1)).unwrap().measure().volume;
-        assert!((measured - want).abs() < want * 1e-3, "{name}: measured volume {measured}, the thread's {want}");
-    }
+    });
 }
 
 /// Issue 1289: no triangle of the thread's display mesh is degenerate, a sliver or turned
 /// against its surface's normal.
 #[test]
 fn thread_display_mesh_has_no_degenerate_or_flipped_triangles() {
-    for (name, b, ..) in threads() {
-        let plan = b
-            .mesh_plan(&crate::MeshTolerance { chord: tol(&b), angle: Some(DISPLAY_ANGLE) })
-            .unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
-        let mesh = plan.evaluate_mesh();
-        let q = quality(&TessPlan::from_data(&plan), &mesh);
-        assert!(q.tris > 1000, "{name}: {} triangles", q.tris);
-        assert_eq!(q.slivers, 0, "{name}: degenerate triangles");
-        assert_eq!(q.flipped, 0, "{name}: triangles facing against their normals");
-        assert!(q.min_angle > 1.0, "{name}: a triangle with a {:.3} degree corner", q.min_angle);
-    }
+    let items = threads();
+    std::thread::scope(|scope| {
+        let hs: Vec<_> = items
+            .iter()
+            .map(|(name, b, ..)| {
+                scope.spawn(move || {
+                    let plan = b
+                        .mesh_plan(&crate::MeshTolerance { chord: tol(b), angle: Some(DISPLAY_ANGLE) })
+                        .unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
+                    let mesh = plan.evaluate_mesh();
+                    let q = quality(&TessPlan::from_data(&plan), &mesh);
+                    assert!(q.tris > 1000, "{name}: {} triangles", q.tris);
+                    assert_eq!(q.slivers, 0, "{name}: degenerate triangles");
+                    assert_eq!(q.flipped, 0, "{name}: triangles facing against their normals");
+                    assert!(q.min_angle > 1.0, "{name}: a triangle with a {:.3} degree corner", q.min_angle);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Writes the M10 thread as STEP to `$THREAD_STEP` (for looking at it in the app).

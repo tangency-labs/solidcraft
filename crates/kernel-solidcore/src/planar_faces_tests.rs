@@ -43,7 +43,11 @@ fn spiral_wall(radius: f64, start: f64, turn: f64, stations: usize) -> Body {
 /// Two such walls whose centrelines are 11 mm apart, so that they overlap by 1 mm; the second
 /// starts a little further round, so that no end face lies in the other's.
 fn two_walls(turn: f64, stations: usize) -> (Body, Body) {
-    (spiral_wall(60.0, 0.0, turn, stations), spiral_wall(71.0, 0.26, turn, stations))
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| spiral_wall(60.0, 0.0, turn, stations));
+        let b = spiral_wall(71.0, 0.26, turn, stations);
+        (a.join().unwrap(), b)
+    })
 }
 
 /// The plan area of the union of the walls (each given as `(radius, start)`), by sampling every
@@ -66,15 +70,31 @@ fn union_plan_area(walls: &[(f64, f64)], turn: f64) -> f64 {
     };
     let h = 0.4;
     let n = (2.0 * 100.0 / h) as usize;
-    let mut cells = 0usize;
-    for i in 0..n {
-        for j in 0..n {
-            let p = Vec3::new(-100.0 + (i as f64 + 0.5) * h, -100.0 + (j as f64 + 0.5) * h, 0.0);
-            if lines.iter().any(|l| inside(l, p)) {
-                cells += 1;
-            }
-        }
-    }
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(8).min(n).max(1);
+    let chunk = n.div_ceil(workers);
+    let cells: usize = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let start = w * chunk;
+                let end = (start + chunk).min(n);
+                let lines = &lines;
+                scope.spawn(move || {
+                    let mut local = 0usize;
+                    for i in start..end {
+                        let px = -100.0 + (i as f64 + 0.5) * h;
+                        for j in 0..n {
+                            let p = Vec3::new(px, -100.0 + (j as f64 + 0.5) * h, 0.0);
+                            if lines.iter().any(|l| inside(l, p)) {
+                                local += 1;
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
     cells as f64 * h * h
 }
 
@@ -84,12 +104,15 @@ fn free_form_faces(b: &Body) -> usize {
 }
 
 fn join_checked(a: &Body, b: &Body, walls: &[(f64, f64)], turn: f64) {
-    let joined = boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let (joined, want) = std::thread::scope(|scope| {
+        let want = scope.spawn(|| HEIGHT * union_plan_area(walls, turn));
+        let joined = boolean(a, b, BoolOp::Union).unwrap().unwrap();
+        (joined, want.join().unwrap())
+    });
     assert_eq!(joined.shell_count(), 1);
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     // Decided in 2D: the walls come back as arcs, not as splines.
     assert_eq!(free_form_faces(&joined), 0);
-    let want = HEIGHT * union_plan_area(walls, turn);
     let got = joined.mesh(&crate::MeshTolerance::chord(1e-2)).unwrap().measure().volume;
     assert!((got - want).abs() < 5e-3 * want, "{got} vs {want}");
 }
@@ -107,7 +130,11 @@ fn a_join_of_swept_walls_is_decided_in_2d() {
 fn interleaved_spiral_walls_join() {
     let turn = 0.75 * TAU;
     let half = std::f64::consts::PI;
-    let (a, b) = (spiral_wall(60.0, 0.0, turn, 36), spiral_wall(60.0, half, turn, 36));
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| spiral_wall(60.0, 0.0, turn, 36));
+        let b = spiral_wall(60.0, half, turn, 36);
+        (a.join().unwrap(), b)
+    });
     join_checked(&a, &b, &[(60.0, 0.0), (60.0, half)], turn);
 }
 

@@ -730,23 +730,48 @@ fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_
     let stepped = boolean(&strip(32.0, 4.0, 3.5), &wide, BoolOp::Union).unwrap().unwrap();
     // both edges of the top, 7 wide: a round has half of it
     let top = [edge, Vec3::new(8.0, 7.0, 5.0)];
-    for (name, body, edges, asked, largest, length) in [
-        ("plain", &plain, &[edge][..], 40.0, 4.99, 32.0),
-        ("standing", &strip(32.0, 5.0, 7.0), &[Vec3::new(8.0, 0.0, 7.0)][..], 40.0, 4.99, 32.0),
-        ("bored", &bored, &[edge][..], 40.0, 4.99, 32.0),
-        ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.5)][..], 30.0, 3.49, 37.0),
-        ("both top edges", &plain, &top[..], 40.0, 3.49, 64.0),
-    ] {
-        let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
-        for hint in [None, named] {
-            let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, hint).unwrap().unwrap();
-            assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}, {hint:?}: {radii:?}");
-            assert!(rounded.validity().is_empty(), "{name}: {:?}", rounded.validity());
-            let want = measure(body).unwrap().volume - section(largest) * length;
-            let got = measure(&rounded).unwrap().volume;
-            assert!(rel(got, want) < 1e-9, "{name}, {hint:?}: {got} vs {want}");
+    let standing = strip(32.0, 5.0, 7.0);
+    let edge_standing = [Vec3::new(8.0, 0.0, 7.0)];
+    let edge_stepped = [Vec3::new(8.0, 0.0, 3.5)];
+    let edge_one = [edge];
+    let cases: [(&str, &Body, &[Vec3], f64, f64, f64); 5] = [
+        ("plain", &plain, &edge_one, 40.0, 4.99, 32.0),
+        ("standing", &standing, &edge_standing, 40.0, 4.99, 32.0),
+        ("bored", &bored, &edge_one, 40.0, 4.99, 32.0),
+        ("stepped", &stepped, &edge_stepped, 30.0, 3.49, 37.0),
+        ("both top edges", &plain, &top, 40.0, 3.49, 64.0),
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(name, body, edges, asked, largest, length)) = cases.get(idx) else { break };
+                            let body_vol = measure(body).unwrap().volume;
+                            let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
+                            for hint in [None, named] {
+                                let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, hint).unwrap().unwrap();
+                                assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}, {hint:?}: {radii:?}");
+                                assert!(rounded.validity().is_empty(), "{name}: {:?}", rounded.validity());
+                                let want = body_vol - section(largest) * length;
+                                let got = measure(&rounded).unwrap().volume;
+                                assert!(rel(got, want) < 1e-9, "{name}, {hint:?}: {got} vs {want}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// A reduced round that runs off one face beside its edge and stays on the other, that is just as
@@ -1795,16 +1820,30 @@ fn a_rounded_offset_rounds_corners_where_four_edges_meet() {
     let length = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
     let slid_volume = (a * b * c + t[0] * b * c + t[1] * c * a + t[2] * a * b) + slid_area + PI * (a + b + c + length) + ball;
     assert!((slid_volume - 694.654453).abs() < 1e-6, "{slid_volume}");
-    for (name, body, volume, within, counts) in [
+    let cases = [
         ("pyramid", convex_polyhedron(&pyramid).unwrap(), pyramid_volume, 1e-9, [5, 8, 5]),
         ("octahedron", convex_polyhedron(&octahedron).unwrap(), octahedron_volume, 1e-9, [8, 12, 6]),
         ("slid box", slid, slid_volume, 1e-6, [12, 24, 14]),
-    ] {
-        let grown = offset_solid(&body, 1.0, true).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let m = measure(&grown).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(rel(m.volume, volume) < within, "{name}: {} vs {volume}", m.volume);
-        assert_eq!(m.merged.faces, counts.iter().sum::<usize>(), "{name}: {:?}", m.merged.face_types);
-    }
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(name, body, volume, within, counts)| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let grown = offset_solid(&body, 1.0, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+                        let m = measure(&grown).unwrap_or_else(|e| panic!("{name}: {e}"));
+                        assert!(rel(m.volume, volume) < within, "{name}: {} vs {volume}", m.volume);
+                        assert_eq!(m.merged.faces, counts.iter().sum::<usize>(), "{name}: {:?}", m.merged.face_types);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #27213: a 60 x 40 x 25 block shelled closed with a wall of 12.49 keeps a sealed cavity
@@ -2092,19 +2131,6 @@ fn sweep_pipe_3d_corner_after_arc_builds_at_every_diameter() {
         let t = axis.cross(a - center).normalized().unwrap();
         Plane::from_normal(a, if angle >= 0.0 { t } else { -t }).unwrap()
     };
-    for (tag, plane1) in [("pipe", plane1_pipe), ("custom", plane1_custom)] {
-        for d in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 30.0] {
-            let r = d * 0.5;
-            let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
-            let body = sweep(&plane1, &disc, &path1).unwrap_or_else(|e| panic!("case1[{tag}] d={d}: {e}"));
-            let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
-            assert!(chk.is_valid(), "case1[{tag}] d={d} invalid: {}", chk.text);
-            let vol = measure(&body).unwrap().volume;
-            let expected = std::f64::consts::PI * r * r * len1;
-            assert!(rel(vol, expected) < 1e-3, "case1[{tag}] d={d}: vol={vol} vs expected={expected}");
-        }
-    }
-
     // Case 2 (#30355): line + quarter arc R 50 + 90° corner + line + quarter arc R 50.
     let path2 = [
         PathSeg::Line { a: Vec3::new(0.0, 0.0, 0.0), b: Vec3::new(100.0, 0.0, 0.0) },
@@ -2113,14 +2139,67 @@ fn sweep_pipe_3d_corner_after_arc_builds_at_every_diameter() {
         arc_from_3(Vec3::new(150.0, 80.0, 50.0), Vec3::new(150.0, 95.355, 64.645), Vec3::new(150.0, 130.0, 100.0)),
     ];
     let plane2 = Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap();
+    let case1_ds = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 30.0];
+    let case2_ds = [40.0, 44.0, 46.0, 48.0, 50.0, 51.0, 52.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0, 70.0, 80.0];
+    enum Job {
+        Case1(&'static str, Plane, f64),
+        Case2(usize, f64),
+    }
+    let mut jobs = Vec::with_capacity(case1_ds.len() * 2 + case2_ds.len());
+    for (i, &d) in case2_ds.iter().enumerate() {
+        jobs.push(Job::Case2(i, d));
+    }
+    for (tag, plane1) in [("pipe", plane1_pipe), ("custom", plane1_custom)] {
+        for &d in &case1_ds {
+            jobs.push(Job::Case1(tag, plane1, d));
+        }
+    }
+    let case2_vols: Vec<std::sync::Mutex<Option<f64>>> = (0..case2_ds.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(idx) else { break };
+                            match *job {
+                                Job::Case1(tag, plane1, d) => {
+                                    let r = d * 0.5;
+                                    let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
+                                    let body = sweep(&plane1, &disc, &path1).unwrap_or_else(|e| panic!("case1[{tag}] d={d}: {e}"));
+                                    let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                                    assert!(chk.is_valid(), "case1[{tag}] d={d} invalid: {}", chk.text);
+                                    let vol = measure(&body).unwrap().volume;
+                                    let expected = std::f64::consts::PI * r * r * len1;
+                                    assert!(rel(vol, expected) < 1e-3, "case1[{tag}] d={d}: vol={vol} vs expected={expected}");
+                                }
+                                Job::Case2(slot, d) => {
+                                    let r = d * 0.5;
+                                    let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
+                                    let body = sweep(&plane2, &disc, &path2).unwrap_or_else(|e| panic!("case2 d={d}: {e}"));
+                                    let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                                    assert!(chk.is_valid(), "case2 d={d} invalid: {}", chk.text);
+                                    let vol = measure(&body).unwrap().volume;
+                                    *case2_vols[slot].lock().unwrap() = Some(vol);
+                                }
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     let mut prev_vol = 0.0_f64;
-    for d in [40.0, 44.0, 46.0, 48.0, 50.0, 51.0, 52.0, 54.0, 56.0, 58.0, 60.0, 62.0, 64.0, 70.0, 80.0] {
-        let r = d * 0.5;
-        let disc = Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] };
-        let body = sweep(&plane2, &disc, &path2).unwrap_or_else(|e| panic!("case2 d={d}: {e}"));
-        let chk = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
-        assert!(chk.is_valid(), "case2 d={d} invalid: {}", chk.text);
-        let vol = measure(&body).unwrap().volume;
+    for (slot, &d) in case2_ds.iter().enumerate() {
+        let vol = case2_vols[slot].lock().unwrap().unwrap();
         assert!(vol > prev_vol, "case2 d={d}: vol={vol} did not grow past {prev_vol}");
         prev_vol = vol;
     }
@@ -2197,25 +2276,44 @@ fn drain_pads_flush_under_a_floor_with_a_hole() {
     };
     // The ring's part inside the floor adds nothing: 5 mm of ring below it either way.
     let v_ring = PI * (400.0 - 100.0) * 5.0;
-    for (z0, z1) in [(-5.0, 0.0), (-5.0, 2.0)] {
-        let u = boolean(&floor, &ring(z0, z1), BoolOp::Union).unwrap().unwrap();
-        let v = measure(&u).unwrap().volume;
-        assert!(rel(v, v_floor + v_ring) < 2e-5, "ring {z0}..{z1}: {v} vs {}", v_floor + v_ring);
-        assert!(u.validity().is_empty(), "{:?}", u.validity());
-    }
-    let disc = cylinder(Vec3::new(50.0, 40.0, -5.0), Vec3::Z, 20.0, 5.0).unwrap();
-    let u = boolean(&floor, &disc, BoolOp::Union).unwrap().unwrap();
-    let v = measure(&u).unwrap().volume;
-    let expect = v_floor + PI * 400.0 * 5.0;
-    assert!(rel(v, expect) < 2e-5, "disc across the hole: {v} vs {expect}");
-    // A boss ring standing on the sloping top around the hole, its foot just under the top
-    // everywhere: it adds its annulus times its height above the top at the centre.
     let foot = 10.0 + t * 30.0 - 0.2;
-    let u = boolean(&floor, &ring(foot, 14.0), BoolOp::Union).unwrap().unwrap();
-    let v = measure(&u).unwrap().volume;
-    let expect = v_floor + PI * 300.0 * (14.0 - (10.0 + t * 50.0));
-    assert!(rel(v, expect) < 2e-5, "boss ring on the slope: {v} vs {expect}");
-    assert!(u.validity().is_empty(), "{:?}", u.validity());
+    std::thread::scope(|scope| {
+        let floor = &floor;
+        let run = |f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn_scoped(scope, f).unwrap();
+        let handles = [
+            run(Box::new(move || {
+                let u = boolean(floor, &ring(-5.0, 0.0), BoolOp::Union).unwrap().unwrap();
+                let v = measure(&u).unwrap().volume;
+                assert!(rel(v, v_floor + v_ring) < 2e-5, "ring -5..0: {v} vs {}", v_floor + v_ring);
+                assert!(u.validity().is_empty(), "{:?}", u.validity());
+            })),
+            run(Box::new(move || {
+                let u = boolean(floor, &ring(-5.0, 2.0), BoolOp::Union).unwrap().unwrap();
+                let v = measure(&u).unwrap().volume;
+                assert!(rel(v, v_floor + v_ring) < 2e-5, "ring -5..2: {v} vs {}", v_floor + v_ring);
+                assert!(u.validity().is_empty(), "{:?}", u.validity());
+            })),
+            run(Box::new(move || {
+                let disc = cylinder(Vec3::new(50.0, 40.0, -5.0), Vec3::Z, 20.0, 5.0).unwrap();
+                let u = boolean(floor, &disc, BoolOp::Union).unwrap().unwrap();
+                let v = measure(&u).unwrap().volume;
+                let expect = v_floor + PI * 400.0 * 5.0;
+                assert!(rel(v, expect) < 2e-5, "disc across the hole: {v} vs {expect}");
+            })),
+            run(Box::new(move || {
+                // A boss ring standing on the sloping top around the hole, its foot just under the top
+                // everywhere: it adds its annulus times its height above the top at the centre.
+                let u = boolean(floor, &ring(foot, 14.0), BoolOp::Union).unwrap().unwrap();
+                let v = measure(&u).unwrap().volume;
+                let expect = v_floor + PI * 300.0 * (14.0 - (10.0 + t * 50.0));
+                assert!(rel(v, expect) < 2e-5, "boss ring on the slope: {v} vs {expect}");
+                assert!(u.validity().is_empty(), "{:?}", u.validity());
+            })),
+        ];
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A trough whose floor falls 1° (or 2° toward a drain, in four faces), and short round pads
@@ -2399,16 +2497,31 @@ fn a_box_corner_beside_a_balls_poles_builds() {
     let whole = 4.0 / 3.0 * PI * r * r * r;
     let slab = |h: f64| PI * (r * r * h - h * h * h / 3.0);
     let wedge = |x: f64, y: f64| whole / 4.0 - (slab(x) + slab(y)) / 2.0 + 2.0 * r * x * y;
-    for (x, y, op, want) in [(5e-5, 5e-5, BoolOp::Intersect, wedge(5e-5, 5e-5)), (1e-4, -2e-5, BoolOp::Cut, whole - wedge(1e-4, -2e-5))] {
-        let tool = box_solid(Vec3::new(x, y, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
-        // (checked at the end of the feature, as the app does)
-        let made = validating(Validation::EachFeature, || {
-            let made = boolean(&ball, &tool, op)?.unwrap();
-            check_kept(&made).map(|()| made)
-        });
-        let got = made.0.unwrap().volume_at(1e-7).unwrap();
-        assert!(rel(got, want) < 1e-10, "corner ({x}, {y}): {got} against {want}");
-    }
+    let cases = [(5e-5, 5e-5, BoolOp::Intersect, wedge(5e-5, 5e-5)), (1e-4, -2e-5, BoolOp::Cut, whole - wedge(1e-4, -2e-5))];
+    let ball_ref = &ball;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(x, y, op, want)| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let tool = box_solid(Vec3::new(x, y, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
+                        // (checked at the end of the feature, as the app does)
+                        let made = validating(Validation::EachFeature, || {
+                            let made = boolean(ball_ref, &tool, op)?.unwrap();
+                            check_kept(&made).map(|()| made)
+                        });
+                        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+                        assert!(rel(got, want) < 1e-10, "corner ({x}, {y}): {got} against {want}");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #29854: half a ball and a box whose corner lies `a` from the ball's axis, a side of it 0.00002
@@ -2636,13 +2749,37 @@ fn chamfer_square_to_circle_loft() {
         (crease_mid(20.0, -20.0), top_d),
         (crease_mid(-20.0, -20.0), top_d),
     ];
-    for (point, distance) in edges {
-        let made = chamfer(&body, &[point], distance).unwrap_or_else(|e| panic!("{point:?} at {distance}: {e}"));
-        assert!(made.validity().is_empty(), "{point:?} at {distance}: {:?}", made.validity());
-        assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{point:?}: {e}")).len(), 1, "{point:?}");
-        let volume = measure(&made).unwrap().volume;
-        assert!(volume < loft_volume, "{point:?} at {distance}: {volume} is not below {loft_volume}");
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(edges.len());
+    std::thread::scope(|scope| {
+        let body = &body;
+        let edges = &edges;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= edges.len() {
+                                break;
+                            }
+                            let (point, distance) = edges[i];
+                            let made = chamfer(body, &[point], distance).unwrap_or_else(|e| panic!("{point:?} at {distance}: {e}"));
+                            assert!(made.validity().is_empty(), "{point:?} at {distance}: {:?}", made.validity());
+                            assert_eq!(made.lumps().unwrap_or_else(|e| panic!("{point:?}: {e}")).len(), 1, "{point:?}");
+                            let volume = measure(&made).unwrap().volume;
+                            assert!(volume < loft_volume, "{point:?} at {distance}: {volume} is not below {loft_volume}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #655: the four creases of that loft, chamfered together at the same 1.568 mm, stay
@@ -3129,14 +3266,33 @@ fn a_closed_hollow_with_a_short_sphere_or_torus_patch_builds() {
         };
         8.0 * (a * b * c - gauss((r * r - a * a - b * b).max(0.0).sqrt(), c, &beyond))
     };
-    for (r, wall) in [(37.0, 0.8), (37.0, 1.4), (37.0, 1.6), (37.0, 1.7), (36.5, 2.2), (36.5, 2.4), (35.75, 3.5), (35.75, 3.8)] {
-        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
-        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
-        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
-        let want = block(30.0, 20.0, 12.5, r) - block(30.0 - wall, 20.0 - wall, 12.5 - wall, r - wall);
-        let v = measure(&s).unwrap().volume;
-        assert!(rel(v, want) < 1e-12, "ball {r}, wall {wall}: {v} vs {want}");
-    }
+    let ball_cases = [(37.0, 0.8), (37.0, 1.4), (37.0, 1.6), (37.0, 1.7), (36.5, 2.2), (36.5, 2.4), (35.75, 3.5), (35.75, 3.8)];
+    let unique_rs = [37.0_f64, 36.5, 35.75];
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -1.0)).unwrap();
+    let ring = Region2 { outer: Loop2::circle(Vec2::new(50.0, 0.0), 0.5), holes: vec![] };
+    // Build the 3 unique ball-rounded boxes and 1 torus-sphere body once in parallel.
+    let (ball_bodies, ring_body): (Vec<Body>, Body) = std::thread::scope(|scope| {
+        let h_ring = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                let t = revolve(&xz, std::slice::from_ref(&ring), Vec2::ZERO, Vec2::new(0.0, -1.0), 2.0 * PI).unwrap().pop().unwrap();
+                boolean(&t, &sphere(Vec3::new(50.0, 0.0, 0.0), 0.6).unwrap(), BoolOp::Intersect).unwrap().unwrap()
+            })
+            .unwrap();
+        let handles: Vec<_> = unique_rs
+            .into_iter()
+            .map(|r| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+                        boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap()
+                    })
+                    .unwrap()
+            })
+            .collect();
+        (handles.into_iter().map(|h| h.join().unwrap()).collect(), h_ring.join().unwrap())
+    });
     // a ring of radius 50 mm whose tube has radius m, within a ball of radius r about its tube's
     // centre: at (rho, t) of the tube's section the ball leaves |sin(phi / 2)| <= w
     let lens = |m: f64, r: f64| {
@@ -3149,16 +3305,44 @@ fn a_closed_hollow_with_a_short_sphere_or_torus_patch_builds() {
             rho * 2.0 * PI / f64::from(n) * ring.sum::<f64>()
         })
     };
-    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -1.0)).unwrap();
-    let ring = Region2 { outer: Loop2::circle(Vec2::new(50.0, 0.0), 0.5), holes: vec![] };
-    for wall in [0.02, 0.03, 0.04, 0.05] {
-        let t = revolve(&xz, std::slice::from_ref(&ring), Vec2::ZERO, Vec2::new(0.0, -1.0), 2.0 * PI).unwrap().pop().unwrap();
-        let b = boolean(&t, &sphere(Vec3::new(50.0, 0.0, 0.0), 0.6).unwrap(), BoolOp::Intersect).unwrap().unwrap();
-        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("ring, wall {wall}: {e}"));
-        let want = lens(0.5, 0.6) - lens(0.5 - wall, 0.6 - wall);
-        let v = measure(&s).unwrap().volume;
-        assert!(rel(v, want) < 1e-10, "ring, wall {wall}: {v} vs {want}");
-    }
+    let ring_walls = [0.02_f64, 0.03, 0.04, 0.05];
+    let total_jobs = ball_cases.len() + ring_walls.len();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total_jobs).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total_jobs {
+                                break;
+                            }
+                            if idx < ball_cases.len() {
+                                let (r, wall) = ball_cases[idx];
+                                let bi = unique_rs.iter().position(|&u| u == r).unwrap();
+                                let s = shell(&ball_bodies[bi], &[], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+                                let want = block(30.0, 20.0, 12.5, r) - block(30.0 - wall, 20.0 - wall, 12.5 - wall, r - wall);
+                                let v = measure(&s).unwrap().volume;
+                                assert!(rel(v, want) < 1e-12, "ball {r}, wall {wall}: {v} vs {want}");
+                            } else {
+                                let wall = ring_walls[idx - ball_cases.len()];
+                                let s = shell(&ring_body, &[], wall).unwrap_or_else(|e| panic!("ring, wall {wall}: {e}"));
+                                let want = lens(0.5, 0.6) - lens(0.5 - wall, 0.6 - wall);
+                                let v = measure(&s).unwrap().volume;
+                                assert!(rel(v, want) < 1e-10, "ring, wall {wall}: {v} vs {want}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -3367,17 +3551,40 @@ fn fillet_drafted_plane_meets_drafted_cylinder() {
     let drafted = draft(&part, &[Vec3::new(35.14, 1.92, 35.57), Vec3::new(26.02, 0.04, 43.93)], &neutral, Vec3::Y, 1.5_f64.to_radians()).unwrap();
     let base_vol = measure(&drafted).unwrap().volume;
     let edge = [Vec3::new(26.45, 0.0, 42.43)];
+    let radii = [2.0, 5.0, 10.0, 19.05];
+    let (vols, fast_vol) = std::thread::scope(|scope| {
+        let drafted = &drafted;
+        let edge = &edge;
+        let h_fast = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || fillet(drafted, edge, 5.0)).unwrap();
+                measure(&fast).unwrap().volume
+            })
+            .unwrap();
+        let handles: Vec<_> = radii
+            .into_iter()
+            .map(|r| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let b = fillet(drafted, edge, r).unwrap_or_else(|e| panic!("R={r} failed: {e}"));
+                        assert!(b.validity().is_empty(), "R={r}: {:?}", b.validity());
+                        measure(&b).unwrap().volume
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let vols: Vec<f64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        (vols, h_fast.join().unwrap())
+    });
     let mut prev_vol = base_vol;
-    for r in [2.0, 5.0, 10.0, 19.05] {
-        let b = fillet(&drafted, &edge, r).unwrap_or_else(|e| panic!("R={r} failed: {e}"));
-        assert!(b.validity().is_empty(), "R={r}: {:?}", b.validity());
-        let v = measure(&b).unwrap().volume;
-        assert!(v > prev_vol, "concave fillet R={r} must add volume: {v} <= {prev_vol}");
-        prev_vol = v;
+    for (r, v) in radii.into_iter().zip(&vols) {
+        assert!(*v > prev_vol, "concave fillet R={r} must add volume: {v} <= {prev_vol}");
+        prev_vol = *v;
     }
-    let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || fillet(&drafted, &edge, 5.0)).unwrap();
-    let certified = fillet(&drafted, &edge, 5.0).unwrap();
-    assert!((measure(&fast).unwrap().volume - measure(&certified).unwrap().volume).abs() < 1e-6);
+    // Reuse the certified R=5.0 volume already computed above instead of running the identical fillet twice.
+    assert!((fast_vol - vols[1]).abs() < 1e-6);
 }
 
 /// Rounded edges elsewhere on the body don't stop a draft: only the faces round the drafted
@@ -3637,17 +3844,42 @@ fn fillet_rounded_rectangle_with_tiny_end_edges() {
     let centroid = radius * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
     let removed = area * (2.0 * (w + h - 4.0 * r) + 2.0 * PI * (r - centroid));
     let fine = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
-    let initial = fine(&body);
-    // Every rim edge, the tiny end alone (tangent chain), and the opposite selection order.
-    for selection in [picks.to_vec(), vec![picks[3]], picks.into_iter().rev().collect()] {
-        let blended = fillet(&body, &crate::tangent_chain(&body, &selection).unwrap(), radius).unwrap();
-        assert!(blended.validity().is_empty(), "{:?}", blended.validity());
-        assert_eq!(blended.crossed_face_loops().unwrap(), 0);
-        assert_eq!((blended.face_count(), blended.edge_count(), blended.vertex_count()), (18, 40, 24));
-        let actual = initial - fine(&blended);
+    // Every rim edge, the tiny end alone (tangent chain), the opposite selection order, and the
+    // oversized radius refusal, all concurrently with measuring `initial`.
+    let selections = [picks.to_vec(), vec![picks[3]], picks.into_iter().rev().collect()];
+    let (initial, vols) = std::thread::scope(|scope| {
+        let body = &body;
+        let h_init = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, move || fine(body)).unwrap();
+        let h_err = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                assert!(fillet(body, &picks, 9.0).is_err());
+            })
+            .unwrap();
+        let handles: Vec<_> = selections
+            .into_iter()
+            .map(|selection| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let blended = fillet(body, &crate::tangent_chain(body, &selection).unwrap(), radius).unwrap();
+                        assert!(blended.validity().is_empty(), "{:?}", blended.validity());
+                        assert_eq!(blended.crossed_face_loops().unwrap(), 0);
+                        assert_eq!((blended.face_count(), blended.edge_count(), blended.vertex_count()), (18, 40, 24));
+                        fine(&blended)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let initial = h_init.join().unwrap();
+        h_err.join().unwrap();
+        let vols: Vec<f64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        (initial, vols)
+    });
+    for v in vols {
+        let actual = initial - v;
         assert!(rel(actual, removed) < 1e-3, "{actual} vs {removed}");
     }
-    assert!(fillet(&body, &picks, 9.0).is_err());
 }
 
 #[test]
@@ -3789,32 +4021,59 @@ fn fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole() {
             })
             .sum::<f64>()
     };
-    for (mask, arc, tab) in [(0b0000011_u32, true, false), (0b1111100, false, true), (0b1111111, true, true)] {
+    let volume_checks = [(0b0000011_u32, true, false), (0b1111100, false, true), (0b1111111, true, true)];
+    let wants: [(u32, bool, bool, f64); 3] = volume_checks.map(|(mask, arc, tab)| {
         let want = removed(arc, tab, 8192);
         assert!((want - removed(arc, tab, 4096)).abs() < 1e-7 * want, "the reference quadrature must converge");
-        let picks: Vec<_> = edges.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
-        let blended = fillet(&inner, &picks, r).unwrap_or_else(|e| panic!("{picks:?}: {e}"));
-        assert!(blended.validity().is_empty(), "{picks:?}: {:?}", blended.validity());
-        // Exact volumes (SMLib's, to 1e-8); the blend's surfaces are SMLib's fits.
-        let got = holed - measure(&blended).unwrap().volume;
-        assert!(rel(got, want) < 1e-5, "arc {arc}, tab {tab}: removed {got}, expected {want}");
-    }
-    // All 127 nonempty subsets: the whole rim, each individual edge, and every
-    // contiguous or disjoint partial selection of the issue's seven picks.
-    for mask in 1_u32..(1 << edges.len()) {
-        let picks: Vec<_> = edges.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
-        let blended = fillet(&inner, &picks, 0.5).unwrap_or_else(|e| panic!("{picks:?}: {e}"));
-        assert!(blended.validity().is_empty(), "{:?}", blended.validity());
-        let mesh = blended.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
-        for p in &mesh.positions {
-            let inside = p.x.det_hypot(p.y) <= 25.001
-                || (p.x.abs() <= 4.001 && p.y >= y - 0.001 && p.y <= corner_y)
-                || (p.x.abs() <= 2.001 && p.y >= corner_y && p.y <= corner_y + 2.001)
-                || (p.x - 2.0).det_hypot(p.y - corner_y) <= 2.001
-                || (p.x + 2.0).det_hypot(p.y - corner_y) <= 2.001;
-            assert!(inside && p.z >= -0.001 && p.z <= 2.001, "outside the plate: {p:?}");
+        (mask, arc, tab, want)
+    });
+    // All 127 nonempty subsets: the whole rim, each individual edge, and every contiguous or
+    // disjoint partial selection of the issue's seven picks (checking the three exact-volume
+    // masks in the same pass without refilleting them).
+    let total = (1_u32 << edges.len()) - 1;
+    let next = std::sync::atomic::AtomicU32::new(1);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(total as usize);
+    std::thread::scope(|scope| {
+        let inner = &inner;
+        let edges = &edges;
+        let wants = &wants;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let mask = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if mask > total {
+                                break;
+                            }
+                            let picks: Vec<_> = edges.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, p)| *p).collect();
+                            let blended = fillet(inner, &picks, r).unwrap_or_else(|e| panic!("{picks:?}: {e}"));
+                            assert!(blended.validity().is_empty(), "{picks:?}: {:?}", blended.validity());
+                            if let Some(&(_, arc, tab, want)) = wants.iter().find(|&&(m, _, _, _)| m == mask) {
+                                // Exact volumes (SMLib's, to 1e-8); the blend's surfaces are SMLib's fits.
+                                let got = holed - measure(&blended).unwrap().volume;
+                                assert!(rel(got, want) < 1e-5, "arc {arc}, tab {tab}: removed {got}, expected {want}");
+                            }
+                            let mesh = blended.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+                            for p in &mesh.positions {
+                                let inside = p.x.det_hypot(p.y) <= 25.001
+                                    || (p.x.abs() <= 4.001 && p.y >= y - 0.001 && p.y <= corner_y)
+                                    || (p.x.abs() <= 2.001 && p.y >= corner_y && p.y <= corner_y + 2.001)
+                                    || (p.x - 2.0).det_hypot(p.y - corner_y) <= 2.001
+                                    || (p.x + 2.0).det_hypot(p.y - corner_y) <= 2.001;
+                                assert!(inside && p.z >= -0.001 && p.z <= 2.001, "outside the plate: {p:?}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 fn partial_mixed_run_prism() -> Body {
@@ -3880,29 +4139,68 @@ fn d_fillet_removed_reference(r: f64, steps: u32) -> f64 {
 fn fillet_mixed_arc_and_line_removed_volume_converges() {
     let body = mixed_arc_and_line_prism();
     let tolerances = [1e-4, 2.5e-5];
-    let source_volumes = tolerances.map(|tol| body.mesh(&crate::MeshTolerance::chord(tol)).unwrap().measure().volume);
     let source = measure(&body).unwrap();
-    for r in [0.5, 0.25] {
-        let want = d_fillet_removed_reference(r, 8192);
-        assert!((want - d_fillet_removed_reference(r, 4096)).abs() < 1e-7, "reference quadrature must converge");
-        if r == 0.5 {
-            assert!((want - 2.715578447526581).abs() < 1e-7, "{want}");
+    let (source_volumes, results): (Vec<f64>, Vec<(f64, Body, f64, f64)>) = std::thread::scope(|scope| {
+        let body = &body;
+        let h_src: Vec<_> = tolerances
+            .into_iter()
+            .map(|tol| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || body.mesh(&crate::MeshTolerance::chord(tol)).unwrap().measure().volume)
+                    .unwrap()
+            })
+            .collect();
+        let h_fil: Vec<_> = [0.5_f64, 0.25]
+            .into_iter()
+            .map(|r| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let want = d_fillet_removed_reference(r, 8192);
+                        assert!((want - d_fillet_removed_reference(r, 4096)).abs() < 1e-7, "reference quadrature must converge");
+                        if r == 0.5 {
+                            assert!((want - 2.715578447526581).abs() < 1e-7, "{want}");
+                        }
+                        let blended = fillet(body, &[Vec3::new(0.0, 10.0, 15.0), Vec3::new(5.0, 0.0, 15.0)], r).unwrap();
+                        // The removal from the exact volumes (SMLib's, to 1e-8): the reference to a hundred
+                        // thousandth (the blend's surfaces are SMLib's fits; the rig's
+                        // fillets/485-fillet-d-prism-top-outline-arc-and-flat grades the same round).
+                        let done = measure(&blended).unwrap();
+                        let exact = source.volume - done.volume;
+                        assert!(rel(exact, want) < 1e-5, "r={r}: removed {exact}, expected {want}");
+                        (r, blended, exact, done.area)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let sv = h_src.into_iter().map(|h| h.join().unwrap()).collect();
+        let res = h_fil.into_iter().map(|h| h.join().unwrap()).collect();
+        (sv, res)
+    });
+    // From meshes, the removal converges on it: each mesh lies within its chord of its
+    // faces, so the two differ from the exact removal by at most their areas times it.
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(results.len() * tolerances.len());
+        for (r, blended, exact, done_area) in &results {
+            for (&tol, &source_mesh) in tolerances.iter().zip(&source_volumes) {
+                let (r, exact, done_area) = (*r, *exact, *done_area);
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let removed = source_mesh - blended.mesh(&crate::MeshTolerance::chord(tol)).unwrap().measure().volume;
+                            let bound = (source.area + done_area) * tol;
+                            assert!((removed - exact).abs() <= bound, "r={r}, tol={tol}: mesh removal {removed}, exact {exact} (within {bound})");
+                        })
+                        .unwrap(),
+                );
+            }
         }
-        let blended = fillet(&body, &[Vec3::new(0.0, 10.0, 15.0), Vec3::new(5.0, 0.0, 15.0)], r).unwrap();
-        // The removal from the exact volumes (SMLib's, to 1e-8): the reference to a hundred
-        // thousandth (the blend's surfaces are SMLib's fits; the rig's
-        // fillets/485-fillet-d-prism-top-outline-arc-and-flat grades the same round).
-        let done = measure(&blended).unwrap();
-        let exact = source.volume - done.volume;
-        assert!(rel(exact, want) < 1e-5, "r={r}: removed {exact}, expected {want}");
-        // From meshes, the removal converges on it: each mesh lies within its chord of its
-        // faces, so the two differ from the exact removal by at most their areas times it.
-        for (tol, source_mesh) in tolerances.into_iter().zip(source_volumes) {
-            let removed = source_mesh - blended.mesh(&crate::MeshTolerance::chord(tol)).unwrap().measure().volume;
-            let bound = (source.area + done.area) * tol;
-            assert!((removed - exact).abs() <= bound, "r={r}, tol={tol}: mesh removal {removed}, exact {exact} (within {bound})");
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 #[test]
@@ -3954,25 +4252,39 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     // surfaces: about 62.8 mm^2 of them in the sector (helicoids 2 x 20 x pi/3, walls (9 + 11) x 1
     // x pi/3) move the volume by at most 3.1e-3 mm^3, 5e-5 of 20 pi
     assert!(rel(measure(&cut1).unwrap().volume, 20.0 * PI) < 5e-5);
-    for wall in [0.5, -0.5] {
-        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
-        let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
-        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
-        match boolean(&cut1, &ramp, BoolOp::Cut) {
-            Err(e) => {
-                let reason = e.to_string();
-                assert!(
-                    reason.contains("screw-swept wall") || reason.contains("the intersection loop is left open across the cut"),
-                    "wall {wall}: {e}"
-                );
-            }
-            Ok(r) => {
-                let v = r.map(|b| measure(&b).unwrap().volume);
-                // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
-                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 1e-4), "wall {wall}: {v:?}");
-            }
+    std::thread::scope(|scope| {
+        let cut1 = &cut1;
+        let handles: Vec<_> = [0.5_f64, -0.5_f64]
+            .into_iter()
+            .map(|wall| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift), x: turned(Vec3::X), y: turned(Vec3::Y) };
+                        let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
+                        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+                        match boolean(cut1, &ramp, BoolOp::Cut) {
+                            Err(e) => {
+                                let reason = e.to_string();
+                                assert!(
+                                    reason.contains("screw-swept wall") || reason.contains("the intersection loop is left open across the cut"),
+                                    "wall {wall}: {e}"
+                                );
+                            }
+                            Ok(r) => {
+                                let v = r.map(|b| measure(&b).unwrap().volume);
+                                // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
+                                assert!(v.is_some_and(|v| rel(v, 479.0 * PI / 24.0) < 1e-4), "wall {wall}: {v:?}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// Issue #38044: the disc of #23570 along the top wall of a groove a hair narrower than it, 2e-6
@@ -4138,43 +4450,58 @@ fn a_disc_as_wide_as_a_screwed_groove_never_leaves_the_sector_whole() {
     // the sector's first angle and its angle (degrees), radii and half height; the groove's middle radius, half width
     // and half height; the lead; where the ramp starts (degrees) and its turns; the disc's height
     // on the groove, and how far past the walls it sits
-    for (from, angle, inner, outer, half, middle, width, high, lead, start, turns, wall, past) in [
+    let cases = [
         (-30.0, 60.0, 6.24, 10.56, 6.574262, 8.4, 1.16, 0.67, 3.162, 161.64, 1.102, 0.67, 0.0),
         (0.0, 60.0, 7.35, 12.35, 2.0, 9.85, 1.0, 0.514, 0.853, 220.0, 280.0 / 360.0, -0.514, 1e-6),
-    ] {
-        let case = format!("lead {lead}");
-        let a0 = f64::to_radians(start - 360.0);
-        let lift = lead * a0 / (2.0 * PI);
-        let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
-        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
-            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
-            holes: Vec::new(),
-        };
-        let angle = f64::to_radians(angle);
-        let from = f64::to_radians(from);
-        let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
-        let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), angle).unwrap().pop().unwrap();
-        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
-        let groove = sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
-        let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
-        let before = measure(&grooved).unwrap().volume;
-        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift - past), x: turned(Vec3::X), y: turned(Vec3::Y) };
-        let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width), holes: Vec::new() };
-        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
-        let taken = PI * width * width * lead * angle / (4.0 * PI);
-        match boolean(&grooved, &ramp, BoolOp::Cut) {
-            // the second groove is refused either way: by the screw wall's rule until #37196, and
-            // since then before it, because the traced crossing curves do not close
-            Err(e) => {
-                let why = e.to_string();
-                assert!(["screw-swept wall", "intersection loop is left open"].iter().any(|w| why.contains(w)), "{case}: {why}");
-            }
-            Ok(made) => {
-                let left = made.map_or(0.0, |b| measure(&b).unwrap().volume);
-                assert!((before - left - taken).abs() < 0.02 * taken, "{case}: {before} to {left}, {taken} to take");
-            }
+    ];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(from, angle, inner, outer, half, middle, width, high, lead, start, turns, wall, past)| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let case = format!("lead {lead}");
+                        let a0 = f64::to_radians(start - 360.0);
+                        let lift = lead * a0 / (2.0 * PI);
+                        let turned = |v: Vec3| Vec3::new(a0.det_cos() * v.x - a0.det_sin() * v.y, a0.det_sin() * v.x + a0.det_cos() * v.y, v.z);
+                        let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+                            outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+                            holes: Vec::new(),
+                        };
+                        let angle = f64::to_radians(angle);
+                        let from = f64::to_radians(from);
+                        let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(from.det_cos(), from.det_sin(), 0.0), y: Vec3::Z };
+                        let whole = revolve(&xz, &[rect(inner, outer, -half, half)], Vec2::ZERO, Vec2::new(0.0, 1.0), angle).unwrap().pop().unwrap();
+                        let section = Plane { origin: Vec3::new(0.0, 0.0, lift), x: turned(Vec3::X), y: Vec3::Z };
+                        let groove =
+                            sweep_helix(&section, &rect(middle - width, middle + width, -high, high), Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+                        let grooved = boolean(&whole, &groove, BoolOp::Cut).unwrap().unwrap();
+                        let before = measure(&grooved).unwrap().volume;
+                        let at = Plane { origin: Vec3::new(0.0, 0.0, wall + lift - past), x: turned(Vec3::X), y: turned(Vec3::Y) };
+                        let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width), holes: Vec::new() };
+                        let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
+                        let taken = PI * width * width * lead * angle / (4.0 * PI);
+                        match boolean(&grooved, &ramp, BoolOp::Cut) {
+                            // the second groove is refused either way: by the screw wall's rule until #37196, and
+                            // since then before it, because the traced crossing curves do not close
+                            Err(e) => {
+                                let why = e.to_string();
+                                assert!(["screw-swept wall", "intersection loop is left open"].iter().any(|w| why.contains(w)), "{case}: {why}");
+                            }
+                            Ok(made) => {
+                                let left = made.map_or(0.0, |b| measure(&b).unwrap().volume);
+                                assert!((before - left - taken).abs() < 0.02 * taken, "{case}: {before} to {left}, {taken} to take");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// Issue #37611: a round wire, sketched square to the axis, coiled 1e-7 to 4e-6 past touching a
@@ -4188,28 +4515,43 @@ fn a_round_coil_a_hair_past_touching_a_rod_or_a_bore_is_combined_with_it() {
     let xy = Plane { origin: Vec3::new(0.0, 0.0, 1.0), x: Vec3::X, y: Vec3::Y };
     // the operation; the ring's outer radius, bore and height; the wire's centre and radius, its
     // pitch and turns
-    for (op, outer, bore, height, centre, wire, pitch, turns) in [
+    let cases = [
         (BoolOp::Union, 8.489, 0.0, 14.772515540633739, [-0.4528829998893538, -6.776759662317002], 1.6971253730177434, 4.689132397299126, 2.0),
         (BoolOp::Cut, 10.973, 0.0, 7.196237321685958, [-10.500124078920473, -6.007583080072946], 1.1242584727348839, 2.9477203762161905, 1.0),
         (BoolOp::Cut, 5.444, 0.0, 9.670071132658626, [5.669761890128191, 3.866211815014913], 1.4184927988519964, 4.833085534954633, 1.0),
         (BoolOp::Cut, 14.589, 6.589, 11.079510349639206, [2.9728390703789416e-16, 4.855014641688931], 1.7339893583110688, 5.47466500782153, 1.025),
-    ] {
-        let case = format!("wire {wire}, ring {outer} with bore {bore}, {op:?}");
-        let mut ring = cylinder(Vec3::ZERO, Vec3::Z, outer, height).unwrap();
-        if bore > 0.0 {
-            let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, bore, height + 2.0).unwrap();
-            ring = boolean(&ring, &hole, BoolOp::Cut).unwrap().unwrap();
+    ];
+    std::thread::scope(|scope| {
+        let xy = &xy;
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(op, outer, bore, height, centre, wire, pitch, turns)| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let case = format!("wire {wire}, ring {outer} with bore {bore}, {op:?}");
+                        let mut ring = cylinder(Vec3::ZERO, Vec3::Z, outer, height).unwrap();
+                        if bore > 0.0 {
+                            let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, bore, height + 2.0).unwrap();
+                            ring = boolean(&ring, &hole, BoolOp::Cut).unwrap().unwrap();
+                        }
+                        let section = Region2 { outer: Loop2::circle(Vec2::new(centre[0], centre[1]), wire), holes: Vec::new() };
+                        let coil = sweep_helix(xy, &section, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+                        // square to the axis the section keeps its area: it holds that times its rise
+                        let held = measure(&coil).unwrap().volume;
+                        assert!(rel(held, PI * wire * wire * pitch * turns) < 1e-6, "{case}: the wire holds {held}");
+                        let made = boolean(&ring, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}")).unwrap();
+                        crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        let v = measure(&made).unwrap().volume;
+                        assert!(rel(v, PI * (outer * outer - bore * bore) * height) < 1e-7, "{case}: {v}");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        let section = Region2 { outer: Loop2::circle(Vec2::new(centre[0], centre[1]), wire), holes: Vec::new() };
-        let coil = sweep_helix(&xy, &section, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
-        // square to the axis the section keeps its area: it holds that times its rise
-        let held = measure(&coil).unwrap().volume;
-        assert!(rel(held, PI * wire * wire * pitch * turns) < 1e-6, "{case}: the wire holds {held}");
-        let made = boolean(&ring, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}")).unwrap();
-        crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{case}: {e}"));
-        let v = measure(&made).unwrap().volume;
-        assert!(rel(v, PI * (outer * outer - bore * bore) * height) < 1e-7, "{case}: {v}");
-    }
+    });
 }
 
 /// A coil of an elliptic wire inside a rod, 2e-5 past its wall, joins to the rod: the volume is
@@ -4597,13 +4939,47 @@ fn shell_open_at_the_top_of_a_box_rounded_off_by_a_ball() {
         (36.0, 1.0, 7040.771951),
         (36.0, 2.0, 13536.816912),
     ];
-    for (r, wall, want) in cases {
-        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
-        let b = boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap();
-        let s = shell(&b, &[Vec3::new(0.0, 0.0, 25.0)], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
-        let v = measure(&s).unwrap().volume;
-        assert!(rel(v, want) < 1e-9, "ball {r}, wall {wall}: {v} vs {want}");
-    }
+    let unique_rs = [35.75_f64, 35.9, 35.95, 36.0];
+    // Build the 4 unique ball-rounded boxes once in parallel (instead of 11 times).
+    let bodies: Vec<Body> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_rs
+            .into_iter()
+            .map(|r| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, move || {
+                        let b = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 25.0)).unwrap();
+                        boolean(&b, &sphere(Vec3::new(0.0, 0.0, 12.5), r).unwrap(), BoolOp::Intersect).unwrap().unwrap()
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(cases.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, wall, want)) = cases.get(idx) else { break };
+                            let bi = unique_rs.iter().position(|&u| u == r).unwrap();
+                            let s = shell(&bodies[bi], &[Vec3::new(0.0, 0.0, 25.0)], wall).unwrap_or_else(|e| panic!("ball {r}, wall {wall}: {e}"));
+                            let v = measure(&s).unwrap().volume;
+                            assert!(rel(v, want) < 1e-9, "ball {r}, wall {wall}: {v} vs {want}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -4766,33 +5142,63 @@ fn partial_revolve_on_the_axis() {
 #[test]
 fn revolve_puts_a_corner_next_to_the_axis_on_it() {
     let off = 1.19e-5;
-    let profile = Region2 {
-        outer: Loop2::polygon(&[Vec2::new(0.0, -9.0), Vec2::new(2.1, -9.0), Vec2::new(4.25, -6.85), Vec2::new(4.25, 6.5), Vec2::new(off, 6.5)]),
-        holes: vec![],
-    };
-    let body = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
-    assert!(body.validity().is_empty(), "{:?}", body.validity());
-    // The top and bottom discs, the cylinder and the cone: no face from the edge beside the axis.
-    assert_eq!(measure(&body).unwrap().merged.faces, 4);
-    let text = step_export(&[&body], "peg").unwrap();
-    let back = step_import(&text).unwrap().bodies.remove(0).body;
-    assert!(back.validity().is_empty(), "{:?}", back.validity());
-    assert_eq!(measure(&back).unwrap().merged.faces, 4);
-    // A corner as near on the far side of the axis doesn't count as crossing it: the rectangle
-    // turns into a cylinder, two discs and its side.
-    let across =
-        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 5.0), Vec2::new(-off, 5.0)]), holes: vec![] };
-    let cylinder = revolve(&Plane::XZ, &[across], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
-    assert!(rel(measure(&cylinder).unwrap().volume, PI * 25.0 * 5.0) < 5e-4);
-    assert_eq!(measure(&cylinder).unwrap().merged.faces, 3);
-    // A partial turn goes toward the sketch normal's side from where the profile is once its
-    // corners are on the axis, not from the centroid it had before (here on the other side).
-    let sliver = Region2 { outer: Loop2::polygon(&[Vec2::new(-9e-5, 0.0), Vec2::new(1.1e-4, 1.0), Vec2::new(-9e-5, 2.0)]), holes: vec![] };
-    let on_axis = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.1e-4, 1.0), Vec2::new(0.0, 2.0)]), holes: vec![] };
-    // Too thin for mass properties: the boxes come from the vertices and edges.
-    let quarter = |r: Region2| revolve(&Plane::XY, &[r], Vec2::ZERO, Vec2::Y, PI / 2.0).unwrap().pop().unwrap().outline_bounds();
-    let (a, b) = (quarter(sliver), quarter(on_axis));
-    assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
+    std::thread::scope(|scope| {
+        let h_peg = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                let profile = Region2 {
+                    outer: Loop2::polygon(&[
+                        Vec2::new(0.0, -9.0),
+                        Vec2::new(2.1, -9.0),
+                        Vec2::new(4.25, -6.85),
+                        Vec2::new(4.25, 6.5),
+                        Vec2::new(off, 6.5),
+                    ]),
+                    holes: vec![],
+                };
+                let body = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+                assert!(body.validity().is_empty(), "{:?}", body.validity());
+                // The top and bottom discs, the cylinder and the cone: no face from the edge beside the axis.
+                assert_eq!(measure(&body).unwrap().merged.faces, 4);
+                let text = step_export(&[&body], "peg").unwrap();
+                let back = step_import(&text).unwrap().bodies.remove(0).body;
+                assert!(back.validity().is_empty(), "{:?}", back.validity());
+                assert_eq!(measure(&back).unwrap().merged.faces, 4);
+            })
+            .unwrap();
+        let h_cyl = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                // A corner as near on the far side of the axis doesn't count as crossing it: the rectangle
+                // turns into a cylinder, two discs and its side.
+                let across = Region2 {
+                    outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(5.0, 0.0), Vec2::new(5.0, 5.0), Vec2::new(-off, 5.0)]),
+                    holes: vec![],
+                };
+                let cylinder = revolve(&Plane::XZ, &[across], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+                let m = measure(&cylinder).unwrap();
+                assert!(rel(m.volume, PI * 25.0 * 5.0) < 5e-4);
+                assert_eq!(m.merged.faces, 3);
+            })
+            .unwrap();
+        let quarter = |r: Region2| revolve(&Plane::XY, &[r], Vec2::ZERO, Vec2::Y, PI / 2.0).unwrap().pop().unwrap().outline_bounds();
+        let h_sliver = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                // A partial turn goes toward the sketch normal's side from where the profile is once its
+                // corners are on the axis, not from the centroid it had before (here on the other side).
+                let sliver =
+                    Region2 { outer: Loop2::polygon(&[Vec2::new(-9e-5, 0.0), Vec2::new(1.1e-4, 1.0), Vec2::new(-9e-5, 2.0)]), holes: vec![] };
+                quarter(sliver)
+            })
+            .unwrap();
+        let on_axis = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.1e-4, 1.0), Vec2::new(0.0, 2.0)]), holes: vec![] };
+        let b = quarter(on_axis);
+        let a = h_sliver.join().unwrap();
+        assert!(a.min.dist(b.min) < 1e-9 && a.max.dist(b.max) < 1e-9, "{a:?} vs {b:?}");
+        h_peg.join().unwrap();
+        h_cyl.join().unwrap();
+    });
 }
 
 /// #29324: `Body::edges_may_reach` never rules out a body with an edge within reach of a pick
@@ -5175,35 +5581,63 @@ fn half_volumes(body: &Body, plane: &Plane) -> [f64; 2] {
 fn a_plane_a_hair_inside_a_large_block_cuts_a_slab_off() {
     let d = Vec3::new(6e4, 4e4, 2.5e4);
     let whole = 6e13;
-    for at in [Vec3::ZERO, Vec3::new(1e5, -2e5, 5e4)] {
-        let block = box_solid(at, at + d).unwrap();
-        for (axis, area) in [(Vec3::X, 1e9), (Vec3::Z, 2.4e9)] {
+    let ats = [Vec3::ZERO, Vec3::new(1e5, -2e5, 5e4)];
+    let blocks: Vec<Body> = ats.iter().map(|&at| box_solid(at, at + d).unwrap()).collect();
+    let mut jobs = Vec::new();
+    for (at_idx, &at) in ats.iter().enumerate() {
+        for (axis, area) in [(Vec3::X, 1e9_f64), (Vec3::Z, 2.4e9_f64)] {
             let ends = [at, at + axis * axis.dot(d)];
             for (end, inward) in [(ends[0], axis), (ends[1], -axis)] {
-                for facing in [1.0, -1.0] {
-                    let cut = |depth: f64| {
-                        let plane = Plane::from_normal(end + inward * depth, inward * facing).unwrap();
-                        let [towards, away] = half_volumes(&block, &plane);
-                        if at == Vec3::ZERO {
-                            // the box sized from the body cuts the same slab
-                            let sized = half_space_body_sized(&block, &plane, true).unwrap().0.map_or(0.0, |half| half.volume_at(0.0).unwrap());
-                            assert!((sized - towards).abs() <= 1e-5 * towards, "{axis:?} {facing} {depth}: {sized}");
-                        }
-                        // the slab lies on the side the plane faces when it faces out of the block
-                        if facing < 0.0 { [towards, away] } else { [away, towards] }
-                    };
-                    for depth in [2e-5, 7.6e-5] {
-                        let [slab, rest] = cut(depth);
-                        assert!((slab / (area * depth) - 1.0).abs() < 1e-5, "{axis:?} {facing} {depth}: {slab}");
-                        assert!((rest + slab - whole).abs() < 1e-9 * whole, "{axis:?} {facing} {depth}: {rest}");
-                    }
-                    for depth in [0.0, 5e-6, -2e-5] {
-                        assert_eq!(cut(depth), [0.0, whole], "{axis:?} {facing} {depth}");
+                for facing in [1.0_f64, -1.0_f64] {
+                    for (depth, is_slab) in [(2e-5, true), (7.6e-5, true), (0.0, false), (5e-6, false), (-2e-5, false)] {
+                        jobs.push((at_idx, at, axis, area, end, inward, facing, depth, is_slab));
                     }
                 }
             }
         }
     }
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let blocks = &blocks;
+                let jobs = &jobs;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (at_idx, at, axis, area, end, inward, facing, depth, is_slab) = jobs[idx];
+                            let block = &blocks[at_idx];
+                            let plane = Plane::from_normal(end + inward * depth, inward * facing).unwrap();
+                            let [towards, away] = half_volumes(block, &plane);
+                            if at == Vec3::ZERO {
+                                // the box sized from the body cuts the same slab
+                                let sized = half_space_body_sized(block, &plane, true).unwrap().0.map_or(0.0, |half| half.volume_at(0.0).unwrap());
+                                assert!((sized - towards).abs() <= 1e-5 * towards, "{axis:?} {facing} {depth}: {sized}");
+                            }
+                            // the slab lies on the side the plane faces when it faces out of the block
+                            let [slab, rest] = if facing < 0.0 { [towards, away] } else { [away, towards] };
+                            if is_slab {
+                                assert!((slab / (area * depth) - 1.0).abs() < 1e-5, "{axis:?} {facing} {depth}: {slab}");
+                                assert!((rest + slab - whole).abs() < 1e-9 * whole, "{axis:?} {facing} {depth}: {rest}");
+                            } else {
+                                assert_eq!([slab, rest], [0.0, whole], "{axis:?} {facing} {depth}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A split of a 60 m block 2e-5 inside its top, stopped at the kernel's checks: at a spread of them, and at every one
@@ -5213,8 +5647,9 @@ fn a_plane_a_hair_inside_a_large_block_cuts_a_slab_off() {
 fn a_thin_slab_split_stopped_anywhere_says_so() {
     let d = Vec3::new(6e4, 4e4, 2.5e4);
     let plane = Plane::from_normal(Vec3::new(0.0, 0.0, d.z - 2e-5), Vec3::Z).unwrap();
+    let block = box_solid(Vec3::ZERO, d).unwrap();
+    let _ = block.smlib();
     let split = |polls: u64| {
-        let block = box_solid(Vec3::ZERO, d).unwrap();
         let (half, spent) = crate::within_polls(polls, || half_space_part(&block, &plane, true));
         match half {
             Ok(half) => {
@@ -5235,9 +5670,34 @@ fn a_thin_slab_split_stopped_anywhere_says_so() {
         if split(middle) { stopped = middle } else { done = middle }
     }
     assert!(done > 100, "{done}");
-    for polls in (1..done).step_by((done / 20).max(1) as usize).chain(done - 100..done) {
-        assert!(split(polls), "done within {polls} checks, and not within {stopped}");
-    }
+    let poll_list: Vec<u64> = (1..done).step_by((done / 20).max(1) as usize).chain(done - 100..done).collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(poll_list.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let poll_list = &poll_list;
+                let next = &next;
+                let split = &split;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= poll_list.len() {
+                                break;
+                            }
+                            let polls = poll_list[idx];
+                            assert!(split(polls), "done within {polls} checks, and not within {stopped}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A plane that leans by a billionth of a radian, as a computed one can, runs out through the top of a 60 m block: it
@@ -5343,18 +5803,56 @@ fn shell_of_a_disc_rounded_smaller_than_the_wall() {
     // in from the rim, swept round the axis (Pappus).
     let corner = r * r * (1.0 - PI / 4.0) * 2.0 * PI * (rd - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI)));
     let (top, bottom) = ([Vec3::ZERO], [Vec3::new(0.0, 0.0, -h)]);
-    for (edge_z, open) in [(-h, &top), (-h, &bottom), (0.0, &bottom)] {
-        let rounded = fillet(&disc, &[Vec3::new(0.0, rd, edge_z), Vec3::new(0.0, -rd, edge_z)], r).unwrap();
-        let v0 = PI * rd * rd * h - corner;
-        for t in [1.6, 2.0] {
-            let s = shell(&rounded, open, t).unwrap_or_else(|e| panic!("round at z {edge_z}, t {t}: {e}"));
-            assert!(s.validity().is_empty(), "round at z {edge_z}, t {t}: {:?}", s.validity());
-            // The cavity: a plain cylinder the thickness in from the side and the closed end.
-            let want = v0 - PI * (rd - t).det_powi(2) * (h - t);
-            let v = measure(&s).unwrap().volume;
-            assert!(rel(v, want) < 1e-3, "round at z {edge_z}, t {t}: {v} vs {want}");
+    let v0 = PI * rd * rd * h - corner;
+    // Build each distinct rounded disc once (previously `-h` was filleted twice) in parallel.
+    let (rounded_bot, rounded_top) = std::thread::scope(|scope| {
+        let disc = &disc;
+        let h_bot = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, move || fillet(disc, &[Vec3::new(0.0, rd, -h), Vec3::new(0.0, -rd, -h)], r).unwrap())
+            .unwrap();
+        let rounded_top = fillet(disc, &[Vec3::new(0.0, rd, 0.0), Vec3::new(0.0, -rd, 0.0)], r).unwrap();
+        (h_bot.join().unwrap(), rounded_top)
+    });
+    let jobs = [
+        (-h, &rounded_bot, &top, 1.6_f64),
+        (-h, &rounded_bot, &top, 2.0_f64),
+        (-h, &rounded_bot, &bottom, 1.6_f64),
+        (-h, &rounded_bot, &bottom, 2.0_f64),
+        (0.0, &rounded_top, &bottom, 1.6_f64),
+        (0.0, &rounded_top, &bottom, 2.0_f64),
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let jobs = &jobs;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (edge_z, rounded, open, t) = jobs[idx];
+                            let s = shell(rounded, open, t).unwrap_or_else(|e| panic!("round at z {edge_z}, t {t}: {e}"));
+                            assert!(s.validity().is_empty(), "round at z {edge_z}, t {t}: {:?}", s.validity());
+                            // The cavity: a plain cylinder the thickness in from the side and the closed end.
+                            let want = v0 - PI * (rd - t).det_powi(2) * (h - t);
+                            let v = measure(&s).unwrap().volume;
+                            assert!(rel(v, want) < 1e-3, "round at z {edge_z}, t {t}: {v} vs {want}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// The cache-budget estimate counts faces and edge uses on the record, 2048 bytes a face and
@@ -6194,11 +6692,25 @@ fn sections_whose_match_is_past_the_segment_bound_are_re_split() {
     let n = 12_000;
     let secs = [(Plane::XY, rectangle_split_along(false, n)), (Plane::XY.offset(10.0), rectangle_split_along(true, n))];
     let given: Vec<_> = secs.iter().map(|(p, l)| solidcore_ops::sweep::LoftSection { plane: *p, segs: l.segs.clone() }).collect();
-    assert!(solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().is_none(), "the match is past the bound");
-    for l in matched_sections(&secs) {
-        assert_eq!(l.segs.len(), n, "re-split to the most segments a section has");
-    }
-    assert!(loft(&secs).is_err(), "24 000 curves are past the wrapper's bound, as on main");
+    std::thread::scope(|scope| {
+        let h_match = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                assert!(solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().is_none(), "the match is past the bound");
+            })
+            .unwrap();
+        let h_resplit = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                for l in matched_sections(&secs) {
+                    assert_eq!(l.segs.len(), n, "re-split to the most segments a section has");
+                }
+            })
+            .unwrap();
+        assert!(loft(&secs).is_err(), "24 000 curves are past the wrapper's bound, as on main");
+        h_match.join().unwrap();
+        h_resplit.join().unwrap();
+    });
 }
 
 /// A 40 x 0.001 strip whose bottom side is cut at `cuts` of the points 40 k / 8200 (k = 1 to
@@ -6224,10 +6736,18 @@ fn loft_through_sections_whose_match_is_past_the_skins_bound_builds() {
     let right: Vec<usize> = left.iter().map(|k| k + 30).collect();
     let secs = [(Plane::XY, strip_cut_at(&left)), (Plane::XY.offset(10.0), strip_cut_at(&right))];
     let given: Vec<_> = secs.iter().map(|(p, l)| solidcore_ops::sweep::LoftSection { plane: *p, segs: l.segs.clone() }).collect();
-    let matched: Vec<usize> = solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().unwrap().iter().map(|m| m.segs.len()).collect();
+    let (matched, m) = std::thread::scope(|scope| {
+        let h_match = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                solidcore_ops::sweep::match_loft_sections(&given, 20_000).unwrap().unwrap().iter().map(|m| m.segs.len()).collect::<Vec<usize>>()
+            })
+            .unwrap();
+        let m = measure(&loft(&secs).unwrap()).unwrap();
+        (h_match.join().unwrap(), m)
+    });
     assert_eq!(matched, vec![8203, 8203], "the 200 lone vertices cut the other section");
     assert!(matched.iter().sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES);
-    let m = measure(&loft(&secs).unwrap()).unwrap();
     assert!(rel(m.volume, 40.0 * 0.001 * 10.0) < 1e-9, "{}", m.volume);
     assert!(m.bbox.min.dist(Vec3::ZERO) < 1e-9 && m.bbox.max.dist(Vec3::new(40.0, 0.001, 10.0)) < 1e-9, "{:?}", m.bbox);
 }
@@ -6259,19 +6779,58 @@ fn long_plate_with_small_holes(r: f64, tilt: f64) -> (Body, Vec<Vec3>) {
 /// negative or not at all.
 #[test]
 fn a_box_cut_round_a_small_hole_of_a_long_plate_keeps_the_hole() {
-    for (r, tilt) in [(1.8, 0.27), (1.8, 0.7)] {
-        let (p, centres) = long_plate_with_small_holes(r, tilt);
-        for q in centres {
-            let g = Vec3::new(8.0, 8.0, 8.0);
-            let cut = box_solid(q - g, q + g).unwrap();
-            let piece = boolean(&p, &cut, BoolOp::Intersect).unwrap().unwrap();
-            let walls = (0..piece.face_count()).filter(|&i| matches!(face_surface(&piece, i), Some(FaceSurface::Cylinder { .. }))).count();
-            // Both faces of the plate in the box keep the hole: an outer loop and the rim.
-            let holed = piece.record().faces.iter().filter(|f| f.loops.len() == 2).count();
-            assert!(walls >= 1 && holed == 2, "r {r}, tilt {tilt}, hole at {q:?}: {walls} walls, {holed} faces with a hole");
-            assert!(measure(&piece).unwrap().volume > 0.0, "r {r}, tilt {tilt}, hole at {q:?}");
+    let plates: Vec<(f64, f64, Body, Vec<Vec3>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [(1.8_f64, 0.27_f64), (1.8_f64, 0.7_f64)]
+            .into_iter()
+            .map(|(r, tilt)| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let (p, centres) = long_plate_with_small_holes(r, tilt);
+                        (r, tilt, p, centres)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let jobs: Vec<(usize, Vec3)> = plates.iter().enumerate().flat_map(|(pi, (_, _, _, centres))| centres.iter().map(move |&q| (pi, q))).collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let plates = &plates;
+                let jobs = &jobs;
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (pi, q) = jobs[idx];
+                            let (r, tilt, p, _) = &plates[pi];
+                            let g = Vec3::new(8.0, 8.0, 8.0);
+                            let cut = box_solid(q - g, q + g).unwrap();
+                            let piece = boolean(p, &cut, BoolOp::Intersect).unwrap().unwrap();
+                            let walls =
+                                (0..piece.face_count()).filter(|&i| matches!(face_surface(&piece, i), Some(FaceSurface::Cylinder { .. }))).count();
+                            // Both faces of the plate in the box keep the hole: an outer loop and the rim.
+                            let holed = piece.record().faces.iter().filter(|f| f.loops.len() == 2).count();
+                            assert!(walls >= 1 && holed == 2, "r {r}, tilt {tilt}, hole at {q:?}: {walls} walls, {holed} faces with a hole");
+                            assert!(measure(&piece).unwrap().volume > 0.0, "r {r}, tilt {tilt}, hole at {q:?}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// A refusal is kept with its body for every later reader: which face it names doesn't depend on
@@ -6325,27 +6884,51 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
     let (big_r, r) = (5.0, 1.0);
     let x = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
     let square = 2.0 * PI * (big_r + x) * r * r * (1.0 - PI / 4.0);
-    for deg in [0.0_f64, 0.5, 1.0, 2.0, 3.0] {
-        let a = deg.to_radians();
-        let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
-        let boss = cylinder(Vec3::new(0.0, 0.0, 5.0), Vec3::new(a.det_sin(), 0.0, a.det_cos()), big_r, 15.0).unwrap();
-        let body = boolean(&block, &boss, BoolOp::Union).unwrap().unwrap();
-        let before = measure(&body).unwrap().volume;
-        // the root, where the wall meets the top, as a tangent chain from a point on it off the
-        // turn's plane (as the fillet command takes it)
-        let root = crate::blend::tangent_chain(&body, &[Vec3::new(5.0 * a.det_tan(), big_r, 10.0)]).unwrap();
-        let round = fillet(&body, &root, r).unwrap_or_else(|e| panic!("{deg} degrees: {e}"));
-        assert!(round.validity().is_empty(), "{deg} degrees: {:?}", round.validity());
-        let added = measure(&round).unwrap().volume - before;
-        // and meshed fine, the round's volume the same to the chord's accuracy
-        let fine = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
-        let added_fine = fine(&round) - fine(&body);
-        assert!(rel(added_fine, added) < 1e-3, "{deg} degrees: meshed {added_fine}, exact {added}");
-        // square: the closed form, to the volumes' accuracy (a difference of two of them);
-        // turned: to 1 % of the round's
-        let bound = if deg == 0.0 { 1e-9 * before } else { 1e-2 * square };
-        assert!((added - square).abs() <= bound, "{deg} degrees: adds {added}, square {square}");
-    }
+    let degs = [0.0_f64, 0.5, 1.0, 2.0, 3.0];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(degs.len());
+    std::thread::scope(|scope| {
+        let degs = &degs;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if i >= degs.len() {
+                                break;
+                            }
+                            let deg = degs[i];
+                            let a = deg.to_radians();
+                            let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+                            let boss = cylinder(Vec3::new(0.0, 0.0, 5.0), Vec3::new(a.det_sin(), 0.0, a.det_cos()), big_r, 15.0).unwrap();
+                            let body = boolean(&block, &boss, BoolOp::Union).unwrap().unwrap();
+                            let before = measure(&body).unwrap().volume;
+                            // the root, where the wall meets the top, as a tangent chain from a point on it off the
+                            // turn's plane (as the fillet command takes it)
+                            let root = crate::blend::tangent_chain(&body, &[Vec3::new(5.0 * a.det_tan(), big_r, 10.0)]).unwrap();
+                            let round = fillet(&body, &root, r).unwrap_or_else(|e| panic!("{deg} degrees: {e}"));
+                            assert!(round.validity().is_empty(), "{deg} degrees: {:?}", round.validity());
+                            let added = measure(&round).unwrap().volume - before;
+                            // and meshed fine, the round's volume the same to the chord's accuracy
+                            let fine = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
+                            let added_fine = fine(&round) - fine(&body);
+                            assert!(rel(added_fine, added) < 1e-3, "{deg} degrees: meshed {added_fine}, exact {added}");
+                            // square: the closed form, to the volumes' accuracy (a difference of two of them);
+                            // turned: to 1 % of the round's
+                            let bound = if deg == 0.0 { 1e-9 * before } else { 1e-2 * square };
+                            assert!((added - square).abs() <= bound, "{deg} degrees: adds {added}, square {square}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The record edge passing nearest `p` (its exact curve sampled along its interval).
@@ -6892,20 +7475,43 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
     // refusal keeps that geometric upper bound but names no usable fit.
-    for r in [8.0, 5.0] {
-        let start = std::time::Instant::now();
-        let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
-        let alone = start.elapsed();
-        let start = std::time::Instant::now();
-        let refused = fillet(&body, &chain, r);
-        eprintln!("foot round r {r}: estimate alone {alone:?}, with its one build {:?}", start.elapsed());
-        assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
-        let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
-        assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
-        assert_eq!(named_fit(&why), None, "{r}: {why}");
-        assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
-    }
-    assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
+    // All 5 fillet calls read `&body` and `&chain` independently; `with_estimated_sizes` is thread-local.
+    let jobs: [(f64, bool, bool); 5] = [(8.0, true, false), (8.0, false, false), (5.0, true, false), (5.0, false, false), (2.0, false, true)];
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, estimated_only, plain_check)) = jobs.get(idx) else { break };
+                            let start = std::time::Instant::now();
+                            if estimated_only {
+                                let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
+                                eprintln!("foot round r {r}: estimate alone {:?}", start.elapsed());
+                                assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
+                            } else if plain_check {
+                                assert!(matches!(fillet(&body, &chain, r), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
+                            } else {
+                                let refused = fillet(&body, &chain, r);
+                                eprintln!("foot round r {r}: with its one build {:?}", start.elapsed());
+                                let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
+                                assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
+                                assert_eq!(named_fit(&why), None, "{r}: {why}");
+                                assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.
@@ -7907,22 +8513,63 @@ fn offset_a_spline_revolved_past_a_quarter_turn() {
         p[i] = Vec2::new(*x, *y);
     }
     let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
-    for angle in [2.0 * PI / 3.0, PI, 2.0 * PI] {
-        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
-        let widest = measure(&sheet).unwrap().bbox.max.z;
-        // the profile's middle (t = 1/2, at x = 0, 5.125 from the axis) turned a quarter, on +Z:
-        // the face's normal there is +Z or -Z, the side every offset of it moves to
-        let side = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.125)).unwrap().unwrap().z;
-        assert!((side.abs() - 1.0).abs() < 1e-9, "turned {angle}: normal {side} at the widest point");
-        for d in [0.5, -0.5] {
-            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
-            let m = measure(&off).unwrap();
-            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
-            // the widest point moves along the face's normal by the distance
-            let moved = m.bbox.max.z - widest;
-            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+    let angles = [2.0 * PI / 3.0, PI, 2.0 * PI];
+    let sheets: Vec<(f64, Body, f64, f64)> = std::thread::scope(|scope| {
+        let chain = &chain;
+        let handles: Vec<_> = angles
+            .into_iter()
+            .map(|angle| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let sheet = revolve_sheet(&Plane::XY, chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+                        let widest = measure(&sheet).unwrap().bbox.max.z;
+                        // the profile's middle (t = 1/2, at x = 0, 5.125 from the axis) turned a quarter, on +Z:
+                        // the face's normal there is +Z or -Z, the side every offset of it moves to
+                        let side = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.125)).unwrap().unwrap().z;
+                        assert!((side.abs() - 1.0).abs() < 1e-9, "turned {angle}: normal {side} at the widest point");
+                        (angle, sheet, widest, side)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let jobs: Vec<(usize, f64)> = (0..sheets.len()).flat_map(|i| [(i, 0.5_f64), (i, -0.5_f64)]).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    std::thread::scope(|scope| {
+        let sheets = &sheets;
+        let jobs = &jobs;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (si, d) = jobs[idx];
+                            let (angle, ref sheet, widest, side) = sheets[si];
+                            let off =
+                                crate::surfaces::offset_faces(sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+                            let m = measure(&off).unwrap();
+                            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+                            // the widest point moves along the face's normal by the distance
+                            let moved = m.bbox.max.z - widest;
+                            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// #28776: a Bézier turned from a smooth pole on the axis (its first leg square to the axis, the
@@ -7938,38 +8585,83 @@ fn offset_a_spline_revolved_from_a_smooth_pole() {
         p[i] = Vec2::new(*x, *y);
     }
     let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
-    for angle in [PI / 2.0, PI, 2.0 * PI] {
-        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
-        let widest = measure(&sheet).unwrap().bbox.max.z;
-        // the profile's middle (t = 1/2, at x = 0, 5.0625 from the axis) turned a quarter, on
-        // +Z: its tangent there is (6.25, 0.125), so the face's normal is within 0.02 of +Z or
-        // -Z, its sign the side every offset of it moves to (at the widest point too, where the
-        // normal is radial)
-        let normal = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.0625)).unwrap().unwrap().z;
-        assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
-        let side = normal.signum();
-        for d in [0.5, -0.5] {
-            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
-            let m = measure(&off).unwrap();
-            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
-            // the pole stays on the axis, moved the distance along it: the normal there is the
-            // axis, out of the nose (-X) on the side the face's normal leaves it
-            assert!((m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4, "turned {angle}, offset {d}: starts at {}", m.bbox.min.x);
-            // and it is a point on the axis, not a rim about it at the same axial place: the
-            // boundary reaches the axis there (the meridians' ends), and every point of it
-            // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
-            // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
-            // much)
-            let radial = |q: &Vec3| q.y.det_hypot(q.z);
-            let nose: Vec<Vec3> = off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
-            assert!(nose.iter().any(|q| radial(q) < 1e-6), "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}");
-            let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
-            assert!(widest_nose < 5e-3, "turned {angle}, offset {d}: a rim of radius {widest_nose} at the nose");
-            // the widest point moves along the face's normal by the distance
-            let moved = m.bbox.max.z - widest;
-            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+    let angles = [PI / 2.0, PI, 2.0 * PI];
+    let sheets: Vec<(f64, Body, f64, f64)> = std::thread::scope(|scope| {
+        let chain = &chain;
+        let handles: Vec<_> = angles
+            .into_iter()
+            .map(|angle| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let sheet = revolve_sheet(&Plane::XY, chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+                        let widest = measure(&sheet).unwrap().bbox.max.z;
+                        // the profile's middle (t = 1/2, at x = 0, 5.0625 from the axis) turned a quarter, on
+                        // +Z: its tangent there is (6.25, 0.125), so the face's normal is within 0.02 of +Z or
+                        // -Z, its sign the side every offset of it moves to (at the widest point too, where the
+                        // normal is radial)
+                        let normal = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.0625)).unwrap().unwrap().z;
+                        assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
+                        let side = normal.signum();
+                        (angle, sheet, widest, side)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let jobs: Vec<(usize, f64)> = (0..sheets.len()).flat_map(|i| [(i, 0.5_f64), (i, -0.5_f64)]).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    std::thread::scope(|scope| {
+        let sheets = &sheets;
+        let jobs = &jobs;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (si, d) = jobs[idx];
+                            let (angle, ref sheet, widest, side) = sheets[si];
+                            let off =
+                                crate::surfaces::offset_faces(sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+                            let m = measure(&off).unwrap();
+                            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+                            // the pole stays on the axis, moved the distance along it: the normal there is the
+                            // axis, out of the nose (-X) on the side the face's normal leaves it
+                            assert!((m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4, "turned {angle}, offset {d}: starts at {}", m.bbox.min.x);
+                            // and it is a point on the axis, not a rim about it at the same axial place: the
+                            // boundary reaches the axis there (the meridians' ends), and every point of it
+                            // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
+                            // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
+                            // much)
+                            let radial = |q: &Vec3| q.y.det_hypot(q.z);
+                            let nose: Vec<Vec3> =
+                                off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
+                            assert!(
+                                nose.iter().any(|q| radial(q) < 1e-6),
+                                "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}"
+                            );
+                            let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
+                            assert!(widest_nose < 5e-3, "turned {angle}, offset {d}: a rim of radius {widest_nose} at the nose");
+                            // the widest point moves along the face's normal by the distance
+                            let moved = m.bbox.max.z - widest;
+                            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
@@ -8066,12 +8758,26 @@ fn shell_a_body_revolved_from_one_spline_from_the_axis_back_to_it() {
     let m = measure(&b).unwrap();
     assert_eq!(m.faces, 1);
     assert!(rel(m.volume, 114905.08514808142) < 1e-9, "{}", m.volume);
-    for (wall, want) in [(2.0, 28161.276840144725), (0.5, 7487.506530504761)] {
-        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
-        let ms = measure(&s).unwrap();
-        assert!(rel(ms.volume, want) < 1e-6, "wall {wall}: {} vs {want}", ms.volume);
-        assert_eq!((ms.faces, ms.shells), (2, 2), "wall {wall}");
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [(2.0, 28161.276840144725), (0.5, 7487.506530504761)]
+            .into_iter()
+            .map(|(wall, want)| {
+                let b = &b;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let s = shell(b, &[], wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+                        let ms = measure(&s).unwrap();
+                        assert!(rel(ms.volume, want) < 1e-6, "wall {wall}: {} vs {want}", ms.volume);
+                        assert_eq!((ms.faces, ms.shells), (2, 2), "wall {wall}");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #30822: rounding all 12 outer edges of a hollowed block with a closed cavity far from the
@@ -8512,116 +9218,161 @@ fn a_saved_moved_copy_whose_history_is_not_one_to_one_is_refused() {
 #[test]
 fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
     let lens_area = |r: f64, d: f64| -> f64 { 2.0 * r * r * cad_geom::det::acos(d / (2.0 * r)) - 0.5 * d * (4.0 * r * r - d * d).sqrt() };
-    let mut failed = Vec::new();
-    // Repro 1: linear
-    let (r, h, spacing) = (4.0, 10.0, 7.99998);
-    let want_lin = 120.0 * 40.0 * h - h * (5.0 * std::f64::consts::PI * r * r - 4.0 * lens_area(r, spacing));
-    for (label, c) in [("origin", Vec3::ZERO), ("10k", Vec3::new(10_000.0, -20_000.0, 5_000.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))]
-    {
-        let mut body = box_solid(c, c + Vec3::new(120.0, 40.0, h)).unwrap();
-        let mut ok = true;
-        for i in 0u32..5 {
-            let hole = cylinder(c + Vec3::new(44.00004 + f64::from(i) * spacing, 20.0, 0.0), Vec3::Z, r, h).unwrap();
-            match boolean(&body, &hole, BoolOp::Cut) {
-                Ok(Some(next)) => body = next,
-                Ok(None) => {
-                    failed.push(format!("lin {label} i={i}: empty"));
-                    ok = false;
-                    break;
-                }
-                Err(e) => {
-                    failed.push(format!("lin {label} i={i}: {e}"));
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            let m = crate::measure(&body).unwrap();
-            let rel = (m.volume - want_lin).abs() / want_lin;
-            if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
-                failed.push(format!("lin {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
-            }
-        }
-    }
-    // Repro 2: circular
+    let (r_lin, h_lin, spacing) = (4.0, 10.0, 7.99998);
+    let want_lin = 120.0 * 40.0 * h_lin - h_lin * (5.0 * std::f64::consts::PI * r_lin * r_lin - 4.0 * lens_area(r_lin, spacing));
     let (rc, hc, ring) = (0.05, 0.1, 0.09998);
     let want_circ = hc * (std::f64::consts::PI * 0.4 * 0.4 - 6.0 * std::f64::consts::PI * rc * rc + 6.0 * lens_area(rc, ring));
-    for (label, c) in [("origin", Vec3::ZERO), ("1k", Vec3::new(1_000.0, -2_000.0, 500.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
-        let mut body = cylinder(c, Vec3::Z, 0.4, hc).unwrap();
-        let mut ok = true;
-        for i in 0u32..6 {
-            let ang = f64::from(i) * std::f64::consts::PI / 3.0;
-            let hole = cylinder(c + Vec3::new(ring * cad_geom::det::cos(ang), ring * cad_geom::det::sin(ang), 0.0), Vec3::Z, rc, hc).unwrap();
-            match boolean(&body, &hole, BoolOp::Cut) {
-                Ok(Some(next)) => body = next,
-                Ok(None) => {
-                    failed.push(format!("circ {label} i={i}: empty"));
-                    ok = false;
-                    break;
-                }
-                Err(e) => {
-                    failed.push(format!("circ {label} i={i}: {e}"));
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            let m = crate::measure(&body).unwrap();
-            let rel = (m.volume - want_circ).abs() / want_circ;
-            if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
-                failed.push(format!("circ {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
-            }
-        }
+    enum Job {
+        Linear(&'static str, Vec3),
+        Circular(&'static str, Vec3),
+        Split(&'static str, Vec3, f64, f64, f64),
     }
-    // Repro 3 (PR #35423 review): Split Body of a cylinder by a parallel cylinder's open wall
-    // at 2.2e-5 and 3e-5 mm overlap must succeed with exact lens and remainder volumes; at
-    // 1.5e-5 mm it must give either those exact volumes or a refusal, never a wrong body.
+    let mut jobs = Vec::with_capacity(24);
+    for (label, c) in [("origin", Vec3::ZERO), ("10k", Vec3::new(10_000.0, -20_000.0, 5_000.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))]
+    {
+        jobs.push(Job::Linear(label, c));
+    }
+    for (label, c) in [("origin", Vec3::ZERO), ("1k", Vec3::new(1_000.0, -2_000.0, 500.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
+        jobs.push(Job::Circular(label, c));
+    }
     for (label, c) in [("origin", Vec3::ZERO), ("10k", Vec3::new(10_000.0, -20_000.0, 5_000.0))] {
         for (r, h) in [(4.0_f64, 10.0_f64), (0.05, 1.0), (50.0, 10.0)] {
-            let full_vol = std::f64::consts::PI * r * r * h;
             for overlap in [3.0e-5_f64, 2.2e-5, 1.5e-5] {
-                let d = 2.0 * r - overlap;
-                let lens_vol = h * lens_area(r, d);
-                let rest_vol = full_vol - lens_vol;
-                let a = cylinder(c, Vec3::Z, r, h).unwrap();
-                let b = cylinder(c + Vec3::new(d, 0.0, 0.0), Vec3::Z, r, h).unwrap();
-                let side = b.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
-                let res = crate::split_body(&a, &crate::SplitTool::Face { body: &b, face: side });
-                match res {
-                    Ok(parts) if parts.len() == 2 => {
-                        let mut vols: Vec<f64> = parts.iter().map(|p| crate::measure(p).unwrap().volume).collect();
-                        vols.sort_by(f64::total_cmp);
-                        let valid = parts.iter().all(|p| p.validity().is_empty());
-                        let rel_lens = (vols[0] - lens_vol).abs() / lens_vol;
-                        let rel_rest = (vols[1] - rest_vol).abs() / rest_vol;
-                        if !valid || !rel_lens.is_finite() || rel_lens > 1e-2 || !rel_rest.is_finite() || rel_rest > 1e-5 {
-                            failed.push(format!("split {label} r={r} ov={overlap:e}: valid={valid} vols={vols:?} want=[{lens_vol:e}, {rest_vol:e}]"));
-                        }
-                    }
-                    Ok(parts) => {
-                        if overlap >= 2.0e-5 {
-                            failed.push(format!("split {label} r={r} ov={overlap:e}: expected 2 parts, got {}", parts.len()));
-                        } else if parts.len() == 1 {
-                            let v = crate::measure(&parts[0]).unwrap().volume;
-                            let rel_full = (v - full_vol).abs() / full_vol;
-                            if !parts[0].validity().is_empty() || rel_full > 1e-5 {
-                                failed.push(format!("split {label} r={r} ov={overlap:e}: 1-part wrong body v={v:e}"));
-                            }
-                        } else {
-                            failed.push(format!("split {label} r={r} ov={overlap:e}: unexpected {} parts", parts.len()));
-                        }
-                    }
-                    Err(e) => {
-                        if overlap >= 2.0e-5 {
-                            failed.push(format!("split {label} r={r} ov={overlap:e}: refused: {e}"));
-                        }
-                    }
-                }
+                jobs.push(Job::Split(label, c, r, h, overlap));
             }
         }
     }
+    let failed = std::sync::Mutex::new(Vec::<String>::new());
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(idx) else { break };
+                            let err: Option<String> = match *job {
+                                Job::Linear(label, c) => {
+                                    let mut body = box_solid(c, c + Vec3::new(120.0, 40.0, h_lin)).unwrap();
+                                    let mut out = None;
+                                    for i in 0u32..5 {
+                                        let hole =
+                                            cylinder(c + Vec3::new(44.00004 + f64::from(i) * spacing, 20.0, 0.0), Vec3::Z, r_lin, h_lin).unwrap();
+                                        match boolean(&body, &hole, BoolOp::Cut) {
+                                            Ok(Some(next)) => body = next,
+                                            Ok(None) => {
+                                                out = Some(format!("lin {label} i={i}: empty"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                out = Some(format!("lin {label} i={i}: {e}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if out.is_none() {
+                                        let m = crate::measure(&body).unwrap();
+                                        let rel = (m.volume - want_lin).abs() / want_lin;
+                                        if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
+                                            out = Some(format!("lin {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
+                                        }
+                                    }
+                                    out
+                                }
+                                Job::Circular(label, c) => {
+                                    let mut body = cylinder(c, Vec3::Z, 0.4, hc).unwrap();
+                                    let mut out = None;
+                                    for i in 0u32..6 {
+                                        let ang = f64::from(i) * std::f64::consts::PI / 3.0;
+                                        let hole =
+                                            cylinder(c + Vec3::new(ring * cad_geom::det::cos(ang), ring * cad_geom::det::sin(ang), 0.0), Vec3::Z, rc, hc)
+                                                .unwrap();
+                                        match boolean(&body, &hole, BoolOp::Cut) {
+                                            Ok(Some(next)) => body = next,
+                                            Ok(None) => {
+                                                out = Some(format!("circ {label} i={i}: empty"));
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                out = Some(format!("circ {label} i={i}: {e}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if out.is_none() {
+                                        let m = crate::measure(&body).unwrap();
+                                        let rel = (m.volume - want_circ).abs() / want_circ;
+                                        if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
+                                            out = Some(format!("circ {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
+                                        }
+                                    }
+                                    out
+                                }
+                                Job::Split(label, c, r, h, overlap) => {
+                                    let full_vol = std::f64::consts::PI * r * r * h;
+                                    let d = 2.0 * r - overlap;
+                                    let lens_vol = h * lens_area(r, d);
+                                    let rest_vol = full_vol - lens_vol;
+                                    let a = cylinder(c, Vec3::Z, r, h).unwrap();
+                                    let b = cylinder(c + Vec3::new(d, 0.0, 0.0), Vec3::Z, r, h).unwrap();
+                                    let side = b.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
+                                    match crate::split_body(&a, &crate::SplitTool::Face { body: &b, face: side }) {
+                                        Ok(parts) if parts.len() == 2 => {
+                                            let mut vols: Vec<f64> = parts.iter().map(|p| crate::measure(p).unwrap().volume).collect();
+                                            vols.sort_by(f64::total_cmp);
+                                            let valid = parts.iter().all(|p| p.validity().is_empty());
+                                            let rel_lens = (vols[0] - lens_vol).abs() / lens_vol;
+                                            let rel_rest = (vols[1] - rest_vol).abs() / rest_vol;
+                                            if !valid || !rel_lens.is_finite() || rel_lens > 1e-2 || !rel_rest.is_finite() || rel_rest > 1e-5 {
+                                                Some(format!(
+                                                    "split {label} r={r} ov={overlap:e}: valid={valid} vols={vols:?} want=[{lens_vol:e}, {rest_vol:e}]"
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        Ok(parts) => {
+                                            if overlap >= 2.0e-5 {
+                                                Some(format!("split {label} r={r} ov={overlap:e}: expected 2 parts, got {}", parts.len()))
+                                            } else if parts.len() == 1 {
+                                                let v = crate::measure(&parts[0]).unwrap().volume;
+                                                let rel_full = (v - full_vol).abs() / full_vol;
+                                                if !parts[0].validity().is_empty() || rel_full > 1e-5 {
+                                                    Some(format!("split {label} r={r} ov={overlap:e}: 1-part wrong body v={v:e}"))
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                Some(format!("split {label} r={r} ov={overlap:e}: unexpected {} parts", parts.len()))
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if overlap >= 2.0e-5 {
+                                                Some(format!("split {label} r={r} ov={overlap:e}: refused: {e}"))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            if let Some(msg) = err {
+                                failed.lock().unwrap().push(msg);
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "#34643 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
 
@@ -8806,33 +9557,61 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
         r * r * diff
     };
 
-    let mut failed = Vec::new();
-    for (r, h) in [(5.0, 20.0), (50.0, 200.0), (500.0, 2000.0), (5000.0, 20000.0)] {
-        let d = 2.0 * r - OVERLAP;
-        let lens = lens_area(r, OVERLAP) * h;
-        let cyl = std::f64::consts::PI * r * r * h;
-        for (place, base) in [("origin", Vec3::ZERO), ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
-            let a = cylinder(base, Vec3::Z, r, h).unwrap();
-            let b = cylinder(Vec3::new(base.x + d, base.y, base.z), Vec3::Z, r, h).unwrap();
-            for (op_name, op, want) in [("union", BoolOp::Union, 2.0 * cyl - lens), ("intersect", BoolOp::Intersect, lens)] {
-                for (tag, lhs, rhs) in [("a,b", &a, &b), ("b,a", &b, &a)] {
-                    match boolean(lhs, rhs, op) {
-                        Err(e) => failed.push(format!("r={r} {place} {op_name} ({tag}): {e}")),
-                        Ok(None) => failed.push(format!("r={r} {place} {op_name} ({tag}): empty")),
-                        Ok(Some(out)) => {
-                            let m = crate::measure(&out).unwrap();
-                            let rel = (m.volume - want).abs() / want;
-                            if !out.validity().is_empty() {
-                                failed.push(format!("r={r} {place} {op_name} ({tag}): invalid: {:?}", out.validity()));
-                            } else if rel.is_nan() || rel > 1.0e-5 {
-                                failed.push(format!("r={r} {place} {op_name} ({tag}): vol={} vs {want} (rel={rel:.3e})", m.volume));
+    let jobs: Vec<(f64, f64, &str, Vec3)> = [(5.0, 20.0), (50.0, 200.0), (500.0, 2000.0), (5000.0, 20000.0)]
+        .into_iter()
+        .flat_map(|(r, h)| [("origin", Vec3::ZERO), ("far", Vec3::new(100_000.0, -200_000.0, 50_000.0))].into_iter().map(move |(p, b)| (r, h, p, b)))
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let jobs = &jobs;
+                let next = &next;
+                let failed = &failed;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(r, h, place, base)) = jobs.get(idx) else { break };
+                            let d = 2.0 * r - OVERLAP;
+                            let lens = lens_area(r, OVERLAP) * h;
+                            let cyl = std::f64::consts::PI * r * r * h;
+                            let a = cylinder(base, Vec3::Z, r, h).unwrap();
+                            let b = cylinder(Vec3::new(base.x + d, base.y, base.z), Vec3::Z, r, h).unwrap();
+                            for (op_name, op, want) in [("union", BoolOp::Union, 2.0 * cyl - lens), ("intersect", BoolOp::Intersect, lens)] {
+                                for (tag, lhs, rhs) in [("a,b", &a, &b), ("b,a", &b, &a)] {
+                                    match boolean(lhs, rhs, op) {
+                                        Err(e) => local.push(format!("r={r} {place} {op_name} ({tag}): {e}")),
+                                        Ok(None) => local.push(format!("r={r} {place} {op_name} ({tag}): empty")),
+                                        Ok(Some(out)) => {
+                                            let m = crate::measure(&out).unwrap();
+                                            let rel = (m.volume - want).abs() / want;
+                                            if !out.validity().is_empty() {
+                                                local.push(format!("r={r} {place} {op_name} ({tag}): invalid: {:?}", out.validity()));
+                                            } else if rel.is_nan() || rel > 1.0e-5 {
+                                                local.push(format!("r={r} {place} {op_name} ({tag}): vol={} vs {want} (rel={rel:.3e})", m.volume));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-                }
-            }
+                        if !local.is_empty() {
+                            failed.lock().unwrap().extend(local);
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
+    let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
 

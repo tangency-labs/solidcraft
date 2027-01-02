@@ -367,21 +367,35 @@ fn offset_outer_wall_of_square_section_spring() {
     // Halfway round the turn, the section centre is at z = pitch / 2.
     let pick = Vec3::new(-11.0, 0.0, 4.0);
     assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "outer wall selection");
-    for distance in [1.0, 2.0, 3.0, 6.6] {
-        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
-        crate::validation::check_kept(&moved).unwrap();
-        // Integrating the 2 mm high radial section over one turn gives
-        // V = 2 * pi * (R^2 - r^2), independently of pitch; R = 11 + distance.
-        let radius = 11.0 + distance;
-        let want = 2.0 * std::f64::consts::PI * (radius * radius - 9.0 * 9.0);
-        // Keep the original 2 mm regression's bound unchanged. For the added
-        // sizes, boundary area is at most 2*pi*(R²-r²) + 16*(R-r)
-        // + 4*pi*(R+r) + 4*(R-r) < 2000 mm², using
-        // sqrt(r² + (pitch/TAU)²) <= r + pitch/TAU on each helicoid.
-        // The construction's 8e-4 mm surface certificate then permits 1.6 mm³.
-        let bound = if distance == 2.0 { 0.8 } else { 1.6 };
-        assert!((volume(&moved) - want).abs() < bound, "volume {}, expected {want}", volume(&moved));
-    }
+    std::thread::scope(|scope| {
+        let spring = &spring;
+        let handles: Vec<_> = [1.0, 2.0, 3.0, 6.6]
+            .into_iter()
+            .map(|distance| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let moved = crate::offset_faces(spring, &[pick], distance).unwrap();
+                        crate::validation::check_kept(&moved).unwrap();
+                        // Integrating the 2 mm high radial section over one turn gives
+                        // V = 2 * pi * (R^2 - r^2), independently of pitch; R = 11 + distance.
+                        let radius = 11.0 + distance;
+                        let want = 2.0 * std::f64::consts::PI * (radius * radius - 9.0 * 9.0);
+                        // Keep the original 2 mm regression's bound unchanged. For the added
+                        // sizes, boundary area is at most 2*pi*(R²-r²) + 16*(R-r)
+                        // + 4*pi*(R+r) + 4*(R-r) < 2000 mm², using
+                        // sqrt(r² + (pitch/TAU)²) <= r + pitch/TAU on each helicoid.
+                        // The construction's 8e-4 mm surface certificate then permits 1.6 mm³.
+                        let bound = if distance == 2.0 { 0.8 } else { 1.6 };
+                        assert!((volume(&moved) - want).abs() < bound, "volume {}, expected {want}", volume(&moved));
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The spring's inner cylindrical wall moves in towards the axis (#11377).
@@ -390,16 +404,30 @@ fn offset_inner_wall_of_square_section_spring() {
     let spring = square_section_spring();
     let pick = Vec3::new(-9.0, 0.0, 4.0);
     assert!(spring.face_within(pick, 1e-3).unwrap().is_some(), "inner wall selection");
-    for distance in [1.0, 3.0] {
-        let moved = crate::offset_faces(&spring, &[pick], distance).unwrap();
-        crate::validation::check_kept(&moved).unwrap();
-        // The section 2 mm high from r = 9 - distance to 11, over one turn: V = 2 * pi * (11² - r²).
-        let radius = 9.0 - distance;
-        let want = 2.0 * std::f64::consts::PI * (11.0 * 11.0 - radius * radius);
-        // The boundary area is under the 2000 mm² the outer wall's test allows (the body is inside
-        // its largest), so the 8e-4 mm surface certificate permits 1.6 mm³ here too.
-        assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [1.0_f64, 3.0]
+            .into_iter()
+            .map(|distance| {
+                let spring = &spring;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let moved = crate::offset_faces(spring, &[pick], distance).unwrap();
+                        crate::validation::check_kept(&moved).unwrap();
+                        // The section 2 mm high from r = 9 - distance to 11, over one turn: V = 2 * pi * (11² - r²).
+                        let radius = 9.0 - distance;
+                        let want = 2.0 * std::f64::consts::PI * (11.0 * 11.0 - radius * radius);
+                        // The boundary area is under the 2000 mm² the outer wall's test allows (the body is inside
+                        // its largest), so the 8e-4 mm surface certificate permits 1.6 mm³ here too.
+                        assert!((volume(&moved) - want).abs() < 1.6, "volume {}, expected {want}", volume(&moved));
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The spring's upper flank, a helicoid in two half-turn faces, moves along its normal (#11377).
@@ -1083,29 +1111,72 @@ fn two_floors_offset_together_past_a_bore_count_it_once() {
 fn a_face_moved_beside_a_piece_that_shares_an_edge_keeps_the_piece() {
     let cube = |at: Vec3| box_solid(at, at + Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let top = Vec3::new(5.0, 5.0, 10.0);
-    for beside in [Vec3::new(10.0, 0.0, -10.0), Vec3::new(-10.0, 0.0, -10.0), Vec3::new(0.0, 10.0, -10.0)] {
-        let b = boolean(&cube(Vec3::ZERO), &cube(beside), BoolOp::Union).unwrap().unwrap();
-        assert_eq!((b.material_region_count(), b.shell_count()), (2, 2));
+    let besides = [Vec3::new(10.0, 0.0, -10.0), Vec3::new(-10.0, 0.0, -10.0), Vec3::new(0.0, 10.0, -10.0)];
+    let bodies: Vec<(Vec3, Body)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = besides
+            .into_iter()
+            .map(|beside| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let b = boolean(&cube(Vec3::ZERO), &cube(beside), BoolOp::Union).unwrap().unwrap();
+                        assert_eq!((b.material_region_count(), b.shell_count()), (2, 2));
+                        (beside, b)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut jobs = Vec::with_capacity(bodies.len() * 2 * 7 * 2);
+    for (bi, &(beside, _)) in bodies.iter().enumerate() {
         let end = beside + Vec3::new(if beside.x < 0.0 { 0.0 } else { 10.0 }, 5.0, 5.0);
         for (at, out) in [(top, Vec3::Z), (end, Vec3::X * if beside.x < 0.0 { -1.0 } else { 1.0 })] {
             for d in [0.2, 1.0, 1.5, 3.0, -0.2, -1.0, -3.0] {
-                let offset = crate::offset_faces(&b, &[at], d);
-                let moved = crate::transform_face(&b, at, out * d, at, Vec3::Z, 0.0);
-                for r in [offset, moved] {
-                    // the kernel refuses some of the moves that leave the lower cube the larger one
-                    let larger = if at == top { d > 0.0 } else { d < 0.0 };
-                    let r = match r {
-                        Err(_) if !larger => continue,
-                        r => r.unwrap(),
-                    };
-                    let got = volume(&r);
-                    assert!((got - 2000.0 - 100.0 * d).abs() < 1e-6, "{beside:?} {at:?} {d}: {got}");
-                    assert_eq!((r.material_region_count(), r.shell_count()), (2, 2), "{beside:?} {at:?} {d}");
-                    r.history().unwrap().check(&r, &[&b]).unwrap();
-                }
+                jobs.push((bi, at, out, d, true));
+                jobs.push((bi, at, out, d, false));
             }
         }
     }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+    std::thread::scope(|scope| {
+        let bodies = &bodies;
+        let jobs = &jobs;
+        let next = &next;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= jobs.len() {
+                                break;
+                            }
+                            let (bi, at, out, d, is_offset) = jobs[idx];
+                            let (beside, ref b) = bodies[bi];
+                            let r =
+                                if is_offset { crate::offset_faces(b, &[at], d) } else { crate::transform_face(b, at, out * d, at, Vec3::Z, 0.0) };
+                            // the kernel refuses some of the moves that leave the lower cube the larger one
+                            let larger = if at == top { d > 0.0 } else { d < 0.0 };
+                            let r = match r {
+                                Err(_) if !larger => continue,
+                                r => r.unwrap(),
+                            };
+                            let got = volume(&r);
+                            assert!((got - 2000.0 - 100.0 * d).abs() < 1e-6, "{beside:?} {at:?} {d}: {got}");
+                            assert_eq!((r.material_region_count(), r.shell_count()), (2, 2), "{beside:?} {at:?} {d}");
+                            r.history().unwrap().check(&r, &[b]).unwrap();
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #39274: a lid of three pieces of which the kernel gave back only the plate whose top moved (made
@@ -1473,14 +1544,27 @@ fn many_chamfers_moved_at_once_pass_no_face_and_are_not_searched() {
 fn chamfers_near_a_hollow_are_searched_against_their_own_pad_only() {
     let ball = 4.0 / 3.0 * std::f64::consts::PI * 0.027;
     let one = chamfered_cell(2.0 + 0.25 * std::f64::consts::SQRT_2) - ball;
-    for n in [1, 2] {
-        let (b, chamfers) = chamfered_pads(n, true);
-        let pads = usize::try_from(n * n).unwrap();
-        let (got, [_, lines]) = moved_chamfers(&b, &chamfers);
-        let want = f64::from(n * n) * one;
-        assert!((got - want).abs() < 1e-6 * want, "{n}: {got} not {want}");
-        assert!(lines > 0 && lines <= 2 * 78 * pads, "{n}: {lines} lines");
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [1u32, 2]
+            .into_iter()
+            .map(|n| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let (b, chamfers) = chamfered_pads(n, true);
+                        let pads = usize::try_from(n * n).unwrap();
+                        let (got, [_, lines]) = moved_chamfers(&b, &chamfers);
+                        let want = f64::from(n * n) * one;
+                        assert!((got - want).abs() < 1e-6 * want, "{n}: {got} not {want}");
+                        assert!(lines > 0 && lines <= 2 * 78 * pads, "{n}: {lines} lines");
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
@@ -1496,26 +1580,54 @@ fn offset_an_annular_end_near_either_circular_rim() {
     // The bore and outer wall keep their radii; only the length grows, from 200 to 204 mm.
     let want = annular_samples::annular_volume(204.0);
     assert!((volume(&expected) - want).abs() < want * 1e-7);
-    for p in annular_samples::rim_points(200.0).into_iter().map(Vec3::from) {
-        let holders: Vec<usize> = (0..b.face_count()).filter(|&f| b.point_lies_on_face(f, p, b.record().tolerance).unwrap().is_some()).collect();
-        assert_eq!(holders, [end], "only the annular face holds {p:?}");
-        assert_eq!(b.face_at_point(p).unwrap(), Some(end), "{p:?}");
-        let moved = crate::offset_faces(&b, &[p], 4.0).unwrap();
-        assert_eq!(moved.record(), expected.record(), "{p:?}");
-    }
+    let rim_points: Vec<Vec3> = annular_samples::rim_points(200.0).into_iter().map(Vec3::from).collect();
     let tolerance = b.record().tolerance;
     let within = centre + Vec3::Z * (tolerance * 0.5);
-    assert_eq!(b.face_at_point(within).unwrap(), Some(end));
-    assert_eq!(crate::offset_faces(&b, &[within], 4.0).unwrap().record(), expected.record());
-    // Just off the end (beyond modelling tolerance, within the pick's reach) still picks it.
     let off = centre + Vec3::Z * (tolerance * 4.0);
-    assert_eq!(b.face_at_point(off).unwrap(), None);
-    assert_eq!(crate::offset_faces(&b, &[off], 4.0).unwrap().record(), expected.record());
-    // Far from every face: refused.
-    for p in [Vec3::new(0.0, 0.0, 200.0), Vec3::new(0.5, 0.0, 200.0), centre + Vec3::Z * 5.0, Vec3::new(9.0, 0.0, 200.0)] {
-        let e = crate::offset_faces(&b, &[p], 4.0).unwrap_err();
-        assert!(e.to_string().contains("no face at"), "{p:?}: {e}");
-    }
+    let far = [Vec3::new(0.0, 0.0, 200.0), Vec3::new(0.5, 0.0, 200.0), centre + Vec3::Z * 5.0, Vec3::new(9.0, 0.0, 200.0)];
+    // Check all rim points, within/off points, and far refusals in parallel (all read `&b` and `&expected`).
+    let total_jobs = rim_points.len() + 2 + far.len();
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).min(total_jobs).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < rim_points.len() {
+                                let p = rim_points[idx];
+                                let holders: Vec<usize> =
+                                    (0..b.face_count()).filter(|&f| b.point_lies_on_face(f, p, tolerance).unwrap().is_some()).collect();
+                                assert_eq!(holders, [end], "only the annular face holds {p:?}");
+                                assert_eq!(b.face_at_point(p).unwrap(), Some(end), "{p:?}");
+                                let moved = crate::offset_faces(&b, &[p], 4.0).unwrap();
+                                assert_eq!(moved.record(), expected.record(), "{p:?}");
+                            } else if idx == rim_points.len() {
+                                assert_eq!(b.face_at_point(within).unwrap(), Some(end));
+                                assert_eq!(crate::offset_faces(&b, &[within], 4.0).unwrap().record(), expected.record());
+                            } else if idx == rim_points.len() + 1 {
+                                // Just off the end (beyond modelling tolerance, within the pick's reach) still picks it.
+                                assert_eq!(b.face_at_point(off).unwrap(), None);
+                                assert_eq!(crate::offset_faces(&b, &[off], 4.0).unwrap().record(), expected.record());
+                            } else if idx < total_jobs {
+                                let p = far[idx - rim_points.len() - 2];
+                                let e = crate::offset_faces(&b, &[p], 4.0).unwrap_err();
+                                assert!(e.to_string().contains("no face at"), "{p:?}: {e}");
+                            } else {
+                                break;
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #21721's ring: circles of 100 and 50 mm, extruded `h`.
@@ -1527,17 +1639,42 @@ fn thin_ring(h: f64) -> Body {
 #[test]
 fn offsetting_the_outer_wall_of_a_thin_ring_moves_the_wall_and_not_the_bottom() {
     let (pi, d) = (std::f64::consts::PI, 0.45);
-    for h in [0.1, 0.2, 1.0] {
-        let ring = thin_ring(h);
-        let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
-        let r = crate::offset_faces(&ring, &[outer], d).unwrap();
-        let want = pi * ((50.0 + d).det_powi(2) - 25.0f64.det_powi(2)) * h;
-        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
-        assert!(r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(), "h {h}: the outer wall did not move");
-        let r = crate::offset_faces(&ring, &[outer, bore], d).unwrap();
-        let want = pi * ((50.0 + d).det_powi(2) - (25.0 - d).det_powi(2)) * h;
-        assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
-    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [0.1_f64, 0.2_f64, 1.0_f64]
+            .into_iter()
+            .map(|h| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let ring = thin_ring(h);
+                        let (outer, bore) = (Vec3::new(50.0, 0.0, h / 2.0), Vec3::new(-25.0, 0.0, h / 2.0));
+                        std::thread::scope(|inner| {
+                            let ring = &ring;
+                            let h_outer = std::thread::Builder::new()
+                                .stack_size(16 << 20)
+                                .spawn_scoped(inner, move || {
+                                    let r = crate::offset_faces(ring, &[outer], d).unwrap();
+                                    let want = pi * ((50.0 + d).det_powi(2) - 25.0f64.det_powi(2)) * h;
+                                    assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}: {} vs {want}", volume(&r));
+                                    assert!(
+                                        r.face_at_point(Vec3::new(50.0 + d, 0.0, h / 2.0)).unwrap().is_some(),
+                                        "h {h}: the outer wall did not move"
+                                    );
+                                })
+                                .unwrap();
+                            let r = crate::offset_faces(ring, &[outer, bore], d).unwrap();
+                            let want = pi * ((50.0 + d).det_powi(2) - (25.0 - d).det_powi(2)) * h;
+                            assert!((volume(&r) - want).abs() < want * 1e-6, "h {h}, both walls: {} vs {want}", volume(&r));
+                            h_outer.join().unwrap();
+                        });
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -2200,13 +2337,24 @@ mod smlib {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
         let text = include_str!("../../../solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step");
         let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
-        let retry = CertifiedRetry::follows(true);
-        let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
-        assert!(retry.worded_by_rigor(), "{e}");
-        drop(retry);
-        let e = with_rigor(Rigor::Certified, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
-        assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
-        assert!(!e.to_string().contains("builds"), "{e}");
+        let (e_fast, worded, e_cert) = std::thread::scope(|scope| {
+            let h_fast = std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    let retry = CertifiedRetry::follows(true);
+                    let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
+                    let worded = retry.worded_by_rigor();
+                    drop(retry);
+                    (e, worded)
+                })
+                .unwrap();
+            let e_cert = with_rigor(Rigor::Certified, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
+            let (e_fast, worded) = h_fast.join().unwrap();
+            (e_fast, worded, e_cert)
+        });
+        assert!(worded, "{e_fast}");
+        assert!(matches!(&e_cert, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e_cert}");
+        assert!(!e_cert.to_string().contains("builds"), "{e_cert}");
         let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));
         assert!(shared, "the two faces share an edge");
     }
@@ -2255,34 +2403,64 @@ mod smlib {
         let boss = |y: f64| cylinder(Vec3::new(20.0, y, 50.0), Vec3::Z, 10.0, 20.0).unwrap();
         let b = boolean(&block, &boss(-9.0), BoolOp::Union).unwrap().unwrap();
         let b = boolean(&b, &boss(9.0), BoolOp::Union).unwrap().unwrap();
-        let refusal = closed_shell_refusal(&b, 1.0);
         let parted = |r: &solidcore_ops::Error| {
             matches!(
                 r,
                 solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::BossInsetsPart { below, .. }, .. } if (*below - 1.0).abs() < 1e-9
             )
         };
-        assert!(
-            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if parted(refusal)),
-            "{refusal:?}"
-        );
-        let e = offset_backend::shell(&b, &[], 1.0).unwrap_err().to_string();
-        assert!(
-            e.contains(
-                "shell: the kernel refused a wall of 1 mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
-                 meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
-            ),
-            "{e}"
-        );
-        assert!(!e.contains("largest wall that fits") && !e.contains("not a manifold solid"), "{e}");
-        for t in [2.0, 4.0, 5.0] {
-            let made = offset_backend::shell(&b, &[], t).unwrap();
-            assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
-            assert_eq!(made.shell_count(), 2, "{t}: an outside and a cavity");
-            let hollow = (100.0 - 2.0 * t) * (100.0 - 2.0 * t) * (50.0 - 2.0 * t) + 40.0 * std::f64::consts::PI * (10.0 - t) * (10.0 - t);
-            let got = made.measured_volume().unwrap();
-            assert!((got - (512_331.466_986_848_7 - hollow)).abs() < 1e-6, "{t}: {got}");
-        }
+        // All 5 shell checks read immutable `&b` independently.
+        let jobs = [0u8, 1, 2, 3, 4];
+        let workers = std::thread::available_parallelism().map_or(2, usize::from).min(jobs.len()).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, || {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&job) = jobs.get(idx) else { break };
+                                match job {
+                                    0 => {
+                                        let refusal = closed_shell_refusal(&b, 1.0);
+                                        assert!(
+                                            matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if parted(refusal)),
+                                            "{refusal:?}"
+                                        );
+                                    }
+                                    1 => {
+                                        let e = offset_backend::shell(&b, &[], 1.0).unwrap_err().to_string();
+                                        assert!(
+                                            e.contains(
+                                                "shell: the kernel refused a wall of 1 mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                                                 meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
+                                            ),
+                                            "{e}"
+                                        );
+                                        assert!(!e.contains("largest wall that fits") && !e.contains("not a manifold solid"), "{e}");
+                                    }
+                                    _ => {
+                                        let t = [2.0, 4.0, 5.0][(job - 2) as usize];
+                                        let made = offset_backend::shell(&b, &[], t).unwrap();
+                                        assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
+                                        assert_eq!(made.shell_count(), 2, "{t}: an outside and a cavity");
+                                        let hollow =
+                                            (100.0 - 2.0 * t) * (100.0 - 2.0 * t) * (50.0 - 2.0 * t) + 40.0 * std::f64::consts::PI * (10.0 - t) * (10.0 - t);
+                                        let got = made.measured_volume().unwrap();
+                                        assert!((got - (512_331.466_986_848_7 - hollow)).abs() < 1e-6, "{t}: {got}");
+                                    }
+                                }
+                            }
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     /// Bosses that touch along a line, shelled closed with a wall of 3, are hollowed to the volume
@@ -2556,8 +2734,12 @@ mod smlib {
         let body = boolean(&plate, &post, BoolOp::Union).unwrap().unwrap();
         let top = Vec3::new(0.1, 0.1, 16.0);
         // The wall that is the radius itself collapses: it is never a wall to name.
-        assert!(offset_backend::shell(&body, &[top], R).is_err(), "a wall of the post's own radius builds");
-        let e = offset_backend::shell(&body, &[top], 2.0).unwrap_err().to_string();
+        let (r_res, e) = std::thread::scope(|scope| {
+            let h_r = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || offset_backend::shell(&body, &[top], R)).unwrap();
+            let e = offset_backend::shell(&body, &[top], 2.0).unwrap_err().to_string();
+            (h_r.join().unwrap(), e)
+        });
+        assert!(r_res.is_err(), "a wall of the post's own radius builds");
         let named = e.rfind("a wall of ").and_then(|i| e[i + 10..].find(" mm builds").map(|j| e[i + 10..i + 10 + j].to_string()));
         match named {
             Some(w) => {

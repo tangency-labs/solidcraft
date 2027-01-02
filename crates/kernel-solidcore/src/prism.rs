@@ -1008,29 +1008,47 @@ mod planar_tests {
     /// one is tried.
     #[test]
     fn an_arc_tangent_to_the_edges_it_ends_on_leaves_no_hairline_edges() {
-        for k in 0..=360 {
-            let theta = (k as f64 * 0.25).to_radians();
-            for r in [2.0, 0.5, 25.0] {
-                let (plate, cut) = plate_and_corner_fillet(theta, r, 0.4);
-                let out = planar_regions_boolean(std::slice::from_ref(&plate), std::slice::from_ref(&cut), BoolOp::Cut, 1e-7)
-                    .unwrap_or_else(|e| panic!("{k} r {r}: {e}"));
-                assert_eq!(out.len(), 1, "{k} r {r}");
-                let lp = &out[0].outer;
-                let shortest = lp.segs.iter().map(Seg2::length).fold(f64::MAX, f64::min);
-                let arcs = lp.segs.iter().filter(|s| matches!(s, Seg2::Arc { .. })).count();
-                assert!(
-                    out[0].holes.is_empty() && lp.segs.len() == 5 && arcs == 1 && shortest > 0.5,
-                    "{k} r {r}: {} edges, shortest {shortest:e}",
-                    lp.segs.len()
-                );
-                let want = 200.0 * 37.0 - r * r * (1.0 - std::f64::consts::FRAC_PI_4);
-                assert!((out[0].area() - want).abs() < 1e-9, "{k} r {r}: {} vs {want}", out[0].area());
-                // What the cut takes is the corner's fillet region, whole.
-                let taken = planar_regions_boolean(std::slice::from_ref(&plate), std::slice::from_ref(&cut), BoolOp::Intersect, 1e-7).unwrap();
-                assert!(taken.len() == 1 && taken[0].outer.segs.len() == 3, "{k} r {r}: {taken:?}");
-                assert!((taken[0].area() - r * r * (1.0 - std::f64::consts::FRAC_PI_4)).abs() < 1e-9, "{k} r {r}");
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if k > 360 {
+                                break;
+                            }
+                            let theta = (k as f64 * 0.25).to_radians();
+                            for r in [2.0, 0.5, 25.0] {
+                                let (plate, cut) = plate_and_corner_fillet(theta, r, 0.4);
+                                let out = planar_regions_boolean(std::slice::from_ref(&plate), std::slice::from_ref(&cut), BoolOp::Cut, 1e-7)
+                                    .unwrap_or_else(|e| panic!("{k} r {r}: {e}"));
+                                assert_eq!(out.len(), 1, "{k} r {r}");
+                                let lp = &out[0].outer;
+                                let shortest = lp.segs.iter().map(Seg2::length).fold(f64::MAX, f64::min);
+                                let arcs = lp.segs.iter().filter(|s| matches!(s, Seg2::Arc { .. })).count();
+                                assert!(
+                                    out[0].holes.is_empty() && lp.segs.len() == 5 && arcs == 1 && shortest > 0.5,
+                                    "{k} r {r}: {} edges, shortest {shortest:e}",
+                                    lp.segs.len()
+                                );
+                                let want = 200.0 * 37.0 - r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+                                assert!((out[0].area() - want).abs() < 1e-9, "{k} r {r}: {} vs {want}", out[0].area());
+                                // What the cut takes is the corner's fillet region, whole.
+                                let taken = planar_regions_boolean(std::slice::from_ref(&plate), std::slice::from_ref(&cut), BoolOp::Intersect, 1e-7)
+                                    .unwrap();
+                                assert!(taken.len() == 1 && taken[0].outer.segs.len() == 3, "{k} r {r}: {taken:?}");
+                                assert!((taken[0].area() - r * r * (1.0 - std::f64::consts::FRAC_PI_4)).abs() < 1e-9, "{k} r {r}");
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
     /// A 55 x 30 plate whose bottom edge bends up by `slope` over its last 5 mm before the
     /// corner at (100, 50), and a strip 3 wide below the straight 50 mm, as a sheet's bend zone
@@ -1066,20 +1084,41 @@ mod planar_tests {
                 assert!((out[0].area() - want).abs() < 1e-6, "{what}: {} vs {want}", out[0].area());
             }
         };
-        for k in 0..360 {
-            for slope in [0.01, 0.001] {
-                union_is_whole(plate_and_strip_by_a_bent_edge((k as f64 * 0.25).to_radians(), slope, Vec2::ZERO), &format!("{k} slope {slope}"));
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx < 360 {
+                                for slope in [0.01, 0.001] {
+                                    union_is_whole(
+                                        plate_and_strip_by_a_bent_edge((idx as f64 * 0.25).to_radians(), slope, Vec2::ZERO),
+                                        &format!("{idx} slope {slope}"),
+                                    );
+                                }
+                            } else if idx < 360 + 16 {
+                                // Corners a few nanometres apart, any way round: the sliver is then longer than the
+                                // tolerance (1e-7 with the strip 1e-9 into the plate) but shorter than the joining
+                                // distance (1e-6).
+                                let k = idx - 360;
+                                for d in [1e-9, 4e-9] {
+                                    let off = Vec2::from_angle(k as f64 * std::f64::consts::TAU / 16.0) * d;
+                                    union_is_whole(plate_and_strip_by_a_bent_edge(0.0, 0.01, off), &format!("off {off:?}"));
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
-        // Corners a few nanometres apart, any way round: the sliver is then longer than the
-        // tolerance (1e-7 with the strip 1e-9 into the plate) but shorter than the joining
-        // distance (1e-6).
-        for k in 0..16 {
-            for d in [1e-9, 4e-9] {
-                let off = Vec2::from_angle(k as f64 * std::f64::consts::TAU / 16.0) * d;
-                union_is_whole(plate_and_strip_by_a_bent_edge(0.0, 0.01, off), &format!("off {off:?}"));
-            }
-        }
+        });
     }
     #[test]
     fn planar_region_api_rejects_hostile_values_and_budgets() {

@@ -21,24 +21,51 @@ fn lip(inset: f64) -> Body {
 #[test]
 fn a_lip_swept_on_a_round_rim_joins_it() {
     let body = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
-    for inset in [0.0, 0.5] {
+    // Measured as the result is (the round faces' volume from their meshes).
+    let mesh_volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-5)).unwrap().measure().volume;
+    let (body_vol, lip0, lip5) = std::thread::scope(|scope| {
+        let h0 = scope.spawn(|| {
+            let l = lip(0.0);
+            let v = mesh_volume(&l);
+            (l, v)
+        });
+        let h5 = scope.spawn(|| {
+            let l = lip(0.5);
+            let v = mesh_volume(&l);
+            (l, v)
+        });
+        let bv = mesh_volume(&body);
+        (bv, h0.join().unwrap(), h5.join().unwrap())
+    });
+    let insets = [(0.0, &lip0.0, lip0.1), (0.5, &lip5.0, lip5.1)];
+    for &(inset, _, lip_vol) in &insets {
         let (r0, r1) = (9.0 - inset, 10.0 - inset);
-        // Measured as the result is (the round faces' volume from their meshes).
-        let mesh_volume = |b: &Body| b.mesh(&crate::MeshTolerance::chord(1e-5)).unwrap().measure().volume;
-        let want = mesh_volume(&body) + mesh_volume(&lip(inset));
+        let want = body_vol + lip_vol;
         assert!((want - PI * 1000.0 - PI * (r1 * r1 - r0 * r0) / 4.0).abs() < 0.05);
-        for (a, b) in [(&body, &lip(inset)), (&lip(inset), &body)] {
-            let r = boolean(a, b, BoolOp::Union).unwrap().unwrap();
-            assert_eq!(r.shell_count(), 1, "inset {inset}: one solid");
-            assert!(r.validity().is_empty(), "inset {inset}: {:?}", r.validity());
-            // Each mesh lies within its chord (1e-5) of its faces: two meshes of the same solid,
-            // tessellated face by face as each body has its faces, differ by at most their area
-            // times twice that.
-            let v = mesh_volume(&r);
-            let bound = crate::measure(&r).unwrap().area * 2e-5;
-            assert!((v - want).abs() < bound, "inset {inset}: volume {v} vs {want} (within {bound})");
-        }
     }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for &(inset, l, lip_vol) in &insets {
+            let want = body_vol + lip_vol;
+            let body_ref = &body;
+            for (a, b) in [(body_ref, l), (l, body_ref)] {
+                handles.push(scope.spawn(move || {
+                    let r = boolean(a, b, BoolOp::Union).unwrap().unwrap();
+                    assert_eq!(r.shell_count(), 1, "inset {inset}: one solid");
+                    assert!(r.validity().is_empty(), "inset {inset}: {:?}", r.validity());
+                    // Each mesh lies within its chord (1e-5) of its faces: two meshes of the same solid,
+                    // tessellated face by face as each body has its faces, differ by at most their area
+                    // times twice that.
+                    let v = mesh_volume(&r);
+                    let bound = crate::measure(&r).unwrap().area * 2e-5;
+                    assert!((v - want).abs() < bound, "inset {inset}: volume {v} vs {want} (within {bound})");
+                }));
+            }
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The swept lip's foot over the turn is a plane, so it is found lying on the body's top.

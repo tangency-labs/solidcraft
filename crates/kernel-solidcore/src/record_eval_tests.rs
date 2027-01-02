@@ -1244,10 +1244,49 @@ fn big_circle_spline(n: usize, p: usize) -> Curve {
 fn edges_only(edges: &[(Curve, [f64; 2])]) -> crate::Body {
     let mut record = crate::body::empty_record();
     for (curve, interval) in edges {
-        let at = |t: f64| eval::CurveEval::new(curve).unwrap().point(t).unwrap();
+        let evaluator = eval::CurveEval::new(curve).unwrap();
         let first = record.vertices.len() as u32;
         for t in interval {
-            let p = at(*t);
+            let p = evaluator.point(*t).unwrap();
+            record.vertices.push(Vertex { point: [p.x, p.y, p.z], tolerance: 1e-6 });
+        }
+        record.edges.push(Edge {
+            curve: curve.clone(),
+            nurbs: None,
+            interval: *interval,
+            vertices: [first, first + 1],
+            tolerance: 1e-6,
+            uses: Vec::new(),
+        });
+    }
+    crate::Body::bare(record, None)
+}
+
+/// Like [`edges_only`], when many edges share one big curve: builds the curve evaluator once
+/// instead of once per edge.
+fn edges_only_shared(shared: &Curve, intervals: &[[f64; 2]], extra: &[(Curve, [f64; 2])]) -> crate::Body {
+    let mut record = crate::body::empty_record();
+    let shared_eval = eval::CurveEval::new(shared).unwrap();
+    for interval in intervals {
+        let first = record.vertices.len() as u32;
+        for t in interval {
+            let p = shared_eval.point(*t).unwrap();
+            record.vertices.push(Vertex { point: [p.x, p.y, p.z], tolerance: 1e-6 });
+        }
+        record.edges.push(Edge {
+            curve: shared.clone(),
+            nurbs: None,
+            interval: *interval,
+            vertices: [first, first + 1],
+            tolerance: 1e-6,
+            uses: Vec::new(),
+        });
+    }
+    for (curve, interval) in extra {
+        let evaluator = eval::CurveEval::new(curve).unwrap();
+        let first = record.vertices.len() as u32;
+        for t in interval {
+            let p = evaluator.point(*t).unwrap();
             record.vertices.push(Vertex { point: [p.x, p.y, p.z], tolerance: 1e-6 });
         }
         record.edges.push(Edge {
@@ -1274,35 +1313,44 @@ fn edges_only(edges: &[(Curve, [f64; 2])]) -> crate::Body {
 fn edges_sharing_one_big_spline_are_read_from_one_budget() {
     let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
     let n = 131_072;
-    for (p, reads) in [(3usize, 40usize), (16, 9)] {
-        let unit = n * (p + 1) * 2;
-        assert_eq!(solidcore_ops::spline_projection::NET_WORK / unit, reads, "degree {p}");
-        let big = big_circle_spline(n, p);
-        let domain = (n - p) as f64;
-        let mut edges: Vec<(Curve, [f64; 2])> = (0..300u32)
-            .map(|i| {
-                let from = 0.3 * domain + f64::from(i % 7);
-                (big.clone(), [from, from + 0.4 * domain])
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [(3usize, 40usize), (16, 9)]
+            .into_iter()
+            .map(|(p, reads)| {
+                scope.spawn(move || {
+                    let unit = n * (p + 1) * 2;
+                    assert_eq!(solidcore_ops::spline_projection::NET_WORK / unit, reads, "degree {p}");
+                    let big = big_circle_spline(n, p);
+                    let domain = (n - p) as f64;
+                    let intervals: Vec<[f64; 2]> = (0..300u32)
+                        .map(|i| {
+                            let from = 0.3 * domain + f64::from(i % 7);
+                            [from, from + 0.4 * domain]
+                        })
+                        .collect();
+                    let extra =
+                        [(Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }, [0.0, 1.0]), (big_circle_spline(50, 3), [10.0, 30.0])];
+                    let body = edges_only_shared(&big, &intervals, &extra);
+                    let all: Vec<usize> = (0..intervals.len() + extra.len()).collect();
+                    let read = body.planar_edges(&plane, &all);
+                    let big_read: Vec<bool> = read.iter().take(300).map(Option::is_some).collect();
+                    assert_eq!(big_read.iter().filter(|r| **r).count(), reads / 2, "degree {p}: big edges read");
+                    assert!(big_read.iter().take(reads / 2).all(|r| *r), "degree {p}: the first edges are the ones read");
+                    assert!(read[300].is_some(), "degree {p}: the line is read");
+                    assert!(read[301].is_some(), "degree {p}: the small spline is read");
+                    // The same edge alone, from a budget of its own, is read.
+                    assert!(body.planar_edges(&plane, &[0])[0].is_some(), "degree {p}: one big edge alone");
+                    // A caller that has no budget to share reads no big net, and the rest as before.
+                    let none = body.planar_edges_within(&plane, &all, &mut 0);
+                    assert!(none.iter().take(300).all(Option::is_none), "degree {p}: no budget");
+                    assert!(none[300].is_some() && none[301].is_some(), "degree {p}: ordinary edges need none");
+                })
             })
             .collect();
-        let line = Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] };
-        edges.push((line, [0.0, 1.0]));
-        edges.push((big_circle_spline(50, 3), [10.0, 30.0]));
-        let body = edges_only(&edges);
-        let all: Vec<usize> = (0..edges.len()).collect();
-        let read = body.planar_edges(&plane, &all);
-        let big_read: Vec<bool> = read.iter().take(300).map(Option::is_some).collect();
-        assert_eq!(big_read.iter().filter(|r| **r).count(), reads / 2, "degree {p}: big edges read");
-        assert!(big_read.iter().take(reads / 2).all(|r| *r), "degree {p}: the first edges are the ones read");
-        assert!(read[300].is_some(), "degree {p}: the line is read");
-        assert!(read[301].is_some(), "degree {p}: the small spline is read");
-        // The same edge alone, from a budget of its own, is read.
-        assert!(body.planar_edges(&plane, &[0])[0].is_some(), "degree {p}: one big edge alone");
-        // A caller that has no budget to share reads no big net, and the rest as before.
-        let none = body.planar_edges_within(&plane, &all, &mut 0);
-        assert!(none.iter().take(300).all(Option::is_none), "degree {p}: no budget");
-        assert!(none[300].is_some() && none[301].is_some(), "degree {p}: ordinary edges need none");
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// The reading of whole edges and of parts of curves for a sketch, each stretch of an outline
@@ -1323,7 +1371,8 @@ fn parts_of_one_big_spline_draw_on_the_budget_they_are_given() {
         let from = 0.3 * domain + f64::from(i % 7);
         [from, from + 0.4 * domain]
     };
-    let at = |t: f64| eval::CurveEval::new(&big).unwrap().point(t).unwrap();
+    let evaluator = eval::CurveEval::new(&big).unwrap();
+    let at = |t: f64| evaluator.point(t).unwrap();
     let tol = 1e-3;
     let mut nets = solidcore_ops::spline_projection::NET_WORK;
     let done = (0..300u32)
@@ -1418,18 +1467,31 @@ fn a_whole_edge_of_a_huge_net_is_refused_before_the_work() {
 fn a_stretch_of_a_big_net_pays_its_merge_from_the_shared_budget() {
     let plane = solidcore_record::Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
     let big = big_circle_spline(5_000, 3);
-    let at = |t: f64| eval::CurveEval::new(&big).unwrap().point(t).unwrap();
+    let evaluator = eval::CurveEval::new(&big).unwrap();
     let range = [1499.1, 3497.9];
-    let ends = [at(range[0]), at(range[1])];
+    let ends = [evaluator.point(range[0]).unwrap(), evaluator.point(range[1]).unwrap()];
     let mut nets = solidcore_ops::spline_projection::NET_WORK;
     let pieces = crate::backend::Solidcore.project_curve_within(&big, range, true, ends, &plane, 1e-3, &mut 262_144, &mut nets).unwrap();
     let read_only = nets;
     assert_eq!(read_only, solidcore_ops::spline_projection::NET_WORK - 5_000 * 4 * 2, "one read of the net");
-    let paid = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut nets).unwrap();
-    assert_eq!(nets, read_only - 3_999_996, "the merge's units");
+    let (paid, paid_nets, unmerged, short, plain) = std::thread::scope(|scope| {
+        let h_paid = scope.spawn(|| {
+            let mut n = read_only;
+            let r = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut n).unwrap();
+            (r, n)
+        });
+        let h_unmerged = scope.spawn(|| {
+            let mut short = 3_999_995;
+            let r = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut short).unwrap();
+            (r, short)
+        });
+        let plain = crate::backend::Solidcore.classify_pieces(&plane, &pieces, 200_000, 1e6).unwrap();
+        let (paid, paid_nets) = h_paid.join().unwrap();
+        let (unmerged, short) = h_unmerged.join().unwrap();
+        (paid, paid_nets, unmerged, short, plain)
+    });
+    assert_eq!(paid_nets, read_only - 3_999_996, "the merge's units");
     // A budget one unit short classifies it unmerged and takes nothing.
-    let mut short = 3_999_995;
-    let unmerged = crate::backend::Solidcore.classify_pieces_within(&plane, &pieces, 200_000, 1e6, &mut short).unwrap();
     assert_eq!(short, 3_999_995);
     // The part as it was read is the 1998 + 4 = 2002 controls counted above; the merge, which
     // is what the budget pays for, takes knots from it (it may not add any).
@@ -1444,7 +1506,6 @@ fn a_stretch_of_a_big_net_pays_its_merge_from_the_shared_budget() {
     assert_eq!(controls(&unmerged), 2_002, "unmerged is the part as it was read");
     assert!(controls(&paid) < 2_002, "the paid merge takes knots out: {}", controls(&paid));
     // The plain form has no budget: it merges, as the paid form does.
-    let plain = crate::backend::Solidcore.classify_pieces(&plane, &pieces, 200_000, 1e6).unwrap();
     assert_eq!(format!("{plain:?}"), format!("{paid:?}"));
 }
 

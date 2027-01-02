@@ -915,17 +915,33 @@ fn a_face_whose_edge_cannot_be_sampled_is_left_out_and_the_rest_meshed() {
     let import = ok(crate::step_import(&text));
     let body = &import.bodies[0].body;
     let rec = record(body);
-    for t in [crate::MeshTolerance::display_of(body.size()), crate::MeshTolerance::export_of(body.size())] {
-        let (plan, stats) = match solidcore_tess::plan(&rec, &t, body.size()) {
-            Ok(p) => p,
-            Err(e) => panic!("{t:?}: {e}"),
-        };
-        let has = plan.faces_with_triangles(rec.faces.len());
-        assert_eq!(has.iter().filter(|h| **h).count(), rec.faces.len() - 1, "{t:?}: {has:?}");
-        let [left_out] = stats.unmeshed.as_slice() else { panic!("{t:?}: {:?}", stats.unmeshed) };
-        assert!(!has[left_out.face], "{t:?}");
-        assert!(left_out.reason.contains("nodes"), "{t:?}: {}", left_out.reason);
-    }
+    let size = body.size();
+    let tols = [crate::MeshTolerance::display_of(size), crate::MeshTolerance::export_of(size)];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tols
+            .into_iter()
+            .map(|t| {
+                let rec = &rec;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let (plan, stats) = match solidcore_tess::plan(rec, &t, size) {
+                            Ok(p) => p,
+                            Err(e) => panic!("{t:?}: {e}"),
+                        };
+                        let has = plan.faces_with_triangles(rec.faces.len());
+                        assert_eq!(has.iter().filter(|h| **h).count(), rec.faces.len() - 1, "{t:?}: {has:?}");
+                        let [left_out] = stats.unmeshed.as_slice() else { panic!("{t:?}: {:?}", stats.unmeshed) };
+                        assert!(!has[left_out.face], "{t:?}");
+                        assert!(left_out.reason.contains("nodes"), "{t:?}: {}", left_out.reason);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -1240,19 +1256,35 @@ fn hole_touching_a_seam_twice_is_watertight() {
         other => panic!("union: {other:?}"),
     };
     // The cross pipe's end at x = -50 rounded, alone and with one of the T's edges.
-    for (name, edges) in
-        [("end", vec![Vec3::new(-50.0, 0.0, 12.5)]), ("end and T edge", vec![Vec3::new(-50.0, 0.0, 12.5), Vec3::new(-12.5, 0.0, 12.5)])]
-    {
-        let body = ok(crate::fillet(&tee, &edges, 5.0));
-        let size = body.size();
-        let (m, _) = plan_body(&body, size * 1e-3);
-        assert_watertight(&m, name);
-        let exported = body.export_mesh(&crate::MeshSpec::chord(size * 2e-4));
-        let Ok((e, _)) = exported else { panic!("{name}: export: {exported:?}") };
-        assert_watertight(&e, name);
-        // Short of the body's volume by at most about its area times the chord.
-        let (volume, chord) = (ok(crate::measure(&body)).volume, size * 2e-4);
-        let (got, area) = (e.measure().volume, e.measure().area);
-        assert!((got - volume).abs() <= area * chord * 1.5, "{name}: {got} vs {volume}");
-    }
+    let cases = [("end", vec![Vec3::new(-50.0, 0.0, 12.5)]), ("end and T edge", vec![Vec3::new(-50.0, 0.0, 12.5), Vec3::new(-12.5, 0.0, 12.5)])];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(name, edges)| {
+                let tee_ref = &tee;
+                scope.spawn(move || {
+                    let body = ok(crate::fillet(tee_ref, &edges, 5.0));
+                    let size = body.size();
+                    std::thread::scope(|inner| {
+                        let h_plan = inner.spawn(|| {
+                            let (m, _) = plan_body(&body, size * 1e-3);
+                            assert_watertight(&m, name);
+                        });
+                        let h_vol = inner.spawn(|| ok(crate::measure(&body)).volume);
+                        let exported = body.export_mesh(&crate::MeshSpec::chord(size * 2e-4));
+                        let Ok((e, _)) = exported else { panic!("{name}: export: {exported:?}") };
+                        assert_watertight(&e, name);
+                        // Short of the body's volume by at most about its area times the chord.
+                        let (volume, chord) = (h_vol.join().unwrap(), size * 2e-4);
+                        let (got, area) = (e.measure().volume, e.measure().area);
+                        assert!((got - volume).abs() <= area * chord * 1.5, "{name}: {got} vs {volume}");
+                        h_plan.join().unwrap();
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }

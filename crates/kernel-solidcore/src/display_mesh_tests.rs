@@ -335,8 +335,19 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
     let centres: Vec<Vec2> = (0..50).flat_map(|i| (0..20).map(move |j| Vec2::new(30.0 + 60.0 * i as f64, 25.0 + 50.0 * j as f64))).collect();
     let b = plate_with_holes(&centres, 2.0);
     let tol = display_tol(&b);
-    let coarse = b.mesh(&crate::MeshTolerance::chord(tol)).unwrap();
-    let round = b.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap();
+    let (coarse, round, few_round) = std::thread::scope(|scope| {
+        let h_coarse =
+            std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || b.mesh(&crate::MeshTolerance::chord(tol)).unwrap()).unwrap();
+        let h_few = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let few = plate_with_holes(&centres[..40], 2.0);
+                few.mesh(&crate::MeshTolerance { chord: display_tol(&few), angle: Some(DISPLAY_ANGLE) }).unwrap()
+            })
+            .unwrap();
+        let round = b.mesh(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap();
+        (h_coarse.join().unwrap(), round, h_few.join().unwrap())
+    });
     let boundary = |m: &Mesh, z: f64| m.edges.iter().filter(|e| e.iter().all(|p| (p.z - z).abs() < 1e-6)).map(|e| e.len() - 1).sum::<usize>();
     let budget = solidcore_tess::MAX_ANGLE_BOUNDARY;
     for z in [0.0, 2.0] {
@@ -349,7 +360,18 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
         assert!(n <= budget, "{n} segments bound the face at z = {z}");
     }
     // Every rim got the same share, and the walls follow their rims.
-    let per_rim: Vec<usize> = centres.iter().map(|c| rim(&round, *c, 2.0, 2.0).0).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(centres.len()).clamp(1, 8);
+    let chunk = centres.len().div_ceil(workers);
+    let per_rim: Vec<usize> = std::thread::scope(|scope| {
+        let handles: Vec<_> = centres
+            .chunks(chunk)
+            .map(|slice| {
+                let round = &round;
+                scope.spawn(move || slice.iter().map(|c| rim(round, *c, 2.0, 2.0).0).collect::<Vec<_>>())
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
     assert!(per_rim.iter().all(|n| *n == per_rim[0] && *n >= 3), "{:?}", &per_rim[..4]);
     assert!(
         round.triangles.len() < 4 * coarse.triangles.len(),
@@ -359,9 +381,7 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
     );
     assert_eq!(open_sides(&round, 1e-6), 0);
     // A plate with few holes keeps the full angle.
-    let few = plate_with_holes(&centres[..40], 2.0);
-    let round = few.mesh(&crate::MeshTolerance { chord: display_tol(&few), angle: Some(DISPLAY_ANGLE) }).unwrap();
-    assert!(rim(&round, centres[0], 2.0, 2.0).0 >= 18);
+    assert!(rim(&few_round, centres[0], 2.0, 2.0).0 >= 18);
 }
 
 /// A face crowded by its own outline, not by holes, keeps the facet angle along that outline

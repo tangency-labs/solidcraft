@@ -1297,13 +1297,28 @@ fn a_hull_side_follows_a_stem_that_turns_tightly() {
     let keel_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::new(0.0, 0.0, 1.0) };
     let sections = [(keel_plane, cubics(&KEEL)), (at(1200.0), cubics(&SHEER))];
     let rails = [cubic_rail(&STEM), cubic_rail(&TRANSOM)];
-    for fit in [RailFit::Scale, RailFit::Stretch] {
-        let b = loft_sheet_with_rails(&sections, &rails, fit).unwrap();
-        for (name, r) in ["stem", "transom"].iter().zip(&rails) {
-            let (worst, p) = r.iter().map(|p| (off(&b, *p), *p)).fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a });
-            assert!(worst < 0.5, "{fit:?}: the {name} is {worst:.3} mm off the loft at {p:?}");
+    std::thread::scope(|scope| {
+        let sections = &sections;
+        let rails = &rails;
+        let handles: Vec<_> = [RailFit::Scale, RailFit::Stretch]
+            .into_iter()
+            .map(|fit| {
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let b = loft_sheet_with_rails(sections, rails, fit).unwrap();
+                        for (name, r) in ["stem", "transom"].iter().zip(rails) {
+                            let (worst, p) = r.iter().map(|p| (off(&b, *p), *p)).fold((0.0, Vec3::ZERO), |a, b| if b.0 > a.0 { b } else { a });
+                            assert!(worst < 0.5, "{fit:?}: the {name} is {worst:.3} mm off the loft at {p:?}");
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// The box around the control points of every face's surface and every edge's curve of `b`'s
@@ -1537,44 +1552,80 @@ fn loft_sheet_space_follows_one_two_and_three_rails() {
     let r_right = rail_pts(40.0, 55.0, -4.0, -4.0);
     let r_left = rail_pts(-40.0, -50.0, -4.0, -4.0);
     let r_mid = rail_pts(0.0, 0.0, 0.0, 6.0);
-
-    // 1 rail: Scale and Stretch.
-    for fit in [RailFit::Scale, RailFit::Stretch] {
-        let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], std::slice::from_ref(&r_right), fit).unwrap();
-        assert!(b.is_surface());
-        let worst = r_right.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
-        assert!(worst < 0.05, "1 rail {fit:?}: worst {worst}");
-        assert!(off(&b, Vec3::new(0.0, 0.0, 0.0)) < 1e-4);
-        assert!(off(&b, Vec3::new(0.0, 40.0, 0.0)) < 1e-4);
-    }
-
-    // 2 rails: Scale and Stretch.
-    for fit in [RailFit::Scale, RailFit::Stretch] {
-        let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], &[r_left.clone(), r_right.clone()], fit).unwrap();
-        assert!(b.is_surface());
-        for (idx, r) in [&r_left, &r_right].iter().enumerate() {
-            let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
-            assert!(worst < 0.05, "2 rails {fit:?} rail {idx}: worst {worst}");
+    let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (s1, s2) = (&s1, &s2);
+                let (r_left, r_mid, r_right) = (&r_left, &r_mid, &r_right);
+                let next = &next;
+                std::thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            match idx {
+                                0 | 1 => {
+                                    // 1 rail: Scale and Stretch.
+                                    let fit = if idx == 0 { RailFit::Scale } else { RailFit::Stretch };
+                                    let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], std::slice::from_ref(r_right), fit).unwrap();
+                                    assert!(b.is_surface());
+                                    let worst = r_right.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+                                    assert!(worst < 0.05, "1 rail {fit:?}: worst {worst}");
+                                    assert!(off(&b, Vec3::new(0.0, 0.0, 0.0)) < 1e-4);
+                                    assert!(off(&b, Vec3::new(0.0, 40.0, 0.0)) < 1e-4);
+                                }
+                                2 | 3 => {
+                                    // 2 rails: Scale and Stretch.
+                                    let fit = if idx == 2 { RailFit::Scale } else { RailFit::Stretch };
+                                    let b = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], &[r_left.clone(), r_right.clone()], fit).unwrap();
+                                    assert!(b.is_surface());
+                                    for (r_idx, r) in [r_left, r_right].iter().enumerate() {
+                                        let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+                                        assert!(worst < 0.05, "2 rails {fit:?} rail {r_idx}: worst {worst}");
+                                    }
+                                }
+                                4 => {
+                                    // 3 rails (solidcore 3..=16 rails path).
+                                    let b3 = loft_sheet_space_with_rails(
+                                        &[s1.clone(), s2.clone()],
+                                        &[r_left.clone(), r_mid.clone(), r_right.clone()],
+                                        RailFit::Scale,
+                                    )
+                                    .unwrap();
+                                    assert!(b3.is_surface());
+                                    for (r_idx, r) in [r_left, r_mid, r_right].iter().enumerate() {
+                                        let worst = r.iter().map(|p| off(&b3, *p)).fold(0.0, f64::max);
+                                        assert!(worst < 0.05, "3 rails rail {r_idx}: worst {worst}");
+                                    }
+                                }
+                                5 => {
+                                    // Mixed planar + 3D sections with 2 rails.
+                                    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+                                    let flat = SpaceLoftSection::Planar {
+                                        plane: xz,
+                                        segs: vec![Seg2::Line { a: Vec2::new(-40.0, -4.0), b: Vec2::new(40.0, -4.0) }],
+                                    };
+                                    let mixed =
+                                        loft_sheet_space_with_rails(&[flat, s2.clone()], &[r_left.clone(), r_right.clone()], RailFit::Scale).unwrap();
+                                    assert!(mixed.is_surface());
+                                    for (r_idx, r) in [r_left, r_right].iter().enumerate() {
+                                        let worst = r.iter().map(|p| off(&mixed, *p)).fold(0.0, f64::max);
+                                        assert!(worst < 0.05, "mixed rail {r_idx}: worst {worst}");
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
-
-    // 3 rails (solidcore 3..=16 rails path).
-    let b3 = loft_sheet_space_with_rails(&[s1.clone(), s2.clone()], &[r_left.clone(), r_mid.clone(), r_right.clone()], RailFit::Scale).unwrap();
-    assert!(b3.is_surface());
-    for (idx, r) in [&r_left, &r_mid, &r_right].iter().enumerate() {
-        let worst = r.iter().map(|p| off(&b3, *p)).fold(0.0, f64::max);
-        assert!(worst < 0.05, "3 rails rail {idx}: worst {worst}");
-    }
-
-    // Mixed planar + 3D sections with 2 rails.
-    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
-    let flat = SpaceLoftSection::Planar { plane: xz, segs: vec![Seg2::Line { a: Vec2::new(-40.0, -4.0), b: Vec2::new(40.0, -4.0) }] };
-    let mixed = loft_sheet_space_with_rails(&[flat, s2], &[r_left.clone(), r_right.clone()], RailFit::Scale).unwrap();
-    assert!(mixed.is_surface());
-    for (idx, r) in [&r_left, &r_right].iter().enumerate() {
-        let worst = r.iter().map(|p| off(&mixed, *p)).fold(0.0, f64::max);
-        assert!(worst < 0.05, "mixed rail {idx}: worst {worst}");
-    }
+    });
 }
 
 /// The largest angle (degrees) between the normals either side of any interior knot line of
@@ -1960,16 +2011,38 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
     ];
     // Along the top and bottom rails alone each drawn curve already goes to the skin as one curve
     // (#17014): along all four the wall has as many faces as along those two.
-    for (name, sections) in [("ellipses", &ellipses), ("splines", &splines)] {
-        let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0)).collect();
-        let two = crate::loft_with_rails_joined(sections, &joins, &rails[..2], RailFit::Scale).unwrap();
-        let b = crate::loft_with_rails_joined(sections, &joins, &rails, RailFit::Scale).unwrap();
-        let crease = knot_crease(&b);
-        eprintln!("{name}: {} faces ({} along two rails), worst crease {crease:.3e} deg", b.face_count(), two.face_count());
-        assert_eq!(b.face_count(), two.face_count(), "{name}");
-        // The crease measure's own floor is some 1e-5° (as in the test above).
-        assert!(crease < 1e-3, "{name}: the wall creases by {crease}°");
-    }
+    let pairs: [(&str, &[(Plane, Loop2)]); 2] = [("ellipses", &ellipses), ("splines", &splines)];
+    std::thread::scope(|scope| {
+        let rails = &rails;
+        let handles: Vec<_> = pairs
+            .iter()
+            .map(|&(name, sections)| {
+                let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0)).collect();
+                let joins_two = joins.clone();
+                let h_two = std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || crate::loft_with_rails_joined(sections, &joins_two, &rails[..2], RailFit::Scale).unwrap())
+                    .unwrap();
+                let h_four = std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let b = crate::loft_with_rails_joined(sections, &joins, rails, RailFit::Scale).unwrap();
+                        let crease = knot_crease(&b);
+                        (b, crease)
+                    })
+                    .unwrap();
+                (name, h_two, h_four)
+            })
+            .collect();
+        for (name, h_two, h_four) in handles {
+            let two = h_two.join().unwrap();
+            let (b, crease) = h_four.join().unwrap();
+            eprintln!("{name}: {} faces ({} along two rails), worst crease {crease:.3e} deg", b.face_count(), two.face_count());
+            assert_eq!(b.face_count(), two.face_count(), "{name}");
+            // The crease measure's own floor is some 1e-5° (as in the test above).
+            assert!(crease < 1e-3, "{name}: the wall creases by {crease}°");
+        }
+    });
 }
 
 /// A surface loft through 3D sketch sections with no guide rails runs through the sections' own

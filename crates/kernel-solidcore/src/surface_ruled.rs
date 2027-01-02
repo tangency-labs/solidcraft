@@ -2783,13 +2783,24 @@ mod tests {
             face: None,
             chain_side: None,
         });
-        let inside: Vec<Ruled> = sides.into_iter().filter(|r| planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap().follows).collect();
+        let inside: Vec<Ruled> = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| planned(&b, &edge, &sides[0], &[], Follow::OrSmoother).unwrap().follows);
+            let f1 = planned(&b, &edge, &sides[1], &[], Follow::OrSmoother).unwrap().follows;
+            let f0 = h0.join().unwrap();
+            sides.into_iter().zip([f0, f1]).filter_map(|(r, ok)| ok.then_some(r)).collect()
+        });
         let [r] = inside.as_slice() else { panic!("one side: {inside:?}") };
         let crossed = |s: &Body| s.crossed_face_loops().unwrap();
-        let following = built(&b, r, planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap()).unwrap();
-        assert_eq!(crossed(&following), 1, "a strip that follows its rulings crosses itself");
-        let plain = ruled_surface(&b, &edge, r).unwrap();
-        let given = ruled_surface_with(&b, &edge, r, &ruled_far_handles(&b, &edge, r).unwrap()).unwrap();
+        let (following_crossed, plain, given) = std::thread::scope(|scope| {
+            let h_follow = scope.spawn(|| {
+                let following = built(&b, r, planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap()).unwrap();
+                crossed(&following)
+            });
+            let h_plain = scope.spawn(|| ruled_surface(&b, &edge, r).unwrap());
+            let given = ruled_surface_with(&b, &edge, r, &ruled_far_handles(&b, &edge, r).unwrap()).unwrap();
+            (h_follow.join().unwrap(), h_plain.join().unwrap(), given)
+        });
+        assert_eq!(following_crossed, 1, "a strip that follows its rulings crosses itself");
         assert_eq!((crossed(&plain), crossed(&given)), (0, 0));
         assert!((area(&plain) - area(&given)).abs() < 1e-9, "{} and {} mm²", area(&plain), area(&given));
     }

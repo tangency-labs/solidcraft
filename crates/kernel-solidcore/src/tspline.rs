@@ -765,52 +765,73 @@ mod tests {
     #[test]
     fn sculpted_open_subdivision_charts_retain_their_rim_and_pass_native_checks() {
         use solidcraft_feature_forms::primitives::Parameters;
-        for picked in [2, 4] {
-            let mut cage = Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }.build().unwrap();
-            cage.points[picked].z = 2.0;
-            let fit = cage.fit_patches(0.05).unwrap();
-            let mut sheets = Vec::new();
-            for patch in &fit.patches {
-                let exact = super::nurbs_sheet(patch).unwrap();
-                let (sheet, deviation) = super::fitted_nurbs_sheet(patch, 0.05 - fit.sampled_deviation).unwrap();
-                assert!(fit.sampled_deviation + deviation <= 0.05);
-                assert_eq!(deviation, 0.0, "exact pole charts must retain the original fitting error");
-                let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).unwrap();
-                assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
-                // Every original rim point remains on an exact output edge;
-                // the alternative chart changes only the surface's interior fit.
-                let old = crate::face_geometry(&exact, 0).unwrap();
-                let new = crate::edge_geometry(&sheet, &(0..sheet.edge_count()).collect::<Vec<_>>()).unwrap();
-                for edge in old.loops.into_iter().flatten() {
-                    for f in [0.0, 0.13, 0.57, 0.91, 1.0] {
-                        let point = edge.at(f).unwrap().0;
-                        assert!(new.iter().any(|curve| {
-                            let distance = |t: f64| curve.at(t).unwrap().0.dist(point);
-                            let best: usize = (0..=32).min_by(|a, b| distance(*a as f64 / 32.0).total_cmp(&distance(*b as f64 / 32.0))).unwrap();
-                            let mut lo = best.saturating_sub(1) as f64 / 32.0;
-                            let mut hi = (best + 1).min(32) as f64 / 32.0;
-                            for _ in 0..72 {
-                                let a = lo + (hi - lo) / 3.0;
-                                let b = hi - (hi - lo) / 3.0;
-                                if distance(a) < distance(b) {
-                                    hi = b;
-                                } else {
-                                    lo = a;
-                                }
-                            }
-                            distance((lo + hi) * 0.5) < 1e-9
-                        }));
-                    }
-                }
-                sheets.push(sheet);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = [2usize, 4]
+                .into_iter()
+                .map(|picked| {
+                    scope.spawn(move || {
+                        let mut cage =
+                            Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }.build().unwrap();
+                        cage.points[picked].z = 2.0;
+                        let fit = cage.fit_patches(0.05).unwrap();
+                        let sheets: Vec<_> = std::thread::scope(|ps| {
+                            let hs: Vec<_> = fit
+                                .patches
+                                .iter()
+                                .map(|patch| {
+                                    ps.spawn(move || {
+                                        let exact = super::nurbs_sheet(patch).unwrap();
+                                        let (sheet, deviation) = super::fitted_nurbs_sheet(patch, 0.05 - fit.sampled_deviation).unwrap();
+                                        assert!(fit.sampled_deviation + deviation <= 0.05);
+                                        assert_eq!(deviation, 0.0, "exact pole charts must retain the original fitting error");
+                                        let native = solidcraft_smlib::Brep::from_record(sheet.record(), true).unwrap();
+                                        assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+                                        // Every original rim point remains on an exact output edge;
+                                        // the alternative chart changes only the surface's interior fit.
+                                        let old = crate::face_geometry(&exact, 0).unwrap();
+                                        let new = crate::edge_geometry(&sheet, &(0..sheet.edge_count()).collect::<Vec<_>>()).unwrap();
+                                        for edge in old.loops.into_iter().flatten() {
+                                            for f in [0.0, 0.13, 0.57, 0.91, 1.0] {
+                                                let point = edge.at(f).unwrap().0;
+                                                assert!(new.iter().any(|curve| {
+                                                    let distance = |t: f64| curve.at(t).unwrap().0.dist(point);
+                                                    let best: usize = (0..=32)
+                                                        .min_by(|a, b| distance(*a as f64 / 32.0).total_cmp(&distance(*b as f64 / 32.0)))
+                                                        .unwrap();
+                                                    let mut lo = best.saturating_sub(1) as f64 / 32.0;
+                                                    let mut hi = (best + 1).min(32) as f64 / 32.0;
+                                                    for _ in 0..72 {
+                                                        let a = lo + (hi - lo) / 3.0;
+                                                        let b = hi - (hi - lo) / 3.0;
+                                                        if distance(a) < distance(b) {
+                                                            hi = b;
+                                                        } else {
+                                                            lo = a;
+                                                        }
+                                                    }
+                                                    distance((lo + hi) * 0.5) < 1e-9
+                                                }));
+                                            }
+                                        }
+                                        sheet
+                                    })
+                                })
+                                .collect();
+                            hs.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        let sewn = crate::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7).unwrap();
+                        assert!(sewn.is_surface());
+                        assert_eq!(sewn.face_count(), 20);
+                        assert_eq!(sewn.edge_count(), 44);
+                        let native = solidcraft_smlib::Brep::from_record(sewn.record(), true).unwrap();
+                        assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-            let sewn = crate::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7).unwrap();
-            assert!(sewn.is_surface());
-            assert_eq!(sewn.face_count(), 20);
-            assert_eq!(sewn.edge_count(), 44);
-            let native = solidcraft_smlib::Brep::from_record(sewn.record(), true).unwrap();
-            assert!(native.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
-        }
+        });
     }
 
     #[test]

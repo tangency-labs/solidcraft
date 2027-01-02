@@ -49,14 +49,47 @@ fn kept(text: &str) -> ImportRecords {
 #[test]
 fn records_build_the_bodies_the_step_text_builds() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    for part in ["cone_point", "cylinder_seam", "dome", "dome_nurbs", "torus_ring_nurbs", "washer", "grooved_shaft", "sheet_disc"] {
-        let text = std::fs::read_to_string(dir.join(format!("{part}.step"))).unwrap();
-        let from_step = step_import(&text).unwrap();
+    // Heaviest part first so both halves (`step_import` and `kept` + `records_import`) start at t=0.
+    let parts = ["grooved_shaft", "torus_ring_nurbs", "dome_nurbs", "dome", "cone_point", "cylinder_seam", "washer", "sheet_disc"];
+    let texts: Vec<(&str, String)> = parts.iter().map(|&part| (part, std::fs::read_to_string(dir.join(format!("{part}.step"))).unwrap())).collect();
+    // Run `step_import` and `kept` + `records_import` as independent work items across workers so
+    // the dominant single part (`grooved_shaft`) executes both paths concurrently.
+    let total_tasks = texts.len() * 2;
+    let step_results: Vec<std::sync::Mutex<Option<crate::StepImport>>> = (0..texts.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let rec_results: Vec<std::sync::Mutex<Option<Result<crate::StepImport, String>>>> =
+        (0..texts.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(8).min(total_tasks).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if task >= total_tasks {
+                        break;
+                    }
+                    let idx = task / 2;
+                    let is_records = (task & 1) == 1;
+                    let (part, ref text) = texts[idx];
+                    if !is_records {
+                        let from_step = step_import(text).unwrap();
+                        *step_results[idx].lock().unwrap() = Some(from_step);
+                    } else {
+                        let res = records_import(&kept(text)).map_err(|e| format!("{part}: {e}"));
+                        *rec_results[idx].lock().unwrap() = Some(res);
+                    }
+                }
+            });
+        }
+    });
+    for idx in 0..texts.len() {
+        let part = texts[idx].0;
+        let from_step = step_results[idx].lock().unwrap().take().unwrap();
         // Only parts the reader reads whole compare: the records are what it assembled.
         if from_step.bodies.iter().any(|b| b.refused.is_some()) {
             continue;
         }
-        let from_records = records_import(&kept(&text)).unwrap_or_else(|e| panic!("{part}: {e}"));
+        let from_records = rec_results[idx].lock().unwrap().take().unwrap().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(from_records.bodies.len(), from_step.bodies.len(), "{part}");
         for (r, s) in from_records.bodies.iter().zip(&from_step.bodies) {
             let (mr, ms) = (measure(&r.body).unwrap(), measure(&s.body).unwrap());
@@ -253,24 +286,37 @@ fn whole_solids_are_not_taken_for_open_bodies() {
         ("round void", crate::boolean(&cube(-10.0, 20.0), &crate::sphere(Vec3::ZERO, 5.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
         ("two lumps", crate::boolean(&cube(0.0, 5.0), &cube(20.0, 5.0), BoolOp::Union).unwrap().unwrap()),
     ];
-    for (name, body) in &shapes {
-        let input = [super::NativeRecordBody { name: (*name).into(), body, issues: Vec::new() }];
-        let (shared, made) = super::records_from_bodies("Part", &input).unwrap();
-        let mut records = ImportRecords::clone(&shared);
-        let mut copy = RecordBody { brep: None, face_origin: Vec::new(), copy_of: Some(0), ..records.bodies[0].clone() };
-        copy.placement = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 400.0, 0.0, 1.0]]);
-        records.bodies.push(copy);
-        records.tree[0].bodies = vec![0, 1];
-        let read = records_import(&records).unwrap();
-        let regions = records.bodies[0].brep.as_ref().unwrap().material_regions().len();
-        assert_eq!(regions, if *name == "two lumps" { 2 } else { 1 }, "{name}");
-        assert!(records.bodies.iter().all(|b| !b.is_open()), "{name}");
-        assert!(made.bodies[0].closed && read.bodies.len() == 2 && read.bodies.iter().all(|b| b.closed), "{name}: {:?}", read.warnings);
-        assert_eq!((made.report.solids, read.report.solids, read.report.parts), (1, 1, 1), "{name}: a part placed twice is one solid");
-        let volume = |b: &crate::Body| measure(b).unwrap().volume;
-        let v = volume(body);
-        assert!(read.bodies.iter().all(|b| (volume(&b.body) - v).abs() < 1e-6 * v), "{name}");
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(8).min(shapes.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= shapes.len() {
+                        break;
+                    }
+                    let (name, body) = &shapes[i];
+                    let input = [super::NativeRecordBody { name: (*name).into(), body, issues: Vec::new() }];
+                    let (shared, made) = super::records_from_bodies("Part", &input).unwrap();
+                    let mut records = ImportRecords::clone(&shared);
+                    let mut copy = RecordBody { brep: None, face_origin: Vec::new(), copy_of: Some(0), ..records.bodies[0].clone() };
+                    copy.placement = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 400.0, 0.0, 1.0]]);
+                    records.bodies.push(copy);
+                    records.tree[0].bodies = vec![0, 1];
+                    let read = records_import(&records).unwrap();
+                    let regions = records.bodies[0].brep.as_ref().unwrap().material_regions().len();
+                    assert_eq!(regions, if *name == "two lumps" { 2 } else { 1 }, "{name}");
+                    assert!(records.bodies.iter().all(|b| !b.is_open()), "{name}");
+                    assert!(made.bodies[0].closed && read.bodies.len() == 2 && read.bodies.iter().all(|b| b.closed), "{name}: {:?}", read.warnings);
+                    assert_eq!((made.report.solids, read.report.solids, read.report.parts), (1, 1, 1), "{name}: a part placed twice is one solid");
+                    let volume = |b: &crate::Body| measure(b).unwrap().volume;
+                    let v = volume(body);
+                    assert!(read.bodies.iter().all(|b| (volume(&b.body) - v).abs() < 1e-6 * v), "{name}");
+                }
+            });
+        }
+    });
 }
 
 /// Why a body came in as surfaces is the same whether its records are made from bodies or read
@@ -976,14 +1022,33 @@ fn old_records_from_bodies(entries: &[super::NativeRecordBody<'_>]) -> (Vec<Reco
 /// painted body, bodies a STEP file of the repository gives, and one placed (lazily moved).
 fn imported_parity_bodies() -> Vec<(String, crate::Body)> {
     use solidcore_record::Vec3;
-    let mut out: Vec<(String, crate::Body)> = Vec::new();
     let bx = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let parts = ["plate_100_holes", "grooved_shaft", "washer", "cylinder_nurbs"];
+    let (drilled, imported): (crate::Body, Vec<Vec<(String, crate::Body)>>) = std::thread::scope(|scope| {
+        let bx_ref = &bx;
+        let drilled_handle = scope.spawn(move || {
+            let rounded = crate::fillet(bx_ref, &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0)], 2.0).unwrap();
+            let tool = crate::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 22.0).unwrap();
+            let drilled = crate::boolean(&rounded, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+            let tool2 = crate::cylinder(Vec3::new(8.0, 8.0, -1.0), Vec3::Z, 2.0, 22.0).unwrap();
+            crate::boolean(&drilled, &tool2, crate::BoolOp::Cut).unwrap().unwrap()
+        });
+        let step_handles: Vec<_> = parts
+            .iter()
+            .map(|&part| {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let text = std::fs::read_to_string(dir.join(format!("{part}.step"))).unwrap();
+                    let imp = step_import(&text).unwrap();
+                    imp.bodies.into_iter().enumerate().filter(|(_, b)| b.refused.is_none()).map(|(i, b)| (format!("{part}#{i}"), b.body)).collect()
+                })
+            })
+            .collect();
+        (drilled_handle.join().unwrap(), step_handles.into_iter().map(|h| h.join().unwrap()).collect())
+    });
+    let mut out: Vec<(String, crate::Body)> = Vec::new();
     out.push(("box".into(), bx.clone()));
-    let rounded = crate::fillet(&bx, &[Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0)], 2.0).unwrap();
-    let tool = crate::cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 4.0, 22.0).unwrap();
-    let drilled = crate::boolean(&rounded, &tool, crate::BoolOp::Cut).unwrap().unwrap();
-    let tool2 = crate::cylinder(Vec3::new(8.0, 8.0, -1.0), Vec3::Z, 2.0, 22.0).unwrap();
-    let drilled = crate::boolean(&drilled, &tool2, crate::BoolOp::Cut).unwrap().unwrap();
     out.push(("drilled_and_rounded".into(), drilled));
     let paint = crate::Paint {
         opacity: 0.75,
@@ -993,13 +1058,8 @@ fn imported_parity_bodies() -> Vec<(String, crate::Body)> {
     };
     out.push(("coloured".into(), bx.clone().with_color(Some([0.2, 0.4, 0.6]))));
     out.push(("painted".into(), bx.clone().with_color(Some([0.9, 0.1, 0.3])).with_paint(Some(paint))));
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
-    for part in ["plate_100_holes", "grooved_shaft", "washer", "cylinder_nurbs"] {
-        let text = std::fs::read_to_string(dir.join(format!("{part}.step"))).unwrap();
-        let imp = step_import(&text).unwrap();
-        for (i, b) in imp.bodies.into_iter().enumerate().filter(|(_, b)| b.refused.is_none()) {
-            out.push((format!("{part}#{i}"), b.body));
-        }
+    for batch in imported {
+        out.extend(batch);
     }
     let placed = crate::transform_matrix(&bx, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 11.0, 1.0]]).unwrap();
     out.push(("placed".into(), placed));
@@ -1012,19 +1072,40 @@ fn imported_parity_bodies() -> Vec<(String, crate::Body)> {
 fn own_record_and_body_is_bit_identical_to_the_double_clone_and_check() {
     let bodies = imported_parity_bodies();
     assert!(bodies.len() >= 8, "{} bodies", bodies.len());
-    for (name, src) in &bodies {
-        let old_record = src.record().clone();
-        let old_body = crate::Body::from_record(old_record.clone()).unwrap();
-        let (record, body) = src.own_record_and_body().unwrap();
-        assert_eq!(record, old_record, "{name}: record");
-        assert_eq!(serde_json::to_string(&record).unwrap(), serde_json::to_string(&old_record).unwrap(), "{name}: record bytes");
-        assert_eq!(body.record(), old_body.record(), "{name}: body record");
-        assert_eq!(serde_json::to_string(body.record()).unwrap(), serde_json::to_string(old_body.record()).unwrap(), "{name}: body bytes");
-        assert_eq!(body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
-        assert_eq!(body.holds_kernel_form(), old_body.holds_kernel_form(), "{name}: kernel form");
-        assert_eq!((body.color(), body.paint(), body.face_sources(), body.unchecked_faces()), (None, None, None, Vec::new()), "{name}: bare");
-        assert_ne!(body.solid_id(), src.solid_id(), "{name}: own allocation");
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |w| w.get()).min(8).min(bodies.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= bodies.len() {
+                        break;
+                    }
+                    let (name, src) = &bodies[i];
+                    let old_record = src.record().clone();
+                    let old_body = crate::Body::from_record(old_record.clone()).unwrap();
+                    let (record, body) = src.own_record_and_body().unwrap();
+                    assert_eq!(record, old_record, "{name}: record");
+                    assert_eq!(serde_json::to_string(&record).unwrap(), serde_json::to_string(&old_record).unwrap(), "{name}: record bytes");
+                    assert_eq!(body.record(), old_body.record(), "{name}: body record");
+                    assert_eq!(
+                        serde_json::to_string(body.record()).unwrap(),
+                        serde_json::to_string(old_body.record()).unwrap(),
+                        "{name}: body bytes"
+                    );
+                    assert_eq!(body.size.to_bits(), old_body.size.to_bits(), "{name}: size");
+                    assert_eq!(body.holds_kernel_form(), old_body.holds_kernel_form(), "{name}: kernel form");
+                    assert_eq!(
+                        (body.color(), body.paint(), body.face_sources(), body.unchecked_faces()),
+                        (None, None, None, Vec::new()),
+                        "{name}: bare"
+                    );
+                    assert_ne!(body.solid_id(), src.solid_id(), "{name}: own allocation");
+                }
+            });
+        }
+    });
 }
 
 /// `records_from_bodies` gives the same records and bodies as before, colour, paint, face sources
@@ -1036,8 +1117,11 @@ fn records_from_bodies_matches_the_previous_path_exactly() {
     let (_, last) = named.last().cloned().unwrap();
     named.push(("unchecked".into(), last.with_unchecked_faces(vec![0, 99])));
     let entries: Vec<_> = named.iter().map(|(n, b)| super::NativeRecordBody { name: n.clone(), body: b, issues: Vec::new() }).collect();
-    let (old_records, old_bodies) = old_records_from_bodies(&entries);
-    let (new_records, imp) = super::records_from_bodies("Part", &entries).unwrap();
+    let ((old_records, old_bodies), (new_records, imp)) = std::thread::scope(|scope| {
+        let h_old = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, || old_records_from_bodies(&entries)).unwrap();
+        let new = super::records_from_bodies("Part", &entries).unwrap();
+        (h_old.join().unwrap(), new)
+    });
     assert_eq!(new_records.bodies.len(), old_records.len());
     for ((name, _), ((new, old), (new_body, old_body))) in
         named.iter().zip(new_records.bodies.iter().zip(&old_records).zip(imp.bodies.iter().map(|i| &i.body).zip(&old_bodies)))

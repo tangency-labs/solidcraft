@@ -378,17 +378,27 @@ fn a_mixed_convexity_corner_is_refused() {
 #[test]
 fn curvature_rounds_meet_at_a_g2_corner() {
     let (body, edges) = box_corner();
-    let smlib_corner = fillet_g2(&body, &edges, 5.0).unwrap();
-    let g2 = fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]).unwrap();
-    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
-    let v = crate::validity::validity(&g2);
-    assert!(v.ok(), "{:?}", v);
-    let (_, clear, n) = corner_seams(&g2, 0.15);
-    let (_, smlib_clear, smlib_n) = corner_seams(&smlib_corner, 0.15);
+    let ((smlib_clear, smlib_n, b), (clear, n, a)) = std::thread::scope(|scope| {
+        let h_smlib = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn_scoped(scope, || {
+                let smlib_corner = fillet_g2(&body, &edges, 5.0).unwrap();
+                let (_, smlib_clear, smlib_n) = corner_seams(&smlib_corner, 0.15);
+                let b = measure(&smlib_corner).unwrap().volume;
+                (smlib_clear, smlib_n, b)
+            })
+            .unwrap();
+        let g2 = fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]).unwrap();
+        assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+        let v = crate::validity::validity(&g2);
+        assert!(v.ok(), "{:?}", v);
+        let (_, clear, n) = corner_seams(&g2, 0.15);
+        let a = measure(&g2).unwrap().volume;
+        (h_smlib.join().unwrap(), (clear, n, a))
+    });
     assert!(n > 0 && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
     assert!(smlib_n > 0 && smlib_clear <= CURVATURE_SHARE / 5.0, "SMLib's own corner: {smlib_clear} over {smlib_n} stations");
     // Both differ only within the setback cube (side 1.5 r = 7.5) at the corner.
-    let (a, b) = (measure(&g2).unwrap().volume, measure(&smlib_corner).unwrap().volume);
     assert!((a - b).abs() < 7.5f64.det_powi(3), "{a} vs {b}");
 }
 
@@ -652,27 +662,36 @@ fn issue_20961_corner() -> Body {
 #[test]
 fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let g2 = issue_20961_corner();
-    let solid = measure(&g2).unwrap();
     let bottom = 53.5 * 37.5 - 16.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     let open = [Vec3::new(-1.75, -1.25, 0.0)];
-    let shelled = shell(&g2, &open, 1.25).unwrap();
-    assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
-    let m = measure(&shelled).unwrap();
-    let upper = 1.25 * (solid.area - bottom);
-    assert!(m.volume > 0.0 && m.volume <= upper, "wall volume {} (at most {upper})", m.volume);
-    let refused = shell(&g2, &open, 2.0).unwrap_err().to_string();
-    // the bound the fold test names, and a wall just under it (as a thinner wall was tried
-    // before the refusal named the bound at once) builds
-    let named: f64 = refused
-        .split("on that side the wall must be thinner than ")
-        .nth(1)
-        .and_then(|w| w.split(" mm").next())
-        .and_then(|w| w.parse().ok())
-        .unwrap_or_else(|| panic!("no wall offered: {refused}"));
-    assert!(refused.contains("would fold"), "{refused}");
-    assert!(named > 1.25 && named < 2.0, "offered {named}: {refused}");
-    let under = shell(&g2, &open, 0.95 * named).unwrap();
-    assert!(under.validity().is_empty(), "{:?}", under.validity());
+    // The 1.25 mm shell + measurement is independent of the 2.0 mm refusal -> 0.95*named shell.
+    std::thread::scope(|scope| {
+        let h_ok = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                let solid = measure(&g2).unwrap();
+                let shelled = shell(&g2, &open, 1.25).unwrap();
+                assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
+                let m = measure(&shelled).unwrap();
+                let upper = 1.25 * (solid.area - bottom);
+                assert!(m.volume > 0.0 && m.volume <= upper, "wall volume {} (at most {upper})", m.volume);
+            })
+            .unwrap();
+        let refused = shell(&g2, &open, 2.0).unwrap_err().to_string();
+        // the bound the fold test names, and a wall just under it (as a thinner wall was tried
+        // before the refusal named the bound at once) builds
+        let named: f64 = refused
+            .split("on that side the wall must be thinner than ")
+            .nth(1)
+            .and_then(|w| w.split(" mm").next())
+            .and_then(|w| w.parse().ok())
+            .unwrap_or_else(|| panic!("no wall offered: {refused}"));
+        assert!(refused.contains("would fold"), "{refused}");
+        assert!(named > 1.25 && named < 2.0, "offered {named}: {refused}");
+        let under = shell(&g2, &open, 0.95 * named).unwrap();
+        assert!(under.validity().is_empty(), "{:?}", under.validity());
+        h_ok.join().unwrap();
+    });
 }
 
 /// A rib on a block (#23148), as the product builds one: the block's profile [-20, 0] x [-5, 0]

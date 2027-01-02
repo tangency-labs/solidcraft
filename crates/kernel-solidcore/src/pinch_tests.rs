@@ -39,15 +39,32 @@ fn assert_solid(r: &Body, volume: f64, rel: f64, shells: usize, what: &str) {
 #[test]
 fn disc_tangent_to_a_side_and_overhanging_joins() {
     let block = prism(rect(0., 0., 31., 29.), 0., 10.);
-    for (cy, r) in [(4.0, 25.0), (4.392830461839724, 24.607169538160402), (4.0, 25.0 + 1e-9), (4.0, 25.0 - 1e-9)] {
-        let top = prism(disc(18.5, cy, r), 10., 20.);
-        let want = 8990.0 + std::f64::consts::PI * r * r * 10.0;
-        for (a, b) in [(&block, &top), (&top, &block)] {
-            let res = boolean(a, b, BoolOp::Union);
-            let res = res.unwrap().unwrap();
-            assert_solid(&res, want, 1e-5, 1, &format!("disc at {cy}, r {r}"));
+    let cases = [(4.0, 25.0), (4.392830461839724, 24.607169538160402), (4.0, 25.0 + 1e-9), (4.0, 25.0 - 1e-9)];
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= cases.len() * 2 {
+                            break;
+                        }
+                        let (cy, r) = cases[idx / 2];
+                        let top = prism(disc(18.5, cy, r), 10., 20.);
+                        let want = 8990.0 + std::f64::consts::PI * r * r * 10.0;
+                        let (a, b) = if idx.is_multiple_of(2) { (&block, &top) } else { (&top, &block) };
+                        let res = boolean(a, b, BoolOp::Union).unwrap().unwrap();
+                        assert_solid(&res, want, 1e-5, 1, &format!("disc at {cy}, r {r}"));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// A wall splitting a disc's face where the rim crosses it between two chords of the trace

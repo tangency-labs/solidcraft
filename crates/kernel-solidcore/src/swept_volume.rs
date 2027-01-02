@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn a_turn_refused_with_an_added_crossing_is_done_again_without() {
         let v = solidcore_record::Vec3::new;
-        for (corner, size, axis, volume) in [
+        let cases = [
             (
                 [-3.9968972089833947, 4.818733728233173, -6.101767896302659],
                 [6.8381372904703, 3.068035653100324, 2.152381982814795],
@@ -164,16 +164,30 @@ mod tests {
                 [-0.03447443668315295, -0.0500340996767574, -0.8834519223562178],
                 375.975095,
             ),
-        ] {
-            let [x, y, z] = corner;
-            let [l, w, h] = size;
-            let [i, j, k] = axis;
-            let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
-            let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(i, j, k), angle: std::f64::consts::PI };
-            let swept = crate::swept_volume(&b, &motion).unwrap();
-            let measured = crate::measure(&swept).unwrap().volume;
-            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
-        }
+        ];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(corner, size, axis, volume)| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, move || {
+                            let [x, y, z] = corner;
+                            let [l, w, h] = size;
+                            let [i, j, k] = axis;
+                            let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+                            let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(i, j, k), angle: std::f64::consts::PI };
+                            let swept = crate::swept_volume(&b, &motion).unwrap();
+                            let measured = crate::measure(&swept).unwrap().volume;
+                            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 
     /// #39912, two turns that 0.71.0 builds and that were refused for a while. A six-sided prism
@@ -202,13 +216,26 @@ mod tests {
         let block = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
         let off = v(-0.06236464738682151, -0.00991619716189536, 1.0);
         let across = v(-0.7733033999794424, 0.15119474250481918, -0.18454061399790334);
-        for (body, point, axis, degrees, volume) in
-            [(prism, v(-6.2594165796417895, -11.16782872201477, 0.0), off, 0.5_f64, 197.02480), (block, v(0.0, 0.0, 0.0), across, 180.0, 1168.67464)]
-        {
-            let motion = SolidMotion::Turn { point, axis, angle: degrees.to_radians() };
-            let swept = crate::swept_volume(&body, &motion).unwrap();
-            let measured = crate::measure(&swept).unwrap().volume;
-            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, integrated {volume}");
-        }
+        let cases =
+            [(prism, v(-6.2594165796417895, -11.16782872201477, 0.0), off, 0.5_f64, 197.02480), (block, v(0.0, 0.0, 0.0), across, 180.0, 1168.67464)];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(body, point, axis, degrees, volume)| {
+                    std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, move || {
+                            let motion = SolidMotion::Turn { point, axis, angle: degrees.to_radians() };
+                            let swept = crate::swept_volume(&body, &motion).unwrap();
+                            let measured = crate::measure(&swept).unwrap().volume;
+                            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, integrated {volume}");
+                        })
+                        .unwrap()
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
