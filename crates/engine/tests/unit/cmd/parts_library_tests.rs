@@ -906,3 +906,41 @@ fn a_hexalobular_screw_takes_a_modelled_thread_and_a_holes_size() {
         assert!(out["name"].as_str().is_some_and(|n| n.ends_with("M5x20")), "{out}");
     }
 }
+
+/// #45023: `body_name` names the body of every family, and the reply lists the body made, named or
+/// not. A name another body has isn't given twice, as with `solid.box`.
+#[test]
+fn an_insert_names_its_body_and_replies_with_the_name() {
+    let library = run(&mut crate::session(), "parts.library", json!({}));
+    let families: Vec<&str> = library["families"].as_array().unwrap().iter().filter_map(|f| f["family"].as_str()).collect();
+    assert!(families.len() > 20, "{families:?}");
+    for family in families {
+        let sizes = run(&mut crate::session(), "parts.library", json!({"family": family}));
+        let mut s = crate::session();
+        let made = run(&mut s, "parts.insert", json!({"family": family, "size": sizes["sizes"][0]["size"], "body_name": "Hardware"}));
+        assert_eq!(made["created_bodies"], json!(["Hardware"]), "{family}: {made}");
+        let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies, ["Hardware"], "{family}");
+    }
+
+    let mut s = crate::session();
+    let nut = |p: Value| {
+        let mut nut = json!({"family": "hex_nut", "size": "M4"});
+        nut.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        nut
+    };
+    // Placed twice, it is one component with one body, so one name.
+    let first = run(&mut s, "parts.insert", nut(json!({"placements": [{"point": [0, 0, 0]}, {"point": [0, 20, 0]}], "body_name": "Nut"})));
+    assert_eq!((&first["created_bodies"], first["occurrences"].as_array().map(Vec::len)), (&json!(["Nut"]), Some(2)), "{first}");
+    let unnamed = run(&mut s, "parts.fastener", nut(json!({"point": [20, 0, 0]})));
+    assert_eq!(unnamed["created_bodies"], json!(["Body1"]), "{unnamed}");
+    let taken = run(&mut s, "parts.fastener", nut(json!({"point": [40, 0, 0], "body_name": "Nut"})));
+    let box_ = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Nut"}));
+    for made in [&taken, &box_] {
+        let name = made["created_bodies"][0].as_str().unwrap();
+        assert!(name != "Nut" && s.model.state().bodies.iter().filter(|b| b.name == name).count() == 1, "{made}");
+    }
+    // A new size keeps the name.
+    run(&mut s, "parts.resize", json!({"component": first["component"], "size": "M5"}));
+    assert!(s.model.state().bodies.iter().any(|b| b.name == "Nut"));
+}
