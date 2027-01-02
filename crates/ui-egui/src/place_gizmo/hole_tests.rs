@@ -1088,6 +1088,55 @@ fn handles_that_would_meet_give_way_to_the_value_with_the_keyboard() {
     assert!(depth());
 }
 
+/// The same with the Hole window in a native window of its own (#12266), whose fields have their
+/// keyboard apart from the view's: the view shows the handle of the recess's size typed in there, and
+/// Diameter and Depth again once another field has the keyboard. Before, it showed those two whatever
+/// was typed in that window (#34244 review).
+#[test]
+fn a_recess_typed_in_the_dialogs_own_window_keeps_its_handle() {
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = std::rc::Rc::clone(&sent);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
+        let raw = egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 1200.0))),
+            events: events.take(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    let depth = || handle_at("arrow2").is_some();
+    let mut h = counterbored();
+    zoom(&mut h, 80.0);
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("ui.dialog_pop_out");
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
+    assert_eq!(handles(&mut h), ["diameter"]);
+    let click = |h: &mut Harness, key: &str| {
+        let label = super::sizes::label(&h.app.dialog.as_ref().expect("the Hole window").kind, key);
+        let field = crate::scenario::rect_of(&format!("dialog:widget:{label}")).unwrap_or_else(|| panic!("no field {label}")).center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: field, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for event in [egui::Event::PointerMoved(field), button(true), button(false)] {
+            sent.replace(vec![event]);
+            h.frames(1);
+        }
+        h.frames(2);
+    };
+    for (key, shown, no_depth) in
+        [(super::sizes::CB_DEPTH, "cb_depth", true), (super::sizes::DIAMETER, "diameter", false), (super::sizes::CB_DIAMETER, "cb_diameter", true)]
+    {
+        click(&mut h, key);
+        assert_eq!(handles(&mut h), [shown], "typing in {key}");
+        assert_eq!(depth(), !no_depth, "typing in {key}");
+    }
+}
+
 /// With the counterbore of a hole of 6 mm a quarter as high as the view, every grip is in the open
 /// and takes its pull, in a large and in a small window.
 #[test]

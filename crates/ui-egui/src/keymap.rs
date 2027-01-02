@@ -760,6 +760,32 @@ pub(crate) fn begun_by(app: &SolveApp, key: &str) -> Vec<(&'static str, String)>
         .collect()
 }
 
+/// The keys that, pressed where the view is now, wait for the second key of a shortcut of one of
+/// `commands`.
+pub(crate) fn firsts_of(app: &SolveApp, commands: &[&str]) -> Vec<String> {
+    let mut firsts: Vec<String> = commands.iter().flat_map(|id| keys(app, id)).filter_map(|key| first_of(&key).map(str::to_owned)).collect();
+    firsts.sort_unstable();
+    firsts.dedup();
+    firsts.retain(|first| begun_by(app, first).iter().any(|(id, _)| commands.contains(id)));
+    firsts
+}
+
+/// Every two-key shortcut whose first key waits now, or would wait for one of `commands`
+/// ([`firsts_of`]): what a window that reads its keyboard without the app goes by.
+pub(crate) fn two_keys_from(app: &SolveApp, commands: &[&str]) -> Vec<String> {
+    let firsts = firsts_of(app, commands);
+    let waits = waiting_first(app);
+    if firsts.is_empty() && waits.is_none() {
+        return Vec::new();
+    }
+    command_specs()
+        .into_iter()
+        .flat_map(|c| keys_for_spec(app, c))
+        .filter(|key| first_of(key).is_some_and(|first| Some(first) == waits || firsts.iter().any(|f| f == first)))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Wait for the second key of a two-key shortcut that `key` begins.
 pub(crate) fn wait_for_second(app: &mut SolveApp, key: String, now: f64) {
     app.keymap.first_key = Some(FirstKey { key, at: now });
@@ -786,14 +812,21 @@ pub(crate) fn take_first_from_before(app: &mut SolveApp, ctx: &egui::Context) {
 /// Stop waiting once the time is up, or the pointer or a text field takes over.
 pub(crate) fn drop_stale_first(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(at) = app.keymap.first_key.as_ref().map(|first| first.at) else { return };
-    let stale = ctx.input(|i| {
-        !(0.0..SECOND_KEY_SECONDS).contains(&(i.time - at))
-            || i.pointer.any_pressed()
-            || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
-    });
-    if stale || capturing(app) || ctx.text_edit_focused() || ui_kit::Menu::any_open(ctx) || ui_kit::Container::modal_input_blocked(ctx) {
+    let late = ctx.input(|i| !(0.0..SECOND_KEY_SECONDS).contains(&(i.time - at)));
+    if late || capturing(app) || input_ends_wait(ctx) {
         app.keymap.first_key = None;
     }
+}
+
+/// Whether the input of `ctx`'s window ends the wait for a second key: a press of the pointer, the
+/// window left for another, a text field, a menu or a modal card. A text field counts while its
+/// window has the keyboard: the first key may have come from a dialog's own window (#34244 review).
+pub(crate) fn input_ends_wait(ctx: &egui::Context) -> bool {
+    let (left, focused) = ctx.input(|i| {
+        let left = i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
+        (left || i.pointer.any_pressed(), i.focused)
+    });
+    left || (focused && ctx.text_edit_focused()) || ui_kit::Menu::any_open(ctx) || ui_kit::Container::modal_input_blocked(ctx)
 }
 
 /// Name the first key that waits beside the pointer, or at the foot of the window while the pointer is
@@ -2103,6 +2136,41 @@ mod tests {
 
     fn app() -> SolveApp {
         SolveApp::new(solidcraft_engine::Session::default(), Default::default())
+    }
+
+    /// A dialog in its own window steps and runs no key while Keyboard Shortcuts waits for one,
+    /// as the main window's shortcuts don't: the window's keys are held elsewhere then (#34244
+    /// review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_a_shortcut_is_captured() {
+        let mut a = app();
+        assert!(!crate::dialog_drag_undo::input_held_elsewhere(&a));
+        open_for(&mut a, "solid.extrude");
+        assert!(capturing(&a));
+        assert!(crate::dialog_drag_undo::input_held_elsewhere(&a));
+    }
+
+    /// Nor while a file is being picked: an Undo there would change the values the picker keeps
+    /// the docked card's editors from changing (#34244 review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_a_file_is_picked() {
+        let mut a = app();
+        a.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+        a.pick_open(|_, _| {});
+        assert!(crate::dialog_drag_undo::input_held_elsewhere(&a));
+        a.file_picker = None;
+        assert!(!crate::dialog_drag_undo::input_held_elsewhere(&a));
+    }
+
+    /// Nor while the design waits for a file to open, as the main window's shortcuts then do
+    /// nothing (#34244 review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_the_design_waits_for_a_file() {
+        let mut a = app();
+        assert!(!a.file_load_holds() && !crate::dialog_drag_undo::input_held_elsewhere(&a));
+        a.preferences.file_operations_wait = true;
+        a.file_load.queue_for_test();
+        assert!(a.file_load_holds() && crate::dialog_drag_undo::input_held_elsewhere(&a));
     }
 
     #[test]

@@ -447,9 +447,11 @@ fn choose(app: &mut SolveApp, d: &mut Dialog) {
         d.op_auto.set = Some(op);
         return;
     }
-    // No shown body to join: nothing to check.
+    // No shown body to join: nothing to check. Nor with no body at all, as after an Undo that took
+    // the last one while the window is open: the Cut chosen for it would refuse OK (#34244).
+    // Pinned by `an_undo_of_the_last_body_sets_the_window_back_to_new_body`.
     let shown = solidcraft_engine::shown_scope(&app.session);
-    if shown.as_ref().is_some_and(Vec::is_empty) {
+    if app.session.model.state().bodies.is_empty() || shown.as_ref().is_some_and(Vec::is_empty) {
         if let Some(slot) = operation(&mut d.kind) {
             *slot = NEW;
         }

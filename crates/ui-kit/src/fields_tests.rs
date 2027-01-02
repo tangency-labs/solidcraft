@@ -505,6 +505,184 @@ fn numeric_preview_pause_restarts_after_each_edit() {
     assert!(before && after);
 }
 
+/// (#34244 review) Two windows each keep a field's focus: the main window's field, holding a
+/// complete value, is drawn again while `2m` waits in the dialog's own window. The wait stays, so
+/// the preview does not take 2 m for the 2 mm being typed, and it ends at its own time.
+#[test]
+fn numeric_preview_waits_for_the_unit_typed_in_another_window() {
+    let ctx = context();
+    // Without this egui draws the window inside the main one, which has a single keyboard focus.
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let (mut main, mut dialog) = ("25".to_owned(), String::new());
+    let window = egui::ViewportId::from_hash_of("dialog");
+    // The dialog's window is drawn inside the main window's pass, as its host draws it.
+    let mut draw = |time: f64, typed: &str| {
+        let typed: Vec<_> = (!typed.is_empty()).then(|| egui::Event::Text(typed.into())).into_iter().collect();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: typed.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut result = None;
+        // The platform lists the dialog's window while it is open.
+        let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+        raw.viewports.insert(window, egui::ViewportInfo::default());
+        raw_frame(&ctx, raw, |ui| {
+            let ctx = ui.ctx().clone();
+            let in_window = ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                assert_eq!(ui.ctx().viewport_id(), window, "drawn in its own window");
+                let response = checked_field(ui, &mut dialog, "", false).1;
+                response.request_focus();
+                response.has_focus()
+            });
+            let response = checked_field(ui, &mut main, "", false).1;
+            response.request_focus();
+            result = Some((in_window && response.has_focus(), numeric_preview_ready(&ctx)));
+        });
+        (result.unwrap(), dialog.clone())
+    };
+    draw(0.0, "");
+    assert!(draw(0.01, "").0.0, "each window's field has its window's keyboard");
+    let ((_, ready), text) = draw(0.02, "2");
+    assert_eq!((ready, text.as_str()), (true, "2"), "a complete value is immediate");
+    let ((both, ready), text) = draw(0.03, "m");
+    assert_eq!((both, ready, text.as_str()), (true, false, "2m"), "the main window's field does not end the wait");
+    assert!(!draw(0.1, "").0.1, "nor in the frames after");
+    assert!(draw(0.6, "").0.1, "the pause ends it");
+}
+
+/// (#34244 review) A unit typed in the main window while one in the dialog's window is unfinished: each
+/// window's field holds the preview for itself. Finishing the main window's does not let the
+/// dialog's `2m` go while `2mm` is being typed. Fails when both share one record: the main window's
+/// replaced the dialog's, and took it along when it ended.
+#[test]
+fn numeric_preview_keeps_the_unfinished_unit_of_each_window() {
+    let ctx = context();
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let (mut main, mut dialog) = (String::new(), String::new());
+    let window = egui::ViewportId::from_hash_of("dialog");
+    let typed = |text: &str| -> Vec<egui::Event> { (!text.is_empty()).then(|| egui::Event::Text(text.into())).into_iter().collect() };
+    let mut draw = |time: f64, in_main: &str, in_dialog: &str| {
+        let events = typed(in_dialog);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: events.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut ready = None;
+        let mut raw = egui::RawInput { time: Some(time), events: typed(in_main), ..Default::default() };
+        raw.viewports.insert(window, egui::ViewportInfo::default());
+        raw_frame(&ctx, raw, |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                checked_field(ui, &mut dialog, "", false).1.request_focus();
+            });
+            checked_field(ui, &mut main, "", false).1.request_focus();
+            ready = Some(numeric_preview_ready(&ctx));
+        });
+        (ready.unwrap(), main.clone(), dialog.clone())
+    };
+    draw(0.0, "", "");
+    draw(0.01, "", "");
+    draw(0.02, "3", "2");
+    assert_eq!(draw(0.03, "", "m"), (false, "3".into(), "2m".into()));
+    assert!(!draw(0.04, "m", "").0, "both are unfinished");
+    assert_eq!(draw(0.05, "m", ""), (false, "3mm".into(), "2m".into()), "the main window's is finished, the dialog's is not");
+    assert!(!draw(0.06, "", "").0, "nor in the frame after");
+    assert!(draw(0.07, "", "m").0, "2mm is complete");
+}
+
+/// (#34244 review) A slow frame: the main window's next pass comes long after the pause, and the
+/// second `m` typed in the dialog's window is still queued there. While the platform lists that
+/// window the preview waits for it, so the field reaches `2mm` first; a window it no longer lists
+/// has closed and holds nothing up. Fails when elapsed time alone ends the wait: `2m` was taken.
+#[test]
+fn numeric_preview_waits_for_an_open_window_after_a_slow_frame() {
+    for open in [true, false] {
+        let ctx = context();
+        ctx.set_embed_viewports(false);
+        install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+        let mut dialog = String::new();
+        let window = egui::ViewportId::from_hash_of("dialog");
+        // Each pass asks for the preview before the dialog is drawn, as the app does.
+        let mut draw = |time: f64, typed: &str| {
+            let typed: Vec<_> = (!typed.is_empty()).then(|| egui::Event::Text(typed.into())).into_iter().collect();
+            egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+                let id = viewport.ids.this;
+                let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+                let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: typed.clone(), ..Default::default() };
+                ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+            });
+            let mut ready = None;
+            let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+            if open {
+                raw.viewports.insert(window, egui::ViewportInfo::default());
+            }
+            raw_frame(&ctx, raw, |ui| {
+                let ctx = ui.ctx().clone();
+                ready = Some(numeric_preview_ready(&ctx));
+                ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                    checked_field(ui, &mut dialog, "", false).1.request_focus();
+                });
+            });
+            (ready.unwrap(), dialog.clone())
+        };
+        draw(0.0, "");
+        draw(0.01, "");
+        draw(0.02, "2");
+        assert_eq!(draw(0.03, "m").1, "2m");
+        assert_eq!(draw(0.65, "m"), (!open, "2mm".to_owned()), "open {open}: the old text is let go only with its window gone");
+        assert!(draw(0.66, "").0, "open {open}: 2mm is complete");
+    }
+}
+
+/// #34244 review: a key typed in the field's window after its last pass, which came past the end of
+/// the pause, holds the preview until that window reads it: `2m` is not let go with an `m` on its
+/// way. Fails when the pass's time alone counts.
+#[test]
+fn numeric_preview_waits_for_typing_its_window_has_not_read() {
+    use solidcraft_window_gpu::waiting::{Waiting, set_waiting};
+    let ctx = context();
+    ctx.set_embed_viewports(false);
+    install_expressions(&ctx, std::sync::Arc::new(UnitExpressions));
+    let mut dialog = String::new();
+    let window = egui::ViewportId::from_hash_of("dialog");
+    let mut draw = |time: f64, typed: &str| {
+        let typed: Vec<_> = (!typed.is_empty()).then(|| egui::Event::Text(typed.into())).into_iter().collect();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            let id = viewport.ids.this;
+            let viewports = std::iter::once((id, egui::ViewportInfo::default())).collect();
+            let raw = egui::RawInput { viewport_id: id, viewports, time: Some(time), events: typed.clone(), ..Default::default() };
+            ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        let mut ready = None;
+        let mut raw = egui::RawInput { time: Some(time), ..Default::default() };
+        raw.viewports.insert(window, egui::ViewportInfo::default());
+        raw_frame(&ctx, raw, |ui| {
+            let ctx = ui.ctx().clone();
+            ready = Some(numeric_preview_ready(&ctx));
+            ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                checked_field(ui, &mut dialog, "", false).1.request_focus();
+            });
+        });
+        ready.unwrap()
+    };
+    draw(0.0, "");
+    draw(0.01, "");
+    draw(0.02, "2");
+    draw(0.03, "m");
+    // The window's last pass is past the pause's end, and the next `m` comes after it.
+    draw(0.65, "");
+    set_waiting(&ctx, window, Waiting { typing: true, ..Default::default() });
+    assert!(!draw(0.66, ""), "the typing is still to be read");
+    set_waiting(&ctx, window, Waiting::default());
+    assert!(draw(0.67, ""), "nothing waits");
+}
+
 #[test]
 fn numeric_preview_enter_waits_for_a_queued_edit_in_the_same_frame() {
     let ctx = context();

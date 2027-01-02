@@ -835,6 +835,26 @@ pub struct EditMenu {
     pub select_all: bool,
 }
 
+/// What the Edit actions would do to the widget with the keyboard in the window `ctx` draws; `None`
+/// while none has it.
+fn keyboard_menu(ctx: &egui::Context) -> Option<EditMenu> {
+    let id = ctx.memory(|m| m.focused())?;
+    Some(if let Some(state) = egui::text_edit::TextEditState::load(ctx, id) {
+        let selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
+        EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true }
+    } else if crate::ui_kit::grid_has_keyboard(ctx) {
+        EditMenu { cut: true, copy: true, paste: false, paste_text: true, select_all: true }
+    } else {
+        EditMenu::default()
+    })
+}
+
+/// What the Edit actions would do in a dialog's own window that has the keyboard, `ctx` drawing it: they
+/// are sent there ([`menu_edit`]).
+pub(crate) fn window_menu(ctx: &egui::Context) -> EditMenu {
+    keyboard_menu(ctx).unwrap_or_else(|| EditMenu { copy: labels_selected(ctx), ..EditMenu::default() })
+}
+
 /// What Cut, Copy, Paste and Select All would act on now: the text field with the keyboard (its
 /// selection), a table with it (which takes them all), selected label text, or the design (as the
 /// global shortcuts handle them). Another widget with the keyboard (a button) takes none of them.
@@ -842,15 +862,8 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
     if app.file_picker_busy() || app.file_load_holds() {
         return EditMenu::default();
     }
-    if let Some(id) = ctx.memory(|m| m.focused()) {
-        if let Some(state) = egui::text_edit::TextEditState::load(ctx, id) {
-            let selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
-            return EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true };
-        }
-        if crate::ui_kit::grid_has_keyboard(ctx) {
-            return EditMenu { cut: true, copy: true, paste: false, paste_text: true, select_all: true };
-        }
-        return EditMenu::default();
+    if let Some(menu) = crate::dialog_window::edit_menu(app, ctx).or_else(|| keyboard_menu(ctx)) {
+        return menu;
     }
     let design = crate::toolbar::design_clipboard(app);
     EditMenu {
@@ -860,6 +873,14 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
         paste_text: false,
         select_all: crate::toolbar::design_shown(app),
     }
+}
+
+/// Whether a text field or a table has the keyboard, in the dialog's own window while that has it and else in
+/// the main one: the menu bar's Undo and Redo are its own then ([`menu_edit`]). So are they, field or not,
+/// while that window's dialog is of a design shown beside the main window's.
+pub fn widget_has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
+    crate::dialog_window::edit_menu(app, ctx)
+        .map_or_else(|| ctx.egui_wants_keyboard_input(), |menu| menu.paste_text || crate::dialog_window::of_design_beside(app))
 }
 
 /// An Edit menu item chosen with the mouse (the macOS menu bar's).
@@ -884,14 +905,29 @@ pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInp
         let modifiers = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), shift, ..Default::default() };
         [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers })
     };
-    let widget = ctx.egui_wants_keyboard_input();
+    // The window with the keyboard: a dialog in a window of its own has its fields there.
+    let window = raw.viewports.iter().find(|(_, v)| v.focused == Some(true)).map_or(raw.viewport_id, |(id, _)| *id);
+    let own = window == crate::dialog_window::viewport();
+    let widget = if own { crate::dialog_window::field_has_keyboard(app) } else { ctx.egui_wants_keyboard_input() };
+    // The window's dialog may be of a design shown beside the main window's: its Undo is not this design's.
+    let beside = own && crate::dialog_window::of_design_beside(app);
+    let mut press = |app: &mut SolveApp, key: egui::Key, shift: bool| {
+        if own {
+            crate::dialog_window::press_there(app, shortcut(key, shift));
+        } else {
+            raw.events.extend(shortcut(key, shift));
+        }
+    };
     match edit {
-        MenuEdit::Cut => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCut),
-        MenuEdit::Copy => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCopy),
-        MenuEdit::Paste => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestPaste),
-        MenuEdit::Undo if widget => raw.events.extend(shortcut(egui::Key::Z, false)),
-        MenuEdit::Redo if widget => raw.events.extend(shortcut(egui::Key::Z, true)),
-        MenuEdit::SelectAll if widget => raw.events.extend(shortcut(egui::Key::A, false)),
+        MenuEdit::Cut => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCut),
+        MenuEdit::Copy => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestCopy),
+        MenuEdit::Paste => ctx.send_viewport_cmd_to(window, egui::ViewportCommand::RequestPaste),
+        MenuEdit::Undo if widget => press(app, egui::Key::Z, false),
+        MenuEdit::Redo if widget => press(app, egui::Key::Z, true),
+        MenuEdit::SelectAll if widget => press(app, egui::Key::A, false),
+        MenuEdit::Undo if beside => crate::dialog_window::choose_there(app, "edit.undo"),
+        MenuEdit::Redo if beside => crate::dialog_window::choose_there(app, "edit.redo"),
+        MenuEdit::SelectAll if beside => {}
         MenuEdit::Undo => crate::toolbar::FileAction::Undo.run(app),
         MenuEdit::Redo => crate::toolbar::FileAction::Redo.run(app),
         MenuEdit::SelectAll => app.start("select.all"),

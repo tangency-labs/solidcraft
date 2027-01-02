@@ -186,6 +186,9 @@ pub struct Harness {
     /// How long the last frame lets the window rest before the next one.
     #[cfg(test)]
     repaint_delay: std::time::Duration,
+    /// What the last frame asked the system to do with its windows, by window.
+    #[cfg(test)]
+    window_commands: Vec<(egui::ViewportId, egui::ViewportCommand)>,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
@@ -206,6 +209,9 @@ pub struct Harness {
     /// The pixels per point of the screen the window is on, as the platform reports it for each
     /// screen (none: not reported, and egui takes 1).
     pub screen_scale: Option<f32>,
+    /// Viewports whose native window the platform reports as open (it gives each a scale), as
+    /// eframe does once the system has made one: the harness itself opens none.
+    pub os_windows: Vec<egui::ViewportId>,
     /// The window does not have the platform's focus, as when a script drives the app while
     /// another window is in front.
     pub window_unfocused: bool,
@@ -264,6 +270,8 @@ impl Harness {
             opened: Vec::new(),
             #[cfg(test)]
             repaint_delay: std::time::Duration::MAX,
+            #[cfg(test)]
+            window_commands: Vec::new(),
             shapes: Vec::new(),
             last_raw_events: Vec::new(),
             #[cfg(test)]
@@ -275,6 +283,7 @@ impl Harness {
             frame_seconds: 1.0 / 60.0,
             size: egui::vec2(1600.0, 1000.0),
             screen_scale: None,
+            os_windows: Vec::new(),
             window_unfocused: false,
             was_unfocused: false,
             cam_mark: None,
@@ -399,6 +408,7 @@ impl Harness {
         #[cfg(test)]
         {
             self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+            self.window_commands = out.viewport_output.iter().flat_map(|(id, v)| v.commands.iter().map(|c| (*id, c.clone()))).collect();
         }
         self.shapes = out.shapes;
     }
@@ -435,6 +445,9 @@ impl Harness {
         if let Some(scale) = self.screen_scale {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
         }
+        for id in &self.os_windows {
+            raw.viewports.entry(*id).or_default().native_pixels_per_point = Some(1.0);
+        }
         raw
     }
 
@@ -468,6 +481,18 @@ impl Harness {
         for _ in 0..n {
             self.frame();
         }
+    }
+
+    /// For each of the next `n` frames, how often it gives the system's keyboard to window `id`.
+    #[cfg(test)]
+    pub(crate) fn focus_asked(&mut self, id: egui::ViewportId, n: usize) -> Vec<usize> {
+        let asked = |h: &Self| h.window_commands.iter().filter(|(to, c)| *to == id && matches!(c, egui::ViewportCommand::Focus)).count();
+        (0..n)
+            .map(|_| {
+                self.frame();
+                asked(self)
+            })
+            .collect()
     }
 
     /// Leaves the window alone for `seconds` after a frame: draws the frames it asks for when they

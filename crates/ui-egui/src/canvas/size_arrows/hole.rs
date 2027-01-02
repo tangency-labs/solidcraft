@@ -91,7 +91,7 @@ pub(in crate::canvas) fn show(
     // The handles that would be drawn, by their tips.
     let mut tips: Vec<(&str, Pos2)> = sizes.walls.iter().zip(&stands).filter_map(|(size, s)| Some((size.key, s.as_ref()?.1))).collect();
     tips.extend(grip.as_ref().map(|grip| (CS_ANGLE, grip.tip)));
-    let only = alone(&tips, depth.map(|(_, tip)| tip), APART * scale.max(1.0), || held(&ctx).or_else(|| focused(&ctx)));
+    let only = alone(&tips, depth.map(|(_, tip)| tip), APART * scale.max(1.0), || held(&ctx).or_else(|| focused(&ctx, d.opened)));
     let shown = |key: &str| match only {
         Alone::No => true,
         Alone::Hole => key == DIAMETER,
@@ -242,43 +242,65 @@ fn held(ctx: &egui::Context) -> Option<&'static str> {
     RECESS.into_iter().find(|key| crate::motion::primary_dragging(ctx, if *key == CS_ANGLE { sides_id() } else { arrow_id(key) }))
 }
 
-fn field_id() -> Id {
-    Id::unique("sc_hole_size_field")
+/// The field of a recess's size that has the keyboard in the Hole window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Field {
+    id: Id,
+    key: &'static str,
+    /// The native window it is drawn in: the dialog's own has its keyboard apart from the view's
+    /// (#12266).
+    window: egui::ViewportId,
+}
+
+/// Where the [`Field`] of the window opened as `opened` is kept.
+fn field_id(opened: u64) -> Id {
+    Id::unique("sc_hole_size_field").with(opened)
 }
 
 /// The recess's size whose value has the keyboard: in its box here, or in its field in the window
-/// ([`note_field`]).
-fn focused(ctx: &egui::Context) -> Option<&'static str> {
-    let id = ctx.memory(|m| m.focused())?;
-    let field = || ctx.data(|m| m.get_temp::<(Id, &'static str)>(field_id())).filter(|(field, _)| *field == id).map(|(_, key)| key);
-    RECESS.into_iter().find(|key| box_ids(key).1 == id).or_else(field)
+/// opened as `opened` ([`note_field`]). One in a window of its own counts while that has the system's
+/// keyboard, or nothing here has this one's.
+fn focused(ctx: &egui::Context, opened: u64) -> Option<&'static str> {
+    let here = ctx.memory(|m| m.focused());
+    let noted = ctx.data(|m| m.get_temp::<Field>(field_id(opened)));
+    let apart = noted.filter(|field| {
+        let active = || ctx.input(|i| i.raw.viewports.get(&field.window).is_some_and(|window| window.focused == Some(true)));
+        field.window != ctx.viewport_id() && (here.is_none() || active())
+    });
+    if let Some(field) = apart {
+        return Some(field.key);
+    }
+    let here = here?;
+    RECESS.into_iter().find(|key| box_ids(key).1 == here).or_else(|| noted.filter(|field| field.id == here).map(|field| field.key))
 }
 
-/// Notes which of the Hole window's fields has the keyboard, once the window is drawn: the view
-/// comes before it, so its handles ask in the next frame.
-pub(crate) fn note_field(ctx: &egui::Context, d: &Dialog) {
-    let Kind::Hole { kind, .. } = &d.kind else { return };
-    let Some((id, field)) = ctx.memory(|m| m.focused()).and_then(|id| Some((id, ctx.read_response(id)?.rect))) else { return };
-    let ours = match kind {
-        1 => [CB_DIAMETER, CB_DEPTH],
-        2 => [CS_DIAMETER, CS_ANGLE],
-        _ => return,
+/// Notes which of the Hole window's fields has the keyboard, once the window is drawn, in the pass
+/// of the native window it is in: the view comes before it, so its handles ask in the next frame.
+/// Whether that changed, and the view has to be drawn again.
+pub(crate) fn note_field(ctx: &egui::Context, d: &Dialog) -> bool {
+    let Kind::Hole { kind, .. } = &d.kind else { return false };
+    let ours: &[&'static str] = match kind {
+        1 => &[CB_DIAMETER, CB_DEPTH],
+        2 => &[CS_DIAMETER, CS_ANGLE],
+        _ => &[],
     };
-    let at = |key: &&str| crate::scenario::rect_of(&format!("dialog:widget:{}", label(&d.kind, key))).is_some_and(|r| r.contains(field.center()));
-    let noted = ours.into_iter().find(at);
+    let typed = ctx.memory(|m| m.focused()).and_then(|id| Some((id, ctx.read_response(id)?.rect.center())));
+    let noted = typed.and_then(|(id, at)| {
+        let holds = |key: &&str| crate::scenario::rect_of(&format!("dialog:widget:{}", label(&d.kind, key))).is_some_and(|r| r.contains(at));
+        Some(Field { id, key: ours.iter().copied().find(holds)?, window: ctx.viewport_id() })
+    });
+    let slot = field_id(d.opened);
     let was = ctx.data_mut(|m| {
-        let was = m.get_temp::<(Id, &'static str)>(field_id());
+        let was = m.get_temp::<Field>(slot);
         match noted {
-            Some(key) => {
-                m.insert_temp(field_id(), (id, key));
+            Some(field) => {
+                m.insert_temp(slot, field);
             }
-            None => m.remove::<(Id, &'static str)>(field_id()),
+            None => m.remove::<Field>(slot),
         }
         was
     });
-    if was != noted.map(|key| (id, key)) {
-        ctx.request_repaint();
-    }
+    was != noted
 }
 
 /// The value box of the recess's size `key`: its area and its field.

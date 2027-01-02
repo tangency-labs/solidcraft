@@ -21,7 +21,7 @@ pub use host::*;
 pub use interaction::*;
 pub use layout::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{DesktopNativeAdapter, NativeMonitor};
+pub use native::{DesktopNativeAdapter, NativeMonitor, has_os_window};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_ui::{
     ActionPlace as NativeActionPlace, CardWindow as NativeCardWindow, WindowAction as NativeWindowAction, WindowControl as NativeWindowControl,

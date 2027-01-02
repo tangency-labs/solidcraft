@@ -868,6 +868,36 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
     assert!(!crate::shell::covered(&h.app, over));
 }
 
+/// With the dialog in its own window (#12266) no card stands in the view (#34244 review): Edit
+/// Plate… still opens the large sketch, against the view's right edge; docking the dialog moves it
+/// beside the card, and moving the dialog out again leaves it open. Before, the window took its
+/// place from the card alone, so without one the button showed nothing.
+#[test]
+fn end_plate_edit_plate_window_opens_with_the_dialog_in_its_own_window() {
+    let mut h = editor();
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    let out = |h: &crate::scenario::Harness| h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d));
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(out(&h), "the dialog is in its own window");
+    assert_eq!(h.app.viewport.dialog_rect, None, "no card in the view");
+    open_window(&mut h);
+    let (_, open, _) = canvas(&h, "moved out");
+    let alone = open.window_rect.expect("the window is drawn");
+    assert!(open.big.rect.is_some_and(|sketch| alone.contains_rect(sketch)), "with its sketch: {alone:?} {:?}", open.big.rect);
+    assert!(h.app.viewport.rect.is_some_and(|view| view.contains_rect(alone)), "inside the view: {alone:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    let (beside, card) = (canvas(&h, "docked").1.window_rect.expect("still open"), h.app.viewport.dialog_rect.expect("the card is back"));
+    assert!(!out(&h) && beside.right() <= card.left(), "left of the card: {beside:?} {card:?}");
+    assert!(alone.right() > beside.right() + 0.5 * card.width(), "without the card it takes the view's edge: {alone:?} {beside:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(out(&h));
+    assert_eq!(canvas(&h, "moved out again").1.window_rect, Some(alone), "an open window stays open as the dialog moves out");
+}
+
 /// The Edit Plate sketch and the model view each move only for their own input: a pan in the
 /// model leaves the sketch where it is, and a pan in the sketch leaves the model.
 #[test]
@@ -1936,6 +1966,57 @@ fn end_plate_make_type_applies_then_splits_then_opens_the_new_type() {
     assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
     let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|e| e.0);
     assert_eq!(editing, made.iter().find(|t| t.1 == "EP-2").map(|t| t.0), "EP-2's editor is open");
+}
+
+/// #34244 review: Make EP-2 clicked in the frame in which Ctrl+Z reaches the dialog's own window waits for
+/// that Undo, as the dialog's OK does, and still moves the end afterwards. Fails when the click runs
+/// OK at once.
+#[test]
+fn end_plate_make_type_waits_for_the_undo_pressed_before_it() {
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = std::rc::Rc::clone(&sent);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
+        let raw = egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 900.0))),
+            events: events.take(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    let mut h = two_ends_on_the_mating_surface();
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("ui.dialog_pop_out");
+    h.frames(2);
+    let boxes = |h: &crate::scenario::Harness| {
+        h.app.session.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Box { .. })).count()
+    };
+    h.app.run("solid.box", json!({"corner": [900, 900, 0], "length": 5, "width": 5, "height": 5})).expect("a box to undo");
+    assert_eq!(boxes(&h), 1);
+    h.frames_after_preview(10);
+    let mut kinds = mating_answer();
+    kinds[0]["ends"] = json!([2]);
+    kinds[1]["ends"] = json!([1]);
+    h.app.preview.report.as_mut().expect("the preview answers")["mating"] = kinds;
+    h.frames(3);
+    let at = h.widget("Make EP-2 for this end…").expect("the Make button on the face in conflict");
+    let pos = egui::pos2(at[0] as f32, at[1] as f32);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+    h.frame_with(vec![button(true)]);
+    let modifiers = egui::Modifiers::COMMAND;
+    sent.replace(vec![egui::Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }]);
+    h.frame_with(vec![button(false)]);
+    assert!(h.app.applying.is_none() && boxes(&h) == 1, "OK waits for the Undo, which has not run yet");
+    frames_until(&mut h, |h| types(h).len() == 2 && h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()));
+    let made = types(&h);
+    assert_eq!(made.iter().map(|(_, m, n)| (m.as_str(), *n)).collect::<Vec<_>>(), [("EP-1", 1), ("EP-2", 1)], "{made:?} {:?}", h.app.status);
+    assert_eq!(boxes(&h), 0, "the box was undone first");
 }
 
 /// After an Undo the next feature's id is past the ones given out before, not the design's own counter: the

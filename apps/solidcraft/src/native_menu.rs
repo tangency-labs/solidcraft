@@ -274,7 +274,7 @@ impl NativeMenu {
     }
 
     fn update(&self, app: &SolveApp, ctx: &egui::Context) {
-        let focus = ctx.egui_wants_keyboard_input();
+        let focus = solidcraft_ui_egui::edit_clipboard::widget_has_keyboard(app, ctx);
         self.menu.update(|id, params| match entry_of(id, params) {
             Some(Entry::File(action)) => action.menu_enabled(app, focus),
             Some(Entry::Help(item)) => solidcraft_ui_egui::help::available(app, item),

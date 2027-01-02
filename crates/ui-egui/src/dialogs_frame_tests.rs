@@ -4408,6 +4408,37 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
 }
 
+/// (#34244 review) The section picker stays at hand with the Frame Member dialog in its own window
+/// (#12266), against the view's right edge, and comes back beside the card once that docks. Fails
+/// when the sheet takes its place from the card alone: without one it was not drawn.
+#[test]
+fn frame_section_picker_opens_with_the_dialog_in_its_own_window() {
+    use crate::frame_section_picker::{SectionSource, window_rect};
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    h.app.start("frame.member");
+    h.frames(2);
+    let Some(Kind::Frame(m)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Frame Member dialog") };
+    m.section_source = SectionSource::Sketch;
+    m.picker.open = true;
+    h.frames(2);
+    let (beside, card) = (window_rect(&h.app).expect("the sheet"), h.app.viewport.dialog_rect.expect("the card"));
+    assert!(beside.right() <= card.left(), "left of the card: {beside:?} {card:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d)), "in its own window");
+    assert_eq!(h.app.viewport.dialog_rect, None, "no card in the view");
+    let alone = window_rect(&h.app).expect("the sheet stays open");
+    assert!(h.app.viewport.rect.is_some_and(|view| view.contains_rect(alone)), "inside the view: {alone:?}");
+    assert!(alone.right() > beside.right() + 0.5 * card.width(), "at the view's edge: {alone:?} {beside:?}");
+    h.app.start("ui.dialog_pop_out");
+    h.frames(4);
+    assert_eq!(window_rect(&h.app), Some(beside), "beside the card again");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Joint Plate (#21885)
 
@@ -6204,6 +6235,65 @@ fn the_joint_plate_dialog_answers_its_buttons_with_fabrication_rules_open() {
     h.frames(2);
     assert!(h.app.dialog.is_none(), "the dialog's Cancel closed it with the window open");
     assert!(!crate::dialogs_fabrication_rules::is_open(&h.ctx, h.app.dialog.as_ref()));
+}
+
+/// The Fabrication Rules window is drawn in the main window, also while the Joint Plate dialog is in
+/// its own (#12266): the system's keyboard goes there with it, once, and an Enter or Escape pressed in
+/// the dialog's window meanwhile neither makes the plate nor closes the dialog.
+#[test]
+fn fabrication_rules_take_the_keyboard_from_the_dialogs_own_window() {
+    use crate::dialogs_fabrication_rules::Shown;
+    let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let events = std::rc::Rc::clone(&sent);
+    egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+        let id = viewport.ids.this;
+        let info = egui::ViewportInfo { native_pixels_per_point: Some(1.0), focused: Some(true), ..Default::default() };
+        let raw = egui::RawInput {
+            viewport_id: id,
+            viewports: std::iter::once((id, info)).collect(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 900.0))),
+            events: events.take(),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+    });
+    let mut h = crate::scenario::Harness::new();
+    let (app, m) = joint_plate_k();
+    *h.app = app;
+    h.app.home.open = false;
+    h.ctx.set_embed_viewports(false);
+    h.os_windows.push(crate::dialog_window::viewport());
+    let d = eurocode_dialog(&mut h.app, &m);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.app.start("ui.dialog_pop_out");
+    h.frames(3);
+    let features = h.app.session.doc.features.len();
+    let out = |h: &crate::scenario::Harness| h.app.dialog.as_ref().is_some_and(|d| crate::dialog_window::shows(&h.app.dialog_window, d));
+    let rules = |h: &crate::scenario::Harness| crate::dialogs_fabrication_rules::is_open(&h.ctx, h.app.dialog.as_ref());
+    assert!(out(&h) && !rules(&h), "the dialog is in its own window, without the rules");
+    assert!(h.app.dialog_window.prompt_focused.is_none(), "nothing to type in the main window yet");
+    crate::dialogs_fabrication_rules::open(&h.ctx, &h.app.preferences.joint_rule_sets, Shown::default());
+    assert_eq!(h.focus_asked(egui::ViewportId::ROOT, 3), [1, 0, 0], "the system's keyboard moves to the main window, once");
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    for k in [egui::Key::Enter, egui::Key::Escape] {
+        for pressed in [true, false] {
+            sent.replace(vec![key(k, pressed)]);
+            h.frames(1);
+            assert!(sent.borrow().is_empty(), "the dialog's window has read {k:?}");
+        }
+        h.frames(2);
+        assert!(out(&h) && rules(&h), "{k:?} closed neither");
+        assert!(h.app.applying.is_none(), "{k:?} started no plate");
+        assert_eq!(h.app.session.doc.features.len(), features, "{k:?} made no plate");
+    }
+    // With the rules closed the dialog's window has its keys back.
+    crate::dialogs_fabrication_rules::close(&h.ctx);
+    h.frames(2);
+    assert!(h.app.dialog_window.prompt_focused.is_none(), "the next one asks again");
+    sent.replace(vec![key(egui::Key::Escape, true)]);
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "Escape cancels the dialog");
 }
 
 /// The Fabrication Rules window at 1600 × 1000 with a company set shown: every action is on screen

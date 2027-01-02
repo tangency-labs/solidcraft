@@ -587,8 +587,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Completions are offered only when the Parameters dialog is open or a focused expression
     // box actually wants suggestions (not when a viewport pick focuses a numeric+unit box like
     // `2 mm`, #24011), so picking or agent commands do not evaluate every parameter unnecessarily.
-    let requested = ctx.data(|d| d.get_temp::<u64>(needs_completions_id())).is_some_and(|frame| frame == ctx.cumulative_frame_nr());
-    if app.params.is_some() || requested {
+    if app.params.is_some() || completions_requested(ctx) {
         publish(app, ctx);
     }
     // The shortcut handler defers Escape to the top modal when viewport
@@ -2143,18 +2142,32 @@ fn cache_id() -> egui::Id {
     egui::Id::unique("sc_param_completions")
 }
 
+/// Drops the names expression boxes complete from.
+#[cfg(test)]
+pub(crate) fn drop_completions(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<Cache>(cache_id()));
+}
+
 fn needs_completions_id() -> egui::Id {
     egui::Id::unique("sc_param_completions_needed")
 }
 
 /// Ask [`show`] to publish completions at the end of this frame for a focused expression box
 /// that actually wants suggestions (#24011). Requests a repaint when the cache is not yet built.
+/// Counted in the main window's frames: the box may be in a dialog's own window, which counts its own
+/// (#34244 review).
 pub(crate) fn request_completions(ctx: &egui::Context) {
-    let frame = ctx.cumulative_frame_nr();
+    let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
     ctx.data_mut(|d| d.insert_temp(needs_completions_id(), frame));
     if ctx.data(|d| d.get_temp::<Cache>(cache_id())).is_none() {
         ctx.request_repaint();
     }
+}
+
+/// Whether an expression box asked for its completions in this frame ([`request_completions`]).
+pub(crate) fn completions_requested(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+    ctx.data(|d| d.get_temp::<u64>(needs_completions_id())) == Some(frame)
 }
 
 fn cache_current(app: &SolveApp, ctx: &egui::Context) -> bool {

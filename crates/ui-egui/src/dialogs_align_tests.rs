@@ -192,6 +192,54 @@ fn undo_brings_removed_matches_back_after_a_click_on_empty_space() {
     }
 }
 
+/// In the dialog's own window a click is judged by itself, not by the main window's tracker, and one
+/// that picked nothing forgot every step: Keep match lost its own step, and the kept match those
+/// before it (#34244 with #37728).
+#[test]
+fn a_click_in_the_dialogs_own_window_keeps_the_steps_to_a_kept_match() {
+    use crate::dialog_drag_undo::{before, before_change, forget, picked_in_window, step};
+    let mut h = plate_and_peg();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    let picks = h.app.dialog.as_ref().unwrap().inputs.clone();
+    align_click(&mut h, "action:keep_match");
+    let d = h.app.dialog.as_mut().unwrap();
+    let state = |d: &crate::dialogs::Dialog| (d.inputs.clone(), format!("{:?}", d.align_matches));
+    let kept = state(d);
+    // As the window's pass judges a click there: a step is kept, or everything is forgotten.
+    let click = |d: &mut crate::dialogs::Dialog, change: &dyn Fn(&mut crate::dialogs::Dialog)| {
+        let values = before(d);
+        change(d);
+        let picked = picked_in_window(d, values);
+        if !picked {
+            forget(d);
+        }
+        picked
+    };
+
+    assert!(!click(d, &|_| {}), "a click on nothing is no step");
+    let clear = |d: &mut crate::dialogs::Dialog| {
+        before_change(d);
+        d.align_matches = Some(Default::default());
+    };
+    assert!(click(d, &clear), "Clear matches is a step");
+    let cleared = state(d);
+    assert!(cleared != kept);
+    assert!(step(d, true) && state(d) == kept, "Clear matches goes back in one step");
+    assert!(step(d, false) && state(d) == cleared, "and again");
+    assert!(step(d, true) && state(d) == kept);
+
+    // A pick taken out with its row's button is no pick, and goes back too.
+    d.inputs = picks.clone();
+    let paired = state(d);
+    assert!(click(d, &|d| d.inputs[2].items.clear()), "a pick taken out is a step");
+    assert!(state(d) != paired);
+    assert!(step(d, true) && state(d) == paired, "the pick comes back");
+    assert!(step(d, true), "the steps before it are still there");
+    assert_eq!(d.inputs, picks, "Keep match goes back to its pair");
+}
+
 /// Hiding a body or showing it again changes no model, so the matches picked on it stay good. A
 /// change to the model does make them stale, and OK is refused (review of #37748).
 #[test]

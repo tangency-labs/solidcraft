@@ -16,6 +16,7 @@ pub mod painter;
 pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
+pub mod waiting;
 
 /// Optional platform-provided presentation target for a native window's [`wgpu::Surface`].
 ///

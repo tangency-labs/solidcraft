@@ -108,6 +108,9 @@ pub(crate) struct DragUndo {
     clicked: Option<Values>,
     /// Something was picked into the dialog since the last press ([`DragUndo::picked`]).
     picked: bool,
+    /// One of the dialog's own buttons kept a step ([`keep_now`]) since [`before`]: the click in
+    /// the dialog's own window that pressed it is no second step.
+    stepped: bool,
     undo: Vec<Values>,
     redo: Vec<Values>,
 }
@@ -195,18 +198,13 @@ fn keeps_matches(d: &Dialog) -> bool {
 /// Decide what the last click without a handle drag was: one that picked something, or changed
 /// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
 /// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
-fn settle(d: &mut Dialog) {
+pub(crate) fn settle(d: &mut Dialog) {
     let held = keeps_matches(d);
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            // A pick of the profiles a form already had changes only which sketches were picked in.
-            if before.inputs != d.inputs
-                || before.auto != d.auto
-                || before.profiles_picked_in != d.profiles_picked_in
-                || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
-            {
-                track.keep(before);
+            if changed_by_pick(&before, d) {
+                d.drag_undo.keep(before);
             }
         }
         // A pick taken out in the dialog goes back too; a click on empty space changed nothing.
@@ -221,26 +219,89 @@ fn settle(d: &mut Dialog) {
     }
 }
 
+/// Whether a pick changed `d` from `before`. A pick of the profiles a form already had changes only
+/// which sketches were picked in.
+fn changed_by_pick(before: &Values, d: &Dialog) -> bool {
+    before.inputs != d.inputs
+        || before.auto != d.auto
+        || before.profiles_picked_in != d.profiles_picked_in
+        || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
+}
+
+/// The dialog's values before a click in its own window, for [`picked_in_window`].
+pub(crate) struct Before(Values);
+
+pub(crate) fn before(d: &mut Dialog) -> Before {
+    d.drag_undo.stepped = false;
+    Before(Values::of(d))
+}
+
+/// A pick made by a click in the dialog's own window (Apply to N or Remove from N in a detached
+/// Endplate Connector, #34244 review): the window's presses reach no tracker, so the values from
+/// before the click go back with Undo as one step, as a docked click that picked does. While Align
+/// keeps matches, a pick taken out by the click goes back too, as in [`settle`]. True when the
+/// click picked, took a pick out or pressed one of the dialog's own step buttons.
+pub(crate) fn picked_in_window(d: &mut Dialog, before: Before) -> bool {
+    let Before(before) = before;
+    if !std::mem::take(&mut d.drag_undo.picked) {
+        if d.drag_undo.stepped {
+            return true;
+        }
+        let taken_out = keeps_matches(d) && before.inputs != d.inputs;
+        if taken_out {
+            d.drag_undo.keep(before);
+        }
+        return taken_out;
+    }
+    if changed_by_pick(&before, d) {
+        d.drag_undo.keep(before);
+    }
+    true
+}
+
+/// Whether text was typed, pasted, cut or deleted in `ctx`'s window this frame: a value typed
+/// after a drag is kept, so the drags before it are forgotten.
+pub(crate) fn typed(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut)
+                || matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty())
+                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
+        })
+    })
+}
+
+/// The click under way was no edit of the form (the docked header's Pop Out Dialog, which only
+/// moves the form to its own window): it is dropped unsettled, so the drags and picks before it
+/// stay on the Undo stack (#34244 review).
+pub(crate) fn drop_click(d: &mut Dialog) {
+    let track = &mut d.drag_undo;
+    track.clicked = None;
+    track.picked = false;
+}
+
+/// Forgets the dialog's handle drags and picks, as typing does ([`typed`]), unless Align keeps
+/// matches. A size arrow still held goes back to where it was pressed, whatever is typed meanwhile,
+/// in either window (#41195).
+pub(crate) fn forget(d: &mut Dialog) {
+    if keeps_matches(d) {
+        return;
+    }
+    let track = &mut d.drag_undo;
+    let (pressed, pull) = (track.pressed.take(), track.pull);
+    track.forget();
+    if pull != Pull::None {
+        (track.pressed, track.pull) = (pressed, pull);
+    }
+}
+
 /// Once a frame, before the canvas handles draw: `pressed` is a primary press this frame, `down`
 /// whether the primary button is held, and `dragging` whether a handle was dragged in the
 /// previous frame. A press that ends after a drag keeps the values from before it for Undo.
 pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down: bool, dragging: bool) {
     let Some(d) = app.dialog.as_mut() else { return };
-    let typed = ctx.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(e, egui::Event::Text(_) | egui::Event::Paste(_))
-                || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
-        })
-    });
-    if typed && !keeps_matches(d) {
-        let track = &mut d.drag_undo;
-        let (pressed, pull) = (track.pressed.take(), track.pull);
-        track.forget();
-        // A size arrow still held goes back to where it was pressed, whatever is typed meanwhile
-        // (#41195).
-        if pull != Pull::None {
-            (track.pressed, track.pull) = (pressed, pull);
-        }
+    if typed(ctx) {
+        forget(d);
     }
     settle(d);
     if pressed {
@@ -291,6 +352,7 @@ fn keep_now(d: &mut Dialog, before: Values) {
     track.dragged = false;
     track.clicked = None;
     track.picked = false;
+    track.stepped = true;
     track.keep(before);
 }
 
@@ -324,25 +386,39 @@ pub(crate) fn taken_back(d: &mut Dialog) {
 /// so the design's history and the value box's own text undo are left alone. False when nothing
 /// went back or again: the key then works as before.
 pub(crate) fn keys(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    let Some(d) = app.dialog.as_ref() else { return false };
+    let Some(value_focus) = app.dialog.as_ref().map(Dialog::value_focus) else { return false };
+    let stepped = pressed(ctx, value_focus, |key| {
+        let commands = crate::keymap::commands_for(app, key);
+        let mut done = |back| app.dialog.as_mut().is_some_and(|d| step(d, back));
+        if commands.contains(&"edit.undo") && done(true) {
+            Some(true)
+        } else if commands.contains(&"edit.redo") && done(false) {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    stepped.is_some()
+}
+
+/// The first chord pressed in `ctx`'s window that `step_of` takes (by its key name), consumed so
+/// no field sees it: only while nothing has the keyboard or the dialog's value field
+/// (`value_focus`) has it. Both windows of a dialog read their Undo and Redo through it (#12266).
+pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut step_of: impl FnMut(&str) -> Option<bool>) -> Option<bool> {
     let focus = ctx.memory(|memory| memory.focused());
-    if focus.is_some() && focus != d.value_focus() {
-        return false;
+    if focus.is_some() && focus != value_focus {
+        return None;
     }
     // Any key: Undo and Redo may be bound to other keys than Z and Y.
     let presses: Vec<crate::keymap::ChordKey> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
-    for press in presses {
+    presses.into_iter().find_map(|press| {
         // In the value box AltGr types (AltGr+Z is `ż` on a Polish keyboard); elsewhere AltGr
         // is Ctrl+Alt on Windows (#23867).
         let mods = if focus.is_some() { press.raw } else { press.modifiers };
-        let commands = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, mods));
-        let done = (commands.contains(&"edit.undo") && step(app, true)) || (commands.contains(&"edit.redo") && step(app, false));
-        if done {
-            ctx.input_mut(|i| i.consume_key(press.raw, press.key));
-            return true;
-        }
-    }
-    false
+        let back = step_of(&crate::keymap::key_name(press.key, mods))?;
+        ctx.input_mut(|i| i.consume_key(press.raw, press.key));
+        Some(back)
+    })
 }
 
 /// [`keys`] for the Undo or Redo button and menu item: true when the open dialog had a handle
@@ -355,7 +431,7 @@ pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
         track.pressed = None;
         track.clicked = None;
     }
-    step(app, back)
+    step(d, back)
 }
 
 /// Whether [`button`] has something to take back (`back`) or to bring back, for the button to be
@@ -367,11 +443,57 @@ pub(crate) fn offers(app: &SolveApp, back: bool) -> bool {
     })
 }
 
-/// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
+/// Whether something else holds the app's input, so a dialog's own window steps nothing and runs
+/// no command: an issue report being reviewed, a file being picked or opened while the design waits for it, the app bar being customised, a
+/// modal card, or Keyboard Shortcuts waiting for a key, which the main window's shortcuts also leave alone
+/// (#34244 review).
+pub(crate) fn input_held_elsewhere(app: &SolveApp) -> bool {
+    app.issue_report.draft.is_some()
+        || app.file_picker_busy()
+        || app.file_load_holds()
+        || app.toolbar_custom.app_bar_customizing
+        || crate::ui_kit::input_blocked()
+        || crate::keymap::capturing(app)
+}
+
+/// The keys that would step `d` back or forward now, for its own window, which reads its keyboard
+/// without the app ([`crate::dialog_window::show`]): a direction with nothing to step has none,
+/// so its keys still reach the window's fields.
+pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords {
+    let track = &d.drag_undo;
+    let sketch = |back| matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back));
+    let free = track.pressed.is_none();
+    let back = sketch(true) || (free && (!track.undo.is_empty() || track.clicked.is_some()));
+    let forward = sketch(false) || (free && !track.redo.is_empty());
+    let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
+    let commands = ["ui.dialog_ok", "ui.dialog_apply", "ui.dialog_pop_out"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
+    let confirm = ["ui.dialog_ok", "ui.dialog_apply"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
+    let blocked = input_held_elsewhere(app);
+    // A click released in the window may pick in the same batch as an Undo (Apply to N): the
+    // pick is recorded before the step, so the window takes Undo then even with no step yet.
+    // Only the Endplate Connector picks from its own window; in any other dialog such a release
+    // picks nothing, and its Undo stays a field's text undo (#34244 review).
+    let undo_after_click = keys(free && matches!(d.kind, Kind::EndPlate(_)), "edit.undo");
+    crate::dialog_window::Chords {
+        undo: keys(back, "edit.undo"),
+        redo: keys(forward, "edit.redo"),
+        undo_after_click,
+        value_focus: d.value_focus(),
+        commands,
+        confirm,
+        blocked,
+        once: app.preferences.shortcut_again_ends_tool,
+        first: crate::keymap::waiting_first(app).map(str::to_owned),
+        pairs: crate::keymap::two_keys_from(app, &crate::dialog_window::COMMANDS),
+        box_left: crate::save_typed::box_left(app),
+        value_out: Default::default(),
+    }
+}
+
+/// Put the dialog's values back to before its last handle drag or pick (`back`), or to after
 /// the last one taken back; the Endplate Connector's last sketch edit first. False when there is
 /// none, or while the primary button is held.
-fn step(app: &mut SolveApp, back: bool) -> bool {
-    let Some(d) = app.dialog.as_mut() else { return false };
+pub(crate) fn step(d: &mut Dialog, back: bool) -> bool {
     // The Endplate Connector's sketch keeps its own edits (`end_plate_canvas`), taken back first.
     if let Kind::EndPlate(k) = &mut d.kind
         && crate::end_plate_canvas::step(k, back)
