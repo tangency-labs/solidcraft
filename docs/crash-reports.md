@@ -164,6 +164,9 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
       fault`, or `stack overflow` when the fault is just below the thread's stack), and it adds
       `si_code`, `thread_name`, `pid` and `frames`: up to 24 `module+offset symbol+offset` lines
       walked up the frame pointers from the faulting instruction, which the `backtrace` lists too.
+      There SolidCraft's own frames get their function names from the symbol index, when the start
+      that writes the report is the same version, commit and architecture as the run that crashed;
+      `frames` keeps what the handler wrote.
       The process still ends with the signal, so macOS also writes its own crash report, with every
       thread's stack: `~/Library/Logs/DiagnosticReports/solidcraft-<date>.ips` (Console ▸ Crash
       Reports), whose `pid` is the one in `native`.

@@ -106,6 +106,10 @@ fn hex(value: &str) -> Result<u64, String> {
 /// portable trees), `../Resources` (the macOS app bundle), `../lib/solidcraft` (Linux packages and
 /// the AppImage) and `../share/solidcraft` (FreeBSD).
 fn index_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = tests::INDEX.with_borrow(Clone::clone) {
+        return Some(path);
+    }
     let exe = std::env::current_exe().ok()?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let dir = exe.parent()?;
@@ -166,6 +170,41 @@ fn name_at(index: &Index, offset: u64, return_address: bool) -> Option<&str> {
     index.at(at).or_else(|| index.at(offset))
 }
 
+/// The link-time address of a macOS executable's image: the linker puts it right after the 4 GB a
+/// 64-bit process leaves unmapped. The index has link-time addresses, a recorded frame counts from
+/// the image.
+const MACOS_IMAGE: u64 = 0x1_0000_0000;
+
+/// Names this app's own frames in the walk a native crash handler recorded in an earlier run
+/// (`module+offset`, the faulting instruction first), which that handler could not: the shipped app
+/// has no symbol table. Only for a run of this same build and architecture, as another build has its
+/// functions elsewhere. The index is read only when a frame needs it; without a usable one, the
+/// frames stay as they are.
+pub(crate) fn name_recorded(walk: &mut [String]) {
+    let Some(exe) = std::env::current_exe().ok().and_then(|exe| Some(exe.file_name()?.to_str()?.to_owned())) else { return };
+    if walk.iter().any(|frame| recorded_offset(frame, &exe).is_some())
+        && let Some(index) = Index::bundled()
+    {
+        name_recorded_with(&index, &exe, walk);
+    }
+}
+
+fn name_recorded_with(index: &Index, exe: &str, walk: &mut [String]) {
+    for (depth, frame) in walk.iter_mut().enumerate() {
+        let Some(offset) = recorded_offset(frame, exe) else { continue };
+        // All but the faulting instruction are return addresses, as in `symbolize_at`.
+        if let Some(name) = offset.checked_add(MACOS_IMAGE).and_then(|at| name_at(index, at, depth > 0)) {
+            *frame = format!("{exe}+0x{offset:X} {}", shown(name));
+        }
+    }
+}
+
+/// The offset into the executable `exe` of a recorded frame, `None` for another module's.
+fn recorded_offset(frame: &str, exe: &str) -> Option<u64> {
+    let offset = frame.strip_prefix(exe)?.strip_prefix("+0x")?.split(' ').next()?;
+    u64::from_str_radix(offset, 16).ok()
+}
+
 /// A name as a report shows it: demangled, without the compiler's `.llvm.NNN` duplicate suffix.
 fn shown(name: &str) -> String {
     // `{:#}` leaves out the compiler's per-crate hash, as `std::backtrace` does.
@@ -177,10 +216,15 @@ fn shown(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn gzipped(text: &str) -> Vec<u8> {
+    thread_local! {
+        /// The index a test puts in the package's place, on its own thread.
+        pub(crate) static INDEX: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn gzipped(text: &str) -> Vec<u8> {
         use std::io::Write as _;
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(text.as_bytes()).expect("writes");
@@ -233,6 +277,36 @@ mod tests {
         assert_eq!(name_at(&index, 0x1100, true), Some("_ZN3x4last"));
         assert_eq!(name_at(&index, 0x10f0, true), Some("_ZN3x4first"));
         assert_eq!(name_at(&index, 0x10f1, false), Some("_ZN3x4last"));
+    }
+
+    #[test]
+    fn a_recorded_walk_gets_its_names_from_the_index() {
+        let text = format!(
+            "solidcraft-symbols 1\narch {}\nanchor 0x100001000\ntext 0x100003000\n0000000100001000 first\n0000000100002000 second\n",
+            std::env::consts::ARCH
+        );
+        let index = Index::parse(gzipped(&text).as_slice()).expect("parses");
+        let named = |walk: &[&str]| {
+            let mut walk: Vec<String> = walk.iter().map(ToString::to_string).collect();
+            name_recorded_with(&index, "SolidCraft", &mut walk);
+            walk
+        };
+        // The faulting instruction names the function it is in, a return address the one that called.
+        assert_eq!(named(&["SolidCraft+0x2000", "SolidCraft+0x2000"]), ["SolidCraft+0x2000 second", "SolidCraft+0x2000 first"]);
+        // A name the system found for a stripped app is not the function's.
+        assert_eq!(named(&["SolidCraft+0x1FFF _mh_execute_header+0x1FFF"]), ["SolidCraft+0x1FFF first"]);
+        // Other modules, addresses outside the app's code and lines of another form stay.
+        let kept = [
+            "libsystem_kernel.dylib+0x1000 __pthread_kill+0x8",
+            "SolidCraftHelper+0x1000",
+            "SolidCraft+0x10",
+            "SolidCraft+0x3001",
+            "SolidCraft+0xFFFFFFFFFFFFFFFF",
+            "SolidCraft+0x",
+            "0x0000000100001000",
+            "",
+        ];
+        assert_eq!(named(&kept), kept);
     }
 
     #[test]

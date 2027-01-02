@@ -1274,6 +1274,7 @@ impl Journal {
             "pid": std::process::id(),
             "version": build.version,
             "commit": build.commit,
+            "arch": std::env::consts::ARCH,
             "kernel": solidcraft_kernel::kernel_route(),
         })
         .to_string();
@@ -1700,6 +1701,22 @@ fn dead_journals(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Names the app's own frames of a native crash's `walk` from the package's symbol index (the browser
+/// has neither).
+fn name_recorded(walk: &mut [String]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::crash_symbols::name_recorded(walk);
+    #[cfg(target_arch = "wasm32")]
+    let _ = walk;
+}
+
+/// The run with this journal `header` was this very build on this architecture, so its addresses are
+/// this one's too.
+fn same_build(header: &Value, build: &Build) -> bool {
+    let is = |key: &str, value: &str| header.get(key).and_then(Value::as_str) == Some(value);
+    is("version", build.version) && is("commit", build.commit) && is("arch", std::env::consts::ARCH)
+}
+
 /// Report the app that held `journal` and died without a clean exit (an abort, a native crash,
 /// the process being killed), with what the journal knows. Nothing when the journal says the
 /// crash was reported; a crash already on file only has its count raised. The native crash
@@ -1748,6 +1765,8 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         return;
     }
     let field = |k: &str| native.as_ref().and_then(|n| n.get(k)).and_then(Value::as_str).map(|v| limited(v, 300));
+    // Where the handler's walk starts in the backtrace.
+    let mut walk_at = 0;
     let (message, location, signature_text, backtrace) = match &native {
         Some(_) => {
             let code = field("code").unwrap_or_else(|| "?".into());
@@ -1764,6 +1783,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
                     None => format!("on thread {t}"),
                 });
             }
+            walk_at = frames.len();
             // The handler's own walk up the stack (macOS): `module+offset symbol+offset`.
             if let Some(walk) = native.as_ref().and_then(|n| n.get("frames")).and_then(Value::as_array) {
                 frames.extend(walk.iter().filter_map(Value::as_str).take(MAX_FRAMES).map(|f| limited(f, 300)));
@@ -1834,7 +1854,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         started: now(),
         started_ms: now_ms(),
     };
-    let p = Panic { message, location, thread: "(unknown)".into(), backtrace, recovered: false, on_pool: false, signature: sig };
+    let mut p = Panic { message, location, thread: "(unknown)".into(), backtrace, recovered: false, on_pool: false, signature: sig };
     if let Ok(mut k) = state.known.lock()
         && let Some(e) = k.get_mut(&p.signature)
     {
@@ -1843,6 +1863,12 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         drop(k);
         bump(dir, &id, n);
         return;
+    }
+    // Only for a report that is written: reading the index takes a moment.
+    if same_build(&j.header, build)
+        && let Some(walk) = p.backtrace.get_mut(walk_at..)
+    {
+        name_recorded(walk);
     }
     let mut extra = from_journal(j);
     if let Some(status) = exit {
