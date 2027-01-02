@@ -99,6 +99,7 @@ pub mod joint_types;
 pub mod length_format;
 pub mod line_maths;
 pub mod measure;
+mod moved;
 mod newer;
 pub mod note;
 pub mod projection_symbol;
@@ -118,7 +119,7 @@ pub use fill::{
     ResolvedSketchFill, SheetFillProfile, SheetFillProfiles, SketchFill,
 };
 pub use newer::NewerDrawing;
-pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SketchWeights, SolvedSheetSketch};
+pub use sketch::{MAX_SHEET_SKETCHES, MAX_SHEET_SPLINE_DEGREE, Owner, SheetSketch, SketchWeights, SolvedSheetSketch};
 
 use balloon::Balloon;
 use by_id::ById;
@@ -834,8 +835,15 @@ impl Drawing {
         number
     }
 
+    /// Number presentation for a dimension's tolerance or limits: the drawing's decimal mark
+    /// ([`Drawing::decimal_marker`]) and every zero up to its decimals.
+    pub fn tolerance_number_format(&self) -> NumberFormat {
+        NumberFormat { marker: self.decimal_marker(), ..NumberFormat::default() }
+    }
+
     /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
-    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes,
+    /// the tolerance of a dimension or a frame):
     /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
     /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
     /// still does ([`Drawing::prints_as_saved`]).
@@ -1995,6 +2003,61 @@ impl Drawing {
                 gdt::Controls::Dimension(_) => {}
             }
         }
+        // Every field by name, so one added later does not build until it says here whether it refers to
+        // the model. The first eleven are the ones gone through below.
+        let Drawing {
+            views: _,
+            dimensions: _,
+            balloons: _,
+            centre_marks: _,
+            centre_lines: _,
+            centre_circles: _,
+            notes: _,
+            placed_symbols: _,
+            feature_frames: _,
+            datum_features: _,
+            weld_annotations: _,
+            format: _,
+            format_pending: _,
+            id: _,
+            name: _,
+            sources: _,
+            properties: _,
+            units: _,
+            drafting_profile: _,
+            length_format: _,
+            alternate_unit: _,
+            dates: _,
+            prints_as_saved: _,
+            projection: _,
+            updates: _,
+            language: _,
+            font: _,
+            line_group: _,
+            line_weights: _,
+            text_height: _,
+            tangent_edges: _,
+            centre_style: _,
+            pitch_text: _,
+            auto_centres: _,
+            dimension_spacing: _,
+            view_letters: _,
+            sheets: _,
+            thin_section_hatches: _,
+            cut_only_sections: _,
+            images: _,
+            sheet_images: _,
+            tables: _,
+            symbols: _,
+            gdt_standard: _,
+            revisions: _,
+            sketches: _,
+            fills: _,
+            patterns: _,
+            newer_file: _,
+            show_units: _,
+            load_warnings: _,
+        } = &*self;
         for view in &mut self.views {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {

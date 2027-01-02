@@ -168,6 +168,8 @@ struct EdgeData {
     curve: C3,
     acc: CurveAccuracy,
     faces: Vec<usize>,
+    /// The record edge's [`body::Edge::tolerance`].
+    tolerance: f64,
     kind: EdgeKind,
     /// The part of the curve to draw, when limited. Empty means fully omitted.
     ranges: Option<Vec<[f64; 2]>>,
@@ -532,6 +534,13 @@ fn prepare_until(
     if !b.faces.iter().all(|f| f.bound >= 0. && f.bound.is_finite()) {
         return Err(HlrError::Invalid("face bound"));
     }
+    if !b
+        .edges
+        .iter()
+        .all(|e| e.tolerance >= 0. && e.tolerance.is_finite())
+    {
+        return Err(HlrError::Invalid("edge tolerance"));
+    }
     if only.is_some_and(|(face, _)| face >= b.faces.len()) {
         return Err(HlrError::Invalid("face"));
     }
@@ -715,6 +724,7 @@ fn prepare_until(
             curve: c,
             acc,
             faces: list,
+            tolerance: b.edges.get(ei).map_or(0., |e| e.tolerance),
             kind,
             ranges: None,
         });
@@ -1113,10 +1123,15 @@ struct Track<'a> {
     /// chord lies up to its deviation inside the surface, and a ray tangent there leaves it
     /// again after about sqrt(2 * radius * deviation).
     own_eps: f64,
+    /// How far an edge may lie from its own faces' surfaces ([`body::Edge::tolerance`]); 0 for a
+    /// silhouette.
+    own_tol: f64,
     samples: Vec<(f64, [f64; 2])>,
     /// Per sample chord: the distance of the exact projected curve from it at its middle.
     sags: Vec<f64>,
     splits: Vec<f64>,
+    /// Where it is hidden by its own surface too close to it for `own_eps` ([`behind_cusps`]).
+    behind: Vec<[f64; 2]>,
 }
 
 impl Track<'_> {
@@ -1645,9 +1660,11 @@ fn lines_of_within(
                     own: e.faces.clone(),
                     bound: 0.,
                     own_eps,
+                    own_tol: e.tolerance,
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
+                    behind: Vec::new(),
                 });
             }
         }
@@ -1672,6 +1689,18 @@ fn lines_of_within(
                 continue;
             };
             for s in sils {
+                let own_eps = match s.acc {
+                    CurveAccuracy::Sampled {
+                        max_sample_deviation_mm: dev,
+                    } => (1e-9 * ctx.scale)
+                        .max(1e-6 * size)
+                        .max(far)
+                        .max(2. * (2. * size * dev).sqrt()),
+                    _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
+                };
+                let dl = p.local_dir(view.d);
+                let group = f.group.iter().filter_map(|g| def.faces.get(*g));
+                let behind = behind_cusps(s, &group.collect::<Vec<_>>(), dl, own_eps);
                 for r in &s.ranges {
                     stats.silhouettes += 1;
                     tracks.push(Track {
@@ -1682,18 +1711,12 @@ fn lines_of_within(
                         acc: s.acc,
                         own: f.group.clone(),
                         bound: *bound,
-                        own_eps: match s.acc {
-                            CurveAccuracy::Sampled {
-                                max_sample_deviation_mm: dev,
-                            } => (1e-9 * ctx.scale)
-                                .max(1e-6 * size)
-                                .max(far)
-                                .max(2. * (2. * size * dev).sqrt()),
-                            _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
-                        },
+                        own_eps,
+                        own_tol: 0.,
                         samples: Vec::new(),
                         sags: Vec::new(),
                         splits: s.turns.clone(),
+                        behind: behind.clone(),
                     });
                 }
             }
@@ -1899,6 +1922,36 @@ pub fn silhouettes_on(
     opts: &Options,
     workers: &dyn Workers,
 ) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_needed(def, None, p, view, opts, workers)
+}
+
+/// [`silhouettes_on`] for face `face` alone: the silhouettes that call gives for the face and the
+/// faces it shares them with, those on its surface. The other faces, which [`prepare_face`] keeps
+/// from the calls before, are not traced and do not count against [`Options::max_tracks`].
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes_on(
+    def: &Prepared,
+    face: usize,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
+    let needed: Vec<bool> = (0..def.faces.len()).map(|i| i == face).collect();
+    silhouettes_needed(def, Some(&needed), p, view, opts, workers)
+}
+
+/// [`silhouettes_on`] of the sets with a face `needed` only (all when `None`).
+fn silhouettes_needed(
+    def: &Prepared,
+    needed: Option<&[bool]>,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
     // A view is an orthonormal frame, as View::new makes it.
     let unit = |v: Vec3| v.is_finite() && (v.len() - 1.).abs() < 1e-9;
     if !(unit(view.x)
@@ -1925,7 +1978,7 @@ pub fn silhouettes_on(
     let Some(placed) = local.first() else {
         return Ok(Vec::new());
     };
-    let sets = body_silhouettes(def, placed.local_dir(view.d), None, opts, &ctx, true)?;
+    let sets = body_silhouettes(def, placed.local_dir(view.d), needed, opts, &ctx, true)?;
     let mut tracks = Vec::new();
     for (face, _, bound, sils) in &sets {
         for s in sils {
@@ -1942,9 +1995,11 @@ pub fn silhouettes_on(
                     own: Vec::new(),
                     bound: *bound,
                     own_eps: 0.,
+                    own_tol: 0.,
                     samples: Vec::new(),
                     sags: Vec::new(),
                     splits: Vec::new(),
+                    behind: Vec::new(),
                 });
             }
         }
@@ -4889,25 +4944,81 @@ fn classify(t: &Track, x: f64, ctx: &Ctx) -> Result<Visibility, HlrError> {
         .scene
         .get(t.placement)
         .ok_or(HlrError::Invalid("placement"))?;
+    if t.behind.iter().any(|r| x > r[0] && x < r[1]) {
+        return Ok(Visibility::Hidden);
+    }
     Ok(classify_point(
         ctx,
         t.placement,
         &t.own,
-        t.own_eps,
+        [t.own_eps, t.own_tol],
         own.apply(t.c3().at(x)),
     ))
 }
 
-/// Visibility of a world point on placement `placement` lying on its faces `own`.
+/// The parts of a traced outline just behind its `cusps`, seen along `d` in the body's frame, as
+/// far as the surface in front of them is nearer than twice `own_eps`. Along the sight line, `s`
+/// from the cusp's depth, the distance from the surface is (s - z)^2 (s + 2 z) to third order for
+/// the outline's point at depth `z`: where z > 0 the ray toward the viewer runs inside the body
+/// until it leaves through the surface at -2 z, or meets the surface there from outside. The point
+/// is hidden either way, by a face 3 z in front of it.
+/// A face within a bound of the surface has a cusp of its own, as near this one as the curve is to
+/// its outline. The outline's own faces, `faces`, may end short of the surface in front, so each
+/// point is asked for the sheet there ([`S3::sheet_in_front`]); from the first without one on, the
+/// rays decide.
+fn behind_cusps(
+    outline: &silhouette::Sil,
+    faces: &[&FaceData],
+    d: Vec3,
+    own_eps: f64,
+) -> Vec<[f64; 2]> {
+    let covered = |cusp: Vec3, p: Vec3| {
+        faces.iter().any(|f| {
+            let uv = f.surface.sheet_in_front(cusp, p, d);
+            uv.is_some_and(|uv| f.trim.contains(uv) == Some(true))
+        })
+    };
+    let C3::Polyline(pts) = &outline.curve else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &cusp in &outline.cusps {
+        let k = cusp as usize;
+        let Some(at) = pts.get(k) else {
+            continue;
+        };
+        let reach = |points: &mut dyn Iterator<Item = &Vec3>| {
+            let (mut last, mut n) = (0., 0usize);
+            for p in points {
+                let z = (*p - *at).dot(d);
+                if z <= last || !covered(*at, *p) {
+                    break;
+                }
+                (last, n) = (z, n + 1);
+                if 3. * z >= 2. * own_eps {
+                    break;
+                }
+            }
+            n as f64
+        };
+        let after = reach(&mut pts.iter().skip(k + 1));
+        let before = reach(&mut pts.iter().take(k).rev());
+        out.push([cusp - before, cusp + after]);
+    }
+    out
+}
+
+/// Visibility of a world point on placement `placement` lying on its faces `own`, within
+/// `own_reach` of them: a track's `own_eps` and `own_tol`.
 fn classify_point(
     ctx: &Ctx,
     placement: usize,
     own: &[usize],
-    own_eps: f64,
+    own_reach: [f64; 2],
     world: Vec3,
 ) -> Visibility {
     let mut tests = RayTests::default();
-    let state = classify_point_counted(ctx, placement, own, own_eps, world, &mut tests);
+    let state = classify_point_counted(ctx, placement, own, own_reach, world, &mut tests);
     ctx.face_box_tests.fetch_add(tests.boxes, Ordering::Relaxed);
     ctx.surface_tests
         .fetch_add(tests.surfaces, Ordering::Relaxed);
@@ -5114,7 +5225,7 @@ fn classify_point_counted(
     ctx: &Ctx,
     placement: usize,
     own: &[usize],
-    own_eps: f64,
+    [own_eps, own_tol]: [f64; 2],
     world: Vec3,
     tests: &mut RayTests,
 ) -> Visibility {
@@ -5181,6 +5292,39 @@ fn classify_point_counted(
                 // Hits nearer the point than `start` are its own surface or rounding.
                 let start = if is_own { own_eps } else { ctx.eps_own };
                 for h in &hits {
+                    // An edge up to its tolerance inside its own face's surface: the ray leaves
+                    // that surface again, which hides nothing. Along the ray, `s` from the point,
+                    // the distance from the surface is -e + b s + k s^2 to second order, and at
+                    // the hit, `lam` away, it is 0 with slope c = |n . d|, so c lam = 2 e - b lam.
+                    // Where that is at most twice the tolerance t, e <= t and the ray has been no
+                    // deeper than t: where it first runs deeper (b < 0), by b^2 / 4k <=
+                    // (t - e) / 2 more. That holds near the edge, as far as a chord t deep in a
+                    // surface as large as the face reaches; a ray that runs along its own wall
+                    // meets it farther on. A face that waves within that reach can rise in front
+                    // of the edge and still leave at so small a slope: halfway it is deeper than t.
+                    // The surface at the edge has to face the viewer (b >= 0), or the edge is past
+                    // its outline there and hidden, however shallow the ray runs behind it. The
+                    // point is up to t from the edge, which turns b by up to t times the curvature
+                    // along the ray, (c - b) / lam. A fitted spline leans by more than its distance
+                    // from what it was fitted to says: imported walls seen edge-on have their edges up
+                    // to 4 t past the outline, and are allowed twice that.
+                    let reach = 2. * (2. * (f.hi - f.lo).len() * own_tol).sqrt();
+                    if is_own && h.lam <= reach && !h.grazing {
+                        let leaving = f.surface.normal(h.uv).map(|n| n.dot(dl));
+                        let faces_viewer = |c: f64| {
+                            let at = f.surface.inverse(p0, Some(h.uv))?;
+                            let b = f.surface.normal(at)?.dot(dl) * c.signum();
+                            let fitted = matches!(f.surface, S3::Nurbs(_));
+                            let (times, off) = if fitted { (8., 1e-5) } else { (1., 1e-7) };
+                            Some(b >= -(times * own_tol * (c.abs() - b) / h.lam + off))
+                        };
+                        if leaving.is_some_and(|c| {
+                            c.abs() * h.lam <= 2. * own_tol && faces_viewer(c) == Some(true)
+                        }) && side(0.5 * h.lam, h).is_some_and(|e| e.abs() <= own_tol)
+                        {
+                            continue;
+                        }
+                    }
                     let p = f.surface.point(h.uv);
                     // Closer than its margin to the face's boundary, or to `start`, the hit
                     // decides nothing: the face itself may pass on either side of the point, or
