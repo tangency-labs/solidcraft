@@ -1216,14 +1216,15 @@ fn move_shortcut_uses_the_selected_nested_instance_and_pending_position() {
 }
 
 #[test]
-fn move_shortcut_respects_grounding_and_keeps_body_selection_as_a_body_move() {
+fn move_shortcut_moves_a_grounded_component_and_keeps_body_selection_as_a_body_move() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     let occurrence = app.run("component.create", json!({"name":"Carriage"})).unwrap()["occurrence"].as_u64().unwrap();
     app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
     app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":true})).unwrap();
     app.run("select.set", json!({"items":[{"type":"occurrence","path":[occurrence]}]})).unwrap();
     crate::keymap::press(&mut app, "M", false);
-    assert!(app.dialog.is_none(), "do not fall back to moving the grounded component's bodies");
+    assert_eq!(crate::dialogs_move::moving(&app), Some(vec![occurrence]), "the grounded component itself moves, not its bodies (#46595)");
+    crate::dialogs::cancel(&mut app);
 
     app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
     app.run("select.set", json!({"items":[{"type":"body","name":"Body1"}]})).unwrap();
