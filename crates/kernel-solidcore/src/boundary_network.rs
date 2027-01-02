@@ -271,10 +271,25 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             invalid(format!("{} is a point: every curve of a surface closed both ways round, as a torus is, runs round it", label(curve)))
         }
         R::RingFolds { between: [a, b], at } => invalid(format!(
-            "the surface closed both ways round these curves pinches or turns over on itself near {}: add a curve between {} and {}, where the gap between curves is widest",
+            "the surface closed both ways round these curves pinches or turns over on itself near {}, or comes too near it to tell: add a curve between {} and {}, where the gap between curves is widest",
             point_text(Vec3::new(at[0], at[1], at[2])),
             label(a),
             label(b)
+        )),
+        R::RingUndecided { between: [a, b] } => invalid(format!(
+            "whether the surface closed both ways round these curves holds open everywhere couldn't be decided: checking it took more work than is allowed. A curve between {} and {}, where the gap between curves is widest, may help",
+            label(a),
+            label(b)
+        )),
+        R::RingCurvesMeet { a, b, at } => invalid(format!(
+            "{} and {} meet near {}: the closed curves of one direction run side by side round a surface closed both ways, and it can't pass between two that meet; move one clear of the other, or leave it out",
+            label(a),
+            label(b),
+            point_text(Vec3::new(at[0], at[1], at[2]))
+        )),
+        R::RingEitherWay { curve } => invalid(format!(
+            "the curves don't tell which way round {} runs beside the others of its direction, and the surface closed both ways differs with it: add a third closed curve across them",
+            label(curve)
         )),
         R::ClosedAndOpen { closed, open } => invalid(format!(
             "{} is closed and {} is open: the curves of one direction are all closed (rings round a tube) or all open",
@@ -414,8 +429,9 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// (the first curve across). Closed curves in both directions, two or more each, are a network
 /// round a ring (a torus is one): the face is closed both ways, on two seam edges, the first curve
 /// each way (#35149), facing out, with no open edge; one that pinches, turns over or is found to
-/// pass through itself between its curves is refused. A direction of closed and
-/// open curves, and continuity on a closed curve, are refused (#34061). Conditions on curves of both directions
+/// pass through itself between its curves is refused, and so are two curves of a direction that
+/// meet. A direction of closed and open curves, and continuity on a closed curve, are refused
+/// (#34061). Conditions on curves of both directions
 /// need two curves each way, and are refused where the two faces at a corner have no common
 /// tangent plane or, with G2 on both, bend differently there (#40199).
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
@@ -2998,6 +3014,20 @@ mod tests {
         assert!(e.contains("pinches or turns over on itself near") && e.contains("add a curve between M1 and M3"), "{e}");
     }
 
+    /// Two long circles that meet on a section: one along the ring's outside, and one whose diameter
+    /// runs from (15, 0, 0), inside the section at 0°, to (-25, 0, 0), where the outside circle
+    /// crosses the one at 180°, in the plane through the x-axis tilted by 30°. No curve between the
+    /// sections would part them: they are named, with the place.
+    #[test]
+    fn a_ring_whose_long_curves_meet_is_refused_naming_them() {
+        let circle = |x: f64, r: f64| vec![Seg2::Arc { center: Vec2::new(x, 0.0), radius: r, start: 0.3, sweep: 2.0 * std::f64::consts::PI }];
+        let u = [("M1", 20.0), ("M3", -20.0)].map(|(name, x)| sketch(name, Plane::XZ, circle(x, 5.0)));
+        let tilted = Plane::new(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 3f64.sqrt() / 2.0, 0.5)).unwrap();
+        let v = [sketch("Outer", Plane::XY, circle(0.0, 25.0)), sketch("Tilted", tilted, circle(-5.0, 20.0))];
+        let e = boundary_surface(&u, &v).unwrap_err().to_string();
+        assert!(e.contains("Outer and Tilted meet near (-25, 0, 0)"), "{e}");
+    }
+
     /// A ring whose first section is the rim of a sheet that starts 37° round it from where the
     /// first long curve crosses: the seam there is split at the rim's vertex, as a tube's end ring
     /// is, so there are three edges on two vertices.
@@ -3043,6 +3073,15 @@ mod tests {
         assert_eq!(
             words(NetworkSurfaceRefusal::ClosedBothWaysOneCurve { curve: id(Family::V, 0) }),
             "M1 is the only curve in its direction: a surface closed both ways round, as a torus is, needs two closed curves or more in each"
+        );
+        let (r1, u2) = (id(Family::U, 0), id(Family::U, 1));
+        assert_eq!(
+            words(NetworkSurfaceRefusal::RingUndecided { between: [r1, u2] }),
+            "whether the surface closed both ways round these curves holds open everywhere couldn't be decided: checking it took more work than is allowed. A curve between R1 and U2, where the gap between curves is widest, may help"
+        );
+        assert_eq!(
+            words(NetworkSurfaceRefusal::RingEitherWay { curve: u2 }),
+            "the curves don't tell which way round U2 runs beside the others of its direction, and the surface closed both ways differs with it: add a third closed curve across them"
         );
         assert_eq!(
             words(NetworkSurfaceRefusal::ClosedAndOpen { closed: id(Family::U, 0), open: id(Family::U, 1) }),
