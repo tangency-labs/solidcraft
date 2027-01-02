@@ -11512,12 +11512,13 @@ struct Ring {
 }
 
 /// The ring the joint named by `pair` (its two points, each on the part, face and normal `on`)
-/// runs along; `None` for any other joint, and where the parts do not meet all the way round.
+/// runs along; `None` for any other joint, and where the parts do not meet all the way round. An opening between two of
+/// the places asked leaves it a ring, which the bead stops at. A flat there does not: the foot goes on along it (W247).
 fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<Ring> {
     ring_at(pair, on, parts).filter(|ring| {
         let bodies = on.map(|(part, ..)| parts[part].1);
         match bare_places(ring, bodies, &[]) {
-            0 => true,
+            0 => direct::cut_flat(bodies[1 - ring.flat], ring) != Some(true),
             // (a rolled tube's slit, which the bead bridges: looked for only where little is bare)
             1 | 2 => direct::ring_runs([bodies[ring.flat], bodies[1 - ring.flat]], ring)
                 .is_some_and(|(_, slits)| !slits.is_empty() && bare_places(ring, bodies, &slits) == 0),
