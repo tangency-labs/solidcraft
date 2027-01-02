@@ -101,8 +101,8 @@ name. For a name the design uses that no face of the body has or answers to any 
 looks on the same body for the one face that lies on the same surface, is bounded by the same edges
 and covers a point inside the old face, facing the same way there (a face whose box does not meet
 the old face's, or on another kind of surface, is turned away first); when there is exactly one,
-and the body had no face of its name before, the design's features, named selections and drawings
-that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
+and the body had no face of its name before, the design's features, named selections, drawings
+and welds that name the old face take the new name (`Document::follow_renamed_linked_faces`). In a feature,
 only what a copy of it would remap as a face or edge name changes, never a name a person gave a
 feature, a body or anything else. A face that moved, grew, shrank or was split is not the same
 face: what names it still says it is lost. Joints and sketches on a linked
@@ -139,6 +139,15 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+Where the feature's history names its other faces, such a face is named after the faces it lies
+on of the bodies the feature made it from (the body it changes, its targets and tools, also
+those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries, and the
+plates of a Tab Slot), never
+after another body that stands in the same place: a body built the same way as another there
+would take that body's names, and lose the references on them when that body is deleted. Builds
+before named it after any body it lay on, so it also answers to the name it had then while that
+body is there (`FaceInfo::lent`), and so do a blend of one of its edges and a shell's inner wall
+over it, written with that name: a reference a design saved then holds still finds its face.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved

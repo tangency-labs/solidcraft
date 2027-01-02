@@ -15,13 +15,16 @@
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::loop_lines::parallel;
 use serde_json::Value;
 use solidcraft_doc::annotations::{
     AnnotationPlane, Annotations, FilterOwner, FlatnessFilter, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension,
+    missing,
 };
-use solidcraft_doc::drawing::dimension::{EdgePick, Status};
+use solidcraft_doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_doc::{Document, PlaneRef};
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Feature, MaterialModifier, Standard, Zone, ZoneShape};
 use solidcraft_kernel::api::record::{Plane, Vec3};
@@ -61,6 +64,9 @@ const STANDARD: &str = "annotation.standard";
 const CHOICES: &str = "annotation.choices";
 const LIST: &str = "annotation.list";
 
+/// Why a dimension is lost.
+const GONE: &str = "what it measures is gone from the model";
+
 const PLANE_ADD_CONTRACT: TypedContract<PlaneAddParams> = TypedContract::new();
 const PLANE_EDIT_CONTRACT: TypedContract<PlaneEditParams> = TypedContract::new();
 const PLANE_CONTRACT: TypedContract<PlaneParams> = TypedContract::new();
@@ -88,7 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
-        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
+        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost|suppressed|failed), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; filters?: [{kind: gaussian, owner: feature|tolerance, parameters: [{mm: length}|{um: length}|{count: integer}]}] cut-off length first, for flatness on a face; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
@@ -118,7 +124,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id (default all) → systems: [{component, datums, frames}] in use on the model. Each datum reference gives letters, material (none|maximum|least), status and the datum id when resolved, in the frame's order. unresolved lists each frame with missing or ambiguous letters separately. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
-        .params("component?: id (default 0); standard: iso|asme → the component's GD&T standard, and needs_attention: frames it now refuses. Unset, a design in inches or feet reads as ASME and any other as ISO. One undo step if changed."),
+        .params("component?: id (default 0); standard: iso|asme|automatic; dry_run? → {component, standard, editions, source: chosen|units, changed, needs_attention}: the standard the component's annotations read in, whether it has chosen it or it goes with the design's units, and the frames it now refuses, which are kept. automatic takes the choice away: a design in inches or feet then reads as ASME and any other as ISO. dry_run says what would need attention and changes nothing. annotation.list and annotation.check name each component's standard the same way, under standards. One undo step if changed."),
     CommandSpec::new(CHOICES, "Annotation Choices", crate::checked!("annotation.choices", choices_of))
         .icon("inspect").noundo().read_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
@@ -131,7 +137,7 @@ pub(super) fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
-fn has_component(doc: &Document, component: u64) -> bool {
+pub(super) fn has_component(doc: &Document, component: u64) -> bool {
     component == 0 || doc.components.iter().any(|c| c.id == component)
 }
 
@@ -476,7 +482,7 @@ fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The faces and edges `controls` references, by persistent name.
-fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
+pub(super) fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     match controls {
         ModelControls::Face { face, .. } => {
             vec![ReferenceResult { kind: "face".into(), body: face.body.clone(), name: face.name.clone(), path: face.path.clone() }]
@@ -489,13 +495,14 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 }
 
 /// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
-/// is lost with what the dimension measures: only then is `now`, the plane as [`plane_now`] finds it,
-/// asked for.
+/// is lost, or suppressed, with what the dimension measures: only then is `now`, the plane as
+/// [`plane_now`] finds it, asked for.
 pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: impl FnOnce() -> &'n PlaneNow, controls: &ModelControls) -> Status {
     match (s.doc.model_controls_status(&s.model, plane, controls), controls) {
-        (Status::Ok, ModelControls::Dimension { constraint }) if now().is_lost(constraint) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
+        (Status::Ok, ModelControls::Dimension { constraint }) => match now().status(constraint) {
+            Status::Lost(..) => Status::Lost("what its dimension measures is gone from the model".into(), Vec::new()),
+            status => status,
+        },
         (status, _) => status,
     }
 }
@@ -742,27 +749,26 @@ fn datum_item<'n>(
 
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let request: StandardParams = crate::schema::read(STANDARD, p)?;
-    let (component, wanted) = (request.component, request.standard.0);
+    let component = request.component;
     if !has_component(&s.doc, component) {
         return Err(bad(STANDARD, format!("no component {component}")));
     }
-    let changed = s.doc.annotations.standards.get(&component) != Some(&wanted);
-    let refused = |a: &solidcraft_doc::annotations::Annotations, units: &str| -> Vec<u64> {
-        a.findings(units)
-            .into_iter()
-            .filter_map(|f| match f {
-                Attention::InvalidFrame { frame, .. } => Some(frame),
-                _ => None,
-            })
-            .collect()
+    let mut after = s.doc.annotations.clone();
+    match request.standard {
+        Some(wanted) => after.standards.insert(component, wanted.0),
+        None => after.standards.remove(&component),
     };
-    let before = refused(&s.doc.annotations, &s.doc.units);
-    if changed {
-        s.doc_mut().annotations.standards.insert(component, wanted);
+    let changed = after.standards != s.doc.annotations.standards;
+    let reply = StandardResult {
+        now: crate::schema::annotation_standard::StandardInUse::of(&after, component, &s.doc.units),
+        changed,
+        needs_attention: s.doc.annotations.newly_refused(&s.doc.units, &after, &s.doc.units),
+        dry_run: request.dry_run,
+    };
+    if changed && !request.dry_run {
+        s.doc_mut().annotations = after;
     }
-    let after = refused(&s.doc.annotations, &s.doc.units);
-    let needs_attention = after.into_iter().filter(|id| !before.contains(id)).collect();
-    json(StandardResult { component, standard: standard_word(wanted).into(), changed, needs_attention })
+    json(reply)
 }
 
 fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
@@ -867,12 +873,13 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
             let saved = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
             for (sketch, c) in saved.filter_map(|c| now.dimension(plane, &c.id)) {
-                let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
-                let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
+                let (word, why, _) = status_words(now.status(&c.id));
+                let measured = now.reading(plane, &c.id);
+                let references = measured_references(sketch, c).into_iter().map(|(reference, _)| reference);
                 let mut attention = Vec::new();
                 if gone {
-                    attention.push("what it measures is gone from the model".to_owned());
+                    attention.push(why.unwrap_or_else(|| format!("what it measures is {word}")));
                 }
                 items.push(ItemResult {
                     kind: "dimension".into(),
@@ -883,8 +890,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     record: json(c)?,
                     inspection: None,
                     text: measured.map(|v| dimension_text(c, v, scale)),
-                    references: links.iter().filter_map(|l| link_reference(l)).collect(),
-                    status: if gone { "lost".into() } else { plane_status.into() },
+                    references: references.filter(|r| r.kind != "vertex").collect(),
+                    status: if gone { word.into() } else { plane_status.into() },
                     attention,
                     frames: plane
                         .frames
@@ -910,7 +917,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     if wants(KindParam::Dimension) && request.plane.is_none() {
         items.extend(super::annotation_sketch::items(s, request.component)?);
     }
-    json(ListResult { items })
+    let asked = |component: u64| {
+        request.component.is_none_or(|c| c == component)
+            && request.plane.is_none_or(|id| annotations.plane(id).is_some_and(|p| p.component == component))
+    };
+    let standards = crate::schema::annotation_standard::StandardInUse::each(annotations, &s.doc.units, asked);
+    json(ListResult { standards, items })
 }
 
 /// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found
@@ -924,12 +936,23 @@ pub struct PlaneNow {
     /// The ids of the plane's dimensions with a link that finds nothing now (its name does, or the
     /// placed part it was picked on is gone), and of those no longer in `sketch`.
     pub lost: Vec<String>,
+    /// The plane's links whose names find nothing now, each with how it stands: lost, or away with a
+    /// suppressed or failed feature.
+    links: BTreeMap<String, Status>,
+    /// The dimensions no longer in `sketch`, each with what it was taken from and how that stands.
+    gone: BTreeMap<String, Vec<(ReferenceResult, Status)>>,
 }
 
 impl PlaneNow {
     /// Dimension `constraint` measures geometry the model no longer has.
     pub fn is_lost(&self, constraint: &str) -> bool {
         self.lost.iter().any(|c| c == constraint)
+    }
+
+    /// What `link` projects is found, so far as the link itself tells: one edge can be gone from the
+    /// outline of a face that is there.
+    pub(super) fn finds(&self, link: &solidcraft_sketch::Link) -> bool {
+        !self.links.contains_key(&link.id)
     }
 
     /// Dimension `constraint` of `plane` and the sketch it reads in: as found now, or as saved when
@@ -940,6 +963,62 @@ impl PlaneNow {
         constraint: &str,
     ) -> Option<(&'a solidcraft_sketch::Sketch, &'a solidcraft_sketch::Constraint)> {
         [&self.sketch, &plane.sketch].into_iter().find_map(|sketch| Some((sketch, sketch.constraints.iter().find(|c| c.id == constraint)?)))
+    }
+
+    /// Where what dimension `constraint` measures stands: ok while the model has it.
+    /// A dimension of two is lost when one is: the other coming back with its feature wouldn't bring
+    /// the dimension back.
+    pub fn status(&self, constraint: &str) -> Status {
+        let away: Vec<&Status> = match self.sketch.constraints.iter().find(|c| c.id == constraint) {
+            Some(c) => dimension_links(&self.sketch, c).into_iter().filter_map(|l| self.links.get(&l.id)).collect(),
+            None => {
+                self.gone.get(constraint).into_iter().flatten().map(|(_, status)| status).filter(|status| !matches!(status, Status::Ok)).collect()
+            }
+        };
+        let found = || if self.is_lost(constraint) { Status::Lost(GONE.into(), Vec::new()) } else { Status::Ok };
+        away.iter().find(|status| matches!(status, Status::Lost(..))).or(away.first()).map_or_else(found, |status| (*status).clone())
+    }
+
+    /// The model faces, edges and corners dimension `constraint` measures, each with how it stands.
+    pub(super) fn measured(&self, constraint: &str) -> Vec<(ReferenceResult, Status)> {
+        if let Some(gone) = self.gone.get(constraint) {
+            return gone.clone();
+        }
+        let Some(c) = self.sketch.constraints.iter().find(|c| c.id == constraint) else { return Vec::new() };
+        let stands = |link: &solidcraft_sketch::Link| self.links.get(&link.id).cloned().unwrap_or(Status::Ok);
+        measured_references(&self.sketch, c).into_iter().map(|(reference, link)| (reference, stands(link))).collect()
+    }
+
+    /// The bodies that dimension `constraint` of `plane` is taken from where nothing says which face,
+    /// edge or corner of them it is, as on the outline of a whole body. Each projection it measures is
+    /// asked for itself: the other end can be on an edge that has a name.
+    pub(super) fn measured_bodies<'a>(&'a self, plane: &'a AnnotationPlane, constraint: &str) -> Vec<&'a str> {
+        let Some((sketch, c)) = self.dimension(plane, constraint) else { return Vec::new() };
+        let unnamed = |link: &&solidcraft_sketch::Link| {
+            let without = |curve: usize| curve_reference(sketch, link, curve).is_none();
+            link_references(sketch, link, c).is_empty() || (is_section(link) && measured_curves(sketch, link, c).into_iter().any(without))
+        };
+        dimension_links(sketch, c).into_iter().filter(unnamed).flat_map(|link| link.source.bodies()).collect()
+    }
+
+    /// What dimension `constraint` of `plane` measures now. One that is lost reads what its plane was
+    /// saved with, so changing the model alone doesn't change it. An edit of the plane does, when the
+    /// dimension runs between two places: see [`PlaneNow::known_reading`].
+    pub fn reading(&self, plane: &AnnotationPlane, constraint: &str) -> Option<f64> {
+        let sketch = if self.is_lost(constraint) { &plane.sketch } else { &self.sketch };
+        let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
+        solidcraft_sketch::measure_dimension(sketch, &c.kind)
+    }
+
+    /// [`PlaneNow::reading`], where the model is known to have had that length. A lost dimension
+    /// between two links has none: each edit of its plane saves the link still found where it is by
+    /// then and the lost one where it last was, and nothing saved tells such a plane from another.
+    pub fn known_reading(&self, plane: &AnnotationPlane, constraint: &str) -> Option<f64> {
+        let (sketch, c) = self.dimension(plane, constraint)?;
+        if self.is_lost(constraint) && dimension_links(sketch, c).len() > 1 {
+            return None;
+        }
+        self.reading(plane, constraint)
     }
 }
 
@@ -953,31 +1032,60 @@ pub(super) fn plane_reading(s: &Session, plane: &AnnotationPlane) -> (PlaneNow, 
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
     let warnings = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    // A name that says no step, as past the naming depth, leaves the one that made the link's body.
+    let stands = |link: &solidcraft_sketch::Link, name: &str| {
+        let maker = link.source.bodies().into_iter().find_map(|body| body_maker(s, body));
+        missing(&s.doc, &s.model, name, link_path(link), maker, GONE.into())
+    };
+    let mut links: BTreeMap<String, Status> = lost.iter().filter_map(|l| Some((l.link.clone(), stands(sketch.link(&l.link)?, &l.name)))).collect();
+    // A link that can't be read for another reason than its name, such as the placed part it was
+    // picked on being deleted, is only marked, and keeps its last geometry.
+    for link in sketch.links.iter().filter(|l| l.lost) {
+        links.entry(link.id.clone()).or_insert_with(|| stands(link, &link_reference(link).map(|r| r.name).unwrap_or_default()));
+    }
+    // A link that is found says nothing of one edge of its face's outline, or of one face its section
+    // cuts: the model does.
+    let has = |reference: &ReferenceResult, link: &solidcraft_sketch::Link| {
+        let ReferenceResult { body, name, path, .. } = reference.clone();
+        let origin_feature = body_maker(s, &body).unwrap_or_default();
+        match reference.kind.as_str() {
+            "edge" => s.doc.finds_one(&s.model, Reference::Edge(&ModelEdge { body, origin_feature, name, path })),
+            "face" if is_section(link) => s.doc.finds_one(&s.model, Reference::Face(&ModelFace { body, origin_feature, name, path })),
+            _ => true,
+        }
+    };
+    let (mut lost, mut gone) = (Vec::new(), BTreeMap::new());
+    for saved in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+        if let Some(c) = sketch.constraints.iter().find(|c| c.id == saved.id) {
+            if dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)) {
+                lost.push(saved.id.clone());
+            }
+            continue;
+        }
+        // What it measures went from an outline that is found again without it.
+        let mut taken_from: Vec<(ReferenceResult, Status)> = Vec::new();
+        for (reference, link) in measured_references(&plane.sketch, saved) {
+            let status = match links.get(&link.id) {
+                Some(status) => status.clone(),
+                None if has(&reference, link) => Status::Ok,
+                None => stands(link, &reference.name),
+            };
+            taken_from.push((reference, status));
+        }
+        gone.insert(saved.id.clone(), taken_from);
+        lost.push(saved.id.clone());
+    }
+    let mut now = PlaneNow { sketch, lost, links, gone };
     // Every dimension on a plane is driven: each reads what it measures on the geometry as found
     // now, whether or not the refresh solved the sketch.
-    let measured: Vec<(usize, f64)> = sketch
-        .constraints
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.driven && c.kind.is_dimension())
-        .filter_map(|(i, c)| solidcraft_sketch::measure_dimension(&sketch, &c.kind).map(|v| (i, v)))
-        .collect();
-    for (i, v) in measured {
-        if let Some(c) = sketch.constraints.get_mut(i) {
+    let dimensions = now.sketch.constraints.iter().enumerate().filter(|(_, c)| c.driven && c.kind.is_dimension());
+    let read: Vec<(usize, f64)> = dimensions.filter_map(|(i, c)| Some((i, now.reading(plane, &c.id)?))).collect();
+    for (i, v) in read {
+        if let Some(c) = now.sketch.constraints.get_mut(i) {
             c.kind.set_value(v);
         }
     }
-    // A link that can't be read for another reason than its name, such as the placed part it was
-    // picked on being deleted, is only marked, and keeps its last geometry.
-    let marked = sketch.links.iter().filter(|l| l.lost).map(|l| l.id.as_str());
-    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).chain(marked).collect();
-    let is_lost = |saved: &solidcraft_sketch::Constraint| match sketch.constraints.iter().find(|c| c.id == saved.id) {
-        Some(c) => dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())),
-        // What it measures went from an outline that is found again without it.
-        None => true,
-    };
-    let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
-    (PlaneNow { sketch, lost }, warnings)
+    (now, warnings)
 }
 
 /// The design's annotations as a STEP export writes them: every plane as the model is now
@@ -1023,6 +1131,13 @@ fn name_components(doc: &Document, planes: &mut [AnnotationPlane]) {
     }
 }
 
+/// The feature that made body `name`. A suppressed one's body isn't in the model, but the feature
+/// keeps its name.
+pub(super) fn body_maker(s: &Session, name: &str) -> Option<u64> {
+    let made = s.model.state().body(name).map(|b| b.feature);
+    made.or_else(|| s.doc.features.iter().find(|f| f.body_names.iter().any(|own| own == name)).map(|f| f.id))
+}
+
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
 pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
@@ -1033,19 +1148,121 @@ pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &sol
     sketch.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
 }
 
-/// The face or edge `link` projects, by persistent name, when it names one.
-fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
-    use solidcraft_sketch::LinkSource;
+/// The model faces, edges and corners dimension `c` of `sketch` measures, by persistent name, each
+/// with the link that projects it.
+fn measured_references<'a>(
+    sketch: &'a solidcraft_sketch::Sketch,
+    c: &solidcraft_sketch::Constraint,
+) -> Vec<(ReferenceResult, &'a solidcraft_sketch::Link)> {
+    let links = dimension_links(sketch, c).into_iter();
+    links.flat_map(|link| link_references(sketch, link, c).into_iter().map(move |reference| (reference, link))).collect()
+}
+
+/// What dimension `c` of `sketch` is taken from on `link`, each once. Of a face projected whole it is the
+/// edges that `c` is taken from: a hole's rim there gives the hole's size and place, not the face's. Of
+/// a section through a body it is the faces, such as the hole's wall. Empty for the outline of a whole
+/// body, which has no names.
+fn link_references(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<ReferenceResult> {
+    let mut named: Vec<ReferenceResult> = Vec::new();
+    for reference in measured_curves(sketch, link, c).into_iter().filter_map(|curve| curve_reference(sketch, link, curve)) {
+        // A section can cut one face twice, as a hole's wall along its axis.
+        if !named.contains(&reference) {
+            named.push(reference);
+        }
+    }
+    if named.is_empty() { link_reference(link).into_iter().collect() } else { named }
+}
+
+/// What dimension `c` of `sketch` has on one of the faces, edges and corners it measures.
+pub(super) struct TakenFrom {
+    /// The curves of `reference`'s projection that `c` is taken from: none for a corner, and for an edge
+    /// seen end on.
+    pub curves: Vec<usize>,
+    /// The points `c` names there.
+    pub points: Vec<usize>,
+    /// It is the section of a whole body.
+    pub section: bool,
+}
+
+/// What dimension `c` of `sketch` has on `reference`, one of those [`PlaneNow::measured`] gives. `None`
+/// when it has nothing there.
+pub(super) fn taken_from(sketch: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint, reference: &ReferenceResult) -> Option<TakenFrom> {
+    let link = dimension_links(sketch, c).into_iter().find(|link| link_references(sketch, link, c).contains(reference))?;
+    let mut curves = measured_curves(sketch, link, c);
+    curves.retain(|curve| curve_reference(sketch, link, *curve).is_none_or(|on| on == *reference));
+    let (mut points, _) = c.kind.indices();
+    points.retain(|point| {
+        let uses = |curve: &usize| sketch.curves.get(*curve).is_some_and(|of| of.kind.uses(*point));
+        sketch.points.get(*point).is_some_and(|p| p.link.as_deref() == Some(link.id.as_str())) && (curves.is_empty() || curves.iter().any(uses))
+    });
+    Some(TakenFrom { curves, points, section: is_section(link) })
+}
+
+/// Whether `link` is the section of a whole body, whose curves are named by the faces they lie on.
+pub(super) fn is_section(link: &solidcraft_sketch::Link) -> bool {
+    use solidcraft_sketch::{LinkKind, LinkSource};
+    link.kind == LinkKind::Intersect && matches!(link.source, LinkSource::Body { .. })
+}
+
+/// The curves of `link` that dimension `c` of `sketch` is taken from: those it names, and those with
+/// a point it names as their centre or an end. A corner is the end of two lines, and only one is
+/// meant where the dimension runs along it, or from it to a line parallel to it. Of a section it is the
+/// one the distance ends at ([`rules::section_ends`]).
+fn measured_curves(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, c: &solidcraft_sketch::Constraint) -> Vec<usize> {
+    if is_section(link)
+        && let Some(ends) = rules::section_ends(sketch, link, &c.kind)
+    {
+        return ends;
+    }
+    let (points, named) = c.kind.indices();
+    let own = sketch.link_curves(&link.id);
+    let uses = |curve: usize, point: usize| sketch.curves.get(curve).is_some_and(|of| of.kind.uses(point));
+    if let [a, b] = *points.as_slice()
+        && let Some(along) = own.iter().copied().find(|curve| uses(*curve, a) && uses(*curve, b))
+    {
+        return vec![along];
+    }
+    let line = |curve: usize| super::sketch::line_pts(sketch, curve).map(|(a, b)| [a, b]);
+    let level = |curve: usize| line(curve).is_some_and(|along| named.iter().filter_map(|to| line(*to)).any(|to| parallel(along, to)));
+    let mut at_points: Vec<usize> = own.iter().copied().filter(|curve| points.iter().any(|point| uses(*curve, *point))).collect();
+    if at_points.iter().any(|curve| level(*curve)) {
+        at_points.retain(|curve| level(*curve));
+    }
+    own.into_iter().filter(|curve| named.contains(curve) || at_points.contains(curve)).collect()
+}
+
+/// What curve `curve` of `sketch` was taken from, by the name `link` has for it: the edge, when `link`
+/// projects a whole face and the curve is one of its outline, or the face, when it is the section of a
+/// body and the curve lies on that.
+pub(super) fn curve_reference(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch::Link, curve: usize) -> Option<ReferenceResult> {
+    use solidcraft_sketch::{LinkKind, LinkSource};
     let (kind, body) = match &link.source {
-        LinkSource::Edge { body, .. } => ("edge", body),
-        LinkSource::Face { body, .. } => ("face", body),
+        LinkSource::Face { body, .. } if link.kind == LinkKind::Project => ("edge", body),
+        LinkSource::Body { body } if is_section(link) => ("face", body),
         _ => return None,
     };
-    let name = match kind {
-        "edge" => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
-        _ => link.face_name.clone(),
-    }?;
-    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
+    let at = sketch.link_curves(&link.id).iter().position(|c| *c == curve)?;
+    let name = link.curve_edges.get(at).filter(|name| !name.is_empty())?;
+    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name: name.clone(), path: link_path(link).to_vec() })
+}
+
+/// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
+/// source where the plane's component has it.
+pub(super) fn link_path(link: &solidcraft_sketch::Link) -> &[u64] {
+    link.placement.as_ref().map_or(&[], |placement| placement.source.as_slice())
+}
+
+/// The face, edge or corner `link` projects, by persistent name, when it names one.
+fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
+    use solidcraft_sketch::LinkSource;
+    let (kind, body, name) = match &link.source {
+        LinkSource::Edge { body, .. } => ("edge", body, link.edge_name.as_ref().or(link.curve_edges.first())),
+        LinkSource::Face { body, .. } => ("face", body, link.face_name.as_ref()),
+        LinkSource::Vertex { body, .. } => ("vertex", body, link.vertex_name.as_ref()),
+        _ => return None,
+    };
+    let name = name.filter(|name| !name.is_empty())?.clone();
+    Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: link_path(link).to_vec() })
 }
 
 /// A plane or sketch dimension's text: its measured number (in the design's length unit, `scale` per mm, as the

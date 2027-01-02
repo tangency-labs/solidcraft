@@ -811,6 +811,62 @@ fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
     }
 }
 
+/// The copy a Pattern made of a part, and a part jointed to that copy, go with the part in a drag's shown
+/// frames, as they do when the drag is let go: a pin on a sliding plug, its copy 30 mm along Y, and a cap
+/// held by the copy. Both in a drag of the plug (`reach_preview`) and in one of the joint's handle
+/// (`drive_preview`). The frames used to leave the copy and the cap where they were.
+#[test]
+fn a_patterned_copy_and_a_part_jointed_to_it_follow_in_a_joint_drags_frames() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    part(&mut s, "Plug", [10.0, -1.0, -1.0]);
+    part(&mut s, "Pin", [10.0, -1.0, 1.0]);
+    part(&mut s, "Cap", [10.0, 29.0, 3.0]);
+    let (base, plug, pin_part, cap) = (occ(&s, "Base"), occ(&s, "Plug"), occ(&s, "Pin"), occ(&s, "Cap"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "slider", "Slide", "Base", "Plug", Vec3::ZERO, Vec3::X);
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": plug, "b": pin_part, "name": "Hold pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": "30 mm"}));
+    let of_pin = s.doc.find_component("Pin").unwrap();
+    let copies: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == of_pin && o.id != pin_part).map(|o| o.id).collect();
+    let [copy] = copies.as_slice() else { panic!("one copy of the pin: {copies:?}") };
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": copy, "b": cap, "name": "Hold cap"}));
+    let slide = s.doc.assembly.joints.iter().find(|j| j.name == "Slide").unwrap().id;
+    let parts = [("plug", plug), ("pin", pin_part), ("copy", *copy), ("cap", cap)];
+    let local = Vec3::new(1.0, 2.0, 3.0);
+    for by in [5.6, -3.0] {
+        let st = s.model.state();
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: plug,
+            point: Vec3::ZERO,
+            to: Vec3::new(by, 0.0, 0.0),
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
+        let mut pose = (*s.doc).clone();
+        let mut carry = solidcraft_doc::joints::FrameCarry::default();
+        for _ in 0..60 {
+            super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        }
+        let mut driven = (*s.doc).clone();
+        super::drive_preview(&mut driven, &st, slide, 0, by);
+        // Let go: the design moves as each drag's frames showed it.
+        let (mut dragged, mut handle) = (s.scratch(), s.scratch());
+        reach(&mut dragged, "Plug", Vec3::ZERO, json!({"point": pt(r.to)}));
+        run(&mut handle, "joint.drive", json!({"joint": slide, "value": by}));
+        for (what, shown, design) in [("joint drag", &pose, &dragged.doc), ("joint handle drag", &driven, &handle.doc)] {
+            for (name, id) in parts {
+                let (start, shown, applied) = (place_in(&s.doc, id, local), place_in(shown, id, local), place_in(design, id, local));
+                assert!((applied.dist(start) - by.abs()).abs() < 1e-3, "{what} by {by}: the {name} moved on the design, {start:?} to {applied:?}");
+                assert!(shown.dist(applied) < 1e-3, "{what} by {by}: the frame shows the {name} at {shown:?}, the design has it at {applied:?}");
+            }
+        }
+    }
+}
+
 /// Where the occurrence `id` of `doc` puts its own point `local`.
 fn place_in(doc: &solidcraft_doc::Document, id: u64, local: Vec3) -> Vec3 {
     solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, id), local)
@@ -1039,9 +1095,12 @@ fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
     };
     let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap_or_default();
     let check = |s: &Session, tries: &[&[(&str, Vec<f64>)]]| {
+        // One layout for all the tries, as a step past a contact shares one.
+        let st = s.model.state();
+        let mut layout = solidcraft_doc::joints::SharedLayout::new(&st);
         for values in tries {
             let values: BTreeMap<u64, Vec<f64>> = values.iter().map(|(name, q)| (id(s, name), q.clone())).collect();
-            let (mine, theirs) = (super::placed_with_values(s, &values), on_a_copy_of_the_session(s, &values));
+            let (mine, theirs) = (super::placed_with_values(s, &values, &mut layout), on_a_copy_of_the_session(s, &values));
             assert_eq!(bits(&mine), bits(&theirs), "{values:?}");
         }
     };

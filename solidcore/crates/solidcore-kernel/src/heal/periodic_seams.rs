@@ -434,7 +434,7 @@ fn face_vertexuses_missing_seam(
     if vus.is_empty() {
         return Ok((false, false));
     }
-    let snap = detect_snap.get_or_insert_with(|| b.clone_sharing_surface_caches());
+    let snap = detect_snap.get_or_insert_with(|| b.clone_for_query());
     let mut points = tvu::UvPoints::default();
     let mut u = false;
     let mut v = false;
