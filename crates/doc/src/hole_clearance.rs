@@ -1,6 +1,6 @@
 //! ISO 273's clearance holes for metric bolts (#17948): the size `solid.hole`'s `clearance` drills
 //! for a bolt and a fit, and the size a hole whose bolt is a text parameter comes to on every
-//! rebuild (#36051).
+//! rebuild (#36051). And Eurocode 5's holes for countersunk wood screws (#25113).
 
 /// ISO 273's clearance holes for metric bolts: (size, close, normal, loose fit), M1.6 to M64.
 fn clearance_table() -> &'static [(f64, f64, f64, f64)] {
@@ -45,6 +45,43 @@ pub fn clearance_sizes() -> Vec<String> {
     clearance_table().iter().map(|r| format!("M{}", r.0)).collect()
 }
 
+/// The DIN 7997 countersunk wood screws a hole can be made for, by diameter (mm): the sizes Insert
+/// Part's wood screws have.
+const WOOD_SCREWS: &[f64] = &[3.0, 3.5, 4.0, 4.5, 5.0, 6.0];
+
+/// The wood screw sizes as `clearance` takes them (`DIN 7997 4`), for a size list in a dialog.
+pub fn wood_screw_sizes() -> Vec<String> {
+    WOOD_SCREWS.iter().map(|d| format!("DIN 7997 {d}")).collect()
+}
+
+/// What follows the standard in a wood screw's size (`4x40` of `DIN 7997 4x40`; `wood_screw 4`, by
+/// the name Insert Part has for them, too). None for a size of another kind.
+pub fn wood_screw_text(size: &str) -> Option<&str> {
+    let size = size.trim();
+    ["DIN 7997", "wood_screw"].into_iter().find_map(|name| {
+        let (head, rest) = (size.get(..name.len())?, size.get(name.len()..)?);
+        (head.eq_ignore_ascii_case(name) && (rest.is_empty() || rest.starts_with(char::is_whitespace))).then_some(rest.trim())
+    })
+}
+
+/// The diameter (mm) of the DIN 7997 wood screw a size names (`DIN 7997 4`, `DIN 7997 4x40` with
+/// its length). None for a size of another kind, or one the list lacks.
+pub fn wood_screw_diameter(size: &str) -> Option<f64> {
+    let d: f64 = wood_screw_text(size)?.split(['x', 'X']).next()?.trim().parse().ok()?;
+    WOOD_SCREWS.iter().copied().find(|s| (s - d).abs() < 1e-9)
+}
+
+/// The hole for a wood screw `d` mm in diameter, as Eurocode 5 pre-drills it (EN 1995-1-1,
+/// 10.4.5): as wide as the shank where the screw passes through (`normal`), and 70 % of that where
+/// its thread bites (`pilot`). The code has no close or loose fit.
+fn wood_screw_hole(d: f64, fit: &str) -> Option<f64> {
+    match fit {
+        "normal" | "medium" => Some(d),
+        "pilot" => Some((d * 70.0).round() / 100.0),
+        _ => None,
+    }
+}
+
 /// The clearance table's row for a metric bolt size (`M4`, `m4`, `4`, `M4x0.7`, or anything after
 /// the size and an `x`, as `M4x0.7-6H`). None outside it.
 fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
@@ -54,8 +91,11 @@ fn clearance_row(size: &str) -> Option<&'static (f64, f64, f64, f64)> {
 }
 
 /// A bolt size as the clearance table lists it ([`clearance_sizes`]: `M4`), for any way
-/// `clearance` takes it. None outside the table.
+/// `clearance` takes it, or a wood screw's ([`wood_screw_sizes`]). None for any other.
 pub fn clearance_size_name(size: &str) -> Option<String> {
+    if let Some(d) = wood_screw_diameter(size) {
+        return Some(format!("DIN 7997 {d}"));
+    }
     clearance_row(size).map(|r| format!("M{}", r.0))
 }
 
@@ -63,18 +103,22 @@ pub fn clearance_size_name(size: &str) -> Option<String> {
 /// table lacks), not a text parameter or words expression that comes to one (#36051): a size the
 /// table or the thread service reads is the size itself, whatever parameter shares its name, as a
 /// thread's designation is, and so is one with its length (`M6x1x20`). A parameter's name with no
-/// pitch after its `x` (`M4x_size`) is none.
+/// pitch after its `x` (`M4x_size`) is none. A wood screw's size names its standard, so it is one.
 pub fn is_written_size(size: &str) -> bool {
     let size = size.trim();
     let pitch = size.split_once(['x', 'X']).map(|(_, p)| p);
     let named = crate::expr::is_name_shaped(size) && pitch.is_some_and(|p| !p.chars().all(|c| c.is_ascii_digit() || matches!(c, 'x' | 'X')));
-    (clearance_row(size).is_some() && !named) || crate::read_thread(size).is_ok()
+    wood_screw_text(size).is_some() || (clearance_row(size).is_some() && !named) || crate::read_thread(size).is_ok()
 }
 
 /// ISO 273 clearance hole diameter (mm) for a metric bolt size (`M4`, or `M4x0.7` with the pitch)
-/// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). `None` for
-/// a size or fit outside the table.
+/// and a fit: `close`, `normal` or `loose` (`fine`, `medium`, `coarse` are older names). For a wood
+/// screw (`DIN 7997 4`), Eurocode 5's hole: `normal` where it passes through, `pilot` where its
+/// thread bites. `None` for a size or fit outside the tables.
 pub fn clearance_diameter(size: &str, fit: &str) -> Option<f64> {
+    if let Some(d) = wood_screw_diameter(size) {
+        return wood_screw_hole(d, fit);
+    }
     let row = clearance_row(size)?;
     match fit {
         "close" | "fine" => Some(row.1),

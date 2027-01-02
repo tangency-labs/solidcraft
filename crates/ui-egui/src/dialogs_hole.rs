@@ -16,13 +16,33 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 pub(crate) use solidcraft_ui_intent::form::HoleDimension as Dim;
 use solidcraft_ui_intent::form::HoleSection as Section;
 
-/// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`).
-pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose")];
+/// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`). A bolt has
+/// the first three (ISO 273), a wood screw the normal one and the pilot hole of its thread
+/// ([`listed_fits`]). New fits go at the end.
+pub(crate) const CLEARANCE_FITS: &[(&str, &str)] =
+    &[("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose"), ("ui.fit_pilot", "pilot")];
 /// The normal fit's index in [`CLEARANCE_FITS`], the default.
 pub(crate) const NORMAL_FIT: usize = 1;
 
-/// ISO 273's diameter for the clearance options' bolt size and fit; none for a size outside
-/// the table.
+/// The pilot hole's index in [`CLEARANCE_FITS`].
+const PILOT_FIT: usize = 3;
+
+/// Whether the clearance options' size is a wood screw's (`DIN 7997 4`).
+fn is_wood_screw(opts: &HoleOpts) -> bool {
+    solidcraft_engine::cmd::wood_screw_diameter(&opts.clearance_size).is_some()
+}
+
+/// The fits the clearance options' size has, by their place in [`CLEARANCE_FITS`], each with its
+/// label: the hole a wood screw passes through is its clearance hole, not a normal fit of three.
+fn listed_fits(opts: &HoleOpts) -> Vec<(usize, &'static str)> {
+    if is_wood_screw(opts) {
+        return vec![(NORMAL_FIT, "ui.fit_wood_clearance"), (PILOT_FIT, "ui.fit_pilot")];
+    }
+    CLEARANCE_FITS.iter().enumerate().filter(|(i, _)| *i != PILOT_FIT).map(|(i, fit)| (i, fit.0)).collect()
+}
+
+/// ISO 273's diameter for the clearance options' bolt size and fit, or Eurocode 5's for a wood
+/// screw; none for a size outside the tables.
 pub(crate) fn clearance_table_diameter(opts: &HoleOpts) -> Option<f64> {
     let (_, fit) = CLEARANCE_FITS.get(opts.clearance_fit)?;
     solidcraft_engine::cmd::clearance_diameter(&opts.clearance_size, fit)
@@ -31,13 +51,21 @@ pub(crate) fn clearance_table_diameter(opts: &HoleOpts) -> Option<f64> {
 /// The screw heads a clearance counterbore or countersink can be sized to: (label id, the
 /// command's `head`; none for a recess typed by hand). New heads go at the end: presets keep a
 /// head by its place here.
-pub(crate) const SCREW_HEADS: [(&str, Option<&str>); 4] =
-    [("None", None), ("ui.head_socket", Some("ISO 4762")), ("ui.head_button", Some("ISO 7380-1")), ("ui.head_countersunk", Some("ISO 10642"))];
+pub(crate) const SCREW_HEADS: &[(&str, Option<&str>)] = &[
+    ("None", None),
+    ("ui.head_socket", Some("ISO 4762")),
+    ("ui.head_button", Some("ISO 7380-1")),
+    ("ui.head_countersunk", Some("ISO 10642")),
+    ("ui.head_wood_screw", Some(WOOD_SCREW_HEAD)),
+];
+
+/// The countersunk wood screw's head, for a wood screw's size alone; the others are a bolt's.
+const WOOD_SCREW_HEAD: &str = "DIN 7997";
 
 /// The Hole Type a head's recess is (the dialog's: 1 counterbore, 2 countersink): a countersunk
 /// head sits in a countersink, a cap screw's in a counterbore.
 pub(crate) fn head_hole_kind(standard: &str) -> usize {
-    if standard == "ISO 10642" { 2 } else { 1 }
+    if standard == "ISO 10642" || standard == WOOD_SCREW_HEAD { 2 } else { 1 }
 }
 
 /// The options' screw head, if it is one for a hole of Hole Type `kind`.
@@ -186,20 +214,23 @@ pub(crate) fn carry_top_diameter(
 
 /// A clearance recess's Head row, for a hole of Hole Type `kind`: a counterbore lists the cap
 /// screw heads it seats (ISO 4762 socket head, ISO 7380-1 button head), a countersink the
-/// countersunk head (ISO 10642). A new head or bolt size fills the recess's fields (`top`, the
+/// countersunk head (ISO 10642, or a wood screw's, DIN 7997, for a wood screw's size). A new head or bolt size fills the recess's fields (`top`, the
 /// diameter, and `second`, the counterbore's depth or the countersink's angle) with the head's and
 /// its gap, which stay editable; OK then sends `head`, and a field only when it was changed. A head
 /// of the other Hole Type (chosen before the type changed) counts as none.
 pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usize, top: &mut String, second: &mut String) {
     // The heads this Hole Type lists, by their place in `SCREW_HEADS`: None first.
-    let listed: Vec<usize> =
-        (0..SCREW_HEADS.len()).filter(|i| SCREW_HEADS.get(*i).and_then(|h| h.1).is_none_or(|s| head_hole_kind(s) == kind)).collect();
+    let wood = is_wood_screw(opts);
+    let seats = |s: &str| head_hole_kind(s) == kind && (s == WOOD_SCREW_HEAD) == wood;
+    let listed: Vec<usize> = (0..SCREW_HEADS.len()).filter(|i| SCREW_HEADS.get(*i).and_then(|h| h.1).is_none_or(seats)).collect();
     opts.recess_drafts.remember(kind, top, second);
     if opts.recess_drafts.active.as_ref().is_some_and(|active| active.0 != kind) {
         opts.head = opts.recess_drafts.selected.get(&kind).copied().unwrap_or(0);
     }
     if !listed.contains(&opts.head) {
-        opts.head = 0;
+        // A countersink sized to the head of one kind of screw goes to the head of the other when
+        // the size changes to one of that kind.
+        opts.head = head_for(opts, kind).and_then(|_| listed.get(1).copied()).unwrap_or(0);
     }
     let initial = opts.head;
     if initial == 0 && !opts.recess_drafts.selected.contains_key(&kind) {
@@ -236,11 +267,12 @@ pub(crate) fn head_row(host: &mut impl ToolBody, opts: &mut HoleOpts, kind: usiz
     }
 }
 
-/// The Clearance tap type's rows: the bolt size, the fit, and the hole's diameter, the table's
+/// The Clearance tap type's rows: the bolt or wood screw size, the fit, and the hole's diameter, the table's
 /// as an editable default (as the tap drill is for a tapped hole). A new size or fit goes back
 /// to its own diameter. Returns whether Enter was accepted in the diameter field.
 pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> bool {
     let mut sizes = solidcraft_engine::cmd::clearance_sizes();
+    sizes.extend(solidcraft_engine::cmd::wood_screw_sizes());
     // A bolt parameter that comes to a size the table lacks (`M7`, #36051) shows that size, last,
     // until another is picked: OK refuses it, and the hole is never drilled at M1.6 unseen.
     if opts.clearance_follows.is_some() && !sizes.iter().any(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())) {
@@ -249,16 +281,25 @@ pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> b
     let labels: Vec<&str> = sizes.iter().map(String::as_str).collect();
     let before = (opts.clearance_size.clone(), opts.clearance_fit);
     let mut selected = sizes.iter().position(|s| s.eq_ignore_ascii_case(opts.clearance_size.trim())).unwrap_or(0);
-    let fits: Vec<_> = CLEARANCE_FITS.iter().map(|f| f.0).collect();
+    let listed = listed_fits(opts);
+    let fits: Vec<_> = listed.iter().map(|f| f.1).collect();
+    let mut fit = listed.iter().position(|f| f.0 == opts.clearance_fit).or_else(|| listed.iter().position(|f| f.0 == NORMAL_FIT)).unwrap_or(0);
     render(
         host,
         [
             Field::choice("hole_clearance_size", "Size", &mut selected, &labels),
-            Field::choice("hole_clearance_fit", "ui.clearance_fit", &mut opts.clearance_fit, &fits),
+            Field::choice("hole_clearance_fit", "ui.clearance_fit", &mut fit, &fits),
         ],
     );
+    if let Some(listed) = listed.get(fit) {
+        opts.clearance_fit = listed.0;
+    }
     if let Some(size) = sizes.get(selected) {
         opts.clearance_size.clone_from(size);
+    }
+    // A fit the new size doesn't have (a bolt's loose one, a wood screw's pilot) is its normal one.
+    if !listed_fits(opts).iter().any(|f| f.0 == opts.clearance_fit) {
+        opts.clearance_fit = NORMAL_FIT;
     }
     let current = (opts.clearance_size.clone(), opts.clearance_fit);
     if before != current {
@@ -274,10 +315,16 @@ pub(crate) fn clearance_rows(host: &mut impl ToolBody, opts: &mut HoleOpts) -> b
     };
     let default = format!("{d} mm");
     let fit = CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |fit| solidcraft_ui_text::tr_by_id(fit.0));
-    let tip = tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string());
+    let pilot = opts.clearance_fit == PILOT_FIT;
+    let tip = match (is_wood_screw(opts), pilot) {
+        (true, true) => tr!("hole.wood_pilot_tip", size = opts.clearance_size.as_str(), diameter = &d.to_string()),
+        (true, false) => tr!("hole.wood_clearance_tip", size = opts.clearance_size.as_str(), diameter = &d.to_string()),
+        _ => tr!("hole.clearance_tip", size = opts.clearance_size.as_str(), fit = fit, diameter = &d.to_string()),
+    };
+    let label = if pilot { "ui.pilot_diameter" } else { "ui.clearance_diameter" };
     let mut text = opts.clearance_diameter.clone().unwrap_or_else(|| default.clone());
     let previous = text.clone();
-    let enter = render(host, [Field::text("clearance_diameter", "ui.clearance_diameter", &mut text, &default).with_help(&tip)]);
+    let enter = render(host, [Field::text("clearance_diameter", label, &mut text, &default).with_help(&tip)]);
     if previous != text {
         opts.clearance_diameter = (!text.trim().is_empty() && text.trim() != default).then_some(text);
     }
@@ -675,6 +722,39 @@ mod tests {
         assert!(problem.contains("ISO 10642") && problem.contains("M1.6"), "{problem}");
         opts.head = 1;
         assert_eq!((head_texts(&opts, 2), head_problem_for(&opts, 2)), (None, None), "a socket head gives a countersink nothing");
+    }
+
+    /// #25113: a wood screw's size has two holes in the Fit row, the one it passes through and the
+    /// pilot of its thread, and only its own head for a countersink. Going to a bolt's size and
+    /// back takes the countersink to that screw's head, and a pilot to the hole a bolt has.
+    #[test]
+    fn a_wood_screw_size_lists_its_two_holes_and_its_own_head() {
+        crate::i18n::install();
+        let app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut form = crate::dialogs::Dialog::for_command(&app, "solid.hole").unwrap().kind;
+        let Kind::Hole { opts, cs_diameter, cs_angle, .. } = &mut form else { panic!("expected Hole") };
+        let ctx = crate::fonts::test_context();
+        let mut draw = |opts: &mut HoleOpts| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                clearance_rows(ui, opts);
+                head_row(ui, opts, 2, cs_diameter, cs_angle);
+            });
+            output.textures_delta.clear();
+            let head = SCREW_HEADS.get(opts.head).and_then(|h| h.1);
+            (CLEARANCE_FITS[opts.clearance_fit].1, clearance_table_diameter(opts), head, cs_diameter.clone())
+        };
+        (opts.clearance, opts.clearance_size) = (true, "M6".into());
+        opts.head = SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 10642")).unwrap();
+        assert_eq!(draw(opts), ("normal", Some(6.6), Some("ISO 10642"), "14.44 mm".to_string()));
+        opts.clearance_size = "DIN 7997 4".into();
+        assert_eq!(draw(opts), ("normal", Some(4.0), Some("DIN 7997"), "8.5 mm".to_string()));
+        assert_eq!(listed_fits(opts).iter().map(|f| CLEARANCE_FITS[f.0].1).collect::<Vec<_>>(), ["normal", "pilot"]);
+        opts.clearance_fit = PILOT_FIT;
+        assert_eq!(draw(opts), ("pilot", Some(2.8), Some("DIN 7997"), "8.5 mm".to_string()));
+        opts.clearance_size = "M4".into();
+        let (fit, _, head, _) = draw(opts);
+        assert_eq!((fit, head), ("normal", Some("ISO 10642")));
+        assert_eq!(listed_fits(opts).len(), 3);
     }
 
     #[test]

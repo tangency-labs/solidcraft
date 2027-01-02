@@ -1,0 +1,66 @@
+{
+  "en": {
+    "hole.wood_clearance_tip": "{size}: the hole the screw passes through, as wide as the screw: {diameter} mm (Eurocode 5). Type another diameter to use it instead.",
+    "hole.wood_pilot_tip": "{size}: the pilot hole for the screw's thread in the part behind, 70 % of the screw: {diameter} mm (Eurocode 5). Type another diameter to use it instead.",
+    "ui.fit_pilot": "Pilot",
+    "ui.fit_wood_clearance": "Clearance",
+    "ui.head_wood_screw": "Countersunk wood screw (DIN 7997)",
+    "ui.pilot_diameter": "Pilot diameter"
+  },
+  "ar": {
+    "hole.wood_clearance_tip": "{size}: الثقب الذي يمر البرغي من خلاله، بعرض البرغي: {diameter} مم (Eurocode 5). اكتب قطرًا آخر لاستخدامه بدلاً من ذلك.",
+    "hole.wood_pilot_tip": "{size}: الثقب الدليلي لسن البرغي في القطعة الخلفية، 70 % من البرغي: {diameter} مم (Eurocode 5). اكتب قطرًا آخر لاستخدامه بدلاً من ذلك.",
+    "ui.fit_pilot": "ثقب دليلي",
+    "ui.fit_wood_clearance": "خلوص",
+    "ui.head_wood_screw": "برغي خشب غاطس (DIN 7997)",
+    "ui.pilot_diameter": "قطر الثقب الدليلي"
+  },
+  "de": {
+    "hole.wood_clearance_tip": "{size}: das Loch, durch das die Schraube geht, so weit wie die Schraube: {diameter} mm (Eurocode 5). Einen anderen Durchmesser eingeben, um ihn stattdessen zu verwenden.",
+    "hole.wood_pilot_tip": "{size}: das Vorbohrloch für das Gewinde im Teil dahinter, 70 % der Schraube: {diameter} mm (Eurocode 5). Einen anderen Durchmesser eingeben, um ihn stattdessen zu verwenden.",
+    "ui.fit_pilot": "Vorbohrung",
+    "ui.fit_wood_clearance": "Durchgang",
+    "ui.head_wood_screw": "Senkkopf-Holzschraube (DIN 7997)",
+    "ui.pilot_diameter": "Vorbohrdurchmesser"
+  },
+  "he": {
+    "hole.wood_clearance_tip": "{size}: החור שהבורג עובר דרכו, ברוחב הבורג: {diameter} מ\"מ (Eurocode 5). הקלידו קוטר אחר כדי להשתמש בו במקום.",
+    "hole.wood_pilot_tip": "{size}: חור הקידוח המקדים לתבריג הבורג בחלק שמאחור, 70 % מהבורג: {diameter} מ\"מ (Eurocode 5). הקלידו קוטר אחר כדי להשתמש בו במקום.",
+    "ui.fit_pilot": "קידוח מקדים",
+    "ui.fit_wood_clearance": "מעבר",
+    "ui.head_wood_screw": "בורג עץ שקוע (DIN 7997)",
+    "ui.pilot_diameter": "קוטר קידוח מקדים"
+  },
+  "ja": {
+    "hole.wood_clearance_tip": "{size}: ねじが通る穴。ねじと同じ直径です: {diameter} mm (Eurocode 5)。別の直径を使うには入力してください。",
+    "hole.wood_pilot_tip": "{size}: 奥の部品でねじ山が食い込む下穴。ねじ径の 70 % です: {diameter} mm (Eurocode 5)。別の直径を使うには入力してください。",
+    "ui.fit_pilot": "下穴",
+    "ui.fit_wood_clearance": "通し穴",
+    "ui.head_wood_screw": "皿頭木ねじ (DIN 7997)",
+    "ui.pilot_diameter": "下穴の直径"
+  },
+  "ko": {
+    "hole.wood_clearance_tip": "{size}: 나사가 통과하는 구멍으로, 나사와 같은 지름입니다: {diameter} mm (Eurocode 5). 다른 지름을 사용하려면 입력하세요.",
+    "hole.wood_pilot_tip": "{size}: 뒤쪽 부품에서 나사산이 물리는 예비 구멍으로, 나사 지름의 70 %입니다: {diameter} mm (Eurocode 5). 다른 지름을 사용하려면 입력하세요.",
+    "ui.fit_pilot": "예비 구멍",
+    "ui.fit_wood_clearance": "관통 구멍",
+    "ui.head_wood_screw": "접시머리 목재 나사 (DIN 7997)",
+    "ui.pilot_diameter": "예비 구멍 지름"
+  },
+  "vi": {
+    "hole.wood_clearance_tip": "{size}: lỗ để vít đi qua, rộng bằng vít: {diameter} mm (Eurocode 5). Nhập đường kính khác để dùng thay.",
+    "hole.wood_pilot_tip": "{size}: lỗ mồi cho ren vít ở chi tiết phía sau, bằng 70 % đường kính vít: {diameter} mm (Eurocode 5). Nhập đường kính khác để dùng thay.",
+    "ui.fit_pilot": "Lỗ mồi",
+    "ui.fit_wood_clearance": "Lỗ thông",
+    "ui.head_wood_screw": "Vít gỗ đầu chìm (DIN 7997)",
+    "ui.pilot_diameter": "Đường kính lỗ mồi"
+  },
+  "zh": {
+    "hole.wood_clearance_tip": "{size}：螺钉穿过的孔，与螺钉同宽：{diameter} mm（Eurocode 5）。可输入其他直径代替。",
+    "hole.wood_pilot_tip": "{size}：后方零件中供螺纹咬入的底孔，为螺钉直径的 70 %：{diameter} mm（Eurocode 5）。可输入其他直径代替。",
+    "ui.fit_pilot": "底孔",
+    "ui.fit_wood_clearance": "通孔",
+    "ui.head_wood_screw": "沉头木螺钉 (DIN 7997)",
+    "ui.pilot_diameter": "底孔直径"
+  }
+}
