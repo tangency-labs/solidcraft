@@ -474,7 +474,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              capped. A model render's reply names what drew it in `renderer` (`gpu`, `gpu-software` or `cpu`, with a \
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
-             `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `grid: false`, `axes: false` and `sketches: false` leave the ground grid (on Z 0), the origin's axes and visible sketches out of a model render. \
              `threads: true` draws the marks of cosmetic threads in a headless render; connected to the app, a model render draws \
              them unless `threads` is false. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
@@ -494,8 +494,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
-                    "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
+                    "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid`, `axes` or `sketches` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "sketches": {"type": "boolean", "description": "false: leave visible sketches out of the render (see `grid`). Default true"},
                     "threads": {"type": "boolean", "description": "Draw the marks of cosmetic threads. Model renders only: default false headless, true when connected (as the app draws them); with `threads` a connected screenshot is a model render, and source \"window\" is an error"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                     "transparent": {"type": "boolean", "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors"},
@@ -5640,7 +5641,7 @@ fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: boo
     }
     // Guides, thread marks and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> =
-        ["grid", "axes", "threads"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+        ["grid", "axes", "sketches", "threads"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
     let labels = match a.get("labels").filter(|v| !v.is_null()) {
         Some(v) if v.as_str() == Some("bodies") => true,
         Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
@@ -5663,7 +5664,8 @@ fn capture_to(b: &mut dyn Backend, a: &Map<String, Value>, path: &str, keep: boo
         }
         Some("window") if !guides.is_empty() => {
             return Err(
-                "screenshot: `grid`, `axes` and `threads` apply to model renders; use source \"model\" (the window shows what it shows)".into()
+                "screenshot: `grid`, `axes`, `sketches` and `threads` apply to model renders; use source \"model\" (the window shows what it shows)"
+                    .into(),
             );
         }
         Some("window") => true,

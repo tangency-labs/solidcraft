@@ -78,7 +78,7 @@ fn picture(c: &Capturer, s: &Session, cam: &Camera, w: u32, h: u32) -> Vec<u8> {
             s,
             cam,
             &[],
-            Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+            Guides { grid: false, axes: false, sketches: true, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
         )
         .unwrap(),
         cam,
@@ -889,7 +889,13 @@ fn a_body_standing_on_another_keeps_its_own_cap_seen_at_an_angle() {
                         &s,
                         &cam,
                         &s.section,
-                        Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT },
+                        Guides {
+                            grid: false,
+                            axes: false,
+                            sketches: true,
+                            viewport_height_px: 0,
+                            ladder: solidcraft_engine::view::GridLadder::DEFAULT,
+                        },
                     )
                     .unwrap();
                     let img = c.rgba(&scene, &cam, 400, 400).unwrap();

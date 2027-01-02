@@ -426,8 +426,13 @@ impl Headless {
                 };
                 // The grid and the axes are drawn unless the request leaves them out.
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
-                let guides =
-                    Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
+                let guides = Guides {
+                    grid: shown("grid"),
+                    axes: shown("axes"),
+                    sketches: shown("sketches"),
+                    viewport_height_px: h,
+                    ladder: solidcraft_engine::view::GridLadder::DEFAULT,
+                };
                 // Cosmetic thread marks are left out unless the request asks for them.
                 let threads = match p.get("threads").filter(|v| !v.is_null()) {
                     Some(v) => v.as_bool().ok_or("ui.render: `threads` must be true or false")?,

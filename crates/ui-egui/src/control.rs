@@ -1211,6 +1211,7 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
     solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
+        sketches: true,
         viewport_height_px: 0,
         ladder: crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units),
     }
@@ -1264,6 +1265,7 @@ pub(crate) fn view_png_for(
     let guides = solidcraft_engine::view::Guides {
         grid: session.active_sketch.is_some() || show_grid,
         axes: origin_shown_for(session, preferences),
+        sketches: true,
         viewport_height_px: h,
         ladder: crate::prefs::grid_ladder(preferences, &session.doc.units),
     };
@@ -2681,6 +2683,7 @@ fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(shown.grid),
         axes: q.axes.unwrap_or(shown.axes),
+        sketches: q.sketches.unwrap_or(shown.sketches),
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: shown.ladder,
     };
@@ -2695,6 +2698,7 @@ fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &Bac
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
+        sketches: q.sketches.unwrap_or(true),
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
