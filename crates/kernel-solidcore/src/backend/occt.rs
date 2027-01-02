@@ -256,13 +256,8 @@ impl Modelling for Occt {
         _whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Shape>, BackendError> {
-        let (one_curve, join_arcs) = match sides {
-            RevolveSides::AsDrawn => (None, false),
-            RevolveSides::JoinFreeForm(f) => (Some(f), false),
-            RevolveSides::JoinArcs => (None, true),
-            RevolveSides::JoinArcsAndFreeForm(f) => (Some(f), true),
-        };
-        let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve).map_err(refused)?;
+        let join_arcs = matches!(sides, RevolveSides::JoinArcs | RevolveSides::JoinArcsAndFreeForm(_));
+        let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, sides).map_err(refused)?;
         plans
             .iter()
             .map(|x| {
