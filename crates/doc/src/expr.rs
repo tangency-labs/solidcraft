@@ -1328,6 +1328,181 @@ pub fn without_formula_marker(s: &str) -> &str {
     s.trim_start().strip_prefix('=').unwrap_or(s)
 }
 
+/// A coordinate read as a sum, the way a point carried into another frame is written
+/// (`crate::map_point_expr`): terms, each a factor and the text it multiplies, and a constant.
+/// `2 * s` is 2 times `s`, `-(w / 2)` is -1 times `w / 2`, and `s + 10 mm` is `s` and 10.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Terms {
+    pub(crate) terms: Vec<(f64, String)>,
+    /// In millimetres for a length, a plain number for a direction.
+    pub(crate) constant: f64,
+}
+
+type Spanned = (Tok, usize, usize);
+
+/// `s` as [`Terms`]. For a length (`length`) a number with `mm` after it is the constant, and a bare
+/// number stays a term: in a sum it is in the design's unit. For a direction a bare number is the
+/// constant. Brackets with a sign or nothing in front are read through, so what this is written
+/// back as reads the same. Text it cannot read is one term.
+pub(crate) fn terms(s: &str, length: bool) -> Terms {
+    let whole = || Terms { terms: vec![(1.0, s.trim().to_string())], constant: 0.0 };
+    // A definition is read with its name left out: it stays whole.
+    if definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some() {
+        return whole();
+    }
+    let Ok(toks) = lex_spans(s) else { return whole() };
+    let mut out = Terms::default();
+    if read_terms(s, &toks, 1.0, length, 0, &mut out).is_some() { out } else { whole() }
+}
+
+/// Add `toks` (a part of `src`) times `k` to `out`. `None` where it is not an expression.
+fn read_terms(src: &str, toks: &[Spanned], k: f64, length: bool, depth: usize, out: &mut Terms) -> Option<()> {
+    if depth > MAX_DEPTH {
+        out.terms.push((k, spanned_text(src, toks)?));
+        return Some(());
+    }
+    for (sign, piece) in added(toks)? {
+        let signs = piece.iter().take_while(|(t, ..)| matches!(t, Tok::Op('+' | '-'))).count();
+        let minus = piece.iter().take(signs).filter(|(t, ..)| *t == Tok::Op('-')).count();
+        let body = piece.get(signs..)?;
+        // A minus in front goes with the term, except before `%`: (-7) % 3 is not -(7 % 3).
+        let (k, body) = if at_top(body).any(|t| *t == Tok::Op('%')) {
+            (k * sign, piece)
+        } else {
+            (if minus.is_multiple_of(2) { k * sign } else { -k * sign }, body)
+        };
+        match body {
+            [] => return None,
+            [(Tok::Num(v), ..), (Tok::Id(u), ..)] if length && u == "mm" => out.constant += k * v,
+            [(Tok::Num(v), ..)] if !length => out.constant += k * v,
+            [(Tok::Num(v), ..), (Tok::Op('*'), ..), rest @ ..] if is_operand_toks(rest) => match rest {
+                [(Tok::Num(w), ..)] if !length => out.constant += k * v * w,
+                _ => read_operand(src, rest, k * v, length, depth, out)?,
+            },
+            _ if is_operand_toks(body) => read_operand(src, body, k, length, depth, out)?,
+            _ => out.terms.push((k, spanned_text(src, body)?)),
+        }
+    }
+    Some(())
+}
+
+/// Add one operand (`s`, `f(x)`, `(…)`) times `k` to `out`. Brackets times 1 or -1 are read
+/// through, exactly: `-(a + b)` is `-a - b`. Times any other factor they stay one term.
+fn read_operand(src: &str, toks: &[Spanned], k: f64, length: bool, depth: usize, out: &mut Terms) -> Option<()> {
+    let inner = match toks {
+        [(Tok::Op('('), ..), inner @ .., (Tok::Op(')'), ..)] => inner,
+        _ => {
+            out.terms.push((k, spanned_text(src, toks)?));
+            return Some(());
+        }
+    };
+    // `(10)` in a length is in the design's unit, and `10` alone in millimetres: it keeps them.
+    let number = matches!(inner, [(Tok::Num(_), ..)] | [(Tok::Op('+' | '-'), ..), (Tok::Num(_), ..)]);
+    if length && number {
+        out.terms.push((k, spanned_text(src, toks)?));
+    } else if k == 1.0 || k == -1.0 {
+        let mut read = Terms::default();
+        match read_terms(src, inner, k, length, depth + 1, &mut read) {
+            Some(()) => {
+                out.terms.append(&mut read.terms);
+                out.constant += read.constant;
+            }
+            None => out.terms.push((k, spanned_text(src, toks)?)),
+        }
+    } else {
+        out.terms.push((k, spanned_text(src, inner).or_else(|| spanned_text(src, toks))?));
+    }
+    Some(())
+}
+
+/// The text of `toks`, as written in `src`.
+fn spanned_text(src: &str, toks: &[Spanned]) -> Option<String> {
+    Some(src.get(toks.first()?.1..toks.last()?.2)?.trim().to_string())
+}
+
+/// `toks` cut at each `+` and `-` between terms, with the sign each term is added with. `None`
+/// where the brackets don't pair up or a term is missing.
+fn added(toks: &[Spanned]) -> Option<Vec<(f64, &[Spanned])>> {
+    let mut out = Vec::new();
+    let (mut depth, mut start, mut sign) = (0usize, 0usize, 1.0);
+    for (i, (t, ..)) in toks.iter().enumerate() {
+        match t {
+            Tok::Op('(') => depth += 1,
+            Tok::Op(')') => depth = depth.checked_sub(1)?,
+            // After an operand a sign adds; anywhere else it is the next operand's own.
+            Tok::Op(c @ ('+' | '-'))
+                if depth == 0
+                    && i > start
+                    && i.checked_sub(1).and_then(|j| toks.get(j)).is_some_and(|(p, ..)| matches!(p, Tok::Num(_) | Tok::Id(_) | Tok::Op(')'))) =>
+            {
+                out.push((sign, toks.get(start..i)?));
+                sign = if *c == '-' { -1.0 } else { 1.0 };
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = toks.get(start..).filter(|rest| !rest.is_empty() && depth == 0)?;
+    out.push((sign, last));
+    Some(out)
+}
+
+/// The tokens of `toks` outside any brackets.
+fn at_top(toks: &[Spanned]) -> impl Iterator<Item = &Tok> {
+    let mut depth = 0usize;
+    toks.iter().filter_map(move |(t, ..)| {
+        let top = depth == 0;
+        match t {
+            Tok::Op('(') => depth += 1,
+            Tok::Op(')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (top && !matches!(t, Tok::Op('(' | ')'))).then_some(t)
+    })
+}
+
+/// Whether `toks` is one operand: a number, a name, a call or something in brackets.
+fn is_operand_toks(toks: &[Spanned]) -> bool {
+    let closes_at_end = |open: usize| {
+        let mut depth = 0usize;
+        for (i, (t, ..)) in toks.iter().enumerate().skip(open) {
+            match t {
+                Tok::Op('(') => depth += 1,
+                Tok::Op(')') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1 == toks.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    match toks {
+        [(Tok::Num(_) | Tok::Id(_), ..)] => true,
+        [(Tok::Id(_), ..), (Tok::Op('('), ..), ..] => closes_at_end(1),
+        [(Tok::Op('('), ..), ..] => closes_at_end(0),
+        _ => false,
+    }
+}
+
+/// Whether `s` is one operand, so it needs no brackets after `*` (`2 * s`, `2 * (a + b)`).
+pub(crate) fn is_operand(s: &str) -> bool {
+    definition(s).is_none() && lex_spans(s).is_ok_and(|toks| is_operand_toks(&toks))
+}
+
+/// Whether `s` keeps its meaning with a sign in front of it or after another term (`-s`,
+/// `x - w / 2`): no `+`, `-` or `%` outside brackets, and no sign of its own to start with.
+pub(crate) fn takes_a_sign(s: &str) -> bool {
+    definition(s).is_none()
+        && lex_spans(s).is_ok_and(|toks| {
+            !matches!(toks.first(), None | Some((Tok::Op('+' | '-'), ..)))
+                && added(&toks).is_some_and(|parts| parts.len() == 1)
+                && !at_top(&toks).any(|t| *t == Tok::Op('%'))
+        })
+}
+
 /// The length unit of a design with these units: `mm` unless they name another length unit.
 pub fn length_unit_or_mm(units: &str) -> &str {
     let u = units.trim();

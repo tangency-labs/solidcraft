@@ -1136,3 +1136,46 @@ fn redefine_warns_where_the_two_readings_differ() {
         assert_eq!(redefine(&mut s, &moved, json!({"bodies": ["Home"], "translate": [x, 0, 0]})), serde_json::Value::Null);
     }
 }
+
+/// OK in Edit Feature without a change leaves the neutral plane of a draft in a turned component
+/// as it was (#46714). The window shows the plane where the component puts it, its origin's
+/// expressions carried by the component's placement, and OK carries them back: each OK wrapped
+/// them in more brackets, `(20 mm)`, `((s))` and `-1 * (-10 mm)` after one, until they nested
+/// deeper than an expression may. The quarter turn about X takes the component's (x, y, z) to
+/// (x, -z, y). The draft tilts the 30 x 20 face at x = 0 by 5° about its line at y = s = 5, taking
+/// (y - 5) tan 5° off the block at each y: 20 · ∫₀³⁰ (y - 5) dy · tan 5° = 6000 tan 5°.
+#[test]
+fn edit_feature_ok_keeps_the_expressions_of_a_turned_plane() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "activate": true}));
+    run(&mut s, "parameters.add", json!({"name": "s", "expression": "5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+    let neutral = json!({"origin": [20, "s", 10], "normal": [0, 1, 0]});
+    run(&mut s, "solid.draft", json!({"faces": [[0, 15, 10]], "angle": 5, "neutral": neutral, "name": "Draft"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    let saved = |s: &Session| s.doc.find_feature("Draft").unwrap().clone();
+    let xyz = |v: Vec3| json!([v.x, v.y, v.z]);
+    for ok in 1..=70 {
+        // What the window shows and sends back.
+        let draft = saved(&s);
+        let solidcraft_doc::FeatureKind::Draft { faces, angle, neutral, pull, .. } = &draft.kind else { panic!("{:?}", draft.kind) };
+        let frame = s.placed_document().component_transform(draft.component);
+        let mut shown = neutral.clone();
+        solidcraft_doc::map_plane_ref(&frame, &mut shown);
+        let solidcraft_doc::PlaneRef::Placed { origin, x_dir, y_dir } = shown else { panic!("{shown:?}") };
+        let faces: Vec<_> = faces.iter().map(|p| xyz(solidcraft_doc::apply_point(&frame, p.0))).collect();
+        let params = json!({
+            "faces": faces,
+            "angle": angle.as_str(),
+            "neutral": {"origin": origin.iter().map(|e| e.as_str()).collect::<Vec<_>>(), "x_dir": xyz(x_dir), "y_dir": xyz(y_dir)},
+            "pull": xyz(solidcraft_doc::apply_vector(&frame, pull.0)),
+        });
+        run(&mut s, "timeline.redefine", json!({"feature": "Draft", "command": "solid.draft", "params": params, "world": true}));
+        let solidcraft_doc::FeatureKind::Draft { neutral: solidcraft_doc::PlaneRef::Placed { origin, .. }, .. } = saved(&s).kind else { panic!() };
+        assert_eq!(origin.map(String::from), ["20 mm", "s", "10 mm"], "after {ok} OKs");
+    }
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let want = 24_000.0 - 6000.0 * 5.0_f64.to_radians().det_tan();
+    assert!(rel(volume, want) < 1e-9, "{volume} against {want}");
+}

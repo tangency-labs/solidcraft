@@ -774,34 +774,115 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
         return;
     }
     let direction = unit.is_empty();
-    let scale = if direction { p.iter().filter_map(num).fold(0.0_f64, |a, v| a.max(v.abs())) } else { 1.0 };
-    let old = p.clone();
+    // Each coordinate a number, or the terms and the constant it is a sum of (`s + 10 mm`), read
+    // as this writes them: carried back, a point collects the same terms again and comes back as
+    // it was. Wrapping each expression again instead, every Edit Feature of a feature in a turned
+    // component nested it one level deeper (#46714).
+    enum Coordinate {
+        Number(f64),
+        Sum(crate::expr::Terms),
+    }
+    let read = p.clone().map(|e| match num(&e) {
+        Some(v) => Coordinate::Number(v),
+        None => Coordinate::Sum(crate::expr::terms(without_formula_marker(&e), !direction)),
+    });
+    let constant_of = |c: &Coordinate| match c {
+        Coordinate::Number(v) => *v,
+        Coordinate::Sum(sum) => sum.constant,
+    };
+    let scale = if direction { read.iter().map(constant_of).fold(0.0_f64, |a, v| a.max(v.abs())) } else { 1.0 };
     for (row, out) in p.iter_mut().enumerate() {
         let mut constant = m[3][row];
-        let mut terms: Vec<String> = Vec::new();
-        for (col, e) in old.iter().enumerate() {
+        // Each term's text, its factor, the sizes of the products summed into the factor, and
+        // whether more than one coordinate gave it.
+        let mut terms: Vec<(&str, f64, f64, bool)> = Vec::new();
+        for (col, coordinate) in read.iter().enumerate() {
             let c = m[col][row];
-            match num(e) {
+            match coordinate {
                 // A direction's numbers count at any size; a length's below the cutoff are noise.
-                Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
-                Some(_) => {}
-                None if c.abs() < 1e-12 => {}
-                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({})", without_formula_marker(e))),
-                None => terms.push(format!("{c} * ({})", without_formula_marker(e))),
+                Coordinate::Number(v) if direction || c.abs() >= 1e-12 => constant += c * v,
+                Coordinate::Number(_) => {}
+                Coordinate::Sum(_) if c.abs() < 1e-12 => {}
+                Coordinate::Sum(sum) => {
+                    let c = if (c.abs() - 1.0).abs() < 1e-12 { c.signum() } else { c };
+                    if sum.constant != 0.0 {
+                        constant += c * sum.constant;
+                    }
+                    for (k, e) in &sum.terms {
+                        let part = c * k;
+                        match terms.iter_mut().find(|t| t.0 == e.as_str()) {
+                            Some(t) => *t = (t.0, t.1 + part, t.2 + part.abs(), true),
+                            None => terms.push((e.as_str(), part, part.abs(), false)),
+                        }
+                    }
+                }
             }
         }
+        // A term that more than one coordinate gave is what a turn and its inverse leave of it:
+        // cos² + sin² of it, or the cos sin - sin cos of another coordinate's. Its factor is a sum
+        // of products of the placement's entries and the factors written. The entries of a turn and
+        // of its inverse are rounded, and so are each product and the sum, each by a few times
+        // 2^-53 (1.1e-16) of its size: the factor is off from 1, -1 or 0 by about that much of
+        // `size`, the sum of the products' sizes. This takes it to be so within 1e-12 of `size`,
+        // thousands of times that, as it takes a direction's constant within 1e-12 of the numbers
+        // it came from to be 0. A factor written small (`1e-20 * sin(t)`) is as large as its
+        // products, and stays.
+        let terms: Vec<(&str, f64)> = terms
+            .into_iter()
+            .filter_map(|(e, k, size, collected)| {
+                if collected && k.abs() < 1e-12 * size {
+                    None
+                } else if collected && (k.abs() - 1.0).abs() < 1e-12 * size {
+                    Some((e, k.signum()))
+                } else {
+                    Some((e, k))
+                }
+            })
+            .collect();
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
-        // A direction's number is written short (`1e-20`, not 20 zeros), and its rounding
-        // noise is 0 whether or not an expression is left beside it.
-        let text = |v: f64| if direction { short_number(if kept { v } else { 0.0 }) } else { format!("{v}") };
-        let mut e = terms.join(" + ");
+        // Rounding noise is 0 whether or not an expression is left beside it: written out, the
+        // next carry back added more. A direction's number is written short (`1e-20`, not 20 zeros).
+        let text = |v: f64| {
+            let v = if kept { v } else { 0.0 };
+            if direction { short_number(v) } else { format!("{v}") }
+        };
+        let mut e = written_sum(&terms, !kept);
         if terms.is_empty() {
             e = format!("{}{unit}", text(constant));
         } else if kept {
             e = format!("{e} {} {}{unit}", if constant < 0.0 { '-' } else { '+' }, text(constant.abs()));
         }
+        // A length that is one bare number is in millimetres; in a sum it was in the design's unit.
+        if !direction && !terms.is_empty() && crate::expr::is_bare_number(&e) {
+            e = format!("({e})");
+        }
         *out = e.into();
     }
+}
+
+/// `terms` (texts and their factors) written as a sum that [`crate::expr::terms`] reads back as
+/// the same terms: `s`, `-s`, `2 * s`, `x - w / 2`, `0.5 * (a + b)`. `alone`: nothing is added after
+/// them, so one term with the factor 1 is written as it is.
+fn written_sum(terms: &[(&str, f64)], alone: bool) -> String {
+    let signed = |e: &str| if crate::expr::takes_a_sign(e) { e.to_string() } else { format!("({e})") };
+    let mut out = String::new();
+    for (i, (e, k)) in terms.iter().enumerate() {
+        let size = k.abs();
+        let term = if size == 1.0 {
+            if alone && terms.len() == 1 && *k == 1.0 { e.to_string() } else { signed(e) }
+        } else {
+            let operand = if crate::expr::is_operand(e) { e.to_string() } else { format!("({e})") };
+            format!("{} * {operand}", short_number(size))
+        };
+        let minus = k.is_sign_negative();
+        out = match (i, minus) {
+            (0, false) => term,
+            (0, true) => format!("-{term}"),
+            (_, false) => format!("{out} + {term}"),
+            (_, true) => format!("{out} - {term}"),
+        };
+    }
+    out
 }
 
 /// `v` as an expression reads it back exactly: plainly when that is short, else with an
