@@ -1,1 +1,0 @@
-offset: moving a pocket wall past where two rounds meet stops undercutting the upper round (#43491)

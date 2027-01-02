@@ -1436,6 +1436,9 @@ fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
             status: if transparency == "sorted_alpha_approximation" { Warning } else { Ok },
         });
     }
+    if check.reply["welds_left_out"].as_bool() == Some(true) {
+        lines.push(CheckLine { key: "welds", label: tr!("render.welds_left_out").into(), status: Warning });
+    }
     if let Some(warnings) = check.reply["warnings"].as_array() {
         for warning in warnings.iter().take(32) {
             lines.push(CheckLine { key: "warning", label: warning.as_str().map_or_else(|| warning.to_string(), str::to_string), status: Warning });

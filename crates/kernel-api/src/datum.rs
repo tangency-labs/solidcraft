@@ -64,6 +64,10 @@ pub trait Datums: Backend {
     fn plane_through_lines(&self, a: Line, b: Line) -> Result<Plane, DatumRefused>;
     /// The plane through three points: origin `a`, x along `b - a`.
     fn plane_through_points(&self, a: Vec3, b: Vec3, c: Vec3) -> Result<Plane, DatumRefused>;
+    /// The plane nearest three or more points, and the root mean square and the largest of their
+    /// distances from it: for three points [`Self::plane_through_points`] and 0, for more the
+    /// least-squares plane. The same points in the same order give the same frame.
+    fn plane_nearest_points(&self, points: &[Vec3]) -> Result<(Plane, f64, f64), DatumRefused>;
     /// The plane through a line and a point off it.
     fn plane_through_line_and_point(&self, l: Line, p: Vec3) -> Result<Plane, DatumRefused>;
     /// The plane halfway between two planes.
@@ -90,6 +94,17 @@ pub trait Datums: Backend {
     fn surface_foot_and_normal(&self, s: FaceSurface, p: Vec3) -> Result<Line, DatumRefused>;
     /// The point where an analytic surface turns towards `towards`, `angle` about its axis.
     fn facing_point(&self, s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3, DatumRefused>;
+    /// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as
+    /// well touches it, and that plane's sides ([between them, left of `a`]): the plane on `sides`,
+    /// or with none the one nearest the two picks.
+    fn shared_tangent(
+        &self,
+        a: FaceSurface,
+        at_a: Vec3,
+        b: FaceSurface,
+        at_b: Vec3,
+        sides: Option<[bool; 2]>,
+    ) -> Result<([Vec3; 2], [bool; 2]), DatumRefused>;
     /// The axis of a cylinder, cone or torus.
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused>;
     /// The centre of a sphere or torus.

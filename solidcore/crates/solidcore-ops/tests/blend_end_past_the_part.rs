@@ -298,3 +298,189 @@ fn a_chamfer_between_a_plane_and_a_leaning_plane_takes_off_its_prism() {
         );
     }
 }
+
+/// #44030: an equal chamfer on one long edge of a leaning flat cut along a shaft where the narrow
+/// end's edge-wedge radius `d tan(w / 2)` exceeds the shaft's cylinder radius `R`. Before bounding
+/// the station-wise Newton radius strictly inside `R`, the solver jumped across `r = R` onto an
+/// inverted-cylinder branch (`r ~ 68 > 20`), failing station-wise and falling back to one constant
+/// offset that overcut the shaft by 1,800–4,200 mm³ with no message.
+///
+/// Expected volumes are integrated independently from the ruled equal-setback station surface
+/// (where at every height the chamfer runs between the contacts of the ball of radius `d tan(a/2)`
+/// inside the cylinder and flat, with `r < R` everywhere).
+#[test]
+fn a_chamfer_on_a_leaning_flat_keeps_the_shaft_instead_of_overcutting() {
+    all_fixes();
+    let make_shaft = |r: f64, h: f64, ang_deg: f64, y_off: f64, turn_deg: f64| -> Body {
+        let rod = make_cylinder([0.0; 3], r, h).unwrap();
+        let big = 10.0 * r;
+        let cut = make_box([-big, -big, -big], [2.0 * big, big, 2.0 * big]).unwrap();
+        cut.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], ang_deg.to_radians()).unwrap())
+            .unwrap();
+        cut.transform(&translation([0.0, -y_off, 0.0]).unwrap())
+            .unwrap();
+        let part = boolean(rod, cut, BooleanOp::Subtract).unwrap().unwrap();
+        if turn_deg != 0.0 {
+            part.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn_deg.to_radians()).unwrap())
+                .unwrap();
+        }
+        part
+    };
+
+    // Shaft 1 from #44030: R = 20.17, H = 42.35, flat at y = -15.04318116518416 leaning 6.4472253 deg,
+    // equal chamfer 3.784 mm (main left 50,351.0 mm³; exact closed-form 52,212.382 mm³).
+    for (side, turn_deg) in [(-1.0_f64, 0.0_f64), (1.0, 0.0), (-1.0, 90.0)] {
+        let part = make_shaft(
+            20.17,
+            42.35,
+            6.447_225_301_399_55,
+            15.043_181_165_184_16,
+            turn_deg,
+        );
+        let z = 15.6695;
+        let y = -15.043_181_165_184_16 - z * 6.447_225_301_399_55_f64.to_radians().tan();
+        let x = side * (20.17_f64 * 20.17 - y * y).sqrt();
+        let (s, c) = turn_deg.to_radians().sin_cos();
+        let edge = edge_at(&part, [x * c - y * s, x * s + y * c, z]);
+        blend(
+            &part,
+            Blend::Chamfer,
+            &[edge],
+            &[3.784],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("shaft 1 side {side} turn {turn_deg}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(part.solid_count().unwrap(), 1);
+        let got = volume(&part);
+        let want = 52_212.382_1;
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "shaft 1 side {side} turn {turn_deg}: got {got:.4}, want {want:.4}"
+        );
+    }
+
+    // Shaft 2 from #44030 comment: R = 20, H = 42, flat at y = -15 leaning 6.5 deg,
+    // swept across 3.0..4.0 mm (main overcut 3.65..3.9 to 48,948..46,743 mm³ and refused 4.0).
+    let base = make_shaft(20.0, 42.0, 6.5, 15.0, 0.0);
+    let y = -15.0 - 15.0 * 6.5_f64.to_radians().tan();
+    let x = -(400.0 - y * y).sqrt();
+    for (d, want) in [
+        (3.0, 51_060.960_6),
+        (3.5, 51_018.579_9),
+        (3.6, 51_009.170_3),
+        (3.65, 51_004.346_9),
+        (3.7, 50_999.444_1),
+        (3.75, 50_994.461_7),
+        (3.8, 50_989.399_3),
+        (3.9, 50_979.033_7),
+        (4.0, 50_968.345_4),
+    ] {
+        let part = base.copy().unwrap();
+        let edge = edge_at(&part, [x, y, 15.0]);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("shaft 2 d={d}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "d={d}");
+        assert_eq!(part.solid_count().unwrap(), 1, "d={d}");
+        let got = volume(&part);
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "shaft 2 d={d}: got {got:.4}, want {want:.4}"
+        );
+    }
+}
+
+/// solidcraft#40576: on a shaft cut by a slanted plane, the ball that touches the end face and the
+/// shaft, each `d` from the rim, has the radius `d tan((90° + lean) / 2)` at the rim's lowest
+/// point, where both sections are straight. Past `d = R / tan((90° + lean) / 2)` it is larger than
+/// the shaft, and no chamfer holds `d` all round. That is said before the rim is traced: the trace
+/// crept towards the ball of the shaft's own radius and took up to a hundred times the work of a
+/// chamfer that fits, only to fail too. The chamfer then comes with one offset, as it did.
+#[test]
+fn a_chamfer_too_large_for_a_slanted_end_is_not_traced() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
+    use solidcore_ops::fuel;
+    all_fixes();
+    let radius = 10.0;
+    for lean in [38.5_f64, 45.0, 55.0] {
+        let shaft = {
+            let rod = make_cylinder([0.0; 3], radius, 80.0).unwrap();
+            let above = make_cylinder([0.0; 3], 200.0, 200.0).unwrap();
+            let tilt = rotation([0.0; 3], [0.0, 1.0, 0.0], lean.to_radians()).unwrap();
+            above
+                .transform(&then(&tilt, &translation([0.0, 0.0, 40.0]).unwrap()).unwrap())
+                .unwrap();
+            boolean(rod, above, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let fits = radius / (0.5 * (90.0 + lean).to_radians()).tan();
+        let chamfered = |d: f64| {
+            let part = shaft.copy().unwrap();
+            let rim = edge_at(&part, [0.0, radius, 40.0]);
+            let (made, work) =
+                fuel::counting(|| blend(&part, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled));
+            made.unwrap_or_else(|e| panic!("lean {lean} d={d}: {e:?}"));
+            assert!(
+                part.check(CheckLevel::All).unwrap().is_valid(),
+                "lean {lean} d={d}"
+            );
+            (volume(&shaft) - volume(&part), work)
+        };
+        let (_, all_round) = chamfered(0.9 * fits);
+        for over in [1.05, 1.2, 1.5] {
+            let (off, work) = chamfered(over * fits);
+            let (one_offset, _) = with_open_chains_one_offset(|| chamfered(over * fits));
+            assert!(
+                off > 0.0 && (off - one_offset).abs() < 1e-9 * off,
+                "lean {lean}, {over} of the largest: {off} off, {one_offset} with one offset"
+            );
+            assert!(
+                work <= 2 * all_round,
+                "lean {lean}, {over} of the largest: {work} units of work, {all_round} where it fits"
+            );
+        }
+    }
+}
+
+/// solidcraft#40576: a shaft of radius `R` = 48.156 with its foot chamfered and its top cut 20° off
+/// square, its slanted rim chamfered 50.57879, half as much again as the largest that fits all
+/// round. The trace of that one built a body in two pieces with nothing taken off; the chamfer has
+/// one offset instead, and is 24.8 at its narrowest.
+///
+/// The volume it takes off, without the kernel: the ball touches both faces at 50.57879 from the rim
+/// where their wedge is narrowest, 70°, so its radius is `r = 50.57879 tan 35° = 35.4157`. At the
+/// turn `t` from the side the top leans to, its centre lies `R - r` from the axis and `r` under the
+/// top. It touches the wall at `(R cos t, R sin t)`, `r (1 / cos 20° - cos t tan 20°)` under the
+/// rim, and the top at `((R - r) cos t + r sin 20°, (R - r) sin t)`. The chamfer runs straight
+/// between the two, and the depth under the top integrated over the ring between them is 161,344.64976.
+#[test]
+fn a_chamfer_too_large_for_a_slanted_end_leaves_one_piece() {
+    all_fixes();
+    let (radius, height) = (48.156, 385.248);
+    let shaft = make_cylinder([0.0; 3], radius, height).unwrap();
+    let above = make_cylinder([0.0; 3], 1200.0, 1200.0).unwrap();
+    // the top's normal, and the turn about `z x normal` that takes +z to it
+    let normal = [-0.260_999_575_7, 0.221_036_195_9, 0.939_692_620_8];
+    let tilt = rotation(
+        [0.0; 3],
+        [-normal[1], normal[0], 0.0],
+        20.0_f64.to_radians(),
+    )
+    .unwrap();
+    let up = translation([0.0, 0.0, 0.5 * height]).unwrap();
+    above.transform(&then(&tilt, &up).unwrap()).unwrap();
+    let part = boolean(shaft, above, BooleanOp::Subtract).unwrap().unwrap();
+    let chamfer = |at: [f64; 3], d: f64| {
+        let edge = edge_at(&part, at);
+        blend(&part, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        assert_eq!(part.solid_count().unwrap(), 1, "{d}");
+        volume(&part)
+    };
+    let before = chamfer([0.0, radius, 0.0], 4.816);
+    let (x, y) = (-15.568_332_381_9, 45.570_027_022_7);
+    let z = 0.5 * height - (normal[0] * x + normal[1] * y) / normal[2];
+    let off = before - chamfer([x, y, z], 50.578_79);
+    assert!((off - 161_344.649_76).abs() < 0.05, "{off} off");
+}

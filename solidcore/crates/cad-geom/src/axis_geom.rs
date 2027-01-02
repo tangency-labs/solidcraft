@@ -8,6 +8,7 @@
 
 use std::f64::consts::{PI, TAU};
 
+use cad_mesh::Mesh;
 use cad_values::{Plane, Vec2, Vec3};
 
 use crate::UnitVec3;
@@ -16,6 +17,26 @@ use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::torus_view::circle_point;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
+
+/// Project a point onto an oriented line, or intersect it with the plane through the
+/// point with the given normal. Return the destination and signed distance from the start.
+/// A parallel line has no unique intersection, even if it lies in the plane.
+#[must_use]
+pub fn travel_along(
+    start: Vec3,
+    direction: Vec3,
+    point: Vec3,
+    normal: Option<Vec3>,
+) -> Option<(Vec3, f64)> {
+    use crate::plane_geom::PlaneGeom;
+    let axis = direction.normalized()?;
+    let target = match normal {
+        Some(n) => Plane::from_normal(point, n)?.intersect_ray(start, axis)?,
+        None => start + axis * (point - start).dot(axis),
+    };
+    let distance = (target - start).dot(axis);
+    (target.is_finite() && distance.is_finite()).then_some((target, distance))
+}
 
 /// Whether directions `a` and `b` are square to each other: their dot product is within `slack`
 /// of zero. For unit directions the dot product is the cosine of the angle between them, so
@@ -46,6 +67,65 @@ pub fn projected_turn(axis: Vec3, from: Vec3, to: Vec3, reverse_target: bool) ->
     let start = project(from)?;
     let end = project(if reverse_target { -to } else { to })?;
     crate::vector::signed_unit_angle(plane.normal().into(), start.into(), end.into())
+}
+
+/// A map from axial height and radius to a spun profile in the sketch plane.
+pub fn spun_in_plane(plane: &Plane, origin: Vec3, axis: Vec3) -> Option<impl Fn([f64; 2]) -> Vec2> {
+    let axis = axis.normalized()?;
+    let radial = plane.normal().cross(axis).normalized()?;
+    Some(move |[height, radius]: [f64; 2]| plane.to_local(origin + axis * height + radial * radius))
+}
+
+/// Sample the radial envelope of a triangle mesh.
+/// The norm is convex on each triangle's section segment, so an endpoint has the greatest radius.
+/// Returns `None` if the caller stops the work.
+pub fn spun_mesh_samples(
+    mesh: &Mesh,
+    origin: Vec3,
+    axis: Vec3,
+    intervals: u16,
+    mut stopped: impl FnMut() -> bool,
+) -> Option<Vec<[f64; 2]>> {
+    if stopped() {
+        return None;
+    }
+    let Some([lo, hi]) = span_along_axis(&mesh.positions, origin, axis) else {
+        return Some(Vec::new());
+    };
+    let Some(axis) = axis.normalized() else {
+        return Some(Vec::new());
+    };
+    if intervals == 0 || !lo.is_finite() || hi <= lo {
+        return Some(Vec::new());
+    }
+    let height = |p: Vec3| (p - origin).dot(axis);
+    let radius = |p: Vec3| (p - origin - axis * height(p)).len();
+    let mut samples = Vec::new();
+    for i in 0..=intervals {
+        if stopped() {
+            return None;
+        }
+        let z = lo + (hi - lo) * f64::from(i) / f64::from(intervals);
+        let mut r = f64::NEG_INFINITY;
+        for triangle in &mesh.triangles {
+            let Some([a, b, c]) = mesh.tri(triangle) else {
+                continue;
+            };
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (hp, hq) = (height(p) - z, height(q) - z);
+                if hp.abs() < 1e-12 {
+                    r = r.max(radius(p));
+                }
+                if (hp > 0.0) != (hq > 0.0) && (hp - hq).abs() > 1e-15 {
+                    r = r.max(radius(p.lerp(q, hp / (hp - hq))));
+                }
+            }
+        }
+        if r.is_finite() {
+            samples.push([z, r]);
+        }
+    }
+    (!stopped()).then_some(samples)
 }
 
 /// How far the run of points `points` turns round the axis through `on_axis` along `axis`, in
@@ -245,6 +325,42 @@ mod tests {
     use super::*;
 
     use crate::plane_geom::PlaneGeom;
+
+    #[test]
+    fn spun_mesh_samples_can_stop_between_stations() {
+        let mesh = Mesh {
+            positions: vec![Vec3::X, Vec3::Y, Vec3::new(1.0, 0.0, 1.0)],
+            triangles: vec![[0, 1, 2]],
+            ..Mesh::default()
+        };
+        assert_eq!(
+            spun_mesh_samples(&mesh, Vec3::ZERO, Vec3::Z, 4, || false)
+                .unwrap()
+                .len(),
+            5
+        );
+        let mut polls = 0;
+        let samples = spun_mesh_samples(&mesh, Vec3::ZERO, Vec3::Z, 4, || {
+            polls += 1;
+            polls == 3
+        });
+        assert_eq!(samples, None);
+    }
+
+    #[test]
+    fn travel_can_reach_a_plane_behind_the_start_but_not_one_parallel_to_the_axis() {
+        let start = Vec3::new(4.0, 3.0, 2.0);
+        let hit = Vec3::new(0.0, 3.0, 2.0);
+        assert_eq!(
+            travel_along(start, Vec3::X, Vec3::ZERO, Some(Vec3::X)),
+            Some((hit, -4.0))
+        );
+        assert_eq!(
+            travel_along(start, Vec3::X, Vec3::ZERO, Some(Vec3::Z)),
+            None
+        );
+        assert_eq!(travel_along(start, Vec3::ZERO, hit, None), None);
+    }
 
     /// Directions within the slack of square are square; (1, 0, 0) and (1, 1e-6, 0)/|..| are not.
     #[test]

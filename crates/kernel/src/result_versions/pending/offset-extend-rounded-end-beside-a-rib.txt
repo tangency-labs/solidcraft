@@ -1,1 +1,0 @@
-offset: Surface Extend up to a body runs on beside a rib to the wall behind it also where the end of the sheet is rounded or the sheet widens past its end, where it stopped at the front of the rib or was refused (#44888)
