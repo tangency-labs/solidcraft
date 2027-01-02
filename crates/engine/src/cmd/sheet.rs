@@ -1296,6 +1296,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
             gap,
             flip: bool_(p, "flip").unwrap_or(false),
             body: body.map(BodyName),
+            beside_flanges: Vec::new(),
         },
     )
 }

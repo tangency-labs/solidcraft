@@ -22720,47 +22720,273 @@ fn a_mirrored_second_edge_flange_ends_where_the_copied_one_does() {
     }
 }
 
-/// #46502 parts an edge for edge flanges only: a hem on the rest of the edge beside a flange is as it
-/// was, also where it is refused or runs into the flange, until it says itself which edge it is on.
-/// Volumes and refusals are those of 0.80.0.
+/// The volume and the flat's area of the plate of [`plate_with_a_flange_on_part_of_its_edge`] with
+/// the flanges `on` of its front edge (see [`by_hand`]) and `hem` mm of hem, 12 mm long with a gap of
+/// 1 mm, by hand. For each mm of its length a hem has a leg of 9.5 x 2 mm and half a ring from radius
+/// 0.5 to 2.5, 3π mm²; flat, its leg and π (0.5 + 0.4 x 2) mm. `reliefs` are the starts of the
+/// flanges at each end they have beside a hem: a relief 2 mm wide goes 1 mm past the start there, and
+/// an "outside" flange has none. The hem runs over it to the flange's end.
+fn with_hems_by_hand(on: &[(f64, f64)], hem: f64, reliefs: &[f64]) -> (f64, f64) {
+    let (volume, flat) = by_hand(on);
+    let cut: f64 = reliefs.iter().filter(|start| **start > 0.0).map(|start| 2.0 * (start + 1.0)).sum();
+    let pi = std::f64::consts::PI;
+    (volume + hem * (19.0 + 3.0 * pi) - 2.0 * cut, flat + hem * (9.5 + 1.3 * pi) - cut)
+}
+
+fn assert_hems_by_hand(s: &mut Session, on: &[(f64, f64)], hem: f64, reliefs: &[f64], what: &str) {
+    let (want, want_flat) = with_hems_by_hand(on, hem, reliefs);
+    let (got, got_flat) = (volume(s), flat_area(&flat(s)));
+    assert!((got - want).abs() < 1e-3 && (got_flat - want_flat).abs() < 1e-3, "{what}: {got} and flat {got_flat}, want {want} and {want_flat}");
+}
+
+fn hem_on(s: &mut Session, edges: Value) {
+    run(s, "sheet.hem", json!({"edges": edges, "length": 12, "gap": 1, "name": "Hem"}));
+}
+
+/// The `beside_flanges` of the hem `Hem`.
+fn beside_flanges(s: &Session) -> Vec<bool> {
+    match &s.doc.features.iter().find(|f| f.name == "Hem").unwrap().kind {
+        solidcraft_doc::FeatureKind::SheetHem { beside_flanges, .. } => beside_flanges.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The design of `s` as a version before #46670 saved it: its hem doesn't say which part it takes.
+fn without_beside_flanges(s: &Session) -> Session {
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for f in saved["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("beside_flanges");
+    }
+    Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+}
+
+/// #46670: a hem on the rest of an edge, beside an edge flange on part of it, runs from the flange's
+/// end to the edge's, picked on either face, wherever the flange starts its bend, whichever way it
+/// bends and wherever on the edge it is. With the flange "inside" or "tangent", or "material outside"
+/// bent up, it was refused, or took the whole edge and ran into the flange. By hand.
 #[test]
-fn a_hem_beside_an_edge_flange_on_part_of_its_edge_is_as_before() {
-    let built = [
-        ("inside", true, Some(47_763.610)),
-        ("inside", false, None),
-        ("outside", true, Some(47_050.619)),
-        ("outside", false, Some(47_050.619)),
-        ("material_outside", true, None),
-        ("material_outside", false, Some(46_794.619)),
-        ("middle", true, Some(46_836.619)),
-        ("middle", false, Some(46_836.619)),
-        ("tangent", true, Some(47_763.610)),
-        ("tangent", false, None),
-    ];
-    for (position, up, want) in built {
-        for z in [2.0, 0.0] {
-            let what = format!("first {position}, up {up}, picked at z {z}");
-            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
-            let hem = s.execute("sheet.hem", &json!({"edges": [[120, 0, z]], "length": 12, "gap": 1}));
-            match (want, hem) {
-                (Some(want), Ok(_)) => assert!((volume(&mut s) - want).abs() < 1e-3, "{what}: {} want {want}", volume(&mut s)),
-                (None, Err(e)) => assert!(e.to_string().contains("no free edge of the sheet lies at"), "{what}: {e}"),
-                (_, got) => panic!("{what}: {got:?}"),
+fn a_hem_takes_the_rest_of_the_edge_beside_an_edge_flange() {
+    for (position, start) in STARTS {
+        for up in [true, false] {
+            for z in [2.0, 0.0] {
+                let what = format!("flange {position}, up {up}, picked at z {z}");
+                for (first, pick) in [((0.0, 40.0), 120.0), ((160.0, 200.0), 80.0)] {
+                    let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, first);
+                    hem_on(&mut s, json!([[pick, 0, z]]));
+                    assert_eq!(beside_flanges(&s), [true]);
+                    assert_hems_by_hand(&mut s, &[(40.0, start)], 160.0, &[start], &format!("{what}, flange at {first:?}"));
+                }
+                for picks in [json!([[40, 0, z]]), json!([[160, 0, z]]), json!([[40, 0, z], [160, 0, z]])] {
+                    let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (80.0, 120.0));
+                    let hem = 80.0 * picks.as_array().unwrap().len() as f64;
+                    hem_on(&mut s, picks.clone());
+                    assert_hems_by_hand(&mut s, &[(40.0, start)], hem, &[start; 2], &format!("{what}, flange in the middle, hem at {picks}"));
+                }
             }
         }
     }
-    // With the flange in the middle of the edge, its bend is at the whole edge's middle. So it stays
-    // when a second flange takes the rest on one side: no hem runs into the first one.
-    for (position, up) in [("inside", true), ("inside", false), ("material_outside", true), ("tangent", true), ("tangent", false)] {
-        for (second, hem) in [(None, 40.0), (Some(160.0), 40.0), (Some(40.0), 160.0)] {
-            let what = format!("first {position}, up {up}, second at {second:?}");
+}
+
+/// #46670: a hem between two edge flanges takes what both leave, and the rest of an edge with a hem
+/// and a flange on it still takes another flange.
+#[test]
+fn a_hem_fits_between_two_edge_flanges_and_leaves_the_rest_of_the_edge_to_a_flange() {
+    for (position, start) in STARTS {
+        for up in [true, false] {
             let z = if up { 2.0 } else { 0.0 };
+            let what = format!("{position}, up {up}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
+            let whole = measured_from_the_whole_edge(position, up);
+            let set_back = if whole { 150 } else { 110 };
+            run(&mut s, "sheet.flange", json!({"edges": [[190, 0, z]], "height": 30, "position": position, "start_setback": set_back}));
+            hem_on(&mut s, json!([[100, 0, z]]));
+            let (want, want_flat) = with_hems_by_hand(&[], 110.0, &[start; 2]);
+            let ((ends, ends_flat), (none, none_flat)) = (by_hand(&[(90.0, start)]), by_hand(&[]));
+            let (got, got_flat) = (volume(&mut s), flat_area(&flat(&mut s)));
+            assert!((got - want - ends + none).abs() < 1e-3, "between, {what}: {got}");
+            assert!((got_flat - want_flat - ends_flat + none_flat).abs() < 1e-3, "between, {what}: flat {got_flat}");
+
             let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (80.0, 120.0));
-            if let Some(x) = second {
-                run(&mut s, "sheet.flange", json!({"edges": [[x, 0, z]], "height": 30, "position": position}));
+            hem_on(&mut s, json!([[40, 0, z]]));
+            run(&mut s, "sheet.flange", json!({"edges": [[160, 0, z]], "height": 30, "position": position}));
+            assert_hems_by_hand(&mut s, &[(40.0, start), (80.0, start)], 80.0, &[start], &format!("flange after the hem, {what}"));
+        }
+    }
+}
+
+/// Whether a new flange beside one at `position` has its set-back measured from the whole edge's end.
+fn measured_from_the_whole_edge(position: &str, up: bool) -> bool {
+    up && matches!(position, "inside" | "tangent")
+}
+
+/// #46670: with two edge flanges that start their bends at different places side by side, a hem on
+/// the other side of the first takes only that side. It ran under the first flange. By hand.
+#[test]
+fn a_hem_beside_two_edge_flanges_that_start_apart_takes_its_own_side() {
+    for position in ["inside", "tangent"] {
+        for (next, start, up) in [("middle", 2.5, true), ("middle", 2.5, false), ("material_outside", 3.0, false)] {
+            for (second, hem) in [(160.0, 40.0), (40.0, 160.0)] {
+                let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, (80.0, 120.0));
+                let z = if up { 2.0 } else { 0.0 };
+                run(&mut s, "sheet.flange", json!({"edges": [[second, 0, z]], "height": 30, "position": next}));
+                hem_on(&mut s, json!([[hem, 0, 2]]));
+                let what = format!("first {position}, {next} up {up} at {second}");
+                assert_hems_by_hand(&mut s, &[(40.0, 5.0), (80.0, start)], 80.0, &[5.0], &what);
             }
-            let refused = s.execute("sheet.hem", &json!({"edges": [[hem, 0, z]], "length": 12, "gap": 1})).err().map(|e| e.to_string());
-            assert!(refused.as_ref().is_some_and(|e| e.contains("that edge is the bend line of a flange")), "{what}: {refused:?}");
+        }
+    }
+}
+
+/// #46670: a saved hem doesn't say which part of its edge it takes. One that was built stays as it
+/// was, also where it runs into the flange, and says how to put that right; one that found no edge
+/// takes the free part. Volumes are those of 0.80.0, and by hand where that refused.
+#[test]
+fn a_hem_saved_beside_an_edge_flange_stays_where_it_was_built() {
+    for (position, start) in STARTS {
+        for up in [true, false] {
+            let what = format!("flange {position}, up {up}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
+            hem_on(&mut s, json!([[120, 0, if up { 2 } else { 0 }]]));
+            let mut old = without_beside_flanges(&s);
+            let runs_in = measured_from_the_whole_edge(position, up);
+            for length in ["12 mm", "13 mm", "12 mm"] {
+                run(&mut old, "timeline.edit", json!({"feature": "Hem", "set": {"length": length}}));
+            }
+            assert!(beside_flanges(&old).is_empty(), "{what}");
+            let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warned.contains("runs into an edge flange on the same edge"), runs_in, "{what}: {warned}");
+            if runs_in {
+                assert!((volume(&mut old) - 47_763.610).abs() < 1e-3, "{what}: {}", volume(&mut old));
+                run(&mut old, "timeline.edit", json!({"feature": "Hem", "set": {"edges": [[130, 0, 2]]}}));
+                assert_eq!(beside_flanges(&old), [true]);
+            }
+            assert_hems_by_hand(&mut old, &[(40.0, start)], 160.0, &[start], &what);
+        }
+    }
+}
+
+/// #46670: a cut across the flange's bend that takes 30 to 60 mm of the edge keeps a saved hem clear
+/// of the flange: it runs from 60 to 200, and says nothing. Its side there may be slanted. Where the
+/// cut is further off, from 120 to 140, the hem before it still runs into the flange and says so.
+#[test]
+fn a_saved_hem_a_cut_keeps_clear_of_an_edge_flange_does_not_say_it_runs_into_it() {
+    let near = json!([[30, -20], [60, -20], [60, 20], [30, 20]]);
+    let slanted = json!([[30, -20], [50, -20], [70, 20], [30, 20]]);
+    let far = json!([[120, -20], [140, -20], [140, 20], [120, 20]]);
+    for position in ["inside", "tangent"] {
+        for (cut, pick, long, runs_in) in
+            [(&near, 120, 140.0, false), (&slanted, 120, 140.0, false), (&far, 80, 120.0, true), (&far, 170, 60.0, false)]
+        {
+            let what = format!("flange {position}, cut {cut}, hem at {pick}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, (0.0, 40.0));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+            run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "100 mm", "symmetric": true, "operation": "cut"}));
+            let before = volume(&mut s);
+            hem_on(&mut s, json!([[pick, 0, 2]]));
+            let mut old = without_beside_flanges(&s);
+            assert!(beside_flanges(&old).is_empty(), "{what}");
+            let hem = volume(&mut old) - before;
+            let want = long * (19.0 + 3.0 * std::f64::consts::PI);
+            assert!((hem - want).abs() < 1e-3, "{what}: {hem} want {want}");
+            let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warned.contains("runs into an edge flange on the same edge"), runs_in, "{what}: {warned}");
+        }
+    }
+}
+
+/// #46670: a saved hem that runs into an edge flange says what puts it right, and that does: deleted
+/// and added again at the same point, the middle of the edge the window picks, it takes the part that
+/// is free. The same point sent again is the same pick, and leaves the hem as it is.
+#[test]
+fn a_saved_hem_that_runs_into_an_edge_flange_takes_the_free_part_when_it_is_added_again() {
+    for position in ["inside", "tangent"] {
+        let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, (0.0, 40.0));
+        hem_on(&mut s, json!([[120, 0, 2]]));
+        let mut old = without_beside_flanges(&s);
+        run(&mut old, "timeline.edit", json!({"feature": "Hem", "set": {"edges": [[120, 0, 2]]}}));
+        assert!(beside_flanges(&old).is_empty(), "{position}");
+        let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warned.contains("delete the hem and add it again"), "{position}: {warned}");
+        run(&mut old, "timeline.delete", json!({"feature": "Hem"}));
+        hem_on(&mut old, json!([[120, 0, 2]]));
+        assert_hems_by_hand(&mut old, &[(40.0, 5.0)], 160.0, &[5.0], position);
+        let warned = old.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(!warned.contains("runs into an edge flange"), "{position}: {warned}");
+    }
+}
+
+/// #46670: a saved hem without its edge's name whose point is on the flange's stretch never runs into
+/// the flange unsaid. Under the flange (x = 40) no free part is found, and it ran in without a word;
+/// where the middle of the edge is under it (x = 100) the hem finds no edge, as before.
+#[test]
+fn a_saved_hem_picked_on_an_edge_flanges_stretch_says_it_runs_into_it() {
+    for position in ["inside", "tangent"] {
+        for (flange, x, z) in [
+            ((20.0, 60.0), 40.0, 2.0),
+            ((20.0, 60.0), 40.0, 0.0),
+            ((20.0, 60.0), 59.9999, 0.0),
+            ((20.0, 60.0), 20.01, 0.0),
+            ((80.0, 120.0), 100.0, 2.0),
+        ] {
+            let what = format!("{position}, flange {flange:?}, picked at x {x}, z {z}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, true, flange);
+            hem_on(&mut s, json!([[170, 0, 2]]));
+            let mut saved: Value = serde_json::from_str(&without_beside_flanges(&s).doc.to_json()).unwrap();
+            let hem = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+            hem.as_object_mut().unwrap().remove("edge_names");
+            hem["edges"] = json!([[x, 0, z]]);
+            let old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+            let result = old.model.results.last().unwrap();
+            let warned = result.warning.clone().unwrap_or_default();
+            assert!(result.error.is_some() || warned.contains("runs into an edge flange on the same edge"), "{what}: built with {warned:?}");
+            assert!(x != 40.0 || result.error.is_none(), "{what}: {:?}", result.error);
+        }
+    }
+}
+
+/// #46670: an edge flange put in before a hem on the same edge leaves the hem the rest of the edge.
+#[test]
+fn an_edge_flange_put_in_before_a_hem_leaves_it_the_rest_of_the_edge() {
+    for (position, start) in STARTS {
+        for up in [true, false] {
+            let z = if up { 2 } else { 0 };
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
+            run(&mut s, "timeline.delete", json!({"feature": "First"}));
+            hem_on(&mut s, json!([[120, 0, z]]));
+            assert_hems_by_hand(&mut s, &[], 200.0, &[], "the hem alone");
+            let base = s.doc.features.len() - 1;
+            run(&mut s, "timeline.rollback", json!({"position": base}));
+            run(&mut s, "sheet.flange", json!({"edges": [[20, 0, z]], "height": 30, "end_setback": 160, "position": position}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert_hems_by_hand(&mut s, &[(40.0, start)], 160.0, &[start], &format!("{position}, up {up}"));
+        }
+    }
+}
+
+/// #46670: beside an edge flange on part of a hole's edge, a hem gives up the relief's width, 2 mm, at
+/// each of its ends, the hole's corner and the flange's end, so that the two lie apart in the hole
+/// when laid flat. Beside an "outside" or "middle" flange it did so before; beside the others it was
+/// refused. Of 30 mm beside the flange it takes 26.
+#[test]
+fn a_hem_beside_an_edge_flange_in_a_hole_gives_way_at_both_its_ends() {
+    for (position, _) in STARTS {
+        for (z, pick) in [(2.0, 65.0), (0.0, 65.0), (2.0, 135.0), (0.0, 135.0)] {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 3, "k_factor": 0.4, "active": true}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [200, 0], [200, 200], [0, 200]], "closed": true}));
+            run(&mut s, "sketch.line", json!({"points": [[50, 50], [150, 50], [150, 150], [50, 150]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            let first = json!({"edges": [[100, 50, z]], "height": 30, "start_setback": 30, "end_setback": 30, "position": position});
+            run(&mut s, "sheet.flange", first);
+            let before = volume(&mut s);
+            hem_on(&mut s, json!([[pick, 50, z]]));
+            let hem = volume(&mut s) - before;
+            let want = 26.0 * (19.0 + 3.0 * std::f64::consts::PI);
+            assert!((hem - want).abs() < 1e-3, "{position}, picked at {pick}, {z}: {hem} want {want}");
         }
     }
 }

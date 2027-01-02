@@ -329,6 +329,14 @@ impl FreeEdge {
     pub(crate) fn is_same_edge(&self, other: &FreeEdge) -> bool {
         self.panel == other.panel && self.a.dist(other.a) <= AT_CORNER && self.b.dist(other.b) <= AT_CORNER
     }
+
+    /// Whether this edge lies within `other`, on its line and from end to end.
+    pub(crate) fn lies_within(&self, other: &FreeEdge) -> bool {
+        self.panel == other.panel
+            && EdgeLine::between(other.a, other.b).is_some_and(|line| {
+                line.in_line(&Seg2::Line { a: self.a, b: self.b }, ON_EDGE).is_some_and(|(lo, hi)| lo >= -ON_EDGE && hi <= line.length() + ON_EDGE)
+            })
+    }
 }
 
 /// A straight free edge to bend from: its ends and its way along it.
@@ -1049,6 +1057,18 @@ impl SurfaceSheet {
         points.pop();
         points.remove(0);
         Some(points)
+    }
+
+    /// [`SurfaceSheet::hole_corners`] where `part` is what earlier flanges leave of a whole edge: on a
+    /// hole's edge, the end at a flange gives way like one at a corner, as it does beside a flange
+    /// that parts the edge itself. Laid flat in the hole, the two would meet there otherwise.
+    pub(crate) fn part_corners(&self, part: &FreeEdge, edge: &FreeEdge) -> [bool; 2] {
+        let region = self.sheet.panels.get(part.panel).map(|panel| &panel.region);
+        let on_hole = region.is_some_and(|r| {
+            let line = solidcraft_feature_sheet_metal::flat::stretch_through(&r.outer, &r.holes, part.a, part.b);
+            line.is_some_and(|[a, b]| edge_hole(r, a, b).is_some())
+        });
+        [on_hole && edge.a.dist(part.a) <= AT_CORNER, on_hole && edge.b.dist(part.b) <= AT_CORNER]
     }
 
     /// Joins the straight edges of panel `i`'s outline that [`SurfaceSheet::part_edge`] parted at
