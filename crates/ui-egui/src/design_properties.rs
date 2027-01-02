@@ -346,20 +346,8 @@ fn measure_object(app: &mut SolveApp, command: &str, params: &Value, fallback: S
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
     let progress = Arc::new(Progress::default());
-    // Tests hold the reply until let go (`apply_gate`), so a window thread held up under load
-    // cannot find the measurement already in where the card should still be measuring.
-    #[cfg(test)]
-    let gate = app.apply_gate.clone();
-    let hold = move || {
-        #[cfg(test)]
-        if let Some(gate) = gate
-            && let Ok(gate) = gate.lock()
-        {
-            let _ = gate.recv();
-        }
-    };
     if let Some(wait) = app.apply_off_thread
-        && let Some(rx) = measure_beside(app.session.scratch(), command, params, progress.clone(), hold)
+        && let Some(rx) = measure_beside(app, command, params, progress.clone())
     {
         match rx.recv_timeout(wait) {
             Ok(reply) => opened(app, reply, fallback),
@@ -508,22 +496,32 @@ fn opened(app: &mut SolveApp, reply: Result<Value, String>, fallback: String) {
     }
 }
 
-/// Run `command` on `copy` on a worker, watched by `progress`; the reply comes on the returned
-/// channel once `hold` returns (which only tests make wait).
+/// Run `command` on a copy of the design on a worker, watched by `progress`; the reply comes on the
+/// returned channel. None where nothing runs beside the window (headless and in tests, no wait set).
 #[cfg(not(target_arch = "wasm32"))]
-fn measure_beside(
-    mut copy: solidcraft_engine::Session,
+pub(crate) fn measure_beside(
+    app: &SolveApp,
     command: &str,
     params: &Value,
     progress: Arc<Progress>,
-    hold: impl FnOnce() + Send + 'static,
 ) -> Option<std::sync::mpsc::Receiver<Result<Value, String>>> {
+    app.apply_off_thread?;
+    let mut copy = app.session.scratch();
+    // Tests hold the reply until let go (`apply_gate`), so a window thread held up under load
+    // cannot find the measurement already in where the card should still be measuring.
+    #[cfg(test)]
+    let gate = app.apply_gate.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let (command, params) = (command.to_string(), params.clone());
     solidcraft_engine::kernel::kernel_thread("properties")
         .spawn(move || {
             let reply = solidcraft_engine::doc::progress::watch(progress, || copy.execute(&command, &params));
-            hold();
+            #[cfg(test)]
+            if let Some(gate) = gate
+                && let Ok(gate) = gate.lock()
+            {
+                let _ = gate.recv();
+            }
             let _ = tx.send(reply.map_err(|e| e.to_string()));
         })
         .ok()?;
@@ -532,12 +530,11 @@ fn measure_beside(
 
 /// No threads on the web: measured here.
 #[cfg(target_arch = "wasm32")]
-fn measure_beside(
-    _copy: solidcraft_engine::Session,
+pub(crate) fn measure_beside(
+    _app: &SolveApp,
     _command: &str,
     _params: &Value,
     _progress: Arc<Progress>,
-    _hold: impl FnOnce() + Send + 'static,
 ) -> Option<std::sync::mpsc::Receiver<Result<Value, String>>> {
     None
 }

@@ -25,6 +25,8 @@ use solidcraft_engine::doc::expr;
 use crate::SolveApp;
 use crate::ui_kit;
 
+#[path = "params_goal.rs"]
+mod goal;
 #[path = "params_named.rs"]
 mod redesign;
 pub(crate) use redesign::auto_name;
@@ -110,6 +112,8 @@ pub struct ParamsDialog {
     group_paths: std::collections::BTreeMap<u64, String>,
     group_name: Option<redesign::GroupNameDraft>,
     group_action: Option<(&'static str, Value)>,
+    /// The Find Value… window (#45833).
+    goal: Option<goal::FindValue>,
     /// The add row's live check, by `((document_id, model_revision), unit, expression)`.
     new_check: Option<(((String, u64), String, String), Result<String, String>)>,
     /// Cached `expr.evaluate` results while editing expressions, scoped to
@@ -535,12 +539,20 @@ pub(crate) fn close(app: &mut SolveApp) {
 /// Cancel before drawing the editors: egui has already blurred the focused TextEdit on Esc,
 /// and drawing it would apply its pending value through `lost_focus`.
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    // A list open in Find Value… closes first.
+    if app.params.as_ref().is_some_and(|d| d.goal.is_some()) && (egui::Popup::is_any_open(ctx) || ui_kit::Menu::any_open(ctx)) {
+        return false;
+    }
     if !app.home.open
         && let Some(d) = app.params.as_mut()
-        && (d.group_name.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
+        && (d.group_name.is_some() || d.goal.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         d.group_name = None;
+        // A running search stops, and the window it was asked in stays.
+        if !d.goal.as_mut().is_some_and(goal::FindValue::stop) {
+            d.goal = None;
+        }
         d.redesign.naming = None;
         d.redesign.demote = None;
         d.renaming = None;
@@ -589,7 +601,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // The shortcut handler defers Escape to the top modal when viewport
     // status is enabled. Give the prompt the same cancellation path here.
-    if app.params.as_ref().is_some_and(|d| d.group_name.is_some()) {
+    if app.params.as_ref().is_some_and(|d| d.group_name.is_some() || d.goal.is_some()) {
         cancel_on_escape(app, ctx);
     }
     let Some(mut d) = app.params.take() else { return };
@@ -598,6 +610,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sort = d.sort;
     // The modal owns Enter before the underlying parameter table consumes it.
     redesign::edit_group_name(ctx, &mut d);
+    goal::show(app, ctx, &mut d);
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !viewport.is_finite() || !viewport.is_positive() {

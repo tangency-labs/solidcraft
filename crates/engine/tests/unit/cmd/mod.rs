@@ -187,6 +187,11 @@ pub(crate) mod notes {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod parameter_goal {
+    #[path = "parameter_goal_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod parameter_sweep {
     #[path = "parameter_sweep_tests.rs"]
     mod tests;

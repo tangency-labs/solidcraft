@@ -358,7 +358,7 @@ fn row(s: &Session, scene: &Scene, kept: &KeptMeasurement) -> Result<Measurement
 }
 
 /// An error's own words, without the command it came from.
-fn plain(e: &EngineError) -> String {
+pub(super) fn plain(e: &EngineError) -> String {
     match e {
         EngineError::BadParams { msg, .. } => msg.clone(),
         e => e.to_string(),
