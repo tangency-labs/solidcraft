@@ -201,6 +201,7 @@ pub mod shadow_strips;
 pub mod shared_spread;
 pub mod sheet_corner;
 pub mod sheet_crossing;
+pub mod sheet_gain;
 pub mod sheet_round;
 pub mod sheet_section;
 pub mod sheet_side;

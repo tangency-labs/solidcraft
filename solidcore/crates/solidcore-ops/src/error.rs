@@ -1322,6 +1322,7 @@ impl Error {
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::CutsTakeHollow { .. }
                 | OffsetRefusal::NarrowerThanWall { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
@@ -1647,6 +1648,13 @@ pub enum OffsetRefusal {
         /// The offset distance asked for (signed, as the shell takes it).
         distance: f64,
     },
+    /// An inward shell of a part that has a hollow without its holes and cuts, and none with them:
+    /// the walls around them take all of it (tangency-labs/solidcraft#46115). A thinner wall leaves
+    /// one.
+    CutsTakeHollow {
+        /// The offset distance asked for (signed, as the shell takes it).
+        distance: f64,
+    },
     /// A closed inset shell at a wall of exactly half a dome's radius (a sphere's cap standing
     /// on a plane): the dome's inset ball, kept as a void of its own above that wall
     /// (solidcraft#22788), touches the main cavity at one point, `at`, so the two voids would
@@ -1778,6 +1786,7 @@ impl OffsetRefusal {
             Self::NotCertified { .. }
             | Self::Collapses { .. }
             | Self::HollowNotKept { .. }
+            | Self::CutsTakeHollow { .. }
             | Self::NarrowerThanWall { .. }
             | Self::WallsMeetAcross { .. }
             | Self::BossInsetsPart { .. }
@@ -2025,6 +2034,9 @@ impl std::fmt::Display for OffsetRefusal {
                 down_to_4_places(*x),
                 down_to_4_places(*y),
                 down_to_4_places(*z)
+            ),
+            OffsetRefusal::CutsTakeHollow { .. } => f.write_str(
+                "the walls around the part's holes and cuts leave no room for a hollow",
             ),
             OffsetRefusal::HollowNotKept { .. } => write!(
                 f,

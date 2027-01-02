@@ -485,6 +485,9 @@ fn offset_refused(
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
         OffsetFailure::ShellHollowNotKept { distance } => OffsetRefusal::HollowNotKept { distance },
+        OffsetFailure::ShellCutsTakeHollow { distance } => {
+            OffsetRefusal::CutsTakeHollow { distance }
+        }
         OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
             face: face_index(index(EntityRef::Face(face))),
             at,

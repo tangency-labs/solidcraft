@@ -5769,30 +5769,39 @@ fn sphere_trims_proved(b: &Body) -> usize {
 }
 
 /// Cut capsules whose dome does not hold the inner wall's meeting with it as the cut leaves it
-/// (#34220): they keep the bridged rim, and are not refused. A plane leaning in so far that its
-/// inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset cuts none of
-/// it; and a flat nearer the axis than the wall is thick, whose inset has passed the dome's pole.
+/// (#34220, #46115): the rest of the rim still stands up to the inner wall. A plane leaning in so
+/// far that its inset cuts the whole meeting off; one that only nicks the dome's foot, whose inset
+/// cuts none of it; and a flat nearer the axis than the wall is thick, whose inset has passed the
+/// dome's pole.
 ///
-/// Bridged, the side ends square where the dome begins: its cavity, within the radius 5 - t, runs
-/// from z = t to 10, and the whole dome above is taken off, each up to the plane moved `t` inward.
-/// With the rim kept up to the inner wall more is left, the part of the dome outside that radius.
+/// The cavity is the capsule within the radius 5 - t and above z = t, up to the plane moved `t`
+/// inward. Until #46115 the side ended square where the dome begins, and the part of the dome
+/// outside that radius was missing: 397.296070, 309.986459, 291.465989 and 503.519314 were left.
+///
+/// The volume is measured on a cavity made by cuts alone, without an offset, and beside each case
+/// stands what was worked out without the kernel, in two ways that share nothing. Slices along z:
+/// the disc of radius `min(5 - t, sqrt(25 - (z - 10)^2))`, or of the capsule's own, less its
+/// segment past the plane, by Simpson's rule between the heights where either changes, in 10,000
+/// steps each (2,000 give the same six decimals). Columns over x and y: the length of each inside
+/// the sphere, the floor and the plane; they agree to 0.02.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
-fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
+fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim() {
     all_fixes();
-    for (turn, d, lean, t) in [
-        (0.0, 4.0, -2.0, 1.0),
-        (0.0, 4.5, 0.3, 1.0),
-        (0.3, 0.5, 0.0, 1.0),
-        (0.3, 1.0, 0.0, 2.0),
+    for (turn, d, lean, t, by_hand) in [
+        (0.0, 4.0, -2.0, 1.0, 423.166_425),
+        (0.0, 4.5, 0.3, 1.0, 357.594_560),
+        (0.3, 0.5, 0.0, 1.0, 317.692_095),
+        (0.3, 1.0, 0.0, 2.0, 559.217_242),
     ] {
         let b = less(capsule([0.0; 3]), beyond_flat(turn, d, lean));
         let moved = d - t * (1.0 + lean * lean).sqrt();
         let inside = |part: Body| volume(&less(part, beyond_flat(turn, moved, lean)));
-        let below = make_cylinder([0.0, 0.0, t], 5.0 - t, 10.0 - t).unwrap();
-        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
-        let dome = less(capsule([0.0; 3]), side);
-        let want = volume(&b) - inside(below) - inside(dome);
+        let within = make_cylinder([0.0, 0.0, t], 5.0 - t, 16.0).unwrap();
+        let cavity =
+            crate::boolean::boolean(within, capsule([0.0; 3]), crate::BooleanOp::Intersect);
+        let want = volume(&b) - inside(cavity.unwrap().unwrap());
+        assert!(rel(want, by_hand) < 1e-8, "{turn} {d} {lean} {t}: {want}");
         let o = order(&b);
         let open = on_the_dome(&b, &o);
         if let Err(e) = shell(&b, &o, &open, -t) {
@@ -5807,6 +5816,100 @@ fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
             "turned {turn}, at {d} leaning {lean}, wall {t}: {} {want}",
             volume(&b)
         );
+    }
+}
+
+/// A pin of radius `r` from z = 0 up to `h` with a half ball on top, and an upright hole of radius
+/// `hole` at `off` from its axis, right through or down to `floor`, shelled `t` inward and open at
+/// the ball.
+fn domed_pin_beside_a_hole(
+    [r, h]: [f64; 2],
+    [hole, off]: [f64; 2],
+    floor: Option<f64>,
+    t: f64,
+) -> Result<Body, Error> {
+    let side = make_cylinder([0.0; 3], r, h).unwrap();
+    let ball = make_sphere([0.0, 0.0, h], r).unwrap();
+    let pin = crate::boolean::boolean(side, ball, crate::BooleanOp::Union);
+    let tool = make_cylinder([off, 0.0, floor.unwrap_or(-r)], hole, h + 3.0 * r).unwrap();
+    let b = less(pin.unwrap().unwrap(), tool);
+    let o = order(&b);
+    let open = on_the_dome(&b, &o);
+    shell(&b, &o, &open, -t).map(|()| b)
+}
+
+/// A domed pin open at its dome keeps the dome's rim up to the inner wall also where a hole runs
+/// down beside it, so near that the hole's own wall takes some of the rim (#46115). The rim was cut
+/// off flat where the dome begins, or the shell was refused.
+///
+/// The cavity is the pin within the radius r - t and above z = t, less the cylinder a wall wider
+/// than the hole, from a wall below its floor. Each volume is worked out without the kernel: slices
+/// along z, each a disc less what it shares with the hole's, by Simpson's rule between the heights
+/// where the circles touch.
+#[test]
+fn a_dome_beside_a_hole_keeps_its_rim() {
+    all_fixes();
+    for (pin, hole, floor, t, want) in [
+        ([20.0, 36.0], [4.0, 9.0], None, 7.0, 45_744.846_880),
+        ([20.0, 36.0], [4.0, 9.0], None, 8.0, 49_657.355_341),
+        ([20.0, 36.0], [4.0, 9.0], None, 10.0, 55_622.684_033),
+        ([30.0, 53.0], [8.0, 15.0], None, 11.0, 152_795.820_015),
+        (
+            [10.0, 10.0],
+            [0.661, 5.225],
+            Some(6.0),
+            3.892,
+            3_977.651_669,
+        ),
+    ] {
+        let b = domed_pin_beside_a_hole(pin, hole, floor, t);
+        let b = b.unwrap_or_else(|e| panic!("{pin:?}, wall {t}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "{pin:?}, wall {t}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        let left = volume(&b);
+        assert!(rel(left, want) < 1e-9, "{pin:?}, wall {t}: {left}");
+    }
+}
+
+/// A wall for which the hole's own takes all of the hollow is refused, and says so (#46115): the rim
+/// was cut off flat, and the dome left hollow there. The hollow of the pin without its hole is the
+/// radius r - t, and the hole's wall reaches past it from `off + r - t = hole + t` on: 12.5 and 18.5
+/// here. Just under it a sliver of a hollow is left, 1.495922185 of 190671.806675 at 18.49: that is
+/// built right, or refused for another reason.
+#[test]
+fn a_hole_whose_wall_takes_the_whole_hollow_is_told_so() {
+    all_fixes();
+    let told = |e: &Error| {
+        matches!(
+            e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::CutsTakeHollow { .. },
+                ..
+            }
+        )
+    };
+    for (pin, hole, t) in [
+        ([20.0, 36.0], [4.0, 9.0], 14.0),
+        ([20.0, 36.0], [4.0, 9.0], 12.6),
+        ([30.0, 53.0], [8.0, 15.0], 22.0),
+        ([30.0, 53.0], [8.0, 15.0], 18.6),
+    ] {
+        let refused = domed_pin_beside_a_hole(pin, hole, None, t).unwrap_err();
+        assert!(told(&refused), "{pin:?}, wall {t}: {refused:?}");
+    }
+    for (pin, hole, t, want) in [
+        ([20.0, 36.0], [4.0, 9.0], 12.4, 59_273.221_794_767),
+        ([20.0, 36.0], [4.0, 9.0], 12.49, 59_298.806_562_213),
+        ([30.0, 53.0], [8.0, 15.0], 18.4, 190_624.368_474_650),
+        ([30.0, 53.0], [8.0, 15.0], 18.49, 190_670.310_752_569),
+    ] {
+        match domed_pin_beside_a_hole(pin, hole, None, t) {
+            Ok(b) => {
+                let left = volume(&b);
+                assert!(rel(left, want) < 1e-9, "{pin:?}, wall {t}: {left} {want}");
+            }
+            Err(e) => assert!(!told(&e), "{pin:?}, wall {t} leaves a hollow: {e:?}"),
+        }
     }
 }
 
@@ -7775,6 +7878,77 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
             "{d}: V {} vs {want}",
             volume(&b)
         );
+    }
+}
+
+/// The plate of [`two_holes_grown_until_they_merge_are_cut_by_their_rings_together`] with its
+/// upright edge at the origin rounded or chamfered by 4 first, which stores the plate's cylinders
+/// with u and v swapped. The rings did not take such a wall, so the two holes grown by 3 were
+/// refused though the edge is nowhere near them. The volume and the area are the plain plate's
+/// less what the edge loses: a corner of area `c` (`16 - 4 pi` rounded, 8 chamfered) from the
+/// height 8, the top and the bottom, and `8 - 2 pi` or `8 - 4 sqrt 2` from the outline. One hole,
+/// and a boss of radius 3 and height 5 on the top, move by one ring each, both ways.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and roots, not ops geometry
+fn holes_and_bosses_move_by_their_rings_after_an_edge_is_rounded() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    for (kind, corner, outline) in [
+        (Blend::Round, 16.0 - 4.0 * PI, 8.0 - 2.0 * PI),
+        (Blend::Chamfer, 8.0, 8.0 - 4.0 * 2f64.sqrt()),
+    ] {
+        let part = |boss: bool| {
+            let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+            for x in [15.0, 25.0] {
+                let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+                b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            if boss {
+                let post = make_cylinder([34.0, 24.0, 8.0], 3.0, 5.0).unwrap();
+                b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            }
+            let e = edge_at(&b, [0.0, 0.0, 4.0]);
+            blend(&b, kind, &[e], &[4.0], &[], Corners::Filled).unwrap();
+            b
+        };
+        let moved = |at: &[[f64; 3]], boss: bool, d: f64, want_rings, want_v: f64| {
+            let what = format!("{kind:?}, {at:?} moved {d}");
+            let b = part(boss);
+            let o = order(&b);
+            let walls: Vec<_> = at.iter().map(|&p| through(&b, &o, p)).collect();
+            let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+                offset_faces(&b, &o, &walls, d)
+            });
+            moved.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(rings, want_rings, "{what}: rings");
+            let v = volume(&b);
+            assert!(rel(v, want_v) < 1e-9, "{what}: V {v} vs {want_v}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+            b
+        };
+        let (one, two, post) = ([15.0, 18.0, 4.0], [25.0, 18.0, 4.0], [34.0, 27.0, 10.5]);
+        let plate = 1200.0 - corner;
+
+        let b = moved(&[one, two], false, -3.0, 2, 8.0 * (plate - union));
+        let want_a = 2.0 * (plate - union) + 8.0 * (140.0 - outline + 24.0 * (PI - a));
+        let area = b.area(1e-10).unwrap();
+        assert!(rel(area, want_a) < 1e-9, "{kind:?}: A {area} vs {want_a}");
+
+        for (d, hole, boss) in [(-1.0, 4.0_f64, 2.0_f64), (1.0, 2.0, 4.0)] {
+            let less = PI * (9.0 + hole * hole);
+            moved(&[one], false, d, 1, 8.0 * (plate - less));
+            let holes = 18.0 * PI;
+            let post_v = 5.0 * PI * boss * boss;
+            moved(&[post], true, d, 1, 8.0 * (plate - holes) + post_v);
+        }
     }
 }
 
@@ -14475,6 +14649,11 @@ fn every_other_offset_refusal_says_why_and_where() {
             O::ShellHollowNotKept { distance: -2.0 },
             None,
             R::HollowNotKept { distance: -2.0 },
+        ),
+        (
+            O::ShellCutsTakeHollow { distance: -22.0 },
+            None,
+            R::CutsTakeHollow { distance: -22.0 },
         ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
@@ -32152,13 +32331,16 @@ fn a_shell_open_between_a_hook_and_a_leaning_wall_keeps_the_back_wall_or_is_refu
 
 /// The capsule of [`capsule_with_its_rim_in_three`] with a cube of side 1 cut from its rim at
 /// x = -5, shelled 1 inward and open at the dome (#34220). The cut leaves two rim pieces on the
-/// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The dome does
-/// not hold the strip past the notch, so the rim stays bridged, as before: the cavity is the
-/// cylinder r 4 from z = 1 to 10 and the whole dome, each less the notch grown 1 (the cube of
-/// side 3 about it, the notch's walls moved 1 inward meeting square).
+/// same wall, 1 apart across the notch: not pieces of one edge that a seam splits. The rest of
+/// the rim stands up to the inner wall (#46115): the cavity is the capsule within the radius 4 and
+/// above z = 1, less the notch grown 1 (the cube of side 3 about it, the notch's walls moved 1
+/// inward meeting square). The seam changes no shape: 392.707507 is left at each, worked out without
+/// the kernel in the two ways of
+/// `a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_keeps_its_rim`. With the rim ended square
+/// it was 340.400162.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
-fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
+fn a_capsule_notched_at_its_rim_keeps_the_rest_of_it() {
     all_fixes();
     for seam in [80.0, 88.0, 89.5] {
         let b = less(
@@ -32166,10 +32348,10 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
             make_box([-5.5, -0.5, 9.5], [1.0, 1.0, 1.0]).unwrap(),
         );
         let grown = || make_box([-6.5, -1.5, 8.5], [3.0, 3.0, 3.0]).unwrap();
-        let below = less(make_cylinder([0.0, 0.0, 1.0], 4.0, 9.0).unwrap(), grown());
-        let side = make_box([-6.0, -6.0, -1.0], [12.0, 12.0, 11.0]).unwrap();
-        let dome = less(less(capsule_with_its_rim_in_three(seam), side), grown());
-        let want = volume(&b) - volume(&below) - volume(&dome);
+        let within = || less(make_cylinder([0.0, 0.0, 1.0], 4.0, 16.0).unwrap(), grown());
+        let past_the_dome = less(within(), capsule([0.0; 3]));
+        let want = volume(&b) - (volume(&within()) - volume(&past_the_dome));
+        assert!(rel(want, 392.707_507) < 1e-8, "seam {seam}: {want}");
         let o = order(&b);
         let open = on_the_dome(&b, &o);
         if let Err(e) = shell(&b, &o, &open, -1.0) {

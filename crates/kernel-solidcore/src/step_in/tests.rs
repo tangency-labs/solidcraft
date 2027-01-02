@@ -2733,6 +2733,38 @@ fn parallel_body_preparation_reports_errors_in_place_and_preserves_placement() {
     }
 }
 
+/// The worker that reads a part measures its exact box too, and the body keeps it: the reading
+/// thread, which asks every part's box, measured them one after another (#46028). The box is the
+/// one the body gives when it is measured afresh.
+#[test]
+fn a_part_comes_from_its_worker_with_its_box_measured() {
+    let bodies: Vec<_> = (0..4).map(|i| cylinder(Vec3::new(f64::from(i) * 20.0, 0.0, 0.0), Vec3::Z, 5.0, 12.0).unwrap()).collect();
+    let text = step_export(&bodies.iter().collect::<Vec<_>>(), "boxes").unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let mut items: Vec<_> = ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
+    items.sort_unstable();
+    let units = Units::default();
+    for placement in [IDENTITY, translation([10.0, 20.0, 30.0])] {
+        let jobs: Vec<_> = items
+            .iter()
+            .map(|&item| parallel::Job { source: parallel::Source::Item { item, units }, placement, check_mesh: true, alone: false })
+            .collect();
+        for workers in [1, 4] {
+            for made in parallel::bodies(&ex, &jobs, workers) {
+                let Ok(made) = made else { panic!("a part was not read") };
+                assert!(made.body.has_cached_exact_bounds(), "{workers} workers");
+                let kept = made.body.exact_bounds().unwrap();
+                let afresh = Body::from_record(made.body.record().clone()).unwrap().exact_bounds().unwrap();
+                // (a moved part's box is its part's box moved: the last digit can differ)
+                assert!(kept.min.dist(afresh.min) < 1e-9 && kept.max.dist(afresh.max) < 1e-9, "{kept:?} {afresh:?}");
+            }
+        }
+    }
+    let serial = step_import_with_workers(&text, 1).unwrap();
+    assert!(serial.bodies.iter().all(|b| b.body.has_cached_exact_bounds()));
+    assert_same_import(&serial, &step_import_with_workers(&text, 4).unwrap());
+}
+
 #[test]
 fn parallel_curved_import_keeps_face_colours_and_exact_display_meshes() {
     let bodies: Vec<_> = (0..8)
@@ -3493,6 +3525,18 @@ fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
     let want = 6000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     // The bow adds at most its height over the 20 × 30 mm top.
     assert!((measure(&rounded).unwrap().volume - want).abs() < 600.0 * 2e-4, "{want}");
+}
+
+/// #42020: after Delete Face takes the bottom away, the faces at the loose edge are still the
+/// file's, so a fillet refused there still names that edge.
+#[test]
+fn a_blend_refused_after_delete_face_still_names_the_loose_imported_edge() {
+    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(2e-4));
+    let bottom = crate::surfaces::nearest_face(&part, Vec3::new(10.0, 15.0, 0.0)).unwrap();
+    let open = crate::remove_faces(&part, &[bottom]).unwrap();
+    assert!(open.is_surface() && open.face_count() == 5);
+    let said = fillet(&open, &[Vec3::new(10.0, 0.0, 10.0)], 1.0).unwrap_err().to_string();
+    assert!(said.contains("the edge at (10.000, 0.000, 10.000) meets its faces only to within "), "{said}");
 }
 
 /// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
