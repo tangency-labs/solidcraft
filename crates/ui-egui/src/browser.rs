@@ -1417,11 +1417,11 @@ pub(crate) fn move_to_group(app: &SolveApp, target: &Target) -> Option<Item> {
         Target::Body { name } => {
             // A row of a further copy of the component has a name of its own; the folder lists the definition's.
             let frames = doc.body_frames_with_source(&app.session.model.state());
-            let listed = |name: &str| frames.iter().find(|(world, ..)| world == name).map_or(name, |(_, source, ..)| source.as_str());
+            let listed = |name: &str| frames.iter().find(|(world, ..)| world == name).map_or(name, |(_, source, ..)| source).to_owned();
             let picked: Vec<&str> =
                 app.session.selection.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.as_str()) } else { None }).collect();
-            let keys: Vec<&str> = if picked.contains(&name.as_str()) { picked.into_iter().map(listed).collect() } else { vec![listed(name)] };
-            entries(app, comp, folder).into_iter().map(|e| e.key).filter(|key| keys.contains(&key.as_str())).collect()
+            let keys: Vec<String> = if picked.contains(&name.as_str()) { picked.into_iter().map(listed).collect() } else { vec![listed(name)] };
+            entries(app, comp, folder).into_iter().map(|e| e.key).filter(|key| keys.contains(key)).collect()
         }
         _ => {
             let all = entries(app, comp, folder);
