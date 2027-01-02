@@ -1268,6 +1268,12 @@ impl Body {
         None
     }
 
+    /// Whether [`Body::planar_face`] asks the kernel's form of the body: never, in the stub build.
+    #[must_use]
+    pub fn planar_face_asks_form(&self, _index: usize) -> bool {
+        false
+    }
+
     /// The point of face `face_index` within `tolerance` of `point`.
     ///
     /// # Errors
