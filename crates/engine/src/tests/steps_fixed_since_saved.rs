@@ -77,3 +77,25 @@ fn a_square_0_76_0_whose_side_runs_past_its_corner_is_rebuilt_as_the_square() {
     let deeper = measured(&mut s, "volume_mm3");
     assert!(is(deeper, 600.0), "6 deep: {deeper:?}");
 }
+
+/// `floor-short-of-a-round-wall-0.79.0.sc`, saved by SolidCraft 0.79.0: a floor 50 wide and 8 deep and a
+/// half-round wall of radius 20, 15 high, that stands on it, trimmed against each other with Extend and
+/// Stitch (#37039). 0.79.0 left the floor 12 short of the wall in the middle: as drawn, cut by the wall,
+/// it is 8 √336 + 400 asin(0.4). Opened, it is shown and kept as saved, and Undo shows the floor up to
+/// the wall, the half disc of 200 π. The wall is 15 · 20 π either way.
+#[test]
+fn a_floor_0_79_0_left_short_of_the_wall_on_it_comes_to_it_when_the_step_runs_again() {
+    let mut s = opened("floor-short-of-a-round-wall-0.79.0.sc");
+    let wall = 300.0 * std::f64::consts::PI;
+    let is = |(area, faces): (f64, u64), floor: f64| rel(area, floor + wall) < 1e-6 && faces == 2;
+    let as_drawn = 8.0 * 336.0_f64.sqrt() + 400.0 * 0.4_f64.det_asin();
+    let shown = measured(&mut s, "area_mm2");
+    assert!(is(shown, as_drawn), "shown as 0.79.0 saved it: {shown:?}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Floor came out differently") && said.contains("Undo"), "{said}");
+    let kept = measured(&mut s, "area_mm2");
+    assert!(is(kept, as_drawn), "kept as saved: {kept:?}");
+    run(&mut s, "edit.undo", json!({}));
+    let now = measured(&mut s, "area_mm2");
+    assert!(is(now, 200.0 * std::f64::consts::PI), "the rebuild: {now:?}");
+}
