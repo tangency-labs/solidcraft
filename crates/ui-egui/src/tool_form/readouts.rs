@@ -57,7 +57,8 @@ fn note(ui: &mut egui::Ui, entry: &Readout) {
     ui_kit::text(ui, text, if entry.flagged { ui_kit::Text::Report(&key, true) } else { ui_kit::Text::Note(&key) });
 }
 
-/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone.
+/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone, as one
+/// line even when it can be chosen.
 fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], events: &mut Events<'_>) {
     let size = solidcraft_theme::Tokens::get().form_close_size;
     for (i, entry) in rows.iter().enumerate() {
@@ -67,7 +68,10 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
         let top = ui.cursor().top();
         let mut head = |ui: &mut egui::Ui| match selected {
             Some(active) => {
-                if ui_kit::list_picker(ui, key, name, *active).clicked() {
+                let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
+                let response = picker(ui, key, name, *active);
+                // The second click of a double-click marks a word; it does not choose again.
+                if response.clicked() && !response.double_clicked() && !response.triple_clicked() {
                     *events.chosen = Some(i);
                 }
             }

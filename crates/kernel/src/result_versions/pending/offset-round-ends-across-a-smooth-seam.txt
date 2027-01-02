@@ -1,1 +1,0 @@
-offset: a round put back after a face move, whose end runs on smoothly from one face into the next, ends on both; it left a sharp wedge there, was reduced or was refused (tangency-labs/solidcore#3750)

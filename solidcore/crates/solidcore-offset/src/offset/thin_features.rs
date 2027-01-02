@@ -50,6 +50,8 @@
 //! pinched the face where the footprint touches the face's outer edge (a boss whose side is
 //! tangent to that edge, or within the contact tolerance of it, solidcraft#22785), and the
 //! offset, which moves that touching vertex along both loops, refused the edge as vanishing.
+//! Where the footprint touches another feature's (two bosses side by side), the two share one
+//! hole of that face, and are parted first ([`part_from_neighbours`], solidcraft#18284).
 //!
 //! Bosses that overlap in a row are a feature too where the wall parts their insets
 //! ([`parted_row`], solidcraft#18284), though each may hold a hollow: they come off and go back
@@ -65,10 +67,12 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::boss_over_edge::shell_hollowing_bosses;
-use crate::offset::broken_pocket::shell_growing_pockets;
-use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width, Plane};
+use crate::offset::broken_pocket::{shell_growing_pockets, shell_keeping_the_dome};
+use crate::offset::offset_executive::consumed::{
+    beyond_shoulder, has_one_sided_tab, plane, within_width, Plane,
+};
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_simple_reporting, ShellOptions, SimpleShell,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
@@ -77,12 +81,26 @@ use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::regions;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::validation::tolerance_too_wide;
+use crate::topology::brep::vertex_fans::split_kept_face_pinches;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
 
+pub use crate::offset::offset_faces::SharpInside;
 pub use crate::offset::wall_room::ThickWall;
+
+/// What a shell made otherwise than asked, for the caller to say beside the body: nothing for most
+/// shells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where a feature the shell left solid leaves the wall thicker than asked
+    /// (solidcraft#36479).
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner is sharp, as the round left inside is too small to
+    /// build (solidcraft#30027).
+    pub sharp_inside: Vec<SharpInside>,
+}
 
 /// The most features one shell takes off.
 pub(super) const MAX_FEATURES: usize = 16;
@@ -770,6 +788,51 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     Ok(steps)
 }
 
+/// The outline of the feature of `faces` on the face `on` parted from what it touches there.
+///
+/// Two bosses that touch, or overlap by so little that the boolean made one vertex of it, have
+/// one hole in `on` between them, whose loop runs round one footprint and then the other,
+/// through that vertex twice. That hole is no outline of either: closed as it is, it covers
+/// both. It is cut at the vertex into the feature's own loop and the rest, and the vertex
+/// split in two, where one side of the touch is bounded by the feature's faces alone and the
+/// other by none of them. The body is the same point set. Whether the hole was cut or a vertex
+/// split.
+fn part_from_neighbours(k: &Kernel, b: &mut Brep, on: FaceId, faces: &[FaceId]) -> Result<bool> {
+    let own = |side: &[FaceId]| side.iter().filter(|f| faces.contains(f)).count();
+    let loops = face_loop_count(b, on)?;
+    let split = split_kept_face_pinches(k, b, &[on], &mut |_, _, _, [one, other]| {
+        Ok((own(one) == one.len() && own(other) == 0)
+            || (own(other) == other.len() && own(one) == 0))
+    })?;
+    // a loop may be cut and its vertex still be left whole
+    let parted = !split.is_empty() || face_loop_count(b, on)? != loops;
+    if parted {
+        b.refresh_cached_topology();
+    }
+    Ok(parted)
+}
+
+/// How many loops bound the face `f` of `b`.
+fn face_loop_count(b: &Brep, f: FaceId) -> Result<usize> {
+    match b.face(f)?.faceuse {
+        Some(fu) => Ok(eu1::faceuse_loopuses(b, fu, false, None)?.len()),
+        None => Ok(0),
+    }
+}
+
+/// A feature [`take_off`] took off a body.
+struct TakenOff {
+    /// The body without the feature, closed by a planar cap on the footprint.
+    base: Brep,
+    /// The feature, closed by the same cap.
+    feature: Brep,
+    /// Where the wall under the footprint is then thicker than asked, if it is
+    /// ([`thicker_under_a_cap`]).
+    thick: Option<ThickWall>,
+    /// Whether the feature touched a neighbour ([`part_from_neighbours`]).
+    parted: bool,
+}
+
 /// A cylinder consumed by the wall with a closed attachment on its side.
 /// The rim may be split at the seam. The two planes it crosses must extend to their shared
 /// edge. No single planar cap can fill that footprint.
@@ -794,8 +857,7 @@ fn across_edge(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
-/// not looked for where the certificate shows there is none ([`proved_thin`]). With them, where
-/// the wall under its footprint is then thicker than asked, if it is ([`thicker_under_a_cap`]);
+/// not looked for where the certificate shows there is none ([`proved_thin`]). A thicker wall is
 /// not asked of a dome whose inset is a `void` of its own, which the shell cuts out
 /// ([`dome_void`]).
 fn take_off(
@@ -805,14 +867,19 @@ fn take_off(
     wall: f64,
     void: bool,
     open: &[FaceId],
-) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
-    let Some((base, mut feature, capped)) = separate(k, b, faces, wall)? else {
+) -> Result<Option<TakenOff>> {
+    let Some((base, mut feature, capped, parted)) = separate(k, b, faces, wall)? else {
         return Ok(None);
     };
     // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
     // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
     if proved_thin(k, b, faces, wall)? {
-        return Ok(Some((base, feature, None)));
+        return Ok(Some(TakenOff {
+            base,
+            feature,
+            thick: None,
+            parted,
+        }));
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
@@ -822,28 +889,37 @@ fn take_off(
             } else {
                 thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), open, wall)?
             };
-            Some((base, feature, thick))
+            Some(TakenOff {
+                base,
+                feature,
+                thick,
+                parted,
+            })
         }
         _ => None,
     })
 }
 
 /// `b` with `faces` taken off: the base with the rims of its caps taken out
-/// ([`remove_cap_rims`]), the feature, and the base as it was capped. `None` when they do not
-/// come off, or not as a closed solid.
+/// ([`remove_cap_rims`]), the feature, the base as it was capped, and whether the feature touched
+/// a neighbour ([`part_from_neighbours`]). `None` when they do not come off, or not as a closed
+/// solid.
 fn separate(
     k: &mut Kernel,
     b: &Brep,
     faces: &[FaceId],
     wall: f64,
-) -> Result<Option<(Brep, Brep, Brep)>> {
-    // Extend the supporting planes over a hole in a plane or a cylinder across
-    // an edge. A fitted cap can miss the plane or cut across the edge.
-    let on_one_plane = match foot(b, faces)? {
-        Some((on, _)) => plane(b, on)?.is_some(),
-        None => false,
+) -> Result<Option<(Brep, Brep, Brep, bool)>> {
+    // the footprint capped with its plane (the module's claim holds over a planar one only):
+    // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
+    // hole's edges can lie too far off the face for the cap's rim to come out; over any other
+    // footprint there is no one face to take it from, and the plane is fitted; a cylinder across
+    // an edge has the planes on both sides of it extended instead
+    let on_plane = match foot(b, faces)? {
+        Some((on, _)) if plane(b, on)?.is_some() => Some(on),
+        _ => None,
     };
-    let [for_base, for_feature] = if on_one_plane || across_edge(k, b, faces, wall)? {
+    let [for_base, for_feature] = if on_plane.is_some() || across_edge(k, b, faces, wall)? {
         [
             RebuildBrepType::ExtendSurface,
             RebuildBrepType::FromOtherBrep,
@@ -853,6 +929,10 @@ fn separate(
     };
     // the base is shelled and the feature joined back, so both keep the faces' definitions
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
+    let parted = match on_plane {
+        Some(on) => part_from_neighbours(k, &mut base, on, faces)?,
+        None => false,
+    };
     let mut feature = match defeature_and_rebuild(k, &mut base, faces, for_base, for_feature) {
         Ok(Some(feature)) => feature,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -864,7 +944,7 @@ fn separate(
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature that does not come off as a closed solid has no wall room to show (the room
     // test needs one), so it is not one taken off; the search goes on to the next candidate
-    Ok(is_manifold_solid(&feature)?.then_some((base, feature, capped)))
+    Ok(is_manifold_solid(&feature)?.then_some((base, feature, capped, parted)))
 }
 
 /// The caps of `base` (`b` with the feature `faces` taken off): its faces that `b` did not
@@ -933,7 +1013,9 @@ pub(super) fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bo
 /// off, has a part in the opening or has room for a cavity, one leaves a wall thicker than asked
 /// and `refused` is not a refusal that allows it ([`Wide`]) or a face is open (0.69.0 took no
 /// feature off an open shell), more than [`MAX_FEATURES`] are refused, the shell of what
-/// is left is refused for another reason, or a join fails: the caller's refusal stands.
+/// is left is refused for another reason, a join fails, or a feature not proved that narrow
+/// stands on a body with a thin tab level with one of its sides ([`has_one_sided_tab`]): the
+/// caller's refusal stands.
 /// `refused` is that refusal, `None` where the shell was not tried. With the shell, the walls
 /// left thicker than asked.
 ///
@@ -946,7 +1028,7 @@ fn shell_taking_off_thin_features(
     options: ShellOptions,
     open: &[FaceId],
     refused: Option<&SolidError>,
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     match taking_off(k, b, options, open, refused) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -961,7 +1043,7 @@ fn taking_off(
     options: ShellOptions,
     open: &[FaceId],
     refused: Option<&SolidError>,
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     let usable = wall.is_finite() && wall > 0.0 && options.create_offset_solid;
     if !usable {
@@ -979,6 +1061,9 @@ fn taking_off(
     let mut taken: Vec<Brep> = Vec::new();
     let mut voids: Vec<(Point3, f64)> = Vec::new();
     let mut thick: Vec<ThickWall> = Vec::new();
+    let mut parted = false;
+    // whether a feature came off that no certificate shows narrower than two walls
+    let mut unproved = false;
     let mut wide = Wide::new();
     if let Some(e) = refused {
         wide.note(b, e)?;
@@ -999,26 +1084,37 @@ fn taking_off(
                 },
                 _ => None,
             };
-            let Some((base, feature, wall_there)) =
-                take_off(k, &current, &faces, wall, void.is_some(), open)?
-            else {
+            let Some(off) = take_off(k, &current, &faces, wall, void.is_some(), open)? else {
                 continue;
             };
-            if wall_there.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
+            if off.thick.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
                 continue;
             }
-            thick.extend(wall_there);
+            // [`Wide`] keeps the parts 0.69.0 made, and it refused every feature that had to be
+            // parted from its neighbour: none comes off beside a wall left thicker than asked
+            if (parted || off.parted) && (off.thick.is_some() || !thick.is_empty()) {
+                continue;
+            }
+            parted |= off.parted;
+            unproved |= off.thick.is_some() || !proved_thin(k, &current, &faces, wall)?;
+            thick.extend(off.thick);
             voids.extend(void);
-            taken.push(feature);
-            current = base;
+            taken.push(off.feature);
+            current = off.base;
             took = true;
         }
         if !took {
             continue;
         }
-        match shell_brep_simple(k, &current, options, open) {
+        // (solidcraft#38443) A tab level with a side of the body used to refuse the shell of what
+        // is left, whatever else had come off. Now that it builds, a wider feature taken off
+        // beside such a tab would stay solid where the body's hollow reaches into it.
+        if unproved && has_one_sided_tab(k, &current, wall)? {
+            return Ok(None);
+        }
+        match shell_brep_simple_reporting(k, &current, options, open) {
             Ok(shelled) => {
-                let mut result = shelled;
+                let mut result = shelled.shell;
                 for f in taken {
                     let Some(joined) = passes(boolean_union(k, result, f).map(Some))? else {
                         return Ok(None);
@@ -1033,7 +1129,12 @@ fn taking_off(
                     result = cut;
                 }
                 result.refresh_cached_topology();
-                return Ok(Some((result, thick)));
+                let notes = ShellNotes {
+                    walls: thick,
+                    // (an open shell may have a round whose inside is left sharp)
+                    sharp_inside: shelled.sharp_inside,
+                };
+                return Ok(Some((result, notes)));
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(e) if refused_for_a_thin_feature(&e) => {
@@ -1356,7 +1457,7 @@ fn shell_with_parted_columns(
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid) {
         return Ok(None);
@@ -1400,18 +1501,18 @@ fn hollow_rows(
     rows: &[PartedRow],
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let wall = -options.offset.distance;
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
     let mut taken = Vec::new();
     for row in rows {
-        let Some((left, bosses, _)) = separate(k, &base, &row.faces, wall)? else {
+        let Some((left, bosses, _, _)) = separate(k, &base, &row.faces, wall)? else {
             return Ok(None);
         };
         base = left;
         taken.push(bosses);
     }
-    let (mut result, thick) = shell_but_for_parted_rows(k, &base, options, open)?;
+    let (mut result, notes) = shell_but_for_parted_rows(k, &base, options, open)?;
     for bosses in taken {
         result = boolean_union(k, result, bosses)?;
     }
@@ -1425,7 +1526,7 @@ fn hollow_rows(
         }
     }
     result.refresh_cached_topology();
-    Ok(is_manifold_solid(&result)?.then_some((result, thick)))
+    Ok(is_manifold_solid(&result)?.then_some((result, notes)))
 }
 
 /// The cylinder `column` just made at the default tolerance, at the tolerance `tol` of the body
@@ -1444,39 +1545,70 @@ fn at_tolerance(column: &mut Brep, tol: f64) -> Result<()> {
     Ok(())
 }
 
-/// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
+/// `SmApiShellBrepFull` ([`shell_brep_simple_reporting`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
 ///
 /// # Errors
 ///
-/// Those of [`shell_brep_simple`]; a cancellation or an unported step of the second way.
+/// Those of [`shell_brep_simple_reporting`]; a cancellation or an unported step of the second way.
 pub fn shell_brep(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
 ) -> Result<Brep> {
-    shell_brep_with_walls(k, b, options, open).map(|(made, _)| made)
+    shell_brep_noted(k, b, options, open).map(|(made, _)| made)
 }
 
-/// [`shell_brep`], with each place where a feature it left solid leaves the wall thicker than
-/// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells.
+/// The body of `made` and its notes: no wall of it is thicker than asked.
+fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
+    let notes = ShellNotes {
+        sharp_inside: made.sharp_inside,
+        ..ShellNotes::default()
+    };
+    (made.shell, notes)
+}
+
+/// [`shell_brep`], with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// Only a feature whose faces were not moved in is told. Where every face is moved in by the
 /// wall, the body is deeper than the wall from the outside behind an edge at which two faces
 /// meet inwards, as in the notch between two overlapping bosses, whether their hollows still meet
 /// or the wall parts them ([`parted_row`]): that is the shell asked for.
 ///
+/// A seam that divides its face, as where a hole cuts a piece off a dome, is an edge between two
+/// faces, left a curve on their surface. It is stored exactly here
+/// ([`store_exact_iso_edges`](crate::topology::brep::seam_turn::store_exact_iso_edges)): a record
+/// only fits such a curve, and the fit can lie farther off the surface than the check allows
+/// (solidcraft#46240). Not before: the steps of a shell, and the choice between its tries, read the
+/// curve as it is made.
+///
 /// # Errors
 ///
 /// Those of [`shell_brep`].
-pub fn shell_brep_with_walls(
+pub fn shell_brep_noted(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<(Brep, Vec<ThickWall>)> {
+) -> Result<(Brep, ShellNotes)> {
+    let (mut made, notes) = shell_as_made(k, b, options, open)?;
+    crate::topology::brep::seam_turn::store_exact_iso_edges(k, &mut made, None)?;
+    Ok((made, notes))
+}
+
+/// [`shell_brep_noted`], its seams as the shell left them.
+///
+/// # Errors
+///
+/// Those of [`shell_brep`].
+fn shell_as_made(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<(Brep, ShellNotes)> {
     let wall = -options.offset.distance;
     let inward = options.offset.distance < 0.0;
     let refused = match shell_but_for_parted_rows(k, b, options, open) {
@@ -1526,14 +1658,14 @@ pub fn shell_brep_with_walls(
     Err(refused)
 }
 
-/// [`shell_brep_with_walls`] without the rows of [`shell_with_parted_columns`]. A failure that
+/// [`shell_brep_noted`] without the rows of [`shell_with_parted_columns`]. A failure that
 /// refuses is the first one met.
 fn shell_but_for_parted_rows(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<(Brep, Vec<ThickWall>)> {
+) -> Result<(Brep, ShellNotes)> {
     // (solidcraft#22788) a dome whose inset ball is a void of its own is decided up front from
     // the geometry: the shell's own construction keeps the dome's rim edge, which has no image
     // there, and refuses the body as no manifold solid
@@ -1560,7 +1692,17 @@ fn shell_but_for_parted_rows(
         }
     }
     let inward = options.offset.distance < 0.0;
-    let refused = match shell_brep_simple(k, b, options, open) {
+    k.flat_rims.take();
+    let first = shell_brep_simple_reporting(k, b, options, open);
+    let flat = k.flat_rims.take();
+    // (solidcraft#46115) a dome left open whose rim was cut off flat beside a hole or a cut
+    if inward && flat {
+        let now = first.as_ref().ok().map(|made| &made.shell);
+        if let Some(made) = shell_keeping_the_dome(k, b, options, open, now)? {
+            return Ok(only_sharp_corners(made));
+        }
+    }
+    let refused = match first {
         Err(e) if inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
@@ -1571,24 +1713,24 @@ fn shell_but_for_parted_rows(
         Ok(made) => {
             // (solidcraft#42125) one with a boss over an edge left solid
             let whole = if inward {
-                shell_hollowing_bosses(k, b, options, open, Some(&made))?
+                shell_hollowing_bosses(k, b, options, open, Some(&made.shell))?
             } else {
                 None
             };
-            return Ok((whole.unwrap_or(made), Vec::new()));
+            return Ok(only_sharp_corners(whole.unwrap_or(made)));
         }
     };
     // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
     if inward && !refused.is_unported_or_cancelled() {
         if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
-            return Ok((made, Vec::new()));
+            return Ok(only_sharp_corners(made));
         }
         // (solidcraft#22792) a round pocket that the wall breaks out through the outside. A
         // refusal that names how the offset's loops cross stands, as a hole through a flat side
         // that comes back out past the next one (solidcraft#37123)
         if !loops_cross(&refused) {
             if let Some(made) = shell_growing_pockets(k, b, options, open)? {
-                return Ok((made, Vec::new()));
+                return Ok(only_sharp_corners(made));
             }
         }
     }

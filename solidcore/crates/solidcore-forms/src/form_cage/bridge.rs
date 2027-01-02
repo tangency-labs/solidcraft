@@ -45,6 +45,16 @@ fn away(points: &[Vec3], point: Vec3, others: &[usize]) -> Result<Option<Vec3>> 
     Ok(unit(sum))
 }
 
+/// Whether two runs of edges face opposite ways, so that a bridge between them would cross
+/// itself. Each run is given by its two ends, in the order in which the bridge joins them. They
+/// do where the runs point against each other and their ends lie closer together the other way
+/// round.
+pub fn face_opposite_ways([start, end]: [Vec3; 2], [other_start, other_end]: [Vec3; 2]) -> bool {
+    let joined = start.distance(other_start) + end.distance(other_end);
+    let crossed = start.distance(other_end) + end.distance(other_start);
+    crossed < joined && (end - start).dot(other_end - other_start) < 0.0
+}
+
 /// The direction in which the faces of the cage reach the opening at each of `ends`, as a unit
 /// vector that points out of the faces, across the rim.
 ///
@@ -52,11 +62,13 @@ fn away(points: &[Vec3], point: Vec3, others: &[usize]) -> Result<Option<Vec3>> 
 /// of the unit directions from their other ends to the point. A regular rim point of a quad
 /// cage has one such edge, and the direction continues it. A point with rim edges only, such
 /// as the corner of a sheet, takes its rim edges the same way, which points diagonally out of
-/// the corner. A point no face names, or whose edges cancel, has no direction.
+/// the corner; where one of them is in `joined`, only the other counts. A point no face names,
+/// or whose edges cancel, has no direction.
 fn directions(
     points: &[Vec3],
     faces: &[Vec<usize>],
     ends: &BTreeSet<usize>,
+    joined: &BTreeSet<[usize; 2]>,
 ) -> Result<BTreeMap<usize, Vec3>> {
     // How many faces have each edge at an end, keyed by the end and the edge's other point.
     let mut uses: BTreeMap<(usize, usize), usize> = BTreeMap::new();
@@ -72,13 +84,18 @@ fn directions(
     }
     let mut out = BTreeMap::new();
     for &end in ends {
-        let (mut shared, mut rim) = (Vec::new(), Vec::new());
+        let (mut shared, mut rim, mut own) = (Vec::new(), Vec::new(), Vec::new());
         for (&(_, other), &count) in uses.range((end, 0)..=(end, usize::MAX)) {
             if count > 1 {
                 shared.push(other);
+            } else if joined.contains(&[end.min(other), end.max(other)]) {
+                own.push(other);
             } else {
                 rim.push(other);
             }
+        }
+        if rim.is_empty() {
+            rim = own;
         }
         let point = at(points, end)?;
         let direction = match away(points, point, &shared)? {
@@ -100,6 +117,10 @@ fn directions(
 /// second; `faces` are the faces of the cage before the bridge, which give each end its
 /// direction (see the module text).
 ///
+/// `joined` are the edges of the two sides where they are runs of edges and not whole
+/// openings, and empty otherwise. They give no direction, so at the end of a run the strand
+/// goes straight on from the rim edge past it.
+///
 /// `blend` from 0 to 1: each end tangent mixes the strand's straight line with the faces'
 /// direction at the line's length, by the share `blend`. 0 gives straight strands, evenly
 /// divided, 1 the full direction.
@@ -112,6 +133,7 @@ pub fn bridge_rings(
     points: &[Vec3],
     faces: &[Vec<usize>],
     strands: &[[usize; 2]],
+    joined: &[[usize; 2]],
     segments: usize,
     blend: f64,
 ) -> Result<Vec<Vec3>> {
@@ -136,8 +158,12 @@ pub fn bridge_rings(
     if faces.iter().flatten().any(|&id| id >= points.len()) {
         return Err(bad("a face names a point the cage does not have"));
     }
+    if joined.iter().flatten().any(|&id| id >= points.len()) {
+        return Err(bad("a joined edge names a point the cage does not have"));
+    }
     let ends: BTreeSet<usize> = strands.iter().flatten().copied().collect();
-    let leaves = directions(points, faces, &ends)?;
+    let joined: BTreeSet<[usize; 2]> = joined.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
+    let leaves = directions(points, faces, &ends, &joined)?;
     // Each strand's two ends and the tangents of its curve at them.
     let mut curves = Vec::new();
     for &[from, to] in strands {
@@ -187,7 +213,7 @@ mod tests {
         strands: &[[usize; 2]],
         segments: usize,
     ) -> Result<Vec<Vec3>> {
-        bridge_rings(points, faces, strands, segments, 1.0)
+        bridge_rings(points, faces, strands, &[], segments, 1.0)
     }
 
     /// Two square tubes of 2 mm on the Z axis, each one row of faces: the lower from z = -1 to
@@ -230,6 +256,54 @@ mod tests {
         for i in 0..4 {
             assert!(close(again[i], rings[(i + 1) % 4]));
         }
+    }
+
+    #[test]
+    fn the_sides_of_a_strip_run_straight_on_from_its_end() {
+        // Two faces of 10 by 10 mm in line, 20 mm apart; their facing ends are 1-2 and 4-7.
+        let square = |x: f64| [(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)];
+        let points: Vec<Vec3> = [square(0.0), square(30.0)]
+            .iter()
+            .flatten()
+            .map(|&(x, y)| Vec3::new(x, y, 0.0))
+            .collect();
+        let faces = [vec![0, 1, 2, 3], vec![4, 5, 6, 7]];
+        let (strands, joined) = ([[1, 4], [2, 7]], [[1, 2], [7, 4]]);
+        let rows = bridge_rings(&points, &faces, &strands, &joined, 2, 1.0).unwrap();
+        assert!(close(rows[0], Vec3::new(20.0, 0.0, 0.0)));
+        assert!(close(rows[1], Vec3::new(20.0, 10.0, 0.0)));
+        // With the ends' own edges in it, the direction at a corner is its diagonal.
+        let flared = full(&points, &faces, &strands, 2).unwrap();
+        assert!(flared[0].y < -1.0 && flared[1].y > 11.0, "{flared:?}");
+        assert!(bridge_rings(&points, &faces, &strands, &[[1, 9]], 2, 1.0).is_err());
+        // Where a run goes around a corner of the sheet, no rim edge goes on past it there, and
+        // the corner keeps its diagonal.
+        let around = [[0, 1], [1, 2], [7, 4]];
+        let corner = bridge_rings(&points, &faces, &[[1, 4]], &around, 2, 1.0).unwrap();
+        assert!(corner[0].y < -1.0, "{corner:?}");
+    }
+
+    #[test]
+    fn runs_face_opposite_ways_where_a_bridge_would_cross_itself() {
+        let run = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2]| {
+            [Vec3::new(ax, ay, 0.0), Vec3::new(bx, by, 0.0)]
+        };
+        // Two upright runs 20 mm apart, the second going up and then down.
+        let up = run([0.0, 0.0], [0.0, 10.0]);
+        assert!(!face_opposite_ways(up, run([20.0, 0.0], [20.0, 10.0])));
+        assert!(face_opposite_ways(up, run([20.0, 10.0], [20.0, 0.0])));
+        // The arms of a V point against each other (-4 * 4 + 3 * 3 = -7), but its near ends are
+        // joined: 1 + 9 mm, against twice sqrt(34) = 5.83 mm the other way round.
+        assert!(!face_opposite_ways(
+            run([0.0, 0.0], [-4.0, 3.0]),
+            run([1.0, 0.0], [5.0, 3.0])
+        ));
+        // The other way round is shorter, 14.9 + 1.4 mm against 11 + 9.1 mm, but the runs do not
+        // point against each other (10 * 0 + 1 * 10 = 10).
+        assert!(!face_opposite_ways(
+            run([0.0, 0.0], [10.0, 1.0]),
+            run([11.0, 0.0], [11.0, 10.0])
+        ));
     }
 
     #[test]
@@ -289,7 +363,7 @@ mod tests {
         let side = full(&points, &faces, &[[0, 6]], 2).unwrap();
         assert!(close(side[0], Vec3::new(0.625, 0.375, -0.25)), "{side:?}");
         // Blend 0 keeps both strands straight: quarter steps along (1, 1, 0).
-        let straight = bridge_rings(&points, &faces, &[[1, 7], [0, 6]], 4, 0.0).unwrap();
+        let straight = bridge_rings(&points, &faces, &[[1, 7], [0, 6]], &[], 4, 0.0).unwrap();
         for (ring, at) in [0.25, 0.5, 0.75].into_iter().enumerate() {
             assert!(close(straight[2 * ring], Vec3::new(at, at, 1.0)));
             assert!(close(straight[2 * ring + 1], Vec3::new(at, at, 0.0)));
@@ -298,7 +372,7 @@ mod tests {
         // the line's length. The line's halves cancel in (leave - arrive) / 8, so the middle
         // moves half as far from the line's as at full blend:
         // (0.5, 0.5) + sqrt(2) / 16 * (1, -1), and (0.5625, 0.4375, -0.125) at the side.
-        let half = bridge_rings(&points, &faces, &[[1, 7], [0, 6]], 2, 0.5).unwrap();
+        let half = bridge_rings(&points, &faces, &[[1, 7], [0, 6]], &[], 2, 0.5).unwrap();
         let (x, y) = (0.588_388_347_648_318_4, 0.411_611_652_351_681_6);
         assert!(close(half[0], Vec3::new(x, y, 1.0)), "{:?}", half[0]);
         assert!(
@@ -308,7 +382,7 @@ mod tests {
         // t = 1/4 at blend 1/2: leave = (1 + sqrt(2), 1, 0) / 2, arrive = (1, 1 + sqrt(2), 0) / 2:
         //   x = 5/32 + 9/128 * (1 + sqrt(2)) - 3/128 = 0.302561891...,
         //   y = 5/32 + 9/128 - 3/128 * (1 + sqrt(2)) = 0.169979369....
-        let quarter = bridge_rings(&points, &faces, &[[1, 7]], 4, 0.5).unwrap();
+        let quarter = bridge_rings(&points, &faces, &[[1, 7]], &[], 4, 0.5).unwrap();
         let (x, y) = (0.302_561_891_104_358_3, 0.169_979_369_631_880_6);
         assert!(close(quarter[0], Vec3::new(x, y, 1.0)), "{:?}", quarter[0]);
     }
@@ -380,9 +454,9 @@ mod tests {
         }
         assert!(full(&points, &faces, &strands, MAX_SEGMENTS).is_ok());
         for blend in [-0.001, 1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(bridge_rings(&points, &faces, &strands, 2, blend).is_err());
+            assert!(bridge_rings(&points, &faces, &strands, &[], 2, blend).is_err());
         }
-        assert!(bridge_rings(&points, &faces, &strands, 2, 0.0).is_ok());
+        assert!(bridge_rings(&points, &faces, &strands, &[], 2, 0.0).is_ok());
         assert!(full(&points, &faces, &[], 2).is_err());
         assert!(full(&points, &faces, &vec![[0, 8]; MAX_STRANDS + 1], 2).is_err());
         assert!(full(&points, &faces, &[[0, 16]], 2).is_err());

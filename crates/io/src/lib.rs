@@ -52,9 +52,11 @@ pub use design::Signer;
 pub use design::THUMBNAIL_SIZE;
 pub use design::UnreadStale;
 pub use design::design_content_sha256;
+pub use design::design_link_paths_version;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
 pub use design::design_text;
+pub use design::exceeds_expanded_limits;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
@@ -89,7 +91,6 @@ pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
-pub use design::read_stale_model;
 pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
@@ -107,6 +108,7 @@ pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use design::{DesignPreview, PreviewInstance};
+pub use design::{read_kept_model, read_kept_on_solidcore, read_kept_on_solidcore_bytes, read_stale_model};
 pub use formats::Format;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -127,7 +129,12 @@ mod native_cad;
 pub use native_cad::CadmpegOptions;
 pub use native_cad::CouplingForm;
 pub use native_cad::DecalPlan;
+pub use native_cad::Exported;
+pub use native_cad::FileJoint;
+pub use native_cad::FileSide;
+pub use native_cad::FileValue;
 pub use native_cad::Hidden;
+pub use native_cad::JointSetting;
 pub use native_cad::NATIVE_CAD_EXTS;
 pub use native_cad::NativeDesign;
 pub use native_cad::OpticsPlan;
@@ -136,6 +143,7 @@ pub use native_cad::Simulation;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::WrittenJoint;
 pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
@@ -146,6 +154,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::match_joints;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_history;
@@ -154,7 +163,9 @@ pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
 pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
+pub use native_cad::read_usd_joints;
 pub use native_cad::usd_from_design;
+pub use native_cad::usd_joint_values;
 pub use native_cad::usd_records;
 pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
@@ -182,6 +193,7 @@ pub mod step_links;
 pub mod step_package;
 mod step_pmi;
 pub mod step_xml;
+pub mod step_xml_pmi;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.
@@ -369,7 +381,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
+use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -677,6 +689,13 @@ pub fn names_with_solidworks_features(import: &solidcraft_kernel::StepImport, fl
     }
     let names: Vec<String> = import.bodies.iter().map(|b| body_name(b, StepNames::Auto, false)).collect();
     Some(if flat { flat_body_names(import, &names) } else { names })
+}
+
+/// [`body_name`] for a FreeCAD file's body, whose name is its object's label: automatic names keep
+/// it even where it is a word they give up on elsewhere, as "Body" and "Body001" are the labels
+/// FreeCAD's tree shows for the parts, and the names a rebuilt history gives them (#16160).
+fn freecad_body_name(b: &solidcraft_kernel::ImportedBody, names: StepNames) -> String {
+    if names == StepNames::Auto && !b.name.trim().is_empty() { b.name.clone() } else { body_name(b, names, false) }
 }
 
 /// The body names `records` produces under `names`, read directly from the stored metadata without
@@ -997,13 +1016,14 @@ pub(crate) fn restated_import_feature(
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
+    let freecad = is_native_cad_path(file) && detects_freecad(bytes);
     // Automatic names never keep a translator's: with no named product, the file's name.
     let solidworks = written_by_solidworks(&imp);
     let body_names: Vec<String> = imp
         .bodies
         .iter()
         .map(|b| {
-            let n = body_name(b, names, solidworks);
+            let n = if freecad { freecad_body_name(b, names) } else { body_name(b, names, solidworks) };
             if names == StepNames::Auto && translator_name(&n) { stem.clone() } else { n }
         })
         .collect();
@@ -1102,7 +1122,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     let solidworks = written_by_solidworks(&imp);
-    let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names, solidworks)).collect();
+    let named = |b| if freecad { freecad_body_name(b, names) } else { body_name(b, names, solidworks) };
+    let body_names: Vec<String> = imp.bodies.iter().map(named).collect();
     let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
@@ -1675,6 +1696,17 @@ pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], a
     triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
 }
 
+/// What an export says of the welded mesh of body `name`: the defect `note` tells of, if any. A body
+/// with no facet left in the file is told as skipped, as one that could not be meshed is, so that
+/// the replies count it among the bodies left out.
+fn welded_note(name: &str, note: Option<String>, positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    if has_surviving_facets(positions, triangles, as_f32) {
+        return note.map(|note| format!("{name}: {note}"));
+    }
+    let why = note.unwrap_or_else(|| "its mesh has no triangle to write".into());
+    Some(format!("{name}: skipped: {why}"))
+}
+
 /// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
 pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
     bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
@@ -1776,12 +1808,23 @@ pub(crate) fn weld_body_mesh(
     triangles: &[[u32; 3]],
     as_f32: bool,
 ) -> (Vec<Vec3>, Vec<[u32; 3]>, Option<String>) {
-    let (positions, triangles, _, _, _, note) = weld_closed_lines(positions, triangles, &[], &[], weld_eps(b), topology_check(b), as_f32);
+    weld_body_mesh_at(b, positions, triangles, weld_eps(b), as_f32)
+}
+
+/// [`weld_body_mesh`] with an explicit weld tolerance `eps` (already in the coordinates' length unit).
+pub(crate) fn weld_body_mesh_at(
+    b: &solidcraft_kernel::Body,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    eps: f64,
+    as_f32: bool,
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Option<String>) {
+    let (positions, triangles, _, _, _, note) = weld_closed_lines(positions, triangles, &[], &[], eps, topology_check(b), as_f32);
     (positions, triangles, note)
 }
 
 /// Distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike).
-fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
+pub(crate) fn weld_eps(b: &solidcraft_kernel::Body) -> f64 {
     weld_distance(b.size())
 }
 
@@ -1838,6 +1881,44 @@ pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
     out
 }
 
+/// [`stl_binary`] scaled to a target length unit (`mm_per_unit` millimetres per unit).
+///
+/// Normals come from the millimetre vertices before scaling so small facets keep their unit
+/// normals in metres or feet, while `f32` vertex-collapse checks run on the scaled coordinates.
+pub fn stl_binary_in(meshes: &[Mesh], name: &str, mm_per_unit: f64) -> Vec<u8> {
+    if mm_per_unit == 1.0 {
+        return stl_binary(meshes, name);
+    }
+    let n: usize = meshes.iter().map(|m| cad_geom::export_mesh::mesh_triangles(m).len()).sum();
+    let mut out = Vec::with_capacity(84 + n * 50);
+    let mut header = format!("SolidCraft STL {name}").into_bytes();
+    header.resize(80, b' ');
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let f32_bits = |v: Vec3| v.to_f32().map(|c| (c + 0.0).to_bits());
+    let mut written = 0u32;
+    for m in meshes {
+        for facet in cad_geom::export_mesh::scaled_mesh_facets(m, mm_per_unit) {
+            let [a, b, c] = facet.vertices;
+            let (ka, kb, kc) = (f32_bits(a), f32_bits(b), f32_bits(c));
+            if ka == kb || kb == kc || kc == ka {
+                continue;
+            }
+            for v in [facet.normal, a, b, c] {
+                for x in v.to_f32() {
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&[0, 0]);
+            written = written.saturating_add(1);
+        }
+    }
+    if let Some(count) = out.get_mut(80..84) {
+        count.copy_from_slice(&written.to_le_bytes());
+    }
+    out
+}
+
 /// ASCII STL.
 pub fn stl_ascii(meshes: &[Mesh], name: &str) -> String {
     let name: String = name.chars().filter(|c| c.is_ascii_graphic()).collect();
@@ -1851,6 +1932,34 @@ pub fn stl_ascii(meshes: &[Mesh], name: &str) -> String {
     }
     s += &format!("endsolid {name}\n");
     s
+}
+
+/// [`stl_ascii`] scaled to a target length unit (`mm_per_unit` millimetres per unit).
+/// When `mm_per_unit == 1.0`, delegates directly to [`stl_ascii`] so output is byte-identical.
+pub fn stl_ascii_in(meshes: &[Mesh], name: &str, mm_per_unit: f64) -> String {
+    if mm_per_unit == 1.0 {
+        return stl_ascii(meshes, name);
+    }
+    let name: String = name.chars().filter(|c| c.is_ascii_graphic()).collect();
+    let mut s = format!("solid {name}\n");
+    for m in meshes {
+        for facet in cad_geom::export_mesh::scaled_mesh_facets(m, mm_per_unit) {
+            push_scaled_facet(&mut s, &facet);
+        }
+    }
+    s += &format!("endsolid {name}\n");
+    s
+}
+
+/// One pre-scaled ASCII STL facet (unit normal + scaled vertices computed in `cad-geom`).
+fn push_scaled_facet(s: &mut String, facet: &cad_geom::export_mesh::ScaledFacet) {
+    use std::fmt::Write as _;
+    let n = facet.normal;
+    let _ = write!(s, "  facet normal {:e} {:e} {:e}\n    outer loop\n", n.x, n.y, n.z);
+    for v in facet.vertices {
+        let _ = writeln!(s, "      vertex {:e} {:e} {:e}", v.x, v.y, v.z);
+    }
+    *s += "    endloop\n  endfacet\n";
 }
 
 /// One ASCII STL facet. Written into the text rather than formatted apart and appended: the same
@@ -1873,6 +1982,566 @@ fn stl_solid_name(raw: &str) -> String {
     if name.is_empty() { "_".to_string() } else { name }
 }
 
+/// Validated region identifier for `solids: "named"` across Wavefront OBJ (`g <name>`), ASCII STL
+/// (`solid <name>`), and OpenFOAM dictionary `word` identifiers: `[A-Za-z_][A-Za-z0-9_.-]*`.
+pub fn named_group_token(label: &str) -> Result<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || label.chars().any(char::is_control) {
+        return Err(IoError::Invalid("mesh face group name must not be empty or contain control characters".into()));
+    }
+    let mapped: String = trimmed.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect();
+    let starts_ident = mapped.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    Ok(if starts_ident { mapped } else { format!("_{mapped}") })
+}
+
+/// Short unit symbol for a millimetre scale factor (`"mm"`, `"cm"`, `"m"`, `"in"`, `"ft"`).
+fn unit_label(mm_per_unit: f64) -> String {
+    solidcraft_doc::point_cloud::UNITS
+        .iter()
+        .find(|(_, mm)| (*mm - mm_per_unit).abs() <= 1e-12)
+        .map_or_else(|| format!("{mm_per_unit} mm"), |(name, _)| (*name).to_string())
+}
+
+/// How a grouped ASCII STL or Wavefront OBJ export partitions triangles across solid/group blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MeshGrouping<'a> {
+    /// One block per B-rep face (`solids: "face"`), using any label in `face_names` or else the
+    /// persistent face reference, deduplicated with `_2`, `_3`, …
+    Face { face_names: &'a FaceNames },
+    /// One block per logical face group (`solids: "named"`), merging all faces across exported
+    /// bodies that share a label.
+    Named { face_names: &'a FaceNames, preferred_order: &'a [String], unnamed_solid: Option<&'a str>, require_named_faces: bool },
+}
+
+/// One solid/group block written by a grouped mesh export, before exact B-rep area enrichment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenSolidGroup {
+    /// Sanitized token written in `solid <name>` (ASCII STL) or `g <name>` (Wavefront OBJ).
+    pub name: String,
+    /// Original logical label before token sanitization.
+    pub label: String,
+    /// `true` when this group collected faces left unnamed under [`MeshGrouping::Named`].
+    pub unnamed: bool,
+    /// Count of B-rep faces (or mesh-body face slots) assigned to this group.
+    pub faces: usize,
+    /// Count of welded triangles written in this group.
+    pub triangle_count: usize,
+    /// Sum of welded triangle areas in squared output length units (`units²`).
+    pub mesh_area: f64,
+    /// Originating `(body_name, face_index)` pairs assigned to this group, in deterministic order.
+    pub source_faces: Vec<(String, usize)>,
+}
+
+struct PreparedGroup {
+    report: WrittenSolidGroup,
+    facets: Vec<cad_geom::export_mesh::ScaledFacet>,
+    /// Per-body `(body_index, triangles)` referencing that body's welded vertex buffer.
+    body_triangles: Vec<(usize, Vec<[u32; 3]>)>,
+}
+
+struct PreparedGroupedMesh {
+    /// Scaled welded vertex positions per successfully meshed body.
+    body_positions: Vec<Vec<Vec3>>,
+    /// Deduplicated 0-based welded vertex pairs `[u, v]` for B-rep / group-boundary feature edges per body.
+    body_feature_edges: Vec<Vec<[u32; 2]>>,
+    groups: Vec<PreparedGroup>,
+    notes: Vec<String>,
+}
+
+struct BodyEdgeMeta {
+    display_only: bool,
+    seams: Vec<bool>,
+    smooth_edges: Vec<bool>,
+    sharp_edges: Vec<bool>,
+    edge_faces: Vec<Vec<u32>>,
+    paths: Vec<Vec<u32>>,
+}
+
+enum EdgeGroupMap<'a> {
+    WholeBody,
+    PerFace,
+    ByTable(&'a [usize]),
+}
+
+/// Populate B-rep periodic-seam and G1-tangent smooth-edge flags on an export `mesh`.
+/// [`solidcraft_kernel::Body::export_mesh_with`] leaves display edge flags unset; flagging here
+/// only when `feature_edges` is requested keeps default exports untouched while excluding periodic
+/// seams and internal G1 fillet rails from emitted `l` feature edges and preserving measured
+/// sub-0.5° B-rep creases (`mesh.sharp_edges`).
+fn flag_export_feature_edges(body: &solidcraft_kernel::Body, mesh: &mut Mesh) {
+    if mesh.display_only_edges || body.is_mesh() {
+        return;
+    }
+    body.flag_mesh_edges(mesh);
+    let tangent = body.tangent_joins(mesh);
+    let n = mesh.edges.len();
+    let mut smooth_edges = Vec::with_capacity(n);
+    let mut sharp_edges = Vec::with_capacity(n);
+    for e in 0..n {
+        let is_tangent = tangent.get(e).copied().unwrap_or(false);
+        let is_sharp = !is_tangent && mesh.sharp_edges.get(e).copied().unwrap_or(false);
+        let is_smooth = is_tangent || (!is_sharp && mesh.smooth_edges.get(e).copied().unwrap_or(false));
+        smooth_edges.push(is_smooth);
+        sharp_edges.push(is_sharp);
+    }
+    mesh.smooth_edges = smooth_edges;
+    mesh.sharp_edges = sharp_edges;
+}
+
+/// Collect unique undirected 0-based vertex-pair segments `[u, v]` along the selected B-rep edges
+/// of a body (`paths` are [`weld_closed_lines`]'s welded vertex paths for `mesh.edges`).
+///
+/// An edge is retained when it is not a display-only mesh outline and is either:
+/// - a non-seam open sheet boundary (`edge_faces.len() == 1`),
+/// - a boundary between two distinct exported face groups (`groups`), or
+/// - a non-seam B-rep crease (`!seams[e] && (sharp_edges[e] || !smooth_edges[e])`).
+fn collect_feature_edge_segments(
+    display_only: bool,
+    seams: &[bool],
+    smooth_edges: &[bool],
+    sharp_edges: &[bool],
+    edge_faces: &[Vec<u32>],
+    paths: &[Vec<u32>],
+    groups: EdgeGroupMap<'_>,
+) -> Vec<[u32; 2]> {
+    if display_only {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut segments = Vec::new();
+    for (e, path) in paths.iter().enumerate() {
+        let is_seam = seams.get(e).copied().unwrap_or(false);
+        let is_smooth = smooth_edges.get(e).copied().unwrap_or(false);
+        let is_sharp = sharp_edges.get(e).copied().unwrap_or(false);
+        let incident = edge_faces.get(e).map(Vec::as_slice).unwrap_or(&[]);
+        let open_boundary = !is_seam && incident.len() == 1;
+        let group_boundary = match groups {
+            EdgeGroupMap::WholeBody => false,
+            EdgeGroupMap::PerFace => !is_seam && incident.len() >= 2 && incident.iter().skip(1).any(|&f| Some(f) != incident.first().copied()),
+            EdgeGroupMap::ByTable(table) => {
+                if incident.len() >= 2 {
+                    let first = incident.first().and_then(|&f| table.get(f as usize)).copied();
+                    incident.iter().skip(1).any(|&f| table.get(f as usize).copied() != first)
+                } else {
+                    false
+                }
+            }
+        };
+        let sharp_brep_edge = !is_seam && (is_sharp || !is_smooth);
+        if !(open_boundary || group_boundary || sharp_brep_edge) {
+            continue;
+        }
+        for pair in path.windows(2) {
+            let (Some(&u), Some(&v)) = (pair.first(), pair.get(1)) else { continue };
+            if u != v && seen.insert((u.min(v), u.max(v))) {
+                segments.push([u, v]);
+            }
+        }
+    }
+    segments
+}
+
+fn validate_mesh_face_names(sel: &[&solidcraft_doc::ModelBody], face_names: &FaceNames) -> Result<()> {
+    if face_names.is_empty() {
+        return Ok(());
+    }
+    let by_body: std::collections::BTreeMap<&str, &solidcraft_doc::ModelBody> = sel.iter().map(|b| (b.name.as_str(), *b)).collect();
+    for (body, wanted) in face_names {
+        let placed = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("mesh face names: body `{body}` is outside the export")))?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for reference in refs.iter() {
+            if let Some(label) = wanted.get(reference)
+                && (label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference.as_str()))
+            {
+                return Err(IoError::Invalid(format!("mesh face names: invalid name or ambiguous reference on `{body}`, face `{reference}`")));
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key.as_str())) {
+            return Err(IoError::Invalid(format!("mesh face names: body `{body}` has no face `{missing}`")));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_grouped_mesh(
+    state: &ModelState,
+    bodies: &[String],
+    grouping: &MeshGrouping<'_>,
+    quality: MeshOptions,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<PreparedGroupedMesh> {
+    let sel = selected(state, bodies)?;
+    match grouping {
+        MeshGrouping::Face { face_names } => validate_mesh_face_names(&sel, face_names)?,
+        MeshGrouping::Named { face_names, unnamed_solid, require_named_faces, .. } => {
+            if *require_named_faces && unnamed_solid.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(IoError::Invalid("`require_named_faces` cannot be combined with `unnamed_solid`".into()));
+            }
+            validate_mesh_face_names(&sel, face_names)?;
+        }
+    }
+
+    // Pre-validate `Named` assignments and token uniqueness before running tessellation.
+    let named_plan = if let MeshGrouping::Named { face_names, preferred_order, unnamed_solid, require_named_faces } = grouping {
+        let catch_all = match unnamed_solid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let _ = named_group_token(raw)?;
+                Some(raw.to_owned())
+            }
+            None => None,
+        };
+        let mut explicit_seen = std::collections::BTreeSet::new();
+        let mut unnamed_order: Vec<String> = Vec::new();
+        let mut per_body_assignments: Vec<Vec<(String, bool)>> = Vec::with_capacity(sel.len());
+        for placed in &sel {
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let slots = if placed.body.is_mesh() { 1 } else { placed.body.face_count().max(refs.len()).max(1) };
+            let mut body_assign = Vec::with_capacity(slots);
+            for face_idx in 0..slots {
+                let explicit = refs.get(face_idx).and_then(|r| face_names.get(&placed.name).and_then(|m| m.get(r))).map(|s| s.trim().to_owned());
+                if let Some(label) = explicit {
+                    explicit_seen.insert(label.clone());
+                    body_assign.push((label, false));
+                } else if *require_named_faces {
+                    let which = refs.get(face_idx).map_or_else(|| format!("face {face_idx}"), Clone::clone);
+                    return Err(IoError::Invalid(format!(
+                        "body `{}` has an unnamed face (`{which}`) and `require_named_faces` is true",
+                        placed.name
+                    )));
+                } else {
+                    let fallback = catch_all.clone().unwrap_or_else(|| placed.name.clone());
+                    if !unnamed_order.contains(&fallback) {
+                        unnamed_order.push(fallback.clone());
+                    }
+                    body_assign.push((fallback, true));
+                }
+            }
+            per_body_assignments.push(body_assign);
+        }
+
+        let mut ordered_keys: Vec<(String, bool)> = Vec::new();
+        for pref in *preferred_order {
+            let trimmed = pref.trim();
+            if explicit_seen.remove(trimmed) {
+                ordered_keys.push((trimmed.to_owned(), false));
+            }
+        }
+        for rest in explicit_seen {
+            ordered_keys.push((rest, false));
+        }
+        for fallback in unnamed_order {
+            ordered_keys.push((fallback, true));
+        }
+
+        let mut seen_tokens: std::collections::BTreeMap<String, (String, bool)> = std::collections::BTreeMap::new();
+        let mut group_tokens = Vec::with_capacity(ordered_keys.len());
+        let mut key_to_index: std::collections::BTreeMap<(String, bool), usize> = std::collections::BTreeMap::new();
+        for (idx, (label, unnamed)) in ordered_keys.iter().enumerate() {
+            let token = named_group_token(label)?;
+            if let Some((prev_label, prev_unnamed)) = seen_tokens.insert(token.clone(), (label.clone(), *unnamed)) {
+                if prev_unnamed != *unnamed {
+                    let (named_lbl, unnamed_lbl) = if *unnamed { (&prev_label, label) } else { (label, &prev_label) };
+                    return Err(IoError::Invalid(format!(
+                        "named group `{named_lbl}` and unnamed group `{unnamed_lbl}` both map to group name `{token}`; choose a distinct `unnamed_solid` name"
+                    )));
+                }
+                return Err(IoError::Invalid(format!("face group labels `{prev_label}` and `{label}` both map to group name `{token}`")));
+            }
+            group_tokens.push((token, label.clone(), *unnamed));
+            key_to_index.insert((label.clone(), *unnamed), idx);
+        }
+        Some((group_tokens, key_to_index, per_body_assignments))
+    } else {
+        None
+    };
+
+    let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
+        let (mut m, mut n) = body_mesh(b, body, quality)?;
+        if feature_edges {
+            flag_export_feature_edges(&b.body, &mut m);
+        }
+        let raw_tris = cad_geom::export_mesh::mesh_triangles(&m);
+        let raw_tri_faces = cad_geom::export_mesh::mesh_tri_faces(&m).to_vec();
+        let count = u32::try_from(raw_tris.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
+        let source: Vec<u32> = (0..count).collect();
+        let tracked_lines: &[Vec<Vec3>] = if feature_edges && !m.display_only_edges { &m.edges } else { &[] };
+        let (positions, triangles, origin, paths, _, note) =
+            weld_closed_lines(&m.positions, raw_tris, &source, tracked_lines, weld_eps(&b.body), topology_check(&b.body), false);
+        n.extend(welded_note(&b.name, note, &positions, &triangles, false));
+        let edge_meta = if feature_edges {
+            BodyEdgeMeta {
+                display_only: m.display_only_edges,
+                seams: m.seams,
+                smooth_edges: m.smooth_edges,
+                sharp_edges: m.sharp_edges,
+                edge_faces: m.edge_faces,
+                paths,
+            }
+        } else {
+            BodyEdgeMeta {
+                display_only: true,
+                seams: Vec::new(),
+                smooth_edges: Vec::new(),
+                sharp_edges: Vec::new(),
+                edge_faces: Vec::new(),
+                paths: Vec::new(),
+            }
+        };
+        Ok(((positions, triangles, origin, raw_tri_faces, edge_meta), n))
+    })?;
+
+    let mut body_positions = Vec::with_capacity(items.len());
+    let mut body_feature_edges = Vec::with_capacity(items.len());
+    if let Some((group_tokens, key_to_index, per_body_assignments)) = named_plan {
+        let sel_index: std::collections::BTreeMap<&str, usize> = sel.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        let group_count = group_tokens.len();
+        let mut groups: Vec<PreparedGroup> = group_tokens
+            .into_iter()
+            .map(|(name, label, unnamed)| PreparedGroup {
+                report: WrittenSolidGroup { name, label, unnamed, faces: 0, triangle_count: 0, mesh_area: 0.0, source_faces: Vec::new() },
+                facets: Vec::new(),
+                body_triangles: Vec::new(),
+            })
+            .collect();
+
+        for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta))) in items.iter().enumerate() {
+            body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
+            let Some(&orig_sel_idx) = sel_index.get(b.name.as_str()) else {
+                body_feature_edges.push(Vec::new());
+                continue;
+            };
+            let Some(assigns) = per_body_assignments.get(orig_sel_idx) else {
+                body_feature_edges.push(Vec::new());
+                continue;
+            };
+            let mut face_to_group = Vec::with_capacity(assigns.len());
+            for (face_idx, key) in assigns.iter().enumerate() {
+                let g_idx = key_to_index.get(key).copied().unwrap_or(0);
+                face_to_group.push(g_idx);
+                if let Some(g) = groups.get_mut(g_idx) {
+                    g.report.faces += 1;
+                    g.report.source_faces.push((b.name.clone(), face_idx));
+                }
+            }
+            let segments = if feature_edges {
+                collect_feature_edge_segments(
+                    edge_meta.display_only,
+                    &edge_meta.seams,
+                    &edge_meta.smooth_edges,
+                    &edge_meta.sharp_edges,
+                    &edge_meta.edge_faces,
+                    &edge_meta.paths,
+                    EdgeGroupMap::ByTable(&face_to_group),
+                )
+            } else {
+                Vec::new()
+            };
+            body_feature_edges.push(segments);
+            let default_group = face_to_group.last().copied().unwrap_or(0);
+            let partitioned = cad_geom::export_mesh::partition_welded_facets(
+                positions,
+                triangles,
+                origin,
+                raw_tri_faces,
+                &face_to_group,
+                default_group,
+                group_count,
+                mm_per_unit,
+            );
+            for (g_idx, bucket) in partitioned.into_iter().enumerate() {
+                if bucket.indices.is_empty() {
+                    continue;
+                }
+                if let Some(g) = groups.get_mut(g_idx) {
+                    g.report.triangle_count += bucket.indices.len();
+                    g.report.mesh_area += bucket.area;
+                    g.facets.extend(bucket.facets);
+                    g.body_triangles.push((out_body_idx, bucket.indices));
+                }
+            }
+        }
+
+        for g in &groups {
+            if !g.report.unnamed && g.report.triangle_count == 0 {
+                return Err(IoError::Invalid(format!("named group `{}` produced no triangles at the requested mesh tolerance", g.report.label)));
+            }
+        }
+        groups.retain(|g| g.report.triangle_count > 0);
+        return Ok(PreparedGroupedMesh { body_positions, body_feature_edges, groups, notes });
+    }
+
+    // `MeshGrouping::Face`: one block per active B-rep face, preserving `export_stl_face_solids` naming.
+    let face_names = match grouping {
+        MeshGrouping::Face { face_names } => *face_names,
+        MeshGrouping::Named { .. } => return Err(IoError::Empty),
+    };
+    let several = items.len() > 1;
+    let mut used = std::collections::HashSet::new();
+    let mut groups = Vec::new();
+    for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta))) in items.iter().enumerate() {
+        body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
+        let segments = if feature_edges {
+            collect_feature_edge_segments(
+                edge_meta.display_only,
+                &edge_meta.seams,
+                &edge_meta.smooth_edges,
+                &edge_meta.sharp_edges,
+                &edge_meta.edge_faces,
+                &edge_meta.paths,
+                EdgeGroupMap::PerFace,
+            )
+        } else {
+            Vec::new()
+        };
+        body_feature_edges.push(segments);
+        let names = solidcraft_doc::naming::face_names(b);
+        let mut active_faces = std::collections::BTreeSet::new();
+        for &orig in origin {
+            active_faces.insert(raw_tri_faces.get(orig as usize).copied().unwrap_or(0));
+        }
+        if active_faces.is_empty() {
+            continue;
+        }
+        let max_face = active_faces.iter().next_back().copied().unwrap_or(0) as usize;
+        let mut face_to_group = vec![active_faces.len(); max_face.saturating_add(1)];
+        let ordered_faces: Vec<u32> = active_faces.into_iter().collect();
+        for (local_idx, &f) in ordered_faces.iter().enumerate() {
+            if let Some(slot) = face_to_group.get_mut(f as usize) {
+                *slot = local_idx;
+            }
+        }
+        let partitioned = cad_geom::export_mesh::partition_welded_facets(
+            positions,
+            triangles,
+            origin,
+            raw_tri_faces,
+            &face_to_group,
+            ordered_faces.len(),
+            ordered_faces.len(),
+            mm_per_unit,
+        );
+        for (&face, bucket) in ordered_faces.iter().zip(partitioned) {
+            if bucket.indices.is_empty() {
+                continue;
+            }
+            let persistent = names.get(face as usize).cloned().unwrap_or_else(|| format!("face{face}"));
+            let custom = names.get(face as usize).and_then(|r| face_names.get(&b.name).and_then(|m| m.get(r))).map(|s| s.trim().to_owned());
+            let base_label = custom.unwrap_or(persistent);
+            let label = if several { format!("{}_{base_label}", b.name) } else { base_label };
+            let wanted = stl_solid_name(&label);
+            let mut name = wanted.clone();
+            let mut n = 2usize;
+            while !used.insert(name.clone()) {
+                name = format!("{wanted}_{n}");
+                n += 1;
+            }
+            groups.push(PreparedGroup {
+                report: WrittenSolidGroup {
+                    name,
+                    label,
+                    unnamed: false,
+                    faces: 1,
+                    triangle_count: bucket.indices.len(),
+                    mesh_area: bucket.area,
+                    source_faces: vec![(b.name.clone(), face as usize)],
+                },
+                facets: bucket.facets,
+                body_triangles: vec![(out_body_idx, bucket.indices)],
+            });
+        }
+    }
+    Ok(PreparedGroupedMesh { body_positions, body_feature_edges, groups, notes })
+}
+
+/// ASCII STL partitioned into `solid <name> ... endsolid <name>` blocks according to `grouping`,
+/// scaled to `mm_per_unit` millimetres per output unit, with per-group area summaries.
+pub fn export_stl_grouped(
+    state: &ModelState,
+    bodies: &[String],
+    grouping: &MeshGrouping<'_>,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+) -> Result<(Vec<u8>, Vec<WrittenSolidGroup>, Vec<String>)> {
+    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit, false)?;
+    let mut out = String::new();
+    let mut reports = Vec::with_capacity(prepared.groups.len());
+    for g in prepared.groups {
+        out += &format!("solid {}\n", g.report.name);
+        for facet in &g.facets {
+            push_scaled_facet(&mut out, facet);
+        }
+        out += &format!("endsolid {}\n", g.report.name);
+        reports.push(g.report);
+    }
+    Ok((out.into_bytes(), reports, prepared.notes))
+}
+
+/// Single-file Wavefront OBJ partitioned into `g <name>` face groups according to `grouping`,
+/// sharing welded 1-based `v` indices across adjacent groups and omitting `mtllib`/`usemtl` lines
+/// so downstream CFD/CAE readers treat every `g` block unambiguously as a patch.
+pub fn export_obj_grouped(
+    state: &ModelState,
+    bodies: &[String],
+    grouping: &MeshGrouping<'_>,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+) -> Result<(String, Vec<WrittenSolidGroup>, Vec<String>)> {
+    let (out, reports, _, notes) = export_obj_grouped_with_edges(state, bodies, grouping, quality, mm_per_unit, false)?;
+    Ok((out, reports, notes))
+}
+
+/// [`export_obj_grouped`], optionally appending exact non-seam B-rep and group-boundary feature
+/// edges as Wavefront OBJ `l <v1> <v2>` line records referencing the shared 1-based `v` table.
+/// Returns `(obj_text, solid_groups, feature_edge_count, warnings)`.
+pub fn export_obj_grouped_with_edges(
+    state: &ModelState,
+    bodies: &[String],
+    grouping: &MeshGrouping<'_>,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(String, Vec<WrittenSolidGroup>, usize, Vec<String>)> {
+    use std::fmt::Write as _;
+    let prepared = prepare_grouped_mesh(state, bodies, grouping, quality.into(), mm_per_unit, feature_edges)?;
+    let mut out = format!("# SolidCraft OBJ export ({})\n", unit_label(mm_per_unit));
+    let mut bases = Vec::with_capacity(prepared.body_positions.len());
+    let mut vbase = 1usize;
+    for positions in &prepared.body_positions {
+        bases.push(vbase);
+        for p in positions {
+            let _ = writeln!(out, "v {} {} {}", p.x, p.y, p.z);
+        }
+        vbase += positions.len();
+    }
+    let mut reports = Vec::with_capacity(prepared.groups.len());
+    for g in prepared.groups {
+        let _ = writeln!(out, "g {}", g.report.name);
+        for (body_idx, tris) in &g.body_triangles {
+            let base = bases.get(*body_idx).copied().unwrap_or(1);
+            for t in tris {
+                let (a, b, c) = (t[0] as usize + base, t[1] as usize + base, t[2] as usize + base);
+                let _ = writeln!(out, "f {a} {b} {c}");
+            }
+        }
+        reports.push(g.report);
+    }
+    let mut edge_count = 0usize;
+    if feature_edges && prepared.body_feature_edges.iter().any(|s| !s.is_empty()) {
+        let _ = writeln!(out, "# Feature edges");
+        for (body_idx, segments) in prepared.body_feature_edges.iter().enumerate() {
+            let base = bases.get(body_idx).copied().unwrap_or(1);
+            for seg in segments {
+                let (a, b) = (seg[0] as usize + base, seg[1] as usize + base);
+                let _ = writeln!(out, "l {a} {b}");
+                edge_count += 1;
+            }
+        }
+    }
+    Ok((out, reports, edge_count, prepared.notes))
+}
+
 /// ASCII STL with one `solid <name>` ... `endsolid <name>` block per B-rep face of the given
 /// bodies (all when `bodies` is empty), for meshers that make a patch of each solid. Meshed and
 /// welded as [`export_with_parts_noted`] does for STL, so the triangles are those of the body
@@ -1884,48 +2553,9 @@ fn stl_solid_name(raw: &str) -> String {
 /// a given design. A face without triangles has no block. Returns the bytes and what meshing the
 /// bodies reported.
 pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: impl Into<MeshOptions>) -> Result<(Vec<u8>, Vec<String>)> {
-    let quality = quality.into();
-    let sel = selected(state, bodies)?;
-    let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
-        let (m, mut n) = body_mesh(b, body, quality)?;
-        let count = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
-        let source: Vec<u32> = (0..count).collect();
-        let (positions, triangles, origin, _, _, note) =
-            weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
-        if let Some(note) = note {
-            n.push(format!("{}: {note}", b.name));
-        }
-        let faces: Vec<u32> = origin.iter().map(|t| m.tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
-        Ok(((Mesh { positions, triangles, ..Mesh::default() }, faces), n))
-    })?;
-    let several = items.len() > 1;
-    let mut used = std::collections::HashSet::new();
-    let mut out = String::new();
-    for (b, (mesh, faces)) in &items {
-        let names = solidcraft_doc::naming::face_names(b);
-        let mut by_face: std::collections::BTreeMap<u32, Vec<&[u32; 3]>> = std::collections::BTreeMap::new();
-        for (t, f) in mesh.triangles.iter().zip(faces) {
-            by_face.entry(*f).or_default().push(t);
-        }
-        for (face, tris) in by_face {
-            let face_name = names.get(face as usize).cloned().unwrap_or_else(|| format!("face{face}"));
-            let wanted = stl_solid_name(&if several { format!("{}_{face_name}", b.name) } else { face_name });
-            let mut name = wanted.clone();
-            let mut n = 2usize;
-            while !used.insert(name.clone()) {
-                name = format!("{wanted}_{n}");
-                n += 1;
-            }
-            out += &format!("solid {name}\n");
-            for t in tris {
-                if let Some(tri) = mesh.tri(t) {
-                    push_facet(&mut out, tri);
-                }
-            }
-            out += &format!("endsolid {name}\n");
-        }
-    }
-    Ok((out.into_bytes(), notes))
+    let empty = FaceNames::new();
+    let (bytes, _, notes) = export_stl_grouped(state, bodies, &MeshGrouping::Face { face_names: &empty }, quality, 1.0)?;
+    Ok((bytes, notes))
 }
 
 /// A body in an OBJ export: the name it is written with, its mesh and the colour it is shown
@@ -1981,8 +2611,25 @@ const OBJ_NO_COLOR: &str = "no-colour";
 
 /// [`obj_files`], using each body's optional topology check when known from its B-rep.
 fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str) -> ObjFiles {
+    obj_files_checked_in(bodies, checks, mtl_name, 1.0)
+}
+
+/// [`obj_files_checked`] scaled into `mm_per_unit` millimetres per output length unit.
+pub(crate) fn obj_files_checked_in(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str, mm_per_unit: f64) -> ObjFiles {
+    obj_files_checked_in_with_edges(bodies, checks, mtl_name, mm_per_unit, false).0
+}
+
+/// [`obj_files_checked_in`], optionally writing exact non-seam sharp B-rep edges as `l <v1> <v2>`
+/// line records per body and returning `(files, feature_edge_count)`.
+pub(crate) fn obj_files_checked_in_with_edges(
+    bodies: &[ObjBody<'_>],
+    checks: &[Option<bool>],
+    mtl_name: &str,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> (ObjFiles, usize) {
     let materials = material_names(bodies);
-    let mut obj = String::from("# SolidCraft OBJ export (mm)\n");
+    let mut obj = format!("# SolidCraft OBJ export ({})\n", unit_label(mm_per_unit));
     let mut mtl = String::new();
     let colored = materials.iter().any(|m| m.is_some());
     if colored {
@@ -1994,6 +2641,7 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
     }
     let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
+    let mut total_edges = 0usize;
     for (i, b) in bodies.iter().enumerate() {
         let name: String = b.name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         obj += &format!("o {name}\n");
@@ -2003,45 +2651,52 @@ fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: 
         } else if colored {
             obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
-        let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase);
+        let (text, vb, nb, edge_count, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase, mm_per_unit, feature_edges);
         if let Some(note) = note {
             warnings.push(format!("{}: {note}", b.name));
         }
         obj += &text;
         vbase = vb;
         nbase = nb;
+        total_edges += edge_count;
     }
-    ObjFiles { obj, mtl, warnings }
+    (ObjFiles { obj, mtl, warnings }, total_edges)
 }
 
-fn weld_obj_mesh(positions: &[Vec3], triangles: &[[u32; 3]], source: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, f64) {
-    let original = threemf::weld_tagged_lines(positions, triangles, source, eps, &[]);
+fn weld_obj_mesh(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    source: &[u32],
+    lines: &[Vec<Vec3>],
+    eps: f64,
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>, f64) {
+    let original = threemf::weld_tagged_lines(positions, triangles, source, eps, lines);
     if triangles.is_empty() {
-        return (original.0, original.1, original.2, eps);
+        return (original.0, original.1, original.2, original.3, eps);
     }
     let (once, over, flipped, _) = mesh_topology_counts(&original.0, &original.1, false, true);
     if !original.1.is_empty() && once == 0 && over == 0 && flipped == 0 {
-        return (original.0, original.1, original.2, eps);
+        return (original.0, original.1, original.2, original.3, eps);
     }
     let mut best_manifold = None;
     let mut best_nonempty = None;
     for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
         let distance = eps * factor;
-        let candidate = threemf::weld_tagged_lines(positions, triangles, source, distance, &[]);
+        let candidate = threemf::weld_tagged_lines(positions, triangles, source, distance, lines);
         if candidate.1.is_empty() {
             continue;
         }
         let (c_once, c_over, c_flipped, _) = mesh_topology_counts(&candidate.0, &candidate.1, false, true);
         if c_once == 0 && c_over == 0 && c_flipped == 0 {
-            return (candidate.0, candidate.1, candidate.2, distance);
+            return (candidate.0, candidate.1, candidate.2, candidate.3, distance);
         }
         if (original.1.is_empty() || over > 0 || flipped > 0) && best_manifold.is_none() && c_over == 0 && c_flipped == 0 {
-            best_manifold = Some((candidate.0, candidate.1, candidate.2, distance));
+            best_manifold = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         } else if original.1.is_empty() && best_nonempty.is_none() {
-            best_nonempty = Some((candidate.0, candidate.1, candidate.2, distance));
+            best_nonempty = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         }
     }
-    best_manifold.or(best_nonempty).unwrap_or((original.0, original.1, original.2, eps))
+    best_manifold.or(best_nonempty).unwrap_or((original.0, original.1, original.2, original.3, eps))
 }
 
 /// The mesh of a body, welded as STL and 3MF are ([`weld`]: vertices closer than
@@ -2049,8 +2704,16 @@ fn weld_obj_mesh(positions: &[Vec3], triangles: &[[u32; 3]], source: &[u32], eps
 /// neighbouring faces share their edge points and the file opens again as a closed solid
 /// (#9074). Each corner keeps the normal it had ([`corner_normals`]), so edges between faces
 /// stay sharp. Vertices and normals are each written once per distinct value. Returns the text,
-/// the bases the next body carries on from, and any topology defect warning.
-fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usize) -> (String, usize, usize, Option<String>) {
+/// the bases the next body carries on from, the count of feature-edge `l` segments written, and
+/// any topology defect warning.
+fn mesh_text(
+    mesh: &Mesh,
+    check: Option<Option<bool>>,
+    vbase: usize,
+    nbase: usize,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> (String, usize, usize, usize, Option<String>) {
     use std::collections::HashMap;
     use std::fmt::Write as _;
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -2061,19 +2724,18 @@ fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usiz
     // Each welded triangle is tagged with the triangle it came from, for its normals.
     let raw_triangles = &mesh.triangles;
     let source: Vec<u32> = (0..raw_triangles.len()).map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect();
-    let (positions, triangles, from, used_eps, note) = match check {
-        Some(req) => {
-            let (positions, triangles, from, _, used_eps, note) = weld_closed_lines(&mesh.positions, raw_triangles, &source, &[], eps, req, false);
-            (positions, triangles, from, used_eps, note)
-        }
+    let tracked_lines: &[Vec<Vec3>] = if feature_edges && !mesh.display_only_edges { &mesh.edges } else { &[] };
+    let (positions, triangles, from, paths, used_eps, note) = match check {
+        Some(req) => weld_closed_lines(&mesh.positions, raw_triangles, &source, tracked_lines, eps, req, false),
         None => {
-            let (positions, triangles, from, used_eps) = weld_obj_mesh(&mesh.positions, raw_triangles, &source, eps);
-            (positions, triangles, from, used_eps, None)
+            let (positions, triangles, from, paths, used_eps) = weld_obj_mesh(&mesh.positions, raw_triangles, &source, tracked_lines, eps);
+            (positions, triangles, from, paths, used_eps, None)
         }
     };
     let mut s = String::new();
     for p in &positions {
-        let _ = writeln!(s, "v {} {} {}", p.x, p.y, p.z);
+        let sp = cad_geom::export_mesh::scale_point(*p, mm_per_unit);
+        let _ = writeln!(s, "v {} {} {}", sp.x, sp.y, sp.z);
     }
     // `+ 0.0` turns -0 into 0, so both merge.
     let key = |n: Vec3| [n.x + 0.0, n.y + 0.0, n.z + 0.0].map(f64::to_bits);
@@ -2101,7 +2763,24 @@ fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usiz
         let _ = writeln!(faces, "f {a}//{na} {b}//{nb} {c}//{nc}");
     }
     s += &faces;
-    (s, vbase + positions.len(), nbase + nmap.len(), note)
+    let mut edge_count = 0usize;
+    if feature_edges {
+        let segments = collect_feature_edge_segments(
+            mesh.display_only_edges,
+            &mesh.seams,
+            &mesh.smooth_edges,
+            &mesh.sharp_edges,
+            &mesh.edge_faces,
+            &paths,
+            EdgeGroupMap::WholeBody,
+        );
+        for seg in segments {
+            let (a, b) = (seg[0] as usize + vbase, seg[1] as usize + vbase);
+            let _ = writeln!(s, "l {a} {b}");
+            edge_count += 1;
+        }
+    }
+    (s, vbase + positions.len(), nbase + nmap.len(), edge_count, note)
 }
 
 /// The normals at the corners `at` of a welded piece of triangle `t` of `mesh` (the whole
@@ -2237,6 +2916,15 @@ fn exact_bodies_named<'a>(
     Ok((exact, notes))
 }
 
+/// What a STEP file says of itself, with the same model in each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepForm {
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
+    /// The unit the file states its lengths in.
+    pub length_unit: LengthUnit,
+}
+
 /// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
 /// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
 /// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
@@ -2289,14 +2977,16 @@ fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: 
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+/// A body that `folders` names is in a product for each of its folders.
 pub fn export_step_products(
     state: &ModelState,
     bodies: &[String],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    folders: &Folders,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_products_with_curves(state, bodies, &[], name, meta, edition)
+    export_step_products_with_curves(state, bodies, &[], name, meta, folders, form)
 }
 
 /// [`export_step_products`] with the curves of sketches, placed as the bodies are, in the top
@@ -2307,38 +2997,79 @@ pub fn export_step_products_with_curves(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    folders: &Folders,
+    form: StepForm,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, true)
+}
+
+/// The folders of placed bodies, by body name: the names from the top level down.
+pub type Folders = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Write the selected bodies (all when `bodies` is empty) as the bodies of one STEP product, those
+/// that `folders` names in a product for each of their folders. Otherwise as [`export_step_products`].
+pub fn export_step_in_folders(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    form: StepForm,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    step_in_folders(state, (bodies, curves), name, meta, folders, form, false)
+}
+
+fn step_in_folders(
+    state: &ModelState,
+    (bodies, curves): (&[String], &[CurveSet]),
+    name: &str,
+    meta: &Metadata,
+    folders: &Folders,
+    form: StepForm,
+    product_each: bool,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, mut notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
+    let unnumbered =
+        |name: String| ExportProduct { part_number: String::new(), revision: String::new(), name, bodies: Vec::new(), children: Vec::new() };
     let mut products = vec![ExportProduct {
         part_number: meta.part_number().unwrap_or_default().into(),
         revision: meta.revision().unwrap_or_default().into(),
-        name: name.to_string(),
-        bodies: Vec::new(),
-        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+        ..unnumbered(name.to_string())
     }];
-    products.extend(bodies.iter().zip(&exchange).map(|(b, body)| ExportProduct {
-        part_number: String::new(),
-        revision: String::new(),
-        name: b.name.clone(),
-        bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
-        children: Vec::new(),
-    }));
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let mut made = std::collections::HashMap::new();
+    for (b, body) in bodies.iter().zip(&exchange) {
+        let mut at = in_folders(&mut products, &mut made, 0, folders.get(&b.name).cloned().unwrap_or_default());
+        if product_each {
+            let own = products.len();
+            products.push(unnumbered(b.name.clone()));
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((own, solidcraft_doc::IDENTITY, b.name.clone()));
+            }
+            at = own;
+        }
+        if let Some(p) = products.get_mut(at) {
+            p.bodies.push(ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() });
+        }
+    }
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
+/// Names for face-annotated STEP or grouped mesh export, by placed body name and persistent face reference.
+pub type FaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
 /// Names for flat STEP export by placed body name and persistent face reference.
-pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+pub type StepFaceNames = FaceNames;
 
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face. With neither, the faces are unnamed. The file declares `edition`.
+/// names a face. With neither, the faces are unnamed. The file is written as `form` says.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2346,9 +3077,9 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, edition)
+    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, form)
 }
 
 /// [`export_named_step`] with the curves of sketches beside the bodies, placed as they are.
@@ -2361,11 +3092,11 @@ pub fn export_named_step_with_curves(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
     let bodies = selected_beside(state, bodies, curves)?;
-    export_step_bodies(&bodies, curves, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&bodies, curves, name, meta, form, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2382,7 +3113,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
@@ -2393,8 +3124,49 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, form, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
+}
+
+/// What [`export_step_with_pmi`] says it left out, without writing the file: the same notes and
+/// report, and the same refusal of a name in `names`. The kernel's writer does not run.
+pub fn step_pmi_report(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    names: &StepFaceNames,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
+    units: &str,
+) -> Result<(Vec<String>, PmiReport)> {
+    let (bodies, notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
+    named_faces(&bodies, names)?;
+    Ok((notes, step_pmi::step_pmi(annotations, sketches, units, &bodies).1))
+}
+
+/// The faces of `bodies` that `names` names, by body and face index, each with its name. A body
+/// outside the export, a face it does not have and a name that is empty or ambiguous are refused.
+fn named_faces<'a>(bodies: &[&solidcraft_doc::ModelBody], names: &'a StepFaceNames) -> Result<std::collections::BTreeMap<(usize, usize), &'a str>> {
+    let mut resolved = std::collections::BTreeMap::new();
+    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    for (body, wanted) in names {
+        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+        let placed = bodies.get(index).ok_or(IoError::Empty)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for (face, reference) in refs.iter().enumerate() {
+            if let Some(label) = wanted.get(reference) {
+                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                }
+                resolved.insert((index, face), label.as_str());
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
+        }
+    }
+    Ok(resolved)
 }
 
 fn export_step_bodies(
@@ -2402,12 +3174,12 @@ fn export_step_bodies(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
@@ -2420,28 +3192,7 @@ fn export_step_bodies(
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
     let persistent = names.is_some_and(|(_, persistent)| persistent);
-    let names = names.map(|(names, _)| names);
-    let mut resolved = std::collections::BTreeMap::new();
-    if let Some(names) = names {
-        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        for (body, wanted) in names {
-            let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
-            let placed = bodies.get(index).ok_or(IoError::Empty)?;
-            let refs = solidcraft_doc::naming::face_names(placed);
-            let mut seen = std::collections::BTreeSet::new();
-            for (face, reference) in refs.iter().enumerate() {
-                if let Some(label) = wanted.get(reference) {
-                    if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
-                        return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
-                    }
-                    resolved.insert((index, face), label.as_str());
-                }
-            }
-            if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
-                return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
-            }
-        }
-    }
+    let resolved = names.map(|(names, _)| named_faces(&bodies, names)).transpose()?.unwrap_or_default();
     let (pmi, report) = match pmi {
         Some((annotations, sketches, units)) => {
             let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
@@ -2472,18 +3223,75 @@ fn export_step_bodies(
 /// and the material library beside it, with the colour of each body. `mtl_name` is the name
 /// the `mtllib` line writes (the library's file name beside the mesh file).
 pub fn export_obj(state: &ModelState, bodies: &[String], mtl_name: &str, quality: impl Into<MeshOptions>) -> Result<ObjFiles> {
-    obj_export(&selected(state, bodies)?, mtl_name, quality.into())
+    export_obj_in(state, bodies, mtl_name, quality, 1.0)
+}
+
+/// [`export_obj`] scaled into a target length unit (`mm_per_unit` millimetres per unit).
+pub fn export_obj_in(state: &ModelState, bodies: &[String], mtl_name: &str, quality: impl Into<MeshOptions>, mm_per_unit: f64) -> Result<ObjFiles> {
+    Ok(export_obj_in_with_edges(state, bodies, mtl_name, quality, mm_per_unit, false)?.0)
+}
+
+/// [`export_obj_in`], optionally writing exact non-seam sharp B-rep edges as `l <v1> <v2>` line
+/// records and returning `(files, feature_edge_count)`.
+pub fn export_obj_in_with_edges(
+    state: &ModelState,
+    bodies: &[String],
+    mtl_name: &str,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(ObjFiles, usize)> {
+    obj_export(&selected(state, bodies)?, mtl_name, quality.into(), mm_per_unit, feature_edges)
 }
 
 /// The OBJ export of the given bodies: the mesh file and the material library beside it.
-fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshOptions) -> Result<ObjFiles> {
-    let (items, mut warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
+fn obj_export(
+    sel: &[&solidcraft_doc::ModelBody],
+    mtl_name: &str,
+    quality: MeshOptions,
+    mm_per_unit: f64,
+    feature_edges: bool,
+) -> Result<(ObjFiles, usize)> {
+    let (items, mut warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
+        let (mut m, notes) = body_mesh(b, body, quality)?;
+        if feature_edges {
+            flag_export_feature_edges(&b.body, &mut m);
+        }
+        Ok((m, notes))
+    })?;
     let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: b.body.color() }).collect();
     let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| topology_check(&b.body)).collect();
-    let mut files = obj_files_checked(&bodies, &checks, mtl_name);
+    let (mut files, edge_count) = obj_files_checked_in_with_edges(&bodies, &checks, mtl_name, mm_per_unit, feature_edges);
     warnings.append(&mut files.warnings);
+    warnings.extend(obj_look_note(items.iter().map(|(b, _)| *b)));
     files.warnings = warnings;
-    Ok(files)
+    Ok((files, edge_count))
+}
+
+/// What an OBJ export says of looks its material library leaves out: it holds one colour for a
+/// body, so a see-through setting and faces of another colour are lost. One note names the first
+/// three bodies.
+fn obj_look_note<'a>(bodies: impl Iterator<Item = &'a solidcraft_doc::ModelBody>) -> Option<String> {
+    let loses = |b: &&solidcraft_doc::ModelBody| {
+        b.body.paint().is_some_and(|p| {
+            // The body's own opacity shows only where a face has no paint of its own. A face may
+            // be named more than once, so each is counted once.
+            let painted: std::collections::HashSet<usize> = p.faces.iter().map(|f| f.face).collect();
+            (p.opacity < 1.0 && painted.len() < b.body.face_count())
+                || p.faces.iter().any(|f| f.opacity < 1.0 || b.body.color().map(kd) != Some(kd(f.color)))
+        })
+    };
+    let names: Vec<String> = bodies.filter(loses).map(|b| format!("`{}`", b.name.replace(": skipped: ", ": skipped:\u{a0}"))).collect();
+    let (first, rest) = names.split_at(names.len().min(3));
+    if first.is_empty() {
+        return None;
+    }
+    let what = if names.len() == 1 { "1 body".to_string() } else { format!("{} bodies", names.len()) };
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    Some(format!(
+        "OBJ keeps one colour for each body and no transparency, so see-through settings and face colours are left out for {what}: {}{more}",
+        first.join(", ")
+    ))
 }
 
 /// A body's export mesh as [`shared_placements`] gives it: its part's mesh placed
@@ -3150,8 +3958,26 @@ pub fn export_with_parts_as_noted(
     quality: impl Into<MeshOptions>,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    export_with_parts_as_noted_in(state, bodies, parts, parts_as, format, name, meta, quality, 1.0, thumbnail)
+}
+
+/// [`export_with_parts_as_noted`] scaled into `mm_per_unit` millimetres per output length unit
+/// for formats that take `units` (`STL`, `OBJ`).
+#[allow(clippy::too_many_arguments)]
+pub fn export_with_parts_as_noted_in(
+    state: &ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    parts_as: PartsAs,
+    format: Format,
+    name: &str,
+    meta: &Metadata,
+    quality: impl Into<MeshOptions>,
+    mm_per_unit: f64,
+    thumbnail: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    format.write(&formats::WriteRequest { state, bodies, curves: &[], parts, parts_as, name, meta, quality, thumbnail })
+    format.write(&formats::WriteRequest { state, bodies, curves: &[], parts, parts_as, name, meta, quality, mm_per_unit, thumbnail })
 }
 
 /// The bodies as STEP or IGES (`format`) with the curves of sketches beside them, placed as they
@@ -3173,7 +3999,7 @@ pub fn export_with_curves_noted(
         return Err(IoError::Invalid(format!("{} export writes no sketch curves", format.label())));
     }
     let (parts, parts_as, quality) = (&[], PartsAs::Components, quality.into());
-    format.write(&formats::WriteRequest { state, bodies, curves, parts, parts_as, name, meta, quality, thumbnail: None })
+    format.write(&formats::WriteRequest { state, bodies, curves, parts, parts_as, name, meta, quality, mm_per_unit: 1.0, thumbnail: None })
 }
 
 /// Most threads an export meshes its bodies on, as many as the model cache encodes them on.
@@ -3229,9 +4055,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
     let source: Vec<u32> = (0..n).collect();
     let (positions, triangles, origin, _, _, note) =
         weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
-    if let Some(note) = note {
-        notes.push(format!("{}: {note}", b.name));
-    }
+    notes.extend(welded_note(&b.name, note, &positions, &triangles, !tagged));
     Ok((positions, triangles, origin))
 }
 
@@ -3299,13 +4123,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
-    /// The AP242 edition the file declares.
-    pub edition: Ap242Edition,
+    /// The edition and the length unit the file is written in.
+    pub form: StepForm,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true, edition: Ap242Edition::default() }
+        Self { instance_suffix: true, form: StepForm::default() }
     }
 }
 
@@ -3335,10 +4159,42 @@ pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrenc
 /// part, built where the file placed it) is taken into its component's frame by that offset,
 /// as the world placement does, so the occurrences above it place it only once.
 ///
+/// Welds converted to bodies keep their folder: a product for each browser group that holds one
+/// ([`in_folders`]). Other groups are the browser's alone.
+///
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
     step_assembly_with_options(doc, local, name, StepAssemblyOptions::default())
+}
+
+/// The product for the folders `path` under product `at`, each made once (`made`: by the product
+/// it is in and its name).
+fn in_folders(
+    products: &mut Vec<solidcraft_kernel::ExportProduct<'_>>,
+    made: &mut std::collections::HashMap<(usize, String), usize>,
+    mut at: usize,
+    path: Vec<String>,
+) -> usize {
+    for name in path {
+        let there = made.get(&(at, name.clone())).copied();
+        at = there.unwrap_or_else(|| {
+            let folder = products.len();
+            products.push(solidcraft_kernel::ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: name.clone(),
+                bodies: Vec::new(),
+                children: Vec::new(),
+            });
+            if let Some(p) = products.get_mut(at) {
+                p.children.push((folder, solidcraft_doc::IDENTITY, name.clone()));
+            }
+            made.insert((at, name), folder);
+            folder
+        });
+    }
+    at
 }
 
 /// [`step_assembly`] with explicit export options.
@@ -3392,13 +4248,17 @@ pub fn step_assembly_from(
     if root == StepAssemblyRoot::Component && curves.get(&0).is_some_and(|sets| !sets.is_empty()) {
         return Err(IoError::Invalid("`structure: component` needs a design with no sketch curves at the root".into()));
     }
+    let filed = weld_components(doc, local, &owners);
+    let mut folders = std::collections::HashMap::new();
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, mut notes) = exact_bodies(&all, "STEP", curves.values().any(|sets| !sets.is_empty()))?;
-    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
+    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(&owners) {
         if b.body.is_mesh() {
             continue;
         }
-        let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
+        let Some(&at) = index.get(comp) else { continue };
+        let at = in_folders(&mut products, &mut folders, at, doc.weld_body_group_path(b));
+        let Some(p) = products.get_mut(at) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
@@ -3412,6 +4272,8 @@ pub fn step_assembly_from(
         }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
+        let path = if filed.contains(&o.component) { doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+        let parent = in_folders(&mut products, &mut folders, parent, path);
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
@@ -3433,7 +4295,11 @@ pub fn step_assembly_from(
         }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     // A part's file says which part it is, and has the design's author.
     if let StepAssemblyRoot::Part { component, .. } = root
         && let Some(part) = doc.components.iter().find(|c| c.id == component)
@@ -3441,7 +4307,8 @@ pub fn step_assembly_from(
         header = solidcraft_kernel::StepHeader {
             author: header.author,
             organization: header.organization,
-            edition: options.edition,
+            edition: options.form.edition,
+            length_unit: options.form.length_unit,
             ..step_header(header.file_name, &part.metadata)
         };
     }
@@ -3454,6 +4321,17 @@ pub fn step_assembly_from(
         }
     }
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
+}
+
+/// The components of `doc` that hold nothing but converted welds: they go in the welds' folder
+/// themselves. `owners`: the component of each body of `local`.
+fn weld_components(doc: &Document, local: &ModelState, owners: &[u64]) -> std::collections::HashSet<u64> {
+    let copies: std::collections::HashSet<u64> = doc.weld_bodies.iter().map(|b| b.feature).collect();
+    let owned = |copy: bool| -> std::collections::HashSet<u64> {
+        local.bodies.iter().zip(owners).filter(|(b, _)| copies.contains(&b.feature) == copy).map(|(_, c)| *c).collect()
+    };
+    let others = owned(false);
+    owned(true).into_iter().filter(|c| !others.contains(c)).collect()
 }
 
 /// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
@@ -3523,6 +4401,8 @@ impl PlacedCurves {
 /// `curves` go into the products of their placements alone. A placement with curves and no chosen
 /// body is written as well, and placements share a product only where their curves are the same.
 ///
+/// Converted welds keep their folder as in [`step_assembly`], but for a body chosen alone.
+///
 /// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
 /// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
 /// Nothing chosen and no curves is [`IoError::Empty`], as for a STEP of bodies.
@@ -3569,6 +4449,8 @@ pub fn step_assembly_of(
         }],
         sets: vec![Vec::new()],
         made: std::collections::HashMap::new(),
+        made_folders: std::collections::HashMap::new(),
+        weld_components: if chosen.len() > 1 { weld_components(doc, local, &owners) } else { Default::default() },
         placements: 0,
         instance_suffix: options.instance_suffix,
     };
@@ -3580,7 +4462,11 @@ pub fn step_assembly_of(
         root.children = content.children;
         *set = own;
     }
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
@@ -3602,12 +4488,21 @@ struct ChosenContent {
     /// The curves, as indices in [`PlacedCurves::sets`].
     curves: Vec<usize>,
     /// The occurrences, as [`solidcraft_kernel::ExportProduct::children`] lists them.
-    children: Vec<(usize, solidcraft_doc::Mat, String)>,
+    children: Vec<Child>,
 }
 
 /// What makes two placements one product: the component, the bodies, the curves and the children,
 /// each child's placement by its bits ([`mat_bits`]).
-type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<(usize, [u64; 16], String)>);
+type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<ChildKey>);
+
+/// A child of a product by its number, its placement's bits and its name.
+type ChildKey = (usize, [u64; 16], String);
+
+/// A child as [`solidcraft_kernel::ExportProduct::children`] lists it.
+type Child = (usize, solidcraft_doc::Mat, String);
+
+/// Items of a placement, each with the folders it is in there, from the top level down.
+type Filed<T> = Vec<(std::collections::VecDeque<String>, T)>;
 
 /// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
 struct ChosenTree<'d, 'a> {
@@ -3626,6 +4521,10 @@ struct ChosenTree<'d, 'a> {
     /// The product made for each component with the same content, so placements that keep the
     /// same bodies, curves and children share it.
     made: std::collections::HashMap<ChosenKey, usize>,
+    /// The product made for each folder with the same name and content.
+    made_folders: std::collections::HashMap<(String, Vec<usize>, Vec<ChildKey>), usize>,
+    /// The components that go in the welds' folder themselves ([`weld_components`]).
+    weld_components: std::collections::HashSet<u64>,
     /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
     placements: usize,
     /// Whether exported occurrence names keep their `:n` instance suffix.
@@ -3637,12 +4536,14 @@ impl<'a> ChosenTree<'_, 'a> {
     /// occurrence in it that keeps something, with the product made for that occurrence's
     /// component there.
     fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
-        let bodies: Vec<usize> = self
+        // (a body chosen alone is one plain part, in no folder)
+        let folders = |i: usize| self.local.bodies.get(i).filter(|_| self.chosen.len() > 1).map(|b| self.doc.weld_body_group_path(b));
+        let bodies: Filed<usize> = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
-            .map(|(i, _)| i)
+            .map(|(i, _)| (folders(i).unwrap_or_default().into(), i))
             .collect();
         let curves = self.curves.at.get(path.as_slice()).cloned().unwrap_or_default();
         let mut children = Vec::new();
@@ -3668,9 +4569,51 @@ impl<'a> ChosenTree<'_, 'a> {
                 continue;
             }
             let child = self.product(o.component, kept);
-            children.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+            let filed = self.weld_components.contains(&o.component);
+            let folders = if filed { self.doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+            children.push((folders.into(), (child, placement, step_occurrence_name(self.doc, o, self.instance_suffix))));
         }
+        let (bodies, children) = self.in_folders(bodies, children);
         Ok(ChosenContent { bodies, curves, children })
+    }
+
+    /// The `bodies` and `children` of a placement that are in no folder, with a child for each folder the
+    /// others are in, the folders in it made the same way.
+    fn in_folders(&mut self, bodies: Filed<usize>, children: Filed<Child>) -> (Vec<usize>, Vec<Child>) {
+        let (mut own, mut kept) = (Vec::new(), Vec::new());
+        let mut folders: std::collections::BTreeMap<String, (Filed<usize>, Filed<Child>)> = std::collections::BTreeMap::new();
+        for (mut path, body) in bodies {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().0.push((path, body)),
+                None => own.push(body),
+            }
+        }
+        for (mut path, child) in children {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().1.push((path, child)),
+                None => kept.push(child),
+            }
+        }
+        for (name, (bodies, children)) in folders {
+            let (bodies, children) = self.in_folders(bodies, children);
+            let folder = self.folder(name.clone(), bodies, children);
+            kept.push((folder, solidcraft_doc::IDENTITY, name));
+        }
+        (own, kept)
+    }
+
+    /// The product for the folder `name` holding `bodies` and `children`, one already made where it is the same.
+    fn folder(&mut self, name: String, bodies: Vec<usize>, children: Vec<Child>) -> usize {
+        let key = (name.clone(), bodies, child_keys(&children));
+        if let Some(made) = self.made_folders.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let bodies = key.1.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, part_number: String::new(), revision: String::new(), bodies, children });
+        self.sets.push(Vec::new());
+        self.made_folders.insert(key, at);
+        at
     }
 
     /// The curves a product keeps, as the writer takes them.
@@ -3681,8 +4624,7 @@ impl<'a> ChosenTree<'_, 'a> {
     /// The product for `component` keeping `content`: one already made with the same content,
     /// else a new one with the component's name.
     fn product(&mut self, component: u64, ChosenContent { bodies, curves, children }: ChosenContent) -> usize {
-        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
-        let key = (component, bodies.clone(), curves, key_children);
+        let key = (component, bodies.clone(), curves, child_keys(&children));
         if let Some(made) = self.made.get(&key) {
             return *made;
         }
@@ -3699,6 +4641,11 @@ impl<'a> ChosenTree<'_, 'a> {
         self.made.insert(key, at);
         at
     }
+}
+
+/// `children` as a product's key holds them.
+fn child_keys(children: &[Child]) -> Vec<ChildKey> {
+    children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect()
 }
 
 /// A placement's numbers as bits, so two placements that are the same number for number are
@@ -4708,6 +5655,34 @@ mod tests {
         assert!(!o.contains("mtllib"), "{o}");
     }
 
+    #[test]
+    fn obj_export_names_the_bodies_whose_looks_it_leaves_out() {
+        use solidcraft_kernel::{FacePaint, Paint};
+        let (_, m) = model();
+        let mut st = (*m.state()).clone();
+        let red = [1.0, 0.0, 0.0];
+        let plain = st.bodies[0].body.clone().with_color(Some(red));
+        let warnings = |st: &ModelState| export_obj(st, &[], "part.mtl", MeshQuality::default()).unwrap().warnings;
+        let paint = |opacity, faces: Vec<([f32; 3], f32)>| {
+            let faces = faces.into_iter().enumerate().map(|(face, (color, opacity))| FacePaint { face, color, opacity, name: None }).collect();
+            Some(Paint { opacity, faces, name: None, layer: None })
+        };
+        // Nothing is lost: no paint, an opaque body, and a face painted the colour of its body.
+        for look in [None, paint(1.0, Vec::new()), paint(1.0, vec![(red, 1.0)])] {
+            st.bodies[0].body = plain.clone().with_paint(look);
+            assert_eq!(warnings(&st), Vec::<String>::new());
+        }
+        // Lost: a see-through body, a see-through face, and a face of another colour.
+        let name = &st.bodies[0].name.clone();
+        let note = format!(
+            "OBJ keeps one colour for each body and no transparency, so see-through settings and face colours are left out for 1 body: `{name}`"
+        );
+        for look in [paint(0.5, Vec::new()), paint(1.0, vec![(red, 0.5)]), paint(1.0, vec![([0.0, 0.0, 1.0], 1.0)])] {
+            st.bodies[0].body = plain.clone().with_paint(look.clone());
+            assert_eq!(warnings(&st), std::slice::from_ref(&note), "{look:?}");
+        }
+    }
+
     /// The design properties land in each format's own metadata (#1015): STEP and IGES headers,
     /// 3MF model metadata. Other tools' keys never leave the design file.
     #[test]
@@ -4976,6 +5951,24 @@ mod tests {
         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
     }
 
+    /// (#36380 review) With a solid per face too, a body whose triangles all go when they are welded (two
+    /// that lie on each other, facing apart) is told as skipped, as in the plain STL: the reply counts it
+    /// among the bodies left out and not in what the row takes. Before, only the weld's own note was told.
+    #[test]
+    fn a_body_left_without_triangles_is_told_as_skipped_with_a_solid_per_face() {
+        let (_, m) = model();
+        let mut state = (*m.state()).clone();
+        let corners = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let mut folded = state.bodies[0].clone();
+        folded.name = "Folded".into();
+        folded.body = solidcraft_kernel::mesh_body(&corners, &[[0, 1, 2], [0, 2, 1]]).unwrap();
+        state.bodies.push(folded);
+        let (bytes, notes) = export_stl_face_solids(&state, &[], MeshQuality::Standard).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("Folded: skipped: ")), "{notes:?}");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("solid ") && !text.contains("solid Folded"), "the other body alone is written");
+    }
+
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
     /// with a note naming it; when every body asked for is a mesh, the refusal names them.
     #[test]
@@ -5001,11 +5994,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).is_err());
     }
 
     /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
@@ -5017,8 +6010,8 @@ mod tests {
         let every_step = |doc: &Document, st: &ModelState| {
             let meta = Metadata::default();
             let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
-            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, Ap242Edition::default()).unwrap().1;
-            let products = export_step_products(st, &[], "t", &meta, Ap242Edition::default()).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, StepForm::default()).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta, &Folders::new(), StepForm::default()).unwrap().1;
             let assembly = step_assembly(doc, st, "t").unwrap().1;
             [flat, named, products, assembly]
         };
@@ -5347,7 +6340,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, &Folders::new(), StepForm::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);
@@ -7580,6 +8573,211 @@ ENDSEC;END-ISO",
         assert_eq!(rmeshes, 10, "component pattern occurrences share per definition just like main");
         assert_stl_closed(&rstl, "rack-40");
     }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn grouped_obj_and_stl_scale_to_metres_share_vertices_and_enforce_token_collisions() {
+        let mut doc = Document::new("cavity");
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "100",
+            "width": "200",
+            "height": "300",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Channel")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Channel".into()];
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
+        let placed = state.body("Channel").unwrap();
+        let refs = solidcraft_doc::naming::face_names(placed);
+        assert_eq!(refs.len(), 6);
+
+        // Identify the two 200x300 mm faces (+X and -X, exact area 60_000 mm^2).
+        let x_faces: Vec<String> =
+            (0..6).filter(|&idx| (placed.body.face_area(idx).unwrap().unwrap() - 60_000.0).abs() < 1e-6).map(|idx| refs[idx].clone()).collect();
+        assert_eq!(x_faces.len(), 2);
+
+        let mut face_map = std::collections::BTreeMap::new();
+        face_map.insert(x_faces[0].clone(), "inlet".to_string());
+        face_map.insert(x_faces[1].clone(), "outlet".to_string());
+        let mut face_names = FaceNames::new();
+        face_names.insert("Channel".to_string(), face_map);
+
+        let order = vec!["inlet".to_string(), "outlet".to_string()];
+        let grouping =
+            MeshGrouping::Named { face_names: &face_names, preferred_order: &order, unnamed_solid: Some("walls"), require_named_faces: false };
+        let opts = MeshOptions { planar: solidcraft_kernel::PlanarFaces::Compact, ..MeshOptions::default() };
+
+        let (obj_text, obj_groups, obj_notes) = export_obj_grouped(&state, &[], &grouping, opts, 1000.0).unwrap();
+        assert!(obj_notes.is_empty(), "{obj_notes:?}");
+        assert!(obj_text.starts_with("# SolidCraft OBJ export (m)\n"), "{obj_text}");
+        assert!(!obj_text.contains("mtllib") && !obj_text.contains("usemtl"), "{obj_text}");
+
+        let v_lines: Vec<&str> = obj_text.lines().filter(|l| l.starts_with("v ")).collect();
+        let g_lines: Vec<&str> = obj_text.lines().filter(|l| l.starts_with("g ")).collect();
+        let f_lines: Vec<&str> = obj_text.lines().filter(|l| l.starts_with("f ")).collect();
+        assert_eq!(v_lines.len(), 8, "compact welded box shares 8 unique vertices across all groups");
+        assert_eq!(g_lines, vec!["g inlet", "g outlet", "g walls"]);
+        assert_eq!(f_lines.len(), 12);
+
+        // Check meter bounding box [0, 0.1] x [0, 0.2] x [0, 0.3].
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        for line in &v_lines {
+            let coords: Vec<f64> = line.split_whitespace().skip(1).map(|t| t.parse().unwrap()).collect();
+            bounds.add(Vec3::new(coords[0], coords[1], coords[2]));
+        }
+        assert!((bounds.min - Vec3::ZERO).len() < 1e-15);
+        assert!((bounds.max - Vec3::new(0.1, 0.2, 0.3)).len() < 1e-15);
+
+        assert_eq!(obj_groups.len(), 3);
+        assert_eq!(obj_groups[0].name, "inlet");
+        assert!(!obj_groups[0].unnamed && obj_groups[0].faces == 1 && obj_groups[0].triangle_count == 2);
+        assert!((obj_groups[0].mesh_area - 0.06).abs() < 1e-15);
+        assert_eq!(obj_groups[1].name, "outlet");
+        assert!(!obj_groups[1].unnamed && obj_groups[1].faces == 1 && obj_groups[1].triangle_count == 2);
+        assert!((obj_groups[1].mesh_area - 0.06).abs() < 1e-15);
+        assert_eq!(obj_groups[2].name, "walls");
+        assert!(obj_groups[2].unnamed && obj_groups[2].faces == 4 && obj_groups[2].triangle_count == 8);
+        assert!((obj_groups[2].mesh_area - 0.10).abs() < 1e-15);
+
+        // ASCII STL produces the exact same group names and areas.
+        let (stl_bytes, stl_groups, _) = export_stl_grouped(&state, &[], &grouping, opts, 1000.0).unwrap();
+        assert_eq!(stl_groups, obj_groups);
+        let stl_text = String::from_utf8(stl_bytes).unwrap();
+        assert!(stl_text.contains("solid inlet\n") && stl_text.contains("endsolid walls\n"));
+
+        // `require_named_faces` refuses unnamed faces, and token collisions fail fast without `_2`.
+        let strict = MeshGrouping::Named { face_names: &face_names, preferred_order: &order, unnamed_solid: None, require_named_faces: true };
+        assert!(export_obj_grouped(&state, &[], &strict, opts, 1000.0).is_err());
+
+        let mut collide_map = std::collections::BTreeMap::new();
+        collide_map.insert(x_faces[0].clone(), "port 1".to_string());
+        collide_map.insert(x_faces[1].clone(), "port_1".to_string());
+        let mut collide_names = FaceNames::new();
+        collide_names.insert("Channel".to_string(), collide_map);
+        let colliding =
+            MeshGrouping::Named { face_names: &collide_names, preferred_order: &[], unnamed_solid: Some("walls"), require_named_faces: false };
+        let err = export_obj_grouped(&state, &[], &colliding, opts, 1000.0).unwrap_err().to_string();
+        assert!(err.contains("port_1"), "{err}");
+
+        // `feature_edges: true` on the compact box writes all 12 sharp B-rep edges as `l` segments
+        // indexing the shared 8-vertex `v` table, while a standalone cylinder writes its 2 circular
+        // rim loops and excludes its internal periodic cylindrical seam.
+        let (edge_obj, _, box_edges, _) = export_obj_grouped_with_edges(&state, &[], &grouping, opts, 1000.0, true).unwrap();
+        let l_lines: Vec<&str> = edge_obj.lines().filter(|l| l.starts_with("l ")).collect();
+        assert_eq!(box_edges, 12, "compact box has 12 sharp B-rep edge segments: {edge_obj}");
+        assert_eq!(l_lines.len(), 12);
+        for line in &l_lines {
+            let ids: Vec<usize> = line.split_whitespace().skip(1).map(|t| t.parse().unwrap()).collect();
+            assert_eq!(ids.len(), 2);
+            assert!((1..=8).contains(&ids[0]) && (1..=8).contains(&ids[1]) && ids[0] != ids[1]);
+        }
+
+        let mut cyl_doc = Document::new("cyl");
+        cyl_doc
+            .add_feature(
+                FeatureKind::Cylinder {
+                    base: point_expr(Vec3::ZERO),
+                    axis: solidcraft_doc::dir_expr(Vec3::Z),
+                    radius: "25".into(),
+                    height: "100".into(),
+                    operation: Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut cyl_model = Model::new();
+        cyl_model.evaluate(&cyl_doc);
+        let cyl_state = cyl_model.state();
+        let (cyl_files, cyl_edges) = export_obj_in_with_edges(&cyl_state, &[], "", opts, 1000.0, true).unwrap();
+        assert!(cyl_edges > 0);
+        let cyl_verts: Vec<Vec3> = cyl_files
+            .obj
+            .lines()
+            .filter_map(|l| l.strip_prefix("v "))
+            .map(|l| {
+                let c: Vec<f64> = l.split_whitespace().map(|t| t.parse().unwrap()).collect();
+                Vec3::new(c[0], c[1], c[2])
+            })
+            .collect();
+        // Every feature-edge segment on a right cylinder lies entirely on z = 0 or z = 0.1 m;
+        // any periodic axial seam segment would connect z = 0 to z = 0.1 m.
+        for line in cyl_files.obj.lines().filter_map(|l| l.strip_prefix("l ")) {
+            let ids: Vec<usize> = line.split_whitespace().map(|t| t.parse().unwrap()).collect();
+            let (za, zb) = (cyl_verts[ids[0] - 1].z, cyl_verts[ids[1] - 1].z);
+            assert!((za - zb).abs() < 1e-12, "axial periodic seam leaked into feature edges: z=({za}, {zb})");
+        }
+
+        // A measured shallow (< 0.5°) B-rep crease has both `smooth_edges` (display threshold) and
+        // `sharp_edges` set; it must still be emitted, while smooth non-sharp joins and seams stay out.
+        let shallow_segments = collect_feature_edge_segments(
+            false,
+            &[false, false, true],
+            &[true, true, false],
+            &[true, false, true],
+            &[vec![0, 1], vec![0, 1], vec![0]],
+            &[vec![0, 1], vec![1, 2], vec![2, 3]],
+            EdgeGroupMap::WholeBody,
+        );
+        assert_eq!(shallow_segments, vec![[0, 1]]);
+    }
+
+    #[test]
+    fn binary_stl_in_metres_keeps_unit_normal_for_hundredths_of_a_millimetre_triangle() {
+        let tiny = Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.02, 0.0, 0.0), Vec3::new(0.0, 0.02, 0.0)],
+            triangles: vec![[0, 1, 2]],
+            ..Mesh::default()
+        };
+        let bytes = stl_binary_in(std::slice::from_ref(&tiny), "Tiny", 1000.0);
+        assert_eq!(stl_binary_facet_count(&bytes), 1);
+        let read_f32 = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let normal = [read_f32(84), read_f32(88), read_f32(92)];
+        assert_eq!(normal, [0.0, 0.0, 1.0], "normal comes from millimetre vertices before metre scaling");
+        let v1 = [read_f32(108), read_f32(112), read_f32(116)];
+        let v2 = [read_f32(120), read_f32(124), read_f32(128)];
+        assert_eq!(v1, [2.0e-5_f32, 0.0, 0.0]);
+        assert_eq!(v2, [0.0, 2.0e-5_f32, 0.0]);
+
+        // Also exercise the Format::STL_BINARY writer end-to-end on a mesh body holding that triangle.
+        let mesh_body = solidcraft_kernel::Body::from_packed_mesh_with_fan_diagonals(
+            &[[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0]],
+            &[[0, 1, 2]],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let body = solidcraft_doc::ModelBody::new("Tiny".into(), mesh_body, 1);
+        let mut state = ModelState::default();
+        state.bodies.push(body);
+        let meta = Metadata::default();
+        let req = formats::WriteRequest {
+            state: &state,
+            bodies: &[],
+            curves: &[],
+            parts: &[],
+            parts_as: PartsAs::default(),
+            name: "Tiny",
+            meta: &meta,
+            quality: MeshOptions::default(),
+            mm_per_unit: 1000.0,
+            thumbnail: None,
+        };
+        let (written, notes) = formats::Format::STL_BINARY.write(&req).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(stl_binary_facet_count(&written), 1);
+        let written_normal = [
+            f32::from_le_bytes(written[84..88].try_into().unwrap()),
+            f32::from_le_bytes(written[88..92].try_into().unwrap()),
+            f32::from_le_bytes(written[92..96].try_into().unwrap()),
+        ];
+        assert_eq!(written_normal, [0.0, 0.0, 1.0]);
+    }
 }
 
 /// Shared compile-time input: `crates/io/src/native_cad/fixtures/bracket.FCStd`.
@@ -7598,23 +8796,30 @@ pub fn bracket_with_drawing_views() -> Vec<u8> {
 #[cfg(any(test, feature = "test-support"))]
 #[allow(clippy::unwrap_used)]
 pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
-    let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
-    let declared: String = views.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
-    let data: String = views
+    with_objects(bytes, &[("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")], "Source", of)
+}
+
+/// The FreeCAD file `bytes` with `objects` (type and name) added, each naming its object `of` in a
+/// list of links called `property`.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_objects(bytes: &[u8], objects: &[(&str, &str)], property: &str, of: &str) -> Vec<u8> {
+    let declared: String = objects.iter().zip(9001..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+    let data: String = objects
         .iter()
         .map(|(_, n)| {
             format!(
-                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
+                r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="{property}" type="App::PropertyLinkList"><LinkList count="1"><Link value="{of}"/></LinkList></Property></Properties></Object>"#
             )
         })
         .collect();
-    let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
+    let depends: String = objects.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="{of}"/></ObjectDeps>"#)).collect();
     with_document_xml(bytes, |xml| {
         // Each list says how many objects it holds.
         let counted = |xml: String, list: &str| {
             let at = xml.find(list).unwrap() + list.len();
             let end = at + xml[at..].find('"').unwrap();
-            let count = xml[at..end].parse::<usize>().unwrap() + views.len();
+            let count = xml[at..end].parse::<usize>().unwrap() + objects.len();
             format!("{}{count}{}", &xml[..at], &xml[end..])
         };
         counted(counted(xml, r#"<Objects Count=""#), r#"<ObjectData Count=""#)
@@ -7623,6 +8828,46 @@ pub fn with_drawing_views(bytes: &[u8], of: &str) -> Vec<u8> {
             .replace("</Objects>", &format!("{declared}</Objects>"))
             .replace("</ObjectData>", &format!("{data}</ObjectData>"))
     })
+}
+
+/// The FreeCAD file `bytes`, saved without a window, with the `Visibility` of its objects `own` set,
+/// and saved with one, whose views show or hide the objects `views`, unless there are none.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn with_visibility(bytes: &[u8], own: &[(&str, bool)], views: &[(&str, bool)]) -> Vec<u8> {
+    use std::io::Write;
+
+    let bytes = with_document_xml(bytes, |mut xml| {
+        for (name, shown) in own {
+            let mut at = xml.find("<ObjectData").unwrap();
+            for step in [&format!(r#"<Object name="{name}""#), r#"<Property name="Visibility""#, r#"<Bool value=""#] {
+                at += xml[at..].find(step).unwrap() + step.len();
+            }
+            let end = at + xml[at..].find('"').unwrap();
+            xml.replace_range(at..end, &shown.to_string());
+        }
+        xml
+    });
+    if views.is_empty() {
+        return bytes;
+    }
+    let data: String = views
+        .iter()
+        .map(|(name, shown)| {
+            format!(
+                r#"<ViewProvider name="{name}" expanded="0"><Properties Count="1" TransientCount="0"><Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property></Properties></ViewProvider>"#
+            )
+        })
+        .collect();
+    let mut out = zip::ZipWriter::new_append(std::io::Cursor::new(bytes)).unwrap();
+    out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    let count = views.len();
+    write!(
+        out,
+        r#"<?xml version="1.0" encoding="utf-8"?><Document SchemaVersion="1"><ViewProviderData Count="{count}">{data}</ViewProviderData></Document>"#
+    )
+    .unwrap();
+    out.finish().unwrap().into_inner()
 }
 
 /// The FreeCAD file `bytes` with its Document.xml changed by `edit`.

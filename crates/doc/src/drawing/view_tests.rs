@@ -1411,8 +1411,12 @@ fn an_older_drawings_sections_with_a_hidden_letter_keep_their_cutting_line_hidde
     assert!(!saved.contains("show_cutting_line"), "a line that shows saves nothing: {saved}");
 
     let mut older: Value = serde_json::from_str(&saved).unwrap();
-    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "section-cutting-line-shown").collect();
-    older["format_pending"] = json!(before);
+    // As a build just before the change saved it: format 39, the one that holds it, with that
+    // format's other changes in its list, so this one alone of them runs as it opens. Not
+    // `DRAWING.current()` with `pending_names()`: a pending change moves the current number past 39,
+    // and this one never ran.
+    older["format"] = json!(DRAWING.format_string(39));
+    older["format_pending"] = json!(["dimension-text-direction", "linear-diameter", "table-cell-padding", "view-thread-symbols"]);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     let line = |id: u64| opened.view(id).unwrap().label.as_ref().unwrap().show_cutting_line;
     assert_eq!([line(cuts[0]), line(cuts[1]), line(cuts[2]), line(top)], [true, false, true, true]);
@@ -1850,7 +1854,7 @@ fn a_flat_view_saves_its_body_and_turn_and_resolves_to_its_basis() {
 }
 
 /// A flat view's rules, saved or made: its body is 1 to 255 bytes with no control characters, its turn
-/// a quarter turn, it has a scale and is placed at a point, and no view of any kind is made from it yet.
+/// a quarter turn, it has a scale and is placed at a point, and no view but a detail is made from it yet.
 #[test]
 fn a_flat_view_keeps_its_rules() {
     let (d, mut id_source, id) = flat(QuarterTurn::None);
@@ -1882,6 +1886,35 @@ fn a_flat_view_keeps_its_rules() {
         let error = made_from.validate().unwrap_err().to_string();
         assert!(error.contains(refusal), "{error}");
     }
+}
+
+/// A detail view of a flat pattern view (#35304) keeps the flat view's body, turn and basis and adds its
+/// own region and scale. It saves naming its parent, and reads back as saved. No view is made from the
+/// detail, and it isn't made of a flat pattern view turned on its sheet.
+#[test]
+fn a_detail_of_a_flat_view_draws_the_flat_views_body() {
+    let (mut d, mut id_source, id) = flat(QuarterTurn::Quarter);
+    let boundary = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let of = |parent| ViewKind::Detail { parent, boundary, border: false };
+    let at = ViewPlace::At([450.0, 150.0]);
+    d.can_detail(id).unwrap();
+    let detail = add(&mut d, &mut id_source, of(id), at, scaled("4:1"));
+    d.validate().unwrap();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d);
+    let resolved = d.resolve_view(detail).unwrap();
+    assert_eq!(resolved.basis, QuarterTurn::Quarter.basis());
+    assert_eq!(resolved.flat, Some(FlatOf { body: "Plate".into(), turn: QuarterTurn::Quarter }));
+    assert_eq!(resolved.detail, Some(boundary.geometry().unwrap()));
+    assert_eq!(resolved.scale.value.to_string(), "4:1");
+    let base = d.views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. })).unwrap().id;
+    assert_eq!([id, detail, base].map(|view| d.flat_body_of(view)), [Some("Plate"), Some("Plate"), None]);
+
+    let refusal = "not supported yet: a view made from a detail view";
+    assert_eq!(d.can_detail(detail).unwrap_err().to_string(), refusal);
+    assert_eq!(d.can_project_from(detail).unwrap_err().to_string(), refusal);
+    view_mut(&mut d, id).rotation = 30.0;
+    let error = d.validate().unwrap_err().to_string();
+    assert!(error.contains("detail view of a turned view"), "{error}");
 }
 
 /// A flat pattern turned in quarter turns maps its points exactly: the corner (100, 0) of a flat
@@ -2340,6 +2373,7 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
                     first_end: None,
                     second_end: None,
                     extension_from_point: false,
+                    extension_beside_round: false,
                 })]);
                 // Its model points, on the view's plane, and whether its numbers' signs are the view's.
                 let signs = at == 3 && !matches!(direction, LinearDirection::Along(_));
@@ -2650,6 +2684,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: false,
     })]);
     drawing.validate().unwrap();

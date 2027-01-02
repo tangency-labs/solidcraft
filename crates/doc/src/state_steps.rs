@@ -97,12 +97,10 @@ impl Added {
 
 impl Step for Added {
     fn between(before: Option<&ModelState>, after: &ModelState) -> Self {
-        // All the ledger reads of a body: its record, and what its names keep alive. Addresses,
-        // of things both states hold while they are compared.
-        let held = |b: &ModelBody| {
-            let (origin, source) = (b.names.origin_before().map(Arc::as_ptr), b.names.copy_source().map(Arc::as_ptr));
-            (b.body.solid_id(), origin, source)
-        };
+        // The states share the bodies a feature left alone (#27041), so a body `before` does not hold
+        // at that address is one the ledger has to read. Addresses, of things both states hold while
+        // they are compared.
+        let held = |b: &ModelBody| std::ptr::from_ref(b);
         let bodies: HashSet<_> = before.iter().flat_map(|s| &s.bodies).map(held).collect();
         let sketches: HashSet<_> = before.iter().flat_map(|s| &s.sketches).map(Arc::as_ptr).collect();
         Self {

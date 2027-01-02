@@ -60,6 +60,11 @@ enum PreviewKey {
     BuiltinPlexSans,
     BuiltinPlexMono,
     Installed(String),
+    /// A family listed by its name in the app's language, which is what the preview says.
+    Renamed {
+        family: String,
+        shown: String,
+    },
 }
 
 /// Source bytes for a preview render job.
@@ -484,6 +489,9 @@ fn shared_state(ctx: &Context) -> Arc<Mutex<FontPreviewState>> {
 /// Per-frame dropdown preview painter passed into `ui_kit::searchable_dropdown*`.
 pub(crate) struct FontDropdownPreview {
     builtin: BuiltinFont,
+    /// The family in use, as it is saved (empty: the built-in font): two families may be shown by
+    /// one name.
+    current: String,
     state: Arc<Mutex<FontPreviewState>>,
     config: Option<AtlasConfig>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -493,9 +501,10 @@ pub(crate) struct FontDropdownPreview {
 }
 
 impl FontDropdownPreview {
-    pub(crate) fn new(ctx: &Context, builtin: BuiltinFont) -> Self {
+    pub(crate) fn new(ctx: &Context, builtin: BuiltinFont, current: &str) -> Self {
         Self {
             builtin,
+            current: current.to_owned(),
             state: shared_state(ctx),
             config: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -537,8 +546,13 @@ impl FontDropdownPreview {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (path, index) = crate::sketch_text::family_face(option.value)?;
-            Some((PreviewKey::Installed(option.value.to_owned()), "", PreviewSource::File { path, index }))
+            let family = crate::sketch_text::installed_family(option.value)?;
+            let key = if option.label == option.value {
+                PreviewKey::Installed(option.value.to_owned())
+            } else {
+                PreviewKey::Renamed { family: option.value.to_owned(), shown: option.label.to_owned() }
+            };
+            Some((key, "", PreviewSource::File { path: family.path.clone(), index: family.index }))
         }
         #[cfg(target_arch = "wasm32")]
         None
@@ -597,6 +611,15 @@ impl FontDropdownPreview {
 }
 
 impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
+    fn is_current(&self, option: &crate::ui_kit::SearchOption<'_>) -> Option<bool> {
+        Some(option.value == self.current)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn also_found(&self, option: &crate::ui_kit::SearchOption<'_>, query: &str) -> bool {
+        crate::sketch_text::installed_family(option.value).is_some_and(|family| family.is_called(query))
+    }
+
     fn begin(&mut self, ui: &Ui, row_size: Vec2) {
         let config = AtlasConfig::from_ui(ui, row_size);
         self.config = Some(config);

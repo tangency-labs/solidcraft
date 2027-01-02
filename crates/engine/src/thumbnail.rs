@@ -319,6 +319,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             face_opacity,
             finish: None,
             turns: Vec::new(),
+            cones: crate::view::face_cones(&body.body),
             opacity,
             shown,
             closed: body.is_closed(),

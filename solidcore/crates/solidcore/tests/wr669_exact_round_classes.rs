@@ -945,6 +945,79 @@ fn a_boss_foot_round_is_a_torus_with_its_closed_form_area() {
     assert!((v - expected).abs() < 1e-9 * expected, "{v} != {expected}");
 }
 
+/// Rays meet a boss's foot round where the circle of its section says, and its crossings come in
+/// closed form (`circle_round_crossings`), without a solve: the round of R 4, r 1 about z = 5 is
+/// at `4 - sqrt(1 - (5 - z)^2)` from the axis at height `z`, and at height
+/// `5 - sqrt(1 - (4 - x)^2)` at `x` from the axis.
+#[test]
+fn rays_meet_a_boss_foot_round_where_its_section_says() {
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{face_hits, Ray};
+    use solidcore::surface::procedural_blend::exact::circle_round_crossings;
+    let (k, mut b) = plate_and_boss_body(true);
+    let round = tori(&k, &b)[0].0;
+    let (across, down) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+    for i in 1..=8 {
+        let step = 0.1 * f64::from(i);
+        let from_axis = 4.0 - (1.0 - (1.0 - step) * (1.0 - step)).sqrt();
+        let half = (from_axis * from_axis - 0.49).sqrt();
+        let x = 4.0 - step;
+        let height = 5.0 - (1.0 - step * step).sqrt();
+        for (origin, direction, on_round) in [
+            // across the foot, 0.7 beside the axis: in and out through the round
+            (
+                Point3::new(-30.0, 0.7, 4.0 + step),
+                across,
+                vec![30.0 - half, 30.0 + half],
+            ),
+            // down beside the boss: in through the round, out through the plate's bottom
+            (Point3::new(0.0, x, 20.0), down, vec![20.0 - height]),
+        ] {
+            let surface = face::surface(&b, round).unwrap().unwrap();
+            let crossings = circle_round_crossings(surface, origin, direction, 1e-3)
+                .unwrap()
+                .expect("no solve is needed");
+            let hits = face_hits(&k, &mut b, Ray::new(origin, direction).unwrap()).unwrap();
+            assert_eq!(hits.len(), 2, "{origin:?}: {hits:?}");
+            let met: Vec<f64> = hits
+                .iter()
+                .filter(|h| h.face == round)
+                .map(|h| h.distance)
+                .collect();
+            assert_eq!(met.len(), on_round.len(), "{origin:?}: {hits:?}");
+            for (got, want) in met.iter().zip(&on_round) {
+                assert!((got - want).abs() < 1e-9, "{origin:?}: {got} != {want}");
+                assert!(crossings.iter().any(|c| (c - want).abs() < 1e-9));
+            }
+        }
+    }
+}
+
+/// A little above the foot round of the boss, which ends at z = 5, its torus carried on is still
+/// within a thousandth of the boss's side: `3 + h² / 2` from the axis at the height `h`. A level
+/// ray there meets the side alone, at 3, and goes in and out through it. It runs 0.7 beside the
+/// axis, clear of the seam of the side, where [`solidcore::query::brep::FaceHit::enters`] is not
+/// told.
+#[test]
+fn a_ray_just_past_the_end_of_a_boss_foot_round_meets_the_boss_alone() {
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{face_hits, Ray};
+    let (k, mut b) = plate_and_boss_body(true);
+    let round = tori(&k, &b)[0].0;
+    let half = (9.0_f64 - 0.49).sqrt();
+    for height in [0.005, 0.01, 0.02, 0.04] {
+        let from = Point3::new(-30.0, 0.7, 5.0 + height);
+        let ray = Ray::new(from, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        let hits = face_hits(&k, &mut b, ray).unwrap();
+        assert_eq!(hits.len(), 2, "{height}: {hits:?}");
+        for (hit, (want, enters)) in hits.iter().zip([(30.0 - half, true), (30.0 + half, false)]) {
+            assert!(hit.face != round, "{height}: {hits:?}");
+            assert!((hit.distance - want).abs() < 1e-9, "{height}: {hits:?}");
+            assert_eq!(hit.enters, Some(enters), "{height}: {hits:?}");
+        }
+    }
+}
+
 /// A 20 x 20 x 4 plate with a hole of radius `hole` through its middle, tilted `tilt_deg`
 /// about x, the hole's rim on the top rounded r1: the plate, its volume before the round and
 /// the round's result.

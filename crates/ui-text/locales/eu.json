@@ -15,7 +15,7 @@
   "nav.creo.help": "Erdikoa arrastatzeak orbitatu egiten du, Shift+erdikoak desplazatu, Ctrl+erdikoa bertikalki arrastatzeak zooma egin (behera, hurbiltzeko); biratu gurpila zooma egiteko",
   "nav.drag_keeps_mode.help": "Erdiko edo eskuineko arrastatzeak hasi zen bezala jarraitzen du (orbitatzen, desplazatzen edo zooma egiten) botoia askatu arte, bitartean edozein tekla sakatu edo askatu. Desgaituta: arrastatzearen une bakoitzean sakatutako teklek erabakitzen dute.",
   "nav.drag_keeps_mode.label": "Arrastatzeak hasierako nabigazioari eusten dio",
-  "nav.free_orbit.snap_help": "Saguak eta 3D saguak bi poloetatik zehar biratzen dute eta balantzari eusten diote. Eutsi Shift orbitan zehar ikuspegiaren norabidea eta balantza atxikitzeko.",
+  "nav.free_orbit.snap_help": "Saguak bi poloetatik zehar biratzen du eta balantzari eusten dio. 3D saguak ezarpen honi jarraitzen dio, bere orrian beste orbita-estilo bat aukeratu ezean. Eutsi Shift orbitan zehar ikuspegiaren norabidea eta balantza atxikitzeko.",
   "nav.free_orbit_key.help": "Orbita-arrastatzea hastean tekla hau sakatuta badago, orbita askea izango da, edo birabarkikoa goian Askea aukeratuta badago. \"Arrastatzeak hasierako nabigazioari eusten dio\" gaituta dagoenean estiloari eusten dio botoia askatu arte; desgaituta, une bakoitzean sakatutako teklak erabakitzen du. Saguaren esleipenak orbitarako behar duen teklak ez du ezer egiten.",
   "nav.free_orbit_key.label": "Orbita askea tekla hau sakatuta",
   "nav.free_orbit_upright.help": "Saguaren alboetarako arrastatzeek eredua munduaren ardatz bertikalaren inguruan biratzen dute; gora eta beherakoek mugarik gabe okertzen dute goitik zehar.",
