@@ -2332,19 +2332,80 @@ pub(crate) struct ConsumedSketches {
 fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64> + '_ {
     use solidcraft_doc::{FeatureKind, SketchPoints};
     sketch_work::add(doc.features.len() as u64);
-    doc.features.iter().filter_map(|f| match &f.kind {
-        FeatureKind::Extrude { sketch, .. }
-        | FeatureKind::Revolve { sketch, .. }
-        | FeatureKind::CellGrid { sketch, .. }
-        | FeatureKind::LivingHinge { sketch, .. }
-        | FeatureKind::SheetBase { sketch, .. }
-        | FeatureKind::SheetContour { sketch, .. }
-        | FeatureKind::SheetTab { sketch, .. }
-        | FeatureKind::SheetBead { sketch, .. }
-        | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
-        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
-        _ => None,
+    doc.features.iter().flat_map(|f| {
+        let mut ids: Vec<u64> = Vec::new();
+        let mut push_id = |id: u64| {
+            if id != 0 {
+                ids.push(id);
+            }
+        };
+        match &f.kind {
+            FeatureKind::Extrude { sketch, .. }
+            | FeatureKind::Revolve { sketch, .. }
+            | FeatureKind::CellGrid { sketch, .. }
+            | FeatureKind::LivingHinge { sketch, .. }
+            | FeatureKind::SheetBase { sketch, .. }
+            | FeatureKind::SheetContour { sketch, .. }
+            | FeatureKind::SheetTab { sketch, .. }
+            | FeatureKind::SheetBead { sketch, .. }
+            | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
+            | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+            | FeatureKind::SheetFlange { profile: Some(sketch), .. }
+            | FeatureKind::SolidSweep { path_sketch: Some(sketch), .. } => push_id(sketch.0),
+            FeatureKind::Loft { sections, rails, centerline, .. } => {
+                for sec in sections {
+                    push_id(sec.sketch.0);
+                }
+                for rail in rails {
+                    for sk in rail.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+                if let Some(cl) = centerline {
+                    for sk in cl.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+            }
+            FeatureKind::SurfaceLoft { sections, rails, centerline, .. } => {
+                for sec in sections {
+                    push_id(sec.sketch.0);
+                }
+                for rail in rails {
+                    for sk in rail.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+                if let Some(cl) = centerline {
+                    for sk in cl.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+            }
+            FeatureKind::Sweep { sketch, path_sketch, path, rails, .. } => {
+                push_id(sketch.0);
+                push_id(path_sketch.0);
+                for entry in path {
+                    push_id(entry.split(*path_sketch).0.0);
+                }
+                for rail in rails {
+                    for sk in rail.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+            }
+            FeatureKind::SurfaceSweep { sketch, path_sketch, rails, .. } => {
+                push_id(sketch.0);
+                push_id(path_sketch.0);
+                for rail in rails {
+                    for sk in rail.sketches() {
+                        push_id(sk.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ids
     })
 }
 
@@ -3432,6 +3493,32 @@ mod tests {
         assert_eq!(sc1.meshes.len(), sc2.meshes.len());
         assert_eq!(sc1.lines.len(), sc2.lines.len());
         assert!(s.world_state().unwrap().bodies.iter().all(|body| body.cached_mesh().is_some()));
+    }
+
+    #[test]
+    fn loft_and_sweep_sketches_are_hidden_once_consumed() {
+        let mut s = Session::default();
+        let sk1 = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 20, "name": "Top"})).unwrap();
+        let sk2 = s.execute("sketch.create", &json!({"plane": "Top"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [-5, -5], "p1": [5, 5]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        assert!(sketch_shown(&s, sk1) && sketch_shown(&s, sk2), "unconsumed sketches are shown");
+        s.execute("solid.loft", &json!({"sections": [{"sketch": sk1}, {"sketch": sk2}]})).unwrap();
+        assert!(!sketch_shown(&s, sk1) && !sketch_shown(&s, sk2), "loft hides its section sketches");
+
+        let mut sw = Session::default();
+        let prof = sw.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        sw.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 3})).unwrap();
+        sw.execute("sketch.finish", &json!({})).unwrap();
+        let path_sk = sw.execute("sketch.create", &json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
+        sw.execute("sketch.line", &json!({"points": [[0, 0], [0, 20]], "ids": ["p1"]})).unwrap();
+        sw.execute("sketch.finish", &json!({})).unwrap();
+        assert!(sketch_shown(&sw, prof) && sketch_shown(&sw, path_sk));
+        sw.execute("solid.sweep", &json!({"sketch": prof, "path_sketch": path_sk, "path": ["p1"], "operation": "new"})).unwrap();
+        assert!(!sketch_shown(&sw, prof) && !sketch_shown(&sw, path_sk), "sweep hides its profile and path sketches");
     }
 }
 
