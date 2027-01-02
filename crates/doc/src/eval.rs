@@ -54421,6 +54421,45 @@ mod cache_retention_tests {
     }
 
     #[test]
+    fn ancestry_subtracts_shared_solids_once_across_a_word_boundary() {
+        let sources: Vec<_> = (0..66)
+            .map(|i| ModelBody::new(format!("S{i}"), kernel::box_solid(Vec3::ZERO, Vec3::new(f64::from(i + 1), 2.0, 3.0)).unwrap(), 1))
+            .collect();
+        let mut state = ModelState::default();
+        // Reach solids 0 through 64 in order. All these visible bodies share solid 0.
+        for source in &sources[..65] {
+            let mut copy = sources[0].clone();
+            copy.name = format!("Copy of {}", source.name);
+            copy.names = crate::naming::NameCell::same(source);
+            state.bodies.push(copy);
+        }
+        // Solids 0 and 64 use the same bit in different words. Solid 64 is both visible
+        // and joint stock. Only the stock keeps its naming link to solid 65.
+        let mut stock = sources[64].clone();
+        stock.names = crate::naming::NameCell::same(&sources[65]);
+        let stock = Arc::new(stock);
+        state.bodies.push_shared(stock.clone());
+        state.frame_members.push(crate::frame::MemberRecord {
+            feature: 1,
+            line: "L1".into(),
+            body: stock.name.clone(),
+            ends: [None; 2],
+            fitted: [None, None],
+            joint_stock: Some(stock),
+            built: None,
+        });
+        let mut detach = [false; 66];
+        detach[65] = true;
+        let other: usize = sources[1..64].iter().map(|b| b.body.retained_bytes()).sum();
+        let with_stock = other + sources[65].body.retained_bytes();
+        let mut cache = ancestry::Ancestry::default();
+        assert_eq!(pinned_ancestor_bytes(&state), with_stock);
+        assert_eq!(cache.pinned_after(&state, &detach), with_stock);
+        state.frame_members.clear();
+        assert_eq!(cache.pinned_after(&state, &detach), other);
+    }
+
+    #[test]
     fn ancestry_charges_what_walking_the_chain_charges() {
         let doc = multi_feature_plate();
         let mut model = Model::new();
