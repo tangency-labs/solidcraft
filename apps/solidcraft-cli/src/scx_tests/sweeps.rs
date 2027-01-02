@@ -6,8 +6,8 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_kernel::api::DefinitionKind;
 use solidcraft_kernel::{
-    PathSeg, PointPath, PointPiece, RailFit, SweepOptions, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    loft_with_rails, sweep, sweep_helix, sweep_point_path_with, sweep_with,
+    PathSeg, PointPath, PointPiece, RailFit, SweepOptions, crossing, loft, loft_regions, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, loft_with_rails, sweep, sweep_helix, sweep_point_path_with, sweep_with,
 };
 
 use super::*;
@@ -335,6 +335,31 @@ fn both_kernels_loft_the_same_solid_through_very_different_squares() {
     let caps = |body: &Body| names(body).into_iter().filter(|(_, name)| name.contains("Cap")).collect::<Vec<_>>();
     assert_eq!(caps(&theirs), caps(&own));
     assert_eq!(caps(&theirs).iter().map(|(at, _)| at[2]).collect::<Vec<_>>(), [0, 5099]);
+}
+
+/// Through exactly three squares whose smooth wall would leave the space between the end ones, scx makes
+/// a wall of its own, which stays between them.
+///
+/// - Half 5, 20 and 5 wide at 0, 2 and 40: the half width and the height are the cubics over the corners'
+///   distances (the second square at 0.32868 of them) that leave the first square straight toward the second.
+///   The volume is 4 times the integral of the half width squared over the height.
+/// - Half 30, 3 and 10 wide at 0, 1 and 40: that one would fold, so each step is a cubic of its own, upright at the
+///   middle square with 2.4 times the height's even rise, and leaves either end with the even rise and 1.5
+///   times the width's.
+#[test]
+fn through_three_close_squares_scx_s_own_wall_stays_between_them() {
+    for (squares, volume) in [([(0.0, 5.0), (2.0, 20.0), (40.0, 5.0)], 59_931.291_676), ([(0.0, 30.0), (1.0, 3.0), (40.0, 10.0)], 5_177.942_857)] {
+        let body = by_scx(|| loft(&squares.map(|(z, half)| (at(z), square(half))))).unwrap();
+        let mass = measure_mass(&body).unwrap();
+        assert!((mass.volume - volume).abs() <= LINEAR * mass.area, "{squares:?}: {} for {volume}", mass.volume);
+        assert!(body.validity().is_empty(), "{squares:?}: {:?}", body.validity());
+        assert_eq!(crossing(&body).map(|c| c.is_some()), Ok(false), "{squares:?}");
+        for past in [(-50.0, 0.0), (40.0, 90.0)] {
+            let beyond = box_solid(v(-50.0, -50.0, past.0), v(50.0, 50.0, past.1)).unwrap();
+            let there = boolean(&body, &beyond, BoolOp::Intersect).unwrap();
+            assert!(there.is_none(), "{squares:?}: a part of it lies from {} to {}", past.0, past.1);
+        }
+    }
 }
 
 /// What this adapter doesn't ask of scx says so by name, and where solidcore may step in it makes it.
