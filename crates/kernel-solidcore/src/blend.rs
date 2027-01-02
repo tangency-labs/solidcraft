@@ -5109,7 +5109,7 @@ fn groups_of_runs(
 /// the direction into its second face, square to it, points against its first face's outward
 /// normal. A face lies to the left of its loop seen from its surface's natural normal. None for an
 /// edge without exactly two uses, or where a normal cannot be found.
-fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
+pub(crate) fn convex_at(rec: &Faces, e: usize, v: u32) -> Option<bool> {
     let accept = normal_reach(rec);
     let edge = rec.rec.edges.get(e)?;
     let [ua, ub] = edge.uses.as_slice() else { return None };
