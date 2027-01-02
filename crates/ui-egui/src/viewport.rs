@@ -18168,6 +18168,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     crate::dialogs_frame::draw_tubes(app, painter, proj);
     // The names of a Boundary Surface's curves while their list is open (#24168).
     crate::boundary_curves::draw_tags(app, painter, proj);
+    // The knots of the face an open knot tool works on.
+    crate::dialogs_knots::draw_lines(app, painter, proj);
     // The centreline ends of the members Frame Member ghosts, to pick as points (#15705).
     for h in crate::dialogs_frame::member_ends(app) {
         if let Hit::MemberEnd { point, .. } = &h

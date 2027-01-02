@@ -2929,6 +2929,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         Kind::Surface(crate::dialogs_surface::Surf::Midsurface(o)) => enter |= crate::dialogs_midsurface::rows(app, host, o, &d.inputs),
+        Kind::Surface(k @ (crate::dialogs_surface::Surf::InsertKnot { .. } | crate::dialogs_surface::Surf::RemoveKnots { .. })) => {
+            enter |= crate::dialogs_knots::rows(app, host, k, &d.inputs);
+            // OK is off on a face without knots to edit: say what to do before it is pressed.
+            if d.error.is_none()
+                && app.preview.error.is_none()
+                && let Some(reason) = crate::dialogs_knots::refused(&app.session, &d.inputs)
+            {
+                render(host, [Field::hint("knot_refusal", &reason).target("dialog:knot_refusal")]);
+            }
+        }
         Kind::FingerJoint { count, clearance, inverted, edge_offset } => {
             enter |= finger_joint_count_row(host, app, count);
             enter |= render(host, [Field::expr("ui_finger_joint_clearance", "ui.finger_joint_clearance", clearance, "")]);

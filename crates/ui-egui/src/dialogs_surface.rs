@@ -1,6 +1,7 @@
 //! Dialogs for the surface tools and face splitting (#19): Surface Extrude, Revolve, Sweep and
 //! Loft, Offset and Ruled Surface, Blend and Boundary Surface, Patch, Stitch, Thicken, Extend, Trim, Untrim,
-//! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
+//! Fair Surface, Match Surface, Insert Knot, Remove Knots and Split Face. Each has a live preview
+//! and Edit Feature.
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -11,8 +12,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
-    SurfaceFilletType,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, KnotDirection, Mat, NetContinuity, PlaneRef, Position, ProfileSel,
+    RuledCorners, RuledMode, SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
@@ -103,6 +104,31 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
         } => json!({"order": order.as_str()});
+        // `direction`: an index into [`crate::dialogs_knots::DIRECTIONS`]; `position`: the new knot's
+        // value as typed, empty for where the face was clicked ([`crate::dialogs_knots`] draws the
+        // rows, and [`commands`] sends the value); `show_advanced`: open Advanced, which holds
+        // Times, once when the window is next drawn (the knot goes in more than once).
+        InsertKnot("surface.insert_knot", "cmd.surface_insert_knot", [("Face", FACES, false)],
+            FeatureKind::SurfaceInsertKnot { direction, value, times, .. }) {
+            direction: usize = 0 => usize::from(matches!(direction, KnotDirection::V)),
+            position: String = String::new() => value.to_string(),
+            times: u32 = 1 => *times,
+            show_advanced: bool = false => *times != 1,
+        } => json!({"direction": crate::dialogs_knots::DIRECTIONS.get(*direction).map_or("u", |(_, word)| *word), "times": times});
+        // `which`: 0 every knot the tolerance allows, 1 the `knots` listed. `hover`: the listed knot
+        // under the pointer, highlighted in the view, never sent. Drawn by
+        // [`crate::dialogs_knots`] too.
+        RemoveKnots("surface.remove_knots", "cmd.surface_remove_knots", [("Face", FACES, false)],
+            FeatureKind::SurfaceRemoveKnots { knots, tolerance, continuity, .. }) {
+            which: usize = 0 => usize::from(!knots.is_empty()),
+            tolerance: String = format!("{} mm", crate::dialogs_knots::TOLERANCE) => tolerance.to_string(),
+            continuity: usize = 0 => usize::from(matches!(continuity, NetContinuity::G0)),
+            knots: Vec<crate::dialogs_knots::Chosen> = Vec::new() => knots.iter().map(crate::dialogs_knots::Chosen::from).collect(),
+            hover: Option<usize> = None => None,
+        } => json!({
+            "tolerance": tolerance,
+            "continuity": crate::dialogs_knots::CONTINUITY.get(*continuity).map_or("keep", |(_, word)| *word),
+        });
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -855,7 +881,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
 
 /// The dialog for a surface command.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
-    let k = match id {
+    let mut k = match id {
         "surface.extrude" => Surf::Extrude {
             distance: crate::dialogs::length_default(&app.session, "10"),
             direction: 0,
@@ -889,6 +915,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
+    // 0.05 mm is a real size: an inch design starts with about as much (0.002 in), not 0.05 in.
+    if let Surf::RemoveKnots { tolerance, .. } = &mut k {
+        *tolerance = crate::length_input::default(&app.session.doc, crate::dialogs_knots::TOLERANCE);
+    }
     let i = inputs(&k);
     Some((crate::length_input::defaults(&app.session.doc, Kind::Surface(k)), i))
 }
@@ -1269,6 +1299,8 @@ pub(crate) fn rows(
         Surf::Midsurface(_) => {}
         // Its rows go by the picked face: drawn by the dense dialog too ([`untrim_rows`]).
         Surf::Untrim { .. } => {}
+        // Their rows read the picked face's knots: drawn by the dense dialog too.
+        Surf::InsertKnot { .. } | Surf::RemoveKnots { .. } => {}
     }
     enter
 }
@@ -1527,6 +1559,17 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     }
     let faces = picks.face_points().into_iter().map(pt).collect();
     Ok((body, faces))
+}
+
+/// A face saved in a feature that edits single faces (Insert Knot, Remove Knots), on its own body:
+/// the face its saved name finds, at the saved point while that still picks it, so OK on an
+/// unchanged window sends what was saved. Only a face saved without a name is found by its point:
+/// where a named face is gone, the face at its point is another one.
+fn saved_single_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
+        None => crate::dialogs::face_sel_on(s, Some(body), saved),
+    }
 }
 
 /// The body of picked edges (all of one body) and a point on each edge.
@@ -2141,6 +2184,21 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 return Err("pick edges of the target body".into());
             }
             ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
+        }
+        Surf::InsertKnot { direction, position, .. } => {
+            need(0, "the face for the new knot")?;
+            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            let value = crate::dialogs_knots::position(&app.session, inputs, *direction, position)?;
+            ("surface.insert_knot", json!({"body": body, "face": faces.first(), "value": value}))
+        }
+        Surf::RemoveKnots { which, knots, .. } => {
+            need(0, "the face to take knots out of")?;
+            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            let mut p = json!({"body": body, "face": faces.first()});
+            if let Some(knots) = crate::dialogs_knots::chosen(&app.session, inputs, *which == 1, knots)? {
+                p["knots"] = knots;
+            }
+            ("surface.remove_knots", p)
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2931,6 +2989,30 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
+        }
+        FeatureKind::SurfaceInsertKnot { body, face, made_on, .. } => {
+            let name = face_names.first();
+            let sel = saved_single_face(s, body.as_ref(), name, face.0)?;
+            let mut k = Surf::simple_restore(kind)?;
+            if let Surf::InsertKnot { direction, .. } = &mut k
+                && crate::dialogs_knots::swapped(s, body.as_ref(), name, face.0, made_on)
+            {
+                *direction = 1 - *direction;
+            }
+            (k, vec![vec![sel]])
+        }
+        FeatureKind::SurfaceRemoveKnots { body, face, made_on, .. } => {
+            let name = face_names.first();
+            let sel = saved_single_face(s, body.as_ref(), name, face.0)?;
+            let mut k = Surf::simple_restore(kind)?;
+            if let (Surf::RemoveKnots { knots, .. }, Some(made_on)) = (&mut k, made_on)
+                && crate::dialogs_knots::swapped(s, body.as_ref(), name, face.0, made_on)
+            {
+                for knot in knots {
+                    knot.direction = 1 - knot.direction;
+                }
+            }
+            (k, vec![vec![sel]])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {
             let source = if faces.is_empty() {

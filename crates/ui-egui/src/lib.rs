@@ -101,6 +101,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+mod dialogs_knots;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -206,6 +207,7 @@ pub mod keymap;
 mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
+mod knot_tool_definitions;
 mod length_input;
 mod library_picks;
 mod library_places;

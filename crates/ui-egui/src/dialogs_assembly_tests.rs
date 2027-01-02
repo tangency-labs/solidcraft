@@ -7275,6 +7275,15 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     let block = |h: &mut crate::scenario::Harness| {
         h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "PB"})).unwrap();
     };
+    // One spline face, `Sheet`: its U runs from 0 to 3 along the wave with knots at 1 and 2, its V
+    // from 0 to 40 up it.
+    let wave = |h: &mut crate::scenario::Harness| {
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Wave"})).unwrap();
+        let made = h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [20, 10], [40, 0], [60, 10]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let curve = made["created"]["curves"][0].clone();
+        h.app.run("surface.extrude", json!({"sketch": "Wave", "curves": [curve], "distance": 40, "body_name": "Sheet"})).unwrap();
+    };
     type Make = Box<dyn Fn(&mut crate::scenario::Harness) -> u64>;
     let run = |command: &'static str, params: Value| -> Make {
         Box::new(move |h| h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap())
@@ -7521,6 +7530,23 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                 let rim = json!([[14, 0, z(14.0)], [0, 14, z(0.0)], [-14, 0, z(-14.0)], [0, -14, z(0.0)]]);
                 h.app.run("surface.patch", json!({"edges": rim, "body": "Saddle", "body_name": "Shell"})).unwrap();
                 run("surface.fair", json!({"body": "Shell", "faces": [[14, 0, z(14.0)]], "tolerance": 1.0, "iterations": 3}))(h)
+            }),
+        ),
+        (
+            "surface.insert_knot",
+            Box::new(move |h| {
+                wave(h);
+                run("surface.insert_knot", json!({"body": "Sheet", "face": [30, 5, 20], "direction": "v", "value": 12.5}))(h)
+            }),
+        ),
+        (
+            "surface.remove_knots",
+            Box::new(move |h| {
+                wave(h);
+                let knots = json!([{"direction": "u", "value": 2, "times": 2}, {"direction": "u", "value": 1}]);
+                run("surface.remove_knots", json!({"body": "Sheet", "face": [30, 5, 20], "knots": knots, "tolerance": "0.05 mm", "continuity": "g0"}))(
+                    h,
+                )
             }),
         ),
         (

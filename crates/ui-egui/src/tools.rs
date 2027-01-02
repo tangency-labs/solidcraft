@@ -123,6 +123,8 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes the placement and its new name as parameters",
         })
     },
+    crate::knot_tool_definitions::insert,
+    crate::knot_tool_definitions::remove,
 ];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];

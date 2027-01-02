@@ -1249,6 +1249,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "ui.pattern_distance_type" if command == "solid.pattern.path" => return None, // Spacing | Extent
         "Target" if command == "mesh.reduce" => return None, // segmented target modes
         "ui.fair_strength" | "ui.fair_iterations" => return None,
+        "ui.knot_times" | "ui.knot_which" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere" | "solid.cone") => return None, // Diameter | Radius
         "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
         "Operation" if command == "solid.mirror" => return None,
@@ -2864,6 +2865,73 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
+#[test]
+fn surface_insert_knot() {
+    // Times is in the closed Advanced section, until a saved knot has more than one.
+    check_form_with("surface.insert_knot", &["Direction", "Position"], &["ui.knot_times"], typed_position);
+    check_form_with("surface.insert_knot", &["Direction", "Position", "ui.knot_times"], &[], |d| {
+        typed_position(d);
+        if let Kind::Surface(crate::dialogs_surface::Surf::InsertKnot { times, show_advanced, .. }) = &mut d.kind {
+            (*times, *show_advanced) = (2, true);
+        }
+    });
+}
+
+/// The fixture's faces have no knots to read a click on, so Position is typed.
+fn typed_position(d: &mut Dialog) {
+    if let Kind::Surface(crate::dialogs_surface::Surf::InsertKnot { position, .. }) = &mut d.kind {
+        *position = "0.5".into();
+    }
+}
+#[test]
+fn surface_remove_knots() {
+    use crate::dialogs_surface::Surf;
+    // The fixture's faces have no knots, so the knots to take out are listed by hand.
+    check_form_with("surface.remove_knots", &["Tolerance", "Continuity", "ui.knot_which"], &["ui.knot_times"], |d| {
+        if let Kind::Surface(Surf::RemoveKnots { which, knots, .. }) = &mut d.kind {
+            *which = 1;
+            knots.push(crate::dialogs_knots::Chosen { direction: 0, value: 0.5, times: 1 });
+        }
+    });
+}
+
+/// Remove Knots shows a card for each knot listed, and Add Knot, only while Chosen knots is on; a
+/// card asks how many times only where its knot is there more than once.
+#[test]
+fn remove_knots_shows_its_cards_for_chosen_knots_only() {
+    use crate::dialogs_surface::Surf;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Wave"})).unwrap();
+    let made = h.app.run("sketch.spline.fit_point", json!({"points": [[0, 0], [20, 10], [40, 0], [60, 10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let curve = made["created"]["curves"][0].clone();
+    h.app.run("surface.extrude", json!({"sketch": "Wave", "curves": [curve], "distance": 40, "body_name": "Sheet"})).unwrap();
+    // Its knots at U 1 and 2 are there three times each; the one put in at 0.5 is there once.
+    h.app.run("surface.insert_knot", json!({"body": "Sheet", "face": [30, 5, 20], "direction": "u", "value": 0.5})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "surface.remove_knots").unwrap();
+    d.inputs[0].items = vec![face_sel(&h.app.session, Vec3::new(30.0, 5.0, 20.0)).unwrap()];
+    let row = |label: &str| scenario::rect_of(&format!("dialog:row:{label}")).is_some();
+    let add = || scenario::rect_of("dialog:action:add_knot").is_some();
+
+    draw_form(&mut h, &mut d, "surface.remove_knots");
+    assert!(row("ui.knot_which") && !row("ui.knot") && !row("ui.knot_times") && !add(), "every knot: no cards");
+    for (value, times, asked) in [(0.5, 1, false), (0.5, 2, true), (2.0, 1, true)] {
+        let Kind::Surface(Surf::RemoveKnots { which, knots, .. }) = &mut d.kind else { panic!("expected the Remove Knots dialog") };
+        *which = 1;
+        *knots = vec![crate::dialogs_knots::Chosen { direction: 0, value, times }];
+        let listed = knots.clone();
+        draw_form(&mut h, &mut d, "surface.remove_knots");
+        assert!(row("ui.knot") && add(), "chosen knots: a card and Add Knot");
+        assert_eq!(row("ui.knot_times"), asked, "U {value}, {times} times");
+        let Kind::Surface(Surf::RemoveKnots { which, knots, .. }) = &mut d.kind else { panic!("expected the Remove Knots dialog") };
+        assert_eq!(*knots, listed, "drawing a card changes nothing");
+        // Back to every knot: the cards go, the list is kept, and it is not sent.
+        *which = 0;
+        draw_form(&mut h, &mut d, "surface.remove_knots");
+        assert!(!row("ui.knot") && !add());
+        assert!(apply_commands(&h.app, &d).unwrap()[0].1.get("knots").is_none());
+    }
+}
 /// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
 #[test]
 fn surface_fillet() {

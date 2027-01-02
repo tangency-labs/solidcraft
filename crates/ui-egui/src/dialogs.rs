@@ -1450,10 +1450,16 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
+        let feature = reply.get("feature").and_then(Value::as_u64);
         app.command_completed(&id, Ok(reply))?;
+        // What a knot edit did to its face's control points, for a new feature and an edited one.
+        let knots = feature.and_then(|id| match &d.kind {
+            Kind::Surface(k) => crate::dialogs_knots::status(app, k, id),
+            _ => None,
+        });
         if let Some(error) = failed {
             app.set_localized_status(tr!("ui.kept_failed_feature", error = &crate::i18n::tr_diagnostic(&error)), true);
-        } else if let Some(why) = stop.or(offset).or(edited) {
+        } else if let Some(why) = stop.or(offset).or(edited).or(knots) {
             app.set_status(why, false);
         }
     }
@@ -7893,6 +7899,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
     }
+    // A knot edit says how its face's control points change, and a Remove Knots how far the face can
+    // have moved, before OK.
+    if let Some(note) = crate::dialogs_knots::within_note(app, d) {
+        render_region(ui, [Field::status("knot_within", &note)]);
+    }
+    if let Some(note) = crate::dialogs_knots::note(app, d) {
+        render_region(ui, [Field::status("knot_points", &note)]);
+    }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -10476,6 +10490,17 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
         (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
+        // Direction and Times come back; a position belonged to that face, so the next one is where
+        // its own face is clicked. Times that come back open the section they are in.
+        (Kind::Surface(crate::dialogs_surface::Surf::InsertKnot { position, times, show_advanced, .. }), _) => {
+            position.clear();
+            *show_advanced = *times != 1;
+        }
+        // The knots chosen belonged to that face too.
+        (Kind::Surface(crate::dialogs_surface::Surf::RemoveKnots { knots, hover, .. }), _) => {
+            knots.clear();
+            *hover = None;
+        }
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -15947,6 +15972,15 @@ pub(crate) fn named_refill(s: &Session, body: Option<&str>, name: &str, point: V
 /// A saved face pick names its body independently; never fall back to another body.
 pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: Vec3) -> Option<Sel> {
     named_refill_in(s, Some(body), name, point, false, true)
+}
+
+/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while the
+/// engine still reads that as this face alone, else at a point that picks it where it is now.
+pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let (index, point) = solidcraft_engine::doc::naming::sole_face_pick_on_body(&st, body, name, saved)?;
+    world_sel(s, &st, source, index, point, false)
 }
 
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),

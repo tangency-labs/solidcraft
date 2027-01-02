@@ -2094,6 +2094,16 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     {
         b.report = Some(serde_json::json!({ "may_need_core": cores }));
     }
+    // A knot edit, new or edited, says how its face's control points change.
+    if b.report.is_none()
+        && let Some((_, r)) = cmds.iter().zip(&p.replies).find(|((c, q), _)| {
+            let made = if c == "timeline.redefine" { q.get("command").and_then(Value::as_str) } else { Some(c.as_str()) };
+            made.is_some_and(|c| crate::dialogs_knots::COMMANDS.contains(&c))
+        })
+        && let Some(id) = r.get("feature").and_then(Value::as_u64)
+    {
+        b.report = result(id).and_then(|st| crate::dialogs_knots::report(st, id));
+    }
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
     b.members = crate::dialogs_frame::member_bodies(&p);
