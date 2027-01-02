@@ -2027,6 +2027,462 @@ fn a_sheet_that_shows_only_another_configuration_says_which_numbers_arent_its() 
     assert!(of_kind(&reply, "other_configuration").is_empty(), "the one shown is active: {reply}");
 }
 
+/// An export and a print of the sheet say of its title block and its parts list what the check does, in the
+/// check's order (#43638).
+#[test]
+fn an_export_and_a_print_list_the_numbers_of_another_configuration_as_the_check_does() {
+    let (mut s, _, list, sheet) = bolted("One bolt");
+    let reply = checked(&mut s, json!({}));
+    let found: Vec<Value> = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration").cloned().collect();
+    let mut both = vec![named("title_block", &sheet), named("table", &list)];
+    both.sort();
+    assert_eq!(of_kind(&reply, "other_configuration"), both, "{reply}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet}));
+    assert_eq!(export["other_configuration"], json!(found), "{export}");
+    let folder = folder("other-configuration");
+    let print = run(&mut s, "drawing.print", json!({"path": folder.join("Drawing.pdf").to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(print["other_configuration"], json!(found), "{print}");
+}
+
+/// [`other_configuration`] makes a copy of the design only for a sheet whose every view shows another
+/// configuration, one for each configuration, however many views show it, and none for a sheet with a view
+/// of the active configuration, as the design is or by its name (#43638). Only its own copies are counted
+/// here: no sheet is drawn or exported.
+#[test]
+fn a_sheet_of_the_active_configuration_makes_no_copy_of_the_design() {
+    let (mut s, view, _, sheet) = bolted("One bolt");
+    let read = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let mut sessions = ViewSessions::new(s);
+        let found = other_configuration(s, &mut sessions, &d, &[id(&sheet)]).len();
+        (found, sessions.copies())
+    };
+    assert_eq!(read(&s), (2, 1));
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "One bolt"});
+    let top = run(&mut s, "drawing.view.base", base)["view"].clone();
+    assert_eq!(read(&s), (2, 1), "two views of one configuration");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"configuration": "active"}}));
+    assert_eq!(read(&s), (0, 0), "one of them as the design is");
+    for view in [&view, &top] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Default"}}));
+    }
+    assert_eq!(read(&s), (0, 0), "both of the active configuration by its name");
+}
+
+/// The mass by hand, as a title block prints it, of a steel rod (7.85 g/cm³) 64 mm across and `length` long with
+/// an M64x6 thread cut along it: the thread takes, in each pitch P = 6, a ring as deep as 5H/8 (H = P√3/2),
+/// 7P/8 wide at the surface and P/4 at its root.
+fn rod_by_hand(length: f64) -> String {
+    let (pitch, pi) = (6.0, std::f64::consts::PI);
+    let (wide, narrow, deep) = (7.0 * pitch / 8.0, pitch / 4.0, 5.0 / 8.0 * pitch * 3f64.sqrt() / 2.0);
+    let middle = 32.0 - deep / 3.0 * (wide + 2.0 * narrow) / (wide + narrow);
+    let ring = (wide + narrow) / 2.0 * deep * 2.0 * pi * middle;
+    format!("{:.2} kg", (pi * 32.0 * 32.0 - ring / pitch) * length * 7.85e-6)
+}
+
+/// The rod of [`rod_by_hand`], and a drawing of it, open, with a parts list and two views of `Same`. `Default`,
+/// which is active, and `Same` have it 24 mm long, `Long` 36 mm and `Half` 12 mm; `Blank` suppresses its
+/// thread. The two views and the sheet.
+fn threaded_rod() -> (Session, [Value; 2], Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "l", "expression": "24 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": "l", "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "config.configure", json!({"params": ["l"], "features": ["Thread1"]}));
+    for (name, length) in [("Same", "24 mm"), ("Long", "36 mm"), ("Half", "12 mm")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"l": length}}));
+    }
+    run(&mut s, "config.row", json!({"name": "Blank", "values": {"suppress:Thread1": true}}));
+    drawn_twice(s, "Same")
+}
+
+/// A drawing of `s`, open, with `Default` active, a parts list and two views of `shows`. The two views and the sheet.
+fn drawn_twice(mut s: Session, shows: &str) -> (Session, [Value; 2], Value) {
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let views = [100.0, 200.0].map(|x| {
+        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": shows});
+        run(&mut s, "drawing.view.base", base)["view"].clone()
+    });
+    (s, views, sheet)
+}
+
+/// Each of `views` of configuration `shows`, with thread symbols as `symbols` says.
+fn show(s: &mut Session, views: &[Value; 2], shows: &str, symbols: [bool; 2]) {
+    for (view, symbols) in views.iter().zip(symbols) {
+        run(s, "drawing.view.edit", json!({"view": view, "set": {"configuration": shows, "thread_symbols": symbols}}));
+    }
+}
+
+/// What [`other_configuration`] tells of `sheet`'s title block and of its parts list, and how many copies of
+/// the design it makes.
+fn others_on(s: &Session, sheet: &Value) -> ([Option<String>; 2], usize) {
+    let d = s.drawing("test").unwrap().clone();
+    let mut sessions = ViewSessions::new(s);
+    let found = other_configuration(s, &mut sessions, &d, &[id(sheet)]);
+    let told = [CheckedKind::TitleBlock, CheckedKind::Table].map(|kind| {
+        let mut of: Vec<String> = found.iter().filter(|f| f.object.kind == kind).map(|f| f.why.clone()).collect();
+        assert!(of.len() < 2, "{of:?}");
+        of.pop()
+    });
+    (told, sessions.copies())
+}
+
+/// A sheet whose views draw their modelled threads as symbols is told of another configuration without a
+/// thread being cut for it (#43638): the design and the configuration are both read with the threads as
+/// symbols. `Same` has nothing to list, and `Long` is told to have a different mass, with no number, as
+/// that one is of uncut threads. Where a view has the threads cut, whichever of the two it is, its copy is the
+/// only one made, and the mass is the one a title block prints.
+#[test]
+fn a_view_with_thread_symbols_tells_of_another_configuration_without_cutting_a_thread() {
+    use solidcraft_doc::drawing_view::ViewConfiguration;
+    let (short, long) = (rod_by_hand(24.0), rod_by_hand(36.0));
+    assert_eq!((short.as_str(), long.as_str()), ("0.54 kg", "0.81 kg"), "0.61 kg and 0.91 kg with no thread cut");
+    let (mut s, views, sheet) = threaded_rod();
+    for symbols in [[true, true], [true, false], [false, true]] {
+        show(&mut s, &views, "Same", symbols);
+        let uncut = symbols == [true, true];
+        assert_eq!(others_on(&s, &sheet), ([None, None], if uncut { 2 } else { 1 }), "symbols {symbols:?}");
+    }
+    for symbols in [[true, true], [true, false], [false, true], [false, false]] {
+        show(&mut s, &views, "Long", symbols);
+        let uncut = symbols == [true, true];
+        let (told, copies) = others_on(&s, &sheet);
+        let [Some(block), Some(list)] = &told else { panic!("symbols {symbols:?}: {told:?}") };
+        let there = if uncut { "different".to_string() } else { format!("\"{long}\"") };
+        let why = format!(
+            "its mass is \"{short}\", from the active configuration `Default`, but every view on the sheet shows `Long`, where it is {there}:"
+        );
+        assert!(block.starts_with(&why), "symbols {symbols:?}: {block}");
+        assert!(list.starts_with("its mass in row 1 is ") && list.contains("where it is different") == uncut, "symbols {symbols:?}: {list}");
+        assert_eq!(copies, if uncut { 2 } else { 1 }, "symbols {symbols:?}");
+    }
+
+    // The two copies are the configuration's and the design's own, both with the symbols.
+    show(&mut s, &views, "Long", [true, true]);
+    {
+        let d = s.drawing("test").unwrap().clone();
+        let mut sessions = ViewSessions::new(&s);
+        other_configuration(&s, &mut sessions, &d, &[id(&sheet)]);
+        let mut view = d.resolve_view(id(&views[0])).unwrap();
+        for configuration in [view.configuration.value, ViewConfiguration::Active] {
+            view.configuration.value = configuration;
+            let choice = sessions.choice(&view);
+            assert!(sessions.made(&choice).is_some(), "{configuration:?}");
+        }
+    }
+
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Long"})));
+    let cells = run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["title_block_cells"].clone();
+    let mass = cells.as_array().unwrap().iter().find(|cell| cell["name"] == "mass").unwrap();
+    assert_eq!(mass["text"], long, "as the sheet prints once `Long` is active");
+}
+
+/// A configuration that suppresses every modelled thread has nothing uncut with the symbols: its mass is the
+/// one it prints, so it is given, from one copy (#43638). That mass is also the design's own with no
+/// thread cut, which is no reason to say nothing.
+#[test]
+fn another_configuration_with_no_thread_has_its_mass_given_with_thread_symbols() {
+    let (mut s, views, sheet) = threaded_rod();
+    show(&mut s, &views, "Blank", [true, true]);
+    let blank = format!("{:.2} kg", std::f64::consts::PI * 32.0 * 32.0 * 24.0 * 7.85e-6);
+    let (told, copies) = others_on(&s, &sheet);
+    let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+    assert!(block.contains(&format!("every view on the sheet shows `Blank`, where it is \"{blank}\":")), "{block}");
+    assert!(list.starts_with("its mass in row 1 is ") && !list.contains("different"), "{list}");
+    assert_eq!((blank.as_str(), copies), ("0.61 kg", 1));
+}
+
+/// A thread the active configuration suppresses and the one shown has (#46919): the title block's mass is told of
+/// with the one of `Same`, its thread cut, as with the symbols the two would weigh the same.
+#[test]
+fn a_thread_only_another_configuration_has_is_told_of_with_thread_symbols() {
+    let (mut s, views, sheet) = threaded_rod();
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Blank"})));
+    show(&mut s, &views, "Same", [true, true]);
+    let (told, copies) = others_on(&s, &sheet);
+    let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+    let why = "its mass is \"0.61 kg\", from the active configuration `Blank`, but every view on the sheet shows `Same`, where it is";
+    assert!(block.starts_with(&format!("{why} \"{}\":", rod_by_hand(24.0))), "{block}");
+    assert!(list.starts_with("its mass in row 1 is ") && !list.contains("different"), "{list}");
+    assert_eq!(copies, 1);
+}
+
+/// Two rods of [`rod_by_hand`], 24 mm long, with the threads T and U, and the drawing of [`drawn_twice`] of `One`,
+/// which suppresses T. In `Short` U is 12 mm long, in `Fade` it fades out over 18 mm instead of 1 mm, and in `Moved` its
+/// rod is further away.
+fn two_threaded_rods() -> (Session, [Value; 2], Value) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "24 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "100 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "1 mm"}));
+    for (name, base, x, length, fade) in [("T", json!(0), 0, "24 mm", "1 mm"), ("U", json!("x"), 100, "t", "r")] {
+        let rod = json!({"radius": 32, "height": 24, "base": [base, 0, 0], "operation": "new", "body_name": format!("Rod {name}")});
+        run(&mut s, "solid.cylinder", rod);
+        let (face, from) = ([x + 32, 0, 12], [x + 32, 0, 24]);
+        let thread = json!({"name": name, "face": face, "designation": "M64x6", "modeled": true, "length": length, "from": from, "ease_out": fade});
+        run(&mut s, "solid.thread", thread);
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Rod T", "Rod U"], "material": "Steel"}));
+    run(&mut s, "config.configure", json!({"params": ["t", "x", "r"], "features": ["T"]}));
+    run(&mut s, "config.row", json!({"name": "One", "values": {"suppress:T": true}}));
+    for (name, param, value) in [("Short", "t", "12 mm"), ("Fade", "r", "18 mm"), ("Moved", "x", "150 mm")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {param: value}}));
+    }
+    drawn_twice(s, "One")
+}
+
+/// A configuration that suppresses one of two threads is told of also where its views have thread symbols (#43638),
+/// though with no thread cut it weighs what the design does.
+#[test]
+fn another_configuration_with_one_of_two_threads_is_told_of_with_thread_symbols() {
+    let (mut s, views, sheet) = two_threaded_rods();
+    show(&mut s, &views, "One", [true, true]);
+    let (told, _) = others_on(&s, &sheet);
+    let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+    assert!(block.starts_with("its mass is \"1.08 kg\", from the active configuration `Default`, "), "{block}");
+    assert!(list.starts_with("its mass in row 1 is \"1.08"), "{list}");
+}
+
+/// A configuration with other threads that weighs what the design does with none cut, as one of them is suppressed,
+/// shorter or fades out over more of its length, is read with them cut (#43638): what is told is what is told
+/// beside a view with them cut. One whose threads are only in another place isn't, and has nothing to list.
+#[test]
+fn another_configuration_with_other_threads_has_its_mass_given_with_thread_symbols() {
+    let (mut s, views, sheet) = two_threaded_rods();
+    for (shows, mass) in [("One", "1.15 kg"), ("Short", "1.11 kg"), ("Fade", "1.11 kg")] {
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, copies) = others_on(&s, &sheet);
+        let why = format!("every view on the sheet shows `{shows}`, where it is \"{mass}\":");
+        assert!(cut.iter().all(Option::is_some) && cut[0].as_ref().is_some_and(|block| block.contains(&why)), "{cut:?}");
+        assert_eq!(copies, 1, "{shows}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet), (cut, 3), "{shows}: with the symbols, and then with its threads cut");
+    }
+    show(&mut s, &views, "Moved", [true, true]);
+    assert_eq!(others_on(&s, &sheet), ([None, None], 2), "no thread is cut for it");
+}
+
+/// A configuration that places other parts than the active one is read with its threads cut where the two weigh the
+/// same uncut (#43638): a part left out keeps its thread. Threaded is the rod of [`rod_by_hand`], and Plain
+/// one with no thread. `Cut` places a Threaded, `Blank` a Plain, `Mixed` one of each and `Pair` two Threaded.
+#[test]
+fn another_configuration_with_a_plain_part_for_a_threaded_one_is_told_of_with_thread_symbols() {
+    let mut s = Session::default();
+    let [threaded, plain] = [("Threaded", 0), ("Plain", 100)].map(|(name, x)| {
+        let placed = run(&mut s, "component.create", json!({"name": name}))["occurrence"].clone();
+        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+        run(&mut s, "material.assign", json!({"bodies": [name], "material": "Steel"}));
+        if name == "Threaded" {
+            run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        placed
+    });
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Threaded", "translate": [200, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "config.configure", json!({"occurrences": [threaded, plain, second]}));
+    let [threaded, plain, second] = [threaded, plain, second].map(|occurrence| format!("suppress_occurrence:{occurrence}"));
+    for (name, values) in [
+        ("Cut", json!({&plain: true, &second: true})),
+        ("Blank", json!({&threaded: true, &second: true})),
+        ("Mixed", json!({&second: true})),
+        ("Pair", json!({&plain: true})),
+    ] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    let (mut s, views, sheet) = drawn_twice(s, "Cut");
+    for (active, shows, now, there) in
+        [("Cut", "Blank", "0.54 kg", "0.61 kg"), ("Blank", "Cut", "0.61 kg", "0.54 kg"), ("Mixed", "Pair", "1.15 kg", "1.08 kg")]
+    {
+        with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": active})));
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, _) = others_on(&s, &sheet);
+        let [Some(block), Some(_)] = &cut else { panic!("{active}, {shows}: {cut:?}") };
+        assert!(block.starts_with(&format!("its mass is \"{now}\"")) && block.contains(&format!("where it is \"{there}\":")), "{block}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet).0, cut, "{active}, {shows}: with the symbols");
+    }
+}
+
+/// A configuration with another thread of the same size on the same length of its rod is read with it cut (#43638): as
+/// symbols they are listed alike. `Default` has T, which stops square, `Listed` the cosmetic C and `Runout` S, which
+/// fades out. U is on a second rod.
+#[test]
+fn another_configuration_with_another_thread_of_the_same_size_has_its_mass_given_with_thread_symbols() {
+    let mut s = Session::default();
+    for (name, x) in [("Rod", 0), ("Rod U", 100)] {
+        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "base": [x, 0, 0], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "material.assign", json!({"bodies": ["Rod", "Rod U"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"name": "U", "face": [132, 0, 12], "designation": "M64x6", "modeled": true}));
+    for (name, modeled) in [("S", true), ("C", false), ("T", true)] {
+        let mut thread =
+            json!({"name": name, "face": [32, 0, 12], "designation": "M64x6", "modeled": modeled, "length": "18 mm", "from": [32, 0, 24]});
+        if name == "S" {
+            thread["ease_out"] = json!("standard");
+        }
+        run(&mut s, "solid.thread", thread);
+        if name != "T" {
+            run(&mut s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+        }
+    }
+    run(&mut s, "config.configure", json!({"features": ["T", "C", "S"]}));
+    for (name, other) in [("Listed", "suppress:C"), ("Runout", "suppress:S")] {
+        run(&mut s, "config.row", json!({"name": name, "values": {"suppress:T": true, other: false}}));
+    }
+    let (mut s, views, sheet) = drawn_twice(s, "Listed");
+    for (shows, mass) in [("Listed", "1.15 kg"), ("Runout", "1.08 kg")] {
+        show(&mut s, &views, shows, [false, false]);
+        let (cut, _) = others_on(&s, &sheet);
+        let [Some(block), Some(_)] = &cut else { panic!("{shows}: {cut:?}") };
+        assert!(block.starts_with("its mass is \"1.10 kg\"") && block.contains(&format!("where it is \"{mass}\":")), "{block}");
+        show(&mut s, &views, shows, [true, true]);
+        assert_eq!(others_on(&s, &sheet), (cut, 3), "{shows}: with the symbols, and then with its threads cut");
+    }
+}
+
+/// A parts list that picks its rows by their mass is told of a quantity that is different in another configuration
+/// shown only with thread symbols (#43638): of two threaded bolts `One` has one, and the filter lets the bolt
+/// through with its thread cut and without.
+#[test]
+fn a_quantity_in_a_list_filtered_by_mass_is_told_of_another_configuration_with_thread_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "body_name": "Rod"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Bolt", "translate": [100, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "config.configure", json!({"occurrences": [second]}));
+    let suppressed = format!("suppress_occurrence:{second}");
+    run(&mut s, "config.row", json!({"name": "One", "values": {&suppressed: true}}));
+    let (mut s, views, sheet) = drawn_twice(s, "One");
+    show(&mut s, &views, "One", [true, true]);
+    filter_by_mass(&mut s, "0.");
+    let ([_, list], _) = others_on(&s, &sheet);
+    let list = list.unwrap();
+    assert!(list.starts_with("its quantity in row 1 is \"2\", ") && list.contains("where it is \"1\""), "{list}");
+}
+
+/// The rows of the drawing's parts list, only those whose mass has `mass` in its text.
+fn filter_by_mass(s: &mut Session, mass: &str) {
+    let list = ids::encode(s.drawing("test").unwrap().tables.iter().next().unwrap().id);
+    let filter = json!({"text": [{"column": "mass", "contains": mass}]});
+    run(s, "drawing.table.edit", json!({"table": list, "set": {"filter": filter}}));
+}
+
+/// A parts list that picks its rows by their mass would have others with the threads uncut, so beside a
+/// configuration shown only with thread symbols it isn't told to lack a row, or to have one that configuration
+/// hasn't (#43638): `Same` has the same row, whether the filter is for the mass with the threads cut or for the
+/// one without. A mass is told to be different as in any list. Beside a view with them cut the rows are compared.
+#[test]
+fn a_list_filtered_by_mass_lacks_no_row_of_another_configuration_with_thread_symbols() {
+    let (mut s, views, sheet) = threaded_rod();
+    show(&mut s, &views, "Same", [true, true]);
+    for mass in ["0.54", "0.61"] {
+        filter_by_mass(&mut s, mass);
+        assert_eq!(others_on(&s, &sheet).0, [None, None], "the rows of {mass} kg");
+    }
+    filter_by_mass(&mut s, "0.54");
+    for (symbols, copies) in [([true, true], 3), ([true, false], 1)] {
+        show(&mut s, &views, "Long", symbols);
+        let (told, made) = others_on(&s, &sheet);
+        let [Some(block), Some(list)] = &told else { panic!("{told:?}") };
+        assert!(block.contains(&format!("where it is \"{}\":", rod_by_hand(36.0))), "{block}");
+        assert!(list.contains("where the list has no such row"), "{list}");
+        assert_eq!(made, copies, "{symbols:?}");
+    }
+}
+
+/// A parts list that picks its rows by their mass is told of a part that only another configuration has, shown with
+/// thread symbols (#43638): beside a threaded Bolt of 0.54 kg, or 0.61 kg uncut, `More` has a Plate of 0.30 kg, which
+/// `Less` leaves out. In `Thick` the Plate has 0.61 kg, and a list of the rows with 0.3 in their mass has none, also one
+/// that doesn't print the masses. The sheet has no other mass.
+#[test]
+fn a_list_filtered_by_mass_lacks_a_part_of_another_configuration_with_thread_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut s, "component.create", json!({"name": "Bolt"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 24, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"radius": 32, "height": "h", "base": [100, 0, 0], "operation": "new", "body_name": "Disc"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Rod", "Disc"], "material": "Steel"}));
+    run(&mut s, "config.configure", json!({"params": ["h"], "occurrences": [plate]}));
+    let plate = format!("suppress_occurrence:{plate}");
+    for (name, values) in [("Less", json!({&plate: true})), ("More", json!({&plate: false})), ("Thick", json!({"h": "24 mm"}))] {
+        run(&mut s, "config.row", json!({"name": name, "values": values}));
+    }
+    run(&mut s, "config.activate", json!({"row": "Less"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = run(&mut s, "drawing.sheet.add", json!({"name": "List"}))["sheet"].clone();
+    let list = run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}))["table"].clone();
+    let views = [100.0, 200.0].map(|x| {
+        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "More"});
+        run(&mut s, "drawing.view.base", base)["view"].clone()
+    });
+    for mass in ["0.3", "0."] {
+        filter_by_mass(&mut s, mass);
+        for symbols in [[false, false], [true, true]] {
+            show(&mut s, &views, "More", symbols);
+            let (told, _) = others_on(&s, &sheet);
+            let [None, Some(why)] = &told else { panic!("the rows of {mass} kg, {symbols:?}: {told:?}") };
+            assert!(why.starts_with("it has no row for `Plate`, which is in the views"), "{why}");
+        }
+    }
+    with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "More"})));
+    filter_by_mass(&mut s, "0.3");
+    let mut columns = json!(s.drawing("test").unwrap().tables.iter().next().unwrap().table.columns);
+    let mass = columns.as_array_mut().unwrap().iter_mut().find(|column| column["name"] == "mass").unwrap();
+    mass["printed"] = json!(false);
+    run(&mut s, "drawing.table.edit", json!({"table": list, "set": {"columns": columns}}));
+    for symbols in [[false, false], [true, true]] {
+        show(&mut s, &views, "Thick", symbols);
+        let (told, _) = others_on(&s, &sheet);
+        let [None, Some(why)] = &told else { panic!("the masses not printed, {symbols:?}: {told:?}") };
+        assert!(why.starts_with("its quantity in row ") && why.contains("where the list has no such row"), "{why}");
+    }
+}
+
+/// Two configurations shown, one of them only with thread symbols: each has what can be said of it (#43638).
+#[test]
+fn a_mass_of_cut_threads_is_given_beside_another_configuration_with_symbols() {
+    let (mut s, [symbols, cut], sheet) = threaded_rod();
+    run(&mut s, "drawing.view.edit", json!({"view": symbols, "set": {"configuration": "Long", "thread_symbols": true}}));
+    run(&mut s, "drawing.view.edit", json!({"view": cut, "set": {"configuration": "Half"}}));
+    let why = other_why(&checked(&mut s, json!({})), &sheet);
+    let half = rod_by_hand(12.0);
+    assert!(why.contains("different in `Long`") && why.contains(&format!("\"{half}\" in `Half`")), "{why}");
+}
+
+/// What a view does to where the parts are is left out of what its configuration prints (#43638): with
+/// its exploded view deleted it is a placeholder, and the sheet is still told of, from one copy, also
+/// beside a second view of that configuration, exploded or not.
+#[test]
+fn a_sheet_of_another_configuration_is_told_of_when_its_exploded_view_is_gone() {
+    let (mut s, view, _, sheet) = bolted("One bolt");
+    let assembled = others_on(&s, &sheet);
+    assert!(matches!(assembled, ([Some(_), Some(_)], 1)), "{assembled:?}");
+    let [apart, gone] = ["Apart", "Gone"].map(|name| {
+        let moves = json!([{"occurrence": "Base", "translate": [0, 0, -30]}]);
+        with_the_model(&mut s, |s| run(s, "explode.create", json!({"name": name, "moves": moves})))["view"].clone()
+    });
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": gone}}));
+    assert_eq!(others_on(&s, &sheet), assembled, "exploded");
+    with_the_model(&mut s, |s| run(s, "explode.delete", json!({"view": gone})));
+    assert_eq!(others_on(&s, &sheet), assembled, "its exploded view deleted");
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "One bolt"});
+    let top = run(&mut s, "drawing.view.base", base)["view"].clone();
+    assert_eq!(others_on(&s, &sheet), assembled, "beside a view with its parts in place");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"exploded": apart}}));
+    assert_eq!(others_on(&s, &sheet), assembled, "beside an exploded one");
+}
+
 /// A configuration with the same numbers has nothing to list. Views of two others are listed with both
 /// names, where the number is neither's; and a list that lacks the part the views show says so (#43638).
 #[test]

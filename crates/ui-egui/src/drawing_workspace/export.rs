@@ -133,14 +133,44 @@ pub(crate) fn outside_count(outside: &Value) -> usize {
     distinct(outside.as_array().into_iter().flatten().map(|finding| finding["object"].to_string()))
 }
 
+/// Whether `reply`, a `drawing.export` or `drawing.print` reply, lists a title block or parts list
+/// with the mass, material or quantity of a configuration its sheet doesn't show
+/// (`other_configuration`). Not for a reply without the list, as another export's.
+pub(crate) fn shows_other_configuration(reply: &Value) -> bool {
+    reply["other_configuration"].as_array().is_some_and(|found| !found.is_empty())
+}
+
+/// `text` of `status`: a sentence after what `status` says. A status can end in the reason of a refused
+/// command or of the system, which often has no full stop. It gets the one `text` ends with, so that of
+/// its language. Blanks and line ends after the reason are dropped.
+pub(crate) fn said_after(status: &str, text: impl Fn(&str) -> String) -> String {
+    const ENDS: [char; 8] = ['.', '!', '?', '…', '。', '！', '？', '؟'];
+    let status = status.trim_end();
+    let said = text(status);
+    match said.chars().next_back() {
+        Some(stop) if ENDS.contains(&stop) && !status.ends_with(ENDS) => text(&format!("{status}{stop}")),
+        _ => said,
+    }
+}
+
+/// `status` and after it ([`said_after`]), when `other`, that a title block or parts list isn't of the
+/// configuration its sheet shows.
+pub(crate) fn with_other_configuration(status: String, other: bool) -> String {
+    if other { said_after(&status, |status| tr!("drawing_export.status_other_configuration", status = status)) } else { status }
+}
+
 /// The status once an export is written to `path`, with `reply` what the command answered: where it
-/// is, and how many objects lie outside the sheet when any do. The file is written either way.
+/// is, how many objects lie outside the sheet when any do, and whether a title block or parts list
+/// isn't of the configuration its sheet shows. The file is written either way.
 pub(crate) fn saved_status(path: &str, reply: &Value) -> String {
-    match outside_count(&reply["outside_sheet"]) {
-        0 => tr!("ui.saved_to", path = path),
+    let other = shows_other_configuration(reply);
+    let status = match outside_count(&reply["outside_sheet"]) {
+        0 if other => return tr!("ui.drawing_export.saved_other_configuration", path = path),
+        0 => return tr!("ui.saved_to", path = path),
         1 => tr!("ui.drawing_export.saved_outside_one", path = path),
         count => tr!("ui.drawing_export.saved_outside_other", path = path, count = &count.to_string()),
-    }
+    };
+    with_other_configuration(status, other)
 }
 
 /// Ask where to write it, then write it in the background.
@@ -373,9 +403,41 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// Commands that make the block of #43638: of aluminium, 40 mm high in `Thick`, which is active, and
+    /// 8 mm in `Thin`.
+    pub(crate) fn thick_and_thin() -> Vec<(&'static str, Value)> {
+        vec![
+            ("parameters.add", json!({"name": "h", "expression": "40 mm"})),
+            ("solid.box", json!({"length": 120, "width": 80, "height": "h", "body_name": "Block"})),
+            ("material.assign", json!({"bodies": ["Block"], "material": "Aluminum"})),
+            ("config.column", json!({"param": "h"})),
+            ("config.row", json!({"name": "Thick", "values": {"h": "40 mm"}})),
+            ("config.row", json!({"name": "Thin", "values": {"h": "8 mm"}})),
+            ("config.activate", json!({"row": "Thick"})),
+        ]
+    }
+
+    /// [`thick_and_thin`] in the window, with a drawing open whose one view shows `Thin`: its title
+    /// block's mass is that of `Thick`, and `drawing.check` lists it.
+    pub(crate) fn a_sheet_of_thin(h: &mut Harness) {
+        h.app.home.open = false;
+        for (command, params) in thick_and_thin() {
+            h.app.run(command, params).unwrap();
+        }
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        let sheet = ids::encode(h.app.session.drawing("test").unwrap().sheets[0].id);
+        h.app.run("drawing.view.base", json!({"view": "front", "sheet": sheet, "scale": "1:2", "configuration": "Thin"})).unwrap();
+        let checked = h.app.run("drawing.check", json!({})).unwrap();
+        let other = checked["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "other_configuration");
+        assert_eq!(other.count(), 1, "{checked}");
+    }
 
     /// Puts a table of each of `kinds` off the paper of the sheet shown: how many objects
     /// `drawing.check` then lists as outside their sheet, each once.
@@ -563,6 +625,48 @@ pub(super) mod tests {
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert_eq!(said, solidcraft_ui_text::format(key, &[("path", &path), ("count", &count.to_string())]));
         assert!(said.contains(&path) && said.contains(&count.to_string()), "{said}");
+    }
+
+    /// The title block of a sheet that shows only `Thin` has the mass of `Thick`, the active
+    /// configuration: the file is still written, and the status line says so (#43638).
+    #[test]
+    fn an_export_says_when_the_title_block_is_of_another_configuration() {
+        let mut h = Harness::new();
+        a_sheet_of_thin(&mut h);
+        h.app.ui.tab = "DRAWING REVIEW".into();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"button:drawing.export"}})).unwrap();
+        h.frames(4);
+        let path = h.dir.join("thin.pdf").to_string_lossy().into_owned();
+        let chosen = path.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.step(&json!({"click":{"handle":"drawing:export:go"}})).unwrap();
+        wait_for_export(&mut h);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"), "the file is still written");
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(said, solidcraft_ui_text::format("ui.drawing_export.saved_other_configuration", &[("path", &path)]));
+    }
+
+    /// What lies outside the sheet is said first, then that a title block or parts list is of another
+    /// configuration; a reply that lists neither has the status as it was.
+    #[test]
+    fn a_status_says_what_lies_outside_and_what_is_of_another_configuration() {
+        let outside = |id: &str| json!({"kind": "outside_sheet", "sheet": "s", "object": {"kind": "view", "id": id}, "why": "off the paper"});
+        let other =
+            json!({"kind": "other_configuration", "sheet": "s", "object": {"kind": "title_block", "id": "s"}, "cell": "mass", "why": "its mass"});
+        let text = |key: &str, args: &[(&str, &str)]| solidcraft_ui_text::format(key, args);
+        let path = ("path", "sheet.pdf");
+        let only = json!({"path": "sheet.pdf", "other_configuration": [other]});
+        assert_eq!(saved_status("sheet.pdf", &only), text("ui.drawing_export.saved_other_configuration", &[path]));
+        let one = json!({"path": "sheet.pdf", "outside_sheet": [outside("a")], "other_configuration": [other]});
+        let status = text("ui.drawing_export.saved_outside_one", &[path]);
+        assert_eq!(saved_status("sheet.pdf", &one), text("drawing_export.status_other_configuration", &[("status", &status)]));
+        let two = json!({"path": "sheet.pdf", "outside_sheet": [outside("a"), outside("b")], "other_configuration": [other]});
+        let status = text("ui.drawing_export.saved_outside_other", &[path, ("count", "2")]);
+        assert_eq!(saved_status("sheet.pdf", &two), text("drawing_export.status_other_configuration", &[("status", &status)]));
+        for neither in [json!({"path": "sheet.pdf"}), json!({"path": "sheet.pdf", "other_configuration": []})] {
+            assert_eq!(saved_status("sheet.pdf", &neither), text("ui.saved_to", &[path]));
+        }
     }
 
     /// An object listed twice is counted once, and a reply without the list counts none.

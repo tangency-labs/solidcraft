@@ -1,0 +1,42 @@
+{
+  "en": {
+    "drawing_export.status_other_configuration": "{status} A title block or parts list has a mass, material or quantity that isn't from the configuration its sheet shows. Run drawing.check for the list.",
+    "ui.drawing_export.saved_other_configuration": "Saved {path}. A title block or parts list has a mass, material or quantity that isn't from the configuration its sheet shows. Run drawing.check for the list.",
+    "ui.drawing_print.opened_other_configuration": "Opened in your PDF viewer. Print at 100% (Actual size). A title block or parts list has a mass, material or quantity that isn't from the configuration its sheet shows. Run drawing.check for the list."
+  },
+  "ar": {
+    "drawing_export.status_other_configuration": "{status} تحتوي خانة عنوان أو قائمة أجزاء على كتلة أو مادة أو كمية لا تخص التكوين المعروض في ورقتها. شغّل drawing.check للحصول على القائمة.",
+    "ui.drawing_export.saved_other_configuration": "تم الحفظ في {path}. تحتوي خانة عنوان أو قائمة أجزاء على كتلة أو مادة أو كمية لا تخص التكوين المعروض في ورقتها. شغّل drawing.check للحصول على القائمة.",
+    "ui.drawing_print.opened_other_configuration": "فُتح في عارض PDF لديك. اطبع بنسبة 100% (الحجم الفعلي). تحتوي خانة عنوان أو قائمة أجزاء على كتلة أو مادة أو كمية لا تخص التكوين المعروض في ورقتها. شغّل drawing.check للحصول على القائمة."
+  },
+  "he": {
+    "drawing_export.status_other_configuration": "{status} בטבלת כותרת או ברשימת חלקים יש מסה, חומר או כמות שאינם של התצורה המוצגת בגיליון. יש להריץ drawing.check לקבלת הרשימה.",
+    "ui.drawing_export.saved_other_configuration": "נשמר: {path}. בטבלת כותרת או ברשימת חלקים יש מסה, חומר או כמות שאינם של התצורה המוצגת בגיליון. יש להריץ drawing.check לקבלת הרשימה.",
+    "ui.drawing_print.opened_other_configuration": "נפתח במציג ה-PDF שלך. הדפיסו ב-100% (גודל אמיתי). בטבלת כותרת או ברשימת חלקים יש מסה, חומר או כמות שאינם של התצורה המוצגת בגיליון. יש להריץ drawing.check לקבלת הרשימה."
+  },
+  "ja": {
+    "drawing_export.status_other_configuration": "{status} 表題欄または部品表の質量、材質、数量に、シートが表示している構成のものではない値があります。一覧は drawing.check で確認できます。",
+    "ui.drawing_export.saved_other_configuration": "保存しました: {path}。表題欄または部品表の質量、材質、数量に、シートが表示している構成のものではない値があります。一覧は drawing.check で確認できます。",
+    "ui.drawing_print.opened_other_configuration": "PDFビューアで開きました。100%（実際のサイズ）で印刷してください。表題欄または部品表の質量、材質、数量に、シートが表示している構成のものではない値があります。一覧は drawing.check で確認できます。"
+  },
+  "vi": {
+    "drawing_export.status_other_configuration": "{status} Khung tên hoặc danh sách chi tiết có khối lượng, vật liệu hoặc số lượng không thuộc cấu hình mà tờ bản vẽ hiển thị. Chạy drawing.check để xem danh sách.",
+    "ui.drawing_export.saved_other_configuration": "Đã lưu {path}. Khung tên hoặc danh sách chi tiết có khối lượng, vật liệu hoặc số lượng không thuộc cấu hình mà tờ bản vẽ hiển thị. Chạy drawing.check để xem danh sách.",
+    "ui.drawing_print.opened_other_configuration": "Đã mở trong trình xem PDF. Hãy in ở 100% (Kích thước thật). Khung tên hoặc danh sách chi tiết có khối lượng, vật liệu hoặc số lượng không thuộc cấu hình mà tờ bản vẽ hiển thị. Chạy drawing.check để xem danh sách."
+  },
+  "zh": {
+    "drawing_export.status_other_configuration": "{status} 标题栏或零件明细表中有质量、材料或数量不属于该图纸页所示的配置。运行 drawing.check 查看列表。",
+    "ui.drawing_export.saved_other_configuration": "已保存：{path}。标题栏或零件明细表中有质量、材料或数量不属于该图纸页所示的配置。运行 drawing.check 查看列表。",
+    "ui.drawing_print.opened_other_configuration": "已在 PDF 查看器中打开。请以 100%（实际大小）打印。标题栏或零件明细表中有质量、材料或数量不属于该图纸页所示的配置。运行 drawing.check 查看列表。"
+  },
+  "de": {
+    "drawing_export.status_other_configuration": "{status} Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
+    "ui.drawing_export.saved_other_configuration": "Gespeichert: {path}. Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
+    "ui.drawing_print.opened_other_configuration": "In Ihrem PDF-Betrachter geöffnet. Mit 100 % (Originalgröße) drucken. Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus."
+  },
+  "ko": {
+    "drawing_export.status_other_configuration": "{status} 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
+    "ui.drawing_export.saved_other_configuration": "저장됨: {path}. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
+    "ui.drawing_print.opened_other_configuration": "PDF 뷰어에서 열었습니다. 100%(실제 크기)로 인쇄하세요. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요."
+  }
+}

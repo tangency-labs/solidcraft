@@ -79,7 +79,7 @@ pub(crate) fn start(app: &mut SolveApp) {
         (Ok(printed), Some(open)) => match open(&name, "application/pdf", &printed.bytes) {
             Ok(()) => {
                 let objects = printed.outside_sheet.iter().map(|finding| (finding.object.kind, &finding.object.id));
-                app.set_status(opened_status(super::export::distinct(objects)), false);
+                app.set_status(opened_status(super::export::distinct(objects), !printed.other_configuration.is_empty()), false);
             }
             Err(e) => app.set_status(format!("{}: {e}", tr!("ui.drawing_print.failed")), true),
         },
@@ -88,26 +88,32 @@ pub(crate) fn start(app: &mut SolveApp) {
     }
 }
 
-/// The status once the PDF is open in a viewer: to print it at actual size, and how many objects
-/// lie outside the sheet (`outside`) when any do.
-fn opened_status(outside: usize) -> String {
-    match outside {
-        0 => tr!("ui.drawing_print.opened").into(),
+/// The status once the PDF is open in a viewer: to print it at actual size, how many objects lie
+/// outside the sheet (`outside`) when any do, and when `other`, that a title block or parts list
+/// isn't of the configuration its sheet shows.
+fn opened_status(outside: usize, other: bool) -> String {
+    let status = match outside {
+        0 if other => return tr!("ui.drawing_print.opened_other_configuration").into(),
+        0 => return tr!("ui.drawing_print.opened").into(),
         1 => tr!("ui.drawing_print.opened_outside_one").into(),
         count => tr!("ui.drawing_print.opened_outside_other", count = &count.to_string()),
-    }
+    };
+    super::export::with_other_configuration(status, other)
 }
 
 /// The PDF at `path` is written, with `reply` what `drawing.print` answered: opens it in the default
-/// viewer, and says what to do next and what lies outside the sheet, or why it couldn't be opened
-/// and where the file is.
+/// viewer, and says what to do next, what lies outside the sheet and whether it prints another
+/// configuration's values, or why it couldn't be opened and where the file is.
 pub(crate) fn written(app: &mut SolveApp, path: &str, reply: &serde_json::Value) {
     let opened = match &app.services.open_path {
         Some(open) => open(path),
         None => Err(tr!("ui.drawing_print.unavailable").into()),
     };
     match opened {
-        Ok(()) => app.set_status(opened_status(super::export::outside_count(&reply["outside_sheet"])), false),
+        Ok(()) => {
+            let outside = super::export::outside_count(&reply["outside_sheet"]);
+            app.set_status(opened_status(outside, super::export::shows_other_configuration(reply)), false);
+        }
         Err(e) => app.set_localized_status(tr!("ui.drawing_print.not_opened", path = path, reason = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
@@ -208,6 +214,43 @@ mod tests {
                 let _ = std::fs::remove_file(&paths[0]);
                 let _ = std::fs::remove_dir(std::path::Path::new(&paths[0]).parent().unwrap());
             }
+        }
+    }
+
+    /// A title block with the mass of another configuration than its sheet shows: the PDF still opens,
+    /// and the status says so after the note about printing at actual size, on the desktop and in a
+    /// browser (#43638).
+    #[test]
+    fn print_says_when_the_title_block_is_of_another_configuration() {
+        for desktop in [true, false] {
+            let mut h = Harness::new();
+            super::super::export::tests::a_sheet_of_thin(&mut h);
+            let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = opened.clone();
+            if desktop {
+                h.app.services.open_path = Some(Box::new(move |path| {
+                    seen.lock().unwrap().push(path.to_string());
+                    Ok(())
+                }));
+            } else {
+                h.app.services.open_path = None;
+                h.app.services.open_bytes = Some(Box::new(move |name, _, bytes| {
+                    assert!(bytes.starts_with(b"%PDF-"));
+                    seen.lock().unwrap().push(name.to_string());
+                    Ok(())
+                }));
+            }
+            start(&mut h.app);
+            wait(&mut h);
+            let paths = opened.lock().unwrap().clone();
+            assert_eq!(paths.len(), 1, "desktop {desktop}: the PDF still opens: {paths:?}");
+            if desktop {
+                let _ = std::fs::remove_file(&paths[0]);
+                let _ = std::fs::remove_dir(std::path::Path::new(&paths[0]).parent().unwrap());
+            }
+            let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(said.starts_with(tr!("ui.drawing_print.opened")), "desktop {desktop}: {said}");
+            assert_eq!(said, solidcraft_ui_text::format("ui.drawing_print.opened_other_configuration", &[]), "desktop {desktop}");
         }
     }
 
