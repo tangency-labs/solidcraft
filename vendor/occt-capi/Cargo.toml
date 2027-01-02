@@ -8,5 +8,9 @@ publish = false
 links = "occt_capi"
 build = "build.rs"
 
+# A workspace of its own. Without it, cargo looks for one in the folders above, and in a
+# git worktree inside another checkout (.claude/worktrees/) it finds that checkout's and fails.
+[workspace]
+
 [lib]
 path = "src/lib.rs"
