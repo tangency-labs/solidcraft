@@ -3824,20 +3824,19 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
 
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
-/// an iso curve), is refused: its sweep would not be the curve's.
-fn split_wires(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
-    let picked: Vec<&solidcraft_sketch::Wire> = if ids.is_empty() {
-        ss.sketch.wires.iter().collect()
-    } else {
-        ids.iter()
-            .map(|id| {
-                ss.sketch
-                    .wire_index(id)
-                    .and_then(|i| ss.sketch.wires.get(i))
-                    .ok_or_else(|| DocError::Unknown(format!("3D curve `{id}` in sketch `{}`", ss.name)))
-            })
-            .collect::<Result<_>>()?
-    };
+/// an iso curve), is refused: its sweep would not be the curve's. `stored` is the sketch as the
+/// design holds it: old pieces of what is now one whole curve are that curve
+/// ([`crate::project::wire_now`]), taken once however many of them are picked.
+fn split_wires(ss: &SolvedSketch, stored: Option<&solidcraft_sketch::Sketch>, ids: &[String]) -> Result<Vec<Vec<kernel::PathSeg>>> {
+    let mut at: Vec<usize> = if ids.is_empty() { (0..ss.sketch.wires.len()).collect() } else { Vec::new() };
+    for id in ids {
+        let i =
+            crate::project::wire_now(&ss.sketch, stored, id).ok_or_else(|| DocError::Unknown(format!("3D curve `{id}` in sketch `{}`", ss.name)))?;
+        if !at.contains(&i) {
+            at.push(i);
+        }
+    }
+    let picked: Vec<&solidcraft_sketch::Wire> = at.into_iter().filter_map(|i| ss.sketch.wires.get(i)).collect();
     if picked.is_empty() {
         return Err(DocError::Invalid(format!("sketch `{}` has no 3D curves to split with", ss.name)));
     }
@@ -50123,7 +50122,7 @@ fn split_faces_by(
             let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
             let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
             let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
-            let picked_wires = split_wires(&ss, wires)?;
+            let picked_wires = split_wires(&ss, doc.sketch(sid.0).ok(), wires)?;
             let unit = split_face_direction(direction)?;
             let swept = kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?;
             // With no direction given, a closed curve on the faces cuts along itself

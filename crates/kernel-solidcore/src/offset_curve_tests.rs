@@ -167,6 +167,39 @@ fn offset_on_a_spline_extrusion_is_the_profile_point_at_that_arc_length() {
     assert!((length(&r.curves[0]) - 30.0).abs() < 1e-5);
 }
 
+/// The bottom edge of [`spline_wall`]: the y of its control points at x = 0, 4, 11, 20, 28 and 34.
+pub(crate) const WALL_FOOT: [f64; 6] = [0.0, 3.0, 5.0, 0.0, 2.0, 9.0];
+
+/// A wall 25 high from a cubic spline of three spans to another over it whose control points have
+/// the y values `top` (straight up with [`WALL_FOOT`], else twisted), one face, with a point of its
+/// bottom edge.
+pub(crate) fn spline_wall(top: [f64; 6]) -> (Body, Vec3) {
+    let x = [0.0, 4.0, 11.0, 20.0, 28.0, 34.0];
+    let knots = [vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.65, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+    let points: Vec<Vec3> = [(WALL_FOOT, 0.0), (top, 25.0)].iter().flat_map(|(y, z)| [0, 1, 2, 3, 4, 5].map(|i| Vec3::new(x[i], y[i], *z))).collect();
+    let net = solidcraft_geom::bspline::NurbsSurface::new([3, 1], knots, &points, &[1.0; 12]).unwrap();
+    let wall = nurbs_sheet(&net).unwrap();
+    assert_eq!(wall.face_count(), 1);
+    let at = ExactSurface::new(wall.record().faces[0].parameters()).unwrap().point([0.5, 0.0]).unwrap();
+    (wall, at)
+}
+
+/// tangency-labs/solidcraft#42015: at the 0.01 mm a sketch's offset is made to, the fitted curve
+/// leaves a spline wall by a few micrometres between the geodesics' ends. It is one curve all the
+/// same, from one end of the wall to the other, not the pieces that lie closest to the wall.
+#[test]
+fn offset_on_a_spline_wall_is_one_curve_at_a_coarse_tolerance() {
+    let (wall, at) = spline_wall(WALL_FOOT);
+    for d in [1.0, 3.0, 6.0, 9.0, 20.0] {
+        let r = offset_on_face(&wall, 0, OffsetFrom::Edge(at), d, Vec3::new(at.x, at.y, 12.0), 0.01).unwrap();
+        // Off the wall by more than a millionth of its size (43 mm), which used to cut it.
+        assert!(r.deviation > 1e-4 && r.deviation <= 0.01, "{d}: {}", r.deviation);
+        assert_eq!((r.curves.len(), r.clipped), (1, false), "{d}: {r:?}");
+        assert!(same_ends(ends(&r.curves[0]), Vec3::new(0.0, 0.0, d), Vec3::new(34.0, 9.0, d), 1e-6), "{d}: {r:?}");
+        assert!(points(&r.curves[0], 64).iter().all(|p| (p.z - d).abs() < 1e-6), "{d}: {r:?}");
+    }
+}
+
 #[test]
 fn offset_on_a_sphere_runs_down_the_meridians() {
     // A zone of the sphere of radius 20 about y, latitudes 0.2 to 1.2 rad, all the way round.

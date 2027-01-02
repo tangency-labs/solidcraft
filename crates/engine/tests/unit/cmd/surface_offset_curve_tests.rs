@@ -722,3 +722,50 @@ fn offset_curve_link_edit_reads_a_captured_control_spline_where_it_was_captured(
     assert!(at(26.0, p), "{p:?}");
     assert!((length(p) - 30.0).abs() < 1e-6);
 }
+
+/// A design saved while an offset curve came in pieces (#42015), with a second offset curve taken
+/// from a piece that is gone: the second one is taken from the whole curve and follows it. Here the
+/// first goes from y = 10 to y = 12 on the plate, so the second, 5 further, goes to y = 17.
+#[test]
+fn a_saved_offset_of_a_piece_of_an_offset_curve_follows_the_whole_curve() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "sketch.create3d", json!({"name": "First"}));
+    run(&mut s, "surface.offset_curve", json!({"face": [20, 5, 0], "body": "Plate", "from": {"edge": [20, 0, 0]}, "distance": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create3d", json!({"name": "Second"}));
+    let second = json!({"face": [20, 25, 0], "body": "Plate", "from": {"sketch": "First", "curve": "w1"}, "distance": 5});
+    let made = run(&mut s, "surface.offset_curve", second);
+    assert!(wire_points(&s, &made, 4)[0].iter().all(|q| (q.y - 15.0).abs() < 1e-9), "{made}");
+    run(&mut s, "sketch.finish", json!({}));
+    let file = std::env::temp_dir().join(format!("solidcraft-offset-of-a-piece-{}.json", std::process::id()));
+    run(&mut s, "file.save", json!({"path": file, "overwrite": true}));
+    let mut design: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    for feature in design["features"].as_array_mut().unwrap() {
+        if feature["name"] == "First" {
+            feature["sketch"]["links"][0]["source"]["distance"] = json!(12.0);
+            let wires = feature["sketch"]["wires"].as_array_mut().unwrap();
+            for id in ["w2", "w3"] {
+                let mut piece = wires[0].clone();
+                piece["id"] = json!(id);
+                wires.push(piece);
+            }
+            feature["sketch"]["counters"]["w"] = json!(3);
+        }
+        if feature["name"] == "Second" {
+            assert_eq!(feature["sketch"]["links"][0]["source"]["from"]["curve"], "w1");
+            feature["sketch"]["links"][0]["source"]["from"]["curve"] = json!("w3");
+        }
+    }
+    std::fs::write(&file, design.to_string()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": file}));
+    let _ = std::fs::remove_file(&file);
+    run(&mut s, "sketch.edit", json!({"sketch": "Second"}));
+    let p = &wire_points(&s, &made, 4)[0];
+    assert!(p.iter().all(|q| (q.y - 17.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{p:?}");
+    assert!((length(p) - 40.0).abs() < 1e-9);
+}

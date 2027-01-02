@@ -1,0 +1,1 @@
+sketch: an offset curve along a curved face is one curve from side to side, not pieces with gaps where its fit strays from the face by less than its tolerance (#42015)
