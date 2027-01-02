@@ -672,11 +672,8 @@ pub(super) fn eval(
                 let edges = seams.concat();
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => {
-                        let (rounded, note) = match super::every_corner_swept(body, &edges, r, turn)? {
-                            Some(Ok((swept, _))) => (swept, None),
-                            Some(Err(note)) => (kernel::fillet_removing(body, &edges, r, turn.kernel())?.0, Some(note)),
-                            None => (kernel::fillet_removing(body, &edges, r, turn.kernel())?.0, None),
-                        };
+                        let built = || kernel::fillet_removing(body, &edges, r, turn.kernel());
+                        let ((rounded, _), note) = super::noting_unswept(body, turn, built)?;
                         unswept.set(note);
                         rounded
                     }
