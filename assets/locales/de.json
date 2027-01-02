@@ -5120,7 +5120,7 @@
   "measure.spacing_row": "Reihe aus {count}",
   "measure.spacing_span": "Gesamtlänge",
   "measure.spacing_uneven": "Ungleichmäßiger Abstand",
-  "measure.spacing_uneven_most": "Ungleichmäßiger Abstand, meist",
+  "measure.spacing_uneven_most": "Ungleichmäßiger Abstand, am häufigsten",
   "measure.total_length": "Gesamtlänge",
   "measure.world_offset": "Welt {axis}",
   "menu.arc_length_dimension": "Bogenlängenmaß",

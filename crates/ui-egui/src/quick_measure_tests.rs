@@ -320,7 +320,7 @@ fn quick_measurement_answers_in_a_few_rows() {
         ("two faces", vec![face_at_height(&h, 30.0), face_at_height(&h, 0.0)], vec![("Distance", mm(30.0)), ("Angle", "180.0°".into())]),
         ("two holes", rims(&row[..2]), vec![("Center to center", mm(10.0)), ("Min", mm(6.0))]),
         ("an even row", rims(&row[..3]), vec![("Span", mm(20.0)), ("Even spacing", mm(10.0))]),
-        ("a row with one further off", rims(&row), vec![("Span", mm(45.0)), ("Uneven spacing, mostly", mm(10.0))]),
+        ("a row with one further off", rims(&row), vec![("Span", mm(45.0)), ("Uneven spacing, most common", mm(10.0))]),
         (
             "an uneven row",
             rims(&row[1..]).into_iter().skip(1).chain(rims(&row[..1])).collect(),
@@ -564,7 +564,8 @@ fn the_readout_follows_the_open_measure_tools_mode() {
     h.step(&json!({"click": {"handle": "measure:enclosed"}})).unwrap();
     h.frames(3);
     let lines = h.app.quick_measure.lines(&h.app);
-    assert!(!lines.contains(&span), "{lines:?}");
+    let length = crate::prefs::show_mm(&h.app, 3.0 * std::f64::consts::TAU * 3.0, 1);
+    assert_eq!(lines, [row("Total length (3 edges)", length)], "no span or spacing");
     let panel: Vec<String> =
         h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
     for (name, value) in &lines {

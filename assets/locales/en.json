@@ -5123,7 +5123,7 @@
   "measure.spacing_row": "Row of {count}",
   "measure.spacing_span": "Span",
   "measure.spacing_uneven": "Uneven spacing",
-  "measure.spacing_uneven_most": "Uneven spacing, mostly",
+  "measure.spacing_uneven_most": "Uneven spacing, most common",
   "measure.total_length": "Total length",
   "measure.world_offset": "World {axis}",
   "menu.arc_length_dimension": "Arc Length Dimension",

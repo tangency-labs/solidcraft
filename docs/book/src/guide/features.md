@@ -164,7 +164,7 @@ volume. Select two items for their distance or angle; either can be a whole body
 more holes for their spacing and the length of their row, or the diameter of their bolt circle. Click
 the readout to copy all its rows, each with its name. For a distance between two points or centres,
 the click copies the X, Y and Z offsets too, and shows or hides them. While Measure is open the click
-only copies, as the panel shows the offsets.
+copies just the rows on show, without the offsets: the panel has those, each with its own Copy.
 
 The Measure tool (**I**) does more, in three modes:
 

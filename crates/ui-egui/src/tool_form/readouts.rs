@@ -151,7 +151,12 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) 
         if *active {
             ui.painter().circle_filled(mark, t.space_2, t.form_primary);
         }
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), *active, format!("{name} {value}")));
+        // As a row of a table: an outline for who comes here with the keyboard.
+        if response.has_focus() {
+            ui.painter().add(ui_kit::CardSurface(t).focus(row, t.control_radius));
+        }
+        let said = format!("{name} {value} {}", secondary.as_deref().unwrap_or_default());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), *active, said.trim_end()));
         crate::scenario::publish_target(&format!("dialog:list:{key}"), row);
     }
     let left = row.left() + t.space_16;
@@ -182,6 +187,9 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) 
         let galley = ui.painter().layout_job(line);
         let rect = Rect::from_min_size(pos2((right - galley.size().x).max(left), bottom - t.space_4), galley.size());
         ui.painter().galley(rect.min, galley, t.form_dim);
+        // Painted, and so given to a screen reader by hand.
+        let shown = ui.interact(rect, response.id.with("secondary"), egui::Sense::hover());
+        shown.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text.as_str()));
         crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), rect);
     }
     if *copy {

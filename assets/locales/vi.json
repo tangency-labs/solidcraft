@@ -5125,7 +5125,7 @@
   "measure.spacing_row": "Hàng gồm {count}",
   "measure.spacing_span": "Tổng chiều dài",
   "measure.spacing_uneven": "Khoảng cách không đều",
-  "measure.spacing_uneven_most": "Khoảng cách không đều, đa số",
+  "measure.spacing_uneven_most": "Khoảng cách không đều, phổ biến nhất",
   "measure.total_length": "Tổng chiều dài",
   "measure.world_offset": "Toàn cục {axis}",
   "menu.arc_length_dimension": "Kích thước chiều dài cung tròn",

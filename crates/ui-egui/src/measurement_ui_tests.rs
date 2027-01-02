@@ -963,6 +963,40 @@ fn a_long_measurement_scrolls_with_the_whole_panel() {
     assert_eq!(kind(&h), (false, false));
 }
 
+/// A row to choose can be reached and chosen with the keyboard, which an outline shows, and a screen
+/// reader gets its second unit too.
+#[test]
+fn a_result_is_chosen_with_the_keyboard_and_read_out_whole() {
+    let mut h = plate_with_a_hole(false);
+    let items = vec![rim(&h, cad_values::Vec3::new(10.0, 5.0, 5.0), 2.0)];
+    measure_only(&mut h, items);
+    open_options(&mut h);
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let tree = h.output.accesskit_update.clone().expect("the accessibility tree");
+    let said = |want: &str| tree.nodes.iter().any(|(_, n)| n.label() == Some(want) || n.value() == Some(want));
+    assert!(said("Radius 2.00 mm 0.0787 in"), "a row to choose, in both units");
+    assert!(said("0.4947 in"), "the circumference, which is not to choose");
+
+    let primary = solidcraft_theme::Tokens::get().form_primary;
+    let row = || crate::scenario::rect_of("dialog:list:radius").unwrap();
+    let outlined = |h: &Harness| {
+        h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == row() && r.stroke.color == primary && r.stroke.width > 1.0))
+    };
+    assert!(!outlined(&h));
+    for _ in 0..80 {
+        if outlined(&h) {
+            break;
+        }
+        h.step(&json!({"key": "Tab"})).unwrap();
+    }
+    assert!(outlined(&h), "Tab reaches the row");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    let (radius, ..) = circle_ends(&h).expect("the radius is drawn");
+    assert!((radius - 2.0).abs() < 1e-9);
+}
+
 /// The settings for picking and units are folded, so that the results come right under the modes.
 #[test]
 fn the_settings_are_folded_under_options() {
@@ -1642,7 +1676,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     h.frames(2);
     let text = painted_text(&mut h);
     assert!(text.iter().any(|s| s == "ROW OF 4"), "{text:?}");
-    for (name, value) in [("Spacing 1–4 (differs)", "177.50 mm"), ("Span", "355.00 mm"), ("Uneven spacing, mostly", "88.75 mm")] {
+    for (name, value) in [("Spacing 1–4 (differs)", "177.50 mm"), ("Span", "355.00 mm"), ("Uneven spacing, most common", "88.75 mm")] {
         assert!(has_row(&text, name, value), "{name} {value}: {text:?}");
     }
     assert!(text.iter().any(|s| s == "177.50 mm") && crate::scenario::handle_at("measure:gap:3").is_some(), "{text:?}");
