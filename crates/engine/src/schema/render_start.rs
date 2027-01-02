@@ -452,6 +452,9 @@ pub struct Checked {
     pub environment: Option<Map<String, Value>>,
     /// The surface maps the scene uses, as the render crate sums them up, or `null` without any.
     pub textures: Option<Map<String, Value>>,
+    /// Captured finish inputs by exact scene occurrence. Includes every mapped or optical
+    /// target and a bounded sample of ordinary bodies, with the omitted count.
+    pub finishes: Value,
     /// How transparency is rendered: `sorted_alpha_approximation` (raster), `opaque_only`,
     /// `coverage_alpha` (a transparent background) or `physical_transmission` (glass that
     /// refracts).

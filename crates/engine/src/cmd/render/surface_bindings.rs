@@ -86,10 +86,19 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
     let mut result = Vec::new();
     result.try_reserve_exact(bindings.len()).map_err(|_| bad(command, "could not reserve saved surface lowering"))?;
     for binding in bindings.iter() {
-        if let SurfaceSource::Builtin(builtin) = &binding.source
-            && *builtin != source(&builtin.id, command)?
-        {
-            return Err(bad(command, "saved surface version or SHA-256 differs from installed source; explicit rebinding required"));
+        if let SurfaceSource::Builtin(builtin) = &binding.source {
+            let problem = |why: &str| {
+                super::stale_target(
+                    command,
+                    "surface",
+                    &binding.target,
+                    &format!("cannot use {}: {why}. Restore the matching pack or unbind the surface in a copy of the shot.", builtin.id),
+                )
+            };
+            let installed = source(&builtin.id, command).map_err(|error| problem(&error.to_string()))?;
+            if *builtin != installed {
+                return Err(problem("saved surface version or SHA-256 differs from installed source; explicit rebinding required"));
+            }
         }
         let name = identities
             .get(&binding.target)

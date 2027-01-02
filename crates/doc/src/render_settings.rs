@@ -334,10 +334,16 @@ impl RenderSettings {
         for surface in setup.surfaces.iter() {
             if let crate::render_surface::SurfaceSource::Embedded(source) = &surface.source {
                 for (role, id) in source.role_resources() {
-                    let resource = self.texture_resources.required(&id)?;
-                    resource.validate_role(role)?;
+                    let explain = |error: DocError| {
+                        DocError::Invalid(format!(
+                            "Saved {role:?} map for `{}` (occurrence path {:?}): {error}. Restore the resource or remove the maps in a copy of the shot.",
+                            surface.target.definition, surface.target.occurrence_path
+                        ))
+                    };
+                    let resource = self.texture_resources.required(&id).map_err(explain)?;
+                    resource.validate_role(role).map_err(explain)?;
                     if matches!(setup.job, Some(RenderJob::CpuRaytrace { .. })) {
-                        resource.validate_cpu_encoding()?;
+                        resource.validate_cpu_encoding().map_err(explain)?;
                     }
                 }
             }

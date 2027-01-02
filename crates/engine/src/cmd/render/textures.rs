@@ -93,13 +93,23 @@ pub(super) fn validate_targets(scene: &ProductScene, overrides: &[Override], com
         if !seen.insert(input.body_index) {
             return Err(bad(command, "duplicate texture target"));
         }
-        let body = scene
-            .meshes
-            .get(input.body_index)
-            .filter(|b| b.name == input.body_name)
-            .ok_or_else(|| bad(command, "texture ordinal and name must both match render.scene"))?;
+        let body = scene.meshes.get(input.body_index).filter(|b| b.name == input.body_name).ok_or_else(|| {
+            bad(
+                command,
+                format!(
+                    "texture ordinal and name must both match render.scene. Rebind `{}` (body {}) in a copy of the shot.",
+                    input.body_name, input.body_index
+                ),
+            )
+        })?;
         if body.transmission.is_some() || body.opacity != 1.0 || body.faces.iter().any(|f| f.transmission.is_some() || f.opacity != 1.0) {
-            return Err(bad(command, "runtime maps support opaque bodies only"));
+            return Err(bad(
+                command,
+                format!(
+                    "runtime maps support opaque bodies only. Remove maps from `{}` (body {}) in a copy of the shot.",
+                    input.body_name, input.body_index
+                ),
+            ));
         }
         let bounds = body.mesh.bounds();
         for x in [bounds.min.x, bounds.max.x] {
@@ -146,24 +156,26 @@ pub(super) fn capture_with_resources_and_filtering(
     let mut bindings = Vec::new();
     bindings.try_reserve_exact(overrides.len()).map_err(|_| bad(command, "could not reserve texture bindings"))?;
     for input in overrides {
-        input.frame.validate().map_err(|e| bad(command, e.to_string()))?;
-        // Refuse stale identity or unsupported optics before touching any file.
-        let body = scene
-            .meshes
-            .get(input.body_index)
-            .filter(|b| b.name == input.body_name)
-            .ok_or_else(|| bad(command, "texture ordinal and name must both match render.scene"))?;
-        if body.transmission.is_some() || body.opacity != 1.0 || body.faces.iter().any(|f| f.transmission.is_some() || f.opacity != 1.0) {
-            return Err(bad(command, "runtime maps support opaque bodies only"));
-        }
-        let base_color =
-            input.base_color_srgb.as_ref().map(|p| load(p, MapRole::BaseColor, &mut remaining, command, &mut captured, resources)).transpose()?;
-        let normal =
-            input.normal_opengl.as_ref().map(|p| load(p, MapRole::NormalOpenGl, &mut remaining, command, &mut captured, resources)).transpose()?;
-        let roughness =
-            input.roughness_linear.as_ref().map(|p| load(p, MapRole::Roughness, &mut remaining, command, &mut captured, resources)).transpose()?;
-        let metallic =
-            input.metallic_linear.as_ref().map(|p| load(p, MapRole::Metallic, &mut remaining, command, &mut captured, resources)).transpose()?;
+        // validate_targets checked all identities and opacity before any source access.
+        let mut channel = |path: &Option<String>, role| {
+            path.as_ref()
+                .map(|p| {
+                    load(p, role, &mut remaining, command, &mut captured, resources).map_err(|error| {
+                        bad(
+                            command,
+                            format!(
+                                "Cannot load {role:?} for `{}` (body {}): {error}. Restore the source or remove the map in a copy of the shot.",
+                                input.body_name, input.body_index
+                            ),
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let base_color = channel(&input.base_color_srgb, MapRole::BaseColor)?;
+        let normal = channel(&input.normal_opengl, MapRole::NormalOpenGl)?;
+        let roughness = channel(&input.roughness_linear, MapRole::Roughness)?;
+        let metallic = channel(&input.metallic_linear, MapRole::Metallic)?;
         bindings.push(TextureBinding {
             body_index: input.body_index,
             body_name: input.body_name.clone(),
@@ -193,7 +205,7 @@ mod tests {
             bounds: Aabb3::EMPTY,
             meshes: vec![solidcraft_render::ProductMesh {
                 name: "Glass".into(),
-                mesh: Arc::new(Mesh::default()),
+                mesh: Arc::new(Mesh { positions: vec![solidcraft_kernel::api::record::Vec3::ZERO], ..Default::default() }),
                 color: [255; 3],
                 opacity: 1.,
                 surface: None,
@@ -209,6 +221,13 @@ mod tests {
         stale["body_name"] = json!("Stale");
         let input: Override = serde_json::from_value(stale).unwrap();
         assert!(capture(&scene, &[input], "render.start").unwrap_err().to_string().contains("ordinal and name"));
+        let mut opaque = scene;
+        opaque.meshes[0].transmission = None;
+        let input: Override = serde_json::from_value(value.clone()).unwrap();
+        let error = capture(&opaque, &[input], "render.preflight").unwrap_err().to_string();
+        for phrase in ["Glass", "body 0", "BaseColor", "copy"] {
+            assert!(error.contains(phrase), "{error}");
+        }
         let mut unknown = value;
         unknown["metallic_map"] = json!("foo");
         assert!(serde_json::from_value::<Override>(unknown).is_err());

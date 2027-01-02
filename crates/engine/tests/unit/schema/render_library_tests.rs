@@ -254,12 +254,14 @@ fn render_library_commands_reply_with_their_schemas() {
         ordinal: 0,
         name: "Unbound".into(),
         stable_target: None,
+        physical_profile: None,
         color: [180, 120, 70],
         opacity: 1.0,
         pbr: None,
     })
     .unwrap();
     assert_eq!(without_stable["items"][0].get("stable_target"), Some(&Value::Null), "an unavailable identity stays an explicit null");
+    assert!(without_stable["items"][0].get("physical_profile").is_none(), "an unmatched profile is omitted");
     matches(&targets, &without_stable);
     let authority =
         solidcraft_doc::render_surface::RenderBodyTarget { definition: "Part".into(), feature: 7, component: 3, occurrence_path: vec![11, 3, 6] };

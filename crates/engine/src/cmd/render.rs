@@ -28,6 +28,7 @@ pub(crate) use jobs::{
     started as render_started,
 };
 mod library;
+pub(super) use library::appearance_support;
 mod library_data;
 mod lights;
 mod optical_bindings;

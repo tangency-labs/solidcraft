@@ -77,9 +77,26 @@ fn by<'a>(values: &'a [Value], key: &str, id: &str, command: &str) -> Result<&'a
     }
     values.iter().find(|value| value[key].as_str() == Some(id)).ok_or_else(|| bad(command, format!("unknown physical reference {id}")))
 }
+/// A renamed material may still carry an exact native card. Match the entire
+/// card, including sources and conditions, never the material name or density.
+pub(super) fn design_profile(s: &Session, definition: &str) -> Option<String> {
+    if s.doc.user_materials.is_empty() {
+        return None;
+    }
+    let material = s.doc.user_material(&s.doc.body_material(definition))?;
+    let card = material.physical_card.as_ref()?;
+    let data = data("render.library.targets").ok()?;
+    let mut matches = data.cards["items"].as_array()?.iter().filter(|item| {
+        item["card"]["designation"].as_str() == Some(card.card().designation.as_str())
+            && ValidatedCard::from_value(&item["card"]).as_ref().ok() == Some(card)
+    });
+    let id = matches.next()?["profile_id"].as_str()?;
+    matches.next().is_none().then(|| id.to_string())
+}
+
 fn summary(profile: &Value, card: &Value) -> Value {
     json!({"id":profile["id"],"name":profile["designation"],"family":profile["family"],"source_status":"reference_selection_required",
-        "projection":{"status":"reference_only","native_projection_status":card["native_projection_status"],"physical_assignment":false,"render_optics":false},
+        "projection":{"status":"reference_only","finish":{"kind":"physical_card","status":"reference_only","reason":"engineering_properties_only"},"native_projection_status":card["native_projection_status"],"physical_assignment":false,"render_optics":false},
         "property_count":profile["properties"].as_array().map_or(0,Vec::len)})
 }
 #[derive(Deserialize)]
@@ -147,7 +164,22 @@ pub(super) fn describe(id: &str) -> Result<Value> {
     }
     let sources =
         items(&data.sources, "sources", command)?.iter().filter(|s| s["id"].as_str().is_some_and(|id| ids.contains(id))).collect::<Vec<_>>();
-    Ok(json!({"kind":"physical_profiles","resource":profile,"projection":summary(profile,projection)["projection"],
+    // Reverse the authored links. A similar name or grade is not evidence of compatibility.
+    let concepts = items(&data.bindings, "catalog", command)?
+        .iter()
+        .filter(|spec| spec["references"].as_array().is_some_and(|refs| refs.iter().any(|r| r["profile_id"] == id)))
+        .filter_map(|spec| spec["catalog_id"].as_str())
+        .collect::<BTreeSet<_>>();
+    let candidates = items(&data.bindings, "surfaces", command)?
+        .iter()
+        .filter(|surface| {
+            surface["physical_binding_ids"].as_array().is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|key| concepts.contains(key)))
+        })
+        .map(|surface| json!({"id":surface["surface_id"],"name":surface["name"]}))
+        .collect::<Vec<_>>();
+    let mut projection_info = summary(profile, projection)["projection"].take();
+    projection_info["candidate_surfaces"] = json!(candidates);
+    Ok(json!({"kind":"physical_profiles","resource":profile,"projection":projection_info,
         "native_projection":projection,"native_validation":validation,"sources":sources,
         "receipts":{"profiles_sha256":data.profiles_sha256,"native_cards_sha256":data.cards_sha256},
         "document_changed":false,"physical_assignment":false,"source_manifest_unchanged":true}))
@@ -279,6 +311,22 @@ mod tests {
         assert_eq!(s.doc, before);
         assert_eq!((s.undo.len(), s.revision), history);
     }
+    #[test]
+    fn only_a_matching_physical_card_links_a_design_target_to_finishes() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name":"Body","length":4,"width":5,"height":3})).unwrap();
+        let plan = prepare(&mut s, &json!({"id":"steel-304-plate","name":"Panel stock","acknowledge_reference":true})).unwrap();
+        let params = &plan["command"]["params"];
+        s.execute("material.create", params).unwrap();
+        s.execute("material.assign", &json!({"material":"Panel stock","bodies":["Body"]})).unwrap();
+        let before = s.doc.clone();
+        let targets = s.execute("render.library.targets", &json!({})).unwrap();
+        assert_eq!(targets["items"][0]["physical_profile"], "steel-304-plate");
+        assert_eq!(s.doc, before);
+        s.execute("material.assign", &json!({"material":"Steel","bodies":["Body"]})).unwrap();
+        assert!(s.execute("render.library.targets", &json!({})).unwrap()["items"][0].get("physical_profile").is_none());
+    }
+
     #[test]
     fn reference_plans_require_acknowledgement_and_do_not_guess_missing_density() {
         let mut s = Session::default();

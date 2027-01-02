@@ -229,6 +229,7 @@ fn projection_schema(_: &mut SchemaGenerator) -> Schema {
                 "type": "string",
                 "enum": ["implemented_pending_batch_validation", "native_composition", "blocked", "specification_only", "reference_only"]
             },
+            "finish": {"description": "Specification, physical card or editable recipe. Method status and reason cover the active host and installed pack. Check the shot for target restrictions.", "type":"object"},
             "variants": {"description": "The forms it can be used in.", "type": "array", "items": {"type": "string"}},
             "reason": {"description": "Why it is blocked or only a specification.", "type": "string"},
             "omitted": {"description": "What the app leaves out of it.", "type": "array", "items": {"type": "string"}}
@@ -342,6 +343,9 @@ pub struct RenderTarget {
     pub name: String,
     /// Its saved definition, feature and occurrence identity; `null` when no stable target exists.
     pub stable_target: Option<StableRenderTarget>,
+    /// Exact match for the definition's design material card. Absent for ambiguous or unknown grades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_profile: Option<String>,
     /// Its colour: red, green and blue, 0 to 255.
     pub color: [u8; 3],
     /// How opaque it is: 1 is solid.

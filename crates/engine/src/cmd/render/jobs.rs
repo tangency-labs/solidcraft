@@ -1130,6 +1130,7 @@ fn prepare_setup(
         .as_ref()
         .map_or(Ok(0), |e| e.required_bytes_with_importance(request.raytrace.as_ref().is_some_and(|options| options.environment_importance_sampling)))
         .map_err(|e| bad(command, e.to_string()))?;
+    let finishes = if command == "render.preflight" { finish_inputs(&scene, &request) } else { Value::Null };
     let mut submission =
         host.prepare_submission_with_metadata(scene, request, Default::default(), environment, cancel.clone(), retained).map_err(job_error)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
@@ -1186,6 +1187,7 @@ fn prepare_setup(
     };
     let denoising = request.raytrace.as_ref().filter(|options| options.denoise);
     let checked = Checked {
+        finishes,
         resolved: retyped(command, &resolved)?,
         admission: retyped(command, &admission)?,
         request: retyped(command, request)?,
@@ -1231,6 +1233,49 @@ fn requests_progressive_frames(
                 && e.profiles.iter().any(|p| p.mode == RenderMode::Final && p.operation == RenderOperation::Image)
                 && !e.profiles.iter().any(|p| p.mode == RenderMode::Preview && p.operation == RenderOperation::Image)
         }))
+}
+
+/// Report the captured inputs, including decals and optical overrides. The same
+/// report accompanies CPU and GPU checks. Never expose a source path or pixel data.
+fn finish_inputs(scene: &solidcraft_render::ProductScene, request: &ImageRequest) -> Value {
+    let mut targets = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    let maps = request.textures.as_ref().map_or(&[][..], |m| m.bindings());
+    let glass = request.raytrace.as_ref().map_or(&[][..], |r| r.dielectrics.as_slice());
+    targets.extend(maps.iter().map(|b| b.body_index));
+    targets.extend(glass.iter().map(|b| b.body_index));
+    targets.extend(scene.meshes.iter().enumerate().filter(|(_, body)| body.transmission.is_some()).map(|(i, _)| i));
+    targets.extend(0..scene.meshes.len().min(128));
+    for index in targets {
+        let Some(body) = scene.meshes.get(index) else { continue };
+        let binding = maps.iter().find(|b| b.body_index == index);
+        let mut roles = json!({});
+        if let Some(b) = binding {
+            for (role, map) in [
+                ("base_color_srgb", &b.base_color),
+                ("normal_opengl", &b.normal),
+                ("roughness_linear", &b.roughness),
+                ("metallic_linear", &b.metallic),
+            ] {
+                if let Some(map) = map {
+                    roles[role] = json!({"dimensions":map.dimensions(),"sha256_bytes":map.identity().0});
+                }
+            }
+        }
+        let optics = glass.iter().find(|b|b.body_index==index).map(|g|json!(g)).or_else(||body.transmission.map(|t|{
+            let a = t.extinction();
+            json!({"ior":body.surface.map(|s|s.dielectric_ior()),"absorption_per_mm":[a.x,a.y,a.z],
+                "thickness_mm":t.thin_wall_thickness_mm(),"model":t.model(),"shadow_transmission":t.shadow_transmission(),"subsurface":t.subsurface()})
+        }));
+        let surface = body.surface.map(|s| {
+            json!({"metallic":s.metallic(),"roughness":s.roughness(),"ior":s.dielectric_ior(),
+            "coat":s.clear_coat().map(|c|json!({"weight":c.weight(),"roughness":c.roughness(),"ior":c.ior()}))})
+        });
+        rows.push(json!({"body_index":index,"body_name":body.name,"color":body.color,"opacity":body.opacity,
+            "surface":surface,"face_overrides":body.faces.len(),"maps":roles,"frame":binding.map(|b|b.frame),
+            "normal_strength":binding.map(|b|b.normal_strength),"flip_v":binding.map(|b|b.flip_v),"base_color_mode":binding.map(|b|b.base_color_mode),"optics":optics}));
+    }
+    json!({"omitted":scene.meshes.len()-rows.len(),"items":rows})
 }
 
 fn prepare_progressive(
@@ -1553,6 +1598,7 @@ fn prepare_progressive(
         textures,
     };
     let refraction = input.progressive && scene.has_transmission();
+    let finishes = if command == "render.preflight" { finish_inputs(&scene, &request) } else { Value::Null };
     let mut submission = host.prepare_submission_with_metadata(scene, request, options, None, cancel.clone(), retained).map_err(job_error)?;
     submission.select_image_mode(settings.mode).map_err(job_error)?;
     let request = submission.request();
@@ -1575,6 +1621,7 @@ fn prepare_progressive(
     };
     let dielectric_boundaries = if resolved.executor.as_str() == "gpu-path" { vec!["thin_sheet", "closed_box", "closed_mesh"] } else { Vec::new() };
     let checked = Checked {
+        finishes,
         resolved: retyped(command, &resolved)?,
         admission: retyped(command, &admission)?,
         request: retyped(command, request)?,
@@ -2093,6 +2140,65 @@ mod capture_cache_tests {
         assert_eq!(cached_base_scene(&s).unwrap().meshes.len(), bodies, "a weld made bodies is drawn once");
     }
 
+    /// The recorder observes GPU admission inputs only. It cannot certify hardware or pixels.
+    #[cfg(all(feature = "bundled-render-library", feature = "raytrace-cpu"))]
+    #[test]
+    fn the_same_meter_keeps_its_bindings_across_method_changes_and_offline_reopen() {
+        let example: Value = serde_json::from_str(include_str!("../../../../../examples/render-finish-check.json")).unwrap();
+        let mut s = Session::default();
+        for step in example["commands"].as_array().unwrap() {
+            s.execute(step["command"].as_str().unwrap(), &step["params"]).unwrap();
+        }
+        let targets = s.execute("render.library.targets", &json!({})).unwrap();
+        let target = |name: &str| targets["items"].as_array().unwrap().iter().find(|t| t["stable_target"]["definition"] == name).unwrap();
+        let (knob, lens) = (target("Knob"), target("Lens"));
+        for (name, job) in [
+            ("CPU", json!({"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":4,"seed":9},"path":{"max_depth":4}}})),
+            ("GPU", json!({"method":"gpu_path","options":{}})),
+        ] {
+            s.execute(
+                "render.library.surface.bind",
+                &json!({"name":name,"set":{"width":64,"height":48,"job":job},
+                "surface":{"body_index":knob["ordinal"],"body_name":knob["name"],"id":"SURF-006","rotation_rad":0.5}}),
+            )
+            .unwrap();
+            s.execute(
+                "render.optics.bind",
+                &json!({"name":name,"body_index":lens["ordinal"],"body_name":lens["name"],
+                "expected_revision":s.revision,"optics":{"ior":1.5,"boundary":"closed_mesh","absorption_per_mm":[0.01,0.02,0.03]}}),
+            )
+            .unwrap();
+        }
+        let mut reopened = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
+        let viewport = reopened.execute("render.scene", &json!({})).unwrap();
+        assert_eq!(viewport["bodies"].as_array().unwrap().len(), 9);
+        reopened.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+        let recorder = Arc::new(RecordingGpu::default());
+        reopened.register_render_job_host(ImageHost::with_executor(recorder.clone()).unwrap()).unwrap();
+        let card = reopened.execute("render.library.describe", &json!({"kind":"surfaces","id":"SURF-006"})).unwrap();
+        let methods = &card["projection"]["finish"]["methods"];
+        for method in ["viewport", "cpu_raster", "cpu_raytrace", "gpu_path"] {
+            let expected = if matches!(method, "cpu_raytrace" | "gpu_path") { "available" } else { "unavailable" };
+            assert_eq!(methods[method]["maps"]["status"], expected);
+        }
+        let check = |session: &mut Session, name: &str| session.execute("render.preflight", &json!({"setup":name})).unwrap()["finishes"].clone();
+        let cpu = check(&mut reopened, "CPU");
+        let gpu = check(&mut reopened, "GPU");
+        let captured = recorder.last.lock().unwrap().clone().unwrap();
+        assert!(captured.textures_ptr.is_some() && captured.has_transmission);
+        let k = knob["ordinal"].as_u64().unwrap() as usize;
+        let l = lens["ordinal"].as_u64().unwrap() as usize;
+        assert_eq!(cpu["items"][k]["maps"].as_object().unwrap().len(), 4);
+        for key in ["maps", "frame", "normal_strength"] {
+            assert_eq!(cpu["items"][k][key], gpu["items"][k][key]);
+        }
+        for key in ["ior", "absorption_per_mm"] {
+            assert_eq!(cpu["items"][l]["optics"][key], gpu["items"][l]["optics"][key]);
+        }
+        assert_eq!(check(&mut reopened, "CPU"), cpu);
+        assert_eq!(reopened.doc, s.doc);
+    }
+
     #[test]
     fn camera_only_restart_hits_capture_cache_and_mutations_invalidate_cleanly() {
         let recorder = Arc::new(RecordingGpu::default());
@@ -2139,7 +2245,12 @@ mod capture_cache_tests {
         };
 
         // 1. Cold capture
-        s.scratch().execute("render.preflight", &make_req(0.2, 0.0, false, json!([]))).unwrap();
+        let checked = s.scratch().execute("render.preflight", &make_req(0.2, 0.0, false, json!([]))).unwrap();
+        let part = &checked["finishes"]["items"][0];
+        assert_eq!(part["body_name"], "Part");
+        assert_eq!(part["maps"]["base_color_srgb"]["sha256_bytes"].as_array().unwrap().len(), 32);
+        assert!(part["optics"].is_null());
+        assert!(!part.to_string().contains(tex_str.as_str()));
         let first = recorder.last.lock().unwrap().clone().unwrap();
         assert!(first.textures_ptr.is_some());
         assert!(first.hdr_ptr.is_some());
@@ -2204,7 +2315,8 @@ mod capture_cache_tests {
         assert_eq!(grown.mesh_ptrs.len(), 2);
 
         // 9. Dielectric override change invalidates cleanly
-        s.scratch()
+        let checked = s
+            .scratch()
             .execute(
                 "render.preflight",
                 &json!({
@@ -2223,6 +2335,10 @@ mod capture_cache_tests {
                 }),
             )
             .unwrap();
+        let extra = &checked["finishes"]["items"][1];
+        assert_eq!(extra["body_name"], "Extra");
+        assert_eq!(extra["optics"]["ior"], 1.5);
+        assert_eq!(extra["maps"], json!({}));
         let dielectric = recorder.last.lock().unwrap().clone().unwrap();
         assert!(dielectric.has_transmission);
     }

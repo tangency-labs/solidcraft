@@ -1447,6 +1447,39 @@ fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
             status: if transparency == "sorted_alpha_approximation" { Warning } else { Ok },
         });
     }
+    if let Some(items) = check.reply["finishes"]["items"].as_array() {
+        for body in items {
+            let Some(name) = body["body_name"].as_str() else { continue };
+            let mut fields = Vec::new();
+            for (role, key) in [
+                ("base_color_srgb", "render.base_color"),
+                ("normal_opengl", "render.appearance_editor.normal"),
+                ("roughness_linear", "render.library_roughness"),
+                ("metallic_linear", "render.library_metallic"),
+            ] {
+                if !body["maps"][role].is_null() {
+                    fields.push(app.tr_by_id(key));
+                }
+            }
+            if !fields.is_empty() {
+                let label = format!("{name} · {} · {}", tr!(app, "render.appearance_editor.maps"), fields.join(", "));
+                lines.push(CheckLine { key: "maps", label, status: Ok });
+            }
+            let optics = &body["optics"];
+            if let Some(ior) = optics["ior"].as_f64() {
+                let mut label = format!(
+                    "{name} · {} {ior} · {} {}",
+                    tr!(app, "render.library_ior"),
+                    tr!(app, "render.material_absorption"),
+                    optics["absorption_per_mm"]
+                );
+                if let Some(thickness) = optics["thickness_mm"].as_f64().filter(|mm| *mm > 0.0) {
+                    label.push_str(&format!(" · {} {thickness}", tr!(app, "render.material_thickness")));
+                }
+                lines.push(CheckLine { key: "optics", label, status: Ok });
+            }
+        }
+    }
     if check.reply["welds_left_out"].as_bool() == Some(true) {
         lines.push(CheckLine { key: "welds", label: tr!("render.welds_left_out").into(), status: Warning });
     }

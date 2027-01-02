@@ -44,6 +44,20 @@ pub(super) fn tiled_atlas_policy(maps: &RuntimeTextures) -> AtlasPolicy {
 
 const LEGACY_SAMPLER: &str = include_str!("../path/textures.wgsl");
 
+fn check_face_overrides(index: usize, name: &str, faces: usize, roughness: bool, metallic: bool) -> Result<()> {
+    if faces > 0 && (roughness || metallic) {
+        let role = match (roughness, metallic) {
+            (true, true) => "roughness and metallic maps",
+            (true, false) => "roughness map",
+            _ => "metallic map",
+        };
+        return Err(invalid(format!(
+            "Penumbra cannot use the {role} on `{name}` (body {index}) with face overrides. Remove the maps in a copy of the shot to retain the face finishes."
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate(
     gpu: &Device,
     maps: &RuntimeTextures,
@@ -67,20 +81,25 @@ pub(super) fn validate(
     maps.validate_scene(scene)?;
     for b in maps.bindings() {
         let body = &scene.meshes[b.body_index];
+        check_face_overrides(b.body_index, &b.body_name, body.faces.len(), b.roughness.is_some(), b.metallic.is_some())?;
         let conductor = body.surface.is_some_and(|s| s.metallic() == 1.0);
         let dielectric = body.surface.is_some_and(super::is_opaque_dielectric);
         if conductor && b.metallic.is_some() && body.surface.and_then(|s| s.clear_coat()).is_some_and(|coat| coat.weight() > 0.0 && coat.ior() != 1.0)
         {
-            return Err(invalid("Penumbra coated conductor requires scalar metallic 1; mixed metallic maps are unsupported"));
+            return Err(invalid(format!(
+                "Penumbra coated conductor requires scalar metallic 1; mixed metallic maps are unsupported. Remove the metallic map from `{}` (body {}) in a copy of the shot.",
+                b.body_name, b.body_index
+            )));
         }
         // Dielectric maps initially admit only a certified zero metallic
         // channel, with no silent mixed closure or per-face PBR fallback.
-        if (b.metallic.is_some() || b.roughness.is_some()) && (!(conductor || dielectric) || !body.faces.is_empty()) {
-            return Err(invalid(if b.metallic.is_some() {
+        if (b.metallic.is_some() || b.roughness.is_some()) && !(conductor || dielectric) {
+            let reason = if b.metallic.is_some() {
                 "Penumbra metallic maps require a pure-conductor base without face overrides or a bounded opaque dielectric with zero metallic texels"
             } else {
                 "Penumbra roughness maps require a pure conductor without face overrides or a bounded opaque dielectric"
-            }));
+            };
+            return Err(invalid(format!("{reason}. Remove the maps from `{}` (body {}) in a copy of the shot.", b.body_name, b.body_index)));
         }
         let p = b.frame.origin;
         if (p[0] - origin.x).abs() > 10_000.0 || (p[1] - origin.y).abs() > 10_000.0 || (p[2] - origin.z).abs() > 10_000.0 {
@@ -116,7 +135,10 @@ pub(super) fn certify_dielectric_metallic(maps: &RuntimeTextures, scene: &Produc
         for chunk in decoded.rgba().chunks(64 * 1024) {
             cancel.check()?;
             if chunk.as_chunks::<4>().0.iter().any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0) {
-                return Err(invalid("Penumbra opaque dielectric metallic maps have to encode zero in every RGB texel"));
+                return Err(invalid(format!(
+                    "Penumbra opaque dielectric metallic maps have to encode zero in every RGB texel. Remove the metallic map from `{}` (body {}) in a copy of the shot.",
+                    b.body_name, b.body_index
+                )));
             }
         }
     }
@@ -160,4 +182,16 @@ pub(super) fn shader(source: &str) -> super::core::Result<String> {
     let sampling = sampling.replacen(texel, &format!("{}{texel}", include_str!("compact_texel.wgsl")), 1);
     let included = format!("{sampling}\nstruct TextureSurface{mapping}\n{}", include_str!("texture_footprint.wgsl"));
     Ok(source.replace("// PENUMBRA_TEXTURE_BINDING", &included).replace("    // PENUMBRA_TEXTURE_SHADE", include_str!("texture_shade.wgsl")))
+}
+
+#[test]
+fn roughness_refusal_identifies_only_the_painted_occurrence() {
+    check_face_overrides(0, "Cover.1", 0, true, false).unwrap();
+    let error = check_face_overrides(1, "Cover.2", 1, true, false).unwrap_err().to_string();
+    for phrase in ["Cover.2", "body 1", "roughness", "face overrides", "copy"] {
+        assert!(error.contains(phrase), "{error}");
+    }
+    assert!(!error.contains("Cover.1"));
+    check_face_overrides(1, "Cover.2", 1, false, false).unwrap();
+    assert!(check_face_overrides(1, "Cover.2", 1, false, true).is_err());
 }

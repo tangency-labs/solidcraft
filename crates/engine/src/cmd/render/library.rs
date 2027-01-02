@@ -132,6 +132,90 @@ fn projection(kind: &str, value: &Value) -> Value {
     }
 }
 
+/// A capability snapshot, not admission of a particular scene. Never probe a device
+/// or substitute the built-in snapshot renderer for the installed image job host.
+fn finish_support(s: &Session, kind: &str) -> Option<Value> {
+    if kind == "materials" {
+        return Some(json!({"kind":"specification","status":"reference_only","reason":"no_executable_recipe"}));
+    }
+    if !matches!(kind, "surfaces" | "selene_appearances") {
+        return None;
+    }
+    Some(appearance_support(s, kind))
+}
+
+/// Ordinary appearance assignment and authored surface projection have different
+/// contracts. In particular a preview of a glass recipe is never a glass binding.
+pub(in crate::cmd) fn appearance_support(s: &Session, kind: &str) -> Value {
+    use solidcraft_render::{Availability, RenderFeature, RenderOperation, job::Integrator};
+    let backend = s.render_backend();
+    let cpu = |integrator| s.render_job_host().and_then(|host| host.descriptor_for(integrator).ok());
+    let gpu = backend.executors.iter().find(|e| e.id.as_str() == "gpu-path");
+    let raster = cpu(Integrator::Raster);
+    let raytrace = cpu(Integrator::Raytrace);
+    let mut methods = json!({});
+    for (method, executor, maps) in [
+        ("viewport", s.render_viewport(), false),
+        ("cpu_raster", raster.as_ref(), false),
+        ("cpu_raytrace", raytrace.as_ref(), true),
+        ("gpu_path", gpu, true),
+    ] {
+        let operation = if method == "viewport" { RenderOperation::Viewport } else { RenderOperation::Image };
+        let blocked = match executor {
+            _ if kind == "opacity_preview" && maps => Some("opacity_requires_explicit_optics"),
+            _ if kind == "glass_recipe" => Some("optical_recipe_not_assignable"),
+            None if method == "cpu_raytrace" && s.render_job_host().is_some() => Some("cpu_raytrace_not_supported_by_host"),
+            None => Some("executor_not_installed"),
+            Some(e) => match &e.availability {
+                Availability::Unavailable { reason } => Some(reason.as_str()),
+                Availability::Available
+                    if !e.profiles.iter().any(|p| {
+                        p.operation == operation
+                            && (matches!(kind, "flat_color" | "opacity_preview") || p.features.contains(&RenderFeature::Pbr))
+                            && (method != "gpu_path" || p.features.contains(&RenderFeature::Progressive))
+                    }) =>
+                {
+                    Some("no_compatible_profile")
+                }
+                Availability::Available => None,
+            },
+        };
+        let (status, reason) = match kind {
+            "flat_color" | "opacity_preview" => ("approximate", "color_and_opacity_only"),
+            "opaque_pbr" => ("available", "native_uniform_pbr"),
+            _ => ("approximate", "opaque_parameters_only"),
+        };
+        let map_reason = blocked.or_else(|| {
+            if kind != "surfaces" {
+                Some("uniform_recipe")
+            } else if !cfg!(feature = "bundled-render-library") {
+                Some("pack_not_installed")
+            } else if !maps {
+                Some("ray_tracing_required")
+            } else {
+                None
+            }
+        });
+        methods[method] = json!({
+            "executor":executor.map(|e|e.id.as_str()),
+            "uniform":{"status":if blocked.is_some() {"unavailable"} else {status},"reason":blocked.unwrap_or(reason)},
+            "maps":{"status":if map_reason.is_some() {"unavailable"} else {"available"},
+                "reason":map_reason.unwrap_or(if method=="cpu_raytrace" {"saved_opaque_target_required"} else {"check_opaque_target_and_face_overrides"})},
+            "optics":{"status":"unavailable","reason":"separate_optical_binding_required"}
+        });
+    }
+    let source = if matches!(kind, "surfaces" | "selene_appearances") { "editable_recipe" } else { kind };
+    json!({"kind":source,"measured":false,"preview":"reference_only","methods":methods})
+}
+
+fn projected(kind: &str, value: &Value, support: Option<&Value>) -> Value {
+    let mut result = projection(kind, value);
+    if let Some(support) = support {
+        result["finish"] = support.clone();
+    }
+    result
+}
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Query {
@@ -147,7 +231,7 @@ impl Default for Query {
     }
 }
 
-pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn list(s: &mut Session, params: &Value) -> Result<Value> {
     if params.get("kind").and_then(Value::as_str) == Some("physical_profiles") {
         return super::physical_library::list(params);
     }
@@ -186,6 +270,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
     };
     let values = catalog(&input.kind, command)?;
     let count = values.iter().filter(matches).count();
+    let support = finish_support(s, &input.kind);
     let items = values
         .iter()
         .filter(matches)
@@ -199,7 +284,7 @@ pub(super) fn list(_s: &mut Session, params: &Value) -> Result<Value> {
                 domains: listed.domains,
                 family: listed.family,
                 source_status: listed.status.or(listed.state),
-                projection: projection(&input.kind, v),
+                projection: projected(&input.kind, v, support.as_ref()),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -256,6 +341,7 @@ pub(super) fn targets(s: &mut Session, params: &Value) -> Result<Value> {
             ordinal,
             name: body.name.clone(),
             stable_target: stable.get(&body.name).map(StableRenderTarget::from),
+            physical_profile: stable.get(&body.name).and_then(|target| super::physical_library::design_profile(s, &target.definition)),
             color: body.color,
             opacity: body.opacity,
             pbr: body.surface.map(|v| Pbr { metallic: v.metallic(), roughness: v.roughness(), dielectric_ior: v.dielectric_ior() }),
@@ -277,7 +363,7 @@ pub(super) fn targets(s: &mut Session, params: &Value) -> Result<Value> {
     )
 }
 
-pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
+pub(super) fn describe(s: &mut Session, params: &Value) -> Result<Value> {
     let command = "render.library.describe";
     let input: LibraryDescribeParams = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
     if input.kind == "physical_profiles" {
@@ -286,7 +372,7 @@ pub(super) fn describe(_s: &mut Session, params: &Value) -> Result<Value> {
     let value = item(&input.kind, &input.id, command)?;
     let physical_references =
         if matches!(input.kind.as_str(), "materials" | "surfaces") { Some(super::physical_library::associations(&input.id)?) } else { None };
-    let projection = projection(&input.kind, value);
+    let projection = projected(&input.kind, value, finish_support(s, &input.kind).as_ref());
     reply(
         command,
         LibraryResource {
