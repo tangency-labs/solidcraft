@@ -6330,6 +6330,7 @@
   "prefs.plugin_slot_ribbon": "功能区：{name}（无法识别的选项卡显示在“插件”下）",
   "prefs.plugin_theme_unavailable": "主题 {name} 不可用（其插件已关闭或已移除，或无法读取其文件）；已启用默认主题。",
   "prefs.plugin_themes": "主题：{names}",
+  "prefs.plugin_view_listener": "视图静止后刷新（{entry}）；无法编辑、写入文件或启动作业",
   "prefs.plugins_advanced_limits": "显示高级燃料和内存限制",
   "prefs.plugins_advanced_limits_tip": "显示适用于所有插件的燃料和内存限制。关闭:保持折叠。",
   "prefs.plugins_enabled": "已启用",

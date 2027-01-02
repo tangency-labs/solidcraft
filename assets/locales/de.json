@@ -6325,6 +6325,7 @@
   "prefs.plugin_slot_ribbon": "Menüband: {name} (unbekannte Registerkarten erscheinen unter Erweiterungen)",
   "prefs.plugin_theme_unavailable": "Das Thema {name} ist nicht verfügbar (sein Plugin ist aus oder entfernt, oder seine Datei lässt sich nicht lesen); das Standardthema ist aktiv.",
   "prefs.plugin_themes": "Themen: {names}",
+  "prefs.plugin_view_listener": "Aktualisieren, sobald die Ansicht zur Ruhe kommt ({entry}); darf keine Änderungen vornehmen, Dateien schreiben oder Aufträge starten",
   "prefs.plugins_advanced_limits": "Erweiterte Ressourcenlimits anzeigen",
   "prefs.plugins_advanced_limits_tip": "Zeigt die Fuel- und Speichergrenzen, die für alle Plug-ins gelten. Aus: Sie bleiben eingeklappt.",
   "prefs.plugins_enabled": "Aktiviert",

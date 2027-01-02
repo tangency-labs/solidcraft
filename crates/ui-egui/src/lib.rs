@@ -2860,6 +2860,7 @@ impl SolveApp {
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         self.session.view_up_axis = self.cam.up;
+        plugin_events::note_camera(self);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);

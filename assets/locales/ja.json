@@ -6330,6 +6330,7 @@
   "prefs.plugin_slot_ribbon": "リボン: {name}（認識されないタブはプラグインに表示されます）",
   "prefs.plugin_theme_unavailable": "テーマ {name} は使えません（そのプラグインがオフまたは削除されているか、ファイルを読めません）。既定のテーマに切り替えました。",
   "prefs.plugin_themes": "テーマ: {names}",
+  "prefs.plugin_view_listener": "ビューの動きが止まったら更新（{entry}）。編集、ファイル書き込み、ジョブ開始はできません",
   "prefs.plugins_advanced_limits": "高度な燃料とメモリの上限を表示",
   "prefs.plugins_advanced_limits_tip": "すべてのプラグインに適用される燃料とメモリの上限を表示します。オフ: 折りたたまれたままになります。",
   "prefs.plugins_enabled": "有効",
