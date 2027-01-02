@@ -5862,15 +5862,41 @@ fn passes_no_place_twice(body: &Body, record: &brep::Brep, chain: &Chain, strip:
             places = reached_from_below(body, strip, e, &places, tol)?;
         }
         if let Some([low, high]) = places.first() {
-            let at = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
-            return Err(KernelError::Invalid(format!(
-                "the strip along that direction would cross or cover itself: it starts at {} and reaches its edge again at {}. Use a shorter distance or another direction",
-                at(low),
-                at(high)
-            )));
+            let instead = if length.is_some() { "a shorter distance" } else { "a nearer target" };
+            return Err(over_itself("would cross or cover itself", [low, high], instead));
         }
     }
     Ok(())
+}
+
+/// The refusal of a strip along a direction that `how` says passes its own edge, off `low` to `high`.
+fn over_itself(how: &str, [low, high]: [&[f64; 3]; 2], instead: &str) -> KernelError {
+    let at = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    KernelError::Invalid(format!(
+        "the strip along that direction {how}: it starts at {} and reaches its edge again at {}. Use {instead} or another direction",
+        at(low),
+        at(high)
+    ))
+}
+
+/// `e`, the failure to cut the strip off `chain`, built `length` long, at a target. Where that strip
+/// runs along a fixed direction and passes through its own edge, no cut of it need pass the
+/// kernel's check: said as that, as [`passes_no_place_twice`] says it of a strip that was cut.
+/// The crossing may lie past the target, so the words are of the strip that was to be cut. A
+/// refusal in this crate's own words, and any other failure, stays as it is.
+fn cut_failed(e: KernelError, body: &Body, record: &brep::Brep, chain: &Chain, rule: &Ruled, length: f64) -> KernelError {
+    let RuledMode::Direction(along) = rule.mode else { return e };
+    if matches!(e, KernelError::Invalid(_)) || halts(&e) {
+        return e;
+    }
+    let (direction, tol) = ([along.x, along.y, along.z], on_tolerance(body, body));
+    let passed = chain.edges.iter().find_map(|&edge| {
+        let curve = crate::surface_ruled::base_curve(record, edge, true).ok()?;
+        solidcore_ops::ruled_strip::passes_over_itself(&curve.knots, &curve.ctrl, direction, length, tol, 1)?.into_iter().next()
+    });
+    let Some([low, high]) = &passed else { return e };
+    let how = format!("can't be cut at its target: {length:.6} mm long, to reach right past it, it would cross or cover itself");
+    over_itself(&how, [low, high], "a nearer target")
 }
 
 /// Those of `places`, where edge `e` of `body` comes back over itself (the lower point first), that
@@ -6416,7 +6442,7 @@ fn law_strip_up_to_tools(
                     split_failure = Some(e);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(cut_failed(e, body, record, chain, rule, length)),
             };
         }
         let tol = far_tolerance(body.size(), length);
@@ -6487,7 +6513,7 @@ fn law_up_to_body(
                 longest_missed = Some(longest_missed.map_or(length, |l| l.max(length)));
                 Ok(None)
             }
-            Err(e) => Err(noted(&mut refused, e, true)),
+            Err(e) => Err(noted(&mut refused, cut_failed(e, body, record, chain, rule, length), true)),
         }
     };
     let found = solidcore_ops::ruled_strip::up_to_target(first, reach, attempt, folds)?;

@@ -14019,6 +14019,40 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #34043: a strip along z off a drawn curve of many pieces, (10(t² − 1), 10(t³ − t), 5t) for t
+    /// from −1.5 to 1.5, which passes (0, 0) at z = −5 and again at z = 5. 8 long it ends below the
+    /// second pass and is built. 10.2 long it runs through its own edge and is refused, and so it is
+    /// up to a level plane over the whole curve, whose cut the kernel's check refuses first: the
+    /// reply still names the two places and not that check.
+    #[test]
+    fn an_angle_strip_off_a_looping_curve_is_refused_where_it_passes_its_edge() {
+        let mut s = Session::default();
+        let root = "sqrt((3*t^2-1)^2+4*t^2)";
+        let beside = [format!("10*(t^2-1)+3*(3*t^2-1)/{root}"), format!("10*(t^3-t)-3*2*t/{root}")];
+        for (name, [x, y]) in [("A", ["10*(t^2-1)".to_string(), "10*(t^3-t)".to_string()]), ("B", beside)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+            run(&mut s, "sketch.equation_curve", json!({"x": x, "y": y, "z": "5*t", "start": -1.5, "end": 1.5, "tolerance": 0.001}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "A", "curves": ["w1"]}, {"sketch": "B", "curves": ["w1"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+        let strip = |limit: &str, value: Value| {
+            let mut p = json!({"body": "Sheet", "edges": [[-10, 0, 0]], "mode": "law", "direction": [0, 0, 1]});
+            p[limit] = value;
+            p
+        };
+        let plane = json!({"origin": [0, 0, 20], "normal": [0, 0, 1]});
+        for (limit, value) in [("distance", json!(10.2)), ("up_to", plane)] {
+            let e = s.execute("surface.extend", &strip(limit, value)).unwrap_err().to_string();
+            assert!(e.contains("would cross or cover itself") && e.contains("reaches its edge again at"), "{limit}: {e}");
+            assert!(!e.contains("SMLib"), "{limit}: {e}");
+        }
+        run(&mut s, "surface.extend", strip("distance", json!(8)));
+        assert_eq!(s.model.state().body("Sheet").unwrap().body.face_count(), 2);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #34043: a strip's direction sent back as `timeline.inspect` prints it stays as saved, as
     /// Ruled Surface's does (#37460). The 10 mm square in a part moved and turned a quarter turn
     /// about z, its strip along the part's own (0.6, 0, 0.8), made with the root active (the sheet
