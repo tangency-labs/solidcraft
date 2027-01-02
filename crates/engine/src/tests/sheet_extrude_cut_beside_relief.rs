@@ -310,9 +310,18 @@ fn low_plate(width: f64, depth: f64, lean: Option<f64>) -> (Session, f64) {
     (s, bare + flange)
 }
 
-/// The box from (-5, -5, -5) to (`x`, `y`, 20), cut from the part.
-fn corner_cut(s: &mut Session, x: f64, y: f64) {
-    run(s, "solid.box", json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}));
+/// The box from (-5, -5, -5) to (`x`, `y`, 20), cut from the part: with a box, which is read off the
+/// cut body, or with an Extrude of its rectangle, which is read from the sketch.
+fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) {
+    if by_box {
+        run(s, "solid.box", json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}));
+        return;
+    }
+    let name = format!("Cut to {y}");
+    run(s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": name}));
+    run(s, "sketch.line", json!({"points": [[-5, -5], [x, -5], [x, y], [-5, y]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": name, "distance": 25, "operation": "cut"}));
 }
 
 /// What the box to (`x`, `y`) takes of the plate with reliefs 8 wide and 2 deep, `y` at least 6:
@@ -330,11 +339,11 @@ fn corner_took(x: f64, y: f64) -> f64 {
 #[test]
 fn a_cut_beside_a_wide_relief_keeps_its_slivers_where_the_flange_leans_out() {
     for lean in [0.0, 1.0, 3.0] {
-        for x in [6.0, 10.0] {
-            let what = format!("leaning {lean}, cut to x = {x}");
+        for (x, by_box) in [(6.0, true), (6.0, false), (10.0, true), (10.0, false)] {
+            let what = format!("leaning {lean}, cut to x = {x}, by a box: {by_box}");
             let (mut s, folded) = low_plate(8.0, 2.0, Some(lean));
             near(&mut s, folded, &format!("{what}, before the cut"));
-            corner_cut(&mut s, x, 9.0);
+            corner_cut(&mut s, x, 9.0, by_box);
             near(&mut s, folded - corner_took(x, 9.0), &what);
         }
     }
@@ -351,12 +360,12 @@ fn a_second_cut_beside_a_wide_relief_keeps_the_slivers_the_first_left() {
     // y = 4, which is the band's 4 x 4 there less one sliver.
     let first_middle = 2.0 * (10.0 * 4.0 - (16.0 - relief_by_hand(8.0, 2.0).1));
     for lean in [None, Some(3.0)] {
-        for (x, first) in [(6.0, 2.0 * 6.0 * 4.0), (10.0, first_middle)] {
-            let what = format!("leaning {lean:?}, cut to x = {x}");
+        for (x, first, by_box) in [(6.0, 48.0, true), (6.0, 48.0, false), (10.0, first_middle, true), (10.0, first_middle, false)] {
+            let what = format!("leaning {lean:?}, cut to x = {x}, by a box: {by_box}");
             let (mut s, folded) = low_plate(8.0, 2.0, lean);
-            corner_cut(&mut s, x, 4.0);
+            corner_cut(&mut s, x, 4.0, by_box);
             near(&mut s, folded - first, &format!("{what}, the first cut"));
-            corner_cut(&mut s, x, 9.0);
+            corner_cut(&mut s, x, 9.0, by_box);
             near(&mut s, folded - corner_took(x, 9.0), &format!("{what}, both cuts"));
             if lean.is_none() {
                 run(&mut s, "sheet.unfold", json!({}));
@@ -368,9 +377,9 @@ fn a_second_cut_beside_a_wide_relief_keeps_the_slivers_the_first_left() {
     // First cuts that stop short of the bend's line or go past it were right, and stay so.
     for y in [3.0, 5.0] {
         let (mut s, folded) = low_plate(8.0, 2.0, None);
-        corner_cut(&mut s, 6.0, y);
+        corner_cut(&mut s, 6.0, y, true);
         near(&mut s, folded - 2.0 * 6.0 * y, &format!("the first cut to y = {y}"));
-        corner_cut(&mut s, 6.0, 9.0);
+        corner_cut(&mut s, 6.0, 9.0, true);
         near(&mut s, folded - corner_took(6.0, 9.0), &format!("the first cut to y = {y}, then the second"));
     }
 }
@@ -389,9 +398,9 @@ fn a_second_cut_beside_a_relief_wider_than_deep_keeps_what_the_round_leaves() {
     for (x, first, both) in [(2.0, 2.0 * 2.0 * 4.0, 2.0 * 2.0 * 9.0), (8.0, middle(4.0), middle(9.0))] {
         let (mut s, folded) = low_plate(12.0, 1.0, None);
         near(&mut s, folded, "before the cuts");
-        corner_cut(&mut s, x, 4.0);
+        corner_cut(&mut s, x, 4.0, true);
         near(&mut s, folded - first, &format!("cut to x = {x}, the first cut"));
-        corner_cut(&mut s, x, 9.0);
+        corner_cut(&mut s, x, 9.0, true);
         near(&mut s, folded - both, &format!("cut to x = {x}, both cuts"));
     }
 }
