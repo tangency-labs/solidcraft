@@ -1154,6 +1154,22 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// What a run of per-frame commands holds still ([`Session::joint_value_hold`]): the named joint
+/// values the model reads (joint id and value index), the design the first frame started from,
+/// and whether that design was already unsettled.
+#[derive(Debug)]
+struct JointHold {
+    values: std::collections::BTreeMap<(u64, usize), f64>,
+    start: Arc<Document>,
+    unsettled: bool,
+    /// The history and the ids as the first frame found them, for a release that fails.
+    undo_len: usize,
+    ids: solidcraft_doc::ids::IdSource,
+    design_revision: String,
+    /// The values uncaptured joints go back to ([`Session::pending_joint_bases`]).
+    pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+}
+
 /// The component being worked in, and the placement path to it ([`Session::active_component`]).
 pub(crate) type ActiveComponent = (u64, Option<Vec<u64>>);
 
@@ -1241,6 +1257,9 @@ pub(crate) struct BeforeChange {
     joints_settled: Option<SettledJoints>,
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     joint_issues: Arc<JointIssues>,
+    /// A joint value that never settled: of the design as it was, not of the change tried.
+    joint_param_cycle: Option<String>,
+    joint_unsettled_now: bool,
     browser_stamp: [u64; 7],
     /// The design's revision named the design as it was.
     token_current: bool,
@@ -2384,6 +2403,31 @@ pub struct Session {
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
     joint_issues: Arc<JointIssues>,
+    /// Why the last refresh stopped settling: a feature changes what a named joint value it reads
+    /// comes to (`Document::joint_value_params`). The command that caused it fails with this
+    /// text, which restores the design (see [`Session::refresh_with_joint_report`]).
+    joint_param_cycle: Option<String>,
+    /// While a run of per-frame commands (`joint.drive` or `joint.reach` with `continuous`) moves
+    /// joints on the design, the named joint values (joint and value index) as they were before
+    /// the first frame: the model reads these, so a drag's frames do not rebuild what reads a
+    /// joint value. The first command that is not such a frame ends the hold and its refresh
+    /// builds the readers once, for the values the drag came to.
+    joint_value_hold: Option<Arc<JointHold>>,
+    /// Whether the last refresh ended with a feature that changes a named joint value it reads
+    /// ([`Session::joint_param_cycle`]); and whether the design already was so when the running
+    /// command began: such a design opens and edits, its readers failing with the reason.
+    joint_unsettled_now: bool,
+    joint_unsettled_start: bool,
+    /// Whether the command that is running fails on a cycle and puts the design back, so a
+    /// refresh need not.
+    joint_cycle_refused: bool,
+    /// The same for the build that ends a drag's hold, which runs before its command.
+    joint_release_refused: bool,
+    /// Whether a frame of the drag held by [`Session::joint_value_hold`] has pushed its undo step:
+    /// the frames after it take that step's place, so the drag is one undo step.
+    joint_hold_pushed: bool,
+    /// The redo steps (with their places) the drag's first frame superseded, for a release that fails.
+    joint_hold_superseded: Vec<(usize, Snapshot)>,
     /// The model to tie the welds to if the joints move a part (W121, [`weld_beads::LateTies`]).
     late_ties: weld_beads::LateTies,
     /// Whether a solve has filled `joint_issues` since the design was opened: opening solves nothing.
@@ -2960,6 +3004,7 @@ const SETS_A_VALUE: &[&str] = &[
     "joint.drive",
     "joint.edit",
     "joint.limits",
+    "joint.set_zero",
     "parameters.comment",
     "parameters.rename",
     "timeline.edit",
@@ -3732,7 +3777,8 @@ impl Session {
         let places = pattern_names::places_to_keep(&doc, &model);
         if !places.is_empty() {
             let keep = model.pinned_prefix(&doc, &[]);
-            pattern_names::store_places(&mut doc, &mut model, places, keep);
+            pattern_names::store_places(&mut doc, places);
+            model.refingerprint_shared(&doc, keep);
         }
         cmd::old_sections::keep_faces(&mut doc, &mut model);
         let document_id = solidcraft_doc::ids::new_document_id();
@@ -3861,6 +3907,14 @@ impl Session {
             stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_param_cycle: None,
+            joint_value_hold: None,
+            joint_unsettled_now: false,
+            joint_unsettled_start: false,
+            joint_cycle_refused: false,
+            joint_release_refused: false,
+            joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             copies_made: Default::default(),
@@ -4479,6 +4533,8 @@ impl Session {
             joints_settled: self.joints_settled.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
+            joint_param_cycle: self.joint_param_cycle.clone(),
+            joint_unsettled_now: self.joint_unsettled_now,
             browser_stamp: self.browser_stamp,
             token_current: self.design_token_is_current(),
         }
@@ -4487,7 +4543,17 @@ impl Session {
     /// Put back what [`Session::before_change`] took, evaluating nothing. The undo steps and the
     /// design as saved were not touched, so an unchanged design is unchanged again.
     pub(crate) fn put_back(&mut self, before: BeforeChange) {
-        let BeforeChange { at, model, joints_settled, cam_tables_settled, joint_issues, browser_stamp, token_current } = before;
+        let BeforeChange {
+            at,
+            model,
+            joints_settled,
+            cam_tables_settled,
+            joint_issues,
+            joint_param_cycle,
+            joint_unsettled_now,
+            browser_stamp,
+            token_current,
+        } = before;
         // Before the model is put back: the one that goes forgets its fingerprints, not that one.
         self.forget_document_caches();
         self.doc = at.doc;
@@ -4501,6 +4567,8 @@ impl Session {
         self.joints_settled = joints_settled;
         self.cam_tables_settled = cam_tables_settled;
         self.joint_issues = joint_issues;
+        self.joint_param_cycle = joint_param_cycle;
+        self.joint_unsettled_now = joint_unsettled_now;
         self.browser_stamp = browser_stamp;
         if token_current {
             self.follow_design_token();
@@ -5218,7 +5286,11 @@ impl Session {
     /// what a motion study needs after each drive to rebuild the features that read where a part
     /// is placed (a cable's), where a solve would move floating chains the drive kept in place.
     pub(crate) fn evaluate_in_place(&mut self) {
-        if self.model.evaluate_shared(&self.doc) {
+        let evaluated = match self.held_design() {
+            Some(held) => self.model.evaluate_shared(&held),
+            None => self.model.evaluate_shared(&self.doc),
+        };
+        if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
     }
@@ -5413,10 +5485,17 @@ impl Session {
     }
 
     /// Evaluate deferred edits before a model-reading step and surface any deferred sketch or
-    /// feature failure so a batch can restore its run checkpoint and replay step by step.
+    /// feature failure, or a joint value the edits made circular, so a batch can restore its run
+    /// checkpoint and replay step by step.
     pub(crate) fn flush_deferred_edits_checked(&mut self) -> Result<()> {
         if self.deferred_dirty {
+            let was_unsettled = self.joint_unsettled_now;
+            self.joint_param_cycle = None;
             self.refresh();
+            if !was_unsettled && let Some(why) = self.joint_param_cycle.take() {
+                self.clear_deferred_edits();
+                return Err(EngineError::Other(why));
+            }
             if let Some(e) = self.take_deferred_edit_error() {
                 return Err(EngineError::Other(e));
             }
@@ -5777,6 +5856,11 @@ impl Session {
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         self.deferred_dirty = false;
         let mut solved = None;
+        // An unsettled design is looked at again at each refresh: its readers show the reason
+        // for as long as it is so, and the first refresh after it is put right sees that.
+        if self.joint_unsettled_now {
+            self.joints_settled = None;
+        }
         // Outside a command the design is as its joints left it, until its captured moves are replayed.
         let outside = self.stood.is_none();
         if outside {
@@ -5794,8 +5878,15 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = self.evaluate_with_drag();
+        // With a named joint value held by a drag, the design as it was held.
+        let evaluated = match self.held_design() {
+            Some(held) => self.model.evaluate_shared(&held),
+            None => self.evaluate_with_drag(),
+        };
         self.model.set_background_checks(false);
+        // What the first evaluation read of the joints' values, for the settle rule below.
+        let named_values = self.doc.has_joint_value_params() && self.joint_value_hold.is_none();
+        let mut evaluated_for = named_values.then(|| self.doc.clone());
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
@@ -5828,6 +5919,9 @@ impl Session {
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
             self.evaluate_after_occurrence_move(patterns_components, &no_keep);
+            if named_values {
+                evaluated_for = Some(self.doc.clone());
+            }
         }
         self.prune_sheet_sketch_edit();
         let held = std::mem::take(&mut self.hold_after_body_move);
@@ -5842,20 +5936,54 @@ impl Session {
             // model is evaluated again for the placements the design now holds, and the joints
             // solved for that model, a few times at most.
             let mut evaluated_after_solve = false;
-            for _ in 0..3 {
+            // A joint's named value may change the model once: the model is evaluated again for
+            // the values the solve came to, and those joints are solved again; the values may not
+            // change then (a feature that moves what a joint sits on would never settle). One
+            // solve more than the evaluations, to see that.
+            let mut value_evaluated = false;
+            // The values and placements the solves begin with, for a design that never settles.
+            // Taken after the component patterns placed their copies: a count that changed has
+            // changed the Pattern's own list too, which the way back leaves as it is.
+            let started = named_values.then(|| self.doc.clone());
+            let rounds = if named_values { 4 } else { 3 };
+            for round in 0..rounds {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {
                     jointed_copies = solution.jointed_copies.clone();
                     solved = Some(solution);
                 }
+                // Values that move matter when a feature reads one.
+                let moved_values = evaluated_for.as_ref().is_some_and(|read| self.doc.moved_joint_values_with_readers(read));
+                if moved_values && value_evaluated {
+                    if let (Some(read), Some(start)) = (evaluated_for.clone(), started.clone()) {
+                        self.fail_unsettled_readers(&read, &start);
+                    }
+                    evaluated_after_solve = false;
+                    break;
+                }
                 let moved = !Arc::ptr_eq(&before, &self.doc) && joint_solve_moved(&before.occurrences, &self.doc.occurrences);
                 drop(before);
-                if !moved {
+                if !moved_values && !moved {
                     evaluated_after_solve = false;
+                    break;
+                }
+                // Parts still move after three evaluations: this solve's placements are kept and the
+                // model is not evaluated for them again.
+                if round == 3 {
                     break;
                 }
                 self.evaluate_after_occurrence_move(patterns_components, &jointed_copies);
                 evaluated_after_solve = true;
+                if moved_values {
+                    value_evaluated = true;
+                }
+                if named_values {
+                    evaluated_for = Some(self.doc.clone());
+                }
+            }
+            // Welds sized by a joint's named value take the one the solves ended with.
+            if named_values {
+                self.follow_weld_expressions();
             }
             if want_joint_report && evaluated_after_solve {
                 solved = Some(solidcraft_doc::joints::solve(&self.doc, &self.model.state()));
@@ -5877,7 +6005,7 @@ impl Session {
                 jointed_copies = solidcraft_doc::joints::solve(&self.doc, &self.model.state()).jointed_copies;
             }
             if self.reconcile_component_patterns_if_changed(&jointed_copies) {
-                self.model.evaluate(&self.doc);
+                self.evaluate_design();
                 self.evaluations = self.evaluations.saturating_add(1);
             }
         }
@@ -5908,10 +6036,314 @@ impl Session {
                 solidcraft_doc::kernel::heals_tolerance_defects(),
             )
         });
+        self.joint_unsettled_now = self.joint_param_cycle.is_some();
         if outside {
             self.stood = None;
         }
         solved
+    }
+
+    /// [`solidcraft_doc::Model::evaluate`] of the design, held as [`Session::held_design`] says.
+    fn evaluate_design(&mut self) {
+        match self.held_design() {
+            Some(held) => self.model.evaluate(&held),
+            None => self.model.evaluate(&self.doc),
+        };
+    }
+
+    /// While per-frame commands run ([`Session::joint_value_hold`]): the design with each named
+    /// joint value as it was before the first frame, for the model to read. Its motion links and
+    /// limits are left out of the copy, so the value reads as it was held. `None` otherwise.
+    fn held_design(&self) -> Option<Arc<Document>> {
+        let hold = self.joint_value_hold.as_ref()?;
+        if !self.doc.has_joint_value_params() {
+            return None;
+        }
+        let mut held = (*self.doc).clone();
+        let named: Vec<(u64, usize)> = held
+            .assembly
+            .joints
+            .iter()
+            .flat_map(|j| j.value_params.iter().enumerate().filter(|(_, n)| n.is_some()).map(|(i, _)| (j.id, i)))
+            .collect();
+        for j in &mut held.assembly.joints {
+            let named_here: Vec<usize> = (0..j.value_params.len()).filter(|i| j.value_param(*i).is_some()).collect();
+            for i in named_here {
+                if let Some(&v) = hold.values.get(&(j.id, i)) {
+                    if j.values.len() <= i {
+                        j.values.resize(i + 1, 0.0);
+                    }
+                    if let Some(slot) = j.values.get_mut(i) {
+                        *slot = v;
+                    }
+                    if let Some(limit) = j.limits.get_mut(i) {
+                        *limit = None;
+                    }
+                }
+            }
+        }
+        held.assembly.links.retain(|l| !named.contains(&(l.b, l.ib)));
+        Some(Arc::new(held))
+    }
+
+    /// After the design stored what its results have already (the names of bodies, say): give the
+    /// results its fingerprints, so none is evaluated again. The first `keep` stand
+    /// ([`solidcraft_doc::Model::pinned_prefix`]). While a drag holds named joint values the
+    /// results are those of the held design and get its fingerprints: with the design's own, what
+    /// reads a value the drag changed would be taken as built when the drag ends.
+    pub(crate) fn keep_results(&mut self, keep: usize) {
+        match self.held_design() {
+            Some(held) => {
+                self.model.refingerprint_shared(&held, 0);
+                // The held design is dropped here, and another may get its address.
+                self.model.forget_fingerprints();
+            }
+            None => self.model.refingerprint_shared(&self.doc, keep),
+        }
+    }
+
+    /// The release of a held drag built what reads the named joint values: as after a command, welds
+    /// go to the new copies of their parts, and weld-on parts go along with the face they stand on,
+    /// in the drag's one undo step. `before` is the design with the values held, `was` its model,
+    /// `copies` the copies it had.
+    fn follow_released_values(&mut self, before: &Arc<Document>, was: &Arc<ModelState>, copies: &cmd::weld_along::CopiesBefore) {
+        if !self.doc.welds.is_empty() {
+            let patterned = has_component_pattern(before) || has_component_pattern(&self.doc);
+            cmd::weld_along::follow_copies(self, before, copies, patterned);
+        }
+        if !self.doc.weld_parts.is_empty()
+            && let Err(why) = cmd::weld_on::keep::trim(self, before)
+        {
+            log::warn!("weld-on parts after a joint drag: {why}");
+        }
+        if let Some((doc, was)) = cmd::weld_on::keep::since(self, before, Some(was))
+            && !Arc::ptr_eq(&was, &self.model.state())
+            && let Err(why) = cmd::weld_on::keep::follow(self, &doc, &was)
+        {
+            log::warn!("weld-on parts after a joint drag: {why}");
+        }
+    }
+
+    /// Start or end the hold of [`Session::joint_value_hold`] for command `id` with `params`: a
+    /// `joint.drive` or `joint.reach` with `frame: true` is a frame of a drag on the design, which
+    /// takes the named values as they are now unless they are held already. Any command without
+    /// it, the release included, ends the hold with one refresh that builds what reads the values
+    /// the drag came to. If that finds a feature changing a value it reads, the command fails and
+    /// the design goes back to where the drag started.
+    fn hold_joint_values(&mut self, id: &str, params: &Value) -> Result<()> {
+        let frame = matches!(id, "joint.drive" | "joint.reach") && params.get("frame").and_then(Value::as_bool) == Some(true);
+        if frame {
+            if self.joint_value_hold.is_none() && self.doc.has_joint_value_params() {
+                self.joint_hold_pushed = false;
+                self.joint_hold_superseded.clear();
+                self.joint_value_hold = Some(Arc::new(JointHold {
+                    values: self.doc.joint_value_params().into_iter().map(|p| ((p.joint, p.index), p.value.v)).collect(),
+                    start: self.doc.clone(),
+                    unsettled: self.joint_unsettled_now,
+                    undo_len: self.undo.len(),
+                    ids: self.ids.clone(),
+                    design_revision: self.design_revision.clone(),
+                    pending_joint_bases: self.pending_joint_bases.clone(),
+                }));
+            }
+            return Ok(());
+        }
+        if self.joint_value_hold.is_none() {
+            return Ok(());
+        }
+        // The copies and the pieces of joined Patterns as the frames left them, of the design as it
+        // is still held: what the build below adds is new.
+        self.note_pattern_pieces();
+        let copies = self.snapshot_copy_bodies();
+        // The design and model of the last frame, its values still held: what welds and weld-on parts
+        // are followed from.
+        cmd::weld_along::look_at_copies(self);
+        let welded = !self.doc.welds.is_empty() || !self.doc.weld_parts.is_empty();
+        let held = welded.then(|| (self.held_design().unwrap_or_else(|| self.doc.clone()), self.model.state()));
+        let Some(hold) = self.joint_value_hold.take() else { return Ok(()) };
+        self.joint_hold_pushed = false;
+        let superseded = std::mem::take(&mut self.joint_hold_superseded);
+        self.joint_param_cycle = None;
+        // A cycle found now fails the release and puts the start design back.
+        self.joint_release_refused = !hold.unsettled;
+        self.refresh();
+        self.joint_release_refused = false;
+        match self.joint_param_cycle.take() {
+            Some(why) if !hold.unsettled => {
+                self.undo.truncate(hold.undo_len);
+                for (at, dropped) in superseded {
+                    self.redo.insert(at.min(self.redo.len()), dropped);
+                }
+                self.ids = hold.ids.clone();
+                self.design_revision = hold.design_revision.clone();
+                self.pending_joint_bases = hold.pending_joint_bases.clone();
+                self.doc_generation = self.doc_generation.wrapping_add(1);
+                self.doc = hold.start.clone();
+                // Brought back as it was, not moved from where the refused solve left it.
+                self.stood = None;
+                self.refresh();
+                Err(EngineError::Other(why))
+            }
+            _ => {
+                // As after a command: joined Patterns' pieces keep their names, new copies look
+                // like their source and new rows get their item numbers.
+                let built = self.doc.clone();
+                self.settle_pattern_names();
+                let numbered = self.doc.clone();
+                if cmd::record_item_numbers(self) {
+                    self.refresh_render(&numbered);
+                }
+                self.inherit_new_copy_appearances(&copies);
+                self.pin_body_names();
+                self.pin_dropped_link_names();
+                self.settle_cap_names();
+                if let Some((before, was)) = held {
+                    self.follow_released_values(&before, &was, &copies);
+                    // (an undo right after gives none of their ids to something else, #28014)
+                    self.issued_ids = self.issued_ids.max(self.doc.next_id);
+                }
+                if !Arc::ptr_eq(&built, &self.doc) && *built != *self.doc {
+                    self.commit_design_token();
+                }
+                // The frames kept every step they pushed: the history is trimmed once, now.
+                self.trim_undo_history();
+                Ok(())
+            }
+        }
+    }
+
+    /// End the hold of a drag whose frames ran on the design with `frame` ([`Session::joint_value_hold`])
+    /// without another command: its release, which builds once what reads the values the drag
+    /// came to. Nothing when no hold is on; an error, with the design back where the drag began,
+    /// when a feature changes a value it reads.
+    pub fn end_joint_value_hold(&mut self) -> Result<()> {
+        if frames::depth() > 0 {
+            return Ok(());
+        }
+        self.hold_joint_values("", &Value::Null)
+    }
+
+    /// Take `before` as the newest undo step, and end what could be redone in its part (the other
+    /// parts' redo steps still hold, as undo puts back only the part a step changed). With `keep`
+    /// the history is not trimmed yet and the redo steps dropped are returned with their places,
+    /// for a command that is then refused; without it they are gone.
+    fn push_step(&mut self, before: Snapshot, keep: bool) -> Vec<(usize, Snapshot)> {
+        let part = before.part;
+        self.undo.push(before);
+        if !keep {
+            self.trim_undo_history();
+            self.redo.retain(|step| step.part != part);
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.redo.len());
+        for (at, step) in std::mem::take(&mut self.redo).into_iter().enumerate() {
+            if step.part == part {
+                dropped.push((at, step));
+            } else {
+                kept.push(step);
+            }
+        }
+        self.redo = kept;
+        dropped
+    }
+
+    /// [`Session::push_step`] for a command that may be a frame of a held drag: the first frame
+    /// pushes the step (its `before` is the design the drag began with), the frames after it
+    /// push none, and `None` says so.
+    fn push_drag_step(&mut self, before: Snapshot, keep: bool) -> Option<Vec<(usize, Snapshot)>> {
+        if self.joint_value_hold.is_some() {
+            if self.joint_hold_pushed {
+                return None;
+            }
+            self.joint_hold_pushed = true;
+            let dropped = self.push_step(before, keep);
+            self.joint_hold_superseded = dropped.clone();
+            return Some(dropped);
+        }
+        Some(self.push_step(before, keep))
+    }
+
+    /// A refresh found a feature that changes a joint value it reads: the reason is kept for the
+    /// command to fail with, and the readers show it as their error meanwhile.
+    fn fail_unsettled_readers(&mut self, read: &Document, start: &Document) {
+        let why = self.joint_param_cycle_message(read);
+        let readers: Vec<u64> = self
+            .doc
+            .joint_values_moved_since(read)
+            .into_iter()
+            .flat_map(|p| self.doc.features_using_param(&p.name))
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .collect();
+        // The design goes back to the values and placements the solves began with, and the
+        // model is built for them: model and design agree, and a design that stays unsettled
+        // does not creep one solve further with each refresh.
+        // (Not when the command is refused and puts its design back anyway.)
+        if !(self.joint_release_refused || self.joint_cycle_refused && frames::depth() > 0) {
+            let doc = self.doc_mut();
+            doc.assembly.joints.clone_from(&start.assembly.joints);
+            doc.occurrences.clone_from(&start.occurrences);
+            if self.stood.is_some() {
+                self.stood = Some(self.doc.clone());
+            }
+            self.evaluate_design();
+            self.evaluations = self.evaluations.saturating_add(1);
+            self.joints_settled = None;
+            self.model.mark_failed(&readers, &why);
+        }
+        self.joint_param_cycle = Some(why);
+    }
+
+    /// The reason a refresh refused to settle: `read` is the design the model was evaluated for;
+    /// the named joint values are not what the model read, after the model was evaluated again
+    /// for them.
+    fn joint_param_cycle_message(&self, read: &Document) -> String {
+        let moved = self.doc.joint_values_moved_since(read);
+        let first = moved.iter().find(|p| !self.doc.features_using_param(&p.name).is_empty()).or(moved.first());
+        let Some(first) = first else { return "a joint value changes the model that reads it".into() };
+        let name = &first.name;
+        let list = |names: Vec<String>| names.into_iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let readers: Vec<String> =
+            self.doc.features_using_param(name).into_iter().filter_map(|id| self.doc.feature(id)).take(3).map(|f| f.name.clone()).collect();
+        // The joints whose values moved with it: the loop the readers' geometry reaches.
+        let was = solidcraft_doc::joints::joint_values(&read.assembly);
+        let now = solidcraft_doc::joints::joint_values(&self.doc.assembly);
+        let mut joints: Vec<String> = self
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .filter(|j| {
+                let (a, b) = (was.get(&j.id), now.get(&j.id));
+                a.zip(b).is_some_and(|(a, b)| {
+                    a.iter().zip(b).enumerate().any(|(i, (x, y))| {
+                        let tolerance = if j.kind.is_angle(i) {
+                            solidcraft_doc::joints::SOLVED_PLACEMENT_RAD
+                        } else {
+                            solidcraft_doc::joints::SOLVED_PLACEMENT_MM
+                        };
+                        (x - y).abs() > tolerance
+                    })
+                })
+            })
+            .map(|j| j.name.clone())
+            .collect();
+        joints.truncate(4);
+        if joints.is_empty() {
+            joints.push(first.joint_name.clone());
+        }
+        let (readers_text, uses, changes) = match readers.len() {
+            0 => ("the features that use it".to_string(), "use", "change"),
+            1 => (list(readers), "uses", "changes"),
+            _ => (list(readers), "use", "change"),
+        };
+        let (joint_word, sit) = if joints.len() == 1 { ("joint", "sits") } else { ("joints", "sit") };
+        format!(
+            "`{name}` is circular: {readers_text} {uses} it and {changes} geometry that {joint_word} {} {sit} on, which changes `{name}`. \
+             Put the joint origin on geometry the feature does not change (an origin plane, an earlier sketch point).",
+            list(joints)
+        )
     }
 
     /// Reconcile component pattern copies against the current model and occurrence poses,
@@ -5933,11 +6365,11 @@ impl Session {
         if patterns_components {
             self.reconcile_component_patterns_if_changed(keep);
         }
-        self.model.evaluate(&self.doc);
+        self.evaluate_design();
         self.evaluations = self.evaluations.saturating_add(1);
         self.sync_capture_position_state();
         if patterns_components && self.reconcile_component_patterns_if_changed(keep) {
-            self.model.evaluate(&self.doc);
+            self.evaluate_design();
             self.evaluations = self.evaluations.saturating_add(1);
             self.sync_capture_position_state();
         }
@@ -6321,7 +6753,7 @@ impl Session {
         let keep = self.model.pinned_prefix(&self.doc, &[]);
         self.doc_mut().body_origins = Arc::new(origins);
         if !self.model.is_shown_only() {
-            self.model.refingerprint_shared(&self.doc, keep);
+            self.keep_results(keep);
         }
     }
 
@@ -6419,7 +6851,7 @@ impl Session {
         let keep = (!marked.is_empty() && self.model.fingerprinted_for(&self.doc)).then(|| self.model.pinned_prefix(&self.doc, &marked.features()));
         self.doc = doc;
         if let Some(keep) = keep {
-            self.model.refingerprint_shared(&self.doc, keep);
+            self.keep_results(keep);
         }
     }
 
@@ -6443,7 +6875,7 @@ impl Session {
         let keep = self.model.pinned_prefix(&self.doc, &marked.features());
         self.mark_names(&marked);
         // By pick or counted, the bodies have the same names: no result changes, so none is evaluated.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
         self.names_pinned = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
     }
 
@@ -6485,7 +6917,7 @@ impl Session {
         // No result reads it, so none is evaluated again.
         let keep = self.model.pinned_prefix(&self.doc, &[]);
         self.doc_mut().copied_bodies = Arc::new(copied);
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     // Only a table that proves mutual exclusion may keep a requested name through overlap.
@@ -6873,7 +7305,7 @@ impl Session {
         }
         doc.reserved_body_names.extend(reserve);
         // The pinned names are the ones the bodies have: no result changes, so none is evaluated.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     /// Whether a link of a sketch still has the guessed name its design dropped as it opened.
@@ -6926,7 +7358,7 @@ impl Session {
         let keep = self.model.pinned_prefix(&self.doc, &ids);
         store_link_names(self.doc_mut(), pins);
         // The stored names are the ones the evaluation found: no result changes.
-        self.model.refingerprint_shared(&self.doc, keep);
+        self.keep_results(keep);
     }
 
     /// Give the names an older build gave the caps of two-sided extrudes, and that could not be
@@ -7284,7 +7716,7 @@ impl Session {
             }
         }
         if changed {
-            self.model.refingerprint_shared(&self.doc, keep);
+            self.keep_results(keep);
             if let Ok(mut cache) = self.world_cache.lock()
                 && let Some(cache) = cache.as_mut()
                 && Arc::as_ptr(&cache.doc) as usize == before_ptr
@@ -7467,6 +7899,12 @@ impl Session {
         let solved = self.refresh_with_joint_report(true);
         if token_current {
             self.follow_design_token();
+        }
+        // The edit makes a feature change a joint value it reads: refused, the design is restored.
+        if let Some(why) = self.joint_param_cycle.take()
+            && !self.joint_unsettled_start
+        {
+            return Err(EngineError::Other(why));
         }
         // On a configuration switch (`Unsolvable::Keep`, #28994), the sketches a value edit would
         // refuse keep their stored shape and are reported instead: by id, and as `<name>: <why>`.
@@ -7988,6 +8426,10 @@ impl Session {
         if let Some(form) = &form_before {
             self.remember_form_at_checkpoints_from(form);
         }
+        // The end of a drag builds what reads its values before the command's own step is taken.
+        if frames::depth() == 0 {
+            self.hold_joint_values(spec.id, params)?;
+        }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
         let history_before = (spec.id == "plugin.run").then(|| (self.undo.clone(), self.redo.clone()));
@@ -8070,6 +8512,15 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
+        self.joint_param_cycle = None;
+        self.joint_unsettled_start = self.joint_unsettled_now;
+        self.joint_cycle_refused = outermost && spec.undoable && !self.joint_unsettled_start;
+        // This execute's own undo step, when a joint value is in play: pushed without trimming the
+        // history (trimming waits for the verdict below, as it would lose the oldest step to a
+        // command that then fails), with the redo steps it drops and where they were.
+        let mut pushed_step = false;
+        let mut deferred_trim = false;
+        let mut superseded: Vec<(usize, Snapshot)> = Vec::new();
         let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
         let track_copy_appearances = outermost
             && live.is_none()
@@ -8121,7 +8572,7 @@ impl Session {
                 self.mark_names(&marked);
             }
             if let Some(keep) = keep {
-                self.model.refingerprint_shared(&self.doc, keep);
+                self.keep_results(keep);
             }
             self.share_design_revision(from);
             Some(Arc::downgrade(&self.doc))
@@ -8244,6 +8695,36 @@ impl Session {
             }
             r => r,
         };
+        // A joint value that would read itself, or a Component Pattern that reads one
+        // (`Document::joint_value_problem`): refused, the design goes back as it was. A design
+        // that already had the problem is not the command's to refuse.
+        let r = match r {
+            Ok(done)
+                if outermost
+                    && spec.undoable
+                    && self.replacements == replacements
+                    && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                    && !Arc::ptr_eq(&self.doc, &before.doc)
+                    && (self.doc.has_joint_value_params() || before.doc.has_joint_value_params()) =>
+            {
+                // Or a named value gone (its joint removed by a group delete or a component's
+                // removal) while something still reads it.
+                let problem = self
+                    .doc
+                    .joint_value_problem()
+                    .filter(|_| before.doc.joint_value_problem().is_none())
+                    .or_else(|| self.doc.joint_value_vanished(&before.doc));
+                match problem {
+                    Some(why) => {
+                        // Deleting the component being worked in moved the user to the top.
+                        (self.active_component, self.active_occurrence_path) = active_before.clone();
+                        Err(EngineError::Other(why))
+                    }
+                    None => Ok(done),
+                }
+            }
+            r => r,
+        };
         // New/open/recover can replace the Session. Device ownership belongs to the host,
         // so its capability metadata survives those document lifecycle commands.
         self.render_viewport = host_viewport;
@@ -8340,12 +8821,14 @@ impl Session {
                         }
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
-                        let part = before.part;
                         before.plugin_owner = self.plugin_state.step_owner.take();
                         before.active_switch = self.active_switch_since(&active_before);
-                        self.undo.push(before);
-                        self.trim_undo_history();
-                        self.redo.retain(|step| step.part != part);
+                        let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
+                        if let Some(dropped) = self.push_drag_step(before, in_play) {
+                            pushed_step = true;
+                            deferred_trim = in_play;
+                            superseded = dropped;
+                        }
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
@@ -8516,10 +8999,12 @@ impl Session {
                         self.note_redo_changes(&previous_doc, hidden, model_step);
                     }
                 } else if sectioned && spec.undoable {
-                    let part = before.part;
-                    self.undo.push(before);
-                    self.trim_undo_history();
-                    self.redo.retain(|step| step.part != part);
+                    let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
+                    if let Some(dropped) = self.push_drag_step(before, in_play) {
+                        pushed_step = true;
+                        deferred_trim = in_play;
+                        superseded = dropped;
+                    }
                 } else if had_deferred
                     && !self.deferred_dirty
                     && outermost
@@ -8541,19 +9026,67 @@ impl Session {
                         v["failing"] = serde_json::json!(failing);
                     }
                 }
-                if let Some(warned) = warned_before {
-                    cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
-                }
-                if let Some(before) = joints_before {
-                    cmd::add_failing_joints(&mut v, self, &before);
-                }
-                if outermost && live.is_none() && self.replacements == replacements {
-                    let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
-                    if !ignored.is_empty() {
-                        cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
+                // The refresh found a feature that changes a joint value it reads: the command
+                // fails, and the design, the undo step and the redo steps are as they were.
+                match self.joint_param_cycle.take() {
+                    Some(why) if outermost && spec.undoable && self.replacements == replacements && !self.joint_unsettled_start => {
+                        if let Some((nets, comb)) = before_inspection_picks {
+                            self.control_nets = nets;
+                            self.comb = comb;
+                        }
+                        // No settle check runs during a hold, so no frame of a drag is ever refused.
+                        debug_assert!(self.joint_value_hold.is_none(), "no settle check runs during a hold");
+                        if pushed_step && let Some(step) = self.undo.pop() {
+                            // The drag's step is gone, so its next frame pushes one again.
+                            self.joint_hold_pushed = false;
+                            for (at, dropped) in std::mem::take(&mut superseded) {
+                                self.redo.insert(at.min(self.redo.len()), dropped);
+                            }
+                            // (The hold's copy of those steps is the same ones: they are back already.)
+                            self.joint_hold_superseded.clear();
+                            self.ids = ids;
+                            self.design_revision = design_before;
+                            self.document_id = identity_before;
+                            self.doc_generation = self.doc_generation.wrapping_add(1);
+                            self.doc = step.doc;
+                            self.active_sketch = step.active_sketch;
+                            self.sketching_view = step.sketching_view;
+                            self.pending_moves = step.pending_moves;
+                            self.exploded = step.exploded;
+                            self.exploded_view = step.exploded_view;
+                            self.pending_move_records = step.pending_move_records;
+                            self.pending_joint_bases = step.pending_joint_bases;
+                            self.last_capture_state = step.last_capture_state;
+                            self.visibility = step.visibility;
+                            self.bodies_hidden_together = step.bodies_hidden_together;
+                            // Where new geometry goes is not in the design: it goes back here.
+                            (self.active_component, self.active_occurrence_path) = active_before.clone();
+                            // Brought back as it was, not moved from where the refused solve left it.
+                            self.stood = None;
+                            self.refresh();
+                        }
+                        Err(EngineError::Other(why))
+                    }
+                    _ => {
+                        // (Not in a drag's frames: the release trims, or takes its steps back.)
+                        if deferred_trim && self.joint_value_hold.is_none() {
+                            self.trim_undo_history();
+                        }
+                        if let Some(warned) = warned_before {
+                            cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
+                        }
+                        if let Some(before) = joints_before {
+                            cmd::add_failing_joints(&mut v, self, &before);
+                        }
+                        if outermost && live.is_none() && self.replacements == replacements {
+                            let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
+                            if !ignored.is_empty() {
+                                cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
+                            }
+                        }
+                        Ok(v)
                     }
                 }
-                Ok(v)
             }
             Err(e) => {
                 if let Some((undo, redo)) = history_before {
@@ -9217,6 +9750,14 @@ impl Session {
             stood: self.stood.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
+            joint_param_cycle: None,
+            joint_value_hold: self.joint_value_hold.clone(),
+            joint_unsettled_now: self.joint_unsettled_now,
+            joint_unsettled_start: self.joint_unsettled_start,
+            joint_cycle_refused: false,
+            joint_release_refused: false,
+            joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             joint_issues_known: self.joint_issues_known,
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
@@ -9544,6 +10085,14 @@ impl Session {
             stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_param_cycle: None,
+            joint_value_hold: None,
+            joint_unsettled_now: false,
+            joint_unsettled_start: false,
+            joint_cycle_refused: false,
+            joint_release_refused: false,
+            joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             copies_made: Default::default(),
@@ -9960,6 +10509,14 @@ impl Session {
                 }
             }
             return Err(EngineError::Other("the design changed while the feature was computing".into()));
+        }
+        // A drag's frames held the named joint values on the copy: what reads them is built there
+        // now. When that is refused nothing of the copy is taken.
+        if self.joint_value_hold.is_none() && prepared.computed.joint_value_hold.is_some() {
+            prepared.computed.end_joint_value_hold()?;
+            if let Some(last) = prepared.steps.last_mut() {
+                last.after = prepared.computed.doc.clone();
+            }
         }
         if let Some(plugin) = prepared.computed.plugin_state.pending_own_undo.take() {
             if prepared.steps.len() != 1 || prepared.steps.iter().any(|step| step.changed) {
@@ -11466,12 +12023,14 @@ fn sketch_has_value_inputs(sketch: &solidcraft_sketch::Sketch) -> bool {
     sketch.constraints.iter().any(|c| c.param.is_some() && !c.driven) || !sketch.wire_constraints.is_empty() || !sketch.patterns.is_empty()
 }
 
-/// Parameter names that are driven sketch dimensions or transitively depend on one.
+/// Parameter names that are driven sketch dimensions or joints' named values, or transitively
+/// depend on one: a rebuild or a joint solve can still change them.
 fn driven_affected_params(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
-    if !doc.has_driven_params() {
+    if !doc.has_driven_params() && !doc.has_joint_value_params() {
         return std::collections::HashSet::new();
     }
-    let mut affected: std::collections::HashSet<String> = doc.driven_params().into_iter().map(|d| d.name).collect();
+    let mut affected: std::collections::HashSet<String> =
+        doc.driven_params().into_iter().map(|d| d.name).chain(doc.joint_value_params().into_iter().map(|p| p.name)).collect();
     let defs = doc.param_defs();
     let mut readers: std::collections::HashMap<String, Vec<&str>> = std::collections::HashMap::new();
     for def in &defs {

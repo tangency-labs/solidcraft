@@ -8,7 +8,7 @@ use super::Drawing;
 use super::view::View;
 use crate::Document;
 use crate::drawing_view::{JointPose, Pose};
-use crate::joints::JointKind;
+use crate::joints::{JointKind, same_pose, same_poses};
 
 /// The joints whose type changed: the type each had and the one it has.
 type Changed = BTreeMap<u64, (JointKind, JointKind)>;
@@ -90,7 +90,7 @@ fn followed(drawing: &Drawing, changed: &Changed, known: Option<&Drawing>) -> Op
         }
         let mut next = settings.clone();
         if let Some(pose) = &settings.pose {
-            next.pose = Some(match known_pose.filter(|known| carried(known, &back).0 == *pose) {
+            next.pose = Some(match known_pose.filter(|known| same_pose(&carried(known, &back).0, pose)) {
                 Some(known) => known.clone(),
                 None => {
                     let (now, gone) = carried(pose, changed);
@@ -101,7 +101,7 @@ fn followed(drawing: &Drawing, changed: &Changed, known: Option<&Drawing>) -> Op
             });
         }
         if let Some(overlays) = &settings.overlays {
-            next.overlays = Some(match known_overlays.filter(|known| carried_overlays(known, &back).0 == *overlays) {
+            next.overlays = Some(match known_overlays.filter(|known| same_poses(&carried_overlays(known, &back).0, overlays)) {
                 Some(known) => known.into(),
                 None => {
                     let (now, gone) = carried_overlays(overlays, changed);

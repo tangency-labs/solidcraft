@@ -53,6 +53,7 @@ pub(super) fn copy_parameter_names(doc: &Document) -> BTreeSet<String> {
         .map(|p| p.name)
         .chain(doc.text_params.iter().map(|p| p.name.clone()))
         .chain(doc.driven_params().into_iter().map(|p| p.name))
+        .chain(doc.joint_value_params().into_iter().map(|p| p.name))
         .chain(doc.user_parameter_groups.groups().iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.clone()))
         .collect()
 }
@@ -120,7 +121,16 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
             return Err(bad(CMD, "copied parameter references exceed work limit"));
         }
         if used.insert(name.clone()) {
-            let p = definitions.get(&name).ok_or_else(|| bad(CMD, format!("copied sketch uses missing parameter {name}")))?;
+            let p = definitions.get(&name).ok_or_else(|| {
+                bad(
+                    CMD,
+                    if source.is_joint_value_param(&name) {
+                        format!("the copied sketch reads `{name}`, the value of a joint that does not come with it; type a number there first")
+                    } else {
+                        format!("copied sketch uses missing parameter {name}")
+                    },
+                )
+            })?;
             pending.extend(solidcraft_doc::expr::references(&p.expr));
         }
     }

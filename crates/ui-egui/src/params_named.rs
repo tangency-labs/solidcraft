@@ -722,6 +722,12 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     response
 }
 
+/// Whether the row menu offers Demote, which turns a model parameter into a dimension: not a user
+/// parameter, and not a joint value, which is named (and cleared) in its joint's dialogs.
+pub(super) fn can_demote(r: &Row) -> bool {
+    !matches!(r.source.as_str(), "user" | "joint")
+}
+
 pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row, members: &[&Row]) -> egui::Response {
     if !named(r) {
         return ui
@@ -744,9 +750,9 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     if !r.group.is_empty() {
         items.push(ui_kit::Item::action("show_model", tr!("parameters.redesign.show_model"), "select"));
     }
-    if r.source != "user" {
+    if can_demote(r) {
         items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
-    } else {
+    } else if r.source == "user" {
         items.push(ui_kit::Item::action("delete", solidcraft_ui_text::tr_label("Delete"), "delete"));
         if !d.redesign.narrow && !d.user_groups.is_empty() && (response.clicked() || ui_kit::Menu::response_is_open(&response)) {
             items.push(group_destinations(d, r));

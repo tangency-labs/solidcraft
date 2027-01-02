@@ -800,8 +800,9 @@ fn drawing_from(
         // (Break Link), keep their references.
         let then = bodies_as_in(step, then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
-        // And its views' positions follow the joints that changed their type since.
-        let then = step.drawing_as_jointed_in(&then, &doc, doc.drawing(id).map(|now| &**now)).map_or(then, Arc::new);
+        // And its views' positions follow the joints that changed their type since, and keep their
+        // place under a joint zero set since.
+        let then = step.drawing_as_posed_in(&then, &doc).map_or(then, Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -813,7 +814,7 @@ fn drawing_from(
 }
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies and the
-/// parameters as the step does.
+/// parameters, and numbering joint positions, as the step does.
 fn drawings_from(
     mut step: Arc<Document>,
     now: &Document,
@@ -824,9 +825,10 @@ fn drawings_from(
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
         let bodies = bodies_as_in(now, n, &step, explicit);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
-        let renamed = now.drawing_as_jointed_in(renamed.as_ref().unwrap_or(n), &step, Some(&**d)).or(renamed);
+        // Its views' positions as the step's joint types and zeros number them.
+        let renamed = now.drawing_as_posed_in(renamed.as_ref().unwrap_or(n), &step).or(renamed);
         match renamed {
-            // The step's own `Arc` when only the rename differs, so the step's design is reused.
+            // The step's own `Arc` when only the rename or the zeros differ, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
         }

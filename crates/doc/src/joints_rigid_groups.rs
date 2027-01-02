@@ -155,6 +155,7 @@ pub(super) fn rigid_joint(id: u64, name: String, a: u64, m: &crate::Mat, b: u64)
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         reverse: false,
         flip: true,
         offset: 0.0,

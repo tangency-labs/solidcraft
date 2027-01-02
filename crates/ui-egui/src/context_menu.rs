@@ -2561,7 +2561,14 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         }
         .with(json!({ "joint": id })),
         act("ui.editJointLimits", "Edit Joint Limits", "joint").with(json!({ "joint": id })).on(!rigid),
+        // Edit Joint on its Parameters section: a name makes a joint value a parameter features read.
+        act("ui.nameJointValue", tr!("ui.name_joint_value"), "rename")
+            .with(json!({ "joint": id }))
+            .on(crate::dialogs_assembly::names_values(app, id)),
         act("ui.driveJoint", "Drive Joint", "drive").with(json!({ "joint": id })).on(!rigid),
+        act("ui.setJointZero", tr!("ui.set_zero_here"), "joint")
+            .with(json!({ "joint": id }))
+            .on(crate::dialogs_assembly::offers_zero(app, id)),
         act("ui.animateJoint", "Animate Joint", "play").with(json!({ "joint": id })).on(!rigid && !j.suppressed),
         act("ui.findJoint", "Find in Window", "fit").with(json!({ "joint": id })),
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),

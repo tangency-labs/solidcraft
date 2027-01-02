@@ -640,11 +640,15 @@ impl Drag {
 }
 
 /// Apply either a scalar drive or a coupled planar turn with the same cancellable undo step.
-fn apply_frame(app: &mut SolveApp, step: &mut Option<(usize, Arc<Document>)>, command: &str, params: serde_json::Value) {
+/// It runs with `frame`: the engine leaves what reads named joint values as it was until the
+/// release, and only the drag's first frame adds an undo step.
+fn apply_frame(app: &mut SolveApp, step: &mut Option<(usize, Arc<Document>)>, command: &str, mut params: serde_json::Value) {
+    params["frame"] = json!(true);
     let own = if step.is_some() { app.session.undo.pop() } else { None };
     let before = app.session.doc.clone();
     let reply = app.run_now(command, params);
-    let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
+    // A frame pushed a step when the one on top goes back to the design before it.
+    let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc) && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, &before));
     if let Some(own_step) = own {
         if pushed {
             app.session.undo.pop();
@@ -862,6 +866,10 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
             }
             Frames::Applied { checkpoint, .. } => {
                 app.viewport.joint_motions = None;
+                // The release builds what reads the joint values the frames held.
+                if let Err(e) = app.session.end_joint_value_hold() {
+                    app.set_status(e.to_string(), true);
+                }
                 if let Some(checkpoint) = checkpoint {
                     let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":true}));
                 }
@@ -1879,6 +1887,48 @@ mod tests {
             assert_eq!(h.app.session.visibility, shown_before, "the next undo takes back that edit ({hide})");
             assert_eq!(value(&h), at_rest, "and only that edit ({hide})");
         }
+    }
+
+    /// A handle drag on the design sends its frames with `frame`: a box whose height reads the
+    /// slider's named value stays as it was while the part moves, the release builds it once for
+    /// where the drag ended, and the drag is one undo step on top of the edit before it.
+    #[test]
+    fn a_handle_drag_on_the_design_leaves_what_reads_the_joint_value_until_the_release() {
+        let (mut h, joint) = assembly("slider", Vec3::X, false);
+        let selection = h.app.session.selection.clone();
+        h.app.run("parameters.name_joint_value", json!({"joint":joint,"name":"slide"})).unwrap();
+        h.app.run("component.create", json!({"name":"Reader"})).unwrap();
+        h.app.run("solid.box", json!({"length":4,"width":4,"height":"slide + 1 mm","corner":[100,0,0],"body_name":"Reader"})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+        h.app.session.selection = selection;
+        move_with_handles(&mut h);
+        h.frames(3);
+        let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+        let proj = projection(&h);
+        let r = radius(&proj, &a).unwrap();
+        let start = a.origin + a.axis * r * 0.7;
+        let (from, to) = (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap());
+        let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+        let reader = |h: &Harness| h.app.session.model.state().body("Reader").and_then(|b| b.volume()).unwrap_or(f64::NAN);
+        let (undo, at_rest, volume) = (h.app.session.undo.len(), value(&h), reader(&h));
+        assert!(volume.is_finite(), "the reader is built");
+        pointer(&mut h, from, true);
+        move_to(&mut h, to);
+        assert!(active(&h.app) && began_on(&h.app).is_none(), "the drag's frames run on the design");
+        assert_ne!(value(&h), at_rest, "a frame moved the part");
+        assert!((reader(&h) - volume).abs() < 1e-9, "the reader stays as it was while the drag runs: {} -> {}", volume, reader(&h));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        pointer(&mut h, to, false);
+        assert!(!active(&h.app), "the release ends the drag");
+        let moved = value(&h).unwrap_or(f64::NAN) - at_rest.unwrap_or(f64::NAN);
+        let released = reader(&h);
+        assert!((released - volume - 16.0 * moved).abs() < 1e-6, "the release builds the reader once for the value: {volume} -> {released}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "the release adds no step");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(value(&h), at_rest, "undo takes the drag back");
+        assert!((reader(&h) - volume).abs() < 1e-9, "and the reader with it");
+        assert!(h.app.session.doc.find_component("Reader").is_some(), "and only the drag");
     }
 
     /// Two flexible occurrences of one hinge design, both held still: `hinge:1` where its design

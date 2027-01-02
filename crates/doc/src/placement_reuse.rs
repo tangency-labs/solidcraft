@@ -1579,6 +1579,9 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         && *hidden_sketch_copies == b.hidden_sketch_copies
         && *placement_orders == b.placement_orders
         && *point_clouds == b.point_clouds
+        // A joint's value is a parameter features read, so a joint that moved is not a placement
+        // only (`assembly` is left out above).
+        && a.joint_value_table() == b.joint_value_table()
 }
 
 /// Compare component fields that geometry evaluation can read; display and metadata fields

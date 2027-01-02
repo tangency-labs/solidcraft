@@ -282,7 +282,7 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
         let keep = s.model.pinned_prefix(&s.doc, &[id]);
         let feature = s.doc_mut().feature_mut(id).ok_or_else(|| bad(MESH, "missing mesh feature"))?;
         feature.scan_mesh_source = Some(saved.into());
-        s.model.refingerprint_shared(&s.doc, keep);
+        s.keep_results(keep);
         report.feature = Some(id);
         report.body = Some(body.to_owned());
     }

@@ -240,6 +240,9 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
     enter
 }
 
+/// How many frames after a section was asked for (`Field::reveal_in_view`) the form still scrolls to it.
+const REVEAL_FRAMES: u64 = 2;
+
 /// A partially obscured editor accepts automation input only in its visible part.
 fn visible_target(ui: &egui::Ui, target: &str, rect: egui::Rect) {
     crate::scenario::publish_rect(target, rect);
@@ -275,10 +278,31 @@ fn show(
             offer_variable(ui, value);
             enter
         }
-        Element::Text { label, value, placeholder, changed } => {
-            let (entered, edited) = kit::text_row(ui, label, value, placeholder);
+        Element::Text { label, value, placeholder, changed, keyboard } => {
+            let Some(ask) = keyboard else {
+                let (entered, edited) = kit::text_row(ui, label, value, placeholder);
+                if let Some(changed) = changed {
+                    *changed = edited;
+                }
+                return entered;
+            };
+            let (entered, response) = kit::row(ui, label, |ui| kit::text_field_reserving(ui, value, placeholder, 0.0));
             if let Some(changed) = changed {
-                *changed = edited;
+                *changed = response.changed();
+            }
+            if *ask {
+                // A press still under way (the menu entry that opened the form) would take the
+                // keyboard straight back.
+                let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+                if ui.memory(|m| m.has_focus(response.id)) {
+                    *ask = false;
+                } else {
+                    if !pointer_busy {
+                        response.request_focus();
+                        kit::select_all_text(ui.ctx(), response.id, value);
+                    }
+                    ui.ctx().request_repaint();
+                }
             }
             entered
         }
@@ -363,11 +387,29 @@ fn show(
             kit::value_row(ui, label, text);
             false
         }
-        Element::Section { label, expanded, reveal, children } => {
+        Element::Section { label, expanded, reveal, scroll_to, children } => {
             if reveal {
                 ui.ctx().data_mut(|data| data.insert_persisted(host_id, true));
             }
-            kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
+            // The request to scroll comes once, while a new window takes a few passes and frames to
+            // find its size, so it is kept for those.
+            let asked = host_id.with("scroll_to");
+            let frame = ui.ctx().cumulative_frame_nr();
+            if scroll_to {
+                ui.ctx().data_mut(|data| data.insert_temp(asked, frame));
+            }
+            let top = ui.cursor().top();
+            let enter = kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false);
+            if let Some(since) = ui.ctx().data(|data| data.get_temp::<u64>(asked)) {
+                if (since..=since + REVEAL_FRAMES).contains(&frame) {
+                    let section = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+                    ui.scroll_to_rect_animation(section, None, egui::style::ScrollAnimation::none());
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().data_mut(|data| data.remove::<u64>(asked));
+                }
+            }
+            enter
         }
         Element::Group { label, children, delete } => {
             let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);

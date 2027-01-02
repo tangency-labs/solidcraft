@@ -1213,6 +1213,11 @@ pub struct DriveJointParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// A frame of a drag on the design: while frames come, the features that read a named joint
+    /// value (`parameters.name_joint_value`) are not rebuilt. The next command without `frame`,
+    /// the release included, builds them once for where the drag ended. Default: false.
+    #[serde(default)]
+    pub frame: Option<bool>,
     /// Where a contact check runs past its sample or work budget: false fails the drive; true
     /// stops it at the last placement checked clear (`stopped_by_budget`). Default: false.
     #[serde(default)]
@@ -1261,6 +1266,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             index,
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
+            frame: flag(&m, "frame")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
             keep: listed(&m, "keep", |v| JointKeyList::read(v).map_err(|e| e.replace("`joints`", "`keep`")))?,
         })
@@ -1641,6 +1647,10 @@ pub struct ListedJoint {
     pub b_inside: Vec<u64>,
     /// Its values as the solver places them (after motion links), with their limits.
     pub values: Vec<NamedValue>,
+    /// Per value, the name it has as a read-only parameter (`parameters.name_joint_value`), or
+    /// `null`. Left out when no value of the joint is named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Option<String>>,
     /// Whether b's z lies along a's.
     pub flip: bool,
     /// Whether larger values of a revolute joint turn b clockwise about a's z. Left out when not.
@@ -3289,6 +3299,11 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// A frame of a drag on the design: while frames come, the features that read a named joint
+    /// value (`parameters.name_joint_value`) are not rebuilt. The next command without `frame`,
+    /// the release included, builds them once for where the drag ended. Default: false.
+    #[serde(default)]
+    pub frame: Option<bool>,
     /// With contact sets on, a frame of a drag: the most positions the step's contact drives sample
     /// along the way, all of them together; the check where each drive starts and closing in on a
     /// contact found come on top. Where they would sample more, it stops at the last position checked
@@ -3345,6 +3360,7 @@ impl<'de> Deserialize<'de> for ReachParams {
             from,
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
+            frame: flag(&m, "frame")?,
             frame_checks,
         })
     }
@@ -3816,6 +3832,70 @@ pub struct CamResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Set where a joint's value is zero: the position the joint stands at gets the number `to`, and
+/// no jointed part moves. The joint's offset or angle takes up the difference, and everything
+/// that saves the value shifts with it, so its reach stays where it is. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetJointZeroParams {
+    /// The joint, by id or name.
+    pub joint: IdOrName,
+    /// Which of the joint's values, by name (`distance`, `angle`) or index. It may be left out for
+    /// a joint with one value.
+    #[serde(default)]
+    pub value: Option<IdOrName>,
+    /// The number the position now gets, in mm or degrees, or an expression, which is worked out
+    /// once. Default: 0.
+    #[serde(default)]
+    pub to: Option<JointValue>,
+    /// Leave out `dof` and `fixed` in the reply. Default: false.
+    #[serde(default)]
+    pub quiet: Option<bool>,
+}
+
+/// What `joint.set_zero` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetJointZeroResult {
+    #[serde(flatten)]
+    pub solved: SolveReport,
+    /// The joint, by id.
+    pub joint: u64,
+    /// The value given another zero, by name.
+    pub value: String,
+    /// The value's index on the joint.
+    pub index: usize,
+    /// The number the position had, in `unit`.
+    pub was: f64,
+    /// The number it has now.
+    pub now: f64,
+    /// `was` less `now`: how far the zero moved along the joint.
+    pub shift: f64,
+    pub unit: ValueUnit,
+    /// The features that read the value under its name: they rebuild with the new number, so their
+    /// bodies may change shape or place. Empty when the value has no name or no feature reads it.
+    pub rebuilds: Vec<super::parameters::DrivenFeature>,
+    /// What saved the value beside the joint itself, and was shifted with it.
+    pub shifted: ZeroShiftedResult,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `joint.set_zero` shifted beside the joint.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ZeroShiftedResult {
+    /// The motion links the value drives or is set by, by index as `joint.list` gives them.
+    pub motion_links: Vec<usize>,
+    /// The Capture Position features, by name.
+    pub captured_positions: Vec<String>,
+    /// The motion studies, by name.
+    pub motion_studies: Vec<String>,
+    /// The traces along the value, by the id of the sketch each is in.
+    pub traces: Vec<u64>,
+    /// How many drawing views of this design have a position or an overlay that sets the joint.
+    pub drawing_views: usize,
 }
 
 /// Set or clear what a simulator reads for one value of a joint. URDF export writes these; the

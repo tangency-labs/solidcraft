@@ -4460,3 +4460,105 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
 }
+
+/// Name Value as Parameter is on the joint's context menu for a joint that moves; it opens Edit
+/// Joint on its Parameters section, where the name field is, and is off for a rigid joint.
+#[test]
+fn name_value_as_parameter_opens_edit_joint_on_its_parameter_names() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let entry = |h: &Harness, joint: u64| {
+        context_menu::items(&h.app, &Target::Joint { id: joint }).into_iter().find(|i| i.id == "ui.nameJointValue").expect("the joint menu has it")
+    };
+    assert!(entry(&h, hinge).enabled);
+    assert!(!entry(&h, id(&h, "Glue")).enabled, "a rigid joint has no value to name");
+
+    h.call("ui.menu", json!({"x": 150, "y": 400, "target": {"type": "joint", "id": hinge}}));
+    assert_eq!(h.call("ui.menuPick", json!({"item": "ui.nameJointValue"}))["ok"], true);
+    h.frames(3);
+    let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)), .. }) = h.app.dialog.as_ref()
+    else {
+        panic!("it opens Edit Joint")
+    };
+    assert_eq!(f.editing, Some(hinge));
+    assert!(!f.show_value_names, "the Parameters section was opened when the dialog drew");
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    assert!(text.iter().any(|t| t.contains("Parameter name")), "the name field is drawn: {text:?}");
+}
+
+/// Name Value as Parameter fills the suggested name in as text, selected: OK alone creates the
+/// parameter; typing replaces the name, taken by OK with the field not left, or by Enter; a cleared
+/// field gives none. In a plain Edit Joint the field is empty, and a name typed there is taken too.
+#[test]
+fn ok_after_name_value_as_parameter_creates_the_parameter_that_is_shown() {
+    let named = |menu: bool, keys: &[serde_json::Value]| {
+        let mut h = harness();
+        let hinge = id(&h, "Hinge");
+        if menu {
+            h.call("ui.menu", json!({"x": 150, "y": 400, "target": {"type": "joint", "id": hinge}}));
+            assert_eq!(h.call("ui.menuPick", json!({"item": "ui.nameJointValue"}))["ok"], true);
+        } else {
+            h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, hinge);
+            if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)), .. }) =
+                h.app.dialog.as_mut()
+            {
+                f.show_value_names = true;
+            }
+        }
+        h.settle();
+        h.frames(4);
+        for key in keys {
+            h.step(key).unwrap();
+        }
+        h.settle();
+        if h.app.dialog.is_some() {
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.settle();
+        }
+        assert!(h.app.dialog.is_none(), "OK closed the dialog");
+        let joint = h.app.session.doc.assembly.joints.iter().find(|j| j.id == hinge).unwrap();
+        let name = joint.value_param(0).map(str::to_string);
+        assert!(name.as_deref().is_none_or(|n| h.app.session.doc.is_joint_value_param(n)), "{name:?} is a parameter");
+        name
+    };
+    let field = json!({"click": {"handle": "dialog:Parameter name"}});
+    assert_eq!(named(true, &[]).as_deref(), Some("Hinge_angle"), "OK alone");
+    assert_eq!(named(true, &[json!({"text": "swing"})]).as_deref(), Some("swing"), "typed over the selected name");
+    assert_eq!(named(true, &[json!({"text": "swing"}), json!({"key": "Enter"})]).as_deref(), Some("swing"), "Enter in the field");
+    assert_eq!(named(true, &[json!({"key": "Backspace"})]), None, "a cleared field gives no name");
+    assert_eq!(named(false, &[]), None, "a plain edit names nothing");
+    assert_eq!(named(false, &[field, json!({"text": "turn"})]).as_deref(), Some("turn"), "typed in a plain edit");
+}
+
+/// Set Zero Here is on the joint's context menu and on the History joint's; it opens its window,
+/// and a rigid joint, which has no value, does not offer it.
+#[test]
+fn set_zero_here_is_on_the_joint_menus() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let entry = |h: &Harness, joint: u64| {
+        context_menu::items(&h.app, &Target::Joint { id: joint }).into_iter().find(|i| i.id == "ui.setJointZero").expect("the joint menu has it")
+    };
+    assert!(entry(&h, hinge).enabled);
+    assert!(!entry(&h, glue).enabled, "a rigid joint has no value");
+    let history = |h: &Harness, joint: u64| {
+        let kind = h.app.session.doc.assembly.joints.iter().find(|j| j.id == joint).unwrap().kind;
+        crate::dialogs_assembly::joint_menu_items(&h.app, (joint, kind, false)).iter().any(|i| i.id == "joint_menu.set_zero")
+    };
+    assert!(history(&h, hinge) && !history(&h, glue));
+
+    h.call("ui.menu", json!({"x": 150, "y": 400, "target": {"type": "joint", "id": hinge}}));
+    assert_eq!(h.call("ui.menuPick", json!({"item": "ui.setJointZero"}))["ok"], true);
+    h.frames(3);
+    assert!(
+        matches!(&h.app.dialog, Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Zero(_)), .. })),
+        "it opens Set Zero Here"
+    );
+}

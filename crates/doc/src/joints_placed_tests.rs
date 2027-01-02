@@ -157,6 +157,7 @@ fn two_flexible() -> Document {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         reverse: false,
     };
     let mut doc = Document {
@@ -342,6 +343,7 @@ fn two_hinges_in_a_unit() -> Document {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         reverse: false,
     };
     let mut doc = Document {
@@ -470,6 +472,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         reverse: false,
     };
     let mut doc = Document {
@@ -810,6 +813,7 @@ fn revolute(id: u64, a: u64, b: u64) -> Joint {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
         reverse: false,
     }
 }

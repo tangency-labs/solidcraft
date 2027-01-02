@@ -286,9 +286,15 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
                 _ => String::new(),
             };
             let component = component_of.get(group.as_str()).copied().unwrap_or(0);
+            // A joint value is measured by the joint: "distance, Slider Joint1".
+            let measured = if source == "joint" {
+                tr!("parameters.redesign.measure", kind = solidcraft_ui_text::tr_label(&s(r, "input")), entities = &s(r, "feature"))
+            } else {
+                solidcraft_ui_text::tr_label(&s(r, "input")).to_owned()
+            };
             Row {
                 component,
-                measures: measures.remove(&name).unwrap_or_else(|| solidcraft_ui_text::tr_label(&s(r, "input")).to_owned()),
+                measures: measures.remove(&name).unwrap_or(measured),
                 readers: r.get("used_by").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
                 reader_features: 0,
                 expression: s(r, "expression"),
@@ -1050,8 +1056,13 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 // The comment says what the parameter is for, so it comes before the rename hint (#26577).
                 let rename = if self.can_drag(r) { tr!("parameters.drag_name") } else { solidcraft_ui_text::tr_label("Double-click to rename") };
                 let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
-                let hint =
-                    if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
+                // A joint value is read from its joint, so the hint says where, and how to change it.
+                let rename = if r.source == "joint" {
+                    std::borrow::Cow::Owned(format!("{}\n{rename}", tr!("parameters.joint_value.hint", measure = &r.measures)))
+                } else {
+                    std::borrow::Cow::Borrowed(rename)
+                };
+                let hint = if comment.is_empty() { rename } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
                 let response = ui_kit::name_cell_with_hint(ui, shown, false, &hint);
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
@@ -5724,6 +5735,56 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before);
         assert!(rows(&mut h.app).iter().any(|r| r.unnamed.is_some()), "undo leaves it unnamed and listed again");
+    }
+
+    /// A named joint value is listed in Named as a read-only row of the same style as a driven
+    /// dimension: the joint and its coordinate say what it measures, the Expression and Unit cells
+    /// cannot be edited, there is no way to move it to Dimensions, and expression completion
+    /// offers its name.
+    #[test]
+    fn joint_value_parameters_are_read_only_rows_that_completion_offers() {
+        use crate::ui_kit::GridSource as _;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+        crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| h.app.run(id, p).unwrap());
+        h.app
+            .run("joint.create", json!({"type": "slider", "name": "Rail", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}))
+            .unwrap();
+        h.app.run("parameters.name_joint_value", json!({"joint": "Rail", "name": "travel"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+
+        let all = rows(&mut h.app);
+        let travel = all.iter().find(|r| r.name == "travel").expect("the joint value is listed").clone();
+        assert_eq!(travel.source, "joint");
+        assert!(travel.read_only && redesign::named(&travel));
+        assert!(travel.measures.contains("Rail") && travel.measures.contains("distance"), "the joint is the source: {}", travel.measures);
+        assert!(travel.value.is_some() && travel.error.is_none(), "{travel:?}");
+
+        let visible: Vec<&Row> = all.iter().collect();
+        assert!(sections(&visible, ui_kit::Sort::Listed).users.iter().any(|r| r.name == "travel"), "it belongs in Named");
+
+        let mut d = ParamsDialog::new();
+        let cols = redesign::column_order(&d);
+        let columns = redesign::columns(120.0, 60.0, cols);
+        let row_slice = [&travel];
+        let grid =
+            ParamGrid { app: &mut h.app, d: &mut d, rows: &row_slice, salt: "user", columns: &columns, right: 800.0, live: Default::default(), cols };
+        for col in [EXPRESSION, UNIT] {
+            let at = cols.iter().position(|c| *c == col).unwrap();
+            assert_eq!(grid.kind(0, at), Some(ui_kit::CellKind::ReadOnly));
+        }
+
+        let offered = h.app.session.execute("parameters.complete", &json!({"prefix": "2 * tra"})).unwrap();
+        assert!(offered["suggestions"].as_array().unwrap().iter().any(|s| s["text"] == "travel"), "{offered}");
+
+        // Its row menu has no Demote, which would rename the joint value to a dN; a model row's has.
+        assert!(!redesign::can_demote(&travel));
+        let mut model = travel.clone();
+        model.source = "feature".into();
+        assert!(redesign::can_demote(&model));
     }
 
     /// #14426 + #21892: a named driven sketch dimension appears in Named (and moves to Dimensions

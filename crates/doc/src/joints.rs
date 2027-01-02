@@ -652,6 +652,12 @@ impl JointOrigin {
         self.inside.last().copied().unwrap_or(self.occurrence)
     }
 
+    /// The second reference (an axis or a face) that turns the origin and stays with it as the
+    /// design changes. A joint with one takes no sideways offset.
+    pub fn alignment(&self) -> Option<&XRef> {
+        self.snap.alignment()
+    }
+
     /// Every occurrence the origin needs: it is lost when any of them goes.
     pub fn occurrences(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(self.occurrence).chain(self.inside.iter().copied())
@@ -659,6 +665,19 @@ impl JointOrigin {
 }
 
 impl Snap {
+    fn alignment(&self) -> Option<&XRef> {
+        let x = match self {
+            Snap::FaceCenter { x, .. }
+            | Snap::CircleCenter { x, .. }
+            | Snap::Plane { x, .. }
+            | Snap::Axis { x, .. }
+            | Snap::SketchPoint { x, .. } => x.as_ref(),
+            Snap::BetweenFaces { snap: Some(inner), .. } => return inner.alignment(),
+            _ => None,
+        };
+        x.filter(|x| matches!(x, XRef::Reference { .. } | XRef::Planar { .. }))
+    }
+
     /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
     /// face, a between-faces pick's two walls), not those that only turn it.
     fn own_faces(&self) -> Vec<&String> {
@@ -1083,6 +1102,11 @@ pub struct Joint {
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
+    /// Per value: the name of the read-only parameter that carries the value's current number
+    /// (`Document::joint_value_params`), so expressions and features can read it. The number is
+    /// the joint's own value, which the file already holds: only the name is saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_params: Vec<Option<String>>,
     /// A revolute joint turns B the other way round for the same value (#33564). Off by default:
     /// a larger value turns B anticlockwise seen against A's z. Read through [`Joint::turns_back`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1090,6 +1114,11 @@ pub struct Joint {
 }
 
 impl Joint {
+    /// The name of the parameter value `i` is exposed as, if it has one.
+    pub fn value_param(&self, i: usize) -> Option<&str> {
+        self.value_params.get(i).and_then(Option::as_deref)
+    }
+
     /// Whether larger values turn B clockwise about A's z: a revolute joint with `reverse`.
     pub fn turns_back(&self) -> bool {
         self.reverse && self.kind == JointKind::Revolute
@@ -1758,6 +1787,10 @@ pub struct Assembly {
     /// Occurrences placed as the mirror image of others, following them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
+    /// How far each value's zero was shifted since the design was opened, for undo and redo: a
+    /// drawing they keep takes the numbers of the zeros they bring back. Never saved.
+    #[serde(skip)]
+    pub zeros: ZeroShifts,
 }
 
 impl Snap {
@@ -5653,7 +5686,8 @@ impl<'s> SharedLayout<'s> {
     /// laying out found goes to `sol`, as `build` puts it there.
     fn built<'a>(&mut self, doc: &'a Document, st: &'a ModelState, held_contents: &'a [Joint], vals: &Values, sol: &mut Solution) -> Built<'a> {
         let asm = &doc.assembly;
-        let shared = std::ptr::eq(st, self.st) && laid_once(doc, held_contents) && finite(vals);
+        // With named joint values, whether an expression can be worked out may hang on a joint's value.
+        let shared = std::ptr::eq(st, self.st) && laid_once(doc, held_contents) && finite(vals) && !doc.has_joint_value_params();
         if shared && let Some(kept) = self.kept.as_deref().filter(|kept| kept.serves(doc, held_contents)) {
             let tree = Tree {
                 joints: asm.joints.iter().chain(held_contents).map(|j| (j.id, j)).collect(),
@@ -5821,6 +5855,7 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         center_faces,
         dynamics,
         reverse,
+        value_params,
     } = was;
     let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
     now.id == *id
@@ -5828,6 +5863,7 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         && now.suppressed == *suppressed
         && now.flip == *flip
         && now.reverse == *reverse
+        && now.value_params == *value_params
         && same(now.offset, *offset)
         && same(now.angle, *angle)
         && same(now.offset_xy[0], offset_xy[0])
@@ -6721,6 +6757,10 @@ pub use rigid_groups::RigidGroup;
 mod carried;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
+#[path = "joints_zero.rs"]
+mod zero;
+pub use zero::{ZeroShifted, ZeroShifts, shift_saved_values, shifted_expression, zero_refusal};
+pub(crate) use zero::{same_pose, same_poses};
 #[path = "joints_welded.rs"]
 mod welded;
 pub use welded::{WeldTouches, solve_after_moves, weld_joint_name, worlds_by_id};
@@ -7744,6 +7784,7 @@ mod tests {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                value_params: Vec::new(),
                 reverse: false,
             })
             .collect();

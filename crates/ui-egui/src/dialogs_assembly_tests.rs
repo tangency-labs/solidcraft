@@ -4856,7 +4856,7 @@ fn drive_preset_refuses_a_rigid_joint() {
     let mut app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default(), names: Default::default() };
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
 }
@@ -4896,7 +4896,7 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
         Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
         k => panic!("{k:?}"),
     }
-    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true, drafts: Default::default(), names: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("fully constrained"), "{err}");
 
@@ -4962,7 +4962,7 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
     assert_ne!(joint.a.part(), joint.b.part());
 
     assert_eq!(drivable(&h.app.session), [0]);
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default(), names: Default::default() };
     preset(&h.app.session, &mut k, &json!({"joint": "Hinge", "values": [45]})).unwrap();
     h.app.start("joint.drive");
     h.frames(4);
@@ -5108,7 +5108,7 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     h.app.dialog = None;
     let hinge = h.app.session.doc.assembly.joints[0].id;
     h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default(), names: Default::default() };
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("suppressed"), "{err}");
 
@@ -8930,6 +8930,335 @@ fn every_listed_clash_can_be_selected() {
     }
 }
 
+fn slider_rail(app: &mut SolveApp) -> u64 {
+    let (a, b) = (occ(app, "A"), occ(app, "B"));
+    app.run(
+        "joint.create",
+        json!({"type": "slider", "name": "Rail", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}}),
+    )
+    .unwrap();
+    app.session.doc.assembly.joints[0].id
+}
+
+/// Edit Joint's Parameter name field names the value (`parameters.name_joint_value`), renames a
+/// name the value has, and clears it when emptied; text equal to the name sends nothing, and the
+/// preview leaves the naming out.
+#[test]
+fn edit_joint_parameter_name_names_renames_and_clears_the_value() {
+    let mut app = two_boxes();
+    let id = slider_rail(&mut app);
+    let names = |app: &SolveApp, typed: &str| {
+        let mut d = edit_joint(app, id).unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("not a joint") };
+        f.value_names.insert((id, 0), typed.into());
+        d
+    };
+    let naming = |app: &SolveApp, d: &Dialog| -> Vec<(String, serde_json::Value)> {
+        apply_commands(app, d).unwrap().into_iter().filter(|(c, _)| c.starts_with("parameters.")).collect()
+    };
+    let run = |app: &mut SolveApp, d: &Dialog| {
+        for (c, p) in apply_commands(app, d).unwrap() {
+            app.run(&c, p).unwrap();
+        }
+    };
+    // Untouched: nothing is sent.
+    let d = edit_joint(&app, id).unwrap();
+    assert!(naming(&app, &d).is_empty());
+
+    let d = names(&app, " travel ");
+    assert_eq!(naming(&app, &d), [("parameters.name_joint_value".to_string(), json!({"joint": id, "value": 0, "name": "travel"}))]);
+    assert!(preview_commands(&app, &d).unwrap().iter().all(|(c, _)| !c.starts_with("parameters.")), "the preview shows where parts go, not names");
+    run(&mut app, &d);
+    assert_eq!(app.session.doc.assembly.joints[0].value_param(0), Some("travel"));
+    assert!(app.session.doc.is_joint_value_param("travel"));
+
+    // Reopened, the field shows the name it has, and the same text sends nothing.
+    let d = names(&app, "travel");
+    assert!(naming(&app, &d).is_empty());
+    let d = names(&app, "stroke");
+    assert_eq!(naming(&app, &d), [("parameters.rename".to_string(), json!({"name": "travel", "new_name": "stroke"}))]);
+    run(&mut app, &d);
+    assert_eq!(app.session.doc.assembly.joints[0].value_param(0), Some("stroke"));
+
+    let d = names(&app, "  ");
+    assert_eq!(naming(&app, &d), [("parameters.name_joint_value".to_string(), json!({"joint": id, "value": 0, "name": null}))]);
+    run(&mut app, &d);
+    assert_eq!(app.session.doc.assembly.joints[0].value_param(0), None);
+}
+
+/// A name the command would refuse shows inline in Edit Joint's Parameters section, in the
+/// command's own words.
+#[test]
+fn edit_joint_parameter_name_refusal_shows_inline() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "depth", "expression": "5 mm"})).unwrap();
+    let id = slider_rail(&mut h.app);
+    h.app.dialog = edit_joint_value_names(&h.app, id);
+    h.settle();
+    // The dialog's own text: a refused command is also told in a message over the view.
+    let in_dialog = |h: &crate::scenario::Harness| {
+        let card = crate::scenario::rect_of("dialog:card").expect("the dialog");
+        let mut text = Vec::new();
+        for c in &h.shapes {
+            crate::test_support::each_shape(&c.shape, &mut |s| {
+                if let egui::Shape::Text(t) = s
+                    && card.contains(t.pos)
+                {
+                    text.push(t.galley.text().to_string());
+                }
+            });
+        }
+        text
+    };
+    assert!(in_dialog(&h).iter().any(|t| t.contains("Parameter name")), "{:?}", in_dialog(&h));
+
+    let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("edit joint") };
+    f.value_names.insert((id, 0), "depth".into());
+    h.settle();
+    let refused = h.app.session.execute("parameters.name_joint_value", &json!({"joint": id, "name": "depth"})).unwrap_err().to_string();
+    assert!(refused.contains("already a parameter `depth`"), "{refused}");
+    let text = in_dialog(&h);
+    assert!(text.iter().any(|t| t.contains("already a parameter `depth`")), "the refusal shows in the dialog: {text:?}");
+    // OK is refused the same way, and the design is as it was.
+    let before = h.app.session.doc.to_json();
+    let d = h.app.dialog.clone().unwrap();
+    assert!(crate::dialogs::run_dialog(&mut h.app, &d).is_err());
+    assert_eq!(h.app.session.doc.to_json(), before);
+
+    // The answer is tried again when the design changes: with the parameter gone, the name is free.
+    h.app.run("parameters.delete", json!({"name": "depth"})).unwrap();
+    h.settle();
+    let text = in_dialog(&h);
+    assert!(!text.iter().any(|t| t.contains("already a parameter")), "the refusal is gone: {text:?}");
+}
+
+/// In a window too short for the form, Edit Joint starts at its top (Position is open, below the
+/// fold), while Edit Joint Limits and Name Value as Parameter start at the section they are for.
+#[test]
+fn edit_joint_scrolls_only_to_a_section_that_was_asked_for() {
+    let open = |make: fn(&SolveApp, u64) -> Option<Dialog>| {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = two_boxes();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 480}));
+        let id = slider_rail(&mut h.app);
+        h.app.dialog = make(&h.app, id);
+        h.settle();
+        // The scroll to the limits is animated.
+        h.frames(30);
+        let card = crate::scenario::rect_of("dialog:card").expect("the dialog");
+        // A label out of view is not drawn, so what is drawn is in view: here one of the first rows.
+        let top = harness_text(&h).iter().any(|t| t == "Alignment 1 (optional)");
+        let in_view = |section: &str| {
+            let at = crate::scenario::rect_of(&format!("dialog:section:{section}")).unwrap_or_else(|| panic!("no {section} section"));
+            card.contains(at.center())
+        };
+        (top, in_view("Limits"), in_view("Parameters"), harness_text(&h))
+    };
+    let (top, _, parameters, text) = open(edit_joint);
+    assert!(top && !parameters, "a plain edit starts at the top of a form longer than the window: {text:?}");
+    let (_, limits, _, text) = open(edit_joint_limits);
+    assert!(limits, "Limits is in view: {text:?}");
+    let (_, _, parameters, text) = open(edit_joint_value_names);
+    assert!(parameters && text.iter().any(|t| t == "Parameter name"), "Parameters is in view: {text:?}");
+}
+
+/// Drive Joints has the same field for each value; OK drives the joint and names the value.
+#[test]
+fn drive_joints_parameter_name_names_the_value_with_the_drive() {
+    let mut app = two_boxes();
+    let id = slider_rail(&mut app);
+    let mut d = drive_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Drive { values, names, .. }) = &mut d.kind else { panic!("drive") };
+    values[0] = "5 mm".into();
+    names.insert((id, 0), "carriage_x".into());
+    let ids: Vec<_> = apply_commands(&app, &d).unwrap().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(ids, ["joint.drive", "parameters.name_joint_value"]);
+    assert!(preview_commands(&app, &d).unwrap().iter().all(|(c, _)| c == "joint.drive"));
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.doc.assembly.joints[0].value_param(0), Some("carriage_x"));
+    assert!((app.session.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-9);
+}
+
+/// With the type changed in Edit Joint, the Parameters section has no fields (the names belong to
+/// the type the joint has) and says to apply the type change first; no naming command is sent
+/// for the joint, so OK neither drops a typed name silently nor sends a rename of a name the type
+/// change removes.
+#[test]
+fn edit_joint_with_the_type_changed_has_no_parameter_name_fields_and_sends_no_naming() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "x"})).unwrap();
+    h.app.dialog = edit_joint_value_names(&h.app, id);
+    h.settle();
+    assert!(harness_text(&h).iter().any(|t| t.contains("Parameter name")), "the field shows while the type is the joint's own");
+
+    let doc = h.app.session.doc.clone();
+    let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("edit joint") };
+    let revolute = TYPES.iter().position(|t| *t == "revolute").unwrap();
+    f.select_kind(revolute, &doc);
+    f.value_names.insert((id, 0), "theta".into());
+    f.show_value_names = true;
+    h.settle();
+    let text = harness_text(&h);
+    assert!(!text.iter().any(|t| t == "Parameter name"), "no field for a type that is not the joint's yet: {text:?}");
+    assert!(text.iter().any(|t| t.contains("apply the type change first")), "{text:?}");
+
+    let d = h.app.dialog.clone().unwrap();
+    let sent: Vec<String> = apply_commands(&h.app, &d).unwrap().into_iter().map(|(c, _)| c).collect();
+    assert!(sent.iter().all(|c| !c.starts_with("parameters.")), "{sent:?}");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let j = &h.app.session.doc.assembly.joints[0];
+    assert_eq!((j.kind, j.value_param(0)), (solidcraft_engine::doc::joints::JointKind::Revolute, None));
+}
+
+/// Where something reads the name a type change would remove, OK refuses that type: the Parameters
+/// section doesn't ask for OK, it says what can be done. With the old type chosen again, the field is back.
+#[test]
+fn edit_joint_retyped_with_its_name_in_use_does_not_ask_for_ok() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "stroke"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "twice", "expression": "stroke * 2"})).unwrap();
+    h.app.dialog = edit_joint_value_names(&h.app, id);
+    h.settle();
+    let doc = h.app.session.doc.clone();
+    let choose = |h: &mut crate::scenario::Harness, kind: &str| {
+        let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("edit joint") };
+        f.select_kind(TYPES.iter().position(|t| *t == kind).unwrap(), &doc);
+        f.show_value_names = true;
+        h.settle();
+        harness_text(h)
+    };
+    let text = choose(&mut h, "revolute");
+    assert!(text.iter().any(|t| t.contains("Choose the previous type again")), "{text:?}");
+    assert!(!text.iter().any(|t| t.contains("apply the type change first")), "OK can't apply it: {text:?}");
+    let d = h.app.dialog.clone().unwrap();
+    assert!(crate::dialogs::run_dialog(&mut h.app, &d).unwrap_err().contains("`stroke` is used by"));
+    let text = choose(&mut h, "slider");
+    assert!(text.iter().any(|t| t == "Parameter name") && !text.iter().any(|t| t.contains("previous type")), "{text:?}");
+}
+
+/// The name Name Value as Parameter fills in is one the command takes: without the characters a
+/// parameter name can't have, short enough, and free.
+#[test]
+fn the_name_filled_in_for_a_joint_value_is_one_the_command_takes() {
+    let mut app = two_boxes();
+    let id = slider_rail(&mut app);
+    let suggested = |app: &SolveApp| value_names::suggested(&app.session.doc, &app.session.doc.assembly.joints[0], 0);
+    assert_eq!(suggested(&app), "Rail_distance");
+    app.run("parameters.add", json!({"name": "Rail_distance", "expression": "1 mm"})).unwrap();
+    assert_eq!(suggested(&app), "Rail_distance2");
+    for (name, wanted) in [("Slider Joint-1 (left)", "SliderJoint1left_distance"), ("2nd rail", "Joint2ndrail_distance"), ("---", "Joint_distance")] {
+        app.run("joint.edit", json!({"joint": id, "name": name})).unwrap();
+        assert_eq!(suggested(&app), wanted);
+    }
+    app.run("joint.edit", json!({"joint": id, "name": "é".repeat(60)})).unwrap();
+    let name = suggested(&app);
+    app.run("parameters.name_joint_value", json!({"joint": id, "name": name})).unwrap();
+}
+
+/// A joint with two values has a field for each, labelled with the value, and a command that names
+/// value 1; a name moved from value 1 to value 0 is cleared before it is given again.
+#[test]
+fn edit_joint_names_the_second_value_of_a_two_value_joint() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "cylindrical", "name": "Pin", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    h.app.dialog = edit_joint_value_names(&h.app, id);
+    h.settle();
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("Distance parameter name")) && text.iter().any(|t| t.contains("Angle parameter name")), "{text:?}");
+
+    let naming = |app: &SolveApp, typed: &[(usize, &str)]| {
+        let mut d = edit_joint(app, id).unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("not a joint") };
+        for (i, t) in typed {
+            f.value_names.insert((id, *i), (*t).into());
+        }
+        d
+    };
+    let only = |app: &SolveApp, d: &Dialog| -> Vec<(String, serde_json::Value)> {
+        apply_commands(app, d).unwrap().into_iter().filter(|(c, _)| c.starts_with("parameters.")).collect()
+    };
+    let d = naming(&h.app, &[(1, "reach")]);
+    assert_eq!(only(&h.app, &d), [("parameters.name_joint_value".to_string(), json!({"joint": id, "value": 1, "name": "reach"}))]);
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert_eq!(h.app.session.doc.assembly.joints[0].value_param(1), Some("reach"));
+
+    // The same name moves to value 0: cleared from value 1 first, then given.
+    let d = naming(&h.app, &[(0, "reach"), (1, "")]);
+    let sent = only(&h.app, &d);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1["value"], 1, "the clear comes first: {sent:?}");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let j = &h.app.session.doc.assembly.joints[0];
+    assert_eq!((j.value_param(0), j.value_param(1)), (Some("reach"), None));
+}
+
+/// Drive Joints shows the refusal of a name typed for a joint, kept until what was typed or the
+/// design changes.
+#[test]
+fn drive_joints_shows_the_refusal_of_a_typed_name() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "depth", "expression": "5 mm"})).unwrap();
+    let id = slider_rail(&mut h.app);
+    h.app.start("joint.drive");
+    h.settle();
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { names, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive") };
+    names.insert((id, 0), "depth".into());
+    h.settle();
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("already a parameter `depth`")), "{text:?}");
+}
+
+/// A refusal for a name typed on one joint still shows after Drive Joints moves to another joint,
+/// prefixed with the joint it is for.
+#[test]
+fn drive_joints_shows_the_refusal_of_a_name_typed_on_another_joint() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app.run("parameters.add", json!({"name": "depth", "expression": "5 mm"})).unwrap();
+    for (name, a, b, fa, fb) in [("Hinge", "A:1", "B:1", [10, 10, 10], [40, 10, 0]), ("Pivot", "B:1", "C:1", [40, 10, 10], [70, 10, 0])] {
+        h.app
+            .run("joint.create", json!({"type": "revolute", "name": name, "a": {"occurrence": a, "face": fa}, "b": {"occurrence": b, "face": fb}}))
+            .unwrap();
+    }
+    let list = drivable(&h.app.session);
+    assert!(list.len() >= 2, "both joints can be driven: {list:?}");
+    let (first, second) = (list[0], list[1]);
+    let joints = &h.app.session.doc.assembly.joints;
+    let (first_id, first_name) = (joints[first].id, joints[first].name.clone());
+    h.app.dialog = drive_joint(&h.app, first_id);
+    h.settle();
+    let values = current_values(&h.app.session, second);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { joint, values: shown, names, .. }), .. }) = h.app.dialog.as_mut() else { panic!("drive") };
+    names.insert((first_id, 0), "depth".into());
+    // The dialog moves to the other joint, as its Joint box does.
+    (*joint, *shown) = (second, values);
+    h.settle();
+    let text = harness_text(&h);
+    let want = format!("{first_name}: ");
+    assert!(text.iter().any(|t| t.starts_with(&want) && t.contains("already a parameter `depth`")), "{text:?}");
+}
+
 /// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field
 /// must not steal keyboard focus so the visibility shortcut (`V`) hides and shows the selected
 /// body/component instead of typing into `Angle`. After both Components are picked, selecting a
@@ -9446,6 +9775,164 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
+}
+
+/// The text drawn in the open dialog's card.
+fn text_in_dialog(h: &crate::scenario::Harness) -> Vec<String> {
+    let card = crate::scenario::rect_of("dialog:card").expect("the dialog");
+    let mut text = Vec::new();
+    for c in &h.shapes {
+        crate::test_support::each_shape(&c.shape, &mut |s| {
+            if let egui::Shape::Text(t) = s
+                && card.contains(t.pos)
+            {
+                text.push(t.galley.text().to_string());
+            }
+        });
+    }
+    text
+}
+
+/// The Set Zero Here window with a number typed.
+fn zero_dialog(app: &SolveApp, id: u64, index: usize, drive: Option<Vec<String>>, to: &str) -> Dialog {
+    let mut d = set_zero(app, id, index, drive).expect("the joint has a value");
+    let Kind::Assembly(Asm::Zero(f)) = &mut d.kind else { panic!("Set Zero Here") };
+    f.to = to.into();
+    d
+}
+
+/// Set Zero Here from Drive Joints: the part is driven to where the window showed it and that
+/// place gets the number, as one undo step. The preview only drives: a zero moves nothing.
+#[test]
+fn set_zero_from_drive_joints_drives_and_sets_the_zero_in_one_undo_step() {
+    let mut app = two_boxes();
+    let id = slider_rail(&mut app);
+    app.run("joint.limits", json!({"joint": id, "min": 0, "max": 50})).unwrap();
+    let place = |app: &SolveApp| {
+        let j = &app.session.doc.assembly.joints[0];
+        (j.offset, j.values[0], j.limits[0])
+    };
+    let before = app.session.doc.to_json();
+    let steps = app.session.undo.len();
+    let d = zero_dialog(&app, id, 0, Some(vec!["30 mm".into()]), "5");
+    assert!(d.previews(), "the part is shown where Drive Joints had it");
+    let shown: Vec<String> = preview_commands(&app, &d).unwrap().into_iter().map(|(c, _)| c).collect();
+    assert_eq!(shown, ["joint.drive"]);
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    let (offset, value, limits) = place(&app);
+    assert!((value - 5.0).abs() < 1e-9 && (offset - 25.0).abs() < 1e-9, "{offset} + {value}");
+    let (lo, hi) = limits.expect("the limits stay");
+    assert!((lo + 25.0).abs() < 1e-9 && (hi - 25.0).abs() < 1e-9, "the reach is the same: {lo} to {hi}");
+    assert_eq!(app.session.undo.len(), steps + 1, "one undo step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), before, "one Undo takes both back");
+    // At the position the design has, there is nothing to drive or to preview.
+    let d = zero_dialog(&app, id, 0, None, "");
+    assert!(!d.previews());
+    assert_eq!(apply_commands(&app, &d).unwrap(), [("joint.set_zero".to_string(), json!({"joint": id, "value": 0, "to": 0}))]);
+}
+
+/// A zero that is refused leaves the part where it was, also when Drive Joints had it elsewhere,
+/// and the window shows why, with what to do instead, in place of the number.
+#[test]
+fn set_zero_shows_why_a_value_cannot_have_another_zero() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "travel"})).unwrap();
+    h.app.run("joint.edit", json!({"joint": id, "suppressed": true})).unwrap();
+    let why = solidcraft_engine::cmd::zero_problem(&h.app.session, id, 0).expect("a suppressed joint is refused");
+    assert!(why.contains("unsuppress it first"), "{why}");
+    let before = h.app.session.doc.to_json();
+    let d = zero_dialog(&h.app, id, 0, Some(vec!["30 mm".into()]), "5");
+    assert_eq!(crate::dialogs::run_dialog(&mut h.app, &d).unwrap_err(), why);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
+    assert!(text.contains("unsuppress it first"), "{text}");
+    assert!(!text.contains("This position is"), "no number to type: {text}");
+}
+
+/// The window names the features that will rebuild with the new number before OK, and none when
+/// nothing reads the value.
+#[test]
+fn set_zero_names_the_features_that_will_rebuild_before_ok() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
+    assert!(text.contains("This position is") && !text.contains("will rebuild"), "{text}");
+    assert!(text.contains("No part moves"), "{text}");
+    h.app.dialog = None;
+
+    h.app.run("parameters.name_joint_value", json!({"joint": id, "name": "travel"})).unwrap();
+    let belt = json!({"length": 4, "width": 4, "height": "travel + 10 mm", "corner": [100, 0, 0], "body_name": "Belt"});
+    h.app.run("solid.box", belt).unwrap();
+    let feature = h.app.session.doc.features.last().unwrap().name.clone();
+    h.app.dialog = set_zero(&h.app, id, 0, None);
+    h.settle();
+    let text = text_in_dialog(&h).join(" ").replace('\n', " ");
+    assert!(text.contains("will rebuild") && text.contains(&feature), "{feature}: {text}");
+    // Its body can change its place, so the window doesn't say that nothing moves. A joined part
+    // that would move has the zero refused, which it says as well.
+    assert!(text.contains("mirrored, patterned and moved bodies too") && !text.contains("No part moves"), "{text}");
+    assert!(text.contains("not set if a joined, mirrored or patterned part would move"), "{text}");
+}
+
+/// Scroll the open dialog down until `handle` is in view, as a user does in a form longer than the
+/// window, and click it.
+fn click_scrolled_to(h: &mut crate::scenario::Harness, handle: &str) {
+    for _ in 0..60 {
+        let view = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's fields");
+        if crate::scenario::rect_of(handle).is_some_and(|at| view.contains_rect(at)) {
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            return;
+        }
+        h.call("ui.scroll", json!({"x": view.center().x, "y": view.center().y, "delta": -60}));
+        h.frames(12);
+    }
+    panic!("{handle} is not in the dialog: {:?}", harness_text(h));
+}
+
+/// Drive Joints and Edit Joint open the window from a button. Drive Joints takes the value it
+/// shows along; Edit Joint with a change not applied yet stays open and says to press OK first.
+#[test]
+fn set_zero_opens_from_drive_joints_and_edit_joint() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let id = slider_rail(&mut h.app);
+    let zero = |h: &crate::scenario::Harness| matches!(&h.app.dialog, Some(Dialog { kind: Kind::Assembly(Asm::Zero(_)), .. }));
+
+    h.app.dialog = drive_joint(&h.app, id);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Drive { values, .. }), .. }) = h.app.dialog.as_mut() else { panic!("Drive Joints") };
+    values[0] = "12 mm".into();
+    h.settle();
+    h.step(&json!({"click": {"handle": "drive:set_zero:0"}})).unwrap();
+    h.settle();
+    assert!(zero(&h), "Set Zero Here is open");
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0], ("joint.drive".to_string(), json!({"joint": id, "values": ["12 mm"]})));
+    assert_eq!(sent[1].0, "joint.set_zero");
+
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    click_scrolled_to(&mut h, "joint:set_zero");
+    h.settle();
+    assert!(zero(&h), "an untouched Edit Joint opens it");
+
+    h.app.dialog = edit_joint(&h.app, id);
+    let Some(Dialog { kind: Kind::Assembly(Asm::Joint(f)), .. }) = h.app.dialog.as_mut() else { panic!("Edit Joint") };
+    f.offset[2] = "7 mm".into();
+    h.settle();
+    click_scrolled_to(&mut h, "joint:set_zero");
+    h.settle();
+    assert!(!zero(&h), "a change would be lost");
 }
 
 /// A joint at the middle of a horizontal cylinder needs its axis rather than

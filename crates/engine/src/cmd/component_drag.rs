@@ -66,6 +66,10 @@ impl Session {
     /// must leave all joint endpoints at their already solved placements.
     fn captured_drag_inputs(&self) -> Option<Arc<solidcraft_doc::Document>> {
         use solidcraft_doc::FeatureKind;
+        // What is left out here are the joints: features may read a named joint value.
+        if self.doc.has_joint_value_params() {
+            return None;
+        }
         let placed = self.joints_settled.as_ref()?;
         if placed.drag != crate::DragProof::Captured
             || !self.assembling()

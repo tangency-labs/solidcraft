@@ -46,10 +46,15 @@ impl Session {
         !self.model.is_stale() && !self.deferred_dirty && !self.sketch_finish_pending && !self.live_drag
     }
 
-    /// Pattern `id` as it is built now.
-    fn built_pattern(&self, id: u64) -> Option<NotedPattern> {
+    /// The design the model is built from: the one a drag's frames hold, while they do.
+    fn built_design(&self) -> Arc<Document> {
+        self.held_design().unwrap_or_else(|| self.doc.clone())
+    }
+
+    /// Pattern `id` as it is built now, of `doc` ([`Session::built_design`]).
+    fn built_pattern(&self, id: u64, doc: &Arc<Document>) -> Option<NotedPattern> {
         let r = self.model.result(id).filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept())?;
-        Some(NotedPattern { doc: self.doc.clone(), states: Some((self.model.state_before(id), r.state.clone())), pieces: None })
+        Some(NotedPattern { doc: doc.clone(), states: Some((self.model.state_before(id), r.state.clone())), pieces: None })
     }
 
     /// Note each joined Pattern as it is now, before a command changes it.
@@ -59,8 +64,12 @@ impl Session {
         }
         let ids: Vec<u64> = self.doc.features.iter().filter(|f| solidcraft_doc::names_follow_copies(f)).map(|f| f.id).collect();
         self.noted_patterns.retain(|id, _| ids.contains(id));
+        if ids.is_empty() {
+            return;
+        }
+        let doc = self.built_design();
         for id in ids {
-            let Some(mut now) = self.built_pattern(id) else {
+            let Some(mut now) = self.built_pattern(id, &doc) else {
                 if let Some(pieces) = self.doc.feature(id).and_then(|f| f.inactive_pattern_pieces.clone()) {
                     self.noted_patterns.entry(id).or_insert_with(|| NotedPattern { doc: self.doc.clone(), states: None, pieces: Some(pieces) });
                 }
@@ -92,7 +101,7 @@ impl Session {
     /// changed: the design must be evaluated then.
     pub(crate) fn follow_pattern_names(&mut self, id: u64) -> bool {
         let Some(noted) = self.noted_patterns.get(&id) else { return false };
-        let Some(mut now) = self.built_pattern(id) else {
+        let Some(mut now) = self.built_pattern(id, &self.built_design()) else {
             // The names alone don't say which copies were joined when they were pinned. Keep
             // that layout across save, reopen and undo, without running the hidden steps.
             if self.model.result(id).is_some_and(|r| r.skipped)
@@ -146,7 +155,9 @@ impl Session {
             .doc
             .features
             .iter()
-            .filter(|f| f.inactive_pattern_pieces.is_some() && (!solidcraft_doc::names_follow_copies(f) || self.built_pattern(f.id).is_some()))
+            .filter(|f| {
+                f.inactive_pattern_pieces.is_some() && (!solidcraft_doc::names_follow_copies(f) || self.built_pattern(f.id, &self.doc).is_some())
+            })
             .map(|f| f.id)
             .collect();
         for id in stale {
@@ -175,7 +186,8 @@ impl Session {
         if !places.is_empty() {
             let keep = self.model.pinned_prefix(&self.doc, &[]);
             self.forget_document_caches();
-            store_places(&mut self.doc, &mut self.model, places, keep);
+            store_places(&mut self.doc, places);
+            self.keep_results(keep);
         }
     }
 }
@@ -192,14 +204,13 @@ pub(crate) fn places_to_keep(doc: &Document, model: &Model) -> CopyPlaces {
     solidcraft_doc::copy_places_to_keep(doc, model)
 }
 
-/// Store `places` in `doc`. The copies have these numbers already, so no fingerprint changes and
-/// nothing is evaluated.
-pub(crate) fn store_places(doc: &mut Arc<Document>, model: &mut Model, places: CopyPlaces, keep: usize) {
+/// Store `places` in `doc`. The copies have these numbers already, so no result changes: the
+/// caller gives the results the fingerprints of `doc` and nothing is evaluated.
+pub(crate) fn store_places(doc: &mut Arc<Document>, places: CopyPlaces) {
     let changed = Arc::make_mut(doc);
     for (id, places) in places {
         if let Some(f) = changed.feature_mut(id) {
             f.copy_places = places;
         }
     }
-    model.refingerprint_shared(doc, keep);
 }

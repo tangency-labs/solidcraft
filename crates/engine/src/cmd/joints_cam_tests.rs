@@ -408,6 +408,37 @@ fn a_follower_goes_along_when_the_part_the_cam_turns_on_is_moved() {
     assert!(close(x(&pose, "Tappet"), 12.0, 1e-3), "{}", x(&pose, "Tappet"));
 }
 
+/// #41448 in a design with a named joint value: a drive, a reach and a drag's frames that move the
+/// part a cam turns on take the follower along at once there too.
+#[test]
+fn joint_value_design_takes_a_cam_follower_along() {
+    let mut s = cam_on_a_bearing();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Adjust", "name": "adjust"}));
+    let x = |doc: &solidcraft_doc::Document, id: u64| doc.occurrences.iter().find(|o| o.id == id).map_or(f64::NAN, |o| o.transform[3][0]);
+    let (bearing, tappet) = (occ(&s, "Bearing"), occ(&s, "Tappet"));
+    let st = s.model.state();
+    let mut pose = (*s.doc).clone();
+    crate::cmd::drive_preview(&mut pose, &st, joint_id(&s, "Adjust"), 0, 12.0);
+    assert!(close(x(&pose, bearing), 12.0, 1e-3) && close(x(&pose, tappet), 12.0, 1e-3), "handle: {}", x(&pose, tappet));
+    let mut pose = (*s.doc).clone();
+    let r = solidcraft_doc::joints::Reach {
+        occurrence: bearing,
+        point: Vec3::ZERO,
+        to: Vec3::new(12.0, 0.0, 0.0),
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: Default::default(),
+    };
+    crate::cmd::reach_preview(&mut pose, &st, &r, &mut solidcraft_doc::joints::FrameCarry::default()).unwrap();
+    assert!(close(x(&pose, bearing), 12.0, 1e-3) && close(x(&pose, tappet), x(&pose, bearing), 1e-3), "drag: {}", x(&pose, tappet));
+    drop(st);
+    run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 12}));
+    assert!(close(x(&s.doc, tappet), 12.0, 1e-3), "driven: {}", x(&s.doc, tappet));
+    run(&mut s, "joint.reach", json!({"occurrence": bearing, "at": [12, 0, -9], "point": [7, 0, -9]}));
+    assert!(close(x(&s.doc, tappet), 7.0, 1e-3), "reached: {}", x(&s.doc, tappet));
+}
+
 /// #41448 beside #40323: a drive that moves the bearing works out one table, and one that turns the
 /// cam none. The bearing moved back where the drive before found it takes the follower back too, though
 /// the parts then stand where an earlier table was worked out.
@@ -864,6 +895,28 @@ fn a_flexible_occurrence_of_a_linked_design_has_its_cam() {
     assert!(close(there - at_rest, larger(120.0) - larger(0.0), 1e-3), "the linked design itself: {there} from {at_rest}");
     assert!(close(shown(&mut back, "Tappet"), there, 1e-3), "{} vs {there}", shown(&mut back, "Tappet"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A roller whose radius reads the named value of a joint outside the cam: when a reach moves that
+/// joint, no part of the cam moves, and the follower stands where the new radius puts it.
+#[test]
+fn joint_value_cam_roller_radius_follows_a_reach() {
+    let mut s = cam_on_base();
+    part(&mut s, "Carriage", [-60.0, 60.0, 0.0]);
+    pin(&mut s, "slider", "Rail", "Base", "Carriage", Vec3::new(-60.0, 60.0, 0.0), Vec3::X);
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 5}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    let tip = knife(0.0, 0.0, R + 5.0);
+    tappet(&mut s, 0.0, tip);
+    run(&mut s, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": "roller", "radius": "slide"}));
+    run(&mut s, "joint.drive", json!({"joint": "Cam", "value": 60}));
+    let want = |r: f64| knife(60.0, 0.0, R + r) - tip;
+    assert!(close(shown(&mut s, "Tappet"), want(5.0), 1e-3), "{} vs {}", shown(&mut s, "Tappet"), want(5.0));
+    let carriage = occ(&s, "Carriage");
+    run(&mut s, "joint.reach", json!({"occurrence": carriage, "at": [-55, 60, 0], "point": [-52, 60, 0]}));
+    assert!(close(shown(&mut s, "Rail"), 8.0, 1e-6), "the reach moved the slider: {}", shown(&mut s, "Rail"));
+    assert!(close(shown(&mut s, "Cam"), 60.0, 1e-6), "and not the cam: {}", shown(&mut s, "Cam"));
+    assert!(close(shown(&mut s, "Tappet"), want(8.0), 1e-3), "{} vs {}", shown(&mut s, "Tappet"), want(8.0));
 }
 
 #[test]

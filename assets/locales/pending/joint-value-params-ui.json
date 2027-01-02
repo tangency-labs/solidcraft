@@ -1,0 +1,82 @@
+{
+  "en": {
+    "joint.value_name": "Parameter name",
+    "joint.value_name_hint": "Names this value so features and expressions can read it. The parameter is read-only: drive the joint to change it. A component's features are shared by all its occurrences, so four corners need four spring components.",
+    "joint.value_name_in_use": "This type can't keep {name}, which is in use, so it can't be applied. Choose the previous type again, or cancel and first change what uses {name}.",
+    "joint.value_name_of": "{value} parameter name",
+    "joint.value_name_retyped": "The type was changed in this dialog. Press OK to apply the type change first, then name the values.",
+    "joint.value_names": "Parameters",
+    "parameters.joint_value.hint": "Joint value ({measure}). Drive the joint to change it.",
+    "ui.name_joint_value": "Name Value as Parameter"
+  },
+  "ar": {
+    "joint.value_name": "اسم المعامل",
+    "joint.value_name_hint": "يسمّي هذه القيمة لتقرأها الميزات والتعابير. المعامل للقراءة فقط: حرّك المفصل لتغييره. ميزات المكوّن مشتركة بين كل نسخه، لذا تحتاج الزوايا الأربع إلى أربعة مكوّنات نابض.",
+    "joint.value_name_in_use": "لا يمكن لهذا النوع الاحتفاظ بـ {name} وهو قيد الاستخدام، لذا لا يمكن تطبيقه. اختر النوع السابق مجددًا، أو ألغِ وغيّر أولاً ما يستخدم {name}.",
+    "joint.value_name_of": "اسم معامل {value}",
+    "joint.value_name_retyped": "تم تغيير النوع في هذه النافذة. اضغط موافق لتطبيق تغيير النوع أولاً، ثم سمِّ القيم.",
+    "joint.value_names": "المعاملات",
+    "parameters.joint_value.hint": "قيمة المفصل ({measure}). حرّك المفصل لتغييرها.",
+    "ui.name_joint_value": "تسمية القيمة كمعامل"
+  },
+  "de": {
+    "joint.value_name": "Parametername",
+    "joint.value_name_hint": "Benennt diesen Wert, damit Features und Ausdrücke ihn lesen können. Der Parameter ist schreibgeschützt: Bewegen Sie das Gelenk, um ihn zu ändern. Die Features einer Komponente gelten für alle ihre Vorkommen, vier Ecken brauchen also vier Federkomponenten.",
+    "joint.value_name_in_use": "Dieser Typ kann {name} nicht behalten, der Name wird aber verwendet. Der Typ lässt sich deshalb nicht anwenden. Wählen Sie wieder den vorherigen Typ, oder brechen Sie ab und ändern Sie zuerst, was {name} verwendet.",
+    "joint.value_name_of": "Parametername für {value}",
+    "joint.value_name_retyped": "Der Typ wurde in diesem Dialog geändert. Wenden Sie die Typänderung zuerst mit OK an und benennen Sie danach die Werte.",
+    "joint.value_names": "Parameter",
+    "parameters.joint_value.hint": "Gelenkwert ({measure}). Bewegen Sie das Gelenk, um ihn zu ändern.",
+    "ui.name_joint_value": "Wert als Parameter benennen"
+  },
+  "he": {
+    "joint.value_name": "שם פרמטר",
+    "joint.value_name_hint": "נותן שם לערך הזה כדי שמאפיינים וביטויים יוכלו לקרוא אותו. הפרמטר לקריאה בלבד: הזיזו את המפרק כדי לשנות אותו. המאפיינים של רכיב משותפים לכל המופעים שלו, ולכן ארבע פינות דורשות ארבעה רכיבי קפיץ.",
+    "joint.value_name_in_use": "הסוג הזה לא יכול לשמור את {name}, שנמצא בשימוש, ולכן אי אפשר להחיל אותו. בחרו שוב את הסוג הקודם, או בטלו ושנו קודם את מה שמשתמש ב-{name}.",
+    "joint.value_name_of": "שם פרמטר של {value}",
+    "joint.value_name_retyped": "סוג המפרק שונה בחלון זה. לחצו אישור כדי להחיל קודם את שינוי הסוג, ואז תנו שמות לערכים.",
+    "joint.value_names": "פרמטרים",
+    "parameters.joint_value.hint": "ערך מפרק ({measure}). הזיזו את המפרק כדי לשנות אותו.",
+    "ui.name_joint_value": "מתן שם לערך כפרמטר"
+  },
+  "ja": {
+    "joint.value_name": "パラメータ名",
+    "joint.value_name_hint": "この値に名前を付け、フィーチャーや式から読めるようにします。パラメータは読み取り専用です。変更するにはジョイントを駆動してください。コンポーネントのフィーチャーはそのすべてのオカレンスで共有されるため、4つの角には4つのばねコンポーネントが必要です。",
+    "joint.value_name_in_use": "このタイプでは使用中の{name}を保持できないため、適用できません。前のタイプを選び直すか、キャンセルして先に{name}を使っている箇所を変更してください。",
+    "joint.value_name_of": "{value}のパラメータ名",
+    "joint.value_name_retyped": "このダイアログでタイプが変更されています。先にOKでタイプの変更を適用してから、値に名前を付けてください。",
+    "joint.value_names": "パラメータ",
+    "parameters.joint_value.hint": "ジョイント値（{measure}）。変更するにはジョイントを駆動してください。",
+    "ui.name_joint_value": "値をパラメータとして名前を付ける"
+  },
+  "ko": {
+    "joint.value_name": "매개변수 이름",
+    "joint.value_name_hint": "이 값에 이름을 붙여 피처와 수식이 읽을 수 있게 합니다. 매개변수는 읽기 전용이므로 바꾸려면 조인트를 구동하세요. 컴포넌트의 피처는 모든 인스턴스가 공유하므로, 모서리 네 개에는 스프링 컴포넌트 네 개가 필요합니다.",
+    "joint.value_name_in_use": "이 유형은 사용 중인 {name}을(를) 유지할 수 없어 적용할 수 없습니다. 이전 유형을 다시 선택하거나, 취소한 뒤 먼저 {name}을(를) 사용하는 항목을 변경하세요.",
+    "joint.value_name_of": "{value} 매개변수 이름",
+    "joint.value_name_retyped": "이 대화상자에서 유형이 변경되었습니다. 먼저 확인을 눌러 유형 변경을 적용한 다음 값에 이름을 지정하세요.",
+    "joint.value_names": "매개변수",
+    "parameters.joint_value.hint": "조인트 값({measure}). 바꾸려면 조인트를 구동하세요.",
+    "ui.name_joint_value": "값을 매개변수로 이름 지정"
+  },
+  "vi": {
+    "joint.value_name": "Tên tham số",
+    "joint.value_name_hint": "Đặt tên cho giá trị này để các tính năng và biểu thức đọc được. Tham số chỉ đọc: hãy điều khiển khớp để thay đổi. Các tính năng của một thành phần được dùng chung cho mọi lần xuất hiện của nó, nên bốn góc cần bốn thành phần lò xo.",
+    "joint.value_name_in_use": "Loại này không giữ được {name} đang được dùng nên không thể áp dụng. Hãy chọn lại loại trước, hoặc hủy và trước tiên sửa những gì dùng {name}.",
+    "joint.value_name_of": "Tên tham số của {value}",
+    "joint.value_name_retyped": "Loại khớp đã được đổi trong hộp thoại này. Hãy nhấn OK để áp dụng thay đổi loại trước, rồi đặt tên cho các giá trị.",
+    "joint.value_names": "Tham số",
+    "parameters.joint_value.hint": "Giá trị khớp ({measure}). Hãy điều khiển khớp để thay đổi.",
+    "ui.name_joint_value": "Đặt tên giá trị làm tham số"
+  },
+  "zh": {
+    "joint.value_name": "参数名称",
+    "joint.value_name_hint": "为此值命名，以便特征和表达式读取。该参数为只读：驱动关节即可改变它。组件的特征由它的所有实例共享，因此四个角需要四个弹簧组件。",
+    "joint.value_name_in_use": "此类型无法保留正在使用的{name}，因此无法应用。请重新选择之前的类型，或先取消并更改使用{name}的内容。",
+    "joint.value_name_of": "{value}参数名称",
+    "joint.value_name_retyped": "此对话框中已更改类型。请先点击确定应用类型更改，然后再为值命名。",
+    "joint.value_names": "参数",
+    "parameters.joint_value.hint": "关节值（{measure}）。驱动关节即可改变它。",
+    "ui.name_joint_value": "将值命名为参数"
+  }
+}

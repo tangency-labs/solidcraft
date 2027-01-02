@@ -3802,6 +3802,50 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
 }
 
+/// Another zero for the hinge leaves a posed view and its overlay as they were drawn, and undo
+/// takes it back in one step (#44893).
+#[test]
+fn a_posed_view_draws_the_same_after_the_joints_zero_is_set() {
+    let (mut s, view, hinge) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}], "overlays": [[{"joint": "Hinge", "values": [45]}]]}));
+    let (tall, before) = (height(&mut s, view), s.doc.drawings.clone());
+    let r = run(&mut s, "joint.set_zero", json!({"joint": "Hinge", "to": 10}));
+    let by = -r["shift"].as_f64().unwrap();
+    assert!(by.abs() > 1.0, "{r}");
+    assert_eq!(r["shifted"]["drawing_views"], 1, "{r}");
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+    let settings = inspect_view(&mut s, view)["settings"].clone();
+    let drawn = settings["pose"]["drawn"][0].clone();
+    assert_eq!(drawn["joint"], json!(hinge), "{settings}");
+    assert!((drawn["values"][0].as_f64().unwrap() - 90.0 - by).abs() < 1e-6, "{settings}");
+    assert!((settings["overlays"]["drawn"][0]["drawn"][0]["values"][0].as_f64().unwrap() - 45.0 - by).abs() < 1e-6, "{settings}");
+    // The joint's step is the model's: with the drawing open, Undo takes back the drawing's own.
+    let zeroed = s.doc.drawings.clone();
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings, before);
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.drawings, zeroed);
+    assert!((height(&mut s, view) - tall).abs() < 1e-6);
+}
+
+/// Undo in the drawing goes past a joint zero set since: the position it brings back is the same
+/// place, numbered from the zero the joint has now, and so is the one Redo brings (#44893).
+#[test]
+fn undo_in_a_drawing_brings_a_position_back_under_the_new_zero() {
+    let (mut s, view, _) = hinge_pair();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    let square = height(&mut s, view);
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [30]}]}));
+    let open = height(&mut s, view);
+    assert!((open - square).abs() > 1.0);
+    run(&mut s, "joint.set_zero", json!({"joint": "Hinge", "to": 10}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((height(&mut s, view) - square).abs() < 1e-6);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((height(&mut s, view) - open).abs() < 1e-6);
+}
+
 /// The position of view `id` and its overlays, each as the first joint's saved values: none for the
 /// design's position.
 fn posed(s: &Session, id: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
@@ -3874,6 +3918,47 @@ fn a_position_with_nothing_left_is_the_designs_and_a_drawings_undo_reads_the_new
     assert_eq!(posed(&s, view), (vec![up, 0.0], vec![vec![0.0, 0.0]]), "in the joint's type of now");
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(posed(&s, view).0, [up, 0.0]);
+}
+
+/// A joint that got another type and another zero since: Undo in the drawing brings the position
+/// back in the type and from the zero the joint has now, for the turn the position held and for the
+/// slide that came with the type (#44893, #44105).
+#[test]
+fn undo_in_a_drawing_follows_a_new_type_and_a_new_zero() {
+    for (value, turned) in [("angle", true), ("distance", false)] {
+        for zero_first in [true, false] {
+            if zero_first && !turned {
+                continue; // A hinge has no slide to set a zero for.
+            }
+            let (mut s, view, _) = hinge_pair();
+            let up = std::f64::consts::FRAC_PI_2;
+            edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+            edit_view(&mut s, view, json!({"scale": "1:2"}));
+            let zero = |s: &mut Session| {
+                let r = in_the_model(s, "joint.set_zero", json!({"joint": "Hinge", "value": value, "to": 7}));
+                -r["shift"].as_f64().unwrap()
+            };
+            let retype = |s: &mut Session| in_the_model(s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+            let by = if zero_first {
+                let by = zero(&mut s);
+                retype(&mut s);
+                by
+            } else {
+                retype(&mut s);
+                zero(&mut s)
+            };
+            assert!(by.abs() > 1.0, "{value}: {by}");
+            let want = if turned { [up + by.to_radians(), 0.0] } else { [up, by] };
+            for step in ["as it is", "edit.undo", "edit.redo"] {
+                if step != "as it is" {
+                    run(&mut s, step, json!({}));
+                }
+                let now = posed(&s, view).0;
+                let same = now.len() == 2 && now.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9);
+                assert!(same, "{value}, zero first {zero_first}, {step}: {now:?}, not {want:?}");
+            }
+        }
+    }
 }
 
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is

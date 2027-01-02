@@ -9,7 +9,7 @@ use super::{
     DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, GearParams, InspectJointParams, InspectJointResult,
     JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams, MakeJointOriginResult,
     MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
-    SolveJointsParams, SolveResult,
+    SetJointZeroParams, SolveJointsParams, SolveResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -70,8 +70,12 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "center_faces", "flip", "name", "offset", "quiet", "type"]);
     assert_keys(input_schema_for::<AsBuiltJointParams>(), &["a", "at", "b", "limits", "name", "quiet", "type", "value", "values"]);
-    assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"]);
+    assert_keys(
+        input_schema_for::<DriveJointParams>(),
+        &["continuous", "frame", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"],
+    );
     assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
+    assert_keys(input_schema_for::<SetJointZeroParams>(), &["joint", "quiet", "to", "value"]);
     assert_keys(input_schema_for::<DeleteJointParams>(), &["joint", "link", "origin", "quiet"]);
     assert_keys(
         input_schema_for::<ListJointsParams>(),
@@ -110,7 +114,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RigidGroupParams>(), &["occurrences"]);
     assert_keys(
         input_schema_for::<ReachParams>(),
-        &["at", "axis", "continuous", "frame_checks", "from", "joints", "occurrence", "path", "point", "quiet", "scope", "z"],
+        &["at", "axis", "continuous", "frame", "frame_checks", "from", "joints", "occurrence", "path", "point", "quiet", "scope", "z"],
     );
     assert_keys(input_schema_for::<MotionLinkParams>(), &["a", "b", "ia", "ib", "link", "offset", "quiet", "ratio"]);
     assert_keys(input_schema_for::<GearParams>(), &["a", "b", "internal", "link", "quiet", "ra", "rb", "reverse"]);
@@ -747,6 +751,16 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"joint": 1, "index": 1, "min": -1, "max": "w"}), true),
             (json!({"index": 1}), false),
             (json!({"joint": 1, "min": true, "max": 1}), false),
+        ],
+    );
+    takes(
+        input_schema_for::<SetJointZeroParams>(),
+        &[
+            (json!({"joint": "Hinge"}), true),
+            (json!({"joint": 1, "value": "angle", "to": "w + 1 deg", "quiet": true}), true),
+            (json!({"joint": 1, "value": 0, "to": 20}), true),
+            (json!({"to": 20}), false),
+            (json!({"joint": 1, "to": true}), false),
         ],
     );
     takes(
