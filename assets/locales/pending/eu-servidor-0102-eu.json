@@ -49,7 +49,7 @@
     "ui.weld.all_points.none": "Krokis honetako puntu guztiak: krokisak ez du bere punturik erakusten. Kurben muturrak eta zentroak ez dira kontatzen, ezta krokisarekin edo Erakutsi puntuak desaktibatuta ezkutatutako puntuak ere.",
     "ui.weld.all_points.picked": "Krokis honetako puntu guztiak: guztiak hautatuta daude dagoeneko.",
     "ui.weld.angle_from": "Angelua hemendik",
-    "ui.weld.angle_from.help": "Iragazkiaren bigarren besoa, edo zirrikituaren hegala, hautatzen duzunaren gainean jartzen da. Angelua behin irakurtzen da, soldaduraren hasieran, eta ez dio hautapen horri jarraitzen.",
+    "ui.weld.angle_from.help": "Bazterreko soldaduraren bigarren besoa, edo zirrikituaren hegala, hautatzen duzunaren gainean jartzen da. Angelua behin irakurtzen da, soldaduraren hasieran, eta ez dio hautapen horri jarraitzen.",
     "ui.weld.angle_from.pick": "Hautatu plano bat, aurpegi lau bat, ertz zuzen bat, ardatz bat edo beste krokis bateko lerro bat",
     "ui.weld.angle_from.prompt": "Egin klik eta gero hautatu plano bat edo norabide bat",
     "ui.weld.angle_from.refused": "Angelua hemendik: hautatu plano bat, aurpegi lau bat, ertz zuzen bat, ardatz bat edo beste krokis bateko lerro bat.",
