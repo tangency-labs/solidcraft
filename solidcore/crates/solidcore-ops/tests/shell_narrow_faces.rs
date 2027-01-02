@@ -437,6 +437,188 @@ fn a_cone_with_a_variable_rim_round_is_hollowed() {
     assert!(large < got && got < small, "{got} not in {large}..{small}");
 }
 
+/// A bore down through z = `top`: the point of its axis on its floor, and its radius.
+type Notch = ([f64; 3], f64);
+
+/// `whole`, up to z = `top`, with `notches`, shelled by `wall` with the top open, against the
+/// volume by hand: the hollow is `inset`, the whole's own up to the top, less each notch grown by
+/// the wall. Gives what is wrong. (A bore clear of the sides leaves its cup loose in the hollow.)
+fn notches_shell_to(
+    whole: Body,
+    inset: Body,
+    notches: &[Notch],
+    top: [f64; 3],
+    wall: f64,
+) -> Option<String> {
+    let (mut body, mut hollow) = (whole, inset);
+    for &([x, y, z], r) in notches {
+        let up = top[2] + 5.0 - z;
+        body = less(body, make_cylinder([x, y, z], r, up).unwrap());
+        let grown = make_cylinder([x, y, z - wall], r + wall, up + wall).unwrap();
+        hollow = less(hollow, grown);
+    }
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+    let order = body.to_record().unwrap().1;
+    let open = body.face_at(&order, top, 1e-3).unwrap().expect("the top");
+    if let Err(e) = shell(&body, &order, &[open], -wall) {
+        return Some(format!("{notches:?}, wall {wall}: {e:?}"));
+    }
+    let report = body.check(CheckLevel::All).unwrap();
+    let got = body.volume(1e-10).unwrap();
+    let right = report.is_valid() && (got - want).abs() < 1e-7 * want;
+    (!right).then(|| {
+        format!(
+            "{notches:?}, wall {wall}: {got}, not {want}; {}",
+            report.text
+        )
+    })
+}
+
+/// solidcraft#18803's cone, 25 to 10 over a height of 50, and its inset by `wall`, open at the top.
+fn cone_and_inset(wall: f64) -> [Body; 2] {
+    let slant = wall * 1.09_f64.sqrt();
+    [
+        make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
+        make_cone(
+            [0.0, 0.0, wall],
+            25.0 - 0.3 * wall - slant,
+            10.0 - slant,
+            50.0 - wall,
+        )
+        .unwrap(),
+    ]
+}
+
+/// solidcraft#18803: a cone with a round notch in its open rim, 10 deep. From a wall of 0.573 on
+/// the notch's moved floor runs out through the moved cone, and the shell was refused; from
+/// about 2.1 on it was refused with a deeper notch too, as the edge of the notch's wall and the
+/// cone took the arc over the opening.
+#[test]
+fn a_cone_with_a_notch_in_its_open_rim_is_shelled() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (turn, z, walls) in [
+        (0.0, 40.0, &[0.5, 0.58, 1.0, 2.0, 2.5, 3.5][..]),
+        (0.5 * PI, 40.0, &[0.7, 2.2]),
+        (2.0, 40.0, &[1.5, 3.0]),
+        (0.5 * PI, 20.0, &[1.0, 2.2, 3.0]),
+    ] {
+        let at = [10.0 * det::cos(turn), 10.0 * det::sin(turn), z];
+        for &wall in walls {
+            let [cone, inset] = cone_and_inset(wall);
+            wrong.extend(notches_shell_to(
+                cone,
+                inset,
+                &[(at, 2.0)],
+                [0.0, 0.0, 50.0],
+                wall,
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A cone that widens towards its open rim, with a notch in the rim: no moved floor runs out
+/// through its side, and which arc the notch's edges take must not change that it is shelled.
+#[test]
+fn a_notch_in_the_open_rim_of_a_cone_that_widens_is_shelled() {
+    all_fixes();
+    let (low, high, height) = (14.052_f64, 25.612, 25.754);
+    let lean = (high - low) / height;
+    let cone = |r: f64, z: f64, wall: f64| {
+        let in_by = wall * (1.0_f64 + lean * lean).sqrt();
+        make_cone(
+            [0.0, 0.0, z],
+            r + lean * z - in_by,
+            high - in_by,
+            height - z,
+        )
+        .unwrap()
+    };
+    let mut wrong = Vec::new();
+    for wall in [4.5, 5.3, 6.0, 6.49] {
+        wrong.extend(notches_shell_to(
+            cone(low, 0.0, 0.0),
+            cone(low, wall, wall),
+            &[([20.929178, 1.2917, 13.248], 3.698)],
+            [-19.1282, -6.8625, height],
+            wall,
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same event at two notches of one cone, on one floor and on two, at a slanted side, and at
+/// a ball's; and beside a bore that reaches past the notch's floor.
+#[test]
+fn notches_whose_floors_run_out_through_a_side_are_shelled() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for notches in [
+        [([10.0, 0.0, 40.0], 2.0), ([-10.0, 0.0, 40.0], 2.0)],
+        [([10.0, 0.0, 40.0], 2.0), ([-10.0, 0.0, 34.0], 2.0)],
+        [([10.0, 0.0, 40.0], 2.0), ([-2.0, 0.0, 15.0], 1.5)],
+    ] {
+        let [cone, inset] = cone_and_inset(1.2);
+        wrong.extend(notches_shell_to(
+            cone,
+            inset,
+            &notches,
+            [0.0, 7.0, 50.0],
+            1.2,
+        ));
+    }
+    // a block whose side x = 25 - 0.3 z leans in
+    let wall = 1.0;
+    let slant = 25.0 - wall * 1.09_f64.sqrt();
+    let leaning = |[x0, y0, z0]: [f64; 3], y1: f64, at_0: f64| {
+        let corners = [
+            [x0, y0, z0],
+            [at_0 - 0.3 * z0, y0, z0],
+            [at_0 - 15.0, y0, 50.0],
+            [x0, y0, 50.0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let (along, corner) = (
+            [0.0, 1.0, 0.0],
+            solidcore_ops::sweep::DraftCorner::Curvature,
+        );
+        solidcore_ops::sweep::extrude(&sides, along, y1 - y0, 0.0, corner, true).unwrap()
+    };
+    wrong.extend(notches_shell_to(
+        leaning([-10.0, -12.0, 0.0], 12.0, 25.0),
+        leaning([-10.0 + wall, -12.0 + wall, wall], 12.0 - wall, slant),
+        &[([10.0, 1.0, 40.0], 2.0)],
+        [0.0, 0.0, 50.0],
+        wall,
+    ));
+    // the upper part of a ball of 25, cut at z = 20 (15 round) and at z = 0
+    let ball = |r: f64, low: f64| {
+        let ball = make_sphere([0.0; 3], r).unwrap();
+        let ball = less(
+            ball,
+            make_box([-30.0, -30.0, 20.0], [60.0, 60.0, 20.0]).unwrap(),
+        );
+        less(
+            ball,
+            make_box([-30.0, -30.0, low - 40.0], [60.0, 60.0, 40.0]).unwrap(),
+        )
+    };
+    wrong.extend(notches_shell_to(
+        ball(25.0, 0.0),
+        ball(23.0, 2.0),
+        &[([15.0, 0.0, 16.0], 2.0)],
+        [0.0, 0.0, 20.0],
+        2.0,
+    ));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Shells `body` by `t` with the faces at `at` open and holds its volume against `want`, to 1e-9.
 #[track_caller]
 fn shells_open_at(body: &Body, at: &[[f64; 3]], t: f64, want: f64) {

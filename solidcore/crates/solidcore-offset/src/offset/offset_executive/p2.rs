@@ -6447,6 +6447,10 @@ pub struct SimpleShell {
 /// that has no width, between an open face and a side that moves up to it, is made again without
 /// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#18803) An inward shell refused where a notch's moved floor runs out
+/// through the body's moved side is made once more with that notch taken as such
+/// ([`crate::kernel::FloorsPastSides`]), and kept on the same two terms.
+///
 /// (not upstream, solidcraft#36820) An inward shell refused with the rim of a dome taken whole where
 /// seams and splits cut it in pieces ([`crate::kernel::WholeRims`]) is made again as it was made
 /// before that, and what comes of it is the answer, its refusal too: which way a caller tries next
@@ -6565,8 +6569,31 @@ fn shell_completed(
     }
 }
 
-/// [`shell_brep_simple_reporting`]'s inward shell of the body as it stands.
+/// [`shell_brep_simple_reporting`]'s inward shell of the body as it stands, made once more where a
+/// notch's moved floor runs out through a side ([`crate::kernel::FloorsPastSides`]).
 fn shell_as_it_stands(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.floors_past_sides.set_taken(false);
+    let first = shell_leaving_out_closed_ledges(kernel, original, options, faces);
+    let met = kernel.floors_past_sides.set_taken(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.floors_past_sides.set_taken(true);
+    let again = shell_cutting_again(kernel, original, options, faces);
+    kernel.floors_past_sides.set_taken(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a notch whose moved floor runs out through
+/// a side taken as the kernel says: with the flats that close beside an open face left in, then
+/// left out.
+fn shell_leaving_out_closed_ledges(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
@@ -7474,6 +7501,13 @@ fn run_shell_offset_closing(
         // the source is cut at that plane and each side's cavity made on its own
         if let Some(cavity) =
             super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok((cavity, corners));
+        }
+        // (not upstream, solidcraft#18803) a notch whose moved floor runs out through the body's
+        // moved side
+        if let Some(cavity) =
+            super::floor_past_side::cavity(kernel, &attributed, faces, options, notifications)?
         {
             return Ok((cavity, corners));
         }

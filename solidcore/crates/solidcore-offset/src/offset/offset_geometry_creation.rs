@@ -9430,8 +9430,30 @@ impl OffsetGeometryCreation {
                 };
                 let outside = told
                     .unwrap_or_else(|| distance(out_mid, base_mid) < distance(in_mid, base_mid));
-                if other_arc && outside {
-                    let curve = curve_of(brep, curve_3d)?;
+                // (not upstream, solidcraft#18803) nor is the arc taken above the edge's
+                // where it leaves the one end and reaches the other against the edge: a notch
+                // moved far out through a cone has the arc over the opening nearer. Only for a
+                // shell that was refused with that arc ([`crate::kernel::FloorsPastSides`])
+                let nearer = other_arc && outside;
+                let against = nearer
+                    && match Self::runs_the_other_arc(
+                        k,
+                        brep,
+                        base_edgeuse,
+                        curve_3d,
+                        &Extent1d::from_raw(out_param, out_param),
+                        ends,
+                        true,
+                    ) {
+                        Err(e) if !e.is_cancelled() && !k.floors_past_sides.taken() => false,
+                        r => r?,
+                    };
+                if against && !k.floors_past_sides.taken() {
+                    k.floors_past_sides.note();
+                }
+                let other_arc = nearer && !(against && k.floors_past_sides.taken());
+                let curve = curve_of(brep, curve_3d)?;
+                if other_arc {
                     let seam = curve.evaluate_point(k, nat_ivl.min())?;
                     if distance(lo, seam) <= tol {
                         trim_ivl = Extent1d::from_raw(trim_ivl.max(), nat_ivl.max());
@@ -9720,7 +9742,9 @@ impl OffsetGeometryCreation {
     /// bound on a closed curve: going from the first to the second, it leaves the one and
     /// reaches the other against the edge use. An edge whose trim points passed one another
     /// runs against the edge use at its ends too, but also in its middle
-    /// ([`Self::trim_points_inverted`]), and is not meant here.
+    /// ([`Self::trim_points_inverted`]), and is not meant here. With `outside`, the arc asked
+    /// about is the one round the closed curve outside the trim points' interval; `trim_ivl` is
+    /// an interval of the arc asked about whose middle is in the arc's middle.
     ///
     /// # Errors
     ///
@@ -9733,6 +9757,7 @@ impl OffsetGeometryCreation {
         curve_3d: O,
         trim_ivl: &Extent1d,
         ends: [f64; 2],
+        outside: bool,
     ) -> Result<bool> {
         let base_edge = brep
             .edgeuse_edge(base_edgeuse)?
@@ -9746,7 +9771,8 @@ impl OffsetGeometryCreation {
             .ok_or(dangling("edge without curve"))?;
         let base_ivl = brep.edge_interval(base_edge)?;
         let same = brep.edgeuse_orientation(base_edgeuse)? != OrientType::Opposite;
-        let forward = ends[0] < ends[1];
+        let [first, second] = ends;
+        let forward = (first < second) != outside;
         for (i, end) in ends.into_iter().enumerate() {
             let at_min = (i == 0) == same;
             let t = if at_min {
@@ -9770,7 +9796,8 @@ impl OffsetGeometryCreation {
             base_edgeuse,
             curve_3d,
             trim_ivl,
-            ends,
+            // (their order gives the way the curve runs from the first to the second)
+            if outside { [second, first] } else { ends },
         )?)
     }
 
@@ -12575,7 +12602,15 @@ impl OffsetGeometryCreation {
             let my_trim = match my_trim {
                 Some(t)
                     if self.goes_on_at_both_ends(k, brep, &curves_3d, c3)?
-                        && Self::runs_the_other_arc(k, brep, edgeuse, c3, &t.interval, t.ends)? =>
+                        && Self::runs_the_other_arc(
+                            k,
+                            brep,
+                            edgeuse,
+                            c3,
+                            &t.interval,
+                            t.ends,
+                            false,
+                        )? =>
                 {
                     None
                 }

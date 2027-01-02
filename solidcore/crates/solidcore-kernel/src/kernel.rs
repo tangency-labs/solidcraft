@@ -2195,6 +2195,50 @@ impl ZoneCrossings {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#18803): whether an inset takes a notch whose moved floor
+/// runs out through the body's moved side as such, and whether it met one, or an arc such a notch
+/// turns round, that it left as it was. Only a shell asks for it: one that was refused with such
+/// a notch is made again with it taken, so a shell that builds without that keeps its body.
+#[derive(Debug, Default)]
+pub struct FloorsPastSides {
+    taken: Cell<bool>,
+    met: Cell<bool>,
+    refused: Cell<bool>,
+}
+
+impl FloorsPastSides {
+    /// Whether such notches are taken as such.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// Notes that one was left as it was.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether the inset made for one was refused since [`Self::set_taken`] was last called: the
+    /// shell's other tries do not make it again.
+    #[must_use]
+    pub fn refused(&self) -> bool {
+        self.refused.get()
+    }
+
+    /// Notes that the inset made for one was refused.
+    pub fn note_refused(&self) {
+        self.refused.set(true);
+    }
+
+    /// Takes them from here on, or not. Whether one was left as it was since this was last
+    /// called.
+    pub fn set_taken(&self, taken: bool) -> bool {
+        self.refused.set(false);
+        self.taken.set(taken);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#46115): whether a shell ended a wall square where it runs
 /// smoothly into an open face, though the wall's inset is proved to cross that face further in: an
 /// edge of the face may run into the crossing. Only a shell asks for it: it then makes the hollow
@@ -4994,6 +5038,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
+    /// Not upstream (tangency-labs/solidcraft#18803): whether an inset takes a notch whose moved
+    /// floor runs out through a side as such ([`FloorsPastSides`]).
+    pub floors_past_sides: FloorsPastSides,
     /// Not upstream (tangency-labs/solidcraft#38322): how a shell takes a chamfer beside curved
     /// faces whose inset closes up.
     pub curved_strips: CurvedStrips,
@@ -5244,6 +5291,7 @@ impl Kernel {
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
+            floors_past_sides: FloorsPastSides::default(),
             curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -5456,6 +5504,7 @@ impl Kernel {
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
+            floors_past_sides: FloorsPastSides::default(),
             curved_strips: CurvedStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
