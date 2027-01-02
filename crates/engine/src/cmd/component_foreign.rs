@@ -1,7 +1,8 @@
 //! Pasting what was copied in another design (`Session::foreign_copy`). Bodies come as an
 //! imported body each, without their history (that stays with the design they were made in), at
 //! the same world coordinates as in their design, in one Import base feature in the target
-//! component. Components come as a Paste New does: an independent copy of each with what it
+//! component, and mesh bodies, which STEP cannot hold, in a mesh import beside it (#45776).
+//! Components come as a Paste New does: an independent copy of each with what it
 //! holds, its history, appearances, joints and motion, where it is in the world, or with
 //! `placement: "origin"` at the target component's origin (#17621).
 
@@ -69,32 +70,46 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         names.push(new);
     }
     drop(state);
-    let list: Vec<solidcraft_kernel::ExportBody> =
-        names.iter().zip(&shapes).map(|(name, body)| solidcraft_kernel::ExportBody { name: name.clone(), body, color: body.color() }).collect();
-    let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
-    let step = solidcraft_kernel::step_export_bodies(&list, &header)?;
-    let read = solidcraft_kernel::step_import_shared(&step)?;
-    let in_file: Vec<String> = read.bodies.iter().map(|b| b.name.clone()).collect();
+    let file = format!("{} (pasted)", copy.design);
+    let mut list: Vec<solidcraft_kernel::ExportBody> = Vec::new();
+    let mut meshes = Vec::new();
+    for (name, body) in names.iter().zip(&shapes) {
+        match crate::cmd::file::mesh_body_data(name, body, body.color()) {
+            Some(mesh) => meshes.push(mesh),
+            None => list.push(solidcraft_kernel::ExportBody { name: name.clone(), body, color: body.color() }),
+        }
+    }
+    // Each base feature with the names of its bodies: the solids and surfaces, then the meshes.
+    let mut kinds: Vec<(FeatureKind, Vec<String>)> = Vec::new();
+    if !list.is_empty() {
+        let header = solidcraft_kernel::StepHeader { organization: "SolidCraft".into(), ..Default::default() };
+        let step = solidcraft_kernel::step_export_bodies(&list, &header)?;
+        let read = solidcraft_kernel::step_import_shared(&step)?;
+        let in_file = read.bodies.iter().map(|b| b.name.clone()).collect();
+        let kind =
+            FeatureKind::Import { file: file.clone(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        kinds.push((kind, in_file));
+    }
+    if !meshes.is_empty() {
+        let in_file = meshes.iter().map(|m| m.name.clone()).collect();
+        kinds.push((FeatureKind::MeshImport { file, meshes }, in_file));
+    }
     let mut scratch = s.scratch();
-    let kind = FeatureKind::Import {
-        file: format!("{} (pasted)", copy.design),
-        step: step.into(),
-        components: Vec::new(),
-        skip: Vec::new(),
-        records: None,
-        body_index: None,
-    };
-    // Named as any import is ("Import1"); the design they came from stays on it as its file.
-    let id = scratch.doc_mut().add_feature(kind, None)?;
-    let feature = scratch.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-    if let Some(f) = scratch.doc_mut().feature_mut(id) {
-        f.component = to;
-        f.body_names = in_file;
+    let mut made = Vec::new();
+    for (kind, in_file) in kinds {
+        // Named as any import is ("Import1"); the design they came from stays on it as its file.
+        let id = scratch.doc_mut().add_feature(kind, None)?;
+        if let Some(f) = scratch.doc_mut().feature_mut(id) {
+            f.component = to;
+            f.body_names = in_file;
+        }
+        made.push(id);
     }
     scratch.refresh();
-    if let Some(error) = scratch.model.result(id).and_then(|r| r.error.as_ref()) {
+    if let Some(error) = made.iter().find_map(|id| scratch.model.result(*id)?.error.as_ref()) {
         return Err(bad(cmd, format!("the pasted bodies didn't import: {error}")));
     }
+    let features: Vec<String> = made.iter().filter_map(|id| scratch.doc.feature(*id)).map(|f| f.name.clone()).collect();
     // Each body is made of and looks like what it was in its design: its material (one that design
     // defines comes along), the mass it is given, and its look, its own or else its component's.
     let mut assigned = Vec::new();
@@ -121,7 +136,7 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     crate::cmd::component_clone::bring_built_in_contacts(&mut scratch, &copy.doc, &copy.names);
     scratch.selection = names.iter().map(|name| crate::Sel::Body { name: name.clone() }).collect();
     s.accept_computed(scratch)?;
-    Ok(json!({"bodies": names, "feature": feature, "component": to}))
+    Ok(json!({"bodies": names, "feature": features.first(), "features": features, "component": to}))
 }
 
 /// Independent copies of the components copied in another design, each with what it holds, in
