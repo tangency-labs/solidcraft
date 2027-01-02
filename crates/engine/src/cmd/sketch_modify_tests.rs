@@ -4493,6 +4493,26 @@ fn scale_scales_the_dimensions_it_takes_with_it() {
     assert!(close(s.doc.eval(&radius, solidcraft_doc::expr::Kind::Length).unwrap(), 5.0), "one undo restores the radius");
 }
 
+/// A size typed in the design's units stays in them when Scale or Transform changes it: in an
+/// inch design `1.5 in` became `76.19999999999999 mm`.
+#[test]
+fn a_scaled_dimension_stays_in_the_designs_units() {
+    for (units, typed, doubled, quadrupled) in
+        [("in", "1.5", "3 in", "6 in"), ("cm", "1.5", "3 cm", "6 cm"), ("mm", "1.5", "3 mm", "6 mm"), ("mm", "1 in", "50.8 mm", "101.6 mm")]
+    {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": units}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [25.4, 0]]}))["created"]["curves"][0].clone();
+        run(&mut s, "sketch.dimension", json!({"entities": [line], "value": typed}));
+        let name = sketch(&s).constraints.iter().find_map(|c| c.param.clone()).unwrap();
+        run(&mut s, "sketch.scale", json!({"entities": [line], "factor": 2}));
+        assert_eq!(s.doc.param(&name).unwrap().expr, doubled, "{units}: scaled");
+        run(&mut s, "sketch.transform", json!({"entities": [line], "factor": 2}));
+        assert_eq!(s.doc.param(&name).unwrap().expr, quadrupled, "{units}: transformed");
+    }
+}
+
 /// #16611: a filleted rectangle scaled about a base point other than the origin keeps its
 /// shape: the fillet's virtual corner left on the curves' extensions at the sketch origin is
 /// let go when the scale moves away from it, instead of the solver bending the profile back.

@@ -9052,7 +9052,8 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
             && let Some(param) = doc.param(name)
         {
             let expression = if solidcraft_doc::expr::references(&param.expr).is_empty() {
-                format!("{} mm", doc.eval(name, solidcraft_doc::expr::Kind::Length)? * factor)
+                // In the design's units, as a typed size is, not in millimetres.
+                doc.measured_length(doc.eval(name, solidcraft_doc::expr::Kind::Length)? * factor).1
             } else {
                 format!("({}) * {factor}", solidcraft_doc::expr::without_formula_marker(&param.expr))
             };
