@@ -1,0 +1,1 @@
+blend: a smooth radius along an edge is fitted in its length without false corners again, and the radii along several edges in a row are shared out by the edges' lengths, or as before where that round is refused (#44624)

@@ -6678,10 +6678,16 @@ fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
 }
 
 /// A variable round of a rim that a slanted wedge cuts open, whose ends nearly meet, builds with
-/// "Certify geometry" off as with it on (#29650), to the volume it has always had: the top rim of
+/// "Certify geometry" off as with it on (#29650), to the same volume: the top rim of
 /// a cone (12.8 to 8, 10 tall), 2 mm growing to 3 mm. The application's default is off, and
 /// every other test here has it on. With it off this round is refused where its trace stops short
 /// of where the rim's ends meet, so it needs the usual run-on past them, which is tried first.
+///
+/// The volume is worked out without the kernel: the cone less the wedge, 3291.5098788406, less the
+/// rim's corner outside the balls that touch the top and the cone's side, 19.751312, integrated over
+/// the planes through the axis. The ball's radius grows evenly along the rim's 325.7 degrees (#44624;
+/// with the radius shared out by the edges' parameters the round took 0.0092 mm3 more off) and stays
+/// 2 and 3 mm past its ends. The round is some 220 mm2, so 0.001 mm3 is 5e-6 mm over it.
 #[test]
 fn a_variable_round_of_a_rim_cut_by_a_wedge_builds_certified_or_not() {
     use solidcore_ops::session::certifying;
@@ -6705,6 +6711,8 @@ fn a_variable_round_of_a_rim_cut_by_a_wedge_builds_certified_or_not() {
         [29.24990049974427, -3.8402785911607205, 0.0],
     ];
     let start = [-7.106107393843643, 3.674675183898668, 10.0];
+    let by_hand = 3_271.758_567;
+    let mut volumes = Vec::new();
     for certified in [true, false] {
         let cone = revolve(&outline(&half), [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
         let up = [0.0, 0.0, 1.0];
@@ -6731,12 +6739,11 @@ fn a_variable_round_of_a_rim_cut_by_a_wedge_builds_certified_or_not() {
         })
         .unwrap_or_else(|e| panic!("certified {certified}: {e:?}"));
         let v = volume(&b);
-        assert!(
-            rel(v, 3271.749368274912) < 1e-9,
-            "certified {certified}: {v}"
-        );
+        assert!((v - by_hand).abs() < 1e-3, "certified {certified}: {v}");
+        volumes.push(v);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{certified}");
     }
+    assert!(rel(volumes[0], volumes[1]) < 1e-9, "{volumes:?}");
 }
 
 /// A variable round of a closed edge whose law ends at another radius than it starts at is
@@ -61191,6 +61198,173 @@ fn smooth_rounds_of_a_swept_half_disc_have_their_radii_along_its_arc() {
             if (found - want).abs() > 0.01 {
                 failures.push(format!("{row}: {found}, by hand {want}"));
             }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A disc of `radius` and `height` with a notch `half` to each side of the x axis and `deep` from its
+/// rim, its seam turned to `seam`, and the two edges its top rim is in, a short and a long one.
+fn notched_disc([radius, height, half, deep]: [f64; 4], seam: f64) -> (Body, Vec<usize>) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let (sin, cos) = det::sin_cos(seam);
+    let disc = make_cylinder([0.0; 3], radius, height).unwrap();
+    disc.transform(&[
+        [cos, -sin, 0.0, 0.0],
+        [sin, cos, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let notch = make_box(
+        [radius - deep, -half, -1.0],
+        [deep + 5.0, 2.0 * half, height + 2.0],
+    )
+    .unwrap();
+    let body = boolean(disc, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&body, [-radius, 0.0, height]);
+    let chain = tangent_chain(&body, None, &[rim], &[], 0.17)
+        .unwrap()
+        .members;
+    assert_eq!(chain.len(), 2, "a short and a long edge");
+    (body, chain)
+}
+
+/// The top rim of a notched disc, rounded with a radius that grows or shrinks evenly along it. The
+/// disc is turned, so its seam lies beside the notch and the rim is two edges, some 15 and 216 mm
+/// long on the first disc.
+///
+/// The rim's law was shared out to the two edges by their curves' parameters, and each read its
+/// part along its length: the radius then changed at two rates on the two sides of the joint, and
+/// the two rounds ended in different arcs there. Where the larger radius lay at the short edge's
+/// end the round was refused.
+///
+/// The volumes are worked out without the kernel: at each point of the top, how deep the ball that
+/// runs along the rim reaches at most, over all its places (found by halving its slope), summed by
+/// Gauss points over the rim between the notch's sides. 12 x 6 x 30 and 16 x 8 x 44 points agree to
+/// 1e-6. Which end the larger radius lies at changes nothing.
+#[test]
+fn a_radius_grows_evenly_along_a_rim_of_a_short_and_a_long_edge() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+
+    all_fixes();
+    // the disc's radius and height, the notch's half width and depth, the radii at the two ends
+    // and the volume the round takes off
+    let cases: [([f64; 4], [f64; 2], f64); 3] = [
+        ([40.0, 20.0, 10.0, 15.0], [4.0, 2.0], 453.695_636),
+        ([50.0, 25.0, 10.0, 20.0], [10.0, 5.0], 3_537.166_115),
+        ([50.0, 30.0, 15.0, 20.0], [8.0, 5.0], 2_529.461_344),
+    ];
+    let mut failures = Vec::new();
+    for ([radius, height, half, deep], [one, other], want) in cases {
+        for [from, to] in [[one, other], [other, one]] {
+            let row = format!("disc {radius} x {height}, {from} to {to}");
+            let (body, chain) = notched_disc([radius, height, half, deep], PI / 5.0);
+            let before = volume(&body);
+            let start = [(radius * radius - half * half).sqrt(), half, height];
+            let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [from, to]);
+            if let Err(e) = fillet_variable_chain_from(&body, &chain, start, 1, &knots, &radii) {
+                failures.push(format!("{row}: {e:?}"));
+                continue;
+            }
+            let report = body.check(CheckLevel::All).unwrap();
+            if !report.is_valid() {
+                failures.push(format!("{row}: {}", report.text));
+            }
+            let took = before - volume(&body);
+            // the kernel's tolerance, 1e-5 mm, over the round's area at its widest
+            let near = 1e-5 * PI * PI * radius * from.max(to);
+            if (took - want).abs() > near {
+                failures.push(format!("{row}: took off {took}, by hand {want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Rims the kernel refuses a round on when its radius is shared out by the edges' lengths: the disc's
+/// seam makes the rim's short edge a few degrees long, and the round stops on it. They are rounded as
+/// they were before (#44624), with the radius shared out by the edges' parameters.
+///
+/// The volume is the one of the radius that grows evenly along the rim, worked out as in the test
+/// above. Shared out the other way the radius is up to 1.6 % of itself away from it between its ends,
+/// which takes at most 3.3 % more or less off, as the area of a section goes with its square. The rims
+/// here are nearer: within 0.1 %.
+///
+/// The last two pick the rim's long edge alone, which is what "Tangent chain" off does: the short
+/// edge stays sharp, and the radius grows or shrinks evenly along the long one, from the notch to the
+/// seam.
+#[test]
+fn a_rim_refused_with_its_radius_shared_out_by_length_is_rounded_as_before() {
+    use solidcore_ops::blend::{fillet_variable_chain_from, fillet_variable_from};
+
+    all_fixes();
+    // where the seam of a cylinder made in the app lies
+    let seam = 13.108_315_f64.atan2(18.631_855);
+    let cases: [([f64; 4], [f64; 2], f64, bool); 6] = [
+        (
+            [22.781, 18.876, 11.447, 5.707],
+            [1.839, 1.624],
+            75.1624,
+            false,
+        ),
+        (
+            [22.781, 18.876, 11.447, 5.707],
+            [1.624, 1.839],
+            75.1624,
+            false,
+        ),
+        (
+            [54.441, 43.741, 27.77, 31.283],
+            [4.115, 4.489],
+            1_103.3314,
+            false,
+        ),
+        (
+            [303.3, 154.14, 57.898, 125.973],
+            [57.318, 49.182],
+            1_045_106.9618,
+            false,
+        ),
+        (
+            [291.572, 176.408, 115.374, 100.874],
+            [70.706, 60.422],
+            1_339_697.4456,
+            true,
+        ),
+        (
+            [291.572, 176.408, 115.374, 100.874],
+            [60.422, 70.706],
+            1_342_453.7666,
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (disc, [from, to], want, alone) in cases {
+        let [radius, height, half, _] = disc;
+        let row = format!("disc {radius} x {height}, {from} to {to}, one edge {alone}");
+        let (body, chain) = notched_disc(disc, seam);
+        let before = volume(&body);
+        let start = [(radius * radius - half * half).sqrt(), half, height];
+        let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [from, to]);
+        let made = if alone {
+            let rim = edge_at(&body, [-radius, 0.0, height]);
+            fillet_variable_from(&body, rim, start, 1, &knots, &radii)
+        } else {
+            fillet_variable_chain_from(&body, &chain, start, 1, &knots, &radii)
+        };
+        if let Err(e) = made {
+            failures.push(format!("{row}: {e:?}"));
+            continue;
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{row}: {}", report.text));
+        }
+        let took = before - volume(&body);
+        if (took - want).abs() > 1e-3 * want {
+            failures.push(format!("{row}: took off {took}, by hand {want}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

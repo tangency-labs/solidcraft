@@ -212,6 +212,9 @@ pub struct FilletLaw {
     /// [`FilletLaw::corner_parameters`] takes for a corner (a control radius rounds by about
     /// 1e-16, and the slope divides that by the piece's length).
     pub joins_smoothly: bool,
+    /// Not upstream: fitted along its edge ([`FilletLaw::along_arc_length`]), the law reads the
+    /// radius at a joint of its pieces from each side of it ([`Self::with_joints_read_apart`]).
+    pub joints_read_apart: bool,
     /// Not upstream: the knots of this fitted law ([`Self::joins_smoothly`]) that are the knots
     /// of the law it was fitted from, where a round divided at rounding
     /// ([`Self::divides_at_rounding`]) is divided, and nowhere else. Only those inside the edge.
@@ -239,6 +242,7 @@ impl FilletLaw {
             divides_at_rounding: false,
             rounding_let_by: RoundingLetBy::default(),
             joins_smoothly: false,
+            joints_read_apart: false,
             divided_at: Vec::new(),
         }
     }
@@ -249,6 +253,16 @@ impl FilletLaw {
     pub fn dividing_at_rounding(mut self, divides: bool, let_by: &RoundingLetBy) -> Self {
         self.divides_at_rounding = divides;
         self.rounding_let_by = let_by.clone();
+        self
+    }
+
+    /// This law reading the radius at a joint of its fitted pieces from each side of it, as every
+    /// fitted law did before solidcraft#44624. The two readings differ by rounding, and a round
+    /// divided at rounding ([`Self::divides_at_rounding`]) is then divided at such a joint, where a
+    /// law read once there has none. Some rounds build only so.
+    #[must_use]
+    pub const fn with_joints_read_apart(mut self, apart: bool) -> Self {
+        self.joints_read_apart = apart;
         self
     }
 

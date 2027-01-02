@@ -2288,7 +2288,9 @@ fn law_in_turns(
                 let alone = {
                     let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
                     let _held = fast.then(kernel::no_other_run_ons);
-                    kernel::fillet_variable_spline(&b.body, p, start, law)
+                    // (the chain took both ways to share the law out: once more would double the
+                    // time of a refusal)
+                    kernel::with_law_by_parameter(|| kernel::fillet_variable_spline(&b.body, p, start, law))
                 };
                 let made = match alone {
                     Ok(made) => made,

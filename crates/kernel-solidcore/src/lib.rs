@@ -722,6 +722,8 @@ pub use solidcore_ops::measure::cone_radius;
 pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
+/// Variable rounds with their law shared out by the edges' parameters at once.
+pub use solidcore_ops::with_law_by_parameter;
 /// Variable rounds without the shorter ways past a nearly closed rim's ends, and what it holds.
 pub use solidcore_ops::{NoOtherRunOnsScope, no_other_run_ons};
 pub use solidcore_tess::DisplayGuide;

@@ -1,0 +1,1 @@
+offset: a face moved beside a round with a smooth radius makes that round again, as above (#44624)

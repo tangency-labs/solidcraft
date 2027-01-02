@@ -651,7 +651,7 @@ impl FilletLaw {
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
         let mut read = |share: f64, from_left: bool| -> Result<Node> {
-            let node = stored_at(&nodes, share);
+            let node = stored_at(&nodes, share).filter(|_| !self.joints_read_apart);
             let t = node.map_or_else(|| t_of(share), |&(_, t)| t);
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
@@ -685,6 +685,9 @@ impl FilletLaw {
         // radius and its slope go on over them, and are read there.
         let mut at = |share: f64, from_left: bool| -> Result<Node> {
             let mut node = read(share, from_left)?;
+            if self.joints_read_apart {
+                return Ok(node);
+            }
             let inside = if from_left {
                 share - INSIDE_JOINT
             } else {
@@ -705,7 +708,7 @@ impl FilletLaw {
                 continue;
             };
             let mut start = at(a, false)?;
-            start.s = joint.unwrap_or(start.s);
+            start.s = joint.filter(|_| !self.joints_read_apart).unwrap_or(start.s);
             let end = at(b, true)?;
             joint = Some(end.s);
             if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
@@ -764,6 +767,7 @@ impl FilletLaw {
             divides_at_rounding: self.divides_at_rounding || (closed && !at_knots),
             rounding_let_by: self.rounding_let_by.clone(),
             joins_smoothly: true,
+            joints_read_apart: self.joints_read_apart,
             divided_at,
         }))
     }

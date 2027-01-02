@@ -7072,6 +7072,27 @@ pub fn no_other_run_ons() -> NoOtherRunOnsScope {
     }
 }
 
+thread_local! {
+    /// This thread's variable rounds share their law out by the edges' parameters
+    /// ([`with_law_by_parameter`]).
+    static LAW_BY_PARAMETER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with each variable round this thread makes sharing its law out by its edges' parameters
+/// at once, without the try by their lengths before it (solidcraft#44624). The setting before it is
+/// back afterwards, also when `f` panics. For the round of one edge of a chain that was refused both
+/// ways: the same two tries again would double the time of the refusal.
+pub fn with_law_by_parameter<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            LAW_BY_PARAMETER.with(|c| c.set(self.0));
+        }
+    }
+    let _before = Before(LAW_BY_PARAMETER.with(|c| c.replace(true)));
+    f()
+}
+
 /// How many blends this thread has run with [`EdgeOverflow::KeepEdges`] taken (a count that
 /// only grows). [`BlendOptions::edge_overflow`] is read in one place, where a blend of one edge
 /// takes it and a blend of several edges rolls past; that place counts here each blend that
@@ -19985,14 +20006,90 @@ fn held_then(others: impl FnOnce() -> &'static [RunOn]) -> impl Iterator<Item = 
     std::iter::once(RunOn::Held).chain(others)
 }
 
+/// `round`, a variable round, with its law shared out by the lengths of its chain's edges, and where
+/// that is refused and `shared` says that the law was shared out so, once more with it shared out by
+/// the edges' parameters (`round(true)`).
+///
+/// COMPROMISE (solidcraft#44624): a law shared out by the edges' lengths
+/// ([`FilletLaw::shared_by_length`]) is refused along some chains with a very short edge, where the
+/// round stops, that build with it shared out by the edges' parameters, as every chain's was before.
+/// The second try's radius is off by up to 1.6 % between the ends, as it was. It also reads the
+/// joints of the radius as before ([`FilletLaw::with_joints_read_apart`]), which the round of some
+/// single edges needs as well. Where both are refused the first refusal is the answer. A refusal
+/// that no other try changes ([`stands_for_every_run_on`]) is the answer at once. Inside
+/// [`with_law_by_parameter`] the first try is left out.
+///
+/// # Errors
+/// Those of `round`.
+fn or_shared_by_parameter(
+    body: &Body,
+    shared: impl Fn() -> bool,
+    round: impl Fn(bool) -> Result<()>,
+) -> Result<()> {
+    if LAW_BY_PARAMETER.with(std::cell::Cell::get) && shared() {
+        return round(true);
+    }
+    let edits = body.edits_now();
+    let first = match round(false) {
+        Err(e) if !stands_for_every_run_on(&e) => e,
+        made => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    if !shared() {
+        crate::session::note_back(note);
+        crate::session::failure_back(failed);
+        return Err(first);
+    }
+    match crate::body::expecting_unchanged(body, edits, || round(true)) {
+        Err(
+            e @ (Error::Cancelled
+            | Error::OutOfFuel { .. }
+            | Error::ChangedMeanwhile
+            | Error::Invariant { .. }
+            | Error::Internal(_)),
+        ) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(first)
+        }
+        made => made,
+    }
+}
+
 /// The round of [`fillet_variable_chain_from`] of each of `chains`, in one pass, each edge's law as
-/// `with` makes it.
+/// `with` makes it, shared out as [`or_shared_by_parameter`] says.
 fn fillet_variable_chains_impl(
+    body: &Body,
+    chains: &[&[usize]],
+    start: [f64; 3],
+    law: (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+) -> Result<()> {
+    let (degree, knots, radii) = law;
+    let by_length = || {
+        let plain = with(FilletLaw::of_radii(degree, knots, radii, false)?)?;
+        Ok::<_, SolidError>(!plain.measured && FilletLaw::shared_by_length(degree, knots, radii)?)
+    };
+    let shared = || chains.iter().any(|chain| chain.len() > 1) && by_length().unwrap_or(false);
+    or_shared_by_parameter(body, shared, |by_parameter| {
+        // the try by the edges' parameters makes the round in strips, so the one before it does not
+        let in_strips = by_parameter || !shared();
+        let how = (by_parameter, in_strips);
+        fillet_variable_chains_shared(body, chains, start, law, with, how)
+    })
+}
+
+/// [`fillet_variable_chains_impl`]'s round, with all the tries of a refused one: its law shared out
+/// by the edges' parameters where `by_parameter`, else as [`FilletLaw::chain_of_radii`] says; also in
+/// strips where `in_strips` ([`variable_round_tries`]).
+fn fillet_variable_chains_shared(
     body: &Body,
     chains: &[&[usize]],
     start: [f64; 3],
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+    (by_parameter, in_strips): (bool, bool),
 ) -> Result<()> {
     let others = || {
         other_run_ons(body, |_, b| {
@@ -20002,10 +20099,19 @@ fn fillet_variable_chains_impl(
         })
     };
     let run = |run_on| {
-        variable_round_tries(body, |divides, tries, smooth| {
+        variable_round_tries(body, in_strips, |divides, tries, smooth| {
             let law = (degree, knots, radii);
             fillet_variable_chains_once(
-                body, chains, start, law, with, run_on, divides, tries, smooth,
+                body,
+                chains,
+                start,
+                law,
+                with,
+                by_parameter,
+                run_on,
+                divides,
+                tries,
+                smooth,
             )
         })
     };
@@ -20027,6 +20133,7 @@ fn fillet_variable_chains_once(
     start: [f64; 3],
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+    by_parameter: bool,
     run_on: RunOn,
     divides: bool,
     tries: &RoundTries,
@@ -20055,6 +20162,8 @@ fn fillet_variable_chains_once(
                     let mut laws = Vec::new();
                     let [x, y, z] = start;
                     let start = Vec3::new(x, y, z);
+                    let measured = by_parameter
+                        || with(FilletLaw::of_radii(degree, knots, radii, false)?)?.measured;
                     for &edges in chains {
                         let first = ids.len();
                         for &i in edges {
@@ -20067,8 +20176,9 @@ fn fillet_variable_chains_once(
                             ids.push(e);
                         }
                         let chain = ids.get(first..).unwrap_or_default();
-                        let Some(along) =
-                            FilletLaw::chain_of_radii(k, b, chain, start, degree, knots, radii)?
+                        let Some(along) = FilletLaw::chain_of_radii(
+                            k, b, chain, start, degree, knots, radii, measured,
+                        )?
                         else {
                             return Ok(Err(Error::Unsupported(
                                 "a radius law along edges that are not one open tangent chain",
@@ -20079,6 +20189,7 @@ fn fillet_variable_chains_once(
                                 with(law)?
                                     .with_run_on(run_on)
                                     .with_proof_work(work)
+                                    .with_joints_read_apart(by_parameter)
                                     .dividing_at_rounding(divides, &tries.let_by),
                             );
                         }
@@ -20306,25 +20417,40 @@ fn fillet_variable_impl(
             Ok(chain)
         })
     };
-    or_with_differences(body, || {
-        first_run_on_that_builds(held_then(&others), |run_on| {
-            fillet_variable_run_on(
-                body, order, edge, start, degree, knots, radii, contract, section, run_on,
-            )
+    // (one edge has nothing to share out, but the second try reads its joints as before too)
+    let shared = || FilletLaw::shared_by_length(degree, knots, radii).unwrap_or(false);
+    let round = |by_parameter| {
+        or_with_differences(body, || {
+            first_run_on_that_builds(held_then(&others), |run_on| {
+                fillet_variable_run_on(
+                    body,
+                    order,
+                    edge,
+                    start,
+                    (degree, knots, radii),
+                    by_parameter,
+                    contract,
+                    section,
+                    run_on,
+                )
+            })
         })
-    })
+    };
+    or_shared_by_parameter(body, shared, round)
 }
 
 /// `attempt`, one attempt at a variable round of edges of `body` (its round divided at the law's
 /// rounding joints or not, what it let by, and how it is split at a smooth law's knots), with all
 /// the tries a refused one gets: [`law_corners_or_as_before`],
 /// [`divided_where_refused_as_one`], [`or_with_trace_ends_closed`],
-/// [`or_with_corners_after_the_trim`] and [`or_with_wider_crossings`].
+/// [`or_with_corners_after_the_trim`] and [`or_with_wider_crossings`]. Without `in_strips` a round
+/// refused as one is not made again in strips, for a caller who makes it so another way.
 ///
 /// # Errors
 /// Those of `attempt`.
 fn variable_round_tries(
     body: &Body,
+    in_strips: bool,
     attempt: impl Fn(bool, &RoundTries, &SmoothRound) -> Result<()>,
 ) -> Result<()> {
     // the plain attempt is the round in strips, as every round was before #39682: the only try
@@ -20334,10 +20460,15 @@ fn variable_round_tries(
         return once();
     }
     let run = || {
+        let tries = |divides, tries: &RoundTries| {
+            law_corners_or_as_before(body, divides, |smooth| attempt(divides, tries, smooth))
+        };
         or_with_trace_ends_closed(|| {
-            divided_where_refused_as_one(body, |divides, tries| {
-                law_corners_or_as_before(body, divides, |smooth| attempt(divides, tries, smooth))
-            })
+            if in_strips {
+                divided_where_refused_as_one(body, tries)
+            } else {
+                tries(false, &RoundTries::default())
+            }
         })
     };
     or_with_wider_crossings(
@@ -20356,9 +20487,8 @@ fn fillet_variable_run_on(
     order: Option<&crate::Order>,
     edge: usize,
     start: VariableStart,
-    degree: usize,
-    knots: &[f64],
-    radii: &[f64],
+    law: (usize, &[f64], &[f64]),
+    by_parameter: bool,
     contract: Contract,
     section: RoundSection,
     run_on: RunOn,
@@ -20366,8 +20496,19 @@ fn fillet_variable_run_on(
     // `divides`: the round in strips, as every round was before #39682
     let once = |closing: &ClosingCorner, divides, tries: &RoundTries, smooth: &SmoothRound| {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section, run_on, closing,
-            divides, tries, smooth,
+            body,
+            order,
+            edge,
+            start,
+            law,
+            by_parameter,
+            contract,
+            section,
+            run_on,
+            closing,
+            divides,
+            tries,
+            smooth,
         )
     };
     let attempt = |closing: &ClosingCorner| {
@@ -20889,9 +21030,8 @@ fn fillet_variable_once(
     order: Option<&crate::Order>,
     edge: usize,
     start: VariableStart,
-    degree: usize,
-    knots: &[f64],
-    radii: &[f64],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    by_parameter: bool,
     contract: Contract,
     section: RoundSection,
     run_on: RunOn,
@@ -20952,6 +21092,7 @@ fn fillet_variable_once(
                         .with_section(section)
                         .with_run_on(run_on)
                         .with_proof_work(work)
+                        .with_joints_read_apart(by_parameter)
                         .dividing_at_rounding(divides, &tries.let_by);
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
@@ -21000,6 +21141,7 @@ fn fillet_variable_once(
                             degree,
                             knots,
                             radii,
+                            by_parameter,
                         )?
                         else {
                             return Ok(Err(Error::Unsupported(
@@ -21021,6 +21163,7 @@ fn fillet_variable_once(
                                     .with_section(section)
                                     .with_run_on(run_on)
                                     .with_proof_work(work)
+                                    .with_joints_read_apart(by_parameter)
                                     .dividing_at_rounding(divides, &tries.let_by);
                                 if cornered {
                                     law.keeping_parameter()
