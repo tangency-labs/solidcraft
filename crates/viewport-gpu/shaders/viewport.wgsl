@@ -1880,7 +1880,9 @@ fn ink_pixel(i: InkOut) -> InkPixel {
     let t = select(select(0.0, 1.0, closest_b), x / max(i.line.x, 1e-6), i.line.x > 1e-6);
     let radius = mix(i.line.y, i.line.z, t);
     let draw_radius = max(radius, 0.5);
-    let alpha = i.color.a * (radius / draw_radius);
+    // The radius over the drawn radius, without dividing them: a GPU's `x / x` may round to just
+    // under 1, and a solid stroke would then be blended without writing its depth.
+    let alpha = i.color.a * min(radius * 2.0, 1.0);
     if (alpha <= 0.0) { discard; }
     if (length(vec2<f32>(i.xy.x - x, i.xy.y)) > draw_radius) { discard; }
     let depth = mix(i.depth.x, i.depth.y, t);
