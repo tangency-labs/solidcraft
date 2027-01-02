@@ -8,7 +8,7 @@ use super::{
     AsBuiltJointParams, CamParams, CamResult, CouplingResult, CreateConstraintParams, CreateJointParams, DeleteJointParams, DeleteJointResult,
     DriveJointParams, DriveJointResult, EditConstraintParams, EditJointParams, EditJointResult, GearParams, InspectJointParams, InspectJointResult,
     JointAddedResult, JointKindName, JointLimitsParams, ListJointsParams, ListJointsResult, MakeJointOriginParams, MakeJointOriginResult,
-    MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
+    MechanismResult, MotionLinkParams, MotionLinkResult, RackPinionParams, ReachParams, ReachResult, RigidGroupParams, RigidGroupResult, ScrewParams,
     SolveJointsParams, SolveResult,
 };
 use crate::Session;
@@ -288,7 +288,9 @@ fn the_commands_publish_their_schemas() {
         "joint.reach",
         "joint.motion_link",
         "joint.gear",
+        "joint.gear_pair",
         "joint.rack_pinion",
+        "joint.rack_pinion_joint",
         "joint.screw",
         "joint.cam",
     ] {
@@ -2064,4 +2066,43 @@ fn joint_edit_keep_in_place_schema_and_contract() {
         assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
         assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
     }
+}
+
+/// Gear Pair reads the parameters its schema describes and replies as its schema says, under
+/// strict parameter checks too.
+#[test]
+fn a_gear_pair_matches_its_schema() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    for (name, x, r) in [("Big", 0, 40), ("Small", 60, 20)] {
+        put(&mut s, "component.activate", json!({"component": "root"}));
+        put(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        put(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 5}));
+    }
+    put(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |name: &str, x: i32| json!({"occurrence": name, "point": [x, 0, 0], "z": [0, 0, 1]});
+    let p = json!({"gear1": at("Big", 0), "gear2": at("Small", 60), "ra": {"occurrence": "Big", "circle": [40, 0, 2.5]}, "rb": "20 mm",
+        "frame": 0, "internal": false, "reverse": false, "phase": "5 deg", "limits": [[-90, "90 deg"]], "name": "Pair", "quiet": true});
+    let r = put(&mut s, "joint.gear_pair", p);
+    matches(output_schema_for::<MechanismResult>(), "joint.gear_pair", &r);
+    assert_eq!((r["name"].clone(), r["joints"].as_array().map(Vec::len), r["ratio"].clone()), (json!("Pair"), Some(2), json!(-2.0)), "{r}");
+}
+
+/// Rack and Pinion Joint reads the parameters its schema describes and replies as its schema says,
+/// under strict parameter checks too.
+#[test]
+fn a_rack_and_pinion_joint_matches_its_schema() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    put(&mut s, "component.create", json!({"name": "Pinion", "grounded": false}));
+    put(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 5}));
+    put(&mut s, "component.activate", json!({"component": "root"}));
+    put(&mut s, "component.create", json!({"name": "Rack", "grounded": false}));
+    put(&mut s, "solid.box", json!({"length": 200, "width": 10, "height": 5, "corner": [-100, -30, 0]}));
+    put(&mut s, "component.activate", json!({"component": "root"}));
+    let p = json!({"pinion": {"occurrence": "Pinion", "point": [0, 0, 0], "z": [0, 0, 1]}, "rack": {"occurrence": "Rack", "face": [100, -25, 2.5]},
+        "radius": {"occurrence": "Pinion", "circle": [20, 0, 2.5]}, "frame": 0, "reverse": false, "angle": "5 deg", "position": "1 mm",
+        "limits": [[-90, "90 deg"]], "rack_limits": [[-40, "40 mm"]], "name": "Feed", "quiet": true});
+    let r = put(&mut s, "joint.rack_pinion_joint", p);
+    matches(output_schema_for::<MechanismResult>(), "joint.rack_pinion_joint", &r);
+    assert_eq!((r["name"].clone(), r["joints"].as_array().map(Vec::len)), (json!("Feed"), Some(2)), "{r}");
+    assert!(r["ratio"].as_f64().is_some_and(|x| (x - 20f64.to_radians()).abs() < 1e-9), "{r}");
 }

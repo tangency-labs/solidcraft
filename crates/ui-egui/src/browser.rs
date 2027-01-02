@@ -7437,6 +7437,8 @@ fn changes_or_writes(what: &str) -> bool {
                 | "joint.drive"
                 | "joint.reach"
                 | "joint.gear"
+                | "joint.gear_pair"
+                | "joint.rack_pinion_joint"
                 | "joint.screw"
                 | "joint.rack_pinion"
                 | "motion.study"
