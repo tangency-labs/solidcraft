@@ -1,0 +1,1 @@
+blend: a fillet or chamfer of the pieces of one crease, cut at a point where no other edge meets, makes one face for the crease, where it made one for each piece (#44548)

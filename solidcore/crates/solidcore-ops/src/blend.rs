@@ -161,6 +161,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod joined_pieces;
 mod joint_corner;
 mod past_opening;
 mod past_voids;
@@ -5261,9 +5262,53 @@ pub fn blend_with_turns(
 /// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
 /// estimate of the largest that fits only where the blend builds at it, built once with the
 /// same `options` (its contract: the rigor the blend asked is built at); else it names none
-/// (size 0). [`with_estimated_sizes`] skips that build.
+/// (size 0). [`with_estimated_sizes`] skips that build. The pieces of one crease asked for are
+/// blended as the crease ([`joined_pieces`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    // turns and setbacks name the edges and vertices asked, so those blend as they are
+    if edge_turns.is_empty() && setbacks.is_empty() {
+        // the caller's check was of the body before its pieces were joined
+        let options = BlendOptions {
+            input_checked: false,
+            ..options
+        };
+        let joined =
+            joined_pieces::blend_joined(body, order, edges, sizes, |body, order, edges, sizes| {
+                blend_impl_asked(
+                    body,
+                    Some(order),
+                    kind,
+                    edges,
+                    sizes,
+                    &[],
+                    &[],
+                    corners,
+                    options,
+                )
+            })?;
+        if let Some(made) = joined {
+            return Ok(made);
+        }
+    }
+    blend_impl_asked(
+        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    )
+}
+
+/// [`blend_impl`] of the edges as they are asked for.
+#[allow(clippy::too_many_arguments)]
+fn blend_impl_asked(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
