@@ -171,6 +171,22 @@ fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symm
     kernel::failure::with_code(kernel::KernelError::Failed(words), code)
 }
 
+/// `refused`, a failure to thicken `sheet`, with the way out said after it where a swept corner of a fillet is in it: there the
+/// round's tube touches the corner's axis (a torus of two equal radii), and no offset of it is found
+/// that closes. The mitre has no such point. Any other refusal is returned as it is.
+fn swept_corner_way_out(sheet: &Body, refused: kernel::KernelError) -> kernel::KernelError {
+    let touches_its_axis = |face| {
+        let found = kernel::face_surface(sheet, face);
+        matches!(found, Some(kernel::FaceSurface::Torus { major, minor, .. }) if (major - minor).abs() <= 1e-6 * minor)
+    };
+    let failed = matches!(refused, kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. });
+    if !(failed && sheet.is_surface() && (0..sheet.face_count()).any(touches_its_axis)) {
+        return refused;
+    }
+    let way = " The sheet has a corner that comes to a point, as a fillet's swept corner does: set that fillet's turn to mitre, then thicken.";
+    kernel::failure::and_said(refused, way)
+}
+
 /// Prefer the two-sided history for a new symmetric wall. Direct thickening
 /// can build a valid solid while giving both offset skins the same origin,
 /// leaving neither skin with an unambiguous persistent face name.
@@ -580,8 +596,10 @@ pub(super) fn eval(
                         (b, note)
                     };
                     let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric)
-                        .map_err(|e| kernel::failure::and_said(walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e), &note))?;
+                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| {
+                        let why = walls_open_where_faces_meet(&f.name, &source.body, t, *symmetric, e);
+                        kernel::failure::and_said(swept_corner_way_out(&source.body, why), &note)
+                    })?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);

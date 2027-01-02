@@ -1946,6 +1946,12 @@ pub enum FeatureKind {
         /// `auto` was (`format/v68/fillet-auto-turn.rs`), is mitred.
         #[serde(default, skip_serializing_if = "FilletTurn::is_mitre")]
         turn: FilletTurn,
+        /// `turn: swept` sweeps the corners of a surface body too (#46634), as in every swept
+        /// fillet made since. Off in one saved before, which mitred them: it goes on doing so, also
+        /// once it is edited, until its turn is chosen anew
+        /// (`format/pending/fillet-sweeps-sheets.rs`). A solid's corners are swept either way.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swept_sheets: bool,
         /// Round each picked edge's tangent chain with it (the default: edges continuing it
         /// smoothly at its ends, as far as they go), or only the picked edges.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -5830,6 +5836,13 @@ impl FilletTurn {
     /// what both the mitre and Auto build.
     pub fn takes_edge_radii(self) -> bool {
         matches!(self, FilletTurn::Mitre | FilletTurn::Auto)
+    }
+
+    /// The turn a fillet of `body` is built with: its own, but for a swept one saved before the
+    /// corners of a surface body were swept (`swept_sheets` off). There it mitred each corner, as
+    /// [`FilletTurn::Auto`] does wherever the mitre builds.
+    pub fn on(self, swept_sheets: bool, body: &solidcraft_kernel::Body) -> Self {
+        if self == FilletTurn::Swept && !swept_sheets && body.is_surface() { FilletTurn::Auto } else { self }
     }
 
     /// The kernel's turn.
