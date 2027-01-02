@@ -1532,13 +1532,16 @@ test still handles individual rounds at r ≤ t.
 
 Where a face around the rounds does not extend exactly (a curved top over an upright round), all
 of them stay on the cavity's source. So does a round that turns further than that bound (at an
-acute corner), and a closed shell takes none off. The offset then makes the inside round, or drops
-it where its ends merge. So the finished body decides what is said (`InsideCorners`): such a round
-is named where the two faces beside it, moved in by t, meet in an edge near it. An inside round that
-was built lies between them, and where the wall fills the corner neither is there. This changes no
-body and refuses none: a corner whose faces cannot be read is not named
+acute corner) or lies between a plane and a cylinder along it. A closed shell takes none off, nor
+do the cavities made another way (a neck cut out, an opening passed). The offset then makes the
+inside round, or drops it where its ends merge. So the finished body decides what is said
+(`InsideCorners`): such a round is named where the two faces beside it, moved in by t, meet in an
+edge near it. An inside round that was built lies between them, and where the wall fills the
+corner neither is there. This changes no body and refuses none: a corner whose faces cannot be
+read is not named
 (`a_shell_names_a_round_the_offset_drops_under_a_curved_top`,
-`a_closed_shell_names_a_round_the_offset_drops`, `solidcore-ops/src/offset/tests.rs`).
+`a_closed_shell_names_a_round_the_offset_drops`,
+`a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck`, `solidcore-ops/src/offset/tests.rs`).
 
 **An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
 an edge of the notch can end where the side's seam meets the rim, and the inset can move the two

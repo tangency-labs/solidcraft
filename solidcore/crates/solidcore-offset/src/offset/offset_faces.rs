@@ -4626,7 +4626,8 @@ fn inside_round_supports(
         };
         match support.kind() {
             SurfaceKind::Plane(_) => {}
-            SurfaceKind::Cone(_) if !straight_spine => {}
+            // A round that is only looked at needs no such proof.
+            SurfaceKind::Cone(_) if !straight_spine || inset == Inset::Hair => {}
             _ => return Ok(None),
         }
     }
