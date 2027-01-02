@@ -2983,11 +2983,15 @@ const MAX_LINK_PASSES: usize = 64;
 /// whatever the values were before and however the links are stored, so applying them again
 /// changes nothing (links that form a cycle stop after `MAX_LINK_PASSES`).
 fn apply_links(asm: &Assembly, vals: &mut Values) {
+    if asm.links.is_empty() {
+        return;
+    }
+    let by_id: BTreeMap<u64, &Joint> = asm.joints.iter().rev().map(|j| (j.id, j)).collect();
     let limits: BTreeMap<(u64, usize), (f64, f64)> = asm
         .links
         .iter()
         .filter_map(|l| {
-            let (lo, hi) = asm.joints.iter().find(|j| j.id == l.b)?.limits.get(l.ib).copied().flatten()?;
+            let (lo, hi) = by_id.get(&l.b)?.limits.get(l.ib).copied().flatten()?;
             Some(((l.b, l.ib), (lo.min(hi), hi.max(lo))))
         })
         .collect();

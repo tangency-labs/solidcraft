@@ -17,8 +17,8 @@ use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
-    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
+    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_laid,
+    drive_solution_on, effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
 };
 use super::optional_flag;
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
@@ -619,6 +619,35 @@ pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], give
     drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default(), None)
 }
 
+/// The joint graph a study's steps are solved on, carried from one step to the next: laid out at the
+/// first, and again where a step finds the design or its model changed ([`joints::SharedLayout`], which
+/// checks it at each use).
+#[derive(Default)]
+pub(crate) struct StepLayout(Option<joints::CarriedLayout>);
+
+/// [`drive_with_contact`] for a step of a study, on the joint graph `carried` from the step before it,
+/// where that serves the design.
+pub(crate) fn drive_step_with_contact(
+    s: &mut Session,
+    want: &[(u64, Vec<f64>)],
+    given: &BTreeSet<(u64, usize)>,
+    carried: &mut StepLayout,
+) -> Result<(Value, joints::Solution)> {
+    let st = s.model.state();
+    let mut layout = joints::SharedLayout::carried(&st, carried.0.take());
+    let out = drive_with_contact_within(s, want, given, &joints::Held::new(), Drive::Sample, &FrameChecks::default(), Some(&mut layout));
+    #[cfg(test)]
+    STEP_LAYOUTS.with(|n| n.set((n.get().0 + layout.counts().0, n.get().1 + layout.counts().1)));
+    carried.0 = layout.carry();
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Joint graphs [`drive_step_with_contact`] laid out, and solves served from one kept (tests).
+    static STEP_LAYOUTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
 enum Drive {
     // A measurement (for example, finding limits) needs the trial values.
     Sample,
@@ -671,7 +700,7 @@ pub fn drives_solved() -> usize {
 /// `stopped_by_budget` {budget, fraction}. `kept`: the values a closed loop leaves where they are,
 /// though nothing drives them (`joint.drive`'s `keep`). `frame`: the positions it may still check,
 /// as [`drive_with_contact_to_budget`] takes them; `layout`, the joint graph laid out for the step
-/// it is part of, as that takes it.
+/// it is part of, as that and [`drive_step_with_contact`] take it.
 fn drive_with_contact_within(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
@@ -679,7 +708,7 @@ fn drive_with_contact_within(
     kept: &joints::Held,
     drive: Drive,
     frame: &FrameChecks,
-    layout: Option<&mut joints::SharedLayout>,
+    mut layout: Option<&mut joints::SharedLayout>,
 ) -> Result<(Value, joints::Solution)> {
     #[cfg(any(test, feature = "test-support"))]
     DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
@@ -732,10 +761,12 @@ fn drive_with_contact_within(
     let state = s.model.state();
     let held_contents = if baseline.assembly.contact_enabled { baseline.held_joints(&state) } else { Vec::new() };
     let prepared = std::cell::RefCell::new(if baseline.assembly.contact_enabled {
-        joints::Prepared::new_on(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents, layout)
+        joints::Prepared::new_on(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents, layout.take())
     } else {
         None
     });
+    // Without contact sets the drive places the design once or twice: each solve asks the layout itself.
+    let layout = std::cell::RefCell::new(layout);
     #[cfg(test)]
     if prepared.borrow().is_some() {
         super::joints::solve_counts::laid_out();
@@ -774,7 +805,11 @@ fn drive_with_contact_within(
         }
         match prepared {
             Some(prepared) => drive_solution_on(s, held, prepared, &stored),
-            None => drive_solution(s, held),
+            None => match layout.borrow_mut().as_deref_mut() {
+                // (A cam's table worked out again is another motion link: not the design laid out.)
+                Some(layout) if cams.is_empty() => drive_solution_laid(s, &state, held, layout),
+                _ => drive_solution(s, held),
+            },
         }
     };
     let mut check_connections = apply;
@@ -1093,7 +1128,8 @@ fn drive_with_contact_within(
             }
         }
     }
-    let values: Vec<Value> = want.iter().map(|(id, _)| json!({"joint": id, "values": effective_values(s, *id)})).collect();
+    let reached = effective_values(s, want.iter().map(|(id, _)| *id));
+    let values: Vec<Value> = want.iter().zip(reached).map(|((id, _), values)| json!({"joint": id, "values": values})).collect();
     let mut out = json!({"values": values, "stopped_by_contact": stopped, "stopped_by_loop": stopped_by_loop, "conflicts": sol.conflicts.len()});
     if let (Some(fraction), Some(budget)) = (budget_lo, ran) {
         out["stopped_by_budget"] = json!({"budget": budget, "fraction": fraction});
@@ -2172,9 +2208,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // many, and the first. Judged sample by sample, since a configuration or a parameter key
     // changes the keys and the limits partway.
     let mut limited: BTreeMap<(u64, usize), (usize, String)> = BTreeMap::new();
+    let mut layout = StepLayout::default();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
+        // The features and the model a layout was found on are others now.
+        if rebuilt {
+            layout = StepLayout::default();
+        }
         if raw.has_model_keys() && (k == 0 || rebuilt) {
             m = resolve_study(&t, &raw, cmd)?;
         }
@@ -2187,7 +2228,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
             limited.entry((id, index)).or_insert_with(|| (0, said())).0 += 1;
         }
-        let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
+        let (r, sol) = drive_step_with_contact(&mut t, &want, &keyed(&m), &mut layout)?;
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
         if k == 0 {
@@ -2373,6 +2414,7 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let (default, given, mut plan) = motion_plan(s, p, cmd)?;
     let n = sample_count(p, default.min(MAX_TRACE), MAX_TRACE, cmd)?;
     let mut points = Vec::new();
+    let mut layout = StepLayout::default();
     let mut stop = (None, Value::Null, Value::Null);
     let mut unmoved = Vec::new();
     for k in 0..n {
@@ -2380,7 +2422,7 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
             return Err(EngineError::Other("the motion trace was stopped".into()));
         }
         let want = plan(&mut t, k, n)?;
-        let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+        let (r, sol) = drive_step_with_contact(&mut t, &want, &given, &mut layout)?;
         // The driven joints that can move nothing (a picked face gone, suppressed), as
         // `motion.play` names them: said below when the point stands still all the way.
         if k == 0 {
