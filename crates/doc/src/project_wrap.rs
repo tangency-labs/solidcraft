@@ -850,7 +850,8 @@ pub struct WrapShown {
     pub face: Option<(String, Vec3, usize)>,
     /// What it is placed by, its point where it is now. None where it has no anchor, or lost it.
     pub anchor: Option<LinkSource>,
-    /// It has an anchor whose name finds nothing, or an edge that gives no place on the face.
+    /// It has an anchor whose name finds nothing, or an edge that gives no place on the face. Not where it is
+    /// the face that gives none, as it doesn't unroll.
     pub anchor_lost: bool,
 }
 
@@ -871,8 +872,11 @@ pub fn wrap_shown(st: &ModelState, link: &Link) -> Option<WrapShown> {
         Some((round.target.name.clone(), at, *holds?))
     });
     let anchor = place.anchor.as_deref();
-    // Without the face it is still there to keep, for the face picked next.
-    let fits = round.is_none_or(|round| anchor_place(st, body, anchor, &names, &round.surface, &Walls::default()).is_ok());
+    // Without the face, or where the face itself is refused, it is still there to keep for the face picked next.
+    let fits = round.is_none_or(|round| {
+        let place = anchor_place(st, body, anchor, &names, &round.surface, &Walls::default());
+        !matches!(place, Err(WrapFailed::Asks { .. }))
+    });
     let found = anchor.filter(|_| fits).and_then(|anchor| anchor_now(st, body, anchor, &names));
     Some(WrapShown { face, anchor_lost: anchor.is_some() && found.is_none(), anchor: found })
 }

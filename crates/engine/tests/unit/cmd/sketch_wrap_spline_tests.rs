@@ -7,6 +7,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::LinkSource;
 
 use super::tests::{along, pieces, run, sketch, wires};
 use crate::Session;
@@ -442,7 +443,7 @@ fn a_wrap_that_no_longer_fits_a_wall_fails_its_sketch() {
         let mut s = crate::session();
         half_size(&mut s);
         drawn(&mut s, &PLAIN, &[[0.0, 0.0], [0.0, 5.0]], false);
-        run(&mut s, WRAP, json!({"source": "Flat", "face": [50, 0, 0], "anchor": anchor}));
+        let made = run(&mut s, WRAP, json!({"source": "Flat", "face": [50, 0, 0], "anchor": anchor}));
         run(&mut s, "sketch.finish", json!({}));
         assert_eq!(why(&s), None);
         // The far section's middle pulled out by its control points: no cone any more.
@@ -452,6 +453,16 @@ fn a_wrap_that_no_longer_fits_a_wall_fails_its_sketch() {
         run(&mut s, "sketch.finish", json!({}));
         let reason = why(&s).expect("the sketch fails");
         assert!(reason.contains("the face stretches by up to about"), "{anchor}: {reason}");
+        // The window still has both picks: the pulled points leave the corner and its edge where they were.
+        run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+        let shown = s.wrap_shown(made["link"].as_str().unwrap()).unwrap();
+        assert!(shown.face.is_some() && !shown.anchor_lost, "{shown:?}");
+        let (at, want) = match shown.anchor {
+            Some(LinkSource::Vertex { at, .. }) => (at, Vec3::new(100.0, 20.0, 20.0)),
+            Some(LinkSource::Edge { at, .. }) => (at, Vec3::new(50.0, 30.0, 30.0)),
+            other => panic!("{anchor}: {other:?}"),
+        };
+        close(at, want, 1e-4);
     }
 }
 
