@@ -63,7 +63,7 @@
     "ui.weld.joins.only": "{part} bakarrik",
     "ui.weld.joint_standard": "Juntaren araua",
     "ui.weld.joint_texts.hint": "Ikurra juntaren arauaren zenbakiarekin eta soldaduraren kodearekin hasten da; kodearen ondoren prozesu-kode bat joan daiteke. Hartu biak arau horretatik: aplikazioak ezin du egiaztatu soldadura honekin bat datozenik. Alboa, diametroa, luzerak eta haien tartea gehitzen ditu, mm-tan. Tartea zentrotik zentrora da: GOST 2.312-72 arauak ez du esaten nondik neurtzen den. Zirrikituaren forma, sakonera eta tartea kodean daude. Errefortzua kentzeko ikurra akabera batekin dator, zirrikituaren aurpegi lauan hautatua.",
-    "ui.weld.library.back_gouging": "Atzeko aldeko zirriborratzea",
+    "ui.weld.library.back_gouging": "Atzeko aldeko kanal-ebaketa",
     "ui.weld.library.backing": "Euskarria",
     "ui.weld.library.backing_gas": "Atzeko gasa",
     "ui.weld.library.cover": "Zer estaltzen duen",
