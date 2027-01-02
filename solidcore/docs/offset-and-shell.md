@@ -1832,6 +1832,23 @@ Under a feature taken off, the wall may not come out thicker than asked (`thicke
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
 
+A round hole in a part of the body that the wall fills keeps that part from coming off: the bore up
+into a narrow boss, or through the thin floor of a counterbore. After every other way is refused,
+`shell_with` and SolidCraft make such a shell once more by `ShellRules::FillingHoles`: the holes are
+filled, the body without them is shelled by the usual rules, and the holes are cut out again
+(`offset/filled_holes.rs`, `shell_filling_holes`). So a shell that builds another way keeps its
+result. A hole with a hollow beside it has to stay, because the hollow goes round it. Which those are
+is only guessed beforehand (`beside_a_hollow`); a hole the hollow of the shell made comes too near to
+is then left unfilled and the shell made again, at most 8 times and for at most 64 holes. Whether
+it comes too near (`reaches_into`), and whether the hollow keeps the wall from the other closed faces
+(`wall_kept`), is sampled, not a certificate. Along the hole's axis, round its ends and along the
+hollow's edges the places lie a sixteenth of the wall apart (an edge is cut in 256 parts at most);
+`wall_kept` looks at the quarters of the edges and one point in each face. A curved face of the
+hollow near the floor of a blind hole, but for a cylinder along the hole, is refused. Only holes of
+one radius are taken, through or with a flat floor; a stepped one goes a step at a time
+(`a_counterbored_block_whose_floor_stays_solid_is_shelled`,
+`a_shallow_hole_under_the_hollow_keeps_its_wall`, `a_boss_with_a_hole_in_its_end_stays_solid`).
+
 Round bosses that overlap keep their hollows joined only while the wall leaves their insets
 crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
 each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,

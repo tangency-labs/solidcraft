@@ -593,7 +593,26 @@ fn shell_noted_as_read(b: &Body, open: &[Vec3], thickness: f64, thinner: Thinner
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), notes) = match settled(first) {
+    // After all of those, a wall refused for a part that stays solid, as a narrow boss does, on a body
+    // with a round hole: the shell is made with such holes filled, and they are cut out again
+    // (#44084). Once, and not for the thinner walls a refusal tries; a fast run leaves it to the
+    // certified run, as above.
+    let past_holes = |first: std::result::Result<_, ShellRefusal>| {
+        let thin = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(SmError::refused_for_a_thin_feature));
+        if !thin || stands(&first) || !tagged.has_round_hole().unwrap_or(false) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        solidcore_ops::session::settling_by(first, || by(thickness, ShellRules::FillingHoles), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
+    };
+    let ((r, h), notes) = match past_holes(settled(first)) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;

@@ -77,6 +77,44 @@ fn a_shelled_box_s_inner_walls_are_its_faces_offsets() {
     );
 }
 
+/// A 60 x 40 x 10 block with a pocket of radius 3 down to z = 2 and a hole of radius 1.5 through the
+/// floor left, shelled 3 inward and open at its bottom (solidcraft#44084): the shell is made without
+/// the hole, which is cut out again, and still every face is kept as itself, the hole's too. The
+/// bottom is split in two pieces, the block's rim and the ring of radius 6 under the pocket. The
+/// hollow's walls are the offsets of the block's sides, its top and the pocket's side; the pocket's
+/// floor and the hole have none.
+#[test]
+fn a_hole_through_a_floor_that_stays_solid_keeps_its_history_in_a_shell() {
+    all_fixes();
+    let less = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 10.0]).unwrap();
+    let pocket = make_cylinder([12.0, 0.0, 2.0], 3.0, 8.0).unwrap();
+    let hole = make_cylinder([12.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+    let b = less(less(block, pocket), hole);
+    let (_, o) = b.to_record().unwrap();
+    assert_eq!(o.faces.len(), 9);
+    let at = |p: [f64; 3]| b.face_at(&o, p, 1e-6).unwrap().unwrap();
+    let bottom = at([-10.0, 3.0, 0.0]);
+    let without = [bottom, at([12.0, 2.0, 2.0]), at([12.0, 1.5, 1.0])];
+    let h = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[bottom], -3.0)).unwrap();
+    assert_eq!(h.faces.len(), 16);
+    let kept: Vec<FaceOrigin> = (0..9)
+        .filter(|f| *f != bottom)
+        .map(FaceOrigin::Face)
+        .collect();
+    assert_eq!(origins(&h, Change::Kept), kept, "{h:?}");
+    assert_eq!(
+        origins(&h, Change::Split),
+        [FaceOrigin::Face(bottom); 2],
+        "{h:?}"
+    );
+    let offsets: Vec<FaceOrigin> = (0..9)
+        .filter(|f| !without.contains(f))
+        .map(FaceOrigin::OffsetOf)
+        .collect();
+    assert_eq!(origins(&h, Change::Generated), offsets, "{h:?}");
+}
+
 /// The shell route for a prism opened at one end (`solidcore::prism::shell`) gives the history the
 /// general shell gives: a 95 x 66 x 24 block with radius-6 vertical edges, shelled 2 inward open
 /// at its top, has the general shell's 19 faces and volume, every face it keeps kept, and each

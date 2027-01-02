@@ -943,6 +943,26 @@ impl Error {
         }
     }
 
+    /// True for an offset or shell refused for a feature narrower than twice the wall: a face whose
+    /// offset collapses, folds, meets its opposite or is not certified, or an edge whose offset
+    /// closes to nothing (the kernel's `refused_for_a_thin_feature`, by the types those reasons
+    /// have here).
+    #[must_use]
+    pub const fn refused_for_a_thin_feature(&self) -> bool {
+        matches!(
+            self,
+            Error::WallFolds { .. }
+                | Error::OffsetRefused {
+                    why: OffsetRefusal::Collapses { .. }
+                        | OffsetRefusal::NarrowerThanWall { .. }
+                        | OffsetRefusal::EdgeVanishes { .. }
+                        | OffsetRefusal::WallsMeetAcross { .. }
+                        | OffsetRefusal::NotCertified { .. },
+                    ..
+                }
+        )
+    }
+
     /// True for a blend larger than its faces allow, refused with no size that fits:
     /// [`Error::NoRoom`], [`Error::NoRoomBecause`], the same refusal with the kernel's reason,
     /// and [`Error::SetbackUncertified`], the same refusal with the corner no setback builds and

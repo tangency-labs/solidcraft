@@ -1128,7 +1128,7 @@ pub(crate) fn wall_kept_closely(
 }
 
 /// How far apart, in walls, [`wall_kept_closely`] tests the edges of a hollow.
-const CLOSE: f64 = 0.0625;
+pub(super) const CLOSE: f64 = 0.0625;
 
 /// The most parts of an edge that [`wall_kept_closely`] tests.
 const MOST_PARTS: u32 = 256;
@@ -1182,14 +1182,8 @@ fn wall_kept_at(
     let mut hollow = FaceSet::new();
     for f in brep_p1::faces(made, None)? {
         k.check_cancelled(OP)?;
-        if is_on_a_plane(made, f)? {
-            let domain = made.face(f)?.uv_domain;
-            narrow_to_outline(k, &mut narrowed, f, domain)?;
-        }
-        let inside = match calculate_an_internal_point(k, &mut narrowed, f) {
-            Ok(p) => p,
-            Err(e) if e.is_operation_failure() => return Ok(false),
-            Err(e) => return Err(e),
+        let Some(inside) = point_well_inside(k, made, &mut narrowed, f)? else {
+            return Ok(false);
         };
         if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
             continue;
@@ -1237,6 +1231,59 @@ fn wall_kept_at(
         }
     }
     Ok(true)
+}
+
+/// A point inside face `f` of `made`, looked for in `narrowed`, a copy of it: on a plane over its
+/// outline's box. `None` where the search fails.
+///
+/// # Errors
+/// Those of the topology and the trims but operation failures.
+fn point_well_inside(
+    k: &mut Kernel,
+    made: &Brep,
+    narrowed: &mut Brep,
+    f: FaceId,
+) -> Result<Option<Point3>> {
+    if is_on_a_plane(made, f)? {
+        let domain = made.face(f)?.uv_domain;
+        narrow_to_outline(k, narrowed, f, domain)?;
+    }
+    match calculate_an_internal_point(k, narrowed, f) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.is_operation_failure() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The faces of `made`, a shell of `b`, that are not on `b`, told by a point inside each: its
+/// hollow's. `None` where a face cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(super) fn hollow_faces(k: &mut Kernel, b: &Brep, made: &Brep) -> Result<Option<Vec<FaceId>>> {
+    let mut all = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? {
+            return Ok(None);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut narrowed = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut found = Vec::new();
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        let Some(inside) = point_well_inside(k, made, &mut narrowed, f)? else {
+            return Ok(None);
+        };
+        if all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            found.push(f);
+        }
+    }
+    Ok(Some(found))
 }
 
 /// The sine of the turn up to which [`square_rims`] takes a wall as running smoothly into an open
@@ -1290,7 +1337,7 @@ fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId,
 }
 
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
-fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
+pub(super) fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
     let mut points = Vec::new();
     for e in face_edges(b, f)? {
         let Some(curve) = edge::curve(b, e)? else {
@@ -1306,7 +1353,7 @@ fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
 
 /// Places along every edge of face `f` that has a curve, about `apart` from each other by the edge's
 /// length as its quarters' chords give it, in [`MOST_PARTS`] parts at most.
-fn close_points(k: &Kernel, b: &Brep, f: FaceId, apart: f64) -> Result<Vec<Point3>> {
+pub(super) fn close_points(k: &Kernel, b: &Brep, f: FaceId, apart: f64) -> Result<Vec<Point3>> {
     /// A half circle is less than 1.03 times as long as the chords of its quarters.
     const LONGER: f64 = 1.1;
     let mut points = Vec::new();

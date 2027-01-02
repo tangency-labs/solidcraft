@@ -39,7 +39,7 @@ use solidcore::offset::construction::extract_sheet::{
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::definition::plane_draft;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
-use solidcore::offset::filled_holes::fill_narrow_holes;
+use solidcore::offset::filled_holes::{fill_narrow_holes, has_round_hole, shell_filling_holes};
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
@@ -165,6 +165,15 @@ impl Body {
         read_body("curved_wall_at_four_face_corner", self, |_, b| {
             curved_wall_at_four_face_corner(b)
         })
+    }
+
+    /// Whether a face of this body may be the side of a round hole: only then can
+    /// [`ShellRules::FillingHoles`] shell it.
+    ///
+    /// # Errors
+    /// The kernel's error; [`Error::Internal`] for a body a panic left unfinished.
+    pub fn has_round_hole(&self) -> Result<bool> {
+        read_body("has_round_hole", self, |k, b| has_round_hole(k, b))
     }
 
     /// Whether two faces of this body touch at an end of an edge they meet sharply along, as two
@@ -720,6 +729,29 @@ fn shell_brep_full_noted(
     })
 }
 
+/// [`shell_brep_full_noted`]'s shell of `b` with the round holes filled that have no hollow beside
+/// them, and the holes cut out again ([`shell_filling_holes`]); `None` where that makes none.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "the asked thickness's size: a sign, not geometry"
+)]
+fn shelled_filling_holes(
+    k: &mut Kernel,
+    b: &Brep,
+    distance: f64,
+    open: &[FaceId],
+) -> solidcore::Result<Option<Shelled>> {
+    let made = shell_filling_holes(k, b, -distance, open, |k, filled| {
+        let s = shell_brep_full_noted(k, filled, distance, open)?;
+        Ok((s.made, (s.notes, s.by_shell)))
+    })?;
+    Ok(made.map(|(made, (notes, by_shell))| Shelled {
+        made,
+        notes,
+        by_shell,
+    }))
+}
+
 /// What a shell made otherwise than asked, for the caller to say beside the body
 /// ([`shell_noted`]): nothing for most shells.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -900,7 +932,9 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
 /// too, and a march along a crossing curve turned aside where two branches meet, the shell is made
 /// once more by the usual rules with the marches going on there
-/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Where that is refused as well,
+/// ([`crate::session::stepping_over_meetings`], solidcraft#41868). Last, an inward shell refused for a
+/// part that stays solid, of a body with a round hole, is made once more with such holes filled and
+/// cut out again ([`ShellRules::FillingHoles`], solidcraft#44084). Where that is refused as well,
 /// the first refusal is the answer.
 ///
 /// # Errors
@@ -927,11 +961,24 @@ pub fn shell_with(
         }
         crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)
     });
-    if !turned_aside {
+    let first = if turned_aside {
+        let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
+        crate::session::settling_by(first, over, stands)
+    } else {
+        first
+    };
+    let thin = |e: &Error| thickness < 0.0 && e.refused_for_a_thin_feature();
+    if !first.as_ref().err().is_some_and(thin) {
         return first;
     }
-    let over = || crate::session::stepping_over_meetings(|| by(ShellRules::Usual));
-    crate::session::settling_by(first, over, stands)
+    let filling_holes = || {
+        if body.has_round_hole()? {
+            by(ShellRules::FillingHoles)
+        } else {
+            Err(Error::Unsupported("a shell with holes filled: no hole"))
+        }
+    };
+    crate::session::settling_by(first, filling_holes, stands)
 }
 
 std::thread_local! {
@@ -961,13 +1008,22 @@ pub enum ShellRules {
     /// [`Self::Usual`] refused, and only one that left such a hair
     /// ([`shells_leaving_a_closing_hair`]).
     ClosingHairs,
+    /// The usual rules, on the body with the round holes filled that have no hollow beside them, as
+    /// one up into a narrow boss; the holes are cut out again after it ([`shell_filling_holes`],
+    /// solidcraft#44084). It makes a whole shell or more, so it is for a shell refused by every
+    /// other way, and only an inward one refused for a part that stays solid
+    /// ([`Error::refused_for_a_thin_feature`]), of a body with a round hole
+    /// ([`Body::has_round_hole`]).
+    FillingHoles,
 }
 
 /// [`shell_with`] by one set of `rules`, with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
-/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
+/// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]), and by
+/// [`ShellRules::FillingHoles`] where no hole was filled or the shell so made is not the one asked
+/// for.
 pub fn shell_noted(
     body: &Body,
     order: &Order,
@@ -1032,10 +1088,14 @@ pub fn shell_noted(
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
-            k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
+            k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open).map(Some))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
-                shell_brep_full_noted(k, b, thickness, &open)
+                if rules == ShellRules::FillingHoles {
+                    shelled_filling_holes(k, b, thickness, &open)
+                } else {
+                    shell_brep_full_noted(k, b, thickness, &open).map(Some)
+                }
             });
             left = hair_left;
             made
@@ -1046,12 +1106,15 @@ pub fn shell_noted(
         k.narrow_gaps
             .close(solidcore::kernel::GapClosing::default());
         match made {
-            Ok(s) if closed_inset && s.made.regions().iter().count() <= regions => {
+            Ok(None) => Ok(Err(Error::Unsupported(
+                "a shell with holes filled, where no hole was or the hollow does not keep the wall",
+            ))),
+            Ok(Some(s)) if closed_inset && s.made.regions().iter().count() <= regions => {
                 Ok(Err(Error::Internal(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok(mut s) => {
+            Ok(Some(mut s)) => {
                 short_ended_trims_healed(k, &mut s.made)?;
                 notes = s.notes;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
@@ -2252,6 +2315,9 @@ fn thicken_sheet(
         ))),
         ShellRules::ClosingHairs => Ok(Err(Error::Unsupported(
             "the rules for closing hairs, on a sheet: they are a shell's",
+        ))),
+        ShellRules::FillingHoles => Ok(Err(Error::Unsupported(
+            "a shell with holes filled, on a sheet: they are a solid's",
         ))),
     })?;
     if in_halves.get() {

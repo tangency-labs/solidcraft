@@ -1531,7 +1531,7 @@ fn hollow_rows(
 
 /// The cylinder `column` just made at the default tolerance, at the tolerance `tol` of the body
 /// it is cut out of. Its edges lie on its faces to rounding, so a finer one covers them too.
-fn at_tolerance(column: &mut Brep, tol: f64) -> Result<()> {
+pub(super) fn at_tolerance(column: &mut Brep, tol: f64) -> Result<()> {
     column.set_tolerance(tol);
     for f in column.faces().ids().collect::<Vec<_>>() {
         face_set_tolerance(column, f, tol, false, false)?;

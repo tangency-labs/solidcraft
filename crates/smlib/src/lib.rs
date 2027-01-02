@@ -262,6 +262,12 @@ impl Error {
         self.stands_for(solidcore_ops::Error::is_generic_kernel_failure)
     }
 
+    /// An offset or shell refused for a feature narrower than twice the wall
+    /// ([`solidcore_ops::Error::refused_for_a_thin_feature`]).
+    pub fn refused_for_a_thin_feature(&self) -> bool {
+        matches!(self, Error::WallFolds { .. }) || self.stands_for(solidcore_ops::Error::refused_for_a_thin_feature)
+    }
+
     /// A profile that reaches across the axis it is turned about
     /// ([`solidcore_ops::Error::is_axis_inside_face`]).
     pub fn is_axis_inside_face(&self) -> bool {
