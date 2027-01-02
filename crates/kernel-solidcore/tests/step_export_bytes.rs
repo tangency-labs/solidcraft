@@ -27,7 +27,9 @@ use cad_geom::det::DetMath;
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
-use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, cylinder, measure, step_export_bodies, step_export_products, step_import};
+use solidcraft_kernel::{
+    ExportBody, ExportProduct, IssueKind, StepHeader, box_solid, cylinder, measure, step_export_bodies, step_export_products, step_import,
+};
 
 /// FNV-1a, 64 bits: a stable digest of the written text.
 fn digest(text: &str) -> String {
@@ -68,6 +70,14 @@ fn fixtures(root: &std::path::Path) -> Vec<String> {
 /// another sheet, 6 mm off; it is now written as the cylinder its form proves, the surface it
 /// was read from (#17080). Shrinks only.
 const NO_READ_BACK: &[&str] = &[];
+
+/// Fixtures whose export needs repair on reading at every accuracy tried, from 1e-6 to 0.21 mm, though
+/// the first read names none: the rod comes in as surfaces, five of its seven faces, and the reader
+/// does not check such a part. Checked, it fails as read too. Its export fails for edges too loose for
+/// the body up to 1e-4 mm, and for its edges' splines from 2e-4 mm up, so also at the 0.21 mm that was
+/// stated before #42543. Shrinks only.
+const NEEDS_REPAIR_BACK: &[&str] =
+    &["solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "tests/step-regressions/rod_doubled_edge.step"];
 
 /// (fixture, digest of its export) as written before the move, plus new fixtures; the torus-ring spline
 /// is now an exact torus (#16297), and an edge on a rational spline that is exactly a circular arc
@@ -258,26 +268,28 @@ const NO_READ_BACK: &[&str] = &[];
 /// text with and without it, only line #8 differs: 0.214283057298345 -> 0.2142830572983462 and
 /// 0.0726708984398965 -> 0.07267089843979703. The second has a closed form: its edges bow 0.0363 mm
 /// off a face, and 2 x 0.0363 x (1 + 1/1024) = 0.0726708984375, which both cover.
+/// With #42543 below they state a hundredth of that: 0.002142830572983462 and 0.0007267089843979703.
+///
+/// Twenty-one exports move with #42543: a body states what it needs to be read back sound, no longer
+/// its loosest edge or vertex tolerance. The exports' text with and without it differs only in the
+/// uncertainty (line #8).
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "cd62af0b1f0f6132"),
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "a163efa94dec6023"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "4dddb12145b3429c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f5811bd6d80e9a6b"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0b968627d063e992"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
     ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "f57f0918bda6f4d4"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1888321fe30c9f7c"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "9b258b91d2142fc4"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
-    // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
-    // Then only that line again, to 4.263145094738702E-5 mm: it is twice the widest edge's proved
-    // distance from its trims. That distance is 2.1315725455e-5 mm (the largest at 20,001
-    // parameters, at the edge's end) and `certified_lift` now proves 2.1315725474e-5 for it. The
-    // widest it proved before, 4.99723e-5, was on an edge 1.3748e-5 off: the value its halving
-    // happened to stop at under the 5e-5 it was asked for.
-    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
+    // exported uncertainty (then twice the widest edge's proved distance from its trims, 1e-6
+    // since #42543), from 0.00010310795324751082 mm to 9.994469179163577E-5 mm. `certified_lift`
+    // has since proved 2.1315725474e-5 mm as the widest, which the 1e-6 does not show.
+    ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "9afcfcaa522da3b7"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "3efb101ccda94324"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
     // #43086: restoring the unflattened start tangent before subdividing a boundary drop span
     // removes a 2.97e-17 drift in u on three control points (#200-#202) of pcurve #301 along the
@@ -322,40 +334,40 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "1f95500ef085d9de"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "18c3e31df9171ff2"),
     ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "dd0b51919e32acc0"),
-    ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
+    ("tests/step-regressions/bar_side_hole_swept_walls.step", "67e3eaacaada8186"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
-    ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
-    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4dfddae543204a57"),
-    ("tests/step-regressions/block_edge_off_its_face.step", "ec77aad46e4d67cd"),
+    ("tests/step-regressions/bent_strip_micrometre_cuts.step", "6f9ed7d251b04484"),
+    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4af9aea60e0a3173"),
+    ("tests/step-regressions/block_edge_off_its_face.step", "965c5ec228372cfa"),
     ("tests/step-regressions/block_hole_two_half_arc_rims.step", "7f4a648928f0c5a8"),
     ("tests/step-regressions/block_hole_two_half_arc_rims_reversed.step", "ff13e4841fd6b528"),
     ("tests/step-regressions/block_vertex_off_its_edges.step", "0d7ed3c3a0dde2c0"),
     ("tests/step-regressions/box_edge_short_of_its_vertex.step", "48be0d57168efbac"),
-    ("tests/step-regressions/box_top_face_above_its_edges.step", "5199929b31028823"),
+    ("tests/step-regressions/box_top_face_above_its_edges.step", "31681935c048ac87"),
     ("tests/step-regressions/cone_band_rims_same_winding.step", "965316f7dce060a6"),
     ("tests/step-regressions/cone_band_split_rim_same_winding.step", "9d5e70fcd44060ad"),
-    ("tests/step-regressions/cr_edgetol_0001.step", "e3406ee40ccdfb19"),
+    ("tests/step-regressions/cr_edgetol_0001.step", "30486266f0cfd41a"),
     ("tests/step-regressions/curve_warnings_block.step", "e65e43577abb23f6"),
-    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "74b91fde399c92f0"),
+    ("tests/step-regressions/cylinder_rim_off_its_wall.step", "f803fe8beebc9a47"),
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "bd0afd6201326154"),
     ("tests/step-regressions/cylinder_spline_rims.step", "09f9eb96001ac8bb"),
     ("tests/step-regressions/cylinders_offset_by_a_strip.step", "b3e359e2fd5ca6c6"),
     ("tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step", "c9f405e7ffa04265"),
     ("tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step", "1b0e9a2447a38916"),
     ("tests/step-regressions/elliptic_ring_seam_opposite_spline_start_above.step", "c061b713cc32a40c"),
-    ("tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step", "3b58f50f91dc45dd"),
+    ("tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step", "49fc8bc0efe4b23e"),
     ("tests/step-regressions/elliptic_segment.step", "df9c065cb182964d"),
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "747677f61238e15d"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
-    ("tests/step-regressions/issue_38224.step", "fae6bc3373c3072e"),
+    ("tests/step-regressions/issue_38224.step", "4765df25f6b87776"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
     ("tests/step-regressions/pipe_spline_bore_without_a_seam.step", "9cbda4a6cce50aa8"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "1888321fe30c9f7c"),
+    ("tests/step-regressions/rod_doubled_edge.step", "9b258b91d2142fc4"),
     ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
@@ -363,25 +375,21 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
     ("tests/step-regressions/strip_past_its_patch.step", "beac7ed3905fb62f"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
-    ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
-    ("tests/step-regressions/thread_crest_band.step", "2e476b36b89a477d"),
+    ("tests/step-regressions/thin_plate_spline_round.step", "8565972f310d28b9"),
+    ("tests/step-regressions/thread_crest_band.step", "2f95767146353f33"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
-    ("tests/step-regressions/torus_ring_flat_one_loop.step", "0edcf9f6c0c414bd"),
-    ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
-    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
+    ("tests/step-regressions/torus_ring_flat_one_loop.step", "789c32eda9f6cd22"),
+    ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "c2cc4af53981046a"),
+    ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "0ec89ef8a9a91b29"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
     ("tests/step-regressions/two_prisms_overlapping_at_an_edge.step", "9f60bd5dca1e7c85"),
-    // Only line #8, the uncertainty, moved, from 0.0009953353737478536 to 0.0009099312474820228 mm:
-    // twice the widest edge's proved distance from its trims. The two wavy edges stand 4.1288e-4 mm
-    // off their trims on the wall (the largest at 20,001 parameters); `certified_lift` now proves
-    // 4.4069e-4 for those where it proved 4.9767e-4, the value its halving stopped at under the
-    // 5e-4 it was asked for. The widest is now the same two edges' trims on the flat end faces:
-    // they lie on those faces to rounding, but the plane's bound, which this change doesn't
-    // touch, still stops at 4.5497e-4.
-    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "fbc55652c1ba260f"),
+    // Line #8, the uncertainty, follows the widest edge's proved distance from its trims, 4.5497e-4 mm
+    // on the flat end faces. The two wavy edges stand 4.1288e-4 mm off their trims on the wall (the
+    // largest at 20,001 parameters) and `certified_lift` proves 4.4069e-4 for those.
+    ("tests/step-regressions/wavy_wall_breaks_close_together.step", "081a79dc917fd767"),
     ("(assembly)", "86173d4e44182a16"),
 ];
 
@@ -396,9 +404,18 @@ fn measures(bodies: &[solidcraft_kernel::ImportedBody]) -> Vec<(usize, f64)> {
         .collect()
 }
 
-/// The export reads back as the same bodies: face counts equal, volumes within 1e-6.
-fn round_trip(name: &str, first: &[(usize, f64)], text: &str) -> Result<(), String> {
+/// Whether an import's checks name no body that needs repair.
+fn sound(imp: &solidcraft_kernel::StepImport) -> bool {
+    imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair)
+}
+
+/// The export reads back as the same bodies: face counts equal, volumes within 1e-6, and none in
+/// need of repair where none was (`was_sound`).
+fn round_trip(name: &str, first: &[(usize, f64)], was_sound: bool, text: &str) -> Result<(), String> {
     let again = step_import(text).map_err(|e| format!("{name}: the export does not read back: {e}"))?;
+    if was_sound && !sound(&again) {
+        return Err(format!("{name}: sound as read, its export needs repair: {:?}", again.warnings));
+    }
     let second = measures(&again.bodies);
     if first.len() != second.len() {
         return Err(format!("{name}: {} bodies read back as {}", first.len(), second.len()));
@@ -446,10 +463,11 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     let bytes = step_export_bodies(&[body], header).unwrap_or_else(|e| panic!("{name}: fixed input export: {e}"));
     // `discord-2026-10-30-fillet.scbrep` is still the 6ff467866 Linux capture (prior to #20422):
     // verify the STEP writer stays byte-identical on that record while `DIGESTS` pins the live
-    // digest (post-#20422, and since #28481 the same on every platform).
+    // digest (post-#20422, and since #28481 the same on every platform). Both moved with the
+    // accuracy a body states (#42543).
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
-        assert_eq!(digest(&bytes), "a73a65d345ff79c3", "{name}: fixed input export changed");
-        return Some("f5811bd6d80e9a6b".to_string());
+        assert_eq!(digest(&bytes), "d5ed74127d8b0503", "{name}: fixed input export changed");
+        return Some("0b968627d063e992".to_string());
     }
     // `torus_patch_and_rest.scbrep` is the record read before #28481: the writer stays
     // byte-identical on it, while `DIGESTS` pins the live digest, whose export shares one direction
@@ -460,16 +478,11 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     }
     // `cylinder_rim_off_its_wall.scbrep` is the record read before solidcore#3508 covered its
     // vertices' gaps from their faces: the writer stays byte-identical on it, while `DIGESTS` pins
-    // the live Linux digest, whose only change is line #8, the uncertainty.
+    // the live Linux digest, whose only change is line #8, the uncertainty. Both moved with the
+    // accuracy a body states (#42543).
     if name == "tests/step-regressions/cylinder_rim_off_its_wall.step" {
-        assert_eq!(digest(&bytes), "ac967c75ee8ab845", "{name}: fixed input export changed");
-        return Some("74b91fde399c92f0".to_string());
-    }
-    // `thread_crest_band.scbrep` is the record read before later importer changes: the writer's output on it is
-    // `2f95767146353f33`, while `DIGESTS` pins the live Linux digest, which the importer's changes since then moved.
-    if name == "tests/step-regressions/thread_crest_band.step" {
-        assert_eq!(digest(&bytes), "2f95767146353f33", "{name}: fixed input export changed");
-        return Some("2e476b36b89a477d".to_string());
+        assert_eq!(digest(&bytes), "5b3f86cd435fc1cd", "{name}: fixed input export changed");
+        return Some("f803fe8beebc9a47".to_string());
     }
     Some(digest(&bytes))
 }
@@ -491,7 +504,11 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         #[cfg(all(target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
         let output_digest = if print { output_digest } else { fixed_input_digest(&name, &imp.bodies, &header).unwrap_or(output_digest) };
         table.push((name.clone(), output_digest));
-        let read_back = round_trip(&name, &measures(&imp.bodies), &out);
+        let needs_repair = NEEDS_REPAIR_BACK.contains(&name.as_str());
+        let read_back = round_trip(&name, &measures(&imp.bodies), sound(&imp) && !needs_repair, &out);
+        if needs_repair && step_import(&out).is_ok_and(|again| sound(&again)) {
+            failures.push(format!("{name}: its export needs no repair now; take it off NEEDS_REPAIR_BACK"));
+        }
         if NO_READ_BACK.contains(&name.as_str()) {
             // Still the known gap: when it is fixed this fails, and the fixture leaves the list.
             if read_back.is_ok() {
@@ -541,8 +558,9 @@ fn step_export_keeps_its_bytes_and_reads_back() {
         return;
     }
     let expected: Vec<(String, String)> = DIGESTS.iter().map(|(n, d)| ((*n).to_string(), (*d).to_string())).collect();
-    assert_eq!(table, expected, "the export's bytes changed");
     assert!(failures.is_empty(), "round trips: {failures:#?}");
+    let changed: Vec<_> = table.iter().filter(|row| !expected.contains(row)).collect();
+    assert_eq!(table, expected, "the export's bytes changed: {changed:#?}");
 }
 
 /// Kernel case 3098 is a 30 × 20 × 10 block whose 12 straight edges are degree-1 B-splines on the

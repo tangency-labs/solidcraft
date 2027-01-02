@@ -467,12 +467,12 @@ mod tests {
         }
     }
 
-    /// The uncertainty a file states covers every edge and vertex of its bodies (#11997): STEP
-    /// keeps no tolerance per edge, so the context's is the only place an edge's deviation goes.
-    /// A body whose edge may lie 3e-3 mm off its faces (its tolerance) was written with its
-    /// record's tolerance, 2e-5, so a reader takes its geometry as good to 2e-5.
+    /// The uncertainty a file states is the body's own, or a hundredth of its loosest edge's or
+    /// vertex's tolerance where that is more. STEP keeps no tolerance per edge: a reader refuses
+    /// an edge far looser than the file (#11997), and takes a coarse file's small details for
+    /// nothing (#42543). (A vertex off its edges' ends asks for more; these lie on them.)
     #[test]
-    fn uncertainty_covers_the_edge_and_vertex_tolerances() {
+    fn uncertainty_is_the_bodys_own_or_what_its_loosest_edge_needs() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
         let mut record = bx.record().clone();
         let own = record.tolerance;
@@ -493,7 +493,7 @@ mod tests {
                 .filter_map(|e| e.params().first().and_then(p21::Param::as_f64))
                 .collect()
         };
-        assert_eq!(stated(&text), vec![4e-3], "the vertex tolerance");
+        assert_eq!(stated(&text), vec![own.max(4e-3 / 100.0)], "a hundredth of the vertex tolerance");
         // A body without tolerant edges states its own tolerance, as before.
         let text = crate::step_export(&[&bx], "test").unwrap();
         assert_eq!(stated(&text), vec![own]);
@@ -502,7 +502,8 @@ mod tests {
     /// Each body comes back as accurate as it was written, whatever is beside it: a box written
     /// beside a box whose edge may lie 0.3 mm off its faces was read back at 0.3 mm (the file
     /// stated one uncertainty, the loosest), and so was every body of an Insert Design beside
-    /// one loose body. The bodies come back in the order they were written, with their names.
+    /// one loose body. The loose one is read at what its edge needs. The bodies come back in the
+    /// order they were written, with their names.
     #[test]
     fn each_body_reads_back_at_its_own_tolerance_in_order() {
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
@@ -520,7 +521,8 @@ mod tests {
             let r = b.body.record();
             let most = r.edges.iter().map(|e| e.tolerance).chain([r.tolerance]).fold(0.0, f64::max);
             if b.name == "Loose" {
-                assert!(most >= 0.3, "{}: {most}", b.name);
+                // A hundredth of its edge's tolerance: the edge itself lies on its faces (#42543).
+                assert!((most - 0.3 / 100.0).abs() < 1e-12, "{}: {most}", b.name);
             } else {
                 assert!(most <= own, "{} read at {most}, written at {own}", b.name);
             }

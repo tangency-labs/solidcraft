@@ -17098,6 +17098,222 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
 
+/// A 5 mm high prism over `outline` (counter-clockwise from above), its top corner over the
+/// outline's corner `loose` written `off` above the top PLANE, in a file stating `accuracy`.
+fn prism_with_a_loose_corner(outline: &[[f64; 2]], loose: usize, off: f64, accuracy: f64) -> String {
+    let n = outline.len();
+    let at = |i: usize| -> [f64; 3] {
+        let [x, y] = outline[i % n];
+        [
+            x,
+            y,
+            if i < n {
+                0.0
+            } else if i == n + loose {
+                5.0 + off
+            } else {
+                5.0
+            },
+        ]
+    };
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let mut w = Entities::default();
+    let vertices: Vec<usize> = (0..2 * n).map(|i| w.vertex(at(i))).collect();
+    let mut edges = std::collections::HashMap::new();
+    let mut cycles: Vec<Vec<usize>> = vec![(0..n).rev().collect(), (n..2 * n).collect()];
+    cycles.extend((0..n).map(|i| vec![i, (i + 1) % n, (i + 1) % n + n, i + n]));
+    let mut faces = Vec::new();
+    for (f, cycle) in cycles.iter().enumerate() {
+        let mut uses = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                let (p, d) = (at(lo), minus(at(hi), at(lo)));
+                let point = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]));
+                let way = w.add(format!("DIRECTION('',({:?},{:?},{:?}))", d[0], d[1], d[2]));
+                let vector = w.add(format!("VECTOR('',#{way},1.)"));
+                let line = w.add(format!("LINE('',#{point},#{vector})"));
+                w.add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[lo], vertices[hi]))
+            });
+            uses.push((edge, a == lo));
+        }
+        let along = minus(at(cycle[1]), at(cycle[0]));
+        let axis = match f {
+            0 => w.axis([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+            1 => w.axis([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            _ => w.axis(at(cycle[0]), [along[1], -along[0], 0.0], along),
+        };
+        let plane = w.add(format!("PLANE('',#{axis})"));
+        faces.push(step_face_with_bounds(&mut w, &[&uses], plane, true));
+    }
+    w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", &format!("LENGTH_MEASURE({accuracy:?})"))
+}
+
+/// #42543: one loose corner made our export state its tolerance as the whole body's accuracy, and
+/// a slot, rib, step or chamfer smaller than that was gone when the file was opened again. The
+/// details stay now, through two exports, and no part needs repair that did not before.
+#[test]
+fn a_loose_corner_does_not_cost_a_parts_details_in_our_own_export() {
+    let w = 0.05;
+    let details: [(&str, Vec<[f64; 2]>, usize, f64); 4] = [
+        (
+            "slot",
+            vec![[0.0, 0.0], [8.0, 0.0], [8.0, 2.0], [8.0 + w, 2.0], [8.0 + w, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
+            6,
+            200.0 - 2.0 * w,
+        ),
+        (
+            "rib",
+            vec![[0.0, 0.0], [8.0, 0.0], [8.0, -2.0], [8.0 + w, -2.0], [8.0 + w, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]],
+            6,
+            200.0 + 2.0 * w,
+        ),
+        ("step", vec![[0.0, 0.0], [8.0, 0.0], [8.0, w], [20.0, w], [20.0, 10.0], [0.0, 10.0]], 4, 200.0 - 12.0 * w),
+        ("chamfer", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [w, 10.0], [0.0, 10.0 - w]], 1, 200.0 - 0.5 * w * w),
+    ];
+    // 0.01 is above a hundredth of the loosest tolerance, 1e-4 below it: that file's own corner
+    // is too loose for it, so only our exports of it are held to be sound.
+    for ((name, outline, loose, area), accuracy) in details.iter().flat_map(|d| [(d, 0.01), (d, 1e-4)]) {
+        let mut text = prism_with_a_loose_corner(outline, *loose, 0.1, accuracy);
+        for trip in 0..3 {
+            let what = format!("{name}, file {accuracy}, trip {trip}");
+            let imp = step_import(&text).unwrap();
+            let issues = &imp.report.issues;
+            if trip > 0 || accuracy == 0.01 {
+                assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{what}: {issues:?}");
+                assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            }
+            let body = &imp.bodies[0].body;
+            assert_eq!(body.face_count(), outline.len() + 2, "{what}");
+            let volume = measure(body).unwrap().volume;
+            assert!((volume - 5.0 * area).abs() < 1e-3, "{what}: {volume} for {}", 5.0 * area);
+            text = step_export(&[body], "part").unwrap();
+        }
+    }
+}
+
+/// A corner off its edges' ends by a gap its file covers stays covered in our own export of the
+/// part: the export states what that corner needs, not a hundredth of its tolerance (#42543,
+/// #22579).
+#[test]
+fn a_corner_off_its_edges_ends_stays_sound_in_our_own_export() {
+    for (gap, accuracy) in [(1e-4, 1e-3), (2.4e-4, 1e-3), (1e-4, 5e-4)] {
+        let mut text = hair_step_step_file(3e-4, gap, accuracy);
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{gap} {accuracy}, trip {trip}");
+            assert_eq!(body.face_count(), 8, "{gap} {accuracy}, trip {trip}");
+            text = step_export(&[body], "Stepped").unwrap();
+        }
+    }
+}
+
+/// A ball whose seam and pole vertices lie off its sphere, by less than its file states but more
+/// than a quarter of it, stays sound in our own export (#42543): that leaves the seam out, so the
+/// accuracy it states has to cover the lone pole vertex by itself.
+#[test]
+fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
+    let (r, accuracy) = (10.0, 1e-3);
+    for off in [3e-4, 5e-4] {
+        let text = seam_sphere_step(Vec3::ZERO, r + off, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+        let sphere = format!("SPHERICAL_SURFACE('',#4,{:.16})", r + off);
+        assert!(text.contains(&sphere) && text.contains("(#21),$)"), "{text}");
+        let context = format!(
+            "#40=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#41=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#42=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n#43=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({accuracy:?}),#40,'distance_accuracy_value','');\n#44=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#43))GLOBAL_UNIT_ASSIGNED_CONTEXT((#40,#41,#42))REPRESENTATION_CONTEXT('',''));\n"
+        );
+        let mut text = text
+            .replace(&sphere, &format!("SPHERICAL_SURFACE('',#4,{r:?})"))
+            .replace("(#21),$)", "(#21),#44)")
+            .replace(TAIL, &format!("{context}{TAIL}"));
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed && imp.bodies[0].refused.is_none(), "{off}, trip {trip}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{off}, trip {trip}: {:?}", imp.warnings);
+            assert!(rel(measure(body).unwrap().volume, 4.0 / 3.0 * std::f64::consts::PI * r * r * r) < 1e-3, "{off}, trip {trip}");
+            text = step_export(&[body], "ball").unwrap();
+            assert_eq!((text.matches("VERTEX_LOOP(").count(), text.matches("EDGE_CURVE(").count()), (1, 0), "{off}, trip {trip}: {text}");
+        }
+    }
+}
+
+/// So does one with a flat across that seam, whose seam our own export leaves out too: the face is then
+/// bounded by the flat's rim and the lone pole vertex. Read back, it has a seam clear of the flat, which is
+/// written from then on beside that vertex.
+#[test]
+fn a_ball_with_a_flat_across_its_loose_seam_stays_sound_in_our_own_export() {
+    let (r, accuracy) = (10.0_f64, 1e-3);
+    // The flat is the disc of radius 6 at x = 8; the seam runs in the plane y = 0 from pole to pole.
+    for off in [3e-4, 4e-4] {
+        let far = r + off;
+        let mut text = format!(
+            "{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=DIRECTION('',(0.,0.,1.));
+#3=DIRECTION('',(1.,0.,0.));
+#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);
+#5=SPHERICAL_SURFACE('',#4,{r:?});
+#6=CARTESIAN_POINT('',(0.,0.,{far:?}));
+#7=VERTEX_POINT('',#6);
+#8=CARTESIAN_POINT('',(0.,0.,-{far:?}));
+#9=VERTEX_POINT('',#8);
+#10=CARTESIAN_POINT('',(8.,0.,6.));
+#11=VERTEX_POINT('',#10);
+#12=CARTESIAN_POINT('',(8.,0.,-6.));
+#13=VERTEX_POINT('',#12);
+#14=DIRECTION('',(0.,1.,0.));
+#15=AXIS2_PLACEMENT_3D('',#1,#14,#2);
+#16=CIRCLE('',#15,{far:?});
+#17=EDGE_CURVE('',#7,#11,#16,.T.);
+#18=EDGE_CURVE('',#13,#9,#16,.T.);
+#19=CARTESIAN_POINT('',(8.,0.,0.));
+#20=DIRECTION('',(-1.,0.,0.));
+#21=AXIS2_PLACEMENT_3D('',#19,#20,#2);
+#22=CIRCLE('',#21,6.);
+#23=EDGE_CURVE('',#11,#13,#22,.T.);
+#24=EDGE_CURVE('',#13,#11,#22,.T.);
+#25=ORIENTED_EDGE('',*,*,#17,.T.);
+#26=ORIENTED_EDGE('',*,*,#23,.T.);
+#27=ORIENTED_EDGE('',*,*,#18,.T.);
+#28=ORIENTED_EDGE('',*,*,#18,.F.);
+#29=ORIENTED_EDGE('',*,*,#24,.T.);
+#30=ORIENTED_EDGE('',*,*,#17,.F.);
+#31=EDGE_LOOP('',(#25,#26,#27,#28,#29,#30));
+#32=FACE_OUTER_BOUND('',#31,.T.);
+#33=ADVANCED_FACE('',(#32),#5,.T.);
+#34=AXIS2_PLACEMENT_3D('',#19,#3,#2);
+#35=PLANE('',#34);
+#36=ORIENTED_EDGE('',*,*,#24,.F.);
+#37=ORIENTED_EDGE('',*,*,#23,.F.);
+#38=EDGE_LOOP('',(#36,#37));
+#39=FACE_OUTER_BOUND('',#38,.T.);
+#40=ADVANCED_FACE('',(#39),#35,.T.);
+#41=CLOSED_SHELL('',(#33,#40));
+#42=MANIFOLD_SOLID_BREP('Ball',#41);
+#43=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#44=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#45=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());
+#46=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({accuracy:?}),#43,'distance_accuracy_value','');
+#47=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#46))GLOBAL_UNIT_ASSIGNED_CONTEXT((#43,#44,#45))REPRESENTATION_CONTEXT('',''));
+#48=SHAPE_REPRESENTATION('',(#42),#47);
+{TAIL}"
+        );
+        // The ball less the cap of height 2 beyond the flat.
+        let want = std::f64::consts::PI * (4.0 / 3.0 * r * r * r - 4.0 * (3.0 * r - 2.0) / 3.0);
+        for trip in 0..3 {
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed && imp.bodies[0].refused.is_none(), "{off}, trip {trip}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{off}, trip {trip}: {:?}", imp.warnings);
+            assert!(rel(measure(body).unwrap().volume, want) < 1e-3, "{off}, trip {trip}");
+            text = step_export(&[body], "ball").unwrap();
+            let edges = if trip == 0 { 2 } else { 3 };
+            assert_eq!((text.matches("VERTEX_LOOP(").count(), text.matches("EDGE_CURVE(").count()), (1, edges), "{off}, trip {trip}: {text}");
+        }
+    }
+}
+
 /// Writes the CLOSED_SHELL of a prism to `s`, its entities numbered on from `next`: `corners` is its
 /// outline at the bottom, counter-clockwise from above, then at the top, each side a PLANE, but the one
 /// from corner `round.0` a quarter round about the point `round.1`.
@@ -17827,6 +18043,80 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
         assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made one edge")), "{off}: {issues:?}");
         assert_eq!(bodies[0].body.face_count(), faces, "{off}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), faces == 7, "{off}: {issues:?}");
+    }
+}
+
+/// Half a tube (radius 10, height 20, x from 0) whose round wall lies across the seam of a whole
+/// spline tube, without a seam edge; the tube's two ends miss each other by `gap`. The file states
+/// `accuracy`.
+fn half_tube_across_a_seam(gap: f64, accuracy: f64) -> String {
+    let (r, k, h) = (10.0, 5.522847498, 20.0);
+    let round: [[f64; 2]; 13] =
+        [[r, 0.0], [r, k], [k, r], [0.0, r], [-k, r], [-r, k], [-r, 0.0], [-r, -k], [-k, -r], [0.0, -r], [k, -r], [r, -k], [r + gap, 0.0]];
+    let mut w = Entities::default();
+    let rows: Vec<String> =
+        round.iter().map(|[x, y]| format!("(#{},#{})", step_point(&mut w, [*x, *y, 0.0]), step_point(&mut w, [*x, *y, 25.0]))).collect();
+    let wall = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,3,3,3,4),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    let corner = |w: &mut Entities, y: f64, z: f64| (w.vertex([0.0, y, z]), [0.0, y, z]);
+    let (a, b) = (corner(&mut w, -r, 0.0), corner(&mut w, r, 0.0));
+    let (at, bt) = (corner(&mut w, -r, h), corner(&mut w, r, h));
+    // From (0, -10) through (10, 0), where the tube's ends meet, to (0, 10).
+    let rim = |w: &mut Entities, from: usize, to: usize, z: f64| {
+        let points: Vec<String> = (round[9..12].iter().chain(&round[..4])).map(|[x, y]| format!("#{}", step_point(w, [*x, *y, z]))).collect();
+        let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,1.,2.),.UNSPECIFIED.)", points.join(",")));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{curve},.T.)"))
+    };
+    let (foot, top) = (rim(&mut w, a.0, b.0, 0.0), rim(&mut w, at.0, bt.0, h));
+    let mut line = |from, to| step_line_edge(&mut w, from, to);
+    let (aat, bbt, ab, abt) = (line(a, at), line(b, bt), line(a, b), line(at, bt));
+    let mut plane = |z: f64, normal, x| {
+        let axis = w.axis([0.0, 0.0, z], normal, x);
+        w.add(format!("PLANE('',#{axis})"))
+    };
+    let below = plane(0.0, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let above = plane(h, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let flat = plane(0.0, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let faces = [
+        w.face(&[(foot, true), (bbt, true), (top, false), (aat, false)], wall),
+        w.face(&[(ab, true), (foot, false)], below),
+        w.face(&[(top, true), (abt, false)], above),
+        w.face(&[(aat, true), (abt, true), (bbt, false), (ab, false)], flat),
+    ];
+    w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", &format!("LENGTH_MEASURE({accuracy:?})"))
+}
+
+/// A wall across the seam of a spline surface that nearly closes, its ends farther apart than the
+/// file states: our export states what closes it, so the wall is there when it is opened again.
+/// Stated finer, the wall was left out, "a loop across a closed spline surface's seam without a
+/// seam edge", and the body was open (#42543).
+#[test]
+fn a_wall_across_a_nearly_closed_seam_stays_in_our_own_export() {
+    let whole = step_import(&half_tube_across_a_seam(0.0, 1e-4)).unwrap();
+    let volume = measure(&whole.bodies[0].body).unwrap().volume;
+    assert!(whole.bodies[0].closed && (volume - 3142.47).abs() < 0.01, "{volume}: {:?}", whole.warnings);
+    for gap in [0.001, 0.002, 0.005] {
+        // The file states less than the gap, so the first import leaves the surface open.
+        let first = step_import(&half_tube_across_a_seam(gap, 1e-4)).unwrap();
+        let ends_apart = |f: &solidcore_record::brep::Face| match &f.surface {
+            solidcore_record::brep::Surface::Spline { points, .. } => Some(Vec3::from(points[0][0]).dist(Vec3::from(points[points.len() - 1][0]))),
+            _ => None,
+        };
+        let left = first.bodies[0].body.record().faces.iter().filter_map(ends_apart).fold(0.0, f64::max);
+        assert!((left - gap).abs() < 1e-9, "{left} for {gap}");
+        let mut text = step_export(&[&first.bodies[0].body], "Tube").unwrap();
+        for trip in 0..3 {
+            let what = format!("ends {gap} apart, trip {trip}");
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}");
+            let got = measure(body).unwrap().volume;
+            assert!((got - volume).abs() < 200.0 * gap, "{what}: {got} for {volume}");
+            text = step_export(&[body], "Tube").unwrap();
+        }
     }
 }
 

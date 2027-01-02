@@ -2574,6 +2574,32 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     }
 }
 
+/// The accuracy a file must state, from `from` to `most`, for the reader to close `s` as far as it
+/// can be closed ([`closed_within`]); `from` where nothing of it closes by `most`. A face whose
+/// loop lies across the seam is refused on a surface left open. An end line that no accuracy closes
+/// (the surface is too narrow there) asks for none.
+pub(crate) fn accuracy_closing(s: &BSurface, from: f64, most: f64) -> f64 {
+    let [u, v] = [0, 1].map(|d| seam_repair(s, most, d, None, EFF_ZERO).filter(|repair| repair.differs));
+    // Room for the rounding of the written file.
+    let stated = |least: f64| (CLOSING_MARGIN * least).min(most).max(from);
+    let least = |repair: &SeamRepair| stated(repair.gap.max(repair.moves));
+    let closes = |d: usize, tol: f64| close_spline_in(s, tol, d, None, EFF_ZERO).is_some() && closed_within(s, tol).is_some();
+    let mut each: Vec<(usize, f64)> = [&u, &v].into_iter().enumerate().filter_map(|(d, repair)| Some((d, least(repair.as_ref()?)))).collect();
+    each.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    if let (Some(u), Some(v)) = (&u, &v) {
+        // A ring closed along both is moved twice.
+        let both = each.iter().map(|(_, tol)| *tol).fold(stated(u.moves + v.moves), f64::max);
+        if closes(0, both) && closes(1, both) {
+            return both;
+        }
+    }
+    // The wider opening first: a surface narrow the other way closes there at a finer number only.
+    each.into_iter().find(|(d, tol)| closes(*d, *tol)).map_or(from, |(_, tol)| tol)
+}
+
+/// How much more than the least accuracy that closes a surface a file states.
+const CLOSING_MARGIN: f64 = 1.01;
+
 /// The single-direction repair for a surface the evaluator does not already wrap.
 pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {
     let (d, repaired) = match (close_spline_in(s, tol, 0, None, 0.), close_spline_in(s, tol, 1, None, 0.)) {
@@ -2591,14 +2617,49 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: (usize, bool)) -
 
 /// Return the repaired patch and a conservative bound on its displacement in millimetres.
 fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart: f64) -> Option<(BSurface, f64)> {
+    let SeamRepair { rows, gap, moves, width, differs } = seam_repair(s, tol, d, known, apart)?;
+    let bounded = differs && width > 10.0 * tol && moves <= tol;
+    if !(gap <= tol && moves.is_finite() && (bounded || known == Some(true))) {
+        return None;
+    }
+    let surface = match s {
+        BSurface::Spline { u_knots, v_knots, .. } => BSurface::Spline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect(),
+        },
+        BSurface::RationalSpline { u_knots, v_knots, .. } => {
+            BSurface::RationalSpline { u_knots: u_knots.clone(), v_knots: v_knots.clone(), homogeneous: rows }
+        }
+        _ => return None,
+    };
+    Some((surface, moves))
+}
+
+/// The two ends of a spline surface along one parameter made one, and what that takes (mm).
+struct SeamRepair {
+    /// The homogeneous control points with the two end lines made one.
+    rows: Vec<Vec<[f64; 4]>>,
+    /// The widest gap between the two end lines.
+    gap: f64,
+    /// A conservative bound on how far the surface moves.
+    moves: f64,
+    /// How wide the surface is, from its first control line to its middle one.
+    width: f64,
+    /// Whether the two ends differ at all.
+    differs: bool,
+}
+
+/// The repair [`close_spline_in`] accepts or refuses at `tol`.
+fn seam_repair(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart: f64) -> Option<SeamRepair> {
     use solidcore_nurbs::next_up;
     use solidcore_nurbs::plan::uv::{seam_displacement_upper, seam_norm_upper, seam_point_bounds};
 
-    let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
+    let (u_knots, v_knots, rows): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
-            (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
+            (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
         }
-        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone(), true),
+        BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone()),
         _ => return None,
     };
     let point = |h: &[f64; 4]| (h[3] > 0.0).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
@@ -2808,14 +2869,10 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
     // most the relative weight change times the net's diameter. Then moving the
     // points contributes at most the largest point displacement. The stored minimum
     // is exact, while the weight differences and the arithmetic round outward here.
-    let movement = displacement(moved, weights);
+    let moves = displacement(moved, weights);
     // Even at identical Cartesian controls, nonproportional weights change
     // the boundary curve. An explicit seam edge needs the two curves to agree.
     let weights_differ = weights > 0.0 && (known.is_some() || !proportional(a, b));
-    let bounded = (positions_differ || weights_differ) && width > 10.0 * tol && movement <= tol;
-    if !(gap <= tol && movement.is_finite() && (bounded || compatible)) {
-        return None;
-    }
     let mut rows = rows;
     if d == 0 {
         *rows.first_mut()? = first;
@@ -2826,13 +2883,7 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
             *row.last_mut()? = b;
         }
     }
-    let (u_knots, v_knots) = (u_knots.clone(), v_knots.clone());
-    let surface = if rational {
-        BSurface::RationalSpline { u_knots, v_knots, homogeneous: rows }
-    } else {
-        BSurface::Spline { u_knots, v_knots, points: rows.iter().map(|r| r.iter().map(|h| [h[0], h[1], h[2]]).collect()).collect() }
-    };
-    Some((surface, movement))
+    Some(SeamRepair { rows, gap, moves, width, differs: positions_differ || weights_differ })
 }
 
 /// The angle (degrees) past which the kernel's check takes a control polygon's step as turning
