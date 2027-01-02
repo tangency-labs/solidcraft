@@ -1,0 +1,1 @@
+boolean: two bores or bosses of one radius whose axes lie less than about 0.000001 mm apart join into one wall whose seam edge lies on the seam, where the join was refused (#24636)
