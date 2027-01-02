@@ -197,7 +197,12 @@ placement, agent discovery, the latest sign-in evidence per agent, endpoint mode
 settings dialogs and the desktop endpoint starter remain window state. A new tab gets a fresh conversation. Closing a tab drops its
 backend; closing the last tab or replacing its design (including programmatic New, Open and
 Recover commands or scripts from external callers) clears its conversation.
-Conversation state is in memory only and does not change the design file format.
+Conversation state is persisted in SolidCraft's per-user app data folder (`<data>/agent-chat/`,
+implemented in `agent_chat/store.rs`) and never changes the `.sc` design file format or writes
+beside design files. Saved designs are keyed by a normalized-path SHA-256 hash (`designs/<key>/`),
+unsaved designs by their recovery entry id (`unsaved/<id>/`, promoted on first save), and
+shared-session mode under `shared/`. Restored conversations always start with `by_path` empty so
+file-read access is never carried over across sessions (#16458).
 
 An admitted request from the current chat carries its turn's validity flag through direct
 dispatch, cursor animation and asynchronous file loading. Only while that request applies,
