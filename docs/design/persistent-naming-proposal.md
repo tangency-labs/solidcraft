@@ -272,6 +272,57 @@ again.
 - **A step that is suppressed or rolled back** can't be looked up yet. It keeps its old reference until
   it's built again, and is looked up then.
 
+### When the same design is built differently
+
+A kernel fix can change the faces and edges of a design nobody edited: a sliver is gone, or two short
+edges are one. Moving a design from solidcore to scx (#42580) does the same on a larger scale, because
+scx leaves out edges that solidcore made. A name can go missing that way too. Here, and only here,
+comparing shapes is not a guess: both builds are of one design, so nothing has moved.
+
+The matching rules are the ones
+[agreed for the move to scx](https://github.com/tangency-labs/solidcraft/issues/42580#issuecomment-8234034216).
+They fit any change of version or kernel:
+
+1. **Once, before anything is edited.** Each pick is compared in the model as it was just before its
+   step, with the face or edge that step really used. The clicked point alone isn't enough.
+2. **By name first, and the shape has to fit too.** The same name on another shape counts as another
+   face, and the app asks.
+3. **By shape, if the name is gone.** First the picked face or edge alone. If that finds nothing, together
+   with the pieces that only a seam divides it from, never across a split line, another copy of a pattern
+   or a gap. For a round, the pieces are all faces of the same round. A match agrees in border, holes and
+   area within a stated tolerance, and is the only one that does. The nearest one is never taken.
+4. **An edge gets longer only if the step had all its pieces,** or would have run on to them anyway.
+5. **What was found is saved under its new name,** and this way of looking isn't used again.
+6. **Otherwise the app asks.** Every pick is checked by itself, also those that change no body, such as
+   joints and sketch planes. A pick in a suppressed or rolled-back step waits until that step is computed.
+
+For a new version, the old bodies are the ones saved in the file, which the open already compares with the
+rebuilt ones (`crates/engine/src/cmd/open_saved_model.rs`). If the file had no room for the model before a
+step, the app asks about that step's picks. For a change of kernel, the old bodies are the ones saved in the
+file too; the old kernel builds only the steps that have none.
+
+**How it asks.** In the same window as for any other lost pick (#43307, #43306, #23793), not in one of its
+own. There is one question for each lost face or edge, with every step that used it, so one edge that is
+gone doesn't become ten questions. The window can show both builds in one view, with a bar to drag across.
+A suggestion is only marked, never chosen in advance, and "It's gone" is always one of the answers.
+
+None of this runs after an edit. If the name is lost later, the app asks.
+
+**Measured** on 519 saved test designs, each built from nothing in 0.69.1 and in 0.77.0. The app changed
+between those two as well, not only the kernel:
+
+| Names | Compared | On something else, no message | Gone |
+|---|---|---|---|
+| With a kernel number in them | 21,097 | 575 | 12,216 |
+| From the history only | 15,170 | 4 | 1,747 |
+
+Of the 1,747 that were gone, 451 had a face or edge in the same place. How many of the others rule 3 would
+settle isn't measured.
+
+**Before a release,** the same comparison shows which names it would lose. For scx it is a gate: it has to
+have run before scx becomes the default, with every difference read, and no saved pick may land on another
+face or edge without a message.
+
 ## Order of work
 
 Each step is a small PR on one topic:
