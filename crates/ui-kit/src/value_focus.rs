@@ -30,9 +30,13 @@ fn set_numeric_edit(ctx: &egui::Context, edit: Option<NumericEdit>) {
     let mut edits = numeric_edits(ctx);
     edits.retain(|e| e.viewport != ctx.viewport_id());
     edits.extend(edit);
-    ctx.data_mut(
-        |data| if edits.is_empty() { data.remove::<Vec<NumericEdit>>(numeric_edits_id()) } else { data.insert_temp(numeric_edits_id(), edits) },
-    );
+    ctx.data_mut(|data| {
+        if edits.is_empty() {
+            data.remove::<Vec<NumericEdit>>(numeric_edits_id());
+        } else {
+            data.insert_temp(numeric_edits_id(), edits);
+        }
+    });
 }
 
 /// The text a number field showed when it took the keyboard, and the exact value it showed.
