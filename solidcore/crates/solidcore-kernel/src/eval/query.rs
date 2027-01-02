@@ -200,7 +200,7 @@ pub struct Query {
     forms: Vec<OnceCell<Option<Pieces>>>,
     /// Each face's box in space ([`Query::may_lie_on`]), read when first asked for.
     boxes: Vec<OnceCell<Option<(Vec3, Vec3)>>>,
-    /// How many faces [`Query::faces_at`] has projected a point onto.
+    /// How many faces [`Query::faces_at`] and [`Query::face_holds`] have projected a point onto.
     #[cfg(test)]
     projected: std::cell::Cell<usize>,
 }
@@ -563,9 +563,10 @@ impl Query {
     /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
     /// decides it, or `None` where that cannot be decided. When the net's search finds no point
     /// of it within `accept` of `p`, that is no proof (its starts can miss a basin): `p` is off
-    /// the net, and so off the face, only where the net's whole surface lies away from it (the
-    /// box of its control points, grown by `accept`, [`enclosing_box`]) and the face's domain lies
-    /// within the net's; `None` otherwise, as where the net cannot be read. On the net: inside
+    /// the net, and so off the face, only where the net's whole surface lies away from it
+    /// ([`Query::may_lie_on`]) and the face's domain lies within the net's; `None` otherwise, as
+    /// where the net cannot be read. Away from a spline's net the search can find nothing and
+    /// tries every start before it says so, so it is not made there. On the net: inside
     /// its loops (read first: an inside point needs no look at the edges), or on one of its
     /// edges; `None` where its loops cannot be read (or refuse, `p` on one within rounding) and
     /// `p` is on none of its edges. With no edge loops at all: on it for a closed surface (a
@@ -573,7 +574,17 @@ impl Query {
     fn face_holds(&self, f: usize, p: Vec3, accept: f64) -> Option<bool> {
         let s = self.surfaces.get(f)?.as_ref()?;
         let face = self.record.faces.get(f)?;
-        if s.project(p, None, accept).is_none() {
+        let away = !self.may_lie_on(f, p, accept);
+        let spline = matches!(
+            face.parameters,
+            Some(Surface::Spline { .. } | Surface::RationalSpline { .. })
+        );
+        let on_net = || {
+            #[cfg(test)]
+            self.projected.set(self.projected.get() + 1);
+            s.project(p, None, accept).is_some()
+        };
+        if (away && spline) || !on_net() {
             let within = s
                 .domain()
                 .range
@@ -586,11 +597,6 @@ impl Query {
                         *lo >= a - slack && *hi <= b + slack
                     }
                 });
-            let away = face
-                .parameters
-                .as_ref()
-                .and_then(enclosing_box)
-                .is_some_and(|(lo, hi)| outside_box(p, lo, hi, accept));
             return (within && away).then_some(false);
         }
         // A face with no edge loops (a ball cavity read from a vertex loop, or none) is the whole
@@ -2739,6 +2745,27 @@ mod tests {
             let projected = q.projected.get();
             assert!((n..=3 * n).contains(&projected), "{n} walls: {projected}");
         }
+    }
+
+    /// Whether a point lies on a face is answered without a search of the faces it is away from: of
+    /// `n` walls asked about each of their `n` middles, only the wall a middle is on is projected
+    /// onto, `n` times in all and not n² (#46378). The others are still told apart from it, and one
+    /// that is not wholly on its net still gives no answer.
+    #[test]
+    fn a_point_away_from_a_wall_is_off_it_without_a_search() {
+        let n = 40;
+        let (q, middles) = zigzag_walls(n);
+        for (i, (p, _)) in middles.iter().enumerate() {
+            for f in 0..n {
+                assert_eq!(q.face_holds(f, *p, 1e-6), Some(f == i), "wall {f}, {p:?}");
+            }
+        }
+        assert_eq!(q.projected.get(), n);
+
+        let mut record = q.record().clone();
+        record.faces[0].domain = [[0., 2.], [0., 1.]];
+        let q = Query::new(record);
+        assert_eq!(q.face_holds(0, middles[9].0, 1e-6), None);
     }
 
     /// Far from the origin the box of a weighted wall and the wall's evaluated points round apart: at
