@@ -162,11 +162,16 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
         _ => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
     };
     // An edge's name is its faces' names, and a round's or chamfer's holds those of the edge it was made on.
-    let names = name.iter().filter_map(|n| EdgeName::parse(n).ok()).flat_map(|edge| edge.faces);
-    let named: Vec<(usize, bool)> = names.filter_map(|face| Some((annotated_face(b, &face.to_string())?, rounds(&face)))).collect();
-    let candidates: Vec<(usize, bool)> = if named.is_empty() {
+    let names: Vec<FaceName> = name.iter().filter_map(|n| EdgeName::parse(n).ok()).flat_map(|edge| edge.faces).collect();
+    let named: Vec<(usize, bool)> = names.iter().filter_map(|face| Some((annotated_face(b, &face.to_string())?, rounds(face)))).collect();
+    // A wall that a later cut left in pieces isn't found by its name. Its round or chamfer alone doesn't
+    // tell what is measured, and the saved point does.
+    let wall_lost = named.iter().all(|(_, blend)| *blend) && names.iter().any(|face| !rounds(face));
+    let candidates: Vec<(usize, bool)> = if named.is_empty() || wall_lost {
+        let today = solidcraft_doc::naming::face_names(b);
+        let blend = |f: usize| today.get(f).and_then(|n| FaceName::parse(n).ok()).is_some_and(|face| rounds(&face));
         let lies_on = |f: &usize| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some();
-        (0..b.body.face_count()).filter(lies_on).map(|f| (f, false)).collect()
+        (0..b.body.face_count()).filter(lies_on).map(|f| (f, blend(f))).collect()
     } else {
         named
     };
