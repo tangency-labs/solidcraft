@@ -28091,6 +28091,198 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// #38726: a rod of radius r along x, joined to a block whose top is r/2 under the rod's axis, cut by
+/// a hole of radius q that crosses above it at an angle and dips a hair d into the rod's crown.
+///
+/// With k the larger of 1 and r the block spans [-2k, 2k] in x and y, z from -3k to -r/2, and the rod
+/// is as long. The hole's lowest line lies at z = r - d, well above the block, so it meets the rod's
+/// wall alone and takes a lens d deep at most.
+///
+/// The counts by hand. The rod's ends lie in the block's and make one face with them, and the rod
+/// parts the block's top in two: 7 flat faces, with the rod's wall 8. Its edges are the block's
+/// bottom 4, uprights 4 and outer top 2, the 4 pieces of the ends' tops beside the rod, 2 lines where
+/// rod and top meet and 2 arcs; its corners the block's 8 and 4 where rod and top meet. The wall
+/// still has the seam of the circle it was drawn from, at 0.6131 from y towards z: at
+/// z = 0.575 r, above the block's top at -r/2, so the seam runs along the wall that is left and
+/// parts it. That is a face, 3 edges and 2 corners more: 9, 21 and 14, and 14 - 21 + 9 = 2.
+/// The hole then adds one face, its own piece in the lens: 10. The crown at z = r is
+/// (pi/2 - 0.6131) r = 0.96 r round from the seam, the lens is under sqrt(2 r d) wide each way
+/// (0.04 r at most here), and the hole's own seam lies in its upper half: no seam parts the lens.
+///
+/// The volume: the block's 4k 4k (3k - r/2), and over the length 4k the part of the disc above
+/// z = -r/2, r^2 (acos(-1/2) + sin cos of it) = r^2 (2 pi/3 + sqrt(3)/4). The lens is within its box:
+/// d high, under 2 sqrt(2 r d) by 2 sqrt(2 q d) / sin(w) across for axes at the angle w. That is
+/// nothing beside the bound, so the crown's point over the crossing tells the cut from none: it is on
+/// the body before and exactly d off it after, the hole's lowest point there being the nearest.
+///
+/// Overlaps on both sides of the intersection tolerance (2e-5) and of twice it, one under the contact
+/// tolerance (1e-5), where the walls may be read as touching, and a hole that passes clear.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's bodies and answers, not ops computing geometry
+fn a_slanted_hole_clipping_a_small_rods_crown_keeps_the_lens() {
+    all_fixes();
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // about z by a 3-4-5 triangle, then about x by a 5-12-13 one (rows are the axes' images)
+    let rot = [
+        [3.0 / 5.0, 4.0 / 13.0, 48.0 / 65.0],
+        [-4.0 / 5.0, 3.0 / 13.0, 36.0 / 65.0],
+        [0.0, -12.0 / 13.0, 5.0 / 13.0],
+    ];
+    let (slight, issue) = ((24.0 / 25.0, 7.0 / 25.0), (0.956_462_191, 0.291_856_261));
+    let (r0, q0) = (0.179_626_681_753_330_66, 0.391_487_322_444_693_5);
+    let rows = [
+        ("the issue's", r0, q0, 1.5e-5, issue, id),
+        (
+            "the issue's, mirrored",
+            r0,
+            q0,
+            1.5e-5,
+            (0.956_462_191, -0.291_856_261),
+            id,
+        ),
+        ("the issue's, turned", r0, q0, 1.5e-5, issue, rot),
+        // its neighbours, in sizes of their own
+        ("well under it", 0.18, 0.39, 1.35e-5, issue, id),
+        ("just under it", 0.18, 0.39, 1.49e-5, issue, id),
+        ("just over it", 0.18, 0.39, 1.51e-5, issue, id),
+        ("well over it", 0.18, 0.39, 1.65e-5, issue, id),
+        ("under the contact tolerance", 0.2, 0.45, 0.8e-5, slight, id),
+        ("over the contact tolerance", 0.2, 0.45, 1.2e-5, slight, id),
+        (
+            "under the intersection tolerance",
+            0.2,
+            0.45,
+            1.9e-5,
+            slight,
+            id,
+        ),
+        (
+            "over the intersection tolerance",
+            0.2,
+            0.45,
+            2.1e-5,
+            slight,
+            id,
+        ),
+        ("under twice it", 0.2, 0.45, 3.9e-5, slight, id),
+        ("over twice it", 0.2, 0.45, 4.1e-5, slight, id),
+        ("well over", 0.2, 0.45, 1e-4, slight, id),
+        ("passing clear", 0.2, 0.45, -1e-4, slight, id),
+        (
+            "a wider angle",
+            0.3,
+            0.2,
+            1.5e-5,
+            (4.0 / 5.0, 3.0 / 5.0),
+            id,
+        ),
+        ("square", 0.3, 0.2, 1.5e-5, (0.0, 1.0), rot),
+        (
+            "a narrower angle",
+            0.25,
+            0.25,
+            1.5e-5,
+            (40.0 / 41.0, 9.0 / 41.0),
+            id,
+        ),
+        ("larger", 3.0, 7.0, 1.5e-5, slight, rot),
+    ];
+    let mut failed = Vec::new();
+    for (name, r, q, d, (c, s), axes) in rows {
+        let (c, s) = {
+            let length = f64::sqrt(c * c + s * s);
+            (c / length, s / length)
+        };
+        let put = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| p[0] * axes[0][i] + p[1] * axes[1][i] + p[2] * axes[2][i])
+        };
+        let rod = |base: [f64; 3], along: [f64; 3], side: [f64; 3], radius: f64, length: f64| {
+            let circle = Curve::Arc {
+                center: put(base),
+                axis: put(along),
+                reference: put(side),
+                radius,
+                start: 0.6131,
+                end: 0.6131 + TAU,
+            };
+            extrude(
+                &[circle],
+                put(along),
+                length,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let k = f64::max(1.0, r);
+        let high = 3.0 * k - 0.5 * r;
+        let corners = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)]
+            .map(|(x, y)| put([x * k, y * k, -3.0 * k]));
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let up = put([0.0, 0.0, 1.0]);
+        let block = extrude(&outline, up, high, 0.0, DraftCorner::default(), true).unwrap();
+        let bar = rod(
+            [-2.0 * k, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            r,
+            4.0 * k,
+        );
+        let part = boolean(block, bar, BooleanOp::Union).unwrap().unwrap();
+        let want = 16.0 * k * k * high + 4.0 * k * r * r * (2.0 * PI / 3.0 + 3.0_f64.sqrt() / 4.0);
+        one_valid_solid(&part, [9, 21, 14], want);
+
+        // its seam is at 0.6131 from the level side towards z
+        let hole = rod(
+            [-6.0 * k * c, -6.0 * k * s, r + q - d],
+            [c, s, 0.0],
+            [-s, c, 0.0],
+            q,
+            12.0 * k,
+        );
+        let cut = match boolean(part, hole, BooleanOp::Subtract) {
+            Ok(Some(cut)) => cut,
+            Ok(None) => {
+                failed.push(format!("{name}: nothing left"));
+                continue;
+            }
+            Err(e) => {
+                failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let report = cut.check(CheckLevel::All).unwrap();
+        let (_, order) = cut.to_record().unwrap();
+        let faces = cut.counts().unwrap()[0];
+        let all: Vec<usize> = (0..faces).collect();
+        let crown = cut.closest_to_point(&order, &all, &[], put([0.0, 0.0, r]));
+        let off = crown.unwrap().unwrap().distance;
+        // rounding of a dozen operations on lengths up to 40
+        let is = |x: f64| (off - x).abs() <= 1e-10;
+        let whole = faces == 9 && is(0.0);
+        let lens = faces == 10 && is(d);
+        let right = if d < 0.0 {
+            whole
+        } else {
+            lens || d < 1e-5 && whole
+        };
+        let got = volume(&cut);
+        if !(right && near(got, want) && cut.solid_count().unwrap() == 1 && report.is_valid()) {
+            failed.push(format!(
+                "{name}: {faces} faces, the crown {off:e} off, volume {got} for {want}, {}",
+                report.text
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// tangency-labs/solidcraft#38927: two walls 4 thick, h high, that share one corner of their
 /// footprints, their end corners a few millionths off each other's outer sides (points rounded
 /// to four digits). Each end face stands within the tolerance of the other wall's side all over
