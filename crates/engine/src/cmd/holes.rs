@@ -1074,6 +1074,7 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, e
         .filter(|(_, d)| *d <= reach * 2.0)
         .min_by(|(_, a), (_, c)| a.total_cmp(c))?;
     // Out of the counterbore, floor by floor where it has several.
+    let floor = face;
     for _ in 0..MAX_FLOORS {
         if cosine(into, face.normal) > -PARALLEL {
             break;
@@ -1087,6 +1088,10 @@ fn host_deviation(b: &ModelBody, faces: &BodyFaces, floors: &OnceCell<Floors>, e
             (None, [one]) => *one,
             (None, several) => several.iter().map(|p| (*p, exact(p))).min_by(|(_, a), (_, c)| a.total_cmp(c))?.0,
         };
+    }
+    // A face square to the hole out there, as the floor is, changes nothing: the floor's answer stays, to the bit.
+    if cosine(into, face.normal) <= -PARALLEL {
+        face = floor;
     }
     let inward = -face.normal;
     Some(solidcraft_kernel::angle_between_deg(arr(into), arr(inward)))
