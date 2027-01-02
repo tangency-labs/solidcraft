@@ -18985,7 +18985,9 @@ fn tried_first(body: &Body, once: impl Fn(Option<&Trial>) -> Result<()>) -> Resu
 /// ([`watching_seams_to_clear`]) that run is left out, as it would only be refused again after
 /// the same proofs (solidcraft#41144). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
-/// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
+/// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). That is also
+/// tried after a refusal of a chamfer that was not chamfered station by station, whose refusal
+/// then stands where it gives nothing: such a chamfer has none of the runs below. Where that
 /// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
 /// (`with_traces_ending_at_the_edge`, solidcraft#41907): one that ran on past it into a cylinder's
 /// axis must not cost the chamfer its setback either, nor must an end found on the other edge the
@@ -19152,10 +19154,25 @@ fn held_or_one_offset_as_placed<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    if seam_to_clear {
+    // where the wedge is the same all along (a flat face square to the wall) the chamfer is not held
+    // station by station and has no other retry here than round the rim, for a refusal the
+    // geometry gives (solidcraft#42389)
+    let stationwise = open_chains_held_stationwise() != before;
+    let by_the_geometry = refused.is_generic_kernel_failure()
+        || matches!(
+            refused,
+            Error::NoRoom
+                | Error::TooLarge { .. }
+                | Error::BlendFailed { .. }
+                | Error::NotSolid
+                | Error::NotSolidBecause(..)
+        );
+    if !stationwise && !by_the_geometry {
+        return Err(refused);
+    }
+    if stationwise && seam_to_clear {
         let (cleared, past) = watching_traces_past_the_edge(|| {
             crate::body::expecting_unchanged(body, edits, || own_ends_first(&cleared))
         });
@@ -19169,7 +19186,7 @@ fn held_or_one_offset_as_placed<T>(
         }
     }
     let note = crate::session::note();
-    let code = crate::session::code_now();
+    let failed = crate::session::failed_so_far();
     match crate::attempts::run_opt("ops.blend.chamfer_round_the_rim", || {
         if rim_chamfers == RimChamfers::Never {
             return Ok(None);
@@ -19182,8 +19199,11 @@ fn held_or_one_offset_as_placed<T>(
         }
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
-            crate::session::code_back(code);
+            crate::session::failure_back(failed.clone());
         }
+    }
+    if !stationwise {
+        return Err(refused);
     }
     // (solidcraft#41907) ended at the edge's end
     if past_the_edge && first_asked && !estimated_sizes() {
@@ -19205,7 +19225,7 @@ fn held_or_one_offset_as_placed<T>(
             Err(e @ Error::ChangedMeanwhile) if !elsewhere => return Err(e),
             Err(_) => {
                 crate::session::note_back(note);
-                crate::session::code_back(code);
+                crate::session::failure_back(failed);
             }
         }
     }
