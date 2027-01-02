@@ -67,6 +67,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 use crate::surface::cone::Cone;
 use crate::surface::surface::{Surface, SurfaceKind};
+use solidcore_nurbs::basis::binomial;
 
 /// How far, relative to `1 +` the model's size (the largest sampled point's distance
 /// from the origin plus the radius), the UV curve lifted onto the cylinder may be from
@@ -177,11 +178,6 @@ fn casteljau(c: &[f64], s: f64) -> Option<f64> {
         }
     }
     b.first().copied()
-}
-
-/// `n` choose `k`.
-fn binomial(n: usize, k: usize) -> f64 {
-    (0..k).fold(1.0, |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
 }
 
 /// The Bernstein coefficients (degree `2p`) of the product of two polynomials of degree

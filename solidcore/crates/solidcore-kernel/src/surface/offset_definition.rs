@@ -63,6 +63,7 @@ use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, Parameter
 use crate::surface::procedural_blend::{Proof, UNCERTIFIED_CEILING};
 use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
+use solidcore_nurbs::basis::binomial;
 
 const OP: &str = "surface::offset_definition";
 /// How the net's parameters reach the base's: the base's parameter `i` is
@@ -839,15 +840,6 @@ pub fn keep_sheet_bound(k: &Kernel, base: &Surface, net: &BSplineSurface, d: f64
 /// gives: the base's partials one order higher reach the B-spline evaluation's cap
 /// ([`MAX_DERIVATIVE`]); three, the order an offset's normal derivative needs.
 pub const MAX_PARTIAL_ORDER: usize = MAX_DERIVATIVE - 1;
-
-/// `C(n, k)`, `k <= n <= MAX_PARTIAL_ORDER + 1`: exact as a double.
-fn binomial(n: usize, k: usize) -> f64 {
-    (0..k).fold(1.0, |acc, i| {
-        #[allow(clippy::cast_precision_loss)] // n and i are at most MAX_PARTIAL_ORDER + 1
-        let (num, den) = ((n - i) as f64, (i + 1) as f64);
-        acc * num / den
-    })
-}
 
 /// The partials of `O = S + d n` at one point, `n = N / L`, `N = S_u x S_v`, `L = |N|`,
 /// to orders `(pu, pv)`, flat with `[p][q]` at `p (pv + 1) + q`, from the base's partials

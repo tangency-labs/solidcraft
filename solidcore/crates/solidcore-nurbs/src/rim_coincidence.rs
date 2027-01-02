@@ -1,6 +1,7 @@
 //! Continuous outward-rounded distance bounds between rational rim restrictions.
 //!
 //! Recursion in de Casteljau qualification is bounded by `MAX_DEPTH` = 12.
+use crate::basis::binomial;
 use crate::{next_down, next_up, MAX_SPLINE_DEGREE};
 
 /// Why a rim proof is refused. In the kernel these were `NurbsFailure::Input` and
@@ -459,20 +460,14 @@ fn restrict(
     }
 }
 
-fn choose(n: usize, k: usize) -> f64 {
-    // Degrees are bounded by 16; n <= 32 and all these integers are
-    // represented exactly as f64.
-    (1..=k).fold(1.0, |a, i| a * (n + 1 - i) as f64 / i as f64)
-}
-
 fn difference(a: &[Coefficient], b: &[Coefficient], work: &mut usize) -> Result<Vec<Coefficient>> {
     let (p, q) = (a.len() - 1, b.len() - 1);
     charge(work, 16 * (p + 1) * (q + 1) + 4 * (p + q + 1) * (p + q + 1))?;
     let weights: Vec<_> = (0..=p + q)
-        .map(|k| Interval::at(choose(p + q, k)))
+        .map(|k| Interval::at(binomial(p + q, k)))
         .collect();
-    let first: Vec<_> = (0..=p).map(|i| choose(p, i)).collect();
-    let second: Vec<_> = (0..=q).map(|i| choose(q, i)).collect();
+    let first: Vec<_> = (0..=p).map(|i| binomial(p, i)).collect();
+    let second: Vec<_> = (0..=q).map(|i| binomial(q, i)).collect();
     let mut difference = vec![[Interval::ZERO; 4]; p + q + 1];
     for (i, a) in a.iter().enumerate() {
         for (j, b) in b.iter().enumerate() {
