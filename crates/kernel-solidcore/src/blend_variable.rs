@@ -557,7 +557,7 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
     body.require_brep("fillet")?;
     checked()?;
     let tried = |body: &Body, chord: f64| {
-        crate::blend::then_at_end_rims(|| {
+        let build = || -> Result<(Body, Vec<Vec3>)> {
             let mut gone = Vec::new();
             let plain = crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(|(b, dropped)| {
                 gone = dropped;
@@ -565,7 +565,8 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
             });
             let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
             Ok((b, gone))
-        })
+        };
+        crate::blend::then_past_split_faces(|| crate::blend::then_at_end_rims(&build))
     };
     let sized = |chord: f64| crate::blend_smlib::fillet_chord_removing(body, edges, chord).map(drop);
     let named = |e| crate::blend::naming_a_size(e, ("chord width", chord), sized, |chord| tried(body, chord).map(drop));

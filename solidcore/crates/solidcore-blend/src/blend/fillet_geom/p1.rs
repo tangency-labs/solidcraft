@@ -1502,6 +1502,12 @@ pub struct FilletBrep {
     /// Not upstream: the knees of the end ribs built at tangent ends
     /// ([`FilletBrep::note_end_rib_knee`]).
     end_rib_knees: Vec<EndRibKnee>,
+    /// Not upstream (tangency-labs/solidcraft#46261): whether a rail's end is looked for past a
+    /// vertex where a line splits its face and the end face together
+    /// ([`FilletBrep::set_ends_past_split_faces`]).
+    ends_past_split_faces: bool,
+    /// Whether a rail's search came to such a vertex ([`FilletBrep::met_split_faces`]).
+    met_split_faces: bool,
 }
 
 /// Not upstream: the middle point of each of a list of B-rep edges, found at the first ask.
@@ -1593,7 +1599,38 @@ impl FilletBrep {
             geoms: Vec::new(),
             editing_enabled: true,
             end_rib_knees: Vec::new(),
+            ends_past_split_faces: false,
+            met_split_faces: false,
         }
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#46261): whether the search for a rail's end goes on
+    /// past a vertex where a line splits the rail's face and the end face together
+    /// ([`side_edgeuse_across_both_faces`]). Off by default: the search is then the one it was
+    /// before, and only notes that it came to a vertex that may be one
+    /// ([`FilletBrep::met_split_faces`]).
+    ///
+    /// [`side_edgeuse_across_both_faces`]:
+    ///     crate::blend::blend_corner::end::side_edgeuse_across_both_faces
+    pub fn set_ends_past_split_faces(&mut self, on: bool) {
+        self.ends_past_split_faces = on;
+    }
+
+    /// Whether the search goes on past such a vertex ([`FilletBrep::set_ends_past_split_faces`]).
+    pub(crate) const fn ends_past_split_faces(&self) -> bool {
+        self.ends_past_split_faces
+    }
+
+    /// Notes what [`FilletBrep::met_split_faces`] says.
+    pub(crate) fn note_split_faces(&mut self) {
+        self.met_split_faces = true;
+    }
+
+    /// Whether a search came to a vertex that may be such a one, or, with
+    /// [`FilletBrep::set_ends_past_split_faces`] on, went on past one.
+    #[must_use]
+    pub const fn met_split_faces(&self) -> bool {
+        self.met_split_faces
     }
 
     /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).

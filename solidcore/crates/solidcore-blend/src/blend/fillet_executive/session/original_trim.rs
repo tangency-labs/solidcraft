@@ -443,13 +443,13 @@ impl FilletSession<'_> {
                 BlendFailure::NoRoom(crate::error::blend::NoRoomReason::CutsThePart),
             ));
         }
-        // not the fork's (#46261): an End the whole body cuts, with something standing on its end
-        // face that the round's faces would cut too, is refused as one whose trim leaks
-        if self.takes_what_stands_on_an_end(k, &deleted_by)? {
+        // not the fork's (#46261): an End past a line that splits its wall and its end face, made
+        // only where the blend is refused without it, takes the blends' own faces and no others
+        if !self.takes_its_own_faces_only(k, &selected_deleted)? {
             self.executive.error.note_error(
                 FilletErrorType::BadMerge,
                 Some(
-                    "Fillet Error: a round's end runs on over a line in its end face, and would cut what stands on that face (the trim leaks)",
+                    "Fillet Error: an end past a line that splits its faces would cut what stands there (the trim leaks)",
                 ),
             );
             return Err(SolidError::blend(
@@ -1257,15 +1257,17 @@ impl FilletSession<'_> {
     }
 }
 
-/// The first use of `edge_id` in a loop that bounds solid material, and its radial: one on each of
-/// the two faces beside that material, their normals pointing into it. `None` when the edge bounds
-/// no solid material (e.g. a sheet edge).
-pub(super) fn material_uses(
-    target: &crate::topology::Brep,
+/// Same concavity criterion as `rails_fit::is_concave_edge`, but without creating UV trim
+/// curves or inflating edge tolerances on `target` mid-trim (`ok_to_make_uv_trim_curve: false`).
+/// Returns `Ok(None)` when `edge_id` bounds no solid material (e.g. a sheet edge).
+fn edge_is_concave_readonly(
+    k: &Kernel,
+    target: &mut crate::topology::Brep,
     edge_id: crate::topology::EdgeId,
-) -> Result<Option<[crate::topology::EdgeuseId; 2]>> {
-    use crate::topology::{edge, edgeuse::p1 as eu1, shell};
+) -> Result<Option<bool>> {
+    use crate::topology::{edge, edgeuse::p1 as eu1, edgeuse::p2 as eu2, shell};
 
+    let mut material_eu = None;
     for use_ in edge::edgeuses(target, edge_id, None, None)? {
         if !eu1::is_loop_edgeuse(target, use_)? {
             continue;
@@ -1277,23 +1279,14 @@ pub(super) fn material_uses(
             continue;
         };
         if target.region(reg)?.is_void() == 0 {
-            return Ok(eu1::radial(target, use_)?.map(|radial| [use_, radial]));
+            material_eu = Some(use_);
+            break;
         }
     }
-    Ok(None)
-}
-
-/// Same concavity criterion as `rails_fit::is_concave_edge`, but without creating UV trim
-/// curves or inflating edge tolerances on `target` mid-trim (`ok_to_make_uv_trim_curve: false`).
-/// Returns `Ok(None)` when `edge_id` bounds no solid material (e.g. a sheet edge).
-pub(super) fn edge_is_concave_readonly(
-    k: &Kernel,
-    target: &mut crate::topology::Brep,
-    edge_id: crate::topology::EdgeId,
-) -> Result<Option<bool>> {
-    use crate::topology::edgeuse::p2 as eu2;
-
-    let Some([eu, radial_eu]) = material_uses(target, edge_id)? else {
+    let Some(eu) = material_eu else {
+        return Ok(None);
+    };
+    let Some(radial_eu) = eu1::radial(target, eu)? else {
         return Ok(None);
     };
     let ivl = target.edge(edge_id)?.interval;

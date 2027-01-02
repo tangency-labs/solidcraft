@@ -836,27 +836,6 @@ fn is_on_convex_edge(k: &Kernel, target: &mut Brep, corner: &FilletCorner) -> Re
         && !crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?)
 }
 
-/// Not upstream (tangency-labs/solidcraft#46261): whether `corner` is the End on its end face of a
-/// blend that takes material off ([`is_on_convex_edge`]). Only such an End ends past its end face,
-/// where that face runs on smoothly into the next one. A failure in telling is `false`: the End is
-/// then as it was before.
-///
-/// # Errors
-/// Only an unported or cancelled step's.
-fn ends_convex_blend(k: &Kernel, target: &mut Brep, corner: &FilletCorner) -> Result<bool> {
-    let on_end_face = corner
-        .blend
-        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face);
-    if !on_end_face {
-        return Ok(false);
-    }
-    match is_on_convex_edge(k, target, corner) {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(false),
-        told => told,
-    }
-}
-
 /// Not upstream: the start of geometry `g`'s solve at vertex `v` taken from the ball of `other`,
 /// the other blend at the same Join vertex, where `start` (`g`'s rail end there) is no ball of
 /// `g`'s own offsets and `other`'s is one of both blends'. A rollover partway along `g`'s rail
@@ -5106,6 +5085,50 @@ impl FilletBrep {
         }
     }
 
+    /// Not upstream (tangency-labs/solidcraft#46261): the side edge of `eu` continued past its end
+    /// `at`, where a line splits the rail's face and the end face together
+    /// ([`side_edgeuse_across_both_faces`]), at `corner`, the End of a convex blend on its end face:
+    /// the next side edge's use on the next end face. `None` at any other vertex, and everywhere
+    /// unless the blend is built again for it ([`FilletBrep::set_ends_past_split_faces`]): a vertex
+    /// with the four edges such a one has is then noted and nothing more is asked of the body, so
+    /// that the blend comes out as it did before.
+    ///
+    /// # Errors
+    /// Those of the topology walks and the tangency tests.
+    ///
+    /// [`side_edgeuse_across_both_faces`]:
+    ///     crate::blend::blend_corner::end::side_edgeuse_across_both_faces
+    fn side_edgeuse_past_split_faces(
+        &mut self,
+        k: &Kernel,
+        target: &mut Brep,
+        corner: &FilletCorner,
+        eu: EdgeuseId,
+        at: VertexId,
+        tol_rad: f64,
+    ) -> Result<Option<EdgeuseId>> {
+        let on_end_face = corner
+            .blend
+            .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face);
+        if !on_end_face {
+            return Ok(None);
+        }
+        if !self.ends_past_split_faces() {
+            if vertex::edges(target, at, None)?.len() == 4 {
+                self.note_split_faces();
+            }
+            return Ok(None);
+        }
+        let past = crate::blend::blend_corner::end::side_edgeuse_across_both_faces(
+            k, target, eu, at, tol_rad,
+        )?;
+        if past.is_none() || !is_on_convex_edge(k, target, corner)? {
+            return Ok(None);
+        }
+        self.note_split_faces();
+        Ok(past)
+    }
+
     fn calc_rail_int_edgeuse_with_solvers(
         &mut self,
         k: &Kernel,
@@ -5311,13 +5334,15 @@ impl FilletBrep {
                     let mut end_face_left_at = None;
                     let (next_eu, next_near) = if let Some(b) = beyond {
                         let next = eu1::radial(target, b)?;
-                        let both = crate::blend::blend_corner::end::side_edgeuse_across_both_faces(
-                            k, target, side_eu1, far, tol_rad,
+                        let both = self.side_edgeuse_past_split_faces(
+                            k,
+                            target,
+                            corners.corner(corner)?,
+                            side_eu1,
+                            far,
+                            tol_rad,
                         )?;
-                        if both.is_some()
-                            && both == next
-                            && ends_convex_blend(k, target, corners.corner(corner)?)?
-                        {
+                        if both.is_some() && both == next {
                             end_face_left_at = Some(far);
                         }
                         (next, far)
@@ -5345,15 +5370,14 @@ impl FilletBrep {
                                 }
                                 eu1::radial(target, step)?
                             } else {
-                                let both =
-                                    crate::blend::blend_corner::end::side_edgeuse_across_both_faces(
-                                        k, target, cur_eu, cur_far, tol_rad,
-                                    )?;
-                                if both.is_some()
-                                    && !ends_convex_blend(k, target, corners.corner(corner)?)?
-                                {
-                                    break;
-                                }
+                                let both = self.side_edgeuse_past_split_faces(
+                                    k,
+                                    target,
+                                    corners.corner(corner)?,
+                                    cur_eu,
+                                    cur_far,
+                                    tol_rad,
+                                )?;
                                 if let Some(both) = both {
                                     end_face = match eu1::radial(target, both)? {
                                         Some(r) => eu1::face(target, r)?,

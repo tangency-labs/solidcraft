@@ -1,1 +1,1 @@
-blend: a fillet that reduces or tapers to fit takes the radius asked for past a line that splits the wall and the top together, and a round past a line on the top no longer cuts a pin that stands there (#46261)
+blend: a fillet that reduces or tapers to fit takes the radius asked for past a line that splits the wall and the top together (#46261)
