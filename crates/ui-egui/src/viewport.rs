@@ -16891,6 +16891,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if resp.drag_stopped() || !primary_down {
         crate::drag_extrude::end(app);
     }
+    // Escape gives up a plane's handle and a value's arrowhead, which have changed nothing yet.
+    // egui ends a drag on Escape, which the releases below would take for letting go.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        crate::plane_resize::cancel();
+        if crate::feature_dims::dragging() {
+            crate::feature_dims::cancel();
+        }
+    }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,
         // which the drag above has not seen. A drag whose release never came ends where it is.
