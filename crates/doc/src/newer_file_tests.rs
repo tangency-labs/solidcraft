@@ -520,6 +520,38 @@ fn a_joint_left_out_takes_no_id_that_is_given_out_again() {
     file["assembly"].as_object_mut().unwrap().retain(|key, _| key == "joints");
     let mut opened = Document::from_json(&file.to_string()).unwrap();
     assert!(opened.allocate_id().unwrap() > 5_000);
+    // Nor is it given to what gets its id while the file is read: a component placed nowhere.
+    file["next_id"] = json!(5_000);
+    file["occurrences"].as_array_mut().unwrap().pop();
+    file["assembly"]["joints"].as_array_mut().unwrap().retain(|joint| joint["id"] == 5_000);
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    assert_eq!(opened.occurrences.len(), 2, "the component is placed again");
+    assert!(opened.occurrences.iter().all(|o| o.id != 5_000), "{:?}", opened.occurrences);
+}
+
+#[test]
+fn a_record_left_out_doesnt_go_back_without_an_occurrence_it_names() {
+    let side = |occurrence: u64, inside: &[u64]| json!({"occurrence": occurrence, "inside": inside});
+    for (list, record) in [
+        ("joints", json!({"a": side(1, &[9]), "b": side(0, &[])})),
+        ("origins", json!({"origin": side(1, &[9])})),
+        ("traces", json!({"occurrence": [1], "point": side(1, &[9])})),
+        ("contact_sets", json!({"occurrences": [1, 9]})),
+        ("intended_contacts", json!({"a": {"occurrence": 1}, "b": {"occurrence": 9}})),
+        ("exploded", json!({"moves": [[1, [0, 0, 0]], [9, [0, 0, 0]]]})),
+        ("rigid_groups", json!({"members": [1, 9]})),
+        ("mirrors", json!({"occurrence": 9, "source": 1})),
+    ] {
+        let newer = crate::format::Newer { format: FORMAT + 1, reads_up_to: FORMAT, unknown_changes: Vec::new() };
+        let mut kept = crate::newer_file::newer_file(&newer);
+        kept.keep_within("assembly", list, record, list.into());
+        for (there, back) in [(json!([{"id": 1}, {"id": 9}]), 1), (json!([{"id": 1}]), 0)] {
+            let mut value = json!({"occurrences": there});
+            let lost = crate::newer_file::restore_left_out(&kept, &mut value);
+            assert_eq!(value["assembly"][list].as_array().map_or(0, Vec::len), back, "{list} with {there}");
+            assert_eq!(lost.len(), 1 - back, "{list} with {there}: {lost:?}");
+        }
+    }
 }
 
 #[test]

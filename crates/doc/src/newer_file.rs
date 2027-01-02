@@ -202,11 +202,6 @@ pub(crate) fn read(
         // Upgraded to this build's format; the changes it doesn't know are still in it.
         doc.format_pending.extend(newer.unknown_changes.iter().cloned());
     }
-    // An id of a record left out of the assembly is taken: it goes back when the design is saved.
-    let taken = ASSEMBLY_LISTS.iter().flat_map(|(list, _)| file.left_out_within("assembly", list)).filter_map(id_of).max();
-    if let Some(next) = taken.and_then(|id| id.checked_add(1)) {
-        doc.next_id = doc.next_id.max(next);
-    }
     doc.newer_file = Some(Arc::new(file));
     Ok(doc)
 }
@@ -428,6 +423,13 @@ fn read_assembly_around(top: &mut Map<String, Value>, file: &mut NewerFile, piec
         return;
     }
     top.insert("assembly".into(), rest);
+    // An id of a record left out is taken: it goes back when the design is saved. Before the rest is
+    // read, which already gives ids to what has none.
+    if let Some(next) = out.iter().filter_map(|(_, record, _)| id_of(record)).max().and_then(|id| id.checked_add(1))
+        && top.get("next_id").and_then(Value::as_u64).is_none_or(|counter| counter < next)
+    {
+        top.insert("next_id".into(), json!(next));
+    }
     for (list, record, note) in out {
         file.keep_within("assembly", list, record, note);
     }
@@ -468,12 +470,21 @@ fn study_named(list: &str, record: &Value) -> Option<u64> {
     (list == "traces").then(|| record.get("motion")?.get("study")?.as_u64()).flatten()
 }
 
-/// The occurrences a saved record of the assembly's `list` can't do without.
+/// The occurrences a saved record of the assembly's `list` names. For an origin, those inside its
+/// occurrence down to the part too ([`crate::joints::JointOrigin::occurrences`]).
 fn occurrences_named(list: &str, record: &Value) -> Vec<u64> {
-    let of = |v: Option<&Value>| v.and_then(|v| v.get("occurrence")?.as_u64());
+    let ids = |v: Option<&Value>| v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<u64>>();
+    let of = |v: Option<&Value>| {
+        let mut named = ids(v.and_then(|v| v.get("inside")));
+        named.extend(v.and_then(|v| v.get("occurrence")?.as_u64()));
+        named
+    };
     match list {
-        "joints" => [of(record.get("a")), of(record.get("b"))].into_iter().flatten().collect(),
-        "origins" => of(record.get("origin")).into_iter().collect(),
+        "joints" | "intended_contacts" => [of(record.get("a")), of(record.get("b"))].concat(),
+        "origins" => of(record.get("origin")),
+        "traces" => [ids(record.get("occurrence")), of(record.get("point"))].concat(),
+        "contact_sets" => ids(record.get("occurrences")),
+        "exploded" => record.get("moves").and_then(Value::as_array).into_iter().flatten().filter_map(|m| m.get(0)?.as_u64()).collect(),
         "mirrors" => ["occurrence", "source"].iter().filter_map(|key| record.get(key)?.as_u64()).collect(),
         "rigid_groups" => record.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect(),
         _ => Vec::new(),
