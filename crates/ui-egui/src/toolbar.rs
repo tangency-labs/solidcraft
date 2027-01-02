@@ -687,6 +687,13 @@ impl FileAction {
             Self::Command("document.metadata") => app.session.forms_prototype.is_none(),
             _ => true,
         };
+        // An open dialog's picks and handle drags go back with Undo before the design does.
+        let available = available
+            || match self {
+                Self::Undo => crate::dialog_drag_undo::offers(app, true),
+                Self::Redo => crate::dialog_drag_undo::offers(app, false),
+                _ => false,
+            };
         !app.file_picker_busy() && !app.file_load_holds() && !behind_report && (!needs_design || design_shown(app)) && available
     }
 
@@ -711,13 +718,18 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            // An open dialog's last pick or drag, or a spline's last point while it is placed, goes
+            // back first, as with Ctrl+Z.
             Self::Undo => {
-                if !crate::tools::undo_spline_point(app) {
+                if !crate::dialog_drag_undo::button(app, true) && !crate::tools::undo_spline_point(app) {
                     app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => app.undo_or_redo("edit.redo"),
+            Self::Redo => {
+                if !crate::dialog_drag_undo::button(app, false) {
+                    app.undo_or_redo("edit.redo");
+                }
+            }
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {

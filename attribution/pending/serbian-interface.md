@@ -1,1 +1,0 @@
-| assets/locales/pending/serbian-interface.json | sarmasen | Original Serbian (ekavian, Cyrillic) translation of 2,181 interface messages (panels, dialogs, drawings, welds, tools), written with Claude from the meaning of each English string and the existing Serbian catalog's terms; no commercial CAD text used | MIT OR Apache-2.0 |

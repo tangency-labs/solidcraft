@@ -27,6 +27,7 @@ use quick_xml::Reader;
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::design::deflate;
 use crate::{IoError, Result};
 
 /// Largest 3MF file we read by default. The limit in force is the one for STEP and import files,
@@ -149,7 +150,7 @@ struct Tri {
 /// objects), and non-degenerate triangles.
 fn indexed(m: &MeshObject) -> (Vec<[f64; 3]>, Vec<Tri>) {
     let exact = m.tagged();
-    let mut map: HashMap<[u64; 3], u32> = HashMap::new();
+    let mut map = cad_geom::hash::BitsMap::<[u64; 3], u32>::with_capacity_and_hasher(m.positions.len(), Default::default());
     let mut verts: Vec<[f64; 3]> = Vec::new();
     let mut remap = Vec::with_capacity(m.positions.len());
     for p in &m.positions {
@@ -556,6 +557,35 @@ pub fn model_xml_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Stri
     model_xml_parts(objects, &[], metadata)
 }
 
+/// Vertices or triangles one thread writes at a time ([`write_lines`]).
+const LINES: usize = 1 << 14;
+/// The most threads that write one mesh.
+const LINE_THREADS: usize = 16;
+
+/// Appends what `line` writes for each of `items`, in their order: a large mesh's on several
+/// threads, with the same text as on one.
+fn write_lines<T: Sync>(x: &mut String, items: &[T], line: impl Fn(&mut String, &T) + Sync) {
+    let run = |out: &mut String, items: &[T]| items.iter().for_each(|item| line(out, item));
+    if items.len() <= 2 * LINES {
+        return run(x, items);
+    }
+    let pieces: Vec<&[T]> = items.chunks(LINES).collect();
+    let written = solidcraft_kernel::map_on_threads(&pieces, LINE_THREADS, |piece| {
+        // About what a vertex's or a triangle's line takes.
+        let mut out = String::with_capacity(piece.len() * 64);
+        run(&mut out, piece);
+        out
+    });
+    x.reserve(written.iter().flatten().map(String::len).sum());
+    for (piece, text) in pieces.iter().zip(written) {
+        match text {
+            Some(text) => x.push_str(&text),
+            // A thread that failed leaves its lines to this one.
+            None => run(x, piece),
+        }
+    }
+}
+
 /// How [`model_xml_parts_as`] writes a part (two or more objects that go together).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PartsAs {
@@ -677,26 +707,27 @@ fn model_xml_placed(
         let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}{faces}>", esc(&o.name));
         x.push_str("   <mesh>\n    <vertices>\n");
         let (verts, tris) = indexed(o);
-        for v in &verts {
+        let tagged = o.tagged();
+        write_lines(&mut x, &verts, |x, v| {
             // Shortest round-trip form: f64 comes back exactly, f32 as written before.
-            if o.tagged() {
+            if tagged {
                 let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0], v[1], v[2]);
             } else {
                 let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
             }
-        }
+        });
         x.push_str("    </vertices>\n    <triangles>\n");
-        for t in &tris {
+        write_lines(&mut x, &tris, |x, t| {
             let [a, b, c] = t.v;
             let _ = write!(x, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"");
             if colored && t.look > 0 && (t.look as usize) <= o.looks.len() {
                 let _ = write!(x, " pid=\"1\" p1=\"{}\"", own + t.look as usize);
             }
-            if o.tagged() {
+            if tagged {
                 let _ = write!(x, " ft:face=\"{}\"", t.face);
             }
             x.push_str("/>\n");
-        }
+        });
         x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
     for (k, copy) in copies {
@@ -752,16 +783,16 @@ fn one_mesh_object(x: &mut String, id: usize, name: &str, objects: &[MeshObject]
     x.push_str("   <mesh>\n    <vertices>\n");
     let meshes: Vec<(usize, (Vec<[f64; 3]>, Vec<Tri>))> = members.iter().filter_map(|&k| objects.get(k).map(|o| (k, indexed(o)))).collect();
     for (_, (verts, _)) in &meshes {
-        for v in verts {
+        write_lines(x, verts, |x, v| {
             let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
-        }
+        });
     }
     x.push_str("    </vertices>\n    <triangles>\n");
     let mut base = 0u32;
     for (k, (verts, tris)) in &meshes {
         let own = first.and_then(|f| f.get(*k)).copied();
         let looks = objects.get(*k).map_or(0, |o| o.looks.len());
-        for t in tris {
+        write_lines(x, tris, |x, t| {
             let [a, b, c] = t.v.map(|i| i.saturating_add(base));
             let _ = write!(x, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"");
             if let Some(own) = own {
@@ -769,7 +800,7 @@ fn one_mesh_object(x: &mut String, id: usize, name: &str, objects: &[MeshObject]
                 let _ = write!(x, " pid=\"1\" p1=\"{}\"", own + look);
             }
             x.push_str("/>\n");
-        }
+        });
         base = base.saturating_add(u32::try_from(verts.len()).unwrap_or(u32::MAX));
     }
     x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
@@ -807,6 +838,9 @@ pub fn write_3mf_parts_as(
     write_3mf_placed(objects, &BTreeMap::new(), parts, metadata, thumbnail, parts_as)
 }
 
+/// The Deflate level of a large model part: the ZIP writer's own, which packs a small one.
+const MODEL_LEVEL: u32 = 6;
+
 /// [`write_3mf_parts_as`], with the objects that are another object's mesh moved
 /// ([`model_xml_placed`]).
 pub(crate) fn write_3mf_placed(
@@ -833,7 +867,8 @@ pub(crate) fn write_3mf_placed(
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_placed(objects, copies, parts, metadata, parts_as);
+    let model = solidcraft_profile::scope("export", "3mf_xml", || model_xml_placed(objects, copies, parts, metadata, parts_as));
+    let _packing = solidcraft_profile::span("export", "3mf_pack");
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
     for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
@@ -841,6 +876,18 @@ pub(crate) fn write_3mf_placed(
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default())
             .large_file(data.len() as u64 >= u32::MAX as u64);
+        // A large model is deflated on several threads. One cancelled there is packed as a small
+        // one is, and the export ends before the file is written.
+        if deflate::in_pieces(data.len())
+            && let Ok(pieces) = deflate::deflated(data, MODEL_LEVEL)
+        {
+            let entry =
+                solidcraft_format::container::single_entry(name, data, &pieces, || Ok(())).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
+            let mut entry = zip::ZipArchive::new(Cursor::new(entry)).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
+            let packed = entry.by_index_raw(0).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
+            zip.raw_copy_file(packed).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
+            continue;
+        }
         zip.start_file(name, opts).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
         zip.write_all(data).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
     }
@@ -3053,6 +3100,88 @@ pub(crate) mod tests {
                 let d = pb - pa;
                 let s = (p - pa).dot(d) / d.dot(d);
                 assert!(!(s > 1e-9 && s < 1.0 - 1e-9 && (pa + d * s).dist(p) < 1e-9), "vertex {c} lies inside open side {a}-{b}: {t:?}");
+            }
+        }
+    }
+
+    /// A mesh written on several threads has the lines it has on one, in the same order, also where
+    /// the last piece is short.
+    #[test]
+    fn lines_written_on_several_threads_are_the_same() {
+        for n in [0, 1, 2 * LINES, 2 * LINES + 1, 5 * LINES, 5 * LINES + 7] {
+            let items: Vec<u32> = (0..n as u32).collect();
+            let line = |x: &mut String, i: &u32| {
+                let _ = writeln!(x, "<{i} {}/>", *i as f32 / 7.0);
+            };
+            let (mut expected, mut found) = (String::from("before\n"), String::from("before\n"));
+            items.iter().for_each(|i| line(&mut expected, i));
+            write_lines(&mut found, &items, line);
+            assert!(found == expected, "{n} items");
+        }
+    }
+
+    /// A model large enough to be deflated in pieces is one plain Deflate entry that unpacks to the
+    /// model's XML, the same file each time, and reads back with its bodies, colours and face tags;
+    /// a small one is packed by the ZIP writer as before.
+    #[test]
+    fn a_large_model_is_packed_in_pieces_and_reads_back() {
+        let sheet = |name: &str, side: u32, color: Option<[f32; 3]>| {
+            let positions =
+                (0..side * side).map(|i| Vec3::new(f64::from(i % side) * 0.37, f64::from(i / side) * 0.41, f64::from(i % 7) * 0.013)).collect();
+            let at = |i: u32, j: u32| j * side + i;
+            let triangles: Vec<[u32; 3]> = (0..side - 1)
+                .flat_map(|j| {
+                    (0..side - 1).flat_map(move |i| [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]])
+                })
+                .collect();
+            MeshObject { name: name.into(), positions, triangles, color, ..Default::default() }
+        };
+        let mut painted = sheet("Painted", 160, Some([1.0, 0.0, 0.0]));
+        painted.looks = vec![([0.0, 1.0, 0.0], 0.0)];
+        painted.tri_looks = (0..painted.triangles.len() as u32).map(|k| k / 100 % 2).collect();
+        let mut tagged = sheet("Tagged", 150, None);
+        tagged.tri_faces = (0..tagged.triangles.len() as u32).map(|k| k / 500).collect();
+        tagged.faces = tagged.triangles.len() as u32 / 500 + 1;
+        let large = vec![painted, sheet("Plain", 200, None), tagged, sheet("Small", 3, Some([0.0, 0.0, 1.0]))];
+        let small = vec![sheet("Small", 3, None)];
+        let parts = [("Both".to_string(), vec![1, 3])];
+        for (objects, parts, parts_as) in [
+            (&large, &parts[..0], PartsAs::Components),
+            (&large, &parts, PartsAs::Components),
+            (&large, &parts, PartsAs::OneMesh),
+            (&small, &parts[..0], PartsAs::Components),
+        ] {
+            let xml = model_xml_parts_as(objects, parts, &[], parts_as);
+            assert_eq!(deflate::in_pieces(xml.len()), objects.len() > 1, "{} bytes of XML", xml.len());
+            // (the reader takes no face tags, so they are looked for here)
+            assert_eq!(xml.matches(" ft:face=\"").count(), objects.iter().map(|o| o.tri_faces.len()).sum::<usize>());
+            let file = write_3mf_parts_as(objects, parts, &[], None, parts_as).unwrap();
+            assert!(file == write_3mf_parts_as(objects, parts, &[], None, parts_as).unwrap(), "the same file each time");
+            let mut package = zip::ZipArchive::new(Cursor::new(file.as_slice())).unwrap();
+            let names: Vec<String> = package.file_names().map(|n| n.unwrap().into_owned()).collect();
+            assert_eq!(names, ["[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"]);
+            let mut entry = package.by_name("3D/3dmodel.model").unwrap();
+            assert_eq!((entry.compression(), entry.size()), (zip::CompressionMethod::Deflated, xml.len() as u64));
+            let mut unpacked = String::new();
+            entry.read_to_string(&mut unpacked).unwrap();
+            assert!(unpacked == xml, "the entry unpacks to the model's XML");
+            drop(entry);
+            if deflate::in_pieces(xml.len()) {
+                let model = package.index_for_name("3D/3dmodel.model").unwrap();
+                let mut packed = Vec::new();
+                package.by_index_raw(model).unwrap().read_to_end(&mut packed).unwrap();
+                let pieces = deflate::deflated(xml.as_bytes(), MODEL_LEVEL).unwrap();
+                assert!(pieces.len() > 1 && packed == pieces.concat(), "packed in {} pieces", pieces.len());
+            }
+            let (read, warnings) = read_3mf(&file).unwrap();
+            // A mesh body has one colour, so the painted one's second is left out, and said so.
+            assert!(warnings.len() == usize::from(objects.len() > 1) && warnings.iter().all(|w| w.contains("more than one colour")), "{warnings:?}");
+            let triangles = |objects: &[MeshObject]| objects.iter().map(|o| o.triangles.len()).sum::<usize>();
+            assert_eq!(triangles(&read), triangles(objects));
+            if parts.is_empty() {
+                for (o, r) in objects.iter().zip(&read) {
+                    assert_eq!((&r.name, r.color), (&o.name, o.color));
+                }
             }
         }
     }
