@@ -17623,8 +17623,22 @@ fn a_sound_narrow_side_stays() {
 /// end moves to when the ridge is made a point where `bend` is positive. A base edge bends 0.003 mm out of
 /// its line, 0.0019 mm off its slanted face, so the file is read as stated and not finer.
 fn roof_with_a_tiny_ridge(ridge: f64, bend: f64) -> String {
+    roof_with_ridges(ridge, bend, None)
+}
+
+/// [`roof_with_a_tiny_ridge`]; with `under`, a second roof hangs below it in place of the flat base, its
+/// edges straight and its ridge that long.
+fn roof_with_ridges(ridge: f64, bend: f64, under: Option<f64>) -> String {
     use std::fmt::Write as _;
-    let corners = [[0.0, 0.0, 0.0], [2.0 + ridge, 0.0, 0.0], [2.0 + ridge, 20.0, 0.0], [0.0, 20.0, 0.0], [1.0, 10.0, 8.0], [1.0 + ridge, 10.0, 8.0]];
+    let mut corners =
+        vec![[0.0, 0.0, 0.0], [2.0 + ridge, 0.0, 0.0], [2.0 + ridge, 20.0, 0.0], [0.0, 20.0, 0.0], [1.0, 10.0, 8.0], [1.0 + ridge, 10.0, 8.0]];
+    let mut cycles = vec![vec![0, 1, 5, 4], vec![1, 2, 5], vec![2, 3, 4, 5], vec![3, 0, 4]];
+    if let Some(under) = under {
+        corners.extend([[1.0, 10.0, -8.0], [1.0 + under, 10.0, -8.0]]);
+        cycles.extend([vec![1, 0, 6, 7], vec![2, 1, 7], vec![3, 2, 7, 6], vec![0, 3, 6]]);
+    } else {
+        cycles.insert(0, vec![0, 3, 2, 1]);
+    }
     let mut s = String::new();
     let mut next = 100u64;
     let mut add = |line: String| {
@@ -17635,16 +17649,17 @@ fn roof_with_a_tiny_ridge(ridge: f64, bend: f64) -> String {
     let xyz = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
     let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let vertices = corners.map(|p| {
+    let mut vertices = Vec::new();
+    for &p in &corners {
         let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
-        add(format!("VERTEX_POINT('',#{point})"))
-    });
+        vertices.push(add(format!("VERTEX_POINT('',#{point})")));
+    }
     // into the roof from both its faces
     let inwards = [8.0, 0.8, -2.0f64];
     let long = inwards.iter().map(|x| x * x).sum::<f64>().sqrt();
     let mut edges = std::collections::HashMap::new();
     let mut faces = Vec::new();
-    for cycle in [vec![0, 3, 2, 1], vec![0, 1, 5, 4], vec![1, 2, 5], vec![2, 3, 4, 5], vec![3, 0, 4]] {
+    for cycle in cycles {
         let mut uses = Vec::new();
         for (k, &a) in cycle.iter().enumerate() {
             let z = cycle[(k + 1) % cycle.len()];
@@ -17732,6 +17747,28 @@ fn a_part_healed_of_a_tiny_edge_takes_a_cut() {
         let volume = measure(&cut).unwrap().volume;
         assert!((whole - volume - gone).abs() < 2e-3, "{} went, not {gone}", whole - volume);
     }
+}
+
+/// #42664's heal is kept only where it makes that very edge a point and changes nothing else. Where a
+/// second tiny edge would go too, it stops as soon as that one goes: it is less work than where the
+/// second edge is 1 mm long and the heal is kept, on a part with as many faces.
+#[test]
+fn the_heal_of_a_tiny_edge_stops_where_it_would_take_another_too() {
+    let heal = |under: f64| {
+        let body = {
+            let _off = crate::heal_preference_for_tests(false);
+            let (mut bodies, _) = healed_import(&roof_with_ridges(4.6e-3, 2.2e-3, Some(under)));
+            bodies.remove(0).body
+        };
+        let own = crate::validation::failing_check(&body).unwrap();
+        let own = own.failure().expect("the part fails its check");
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let healed = solidcore_ops::cancel::within(&counted, || crate::tolerance_heal::heal_short_edges(&body, own)).unwrap();
+        (healed.map(|(healed, _)| (healed.face_count(), healed.edge_count())), counted.polls().unwrap())
+    };
+    let ((kept, whole), (refused, stopped)) = (heal(1.0), heal(4.6e-3));
+    assert_eq!((kept, refused), (Some((8, 13)), None));
+    assert!(stopped < whole, "{stopped} polls, {whole} for the heal that is kept");
 }
 
 /// Where the edges beside a tiny one hold enough as they are, the heal that grows no tolerance makes it a

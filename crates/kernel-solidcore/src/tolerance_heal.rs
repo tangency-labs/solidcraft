@@ -344,12 +344,6 @@ fn too_short(own: &CheckFailure) -> Vec<u32> {
     own.tests.iter().filter(|t| t.name.starts_with("SmEdge::Test #7 ")).flat_map(|t| t.edges.iter().copied()).collect()
 }
 
-/// [`heal_tolerance_defects`] of `record`, which is `body`'s with some tolerances raised.
-fn heal_widened(body: &Body, record: solidcore_record::brep::Brep) -> Result<Option<(Body, ToleranceHeal)>> {
-    let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
-    heal_tolerance_defects(&wide)
-}
-
 /// What [`heal_short_edges`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ShortEdgeHeal {
@@ -388,7 +382,11 @@ pub(crate) fn heal_short_edges(body: &Body, own: &CheckFailure) -> Result<Option
     let (ops, order) = &*form;
     let widened = stoppable(|| solidcore_ops::short_edges::widened(body.record(), ops, order, &too_short(own), MOST_AT_A_NARROW_SIDE))?;
     let Some((record, edges)) = widened else { return Ok(None) };
-    let Some((healed, heal)) = heal_widened(body, record)? else { return Ok(None) };
+    let wide = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // Those edges squeezed and no face collapsed: as for a narrow side, a heal that does more is refused
+    // below, so it stops there.
+    let most = solidcore_ops::heal::Most { squeezed: edges.len(), collapsed: 0 };
+    let Some((healed, heal)) = tolerance_heal_of(&wide, None, None, Some(most), &mut None)? else { return Ok(None) };
     let only = heal.squeezed_edges == edges.len() && heal.folded_hairpins == 0 && heal.cut_pieces == 0;
     if healed.face_count() != body.face_count() || !only {
         log::debug!(target: "repair", "short edges not made a point: {}, edges {edges:?}", heal.summary());
