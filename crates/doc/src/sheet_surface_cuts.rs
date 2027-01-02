@@ -4139,6 +4139,11 @@ fn join_cuts(cuts: &mut Vec<Cut>, known: usize, with: &[&Region2], dev: &Develop
 /// on past the relief and the outline lost the relief with it: they are narrower than the relief,
 /// which the layout would trim. Where the outline still has the relief's material, keeping what runs
 /// on there would fill the relief, so it is trimmed.
+///
+/// A cut that ends on the bend's line takes the relief from the outline and leaves the panel's edge
+/// along that line, past the relief: the layout reads the panel as running on there and the slivers
+/// stand, with no mark. A later cut that takes the edge leaves them with nothing beyond, and they are
+/// kept then (#46825).
 pub(crate) fn keep_overhangs(
     sk: &SurfaceSheet,
     out: &mut SurfaceSheet,
@@ -4148,15 +4153,20 @@ pub(crate) fn keep_overhangs(
     if !bends || out.sheet.panels.iter().map(|p| &p.region.outer).eq(sk.sheet.panels.iter().map(|p| &p.region.outer)) {
         return Ok(());
     }
-    let left = out.develop()?;
+    let mut left = out.develop()?;
     if left.overhangs.is_empty() && left.narrow.is_empty() {
         return Ok(());
     }
     let before = sk.develop()?;
+    let (overhangs, narrow) = (std::mem::take(&mut left.overhangs), std::mem::take(&mut left.narrow));
     let mut marks: Vec<((usize, usize, usize), bool)> =
-        left.overhangs.into_iter().filter(|end| !before.overhangs.contains(end)).map(|end| (end, true)).collect();
-    // An end with no slot before the cut stays as it was: trimmed, or its slivers kept already.
-    marks.extend(left.narrow.into_iter().filter_map(|end| Some((end, lost_slot(sk, &before, out, end, tol)?))));
+        overhangs.into_iter().filter(|end| !before.overhangs.contains(end)).map(|end| (end, true)).collect();
+    // An end with no slot before the cut stays as it was: trimmed, its slivers kept already, or
+    // standing without a mark.
+    marks.extend(narrow.into_iter().filter_map(|end| match lost_slot(sk, &before, out, end, tol) {
+        Some(keep) => Some((end, keep)),
+        None => stood(&before, &left, out, end, tol).then_some((end, true)),
+    }));
     for ((joint, side, end), keep) in marks {
         let Some(JointKind::Bend(bend)) = out.sheet.joints.get_mut(joint).map(|j| &mut j.kind) else { continue };
         if let Some(keeps) = bend.keeps_overhang.get_mut(side).and_then(|ends| ends.get_mut(end)) {
@@ -4193,6 +4203,37 @@ fn lost_slot(sk: &SurfaceSheet, dev: &Development, out: &SurfaceSheet, (joint, s
         })
     };
     Some(trims.iter().all(gone))
+}
+
+/// Whether `left`, the layout of `out`, trims material past that `end` of the bend `joint`, from the
+/// panel on its `side`, that `before`, the layout before the cut, left standing: none of its bands
+/// or slots took it. All in the flat of `left`, by the planar booleans.
+fn stood(before: &Development, left: &Development, out: &SurfaceSheet, (joint, side, end): (usize, usize, usize), tol: f64) -> bool {
+    let Some(j) = out.sheet.joints.get(joint) else { return false };
+    let JointKind::Bend(bend) = &j.kind else { return false };
+    let p = if side == 0 { j.a.panel } else { j.b.panel };
+    let place = |dev: &Development, panel: usize| dev.placements.get(panel).copied().flatten();
+    let (Some(panel), Some(from)) = (out.sheet.panels.get(p), place(left, j.a.panel)) else { return false };
+    let (Some(at), Some(was_at)) = (place(left, p), place(before, p)) else { return false };
+    let (start, stop) = (from.point(j.a.origin + j.a.dir * bend.ends.near.0), from.point(j.a.origin + j.a.dir * bend.ends.near.1));
+    let now = [at.region(&panel.region)];
+    // The panel's chart lies in the flat before the cut as it did then.
+    let carried = was_at.inverse().then(&at);
+    let taken: Vec<Region2> = before.trims.iter().filter(|trim| trim.panel == p).map(|trim| carried.region(&trim.region)).collect();
+    // A band the booleans can't read is taken as trimmed before too, so the end stays as it was.
+    left.trims.iter().filter(|trim| trim.slot.is_none() && trim.joint == joint && trim.panel == p).any(|band| {
+        planar_regions_boolean(&now, std::slice::from_ref(&band.region), BoolOp::Intersect, tol)
+            .map_err(|e| e.to_string())
+            .and_then(|trimmed| past_cut(&trimmed, &taken, tol))
+            .is_ok_and(|rest| {
+                // Each piece by its own width: a sliver the booleans leave along a shared edge is
+                // none, beside a piece that is.
+                rest.iter().filter(|r| area(std::slice::from_ref(*r)) > perimeter(std::slice::from_ref(*r)) * tol * 10.0).any(|r| {
+                    let inner = r.interior_point();
+                    usize::from(inner.dist(start) > inner.dist(stop)) == end
+                })
+            })
+    })
 }
 
 /// What a feature gave back to a panel (see [`given_back`]): the panel's region grown by it, where
