@@ -1,0 +1,1 @@
+blend: a Fillet or Chamfer over both mouths of a slot across the edge leaves the part of the slot behind it open (#45982)

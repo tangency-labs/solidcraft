@@ -387,7 +387,7 @@ fn inner_loops(b: &Brep, face: FaceId) -> Result<Vec<Vec<EdgeId>>> {
 /// The faces of the hole reached from its `wall` without crossing `supports`, where it opens on two or
 /// more of them and nowhere else, each mouth an inner loop with convex edges alone. `None` otherwise,
 /// and for more than [`MOST_ISLAND_FACES`].
-fn passage(
+pub(crate) fn passage(
     k: &Kernel,
     b: &mut Brep,
     wall: FaceId,

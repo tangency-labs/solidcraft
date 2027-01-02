@@ -1,0 +1,1 @@
+offset: an Offset Face that puts a Fillet or Chamfer back over both mouths of a slot leaves the part of the slot behind it open (#45982)

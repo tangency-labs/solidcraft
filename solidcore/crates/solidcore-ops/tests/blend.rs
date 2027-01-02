@@ -45020,6 +45020,306 @@ fn rounds_that_would_fill_a_hole_through_a_rib_between_them_are_refused() {
     assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
+/// The section of [`slotted_wedge`]: the sharp edge at the origin, between the face `x = 0` and the
+/// one that leaves it along `(run, rise)`.
+struct Wedge {
+    run: f64,
+    rise: f64,
+    top: f64,
+    long: f64,
+}
+
+/// A hole in a [`Wedge`], from `x` below 0 to `end`, `floor` to `ceiling` high and `wide` along the
+/// edge; with a recess in its ceiling, from `recess[0]` to `recess[1]` along x and up to `recess[2]`.
+struct Slot {
+    floor: f64,
+    ceiling: f64,
+    end: f64,
+    wide: f64,
+    recess: Option<[f64; 3]>,
+}
+
+fn wedge(w: &Wedge) -> Body {
+    let corners = [[0.0, 0.0], [w.run, w.rise], [w.run, w.top], [0.0, w.top]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [a[0], a[1], w.long],
+                end: [b[0], b[1], w.long],
+            }
+        })
+        .collect();
+    let down = [0.0, 0.0, -1.0];
+    extrude(&sides, down, w.long, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
+fn slotted_wedge(w: &Wedge, slot: &Slot) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::Subtract;
+    let part = wedge(w);
+    let from = 0.5 * (w.long - slot.wide);
+    let high = slot.ceiling - slot.floor;
+    let tool = make_box([-1.0, slot.floor, from], [slot.end + 1.0, high, slot.wide]).unwrap();
+    let cut = boolean(part, tool, Subtract).unwrap().unwrap();
+    let Some([a, b, up]) = slot.recess else {
+        return cut;
+    };
+    let size = [b - a, up - slot.floor - 0.1, slot.wide];
+    let more = make_box([a, slot.floor + 0.1, from], size).unwrap();
+    boolean(cut, more, Subtract).unwrap().unwrap()
+}
+
+/// By hand, [`wedge`] with the edge at the origin blended: how high its underside lies at `x`, and
+/// its volume: the section less what a round of radius `size` (a chamfer of `size` along both
+/// faces) takes off the edge, times the length.
+fn under_a_blend(w: &Wedge, kind: Blend, size: f64) -> (impl Fn(f64) -> f64, f64) {
+    let (run, rise) = (w.run, w.rise);
+    let along = (w.run * w.run + w.rise * w.rise).sqrt();
+    let (ux, uy) = (w.run / along, w.rise / along);
+    // the angle at the edge has cosine `uy`; the rails lie `rail` from the edge
+    let half = ((1.0 - uy) / (1.0 + uy)).sqrt();
+    let (rail, off) = if kind == Blend::Chamfer {
+        (size, 0.5 * size * size * ux)
+    } else {
+        let opening = 2.0 * det::atan(half);
+        let sector = 0.5 * size * size * (PI - opening);
+        (size / half, size * size / half - sector)
+    };
+    let under = move |x: f64| {
+        if x >= rail * ux {
+            rise / run * x
+        } else if kind == Blend::Chamfer {
+            rail + (rail * uy - rail) * x / (rail * ux)
+        } else {
+            rail - (size * size - (x - size) * (x - size)).max(0.0).sqrt()
+        }
+    };
+    let section = run * (w.top - 0.5 * rise);
+    (under, (section - off) * w.long)
+}
+
+/// By hand, the volume of [`slotted_wedge`] blended: [`under_a_blend`]'s, less the part of the slot
+/// above the blend, summed over strips across it.
+fn blended_by_hand(w: &Wedge, slot: &Slot, kind: Blend, size: f64) -> f64 {
+    let (under, whole) = under_a_blend(w, kind, size);
+    let strips = 400_000;
+    let step = slot.end / f64::from(strips);
+    let void: f64 = (0..strips)
+        .map(|i| {
+            let x = (f64::from(i) + 0.5) * step;
+            let ceiling = match slot.recess {
+                Some([a, b, up]) if x > a && x < b => up,
+                _ => slot.ceiling,
+            };
+            (ceiling - under(x).max(slot.floor)).max(0.0) * step
+        })
+        .sum();
+    whole - void * slot.wide
+}
+
+/// solidcraft#45982: a slot across a sharp edge opens in both faces beside it. A blend wide enough to
+/// cover both mouths still leaves the slot's far end behind it, which opens in the blend. It was
+/// filled, with no message: the opening is bounded by the slot's ceiling, which only the upper mouth
+/// touches, and by its end, which only the lower one does. The last slot has
+/// a recess in its ceiling too: a blend that stays below it builds, a larger one is refused.
+/// Every volume is worked out without the kernel; the smallest size of each leaves a mouth open.
+#[test]
+fn a_slot_behind_a_blend_over_both_its_mouths_stays_open() {
+    all_fixes();
+    let (first, second) = (
+        Wedge {
+            run: 37.0,
+            rise: 11.0,
+            top: 47.0,
+            long: 23.0,
+        },
+        Wedge {
+            run: 42.0,
+            rise: 15.0,
+            top: 40.0,
+            long: 28.0,
+        },
+    );
+    let slot = |floor, ceiling, end, wide, recess| Slot {
+        floor,
+        ceiling,
+        end,
+        wide,
+        recess,
+    };
+    let (round, chamfer) = (Blend::Round, Blend::Chamfer);
+    let cases = [
+        (
+            &first,
+            slot(1.3, 3.2, 8.2, 8.9, None),
+            round,
+            vec![5.3, 6.7, 7.9],
+        ),
+        (
+            &first,
+            slot(1.3, 3.2, 8.2, 8.9, None),
+            chamfer,
+            vec![7.9, 8.7, 9.1],
+        ),
+        (
+            &second,
+            slot(1.7, 3.9, 9.5, 11.0, None),
+            round,
+            vec![6.0, 7.5, 8.3],
+        ),
+        (
+            &second,
+            slot(1.7, 4.6, 9.5, 11.0, None),
+            chamfer,
+            vec![9.0, 10.3],
+        ),
+        (
+            &first,
+            slot(1.3, 3.2, 8.2, 8.9, Some([4.0, 7.0, 5.0])),
+            round,
+            vec![6.7, 7.1],
+        ),
+    ];
+    for (wedge, slot, kind, sizes) in cases {
+        for size in sizes {
+            let b = slotted_wedge(wedge, &slot);
+            let edge = edge_at(&b, [0.0, 0.0, 1.0]);
+            blend(&b, kind, &[edge], &[size], &[], Corners::Filled).unwrap();
+            let (made, hand) = (
+                b.volume(1e-10).unwrap(),
+                blended_by_hand(wedge, &slot, kind, size),
+            );
+            let recess = slot.recess;
+            assert!(
+                (made - hand).abs() < 1e-3,
+                "{kind:?} {size}, recess {recess:?}: {made} against {hand} by hand"
+            );
+        }
+    }
+    let b = slotted_wedge(&first, &slot(1.3, 3.2, 8.2, 8.9, Some([4.0, 7.0, 5.0])));
+    let edge = edge_at(&b, [0.0, 0.0, 1.0]);
+    let refused = blend(&b, round, &[edge], &[7.9], &[], Corners::Filled).unwrap_err();
+    let wider = "a blend that reaches into the recess";
+    assert!(
+        matches!(refused, Error::TooLarge { .. }),
+        "{wider}: {refused:?}"
+    );
+}
+
+/// solidcraft#45982, for more kinds of slot. A slot is bounded by its floor, its ceiling, its far end
+/// and a side at each end along the edge; the upper mouth touches the ceiling and the sides, the
+/// lower one the floor, the far end and the sides. Two slots of unlike size side by side, each open
+/// behind the blend for itself; slots whose far end is round, on that round; and a blind slot, its
+/// one mouth in the upright face, as before. Cut before the blend or after it, by hand both times.
+#[test]
+fn slots_of_other_shapes_stay_open_behind_a_blend() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::Subtract;
+    // floor, ceiling, far end, from and to along the edge, whether the far end is a half circle
+    type Cut = (f64, f64, f64, [f64; 2], bool);
+    all_fixes();
+    let w = Wedge {
+        run: 37.0,
+        rise: 11.0,
+        top: 47.0,
+        long: 40.0,
+    };
+    let tool = |&(floor, ceiling, end, [from, to], round): &Cut| {
+        let r = 0.5 * (to - from);
+        let straight = if round { end - r } else { end };
+        let at = |x: f64, z: f64| [x, floor, z];
+        let far = if round {
+            Curve::Arc {
+                center: at(straight, from + r),
+                axis: [0.0, 1.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: r,
+                start: 0.0,
+                end: PI,
+            }
+        } else {
+            Curve::Line {
+                start: at(straight, to),
+                end: at(straight, from),
+            }
+        };
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let sides = [
+            line(at(-1.0, from), at(-1.0, to)),
+            line(at(-1.0, to), at(straight, to)),
+            far,
+            line(at(straight, from), at(-1.0, from)),
+        ];
+        let up = [0.0, 1.0, 0.0];
+        extrude(
+            &sides,
+            up,
+            ceiling - floor,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let void = |&(floor, ceiling, end, [from, to], round): &Cut, under: &dyn Fn(f64) -> f64| {
+        let r = 0.5 * (to - from);
+        let strips = 400_000;
+        let step = end / f64::from(strips);
+        let strip = |i: i32| {
+            let x = (f64::from(i) + 0.5) * step;
+            let past = x - (end - r);
+            let wide = if round && past > 0.0 {
+                2.0 * (r * r - past * past).max(0.0).sqrt()
+            } else {
+                to - from
+            };
+            (ceiling - under(x).max(floor)).max(0.0) * wide * step
+        };
+        (0..strips).map(strip).sum::<f64>()
+    };
+    let parts: [&[Cut]; 3] = [
+        &[
+            (1.3, 3.2, 8.2, [5.0, 14.0], false),
+            (1.3, 3.6, 7.4, [17.0, 27.0], false),
+        ],
+        &[
+            (1.3, 3.2, 8.0, [4.0, 10.0], true),
+            (1.3, 3.2, 8.2, [16.0, 24.0], true),
+        ],
+        &[(4.5, 6.5, 12.0, [15.0, 24.0], false)],
+    ];
+    let sizes = [
+        (Blend::Round, [5.3, 6.7, 7.9]),
+        (Blend::Chamfer, [7.9, 8.7, 9.1]),
+    ];
+    for cuts in parts {
+        for (kind, size) in sizes.iter().flat_map(|(k, s)| s.map(|s| (*k, s))) {
+            let (under, whole) = under_a_blend(&w, kind, size);
+            let hand = whole - cuts.iter().map(|c| void(c, &under)).sum::<f64>();
+            let cut = |b: Body| {
+                let one = |b, c| boolean(b, tool(c), Subtract).unwrap().unwrap();
+                cuts.iter().fold(b, one)
+            };
+            let blended = |b: Body| {
+                let edge = edge_at(&b, [0.0, 0.0, 1.0]);
+                blend(&b, kind, &[edge], &[size], &[], Corners::Filled).unwrap();
+                b
+            };
+            for (order, b) in [
+                ("slots first", blended(cut(wedge(&w)))),
+                ("slots last", cut(blended(wedge(&w)))),
+            ] {
+                let made = b.volume(1e-10).unwrap();
+                assert!(
+                    (made - hand).abs() < 2e-3,
+                    "{kind:?} {size}, {order}, {cuts:?}: {made} against {hand} by hand"
+                );
+            }
+        }
+    }
+}
+
 /// The part of #37977 before its tube: a floor 45 x 40 x 5 under z 0 with a wall 20 high
 /// and 5 thick along x 0, its foot the edge x = z = 0.
 fn floor_and_wall() -> Body {
