@@ -505,6 +505,54 @@ impl Analytic {
     }
 }
 
+/// The plane a face surface lies in: a plane's own, or that of a B-spline, polynomial or rational,
+/// whose whole control net lies in one to the rounding of its stored points
+/// (`solidcore::surface::implicit::plane_of_net`). The surface then lies in it too, by the convex
+/// hull of its net, so a file that writes its flat faces as splines is read as one that writes
+/// planes. `None` for any other surface, for a net bowed or twisted by more than that rounding
+/// (however large the face's tolerance), and for one with a weight that is not positive, whose
+/// surface can leave its net's hull.
+#[must_use]
+pub fn support_plane(surface: &Surface) -> Option<Analytic> {
+    use crate::surface_cvs::{kernel_surface, RecordNet};
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::surface::implicit::{plane_of_net, Implicit};
+    let (u, v, net) = match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+            let surface = solidcore_convert::surface(surface).ok()?;
+            return match solidcore::geom::datum::surface::analytic_of(&surface).ok()? {
+                solidcore::geom::datum::Analytic::Plane { point, normal } => {
+                    Some(Analytic::Plane {
+                        point: triple(point),
+                        normal: triple(normal),
+                    })
+                }
+                _ => None,
+            };
+        }
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => (u_knots, v_knots, RecordNet::Plain(points)),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => (u_knots, v_knots, RecordNet::Rational(homogeneous)),
+        _ => return None,
+    };
+    net.hull_box()?;
+    let form = kernel_surface(u, v, net).ok()?;
+    match plane_of_net(&BSplineSurface::from_gw_nurb(&form)).ok()?? {
+        Implicit::Plane { origin, normal } => Some(Analytic::Plane {
+            point: triple(origin),
+            normal: triple(normal),
+        }),
+        _ => None,
+    }
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside the box from `min` to `max`
 /// (`solidcore::query::same_surface::same_surface`): cones (a cylinder is one of half-angle
 /// 0), spheres and tori by the definitions the boolean compares them by, planes when every point

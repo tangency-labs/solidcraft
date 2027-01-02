@@ -1,0 +1,1 @@
+offset: a narrow flat spline face (one 40 mm by 0.001 mm) is taken for the plane it lies in, as a wider one is (#44226)
