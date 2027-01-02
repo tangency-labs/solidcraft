@@ -64,7 +64,8 @@ pub struct BoundaryParams {
     #[serde(default)]
     pub v: Option<VCurves>,
     /// A network's: `new` (the default) or `join`, which sews the surface into the body of its
-    /// first edge curve, a solid when it closes the gap.
+    /// first edge curve, a solid when it closes the gap. A ring of curves closed both ways has no
+    /// open edge and can't be joined.
     #[serde(default)]
     pub operation: Option<OperationParam>,
     #[serde(flatten, deserialize_with = "feature_common")]

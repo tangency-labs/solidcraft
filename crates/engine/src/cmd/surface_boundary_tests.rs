@@ -483,9 +483,13 @@ fn a_boundary_surface_and_a_loft_surface_on_one_curve_stitch() {
 /// it is refused. Area and volume are those of the closed form solidcore's
 /// `closed_curves_both_ways_build_the_ring_through_them` derives, by quadrature: 3947.429 mm² and
 /// 9867.539 mm³ (the torus has 3947.842 and 9869.604). The fit is within 1e-4 mm, so within that
-/// times 4π² · 20 = 789.6 mm of the area and times the area of the volume: 0.08 and 0.4. A wall
-/// of 1 on one side differs from the area by the integral of the mean curvature, half of that
-/// 789.6 mm (a ring's integral of the Gaussian curvature is 0). Saved and opened, it is the same.
+/// times 4π² · 20 = 789.6 mm of the area and times the area of the volume: 0.08 and 0.4. The face
+/// points out, so a wall of 1 grows outward: its volume is the area plus the integral of the mean
+/// curvature, half of that 789.6 mm for the torus (a ring's integral of the Gaussian curvature is
+/// 0), 4342.213 mm³ for the closed form by quadrature; inward it would be 3552.6. Of a torus's such
+/// wall the part with x < 3 is 2379.54 of 4342.626, by the integral of `2π - 2 acos(3/ρ)` over the
+/// wall's section, so of this one 2379.3 once a box takes the rest. STEP export writes the cut wall
+/// and the stitched ring as two solids. Saved and opened, the ring is the same.
 #[test]
 fn closed_curves_both_ways_make_a_ring_that_stitches_and_thickens() {
     let mut s = Session::default();
@@ -544,10 +548,19 @@ fn closed_curves_both_ways_make_a_ring_that_stitches_and_thickens() {
     };
     run(&mut s, "surface.thicken", json!({"bodies": ["Ring"], "thickness": 1, "body_name": "Wall"}));
     let wall = volume(&mut s, "Wall");
-    assert!(((wall - 3947.429).abs() - 394.784).abs() < 0.5, "{wall}");
+    assert!((wall - 4342.213).abs() < 0.5, "{wall}");
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "corner": [3, -30, -10], "body_name": "Box"}));
+    run(&mut s, "solid.combine", json!({"target": "Wall", "tools": ["Box"], "operation": "cut"}));
+    let cut = volume(&mut s, "Wall");
+    assert!((cut - 2379.3).abs() < 0.5, "{cut}");
     run(&mut s, "surface.stitch", json!({"bodies": ["Ring"]}));
     let solid = volume(&mut s, "Ring");
     assert!((solid - 9867.539).abs() < 0.4, "{solid}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ring.step");
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+    let step = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), 2);
     let mut again = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
     again.refresh();
     assert!(again.model.results.iter().all(|f| f.error.is_none()), "{:?}", again.model.results);
