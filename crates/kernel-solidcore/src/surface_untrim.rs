@@ -116,16 +116,38 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
 
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
 pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
+    #[cfg(test)]
+    ASKED_ALONE.with(|n| n.set(n.get() + 1));
     let (sb, ob) = smlib_body_ordered(body)?;
-    let smlib_face = match &ob {
-        Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
-        _ => face,
-    };
+    let smlib_face = smlib_face(ob.as_ref(), face);
     let p = sb
         .face_point(smlib_face)
         .map_err(|e| failed("face_point", e))?
         .ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: how many faces [`face_point`] was asked for on this thread.
+    pub(crate) static ASKED_ALONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`face_point`] for each of `faces`, in their order, all read from one copy of the body. `None`
+/// for a face SMLib finds no point in; an error for a face the body does not have.
+pub(crate) fn face_points_of(body: &Body, faces: &[usize]) -> Result<Vec<Option<Vec3>>> {
+    let (sb, ob) = smlib_body_ordered(body)?;
+    let at: Vec<usize> = faces.iter().map(|&f| smlib_face(ob.as_ref(), f)).collect();
+    let points = sb.face_points_of(&at).map_err(|e| failed("face_points_of", e))?;
+    Ok(points.into_iter().map(|p| p.map(Vec3::from)).collect())
+}
+
+/// SMLib's index of a body's `face` in the copy numbered by `order`.
+fn smlib_face(order: Option<&solidcraft_smlib::history::Order>, face: usize) -> usize {
+    match order {
+        Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
+        _ => face,
+    }
 }
 
 /// A point inside each face of `body`, in face order ([`face_point`] for every face, with SMLib's
@@ -178,6 +200,37 @@ mod tests {
 
     fn face_at(b: &Body, p: Vec3) -> usize {
         crate::surfaces::nearest_face(b, p).unwrap()
+    }
+
+    /// The points of several faces asked for together are, bit for bit and in the order asked,
+    /// those of each face alone. A face the body does not have is an error either way.
+    #[test]
+    fn points_of_faces_asked_for_together_are_those_asked_for_alone() {
+        let plate = plate();
+        let slab = crate::box_solid(Vec3::new(5.0, -5.0, 1.0), Vec3::new(15.0, 30.0, 3.0)).unwrap();
+        let joined = crate::boolean(&plate, &slab, crate::BoolOp::Union).unwrap().unwrap();
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        for body in [&plate, &joined] {
+            let n = body.face_count();
+            let faces: Vec<usize> = (0..n).rev().chain([0, n - 1, 0]).collect();
+            let together: Vec<_> = face_points_of(body, &faces).unwrap().into_iter().map(|p| p.map(bits)).collect();
+            let alone: Vec<_> = faces.iter().map(|&f| face_point(body, f).ok().map(bits)).collect();
+            assert!(alone.iter().all(Option::is_some));
+            assert_eq!(together, alone);
+            assert!(face_points_of(body, &[0, n]).is_err() && face_point(body, n).is_err());
+            assert!(face_points_of(body, &[]).unwrap().is_empty());
+        }
+    }
+
+    /// Where SMLib numbers the faces in its own order, a face is asked for by its place there.
+    #[test]
+    fn a_face_is_asked_for_by_its_number_in_smlib() {
+        use solidcraft_smlib::history::Order;
+        let order = |faces: &[usize]| Order { faces: faces.to_vec(), ..Default::default() };
+        let asked = |order: Option<&Order>| [0, 1, 2].map(|face| smlib_face(order, face));
+        assert_eq!(asked(Some(&order(&[2, 0, 1]))), [1, 2, 0]);
+        assert_eq!(asked(Some(&order(&[]))), [0, 1, 2]);
+        assert_eq!(asked(None), [0, 1, 2]);
     }
 
     /// The plate's top with every hole taken away is the whole 40 × 20 rectangle, one face with
