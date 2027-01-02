@@ -850,7 +850,7 @@ const DELETE_MODES: [&str; 3] = ["Bodies", "Faces", "ui.delete_rounds"];
 /// one command: each keeps its picks and values while the other shows. An edit of either feature
 /// keeps its command, so an edited Delete Face offers those two.
 fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
-    let now = match d.kind {
+    let now: usize = match d.kind {
         Kind::Remove => 0,
         Kind::DeleteFaces { .. } => 1,
         Kind::DeleteRounds { .. } => 2,
