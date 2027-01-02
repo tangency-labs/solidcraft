@@ -42,8 +42,17 @@
 //!   residual at the corner, not rounding.
 //! * `topology.vertex` `patch_sub_v1_gaps_g{0,1}` `state[16]` (2 elements): 2.8e-17 to
 //!   5.6e-17, on a net whose coordinates reach 2 (one ulp 4.4e-16).
-//! * `heal.heal_data_p2` `gen0161` `out[93]` (1 element): 4.5e-19 to 9.1e-19, a move of
-//!   4.6e-19 on a net whose `x` reaches 0.005 (one ulp 8.7e-19).
+//! * `heal.heal_data_p2` `gen0181` `out[128]` (1 element): 4.9e-19 to 6.5e-19, a move of
+//!   1.6e-19 on a net whose `y` reaches 0.005 (one ulp 8.7e-19).
+//!
+//! #18923 (retiring `keep_exact_pcurves`) moved ten of these elements again: a face on a
+//! spline net keeps its natural sides as degree-one spline trims, so the gap at a corner is
+//! measured from the kept trim's end. The eight `topology.vertex` `patch_sub_v0_gaps_*`
+//! `state[3|16]` gaps are 2.2e-16 now (2.8e-17 after #17896, 2.3e-16 before it; one ulp of
+//! the net's largest coordinate, 2, is 4.4e-16), still closer; `gen0161` `out[93]` is
+//! 4.48e-19 (9.1e-19 after #17896, 4.50e-19 before it), now closer, so its row is closer;
+//! `gen0181` `out[128]` is the farther element above (3.1e-19 after #17896), so its row is
+//! mixed. The `main` column stays the value before #17896.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -1211,7 +1220,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1227,7 +1236,7 @@ fn vertex_gaps() {
                     "state",
                     16,
                     2.2247786310271853e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1242,7 +1251,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1258,7 +1267,7 @@ fn vertex_gaps() {
                     "state",
                     16,
                     2.2247786310271853e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1273,7 +1282,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1288,7 +1297,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1303,7 +1312,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1318,7 +1327,7 @@ fn vertex_gaps() {
                     "state",
                     3,
                     2.2887833992611187e-16,
-                    2.7755575615628914e-17,
+                    2.220446049250313e-16,
                     Ref::X(d(0.0)),
                     Class::Closer,
                 ),
@@ -1933,7 +1942,7 @@ fn heal_p2_gaps() {
         },
         Row {
             case: "gen0161",
-            want: RowClass::Mixed,
+            want: RowClass::Closer,
             els: vec![
                 el(
                     "out",
@@ -1947,9 +1956,9 @@ fn heal_p2_gaps() {
                     "out",
                     93,
                     4.503029819097855e-19,
-                    9.075134872523191e-19,
+                    4.478489964363577e-19,
                     Ref::X(d(0.0)),
-                    Class::Farther,
+                    Class::Closer,
                 ),
                 el(
                     "out",
@@ -2041,7 +2050,7 @@ fn heal_p2_gaps() {
         },
         Row {
             case: "gen0181",
-            want: RowClass::Closer,
+            want: RowClass::Mixed,
             els: vec![
                 el(
                     "out",
@@ -2063,9 +2072,9 @@ fn heal_p2_gaps() {
                     "out",
                     128,
                     4.87890977618477e-19,
-                    3.114133650677805e-19,
+                    6.52776150125814e-19,
                     Ref::X(d(0.0)),
-                    Class::Closer,
+                    Class::Farther,
                 ),
                 el(
                     "out",

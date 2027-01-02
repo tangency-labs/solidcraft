@@ -1593,6 +1593,69 @@ fn cold_open_update_links_detects_direct_transitive_and_parameter_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A bar `span` long, 15 wide and `height` high, saved at `path`.
+fn save_bar(path: &Path, height: f64) {
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "span", "expression": "24 mm"}));
+    run(&mut part, "solid.box", json!({"length": "span", "width": 15, "height": height, "body_name": "Bar"}));
+    run(&mut part, "file.save", json!({"path": path}));
+}
+
+/// New values for a linked part whose file changed since the link read it: they used to build
+/// whatever the file held by then, also another design saved under that name, and say nothing.
+/// They are refused and change nothing, until Update Links has read the file. A file saved again
+/// with the same design in it has not changed, for a link with either kind of digest.
+#[test]
+fn link_parameters_are_refused_while_the_linked_file_has_other_changes() {
+    let dir = scratch("parameters-changed-file");
+    let path = dir.join("bar.sc");
+    let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-6 * want, "{got}, expected {want}");
+    save_bar(&path, 6.0);
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": &path, "name": "Rail"}))["component"].as_u64().unwrap();
+    let span = |mm: f64| json!({"component": comp, "parameters": {"span": format!("{mm} mm")}});
+    run(&mut s, "component.set_link_parameters", span(30.0));
+    close(total_volume(&mut s), 30.0 * 15.0 * 6.0);
+
+    let save_again = |path: &Path| {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": path}));
+        run(&mut part, "file.save", json!({"path": path}));
+    };
+    save_again(&path);
+    run(&mut s, "component.set_link_parameters", span(32.0));
+    close(total_volume(&mut s), 32.0 * 15.0 * 6.0);
+    // A link of an older version keeps the digest of the whole file.
+    let whole = super::DesignLink::file_digest(&std::fs::read(&path).unwrap());
+    s.doc_mut().links.get_mut(&comp).unwrap().file_sha256 = Some(whole);
+    run(&mut s, "component.set_link_parameters", span(36.0));
+    close(total_volume(&mut s), 36.0 * 15.0 * 6.0);
+
+    let save_pin = |path: &Path| {
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "span", "expression": "12 mm"}));
+        run(&mut part, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "span", "height": 10, "body_name": "Pin"}));
+        run(&mut part, "file.save", json!({"path": path}));
+    };
+    let (edited, other): (&dyn Fn(&Path), &dyn Fn(&Path)) = (&|path| save_bar(path, 9.0), &save_pin);
+    for change in [edited, other] {
+        change(&path);
+        let kept = s.doc.links[&comp].clone();
+        let before = total_volume(&mut s);
+        let said = s.execute("component.set_link_parameters", &span(40.0)).unwrap_err().to_string();
+        assert!(said.contains("Rail") && said.contains("Update Links"), "{said}");
+        assert_eq!(s.doc.links[&comp], kept);
+        close(total_volume(&mut s), before);
+    }
+
+    save_bar(&path, 9.0);
+    run(&mut s, "component.update_links", json!({"component": comp}));
+    close(total_volume(&mut s), 36.0 * 15.0 * 9.0);
+    run(&mut s, "component.set_link_parameters", span(40.0));
+    close(total_volume(&mut s), 40.0 * 15.0 * 9.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Persistent `READS` must re-evaluate when either app/kernel build versions change or a linked
 /// file is re-saved cleanly without model changes (preserving existing re-save semantics).
 #[test]
@@ -2034,5 +2097,49 @@ fn bench_cold_open_update_links_unchanged_assembly() {
     println!("BENCH_COLD_UPDATE_LINKS links={links} ms={ms:.2} evaluated={evaluated}");
     if persistent.is_none() {
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// #41598: the copies a pattern or mirror of two bodies' features made have the materials of their own
+/// bodies in a design that links one whose model keeps only its last state, as in one opened in full.
+#[test]
+fn thinned_cache_final_only_keeps_the_materials_of_copied_features() {
+    let copiers = [
+        ("solid.pattern.rectangular", json!({"features": ["Bar", "Rod"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 50})),
+        ("solid.mirror", json!({"features": ["Bar", "Rod"], "plane": {"origin": [0, 40, 0], "normal": [0, 1, 0]}})),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (k, (command, params)) in copiers.into_iter().enumerate() {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 10, "name": "Bar", "body_name": "Bar body"}));
+        run(
+            &mut source,
+            "solid.box",
+            json!({"corner": [60, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body", "name": "Rod", "body_name": "Rod body"}),
+        );
+        run(&mut source, "material.assign", json!({"bodies": ["Rod body"], "material": "Steel"}));
+        run(&mut source, command, params);
+        let thinned_bytes = thinned_sc_bytes(&source);
+        let (parsed_doc, parsed_saved) = solidcraft_io::read_design_with_model(&thinned_bytes).expect("read thinned .sc");
+        let parsed_saved = parsed_saved.expect("thinned cache must be Current");
+        let validation = solidcraft_kernel::Validation::default();
+        let (fast_part, _) = Session::opened_at_validating_with_repairs_final_only(parsed_doc, Some(&parsed_saved), Some("copies.sc"), validation);
+        assert!(fast_part.model.has_unkept(), "{command}: only the last state is there");
+        assert_eq!(fast_part.model.last_recomputed, 0, "{command}");
+        assert!(fast_part.design_token_is_current(), "{command}");
+        assert_eq!(fast_part.doc.copied_bodies, source.doc.copied_bodies, "{command}");
+        assert!(!fast_part.document_differs(), "{command}");
+
+        let path = dir.path().join(format!("copies{k}.sc"));
+        std::fs::write(&path, &thinned_bytes).unwrap();
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": &path, "name": "Part"}));
+        let bodies = run(&mut host, "inspect.measure", json!({}))["bodies"].clone();
+        let bodies = bodies.as_array().unwrap();
+        assert_eq!(bodies.len(), source.model.state().bodies.len(), "{command}");
+        for b in bodies {
+            let small = b["volume_mm3"].as_f64().unwrap() < 126.0;
+            assert_eq!(b["material"] == json!("Steel"), small, "{command}: {b}");
+        }
     }
 }

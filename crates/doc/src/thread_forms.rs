@@ -749,29 +749,48 @@ impl ScrewThread {
 
     /// The tolerance classes the service gives the thread on one side, in its order: `6H` and `2B`
     /// in a hole, `6g` and `2A` on a shaft. A pipe thread's one tolerance a side (the service names
-    /// it `internal` or `external`) is no class to choose and is left out. Empty where its standard
-    /// gives none.
+    /// it `internal` or `external`) is no class to choose and is left out
+    /// ([`unlettered_class`](Self::unlettered_class)). Empty where its standard gives none.
     pub fn classes_on(&self, internal: bool) -> Vec<String> {
         let side = side_of(internal);
-        let sided = |name: &str| name.eq_ignore_ascii_case("internal") || name.eq_ignore_ascii_case("external");
-        self.classes.iter().filter(|c| c.side == side && !sided(&c.name)).map(|c| c.name.clone()).collect()
+        self.classes.iter().filter(|c| c.side == side && !unlettered(&c.name)).map(|c| c.name.clone()).collect()
+    }
+
+    /// The one tolerance the thread's standard gives a side with no class letter, as the service
+    /// names it (`internal` or `external`), where the service gives it limits of size: a G hole's
+    /// (ISO 228-1 gives an internal G thread one tolerance, and an external one class A or B), an
+    /// Rp hole's (ISO 7-1), an NPSL thread's on either side. It is no class to choose
+    /// ([`classes_on`](Self::classes_on) leaves it out), but a Thread takes it as its class, and a
+    /// modelled one is then made at its middle, as in any class. None for a side with lettered
+    /// classes, and for a taper thread's tolerance (R, Rc, NPT), which is gauged and has no limits
+    /// of size.
+    pub fn unlettered_class(&self, internal: bool) -> Option<String> {
+        let side = side_of(internal);
+        self.classes.iter().filter(|c| c.side == side && unlettered(&c.name)).map(|c| c.name.clone()).find(|name| self.takes_class(name, internal))
     }
 
     /// Whether the thread takes `class` on one side, as written: one of
     /// [`classes_on`](Self::classes_on), or another the service works out limits for
-    /// ([`takes_class`](Self::takes_class)). The refusal names those it lists; for an ISO metric or
-    /// a Unified class of the other side it also says what this side takes, as ISO 965-1 and ASME
-    /// B1.1 write it (e, f, g or h for a shaft and G or H for a hole; A for a shaft, B for a hole).
+    /// ([`takes_class`](Self::takes_class)), such as a side's one tolerance with no class letter
+    /// ([`unlettered_class`](Self::unlettered_class)). The refusal names those it lists, or that
+    /// one tolerance; for an ISO metric or a Unified class of the other side it also says what this
+    /// side takes, as ISO 965-1 and ASME B1.1 write it (e, f, g or h for a shaft and G or H for a
+    /// hole; A for a shaft, B for a hole).
     pub fn check_class(&self, class: &str, internal: bool) -> Result<(), String> {
         let offered = self.classes_on(internal);
         if offered.iter().any(|c| c == class) || self.takes_class(class, internal) {
             return Ok(());
         }
         let place = if internal { "in a hole" } else { "on a shaft" };
-        let why = if offered.is_empty() {
-            format!("`{}` {place} takes no tolerance class", self.designation)
-        } else {
-            format!("`{}` {place} takes class {}, not {}", self.designation, or_list(&offered), shown(class))
+        let why = match (offered.is_empty(), self.unlettered_class(internal)) {
+            (true, Some(one)) => format!(
+                "`{}` {place} takes class {one}, not {}: its standard gives {} one tolerance, with no class letter",
+                self.designation,
+                shown(class),
+                if internal { "a hole" } else { "a shaft" }
+            ),
+            (true, None) => format!("`{}` {place} takes no tolerance class", self.designation),
+            (false, _) => format!("`{}` {place} takes class {}, not {}", self.designation, or_list(&offered), shown(class)),
         };
         Err(why + &self.other_side_hint(class, internal, &offered))
     }
@@ -779,14 +798,16 @@ impl ScrewThread {
     /// [`check_class`](Self::check_class) for a tapped hole, the thread's internal side, its refusal
     /// worded as a tapped hole's: an ISO metric tapped hole's class is one of the ISO 965-1 classes
     /// the service gives the size, a Unified one's one of the ASME B1.1 classes, and a thread the
-    /// service gives no internal class has no tolerance class. Another series' refusal is
-    /// `check_class`'s.
+    /// service gives no internal class has no tolerance class. A hole whose standard gives it one
+    /// tolerance with no class letter ([`unlettered_class`](Self::unlettered_class): a G or Rp
+    /// hole's `internal`), and another series, are refused as `check_class` refuses them.
     pub fn check_tapped_class(&self, class: &str) -> Result<(), String> {
         let offered = self.classes_on(true);
         if offered.iter().any(|c| c == class) || self.takes_class(class, true) {
             return Ok(());
         }
         let why = match (offered.is_empty(), family(self.series)) {
+            (true, _) if self.unlettered_class(true).is_some() => return self.check_class(class, true),
             (true, _) => format!("a {} tapped hole has no tolerance class", self.designation),
             (false, Some(ThreadFamily::IsoMetric)) => {
                 format!("an ISO metric tapped hole's class is {} (ISO 965-1), not {}", or_list(&offered), shown(class))
@@ -1104,6 +1125,13 @@ fn side_of(internal: bool) -> ThreadSide {
     if internal { ThreadSide::Internal } else { ThreadSide::External }
 }
 
+/// Whether a class the thread service names is a side's one tolerance with no class letter, which
+/// the service names after the side (`internal`, `external`): a pipe thread's. A drawing's callout
+/// writes no such class after the size (`drawing::hole_callout`).
+pub(crate) fn unlettered(class: &str) -> bool {
+    class.eq_ignore_ascii_case("internal") || class.eq_ignore_ascii_case("external")
+}
+
 /// The tolerance classes the thread service gives a thread on one side, in its order
 /// ([`ScrewThread::classes_on`]): the internal classes (`2B`, `6H`) for a hole, the external ones
 /// (`2A`, `6g`) for a shaft. `designation` names the size alone, without a class: `1/4-20 UNC` has
@@ -1358,6 +1386,49 @@ mod tests {
         assert_eq!(class_limits_mm("1/4-20 UNC", "2A", true), None);
     }
 
+    /// A side whose standard gives it one tolerance with no class letter takes it as its class, as
+    /// the service names it, and the refusal of any other class there names it. ISO 228-1 gives an
+    /// internal G thread one tolerance and an external one class A or B; ISO 7-1 gives Rp one; the
+    /// federal handbook gives NPSL one on each side. A modelled G 1 hole in it is at its middle (ISO
+    /// 228-1 table 1, G 1: D1 = 30.291 mm and TD1 = 0.640 mm, so (30.291 + 30.931) / 2 = 30.611 mm
+    /// across its crests; D = 33.249 mm with no upper limit, moved with the flanks by TD2 / 2, half
+    /// of 0.180 mm, as its pitch diameter goes to the middle of D2 to D2 + TD2: 33.339 mm at its
+    /// roots), and with no class at its basic size, D1 and D. A taper thread's one tolerance (R, Rc)
+    /// is gauged, with no limits of size: it takes no class.
+    #[test]
+    fn a_sides_one_tolerance_with_no_letter_is_its_class() {
+        let g = read_thread("G 1").unwrap();
+        assert!(g.classes_on(true).is_empty());
+        assert_eq!(g.classes_on(false), ["A", "B"]);
+        assert_eq!(g.unlettered_class(true).as_deref(), Some("internal"));
+        assert_eq!(g.unlettered_class(false), None);
+        assert_eq!(g.check_class("internal", true), Ok(()));
+        assert_eq!(
+            g.check_class("A", true).unwrap_err(),
+            "`G 1` in a hole takes class internal, not A: its standard gives a hole one tolerance, with no class letter"
+        );
+        assert_eq!(g.check_class("internal", false).unwrap_err(), "`G 1` on a shaft takes class A or B, not internal");
+        let crest = g.modelled_crest_diameter(true, Some("internal")).unwrap();
+        assert!((crest - 30.611).abs() < 1e-9, "{crest}");
+        let groove = g.modelled_groove(true, Some("internal")).unwrap();
+        assert!((2.0 * groove.crest_r - 30.611).abs() < 1e-9 && (2.0 * groove.root_r - 33.339).abs() < 1e-9, "{groove:?}");
+        let basic = g.modelled_groove(true, None).unwrap();
+        assert!((2.0 * basic.crest_r - 30.291).abs() < 1e-9 && (2.0 * basic.root_r - 33.249).abs() < 1e-9, "{basic:?}");
+        for (name, internal) in [("Rp 1/2", true), ("1/2-14 NPSL", true), ("1/2-14 NPSL", false)] {
+            let t = read_thread(name).unwrap();
+            let one = if internal { "internal" } else { "external" };
+            assert_eq!(t.unlettered_class(internal).as_deref(), Some(one), "{name}");
+            assert_eq!(t.check_class(one, internal), Ok(()), "{name}");
+            let e = t.check_class("2B", internal).unwrap_err();
+            assert!(e.contains(&format!("takes class {one}, not 2B")), "{name}: {e}");
+        }
+        for (name, internal) in [("Rc 1/2", true), ("R 1/2", false)] {
+            let t = read_thread(name).unwrap();
+            assert_eq!(t.unlettered_class(internal), None, "{name}");
+            assert!(t.check_class(if internal { "internal" } else { "external" }, internal).is_err(), "{name}");
+        }
+    }
+
     /// A tapped hole is drilled to its internal thread's minor diameter, so it accepts the drills
     /// the standards put there, the service's: with no class from the basic minor diameter to the
     /// standard drill, M8 from D1 = 8 - 1.082532 x 1.25 = 6.646835 mm (ISO 724) to its ISO 2306
@@ -1607,8 +1678,9 @@ mod tests {
     /// A tapped hole's tolerance class follows its thread's standard: ISO 965-1's internal classes
     /// (grade 4 to 8, position G or H; a pitch-diameter class then a different minor-diameter one of
     /// the same position) for ISO metric, ASME B1.1's 1B, 2B and 3B for Unified (class 1 from 1/4 in
-    /// only: #10-32 UNF takes 2B or 3B), and none for the pipe threads, whose internal threads have
-    /// no class.
+    /// only: #10-32 UNF takes 2B or 3B). A G or Rp hole takes the one tolerance ISO 228-1 and ISO
+    /// 7-1 give an internal thread, with no class letter, as `internal`, and the refusal of any
+    /// other class names it; a taper pipe thread's hole (Rc, NPT), gauged, takes no class.
     #[test]
     fn a_tapped_holes_class_follows_its_threads_standard() {
         let m8 = tapped_thread("M8").unwrap();
@@ -1631,9 +1703,18 @@ mod tests {
             }
         }
         assert!(tapped_thread("#10-32 UNF").unwrap().check_tapped_class("1B").is_err(), "no class 1 under 1/4 in");
-        for name in ["G 1/4", "Rp 1/4", "Rc 1/4", "1/4-18 NPT"] {
+        for name in ["G 1/4", "Rp 1/4"] {
             let pipe = tapped_thread(name).unwrap();
+            assert_eq!(pipe.check_tapped_class("internal"), Ok(()), "{name}");
             for class in ["6H", "2B", "A"] {
+                let e = pipe.check_tapped_class(class).unwrap_err();
+                let named = format!("`{name}` in a hole takes class internal, not {class}: its standard gives a hole one tolerance");
+                assert!(e.contains(&named), "{name} {class}: {e}");
+            }
+        }
+        for name in ["Rc 1/4", "1/4-18 NPT"] {
+            let pipe = tapped_thread(name).unwrap();
+            for class in ["6H", "2B", "A", "internal"] {
                 let e = pipe.check_tapped_class(class).unwrap_err();
                 assert!(e.contains(&format!("a {} tapped hole has no tolerance class", pipe.designation)), "{name} {class}: {e}");
             }

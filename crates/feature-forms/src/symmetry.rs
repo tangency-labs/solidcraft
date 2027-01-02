@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-const PARTNER_TOLERANCE: f64 = 2e-6;
+pub(super) const PARTNER_TOLERANCE: f64 = 2e-6;
 /// A direction this close to a coordinate axis is saved as that axis, so that the rounding of a
 /// placement or a scale does not creep into the file.
 const AXIS_NORMAL: f64 = 1e-12;
@@ -109,6 +109,15 @@ impl Symmetry {
     pub fn image(&self, vertex: usize) -> Result<usize> {
         self.partners.get(vertex).copied().ok_or_else(|| bad("invalid symmetry partner"))
     }
+    /// `face` one step further: on the partners of its points, and turned over by a mirror. A sheet
+    /// face lying in the mirror plane is fixed point by point and stays as it is.
+    pub fn face_image(&self, face: &[usize]) -> Result<Vec<usize>> {
+        let mut image = face.iter().map(|&v| self.image(v)).collect::<Result<Vec<_>>>()?;
+        if self.circular.is_none() && image != face {
+            image.reverse();
+        }
+        Ok(image)
+    }
     /// `vertex` and its copies, each once, from partner to partner.
     pub fn orbit(&self, vertex: usize) -> Result<Vec<usize>> {
         let mut out = vec![vertex];
@@ -126,7 +135,7 @@ impl Symmetry {
     pub fn rederive(&self, cage: &Cage) -> Result<Self> {
         cage.validate()?;
         let map = self.map()?;
-        let key = |p: Vec3| [p.x, p.y, p.z].map(|coordinate| (coordinate / PARTNER_TOLERANCE).floor() as i64);
+        let key = |p: Vec3| cad_geom::close_points::cell(p.into(), PARTNER_TOLERANCE);
         let mut lookup = BTreeMap::new();
         for (i, &p) in cage.points.iter().enumerate() {
             let bucket: &mut Vec<usize> = lookup.entry(key(p)).or_default();
@@ -144,11 +153,7 @@ impl Symmetry {
             if !q.is_finite() {
                 return Err(bad("invalid reflected control point"));
             }
-            let [x, y, z] = key(q);
-            let neighbors = (-1_i64..=1).flat_map(|dx| {
-                (-1_i64..=1).flat_map(move |dy| (-1_i64..=1).filter_map(move |dz| Some([x.checked_add(dx)?, y.checked_add(dy)?, z.checked_add(dz)?])))
-            });
-            let (i, _) = neighbors
+            let (i, _) = cad_geom::close_points::around(key(q))
                 .filter_map(|cell| lookup.get(&cell))
                 .flatten()
                 .filter_map(|&i| Some((i, cage.points.get(i)?.dist(q))))
@@ -223,16 +228,7 @@ impl Symmetry {
         }
         let faces = cage.faces.iter().cloned().map(canonical_cycle).collect::<Result<BTreeSet<_>>>()?;
         for face in &cage.faces {
-            let mut reflected = face.iter().map(|&v| self.image(v)).collect::<Result<Vec<_>>>()?;
-            if mirror {
-                if reflected == *face {
-                    // A sheet face lying in the mirror plane is fixed pointwise.
-                    continue;
-                }
-                reflected.reverse();
-            }
-            let reflected = canonical_cycle(reflected)?;
-            if !faces.contains(&reflected) {
+            if !faces.contains(&canonical_cycle(self.face_image(face)?)?) {
                 return Err(differ("cage topology"));
             }
         }
@@ -269,9 +265,30 @@ impl Symmetry {
         }
         Ok(())
     }
+    /// Puts the copy Thicken made of a symmetric sheet on its partners' images: the first `sheet`
+    /// points of `cage` are the sheet this symmetry belongs to, the next `sheet` their copies.
+    /// The copy is solved for, so a sheet symmetric only to rounding can come out farther apart
+    /// than the partner tolerance; each pair then goes to their mean, as [`Self::constrain`]
+    /// does. A copy found symmetric as it is keeps its coordinates.
+    pub fn align_copy(&self, cage: &mut Cage, sheet: usize) -> Result<()> {
+        if self.partners.len() != sheet || cage.points.len() != sheet.saturating_mul(2) {
+            return Err(bad("the copy does not match the symmetric sheet"));
+        }
+        if self.rederive(cage).and_then(|found| found.validate_reflection(cage)).is_ok() {
+            return Ok(());
+        }
+        let mut paired = self.clone();
+        paired.partners.extend(self.partners.iter().map(|&p| p + sheet));
+        let mut targets = (sheet..2 * sheet).map(|i| Ok((i, cage.point(i)?))).collect::<Result<BTreeMap<_, _>>>()?;
+        paired.constrain(cage, &mut targets)?;
+        for (i, p) in targets {
+            *cage.points.get_mut(i).ok_or_else(|| bad("invalid copied control"))? = p;
+        }
+        Ok(())
+    }
 }
 
-fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
+pub(super) fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
     let first = face.iter().enumerate().min_by_key(|(_, vertex)| *vertex).map(|(index, _)| index).ok_or_else(|| bad("empty mirror face"))?;
     face.rotate_left(first);
     Ok(face)
@@ -280,6 +297,49 @@ fn canonical_cycle(mut face: Vec<usize>) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_thickened_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        use cad_geom::det::DetMath;
+        // 6 x 4 faces 2 mm wide, mirrored in x = 0, each coordinate off by up to 5e-7 mm: the
+        // solved copy lands up to about 3e-6 from its partner's image, past the 2e-6 tolerance;
+        // aligned, it is found symmetric again.
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..80 {
+            let mut points = Vec::new();
+            for j in 0..5 {
+                for i in 0..7 {
+                    let (x, y) = (2.0 * (i as f64 - 3.0), 2.0 * (j as f64 - 2.0));
+                    let z = if case % 2 == 0 { 0.02 * (x * x + y * y) } else { 0.8 * (1.5 * x).det_cos() * (1.25 * y).det_cos() };
+                    points.push(Vec3::new(x + jitter(), y + jitter(), z + jitter()));
+                }
+            }
+            let faces = (0..4).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+            let sheet = Cage { points, faces, ..Default::default() };
+            let symmetry = Symmetry::new(&sheet, 0).unwrap();
+            let mut thick = sheet.thicken(2.0, true).unwrap();
+            symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
+            let found = symmetry.rederive(&thick).unwrap_or_else(|error| panic!("case {case}: {error}"));
+            found.validate_reflection(&thick).unwrap();
+        }
+    }
+    #[test]
+    fn a_flat_sheet_symmetric_within_the_tolerance_keeps_its_copy_as_thickened() {
+        // Columns at x = -1, 0 and 1.0000005: mirrored within the partner tolerance. The flat
+        // copy is found symmetric as it is, so it stays the sheet moved by the thickness, to the
+        // bit, rather than going to the partners' mean of 1.00000025.
+        let points = [0.0, 1.0].iter().flat_map(|&y| [-1.0, 0.0, 1.000_000_5].map(|x| Vec3::new(x, y, 0.0))).collect();
+        let sheet = Cage { points, faces: vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]], ..Default::default() };
+        let symmetry = Symmetry::new(&sheet, 0).unwrap();
+        let mut thick = sheet.thicken(2.0, true).unwrap();
+        symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
+        for (copy, source) in thick.points[6..].iter().zip(&sheet.points) {
+            assert_eq!(*copy, *source + Vec3::Z * 2.0);
+        }
+    }
     #[test]
     fn partners_are_stable_and_center_vertices_stay_on_plane() {
         let c = super::super::primitives::Parameters::default().build().unwrap();

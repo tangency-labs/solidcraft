@@ -1,1 +1,0 @@
-make: a Ruled Surface strip whose rulings turn along its edge ends where they end, as wide as asked, instead of on a curve pulled straight (#40675)

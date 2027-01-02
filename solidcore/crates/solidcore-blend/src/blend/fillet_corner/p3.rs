@@ -86,7 +86,6 @@
 use std::collections::BTreeMap;
 
 use crate::blend::blend_corner::{BlendCornerEvent, BlendEnd};
-use crate::blend::edge_support::CURVE_TOL;
 use crate::blend::fillet_corner::p1;
 use crate::blend::fillet_corner::p2::find_concave_edgeuses;
 use crate::blend::fillet_corner::topology::{
@@ -111,7 +110,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::{
     edge, vertex as vertex_of, Brep, EdgeId, EdgeuseId, FaceId, VertexId, VertexuseId,
@@ -345,12 +344,6 @@ pub struct FilletCorner {
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
     /// at V, where the concave chain meets the cliff.
     pub roll_over: bool,
-    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End at this corner whose two side
-    /// edges lie on two faces meeting at the vertex along a straight notch edge is built split
-    /// along the notch's line, each part of its cap on its own face
-    /// ([`crate::blend::fillet_corner::topology::nx1_end`]'s `notch_split`). Set from the
-    /// session's [`FilletSession::set_split_ends_at_notches`](crate::blend::fillet_executive::session::FilletSession::set_split_ends_at_notches).
-    pub(crate) split_at_notch: bool,
     /// Not the fork's (tangency-labs/solidcraft#21940): a Join whose side seam on this face ends
     /// inside the band the round takes off (`join::seams_short_of_rails`): the rails never cross
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
@@ -360,6 +353,8 @@ pub struct FilletCorner {
     /// ([`crate::blend::blend_corner::rollover::seam_end`]), set by its topology: the end rib is
     /// two fillet edges, on the end face and on the wall, meeting at the seam, and the cap is
     /// two faces, one on each, split along the seam's line ([`FilletCorner::wide_cap`]).
+    /// Also a round's End whose end face runs on smoothly into the next face before the rail
+    /// ends (`fillet_corner::topology::nx1_end::run_on`).
     pub(crate) seam_cap: Option<SeamCap>,
     /// Not upstream (#17605): the face of the target an Nx1 End ends on, set by its topology
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
@@ -388,12 +383,14 @@ pub struct FilletCorner {
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
-/// the cliff's tangent seam ([`FilletCorner::seam_cap`]).
+/// the cliff's tangent seam ([`FilletCorner::seam_cap`]), or the two end faces of an End on a
+/// ridge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SeamCap {
     /// The fillet vertex S where the rib crosses the seam's line (placed by the topology).
     pub split_vertex: VertexId,
-    /// The corner's rail end that is not the tangent end (on the wall's rim).
+    /// The corner's rail end that is not the tangent end (on the wall's rim); the rail end on
+    /// `wall` where neither is one.
     pub rail_vertex: VertexId,
     /// The end face, the cap piece at the tangent end lies on (its extension).
     pub end_face: FaceId,
@@ -401,6 +398,11 @@ pub(crate) struct SeamCap {
     pub wall: FaceId,
     /// W, where the seam meets the cap's side edge: the caps' other common point.
     pub seam_point: Point3,
+    /// Not upstream (SolidCraft #15509): the fillet vertex W is, where the two faces are the
+    /// end faces of an End on a ridge, which meet at the corner's own vertex
+    /// (`fillet_corner::topology::nx1_end::ridge`); no side edge is cut there. `None` at the
+    /// cliff's seam, where W is inside a side edge.
+    pub seam_vertex: Option<VertexId>,
 }
 
 /// What the corner methods operate on besides the corner itself.
@@ -690,7 +692,8 @@ impl FilletCorner {
         if !self.extended_surface_patch {
             let shape = if self.seam_cap.is_some() {
                 Some(CornerShape::SeamCapEndFaceNotExtended)
-            } else if self.wide_cap() {
+            } else if self.wide_cap() || !self.foot_ribs.is_empty() {
+                // (a turned-back cap that stops where the foot edge starts has three edges)
                 Some(CornerShape::WideCapEndFaceNotExtended)
             } else {
                 None
@@ -762,7 +765,6 @@ impl FilletCorner {
             foot_ends: Vec::new(),
             continued_foot: None,
             roll_over: false,
-            split_at_notch: false,
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
@@ -892,6 +894,8 @@ impl FilletCorner {
     /// (WR-710), [`SolidError::Unsupported`] with the reason [`MIXED_CORNER_RAILS_CROSS`] for a 3x2
     /// mixed-convexity corner whose two filleted edges leave the vertex along one
     /// tangent, so their rails cross before the corner. [`SolidError::Unsupported`] with
+    /// the reason [`MIXED_CORNER_RAILS_CROSS`] too for a vertex whose every edge is filleted,
+    /// a convex and a concave one leaving it so along one face; with
     /// the reason [`MIXED_CORNER_OF_FOUR_EDGES`] for a convex and a concave blend at a
     /// vertex of four edges that are not the blend corner's Mixed one (#10876). Those of
     /// the Mixed classification ([`crate::blend::blend_corner::mixed::classify_mixed`]),
@@ -1170,7 +1174,11 @@ impl FilletCorner {
                     // The fork's (WR-697, 53c47b8): one blend ending at the vertex is the
                     // blend corner's End, its kind chosen here; the three kinds are the
                     // degenerate, open and Nx1 corners' constructions, moved unchanged
-                    if check_nx1_degeneracy(k, b, vertex, eu0)? {
+                    // Not upstream (#16948): so is a round that rides an edge running
+                    // tangentially into its own at the vertex (`FilletSolver::point_ride`)
+                    if crate::blend::ride_to_point::fades_out_at(solver_of(eu0)?, vertex)
+                        || check_nx1_degeneracy(k, b, vertex, eu0)?
+                    {
                         Some(blend_corner(
                             FilletCornerKind::Degenerate,
                             BlendCornerEvent::End,
@@ -1406,24 +1414,15 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                // Not upstream (SolidCraft #23136, #35737): two chamfers'
-                                // corner gets its closing face (`create_planar_surface` of
-                                // the start vertices of its fillet edges) where the faces at
-                                // the vertex other than the chamfered edges' common face are
-                                // planes, or where the edge left sharp is a line: three of
-                                // those vertices lie on it, so the plane through them and the
-                                // rails' crossing holds the whole of it, whatever its two
-                                // faces are. Measured with a cylinder as the common face and
-                                // as one or both of the others: the body checks and the
-                                // volume gained is the integral's within 1e-8
+                                // Not upstream (SolidCraft #23136, #35737, #42911): two
+                                // chamfers' corner gets its closing face, the plane through the
+                                // start vertices of its fillet edges where the edge left sharp
+                                // is a line (it holds that line and the rails' crossing,
+                                // whatever the faces are), else the cone from the rails'
+                                // crossing over the sharp edge's curve
+                                // (`FilletCorner::make_analytic_corner_surface`)
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
-                                c.chamfer = is_chamfer_corner
-                                    && (faces_off_the_common_one_are_planes(
-                                        b,
-                                        vertex,
-                                        edge_of(b, eu0)?,
-                                        edge_of(b, eu1_)?,
-                                    )? || sharp_edge_is_a_line(k, b, solver_eus, &all_eus)?);
+                                c.chamfer = is_chamfer_corner;
                                 Some(c)
                             } else if pinched_across_smooth_edges(
                                 k,
@@ -1629,6 +1628,26 @@ impl FilletCorner {
                     if !is_chamfer_corner {
                         concave_eus = find_concave_edgeuses(k, b, vertex, &all_eus)?;
                     }
+                    // Not upstream (#39005): as for the 3x2 corner above (#2256), where a convex
+                    // and a concave edge of one face leave the vertex along one tangent, the
+                    // face closes to a point there and the rails cross before the corner. A
+                    // post whose foot touches its bar's rim does so twice over: the rim comes
+                    // in, touches the foot and leaves again. The corner patch over the four
+                    // sections, set back from the vertex, stood out past the bar's side. A
+                    // check that fails says nothing: the corner is classified as without it
+                    let rails_cross = !is_chamfer_corner
+                        && ignored(rails_cross_beside_a_closing_face(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            tan_tol_deg,
+                        ))?
+                        .unwrap_or(false);
+                    let crossing = || SolidError::Unsupported {
+                        operation: OP_CREATE,
+                        reason: MIXED_CORNER_RAILS_CROSS,
+                    };
                     if concave_eus.is_empty() {
                         let mut c = make(FilletCornerKind::ConvexNByN);
                         c.chamfer = is_chamfer_corner; // SetChamfer
@@ -1648,9 +1667,16 @@ impl FilletCorner {
                             pinched =
                                 p1::check_nx1_degeneracy_status(k, b, vertex, eu)?.unwrap_or(false);
                         }
+                        // each blend shrinking to the vertex, no rail runs on past it
+                        if rails_cross && !pinched {
+                            return Err(crossing());
+                        }
                         c.pinch = pinched;
                         Some(c)
                     } else {
+                        if rails_cross {
+                            return Err(crossing());
+                        }
                         Some(make(FilletCornerKind::ConcaveNByN))
                     }
                 }
@@ -2205,6 +2231,10 @@ impl FilletCorner {
         };
         let mut curve1 = bspline_curve(env.pseudo, fe_on_extended_edge)?;
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
+
+        // Not upstream: the patch takes the joined curve's parameter as its own, so the pieces
+        // meet at one speed
+        match_speed_at_join(&curve1, &mut curve2)?;
 
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
@@ -2960,6 +2990,43 @@ impl FilletCorner {
     }
 }
 
+/// Not upstream: rescales `next`'s parameter so that it starts at the speed `first` ends at;
+/// neither curve's shape changes. A join shifts the second piece's parameter to follow on the
+/// first's but keeps its scale. The two pieces of a 3x2 mixed corner's side edge come from
+/// different places (the traced intersection of its extended faces, and the body's own edge),
+/// so their speeds can differ twentyfold at the corner's vertex. A patch filled along a side
+/// with such a jump has the faster piece in a sliver of its domain, and its control net folds
+/// back on itself there. Two ellipses are left alone (their own join makes one of them), and
+/// so is a piece without a speed at the join.
+///
+/// # Errors
+/// Those of the evaluations.
+fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(first) = first.kind() else {
+        return Ok(());
+    };
+    if let Some(net) = bspline_part(next) {
+        *next = Curve::from(net);
+    }
+    let CurveKind::BSpline(next) = next.kind_mut() else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64, from_left: bool| -> Result<f64> {
+        let at = c.evaluate(t, 1, from_left, false)?;
+        Ok(at.get(1).map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let ends_at = speed(first, first.natural_interval().max(), true)?;
+    let starts_at = speed(next, span.min(), false)?;
+    let length = span.length() * (starts_at / ends_at);
+    let end = span.min() + length;
+    // Far from zero a short length can round away: `end` is then the start itself.
+    if end.is_finite() && length > crate::math::EFF_ZERO && end > span.min() {
+        next.scale_knot_vector(span.min(), end)?;
+    }
+    Ok(())
+}
+
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
 /// overrides for those kinds, the B-spline join on the `SmBSplineCurve` part otherwise
 /// (shared with unit `blend.fillet_removal`).
@@ -3042,55 +3109,6 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
-/// Not upstream (SolidCraft #23136, #35737): whether the faces at `vertex` are planes,
-/// a face that both `edge1` and `edge2` bound (their common face) left out of the test.
-///
-/// # Errors
-/// Those of the topology reads.
-fn faces_off_the_common_one_are_planes(
-    b: &Brep,
-    vertex: VertexId,
-    edge1: EdgeId,
-    edge2: EdgeId,
-) -> Result<bool> {
-    let of1 = edge::faces(b, edge1, None)?;
-    let of2 = edge::faces(b, edge2, None)?;
-    for face in vertex_of::faces(b, vertex)? {
-        if of1.contains(&face) && of2.contains(&face) {
-            continue;
-        }
-        let surface = b.face(face)?.surface.as_ref();
-        if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Not upstream (SolidCraft #35737): whether the edge at the corner that is not filleted (the
-/// one of `all_eus` not among `solver_eus`) is a line along its whole length, by
-/// [`Curve::is_linear`]: a straight spline is one whatever its speed.
-///
-/// # Errors
-/// Those of the topology reads and of the curve's line test.
-fn sharp_edge_is_a_line(
-    k: &Kernel,
-    b: &Brep,
-    solver_eus: &[EdgeuseId],
-    all_eus: &[EdgeuseId],
-) -> Result<bool> {
-    let Some(&sharp) = all_eus.iter().find(|eu| !solver_eus.contains(eu)) else {
-        return Ok(false);
-    };
-    let Some(e) = eu1::edge(b, sharp)? else {
-        return Ok(false);
-    };
-    match edge::curve(b, e)? {
-        Some(curve) => Ok(curve.is_linear(k, CURVE_TOL, false)?.linear),
-        None => Ok(false),
-    }
-}
-
 /// Not upstream (WR-710): whether the filleted edges `edge1` and `edge2` of a 3x2
 /// mixed-convexity corner leave `vertex` along one tangent, within `ang_tol_deg`
 /// degrees and in the same sense. Their common face then closes to a cusp at the
@@ -3145,6 +3163,43 @@ fn mixed_corner_rails_cross(
     };
     let ang = ignored(d1.angle_between(d2))?;
     Ok(ang.is_some_and(|a| rad_to_deg(a) < ang_tol_deg))
+}
+
+/// Not upstream: whether two of the filleted edges at `vertex`, one convex and one concave,
+/// bound one face there and leave the vertex along one tangent within `ang_tol_deg` degrees, so
+/// that face closes to a point between two rails that cross (as [`mixed_corner_rails_cross`]
+/// has it for the two edges of a 3x2 corner). An edge closed at the vertex leaves it twice.
+///
+/// # Errors
+///
+/// Those of the convexity tests, the topology reads and the curves' evaluations.
+fn rails_cross_beside_a_closing_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let along = crate::math::det::cos(ang_tol_deg.to_radians());
+    let mut blended = Vec::new();
+    for &eu in solver_eus {
+        let e = eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))?;
+        let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
+        let ends = crate::blend::foot_touching_rim::leaving_ends(k, b, e, vertex)?;
+        blended.push((concave, edge::faces(b, e, None)?, ends));
+    }
+    Ok(blended
+        .iter()
+        .enumerate()
+        .any(|(i, (concave0, faces0, ends0))| {
+            blended.iter().skip(i + 1).any(|(concave1, faces1, ends1)| {
+                concave0 != concave1
+                    && faces0.iter().any(|f| faces1.contains(f))
+                    && ends0
+                        .iter()
+                        .any(|d0| ends1.iter().any(|d1| d0.dot(*d1) > along))
+            })
+        }))
 }
 
 /// An endpoint tangent for the face-closing test: an unevaluable tangent cannot match,
@@ -3766,13 +3821,13 @@ mod tests {
         let fil = add_eu(&mut b, e_fil, OrientType::Same, v);
         let fil_radial = add_eu(&mut b, e_fil, OrientType::Opposite, w);
         let side1 = add_eu(&mut b, e_side, OrientType::Same, v);
-        let _side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
+        let side1_mate = add_eu(&mut b, e_side, OrientType::Opposite, w);
         // the clockwise neighbour of the filleted edge use and the counter-clockwise
         // neighbour of its radial coincide: the 2x1 case, the second side is its mate
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
         // Create's walk closes through the mate's clockwise neighbour
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -3882,7 +3937,7 @@ mod tests {
             v,
             EdgeuseOwner::Loopuse(None),
         );
-        let _side1_mate = add_eu(
+        let side1_mate = add_eu(
             &mut b,
             e_side,
             OrientType::Opposite,
@@ -3891,7 +3946,7 @@ mod tests {
         );
         b.edgeuse_mut(fil).unwrap().cw = Some(side1);
         b.edgeuse_mut(fil_radial).unwrap().ccw = Some(side1);
-        b.edgeuse_mut(_side1_mate).unwrap().cw = Some(fil_radial);
+        b.edgeuse_mut(side1_mate).unwrap().cw = Some(fil_radial);
 
         let raw = p1::check_nx1_degeneracy(&k, &mut b, v, fil);
         assert!(
@@ -4079,6 +4134,28 @@ mod tests {
         }
         assert!(corner.surfaces.is_empty());
         assert!(corner.surface_faces.is_empty());
+    }
+
+    /// A cap that stops at the end face's corner has three edges, as a plain cap has, and
+    /// the rib's piece past the corner beside them. It needs its end patch all the same;
+    /// a plain cap of three edges does not.
+    #[test]
+    fn a_cap_that_stops_at_the_corner_needs_its_end_patch() {
+        let mut corner = FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+        corner.edges = (0..3).map(EdgeId::from_index).collect();
+        corner.extended_surface_patch = false;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
+        corner.foot_ribs = vec![EdgeId::from_index(3)];
+        assert!(!corner.wide_cap());
+        let e = corner.cap_needs_its_end_patch().unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::CornerShapeNotBuilt(
+                CornerShape::WideCapEndFaceNotExtended,
+            ))
+        );
+        corner.extended_surface_patch = true;
+        assert!(corner.cap_needs_its_end_patch().is_ok());
     }
 
     #[test]

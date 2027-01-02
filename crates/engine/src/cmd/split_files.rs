@@ -71,7 +71,7 @@ fn file_stem(name: &str) -> String {
 
 /// Whether something is at `file`: in the storage the save writes to (browser storage too), or a
 /// link there, even a dangling one.
-fn already_there(file: &Path) -> bool {
+pub(super) fn already_there(file: &Path) -> bool {
     let path = file.to_string_lossy();
     solidcraft_io::vfs::exists(&path)
         || (cfg!(not(target_arch = "wasm32")) && solidcraft_io::vfs::check(&path).is_ok() && std::fs::symlink_metadata(file).is_ok())
@@ -79,7 +79,7 @@ fn already_there(file: &Path) -> bool {
 
 /// The folder new files go in: `folder` when given, else the design's own; refused for a design
 /// with no file, whose folder isn't known.
-fn folder_for(s: &Session, cmd: &str, folder: Option<&str>) -> Result<PathBuf> {
+pub(super) fn folder_for(s: &Session, cmd: &str, folder: Option<&str>) -> Result<PathBuf> {
     if let Some(folder) = folder.filter(|f| !f.trim().is_empty()) {
         if folder.len() >= MAX_PATH_BYTES {
             return Err(bad(cmd, "`folder` is too long"));

@@ -2,7 +2,11 @@ use super::*;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
-use solidcraft_geom::{drawing_view::NamedView, paper::ObjectKind, prelude::*};
+use solidcraft_geom::{
+    drawing_view::NamedView,
+    paper::{Item, ObjectKind},
+    prelude::*,
+};
 use solidcraft_kernel::api::record::Vec3;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -366,6 +370,49 @@ fn switching_the_drafting_profile_redraws_the_weld_symbol_and_invalidates_the_sc
     let three_mm = settled(&mut s);
     assert_ne!(three_mm.generation, iso_mm.generation, "length_decimals change invalidates the scene cache");
     assert_ne!(group(&three_mm), iso_mm_items, "length_decimals change redraws the weld symbol");
+}
+
+/// A groove depth on a sheet's own weld symbol is saved with it and written left of the weld size by
+/// a drawing to ASME Y14.5 (AWS A2.4) only: an ISO one draws the symbol as if it had none.
+#[test]
+fn a_groove_depth_is_saved_and_drawn_under_the_asme_profile_only() {
+    let (mut s, view, top, _) = fixture();
+    let groove = |depth: Option<f64>| {
+        let mut weld = fillet(5.0);
+        weld["arrow_side"]["kind"] = json!("single_v_butt");
+        weld["arrow_side"]["size"] = json!({"kind": "butt_penetration", "mm": 16.0});
+        if let Some(depth) = depth {
+            weld["arrow_side"]["groove_depth_mm"] = json!(depth);
+        }
+        weld
+    };
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": groove(None)}));
+    let id = added["weld"].as_str().unwrap().to_owned();
+    let mut drawn = |profile: &str, depth: Option<f64>| {
+        run(&mut s, "drawing.set", json!({"profile": profile}));
+        run(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"weld": groove(depth)}}));
+        let shown = run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": id}));
+        assert_eq!(shown["record"]["weld"]["arrow_side"].get("groove_depth_mm").and_then(Value::as_f64), depth, "{shown}");
+        let saved = s.drawing("test").unwrap().to_json().unwrap();
+        let read = solidcraft_doc::drawing::Drawing::from_json(&saved).unwrap();
+        assert_eq!(read.weld_annotations, s.drawing("test").unwrap().weld_annotations, "saved and read back");
+        let sheet = read.sheets[0].id;
+        let mut view = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        while crate::drawing_scene::step(&mut s) || view.waiting_for_fonts {
+            view = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        }
+        let view = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+        let symbol = view.scene.groups.iter().find(|g| g.kind == ObjectKind::WeldAnnotation).unwrap();
+        let words: Vec<String> =
+            symbol.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.to_string()) } else { None }).collect();
+        (words, run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}))["svg"].as_str().unwrap().to_owned())
+    };
+    let (iso, plain) = (drawn("iso_decimal_point", Some(10.0)), drawn("iso_decimal_point", None));
+    assert_eq!(iso.0, ["16.00"], "this profile writes two decimals");
+    assert_eq!(iso, plain, "words and strokes alike");
+    let (aws, plain) = (drawn("asme_y14_5", Some(10.0)), drawn("asme_y14_5", None));
+    assert_eq!((aws.0, plain.0), (vec!["10(16)".to_owned()], vec!["(16)".to_owned()]));
+    assert_ne!(aws.1, plain.1);
 }
 
 #[test]

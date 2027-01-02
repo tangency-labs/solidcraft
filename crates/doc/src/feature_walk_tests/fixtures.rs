@@ -14,7 +14,7 @@ fn geo_plane(chain: &str) -> Value {
 }
 
 fn along(chain: &str) -> Value {
-    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t")})
+    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t"), "distance": format!("{chain}.further")})
 }
 
 pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
@@ -22,7 +22,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
     let sk = serde_json::to_value(solidcraft_sketch::Sketch::new()).unwrap();
     let extent = |n: &str| {
         json!({"distance": format!("{n}.distance"), "distance2": format!("{n}.distance2"), "start_offset": format!("{n}.start_offset"),
-            "taper": format!("{n}.taper"), "taper2": format!("{n}.taper2"), "to_offset": format!("{n}.to_offset")})
+            "taper": format!("{n}.taper"), "taper2": format!("{n}.taper2"), "to_offset": format!("{n}.to_offset"),
+            "profile_offset": format!("{n}.profile_offset")})
     };
     let fillet = |style: Value| json!({"type": "fillet", "edges": [o], "radius": "fillet.radius", "style": style});
     let pattern = |p: Value| json!({"type": "pattern", "features": [7], "pattern": p});
@@ -116,7 +117,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         (
             "frame_joint_plate",
-            json!({"type":"frame_joint_plate","joints":[{"plane":plane("jp1"),"members":[{"member":{"feature":7,"line":"l1"},"reach":"jp.member_reach"},{"member":{"feature":7,"line":"l2"}}]}],"reach":"jp.reach","fit_holes":3,"edges":"straight","thickness":"jp.thickness","sides":"one","cutback":"jp.cutback","setback":"jp.setback","lines":"two","pattern":"staggered","hole_diameter":"jp.hole_diameter","edge_distance":"jp.edge_distance","pitch":"jp.pitch","gauge":"jp.gauge","end_clearance":"jp.end_clearance"}),
+            json!({"type":"frame_joint_plate","joints":[{"plane":plane("jp1"),"members":[{"member":{"feature":7,"line":"l1"},"reach":"jp.member_reach"},{"member":{"feature":7,"line":"l2"}}]}],"reach":"jp.reach","fit_holes":3,"edges":"straight","thickness":"jp.thickness","sides":"one","cutback":"jp.cutback","setback":"jp.setback","lines":"two","pattern":"staggered","hole_diameter":"jp.hole_diameter","edge_distance":"jp.edge_distance","pitch":"jp.pitch","gauge":"jp.gauge","end_clearance":"jp.end_clearance","weld":{"prep":"bevel_top","leg":"jp.leg","angle":"jp.bevel_angle","land":"jp.land","top_chamfer":"jp.top_chamfer"},"hole_chamfer":"jp.hole_chamfer","fixing":"wood_screw","pilot_depth":"jp.pilot_depth","pilot_diameter":"jp.pilot_diameter"}),
         ),
         (
             "body_transfer",
@@ -204,6 +205,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h["hardware"] = json!({"kind": "stud", "thread": "M3", "length": "hole.hardware_length", "part": "stud.m3"});
             h
         }),
+        // A print allowance (#36051) is walked after the inputs a build before it knew.
+        ("hole_allowance", {
+            let mut h = hole(json!({"type": "counterbore", "cb_diameter": "hole.cb_diameter", "cb_depth": "hole.cb_depth"}));
+            h["allowance"] = json!("hole.allowance");
+            h["clearance"] = json!({"size": "M3", "fit": "normal", "head": "ISO 4762", "head_diameter": "hole.cb_diameter"});
+            h
+        }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
         // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
         // position, so the inputs a build before it knew keep theirs.
@@ -237,6 +245,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
                 "orientation": {"direction": [0, 1, 0]}, "twist": "sweep.twist", "scale": "sweep.scale"}),
         ),
+        (
+            "sweep_square_to_faces",
+            json!({"type": "sweep", "sketch": 1, "profiles": {"type": "all"}, "path_sketch": 2, "path": ["l1"],
+                "orientation": {"faces": {"body": "B", "faces": [o, o], "angle": "sweep.angle"}}, "twist": "sweep.twist"}),
+        ),
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
@@ -248,7 +261,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "construction_plane_square_to_line",
             json!({"type": "construction_plane", "plane": {"type": "square_to_line",
-                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}}}),
+                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}, "distance": "square.distance"}}),
         ),
         ("split", json!({"type": "split", "body": "B", "plane": plane("split")})),
         ("split_line", json!({"type": "split", "body": "B", "plane": plane("split_line")})),
@@ -393,6 +406,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("patch", json!({"type": "patch"})),
         ("stitch", json!({"type": "stitch", "bodies": ["B"], "tolerance": "stitch.tolerance"})),
         ("thicken", json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken.thickness", "operation": "new_body"})),
+        (
+            "thicken_varying",
+            json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken_varying.thickness", "operation": "new_body",
+                "varying": {"at": [1, 1.5, 1.25], "then": [{"at": [2, 2.5, 2.25], "size": "thicken_varying.next"}]}, "places_on": "B"}),
+        ),
         ("surface_extrude", json!({"type": "surface_extrude", "sketch": 1, "extent": extent("surface_extrude")})),
         (
             "surface_revolve",
@@ -439,8 +457,9 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_rebuild",
             json!({"type": "surface_rebuild", "body": "B", "faces": [o], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
-                "tolerance": "srebuild.tolerance"}),
+                "tolerance": "srebuild.tolerance", "keeps_directions": true}),
         ),
+        ("surface_convert_to_nurbs", json!({"type": "surface_convert_to_nurbs", "body": "B", "faces": [o]})),
         (
             "surface_from_net",
             json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
@@ -451,7 +470,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "edit_face", "body": "B", "face": o,
                 "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
                     "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
-                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true,
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true, "keeps_directions": true,
                 "driven": [{"by": ["eface.x", "eface.y", "eface.z"], "points": [{"at": [0, 1]}, {"at": [1, 1], "weight": 0.5}]}]}),
         ),
         (
@@ -474,7 +493,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         (
             "surface_extend_law",
-            json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "law", "angle": "extend.law_angle"}),
+            json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "law", "angle": "extend.law_angle",
+                "face": [1, 0, 0]}),
         ),
         (
             "surface_ruled",
@@ -523,7 +543,16 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let o = [0, 0, 0];
     let tool = json!({"body": "B", "point": o});
     let extra = match name {
-        "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "solid_sweep" => {
+        "extrude"
+        | "extrude_thin"
+        | "revolve"
+        | "sweep"
+        | "sweep_options"
+        | "sweep_square_to_faces"
+        | "pipe"
+        | "coil"
+        | "cell_grid"
+        | "solid_sweep" => {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),

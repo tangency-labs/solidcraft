@@ -67,6 +67,27 @@ fn each_format_the_design_ticked_is_written_beside_it() {
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
 }
 
+/// The STL and the 3MF follow Save As Mesh's Flat faces choice: shaped until Compact is chosen,
+/// then 12 triangles for a box. STEP is written with Compact chosen too.
+#[test]
+fn meshes_follow_the_flat_faces_choice_of_save_as_mesh() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "3mf", "step"]);
+    let stl_triangles = |design: &std::path::Path| {
+        let bytes = std::fs::read(beside(design, "stl")).unwrap();
+        u32::from_le_bytes(bytes[80..84].try_into().unwrap())
+    };
+    let size_3mf = |design: &std::path::Path| std::fs::metadata(beside(design, "3mf")).unwrap().len();
+    let shaped = save_as(&mut h, "Shaped.sc");
+    assert!(stl_triangles(&shaped) > 12, "Shaped is the default");
+    h.app.preferences.save_mesh_flat_faces = "compact".into();
+    let compact = save_as(&mut h, "Compact.sc");
+    assert_eq!(stl_triangles(&compact), 12);
+    assert!(size_3mf(&compact) < size_3mf(&shaped));
+    assert!(beside(&compact, "step").is_file());
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+}
+
 /// Quitting just after a save: what the app runs as it closes (`save_job::tick` with `wait`)
 /// writes the Also save as files before it returns, the save still being written or already
 /// taken up.
@@ -107,6 +128,26 @@ fn a_failed_export_says_why_and_the_save_stands() {
     let (said, _, error) = h.app.status.clone().unwrap();
     assert!(error && said.contains("STEP") && said.contains("Plate.step"), "{said}");
     assert!(h.app.dialog.is_none());
+}
+
+/// Exports whose thread does not start are each said to have failed, and the file from the save
+/// before is left; the next save writes them again (#44490).
+#[test]
+fn exports_that_cannot_start_are_said_to_have_failed() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "step"]);
+    let design = save_as(&mut h, "Plate.sc");
+    let first = std::fs::read(beside(&design, "stl")).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [50, 0, 0], "operation": "new"})).unwrap();
+    crate::worker::refused(|| save_as(&mut h, "Plate.sc"));
+    assert!(!h.app.session.is_dirty(), "the save is done");
+    assert_eq!(std::fs::read(beside(&design, "stl")).unwrap(), first, "still the last save's");
+    let (said, _, error) = h.app.status.clone().unwrap();
+    assert!(error && said.contains("STEP") && said.contains("Plate.step") && said.contains("could not start"), "{said}");
+    let messages = h.app.messages.as_text(0.0);
+    assert!(messages.lines().any(|m| m.contains("STL") && m.contains("Plate.stl")), "{messages}");
+    save_as(&mut h, "Plate.sc");
+    assert_ne!(std::fs::read(beside(&design, "stl")).unwrap(), first, "both boxes now");
 }
 
 /// Nothing is exported for a design with no file, nor for an agent's save that names its own

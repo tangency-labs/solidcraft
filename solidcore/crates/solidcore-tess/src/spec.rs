@@ -30,6 +30,11 @@ pub struct MeshSpec {
     /// The longest triangle side asked (mm). `None`: a fifth of the body's extent (twice the
     /// largest distance of a vertex or an edge's point from their centroid), the longest side the
     /// display allows. A curved face takes less where its curvature asks for less.
+    ///
+    /// With [`CurvedFaces::Chord`], if both `size` and `size_at` are `None`, the mesher can
+    /// keep a cylinder's straight seam intact and join matching rim segments directly.
+    /// Triangle sides can then exceed one fifth of the body's extent. To limit side length,
+    /// set `MeshSpec::size` or pass `size_at` to [`mesh_with_planar()`].
     pub size: Option<f64>,
     /// The smallest angle Ruppert refinement aims for (degrees, more than 0 and at most
     /// [`MAX_MESH_MIN_ANGLE`]). A corner of the boundary sharper than it keeps its angle.
@@ -182,6 +187,7 @@ pub fn mesh_with_planar(
             PlanarFaces::Compact => Planar::Compact,
         },
         curved,
+        inside: &[],
         size_at: field
             .as_ref()
             .map(|f| f as &(dyn Fn(solidcore::Vec3) -> f64 + Sync)),

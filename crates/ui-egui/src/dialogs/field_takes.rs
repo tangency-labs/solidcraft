@@ -10,7 +10,7 @@
 //! Section Analysis does not ask here: what a pick means for its cut, and so whether it takes it,
 //! `section::reference` says for every way.
 
-use super::{FACES, Kind, SelInput, coil_takes_as_axis, fits, planar_face, sketch_plane_face, takes_as_axis};
+use super::{FACES, Kind, SelInput, axis_input_takes, coil_takes_as_axis, fits, planar_face, sketch_plane_face};
 use solidcraft_engine::{Sel, Session};
 
 /// How a pick reaches a field.
@@ -64,7 +64,7 @@ fn answers(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel, ask: Ask) -> b
         Ask::Axis if !input.is_axis() => true,
         // The Coil's Axis takes a flat end face too.
         Ask::Axis if matches!(kind, Kind::Primitive { cmd: "solid.coil", .. }) => coil_takes_as_axis(s, sel),
-        Ask::Axis => takes_as_axis(s, sel),
+        Ask::Axis => axis_input_takes(s, input, sel),
     }
 }
 

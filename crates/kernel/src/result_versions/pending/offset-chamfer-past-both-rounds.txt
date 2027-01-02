@@ -1,1 +1,0 @@
-offset: a chamfer that Move or Offset Faces puts back between two smaller rounds takes its corner off, where on some parts it took nothing

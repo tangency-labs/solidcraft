@@ -1,1 +1,0 @@
-exchange: Convert Mesh's Reconstruct reads a shaft and the first row of the round at its end, or that round's last row and the flat end past it, as the faces they are, not as one torus or sphere through their circles (#38777)

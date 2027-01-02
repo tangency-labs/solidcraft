@@ -1,0 +1,110 @@
+{
+  "area": "surfaces",
+  "bodies": {},
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": false,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                12.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                1.6044154591120332,
+                48.907380036690284,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -12.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                12.0,
+                0.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -0.7727686958409947,
+                52.81997043962551,
+                0.0
+              ],
+              "start": [
+                -12.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "offset_sheet_joined",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "distance": 4.0
+      }
+    }
+  ],
+  "case": "43256-offset-walls-50-and-54-that-cross",
+  "expected": {
+    "area_mm2": 3281.5291557388273,
+    "body_count": 1,
+    "edges": 9,
+    "faces": 3,
+    "method": "The floor's offset is the line y = 4. A wall's is x = 24/2 - y tan 12 - 4 / cos 12 (and its mirror image), so the two cross at x = 0, y = (24/2 cos 12 - 4) / sin 12 = 37.216624. Half the floor is 24/2 - 4 (1 + sin 12) / cos 12 = 7.060411 wide and each wall (37.216624 - 4) / cos 12 = 33.958703 long, whatever the walls' own lengths. Area 40 x 2 x (7.060411 + 33.958703) = 3281.529156. The three faces close round a triangle, open at both ends: 3 edges along it and 3 at each end, 9 edges and 6 vertices.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#43256"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "vertices": 6,
+    "what": "a floor 24 wide with walls 50 and 54 long leaning 12 degrees in, 40 deep, offset 4 inwards: the moved walls cross, both end there, and nothing of the longer one stays past it"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": null,
+  "result": [
+    {
+      "body": "Off",
+      "made": "b2"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#43256"
+  ],
+  "what": "a floor 24 wide with walls 50 and 54 long leaning 12 degrees in, 40 deep, offset 4 inwards: the moved walls cross, both end there, and nothing of the longer one stays past it"
+}

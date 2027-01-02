@@ -10,7 +10,7 @@
 //! not compile. So the log's size is that of the edit, whatever the size of the body.
 //!
 //! The edge and edge use arenas may be shared with a live copy of the B-rep
-//! ([`super::Brep::clone_sharing_surface_caches`]), so that a write copies them first. Under a
+//! ([`super::Brep::clone_for_query`]), so that a write copies them first. Under a
 //! log that copy is exact ([`Shared::writable`]): the log knows the records written only.
 
 use core::marker::PhantomData;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use super::topology::{ProgressTag, RemovalLog};
 use super::{
     Arena, Brep, Edge, EdgeId, Edgeuse, Face, FaceCacheSyncTracker, FaceId, Faceuse,
-    GeometryWriteLog, Loop, Loopuse, NamingScheme, Region, RegionId, Shared, Shell, Snapshot,
+    GeometryWriteLog, Loop, Loopuse, NamingScheme, Region, RegionId, Shared, Shell, Slot, Snapshot,
     TrimCoverRaises, Vertex, VertexId, Vertexuse,
 };
 use crate::curve::curve::Curve;
@@ -86,9 +86,13 @@ impl<I: Clone, T: Clone> Shared<Arena<I, T>> {
                     items: shared
                         .items
                         .iter()
-                        .map(|item| item.as_ref().map(log.copy))
+                        .map(|slot| Slot {
+                            item: slot.item.as_ref().map(log.copy),
+                            written: slot.written,
+                        })
                         .collect(),
                     live: shared.live,
+                    writes: shared.writes,
                     _id: PhantomData,
                 });
             }
@@ -401,7 +405,12 @@ impl Brep {
         self.deleted_surfaces.truncate(log.deleted_surfaces);
         *self.notify_identity = log.notify_identity;
         *self.progress_tag = log.progress_tag;
-        // as a snapshot put back: the value's logs and its surfaces' caches start again
+        self.start_caches_again();
+    }
+
+    /// Leaves this B-rep as a snapshot of it put back would ([`Brep::snapshot`]), without the
+    /// copy: the same value, whose logs and whose surfaces' caches start again.
+    pub(crate) fn start_caches_again(&mut self) {
         *self.removals = RemovalLog::default();
         *self.geometry_writes = GeometryWriteLog::default();
         *self.synced_face_caches = FaceCacheSyncTracker::default();
@@ -636,18 +645,18 @@ mod tests {
         let before = owners(&b);
         assert!(before.iter().flatten().count() >= b.edge_list().len());
         for made in ["before the edit", "in the edit", "after its writes"] {
-            let mut sharing = (made == "before the edit").then(|| b.clone_sharing_surface_caches());
+            let mut sharing = (made == "before the edit").then(|| b.clone_for_query());
             let (r, _) = b.with_undo_log(
                 |b| {
                     if made == "in the edit" {
-                        sharing = Some(b.clone_sharing_surface_caches());
+                        sharing = Some(b.clone_for_query());
                     }
                     let e = b.edge_list()[0];
                     let eu = b.edge(e)?.edgeuses[0];
                     b.edge_mut(e)?.tolerance = 0.25;
                     b.edgeuse_mut(eu)?.uv_trim_curve = None;
                     if made == "after its writes" {
-                        sharing = Some(b.clone_sharing_surface_caches());
+                        sharing = Some(b.clone_for_query());
                     }
                     Ok(())
                 },
@@ -704,5 +713,31 @@ mod tests {
         r.unwrap();
         assert_eq!(records, 2);
         assert!(b.record_count() > 50);
+    }
+
+    /// Putting a record back is a write to it: what was read of it inside the edit is not
+    /// taken for what it holds afterwards. A record the edit did not write keeps its number,
+    /// also where the log copies a shared arena before the first write.
+    #[test]
+    fn a_record_put_back_counts_as_written() {
+        let mut b = block();
+        let (e, other) = (b.edge_list()[0], b.edge_list()[1]);
+        let before = b.edges().write_count();
+        let sharing = b.clone_for_query();
+        let mut inside = 0;
+        let (r, _) = b.with_undo_log(
+            |b| {
+                b.edge_mut(e)?.tolerance = 0.25;
+                inside = b.edges().write_count();
+                assert!(b.edges().unwritten_since(e, inside));
+                assert!(b.edges().unwritten_since(other, before));
+                Ok(())
+            },
+            |_| false,
+        );
+        r.unwrap();
+        assert!(!b.edges().unwritten_since(e, inside));
+        assert!(b.edges().unwritten_since(other, before));
+        assert!(sharing.edges().unwritten_since(e, before));
     }
 }

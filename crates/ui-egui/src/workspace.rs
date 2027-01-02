@@ -798,6 +798,7 @@ pub fn frame_body(app: &crate::SolveApp) -> Option<String> {
             | FeatureKind::FramePlate { .. }
             | FeatureKind::FrameEndPlate { .. }
             | FeatureKind::FrameGusset { .. }
+            | FeatureKind::FrameJointPlate { .. }
     )
     .then(|| body.name.clone())
 }
@@ -1364,6 +1365,235 @@ mod tests {
         let card = frame.layout.sections.iter().find(|card| card.instance == key).expect("the panel is presented");
         let body = card.outer.size.height - card.header.size.height;
         assert!(body >= 160.0, "the shown panel has room for its content, got a {body} px body");
+    }
+
+    #[test]
+    fn an_unplaced_plugin_panel_opens_and_closes_in_its_workspace_on_show_panel() {
+        // #26375 item 7: show-panel on a panel the plugin workspace omitted from its placements.
+        use solidcraft_engine::plugin::PanelPackage;
+        use solidcraft_engine::plugin::ui::DockZone;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.plugin_menu.loaded = true;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        let mut help = plugin.declarations.panels[0].clone();
+        help.id = "help".into();
+        help.title = "Help".into();
+        help.initially_visible = false;
+        help.zones = vec![DockZone::Right];
+        help.default_height = Some(180.0);
+        let mut bottom = plugin.declarations.panels[0].clone();
+        bottom.id = "console".into();
+        bottom.title = "Console".into();
+        bottom.initially_visible = true;
+        bottom.zones = vec![DockZone::Bottom];
+        plugin.declarations.panels.push(help);
+        plugin.declarations.panels.push(bottom);
+        let mut package = PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        };
+        package.visible.insert("operations".into(), true);
+        package.visible.insert("help".into(), false);
+        package.visible.insert("console".into(), true);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+
+        let ops_key = crate::plugin_workspaces::panel_instance(&plugin, "operations").unwrap();
+        let help_key = crate::plugin_workspaces::panel_instance(&plugin, "help").unwrap();
+        let console_key = crate::plugin_workspaces::panel_instance(&plugin, "console").unwrap();
+        {
+            let layout = h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+            assert!(layout.instance(&ops_key).unwrap().requested_open, "placed panel opens on entry");
+            assert!(layout.instance(&help_key).is_err(), "unplaced hidden panel stays out on entry");
+            assert!(layout.instance(&console_key).is_err(), "unplaced initially-visible panel does not auto-open on entry");
+        }
+
+        // show-panel(false) on an unplaced panel that was never opened is a no-op.
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+            package.visible.insert("help".into(), false);
+            package.visibility_revision.insert("help".into(), 1);
+        }
+        h.frames(3);
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).is_err());
+
+        // show-panel(true) opens the unplaced panel in its declared default dock zone.
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+            package.visible.insert("help".into(), true);
+            package.visibility_revision.insert("help".into(), 2);
+            package.visible.insert("console".into(), true);
+            package.visibility_revision.insert("console".into(), 1);
+        }
+        h.frames(3);
+        {
+            let integration = h.app.panel_runtime.as_ref().unwrap();
+            let layout = integration.runtime().layout().layout();
+            assert!(layout.instance(&help_key).unwrap().requested_open, "show-panel(true) opens unplaced help");
+            let help_section = layout.containing(&help_key).unwrap();
+            assert!(!help_section.collapsed);
+            assert_eq!(help_section.location.zone(), solidcraft_engine::panels::Zone::Right);
+            let frame = integration.host().unwrap().frame().unwrap();
+            let card = frame.layout.sections.iter().find(|card| card.instance == help_key).expect("help is presented");
+            let body = card.outer.size.height - card.header.size.height;
+            assert!(body >= 140.0, "the shown help panel has room for its content, got a {body} px body");
+
+            assert!(layout.instance(&console_key).unwrap().requested_open, "show-panel(true) opens unplaced bottom panel");
+            let console_section = layout.containing(&console_key).unwrap();
+            assert!(!console_section.collapsed);
+            assert_eq!(console_section.location.zone(), solidcraft_engine::panels::Zone::Bottom);
+        }
+
+        // Closing the panel manually keeps it closed on subsequent frames until show-panel(true) reopens it.
+        h.app
+            .dispatch_panel_layout(solidcraft_engine::panels::LayoutAction::Apply {
+                expected_revision: None,
+                mutations: vec![solidcraft_engine::panels::Mutation::Close { instance: help_key.clone() }],
+            })
+            .unwrap();
+        h.frames(3);
+        assert!(!h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).unwrap().requested_open);
+
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+            package.visible.insert("help".into(), true);
+            package.visibility_revision.insert("help".into(), 4);
+        }
+        h.frames(3);
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).unwrap().requested_open);
+
+        // show-panel(false) closes the unplaced panel again.
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+            package.visible.insert("help".into(), false);
+            package.visibility_revision.insert("help".into(), 5);
+        }
+        h.frames(3);
+        assert!(!h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).unwrap().requested_open);
+    }
+
+    #[test]
+    fn a_plugin_workspace_keeps_other_plugins_panels_and_prior_design_requests_out() {
+        use solidcraft_engine::plugin::PanelPackage;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.plugin_menu.loaded = true;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        let mut help = plugin.declarations.panels[0].clone();
+        help.id = "help".into();
+        help.title = "Help".into();
+        help.initially_visible = false;
+        plugin.declarations.panels.push(help);
+
+        let mut foreign = workspace_plugin();
+        foreign.id = "other".into();
+        foreign.name = "Other".into();
+        foreign.approval = "reviewed-other".into();
+        foreign.declarations.workspaces.clear();
+        foreign.declarations.panels[0].id = "notes".into();
+        foreign.declarations.panels[0].title = "Notes".into();
+        foreign.declarations.panels[0].initially_visible = false;
+
+        let mut cam_package = PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: [("operations".into(), true), ("help".into(), true)].into(),
+            visibility_revision: [("help".into(), 1)].into(),
+        };
+        let foreign_package = PanelPackage {
+            name: foreign.name.clone(),
+            approval: foreign.approval.clone(),
+            declarations: foreign.declarations.clone(),
+            data: Default::default(),
+            visible: [("notes".into(), false)].into(),
+            visibility_revision: Default::default(),
+        };
+        cam_package.visibility_revision.insert("operations".into(), 0);
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), cam_package);
+        h.app.session.plugin_state.panels.insert(foreign.id.clone(), foreign_package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone(), foreign.clone()]);
+
+        // Opening `help` in Design consumes revision 1 in Design.
+        h.frames(3);
+        let help_key = crate::plugin_workspaces::panel_instance(&plugin, "help").unwrap();
+        let foreign_key = crate::plugin_workspaces::panel_instance(&foreign, "notes").unwrap();
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).unwrap().requested_open);
+
+        // Entering the plugin workspace does not pop `help` open from that earlier Design request.
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(3);
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).is_err());
+
+        // Another plugin calling show-panel while `manufacture/cam` is active stays out of it.
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("other").unwrap();
+            package.visible.insert("notes".into(), true);
+            package.visibility_revision.insert("notes".into(), 1);
+        }
+        h.frames(3);
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&foreign_key).is_err());
+
+        // Returning to Design honors the foreign plugin's pending request.
+        enter(&mut h.app, "design").unwrap();
+        h.frames(3);
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&foreign_key).unwrap().requested_open);
+    }
+
+    #[test]
+    fn an_unplaced_plugin_panel_opened_in_a_workspace_reopens_after_host_startup() {
+        use solidcraft_engine::plugin::PanelPackage;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.plugin_menu.loaded = true;
+        h.call("ui.resize", json!({"width":1600,"height":1000}));
+        let mut plugin = workspace_plugin();
+        let mut help = plugin.declarations.panels[0].clone();
+        help.id = "help".into();
+        help.title = "Help".into();
+        help.initially_visible = false;
+        plugin.declarations.panels.push(help);
+        let package = PanelPackage {
+            name: plugin.name.clone(),
+            approval: plugin.approval.clone(),
+            declarations: plugin.declarations.clone(),
+            data: Default::default(),
+            visible: [("operations".into(), true), ("help".into(), false)].into(),
+            visibility_revision: Default::default(),
+        };
+        h.app.session.plugin_state.panels.insert(plugin.id.clone(), package);
+        crate::plugin_workspaces::discovered(&mut h.app, &[plugin.clone()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        h.frames(2);
+        {
+            let package = h.app.session.plugin_state.panels.get_mut("manufacture").unwrap();
+            package.visible.insert("help".into(), true);
+            package.visibility_revision.insert("help".into(), 1);
+        }
+        h.frames(3);
+        let help_key = crate::plugin_workspaces::panel_instance(&plugin, "help").unwrap();
+        assert!(h.app.panel_runtime.as_ref().unwrap().runtime().layout().layout().instance(&help_key).unwrap().requested_open);
+
+        let saved = crate::panel_runtime::persistent_preferences_value(&h.app).unwrap().unwrap();
+        let mut reopened = crate::scenario::Harness::new();
+        reopened.app.disable_panel_runtime().unwrap();
+        crate::panel_runtime::load_preferences(&mut reopened.app, &json!({"panel_layout":saved}));
+        crate::panel_runtime::ensure_production(&mut reopened.app).unwrap();
+        reopened.frames(2);
+        crate::plugin_workspaces::discovered(&mut reopened.app, &[plugin.clone()]);
+        enter(&mut reopened.app, "plugin:manufacture/cam").unwrap();
+        let layout = reopened.app.panel_runtime.as_ref().unwrap().runtime().layout().layout();
+        assert!(layout.instance(&help_key).unwrap().requested_open, "unplaced panel remembered in the workspace restores on restart");
     }
 
     #[test]
@@ -2161,6 +2391,7 @@ mod tests {
         assert_eq!(panels("WELDMENTS"), ["SKETCH", "CREATE", "MODIFY", "CONFIGURE"]);
         let (create, n) = layout("WELDMENTS", "CREATE", &specs).unwrap();
         assert_eq!(create.iter().take(n).map(|c| c.id).collect::<Vec<_>>(), ["frame.member", "weld.create", "frame.end_cap", "frame.plate"]);
+        assert_eq!(create.get(n).map(|c| c.id), Some("weld.part.place"), "Weld-on Parts is in the menu, first after the buttons");
         assert!(!panel_ids("MODEL", &specs).contains(&"frame.member"), "Frame Member's home is Weldments");
 
         let mut h = crate::scenario::Harness::new();
@@ -2194,6 +2425,52 @@ mod tests {
         h.app.run("select.set", json!({"items":[{"type":"body","name":"Rail (2)"}]})).unwrap();
         sync_context(&mut h.app);
         assert_eq!(h.app.ui.tab, "WELDMENTS");
+    }
+
+    /// Joint Plate follows Gusset in Weldments › Create, and a joint plate, like a gusset, selects
+    /// the Weldments tab and shows its own icon in the timeline (#21885).
+    #[test]
+    fn joint_plate_follows_gusset_and_its_plate_selects_weldments() {
+        let specs = solidcraft_engine::command_specs();
+        let (create, promoted) = layout("WELDMENTS", "CREATE", &specs).unwrap();
+        let ids: Vec<_> = create.iter().map(|c| c.id).collect();
+        assert_eq!(&ids[ids.len() - 2..], ["frame.gusset", "frame.joint_plate"], "Joint Plate follows Gusset");
+        assert!(!ids[..promoted.min(ids.len())].contains(&"frame.joint_plate"), "Joint Plate isn't promoted");
+        assert_eq!(specs.iter().find(|c| c.id == "frame.joint_plate").map(|c| c.icon), Some("joint_plate"));
+
+        // The K joint of the engine's joint plate tests: a chord and two braces meeting at the origin.
+        let mut h = crate::scenario::Harness::new();
+        let mut members = Vec::new();
+        for (sketch, lines) in [("Chord", vec![[[-500, 0], [500, 0]]]), ("Braces", vec![[[0, 0], [300, 300]], [[0, 0], [-300, 300]]])] {
+            h.app.run("sketch.create", json!({"plane":"XY", "name":sketch})).unwrap();
+            for points in lines {
+                h.app.run("sketch.line", json!({ "points": points })).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let r = h.app.run("frame.member", json!({"sketch":sketch, "profile":{"size":"SHS 100x100x5"}, "corner":"auto"})).unwrap();
+            members.extend(r["created_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()));
+        }
+        let index = {
+            use solidcraft_engine::geom::PlaneGeom as _;
+            let st = h.app.session.model.state();
+            let chord = st.body(&members[0]).unwrap();
+            (0..chord.body.face_count())
+                .find(|i| chord.body.planar_face(*i).is_some_and(|pl| pl.normal().z > 0.999 && (pl.origin.z - 50.0).abs() < 1e-6))
+                .unwrap()
+        };
+        let face = json!({"body": members[0], "index": index, "face": [-400, 0, 50]});
+        let joint = json!({"face": face, "members": members.iter().map(|b| json!({ "body": b })).collect::<Vec<_>>()});
+        let r = h.app.run("frame.joint_plate", json!({"joints": [joint], "reach": 260, "thickness": 10})).unwrap();
+        let feature = h.app.session.doc.feature(r["feature"].as_u64().unwrap()).unwrap();
+        assert_eq!(crate::timeline::icon_of(&feature.kind), "joint_plate");
+
+        h.app.run("select.set", json!({"items":[{"type":"body","name":members[0]}]})).unwrap();
+        sync_context(&mut h.app);
+        h.app.ui.tab = "INSPECT".into();
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Joint plate"}]})).unwrap();
+        sync_context(&mut h.app);
+        assert_eq!(frame_body(&h.app).as_deref(), Some("Joint plate"));
+        assert_eq!(h.app.ui.tab, "WELDMENTS", "a joint plate selects the Weldments tab");
     }
 
     /// Tabs show until the person hides them, from the same menu and Settings, down
@@ -2531,7 +2808,7 @@ mod tests {
         assert_eq!(panels("MANAGE"), ["PARAMETERS", "CONFIGURATIONS", "MATERIALS", "RULES", "DESIGN"]);
         // The former sketch/solid INSPECT panels now share a global INSPECT tab.
         for (panel, commands) in [
-            ("CHECK", vec!["inspect.interference", "inspect.draft", "inspect.accessibility"]),
+            ("CHECK", vec!["inspect.interference", "inspect.check_body", "inspect.draft", "inspect.accessibility"]),
             ("MEASURE", vec!["inspect.center_of_mass"]),
             (
                 "SURFACE QUALITY",

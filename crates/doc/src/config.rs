@@ -221,9 +221,56 @@ impl Document {
         self.remove_configuration_columns(|c| matches!(c, Column::SuppressWeld(id) if ids.contains(id)));
     }
 
+    /// Take the welds `ids` out of the design with all it says of them: their configuration columns, their places in the
+    /// weld sequence (the welds after them move up) and the weld of a weld-on part, which keeps standing without it.
+    pub fn remove_welds(&mut self, ids: &[u64]) {
+        self.welds.retain(|w| !ids.contains(&w.id));
+        self.remove_configuration_welds(ids);
+        self.weld_sequence.retain(|id| !ids.contains(id));
+        for part in self.weld_parts.values_mut().filter(|part| part.weld.is_some_and(|w| ids.contains(&w))) {
+            part.weld = None;
+        }
+    }
+
     /// Maintain columns and row cell alignment when joints are deleted.
     pub fn remove_configuration_joints(&mut self, ids: &[u64]) {
         self.remove_configuration_columns(|c| matches!(c, Column::SuppressJoint(id) if ids.contains(id)));
+    }
+
+    /// Takes out what the table keeps for `inputs`, the names of feature inputs an edit took away, as deleting
+    /// their feature does: their columns, and the rules that name one. Says what went, and which cells still read
+    /// one; `None` when the table has nothing to do with them.
+    pub fn remove_configuration_inputs(&mut self, inputs: &[String]) -> Option<String> {
+        let rule_reads = |rule: &ConfigRule| rule.parameter_references().iter().any(|name| inputs.contains(name));
+        let mut went = Vec::new();
+        let mut readers = Vec::new();
+        for (i, column) in self.configs.columns.iter().enumerate() {
+            let Column::Param(target) = column else { continue };
+            let key = self.config_key(column);
+            if inputs.contains(target) {
+                went.push(format!("the column `{key}`"));
+                continue;
+            }
+            for row in &self.configs.rows {
+                let reads = match row.cells.get(i) {
+                    Some(cell) if self.text_param(target).is_none() => crate::expr::references(cell),
+                    Some(cell) if self.builds_text(cell) => crate::text_params::references(cell),
+                    _ => Vec::new(),
+                };
+                if reads.iter().any(|name| inputs.contains(name)) {
+                    readers.push(format!("`{key}` of `{}`", row.name));
+                }
+            }
+        }
+        went.extend(self.configs.rules.iter().filter(|rule| rule_reads(rule)).map(|rule| format!("the rule `{}`", rule.name)));
+        self.configs.rules.retain(|rule| !rule_reads(rule));
+        self.remove_configuration_columns(|c| matches!(c, Column::Param(name) if inputs.contains(name)));
+        let went = (!went.is_empty())
+            .then(|| format!("an input is gone, so the configuration table no longer has {} (Undo brings it back)", went.join(", ")));
+        let readers = (!readers.is_empty()).then(|| {
+            format!("a cell of the configuration table still reads an input that is gone, so its row can't be activated: {}", readers.join(", "))
+        });
+        went.into_iter().chain(readers).reduce(|a, b| format!("{a}. {b}"))
     }
 
     /// Removes the columns `gone` picks and their cells from every row.
@@ -425,7 +472,7 @@ impl Document {
             }
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
             Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
-            Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
+            Column::Material(body) => Some(self.column_material(body)),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
                 Some(self.appearances.components.get(id).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default())
@@ -435,6 +482,14 @@ impl Document {
             }
             Column::SuppressFolder(id) => self.folder_suppressed(*id).map(|on| on.to_string()),
         }
+    }
+
+    /// The material a body's column holds: its own, else for a body of a Frame Member or Endplate
+    /// Connector the one in force. A copy without its own says `Default`, as it always has, unless
+    /// its step has a material ([`Self::default_cell_is_kept`]).
+    fn column_material(&self, body: &str) -> String {
+        let in_force = || (self.body_origins.contains_key(body) && self.default_cell_is_kept(body)).then(|| self.body_material(body));
+        self.materials.get(body).cloned().or_else(in_force).unwrap_or_else(|| DEFAULT_MATERIAL.into())
     }
 
     /// A column's display key, prefixed by its kind to distinguish targets with equal names.
@@ -537,6 +592,11 @@ impl Document {
                 _ => None,
             })
             .collect();
+        if let Some((name, _)) = changes.iter().find(|(name, _)| !next.has_parameter(name)) {
+            return Err(DocError::Invalid(format!(
+                "configuration `{row}`: the column `param:{name}` sets `{name}`, which the design has no more: delete that column"
+            )));
+        }
         next.change_params_atomic(&changes).map_err(|e| DocError::Invalid(format!("configuration `{row}`: {e}")))?;
         for (c, v) in self.configs.columns.iter().zip(&r.cells) {
             if v.len() > 4096 {
@@ -572,6 +632,10 @@ impl Document {
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
                         next.materials.insert(body.clone(), material);
+                    }
+                    // Without an entry it would follow its frame, not be the default.
+                    None if self.default_cell_is_kept(body) => {
+                        next.materials.insert(body.clone(), DEFAULT_MATERIAL.into());
                     }
                     None => {
                         next.materials.remove(body);
@@ -917,7 +981,7 @@ impl Document {
                 self.config_current(c)
                     .is_some_and(|current| current.chars().filter(|c| !c.is_whitespace()).eq(expected.chars().filter(|c| !c.is_whitespace())))
             }
-            Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.materials.get(body) == m.as_ref()),
+            Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.column_material(body) == m.unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => appearance_cell(v).is_ok_and(|look| self.appearances.bodies.get(body) == look.as_ref()),
             Column::ComponentAppearance(id) => appearance_cell(v).is_ok_and(|look| self.appearances.components.get(id) == look.as_ref()),
             Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),
@@ -1133,6 +1197,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         }
     }
 

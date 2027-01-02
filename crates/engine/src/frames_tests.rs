@@ -679,6 +679,124 @@ fn a_surface_revolve_axis_maps_into_a_moved_component() {
     }
 }
 
+/// Part placed by `place`, or left where it is, and active, with a 3 by 6 rectangle on the world XZ
+/// plane, 2 mm off the world Z axis and 10 mm up.
+fn part_with_a_ring_profile(place: Option<&Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [50, 0, 0], "body_name": "Block"}));
+    if let Some(place) = place {
+        run(&mut s, "occurrence.move", place.clone());
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 10], "p1": [5, 16]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// X, Y or Z given to a revolve is the world's axis in a moved or turned component (#37646), as the
+/// same axis given as `{origin, dir}` is, for a new revolve and for one that is redefined.
+#[test]
+fn a_revolve_about_a_world_axis_by_name_turns_about_it_in_a_placed_component() {
+    let places = [
+        json!({"occurrence": "Part:1", "translate": [20, 0, 0]}),
+        json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "90 deg"}),
+        json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}),
+        json!({"occurrence": "Part:1", "translate": [7, -3, 11], "axis": [1, 2, 3], "angle": "40 deg"}),
+    ];
+    let line = json!({"origin": [0, 0, 0], "dir": [0, 0, 1]});
+    for command in ["solid.revolve", "surface.revolve"] {
+        let params = |axis: &Value| {
+            let mut p = json!({"sketch": "Ring", "profiles": [0], "axis": axis, "name": "Turn", "body_name": "Turned"});
+            if command == "solid.revolve" {
+                p["operation"] = json!("new");
+            }
+            p
+        };
+        for place in &places {
+            for axis in [json!("Z"), json!({"type": "world", "axis": "Z"}), line.clone()] {
+                let mut s = part_with_a_ring_profile(Some(place));
+                run(&mut s, command, params(&axis));
+                let (lo, hi) = world_bbox(&s, "Turned");
+                let whole = |lo: Vec3, hi: Vec3| lo.dist(Vec3::new(-5.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(5.0, 5.0, 16.0)) < 0.05;
+                assert!(whole(lo, hi), "{command} {axis} after {place}: {lo:?} {hi:?}");
+                if command == "solid.revolve" {
+                    let ring = std::f64::consts::PI * (25.0 - 4.0) * 6.0;
+                    let v = run(&mut s, "inspect.measure", json!({"bodies": ["Turned"]}))["total"]["volume_mm3"].as_f64().unwrap();
+                    assert!((v - ring).abs() < 1e-3 * ring, "{axis} after {place}: {v} instead of {ring}");
+                }
+            }
+            // One about another line of the sketch's plane, redefined to turn about Z.
+            let mut s = part_with_a_ring_profile(Some(place));
+            run(&mut s, command, params(&json!({"origin": [-1, 0, 0], "dir": [0, 0, 1]})));
+            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(&json!("Z"))}));
+            let (lo, hi) = world_bbox(&s, "Turned");
+            assert!(lo.dist(Vec3::new(-5.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(5.0, 5.0, 16.0)) < 0.05, "{command} redefined: {lo:?} {hi:?}");
+        }
+    }
+}
+
+/// A revolve saved about Z before its component moved turns about the component's own Z. It keeps
+/// that axis when its saved form is sent back, and takes the world's when Z is given by name.
+#[test]
+fn a_revolve_saved_about_a_named_axis_keeps_it_when_its_component_moves() {
+    for command in ["solid.revolve", "surface.revolve"] {
+        let mut s = part_with_a_ring_profile(None);
+        let params = |axis: Value| {
+            let mut p = json!({"sketch": "Ring", "profiles": [0], "axis": axis, "angle": "360 deg", "name": "Turn", "body_name": "Turned"});
+            if command == "solid.revolve" {
+                p["operation"] = json!("new");
+            }
+            p
+        };
+        run(&mut s, command, params(json!("Z")));
+        let saved = |s: &mut Session| run(s, "timeline.inspect", json!({"feature": "Turn"}))["definition"]["axis"].clone();
+        let named = json!({"type": "world", "axis": "Z"});
+        assert_eq!(saved(&mut s), named, "{command}: a component in place saves the axis by name");
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [20, 0, 0]}));
+        let moved = |s: &Session| {
+            let (lo, hi) = world_bbox(s, "Turned");
+            lo.dist(Vec3::new(15.0, -5.0, 10.0)) < 0.05 && hi.dist(Vec3::new(25.0, 5.0, 16.0)) < 0.05
+        };
+        assert!(moved(&s), "{command}: the revolve moves with its component");
+        // The saved form, and the line it is in the world, as Edit Feature gives it.
+        for axis in [named.clone(), json!({"origin": [20, 0, 0], "dir": [0, 0, 1]})] {
+            run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(axis.clone())}));
+            assert_eq!(saved(&mut s), named, "{command}: {axis}");
+            assert!(moved(&s), "{command}: {axis} moved the revolve");
+        }
+        // The saved form is the component's own axis also when another one was saved.
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "Turn", "command": command, "params": params(json!({"origin": [19, 0, 0], "dir": [0, 0, 1]}))}),
+        );
+        assert_ne!(saved(&mut s), named, "{command}: the premise, a line");
+        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(named.clone())}));
+        assert_eq!(saved(&mut s), named, "{command}: over a line");
+        assert!(moved(&s), "{command}: over a line");
+        // By name: the world's Z, 20 mm from the component's. The profile now stands at x 22 to 25.
+        run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": command, "params": params(json!("Z"))}));
+        let (lo, hi) = world_bbox(&s, "Turned");
+        assert!(lo.dist(Vec3::new(-25.0, -25.0, 10.0)) < 0.2 && hi.dist(Vec3::new(25.0, 25.0, 16.0)) < 0.2, "{command} by name: {lo:?} {hi:?}");
+    }
+}
+
+/// A revolve in the root about Z, of a sketch in a part moved since and not captured: Edit Feature
+/// gives its axis back by name, and changing only the angle leaves the axis as saved (#37646).
+#[test]
+fn a_root_revolve_about_a_named_axis_keeps_it_while_its_sketchs_part_is_moved() {
+    let mut s = part_with_a_ring_profile(None);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let params = |angle: &str| json!({"sketch": "Ring", "profiles": [0], "axis": "Z", "angle": angle, "operation": "new", "name": "Turn", "body_name": "Turned"});
+    run(&mut s, "solid.revolve", params("90 deg"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [20, 0, 0], "capture": false}));
+    assert!(!s.pending_moves.is_empty(), "the move is not captured");
+    run(&mut s, "timeline.redefine", json!({"feature": "Turn", "command": "solid.revolve", "params": params("180 deg")}));
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": "Turn"}))["definition"].clone();
+    assert_eq!(definition["axis"], json!({"type": "world", "axis": "Z"}));
+}
+
 /// A surface revolve about a picked edge of a moved component turns about that edge where it is
 /// shown, as one about the same axis given as `{origin, dir}` does.
 #[test]
@@ -1182,6 +1300,85 @@ fn an_explicit_sketch_plane_is_read_in_the_frame_asked_for() {
         let e = s.execute("sketch.create", &p).expect_err("refused").to_string();
         assert!(e.contains(why), "{p}: {e}");
     }
+}
+
+/// #45065: a plane given without an origin (or with a null one) passes through the world's origin,
+/// as one with `[0, 0, 0]` does, in a moved and in a turned active component.
+#[test]
+fn a_plane_without_an_origin_passes_through_the_worlds_in_a_placed_component() {
+    let stl = std::env::temp_dir().join(format!("solidcraft-45065-{}.stl", std::process::id()));
+    let mut mesh = Session::default();
+    run(&mut mesh, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, -10]}));
+    run(&mut mesh, "file.export", json!({"path": stl.to_str().unwrap()}));
+
+    let moved = json!({"occurrence": "Part:1", "translate": [0, 0, -4], "capture": true});
+    let turned = json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "30 deg", "capture": true});
+    for placement in [moved, turned] {
+        // The planes each command saves, in the component's frame, with `plane` as given.
+        let saved = |origin: Option<Value>| {
+            let with = |key: &str, direction: Value| {
+                let mut plane = json!({"x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+                if key == "normal" {
+                    plane = json!({ "normal": direction });
+                }
+                if let Some(origin) = &origin {
+                    plane["origin"] = origin.clone();
+                }
+                plane
+            };
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+            run(&mut s, "occurrence.move", placement.clone());
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let plane = with("x_dir", Value::Null);
+
+            let sketch = run(&mut s, "sketch.create", json!({"plane": plane, "name": "Made"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let made = s.model.state().sketch(sketch).unwrap().plane;
+
+            let other = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Moved"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.redefine", json!({"sketch": other, "plane": plane}));
+            let redefined = s.model.state().sketch(other).unwrap().plane;
+
+            run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&png_1x1()), "plane": plane, "name": "Picture"}));
+            let (values, _) = s.doc.param_values();
+            let canvas = s.doc.canvases.iter().find(|c| c.name == "Picture").unwrap();
+            let canvas = s.doc.canvas_plane(&values, canvas, &s.model.state()).unwrap();
+
+            run(&mut s, "file.insert_mesh", json!({"path": stl.to_str().unwrap()}));
+            let body = s.model.state().bodies.last().unwrap().name.clone();
+            // Insert Mesh puts it in a component of its own, inside the placed one.
+            let scan = s.doc.components.last().unwrap().name.clone();
+            run(&mut s, "component.activate", json!({ "component": scan }));
+            let stack = run(&mut s, "mesh.section_stack", json!({"body": body, "plane": plane, "from": 1, "to": 3, "spacing": 2}));
+            let first = stack["sketches"][0].as_u64().unwrap();
+            let stacked = s.model.state().sketch(first).unwrap().plane;
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 5], "operation": "new", "body_name": "Block"}));
+            let normal = with("normal", json!([0, 0, 1]));
+            run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": normal}));
+            let mirrored = world_bbox(&s, &s.model.state().bodies.last().unwrap().name);
+
+            let own = run(&mut s, "sketch.create", json!({"plane": plane, "frame": "component", "name": "Own"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let own = s.model.state().sketch(own).unwrap().plane;
+
+            (vec![("sketch.create", made), ("sketch.redefine", redefined), ("canvas.insert", canvas), ("mesh.section_stack", stacked)], mirrored, own)
+        };
+        let (planes, mirrored, _) = saved(Some(json!([0, 0, 0])));
+        for omitted in [None, Some(Value::Null)] {
+            let (without, image, own) = saved(omitted.clone());
+            for ((id, given), (_, expected)) in without.iter().zip(&planes) {
+                assert!(near(given.origin, expected.origin), "{id} {placement} {omitted:?}: {:?} vs {:?}", given.origin, expected.origin);
+            }
+            assert!(near(image.0, mirrored.0) && near(image.1, mirrored.1), "solid.mirror {placement}: {image:?} vs {mirrored:?}");
+            // In the component's own coordinates the default is the component's own origin.
+            assert!(near(own.origin, Vec3::ZERO), "{placement}: {:?}", own.origin);
+        }
+    }
+    let _ = std::fs::remove_file(stl);
 }
 
 /// #3383: a root body joined into a body of a component turned a quarter turn about X stays where
@@ -2082,6 +2279,43 @@ fn a_root_cut_splitting_a_placed_parts_body_leaves_both_pieces_where_the_part_is
     assert_eq!(xs, [(-10.0, 8.0), (12.0, 30.0)]);
 }
 
+/// #45169: a root pattern of two slots splits a placed part's body, then splits one of its own new
+/// pieces again. Every piece stays in the part and where the part is shown: the piece split twice
+/// went to the root, at the part's unplaced place. The part is lifted 20 mm and its bar is
+/// 80 × 20 × 10 at x 0..80; slot A is at x 20..24 and slot B 10 mm to one side of it, both copied
+/// 30 mm along x, so B's copy cuts one of the two pieces A's copy left, on either side.
+#[test]
+fn a_root_pattern_that_splits_a_placed_parts_piece_twice_leaves_it_in_the_part() {
+    for (b, expected) in [
+        (10, [(0.0, 10.0), (14.0, 20.0), (24.0, 40.0), (44.0, 50.0), (54.0, 80.0)]),
+        (30, [(0.0, 20.0), (24.0, 30.0), (34.0, 50.0), (54.0, 60.0), (64.0, 80.0)]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let lift = json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "0 deg", "origin": [0, 0, 0], "translate": [0, 0, 20]});
+        run(&mut s, "occurrence.move", lift);
+        run(&mut s, "component.capture_position", json!({}));
+        for (name, x) in [("A", 20), ("B", b)] {
+            let slot = json!({"length": 4, "width": 40, "height": 20, "corner": [x, -10, 15], "operation": "cut", "targets": ["*"], "name": name});
+            run(&mut s, "solid.box", slot);
+        }
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["A", "B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let part = s.doc.components.iter().find(|c| c.name == "Part").map(|c| c.id).expect("Part");
+        let state = s.model.state();
+        let mut xs = Vec::new();
+        for body in &state.bodies {
+            let (min, max) = world_bbox(&s, &body.name);
+            assert_eq!(s.doc.model_body_component(body), part, "B at {b}: {} belongs to Part", body.name);
+            assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 30.0).abs() < 1e-6, "B at {b}: {} is at z {}..{}", body.name, min.z, max.z);
+            xs.push((min.x.round(), max.x.round()));
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, expected, "B at {b}");
+    }
+}
+
 /// Adding primitives after a Combine (which marks `placement_local` false) evaluates the timeline
 /// once per command instead of twice, skips `param_rename_from` when feature counts differ, and
 /// avoids building `world_state()` in `frames::to_local` for identity active-frame primitives
@@ -2801,6 +3035,79 @@ fn multi_body_split_face_uses_the_canonical_path_for_a_nested_component() {
     for (body, y) in [("Nested", 5.0), ("A", 20.0)] {
         assert_eq!(face_areas(&mut s, body).len(), 7);
         assert!(has_edge_at(&mut s, body, Vec3::new(5.0, y, 10.0)));
+    }
+}
+
+/// A part inside an assembly that is placed twice, the second time turned: a fixed plane given with
+/// the body's name goes by the placement shown by that name, not by the one listed first (#46106).
+/// The block is 40 x 30 x 20 mm and the plane 5 mm up its 30 mm side: 40 x 5 x 20 mm are cut off.
+#[test]
+fn a_fixed_plane_goes_by_the_named_placement_of_a_nested_part() {
+    let build = || {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}))["component"].clone();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}))["occurrence"].clone();
+        run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
+        assert_ne!(s.body_frames()[0].0, "Block", "the second placement is listed first");
+        s
+    };
+    let plane = json!({"origin": [20, 5, 10], "normal": [0, 1, 0]});
+    let mut s = build();
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": plane}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let volume = |name: &str| measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!((volume("Block") - 20_000.0).abs() < 1e-3 && (volume("Block (1)") - 4_000.0).abs() < 1e-3, "{measured}");
+    let mut s = build();
+    let made = run(&mut s, "solid.parting_draft", json!({"body": "Block", "angle": "3 deg", "plane": plane}));
+    let kind = serde_json::to_value(&s.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind).unwrap();
+    assert_eq!(kind["plane"]["plane"]["origin"], json!([20.0, 5.0, 10.0]), "{kind}");
+}
+
+/// The same part in an assembly placed twice, edited in the second, turned placement: the body's name
+/// and a plane given by name are both read there, so the part's own XY splits it as in the first one
+/// (#46106). The block is 40 x 30 x 20 mm from 5 mm below XY: 6000 and 18000 mm³, and 8400 and 15600
+/// by the part's own plane 2 mm higher. So it does where the assembly splits it, and where the split is
+/// edited after a later feature has removed the body.
+#[test]
+fn a_named_plane_goes_with_the_named_body_in_the_active_placement_of_a_nested_part() {
+    for second in [false, true] {
+        for (active, plane, halves) in
+            [("part", "XY", [6_000.0, 18_000.0]), ("part", "Mid", [8_400.0, 15_600.0]), ("assembly", "XY", [6_000.0, 18_000.0])]
+        {
+            let case = format!("{plane}, {active} active, in its second placement: {second}");
+            let mut s = Session::default();
+            let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}))["component"].clone();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, -5], "body_name": "Block"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 2, "name": "Mid"}));
+            let inner = s.doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+            let first = s.doc.occurrences.iter().find(|o| json!(o.component) == sub).unwrap().id;
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            let copy = run(&mut s, "occurrence.copy", json!({"component": sub, "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
+            let outer = if second { copy } else { first };
+            if active == "part" {
+                run(&mut s, "component.activate", json!({"component": part, "occurrence": inner, "path": [outer, inner]}));
+            } else {
+                run(&mut s, "component.activate", json!({"component": sub, "occurrence": outer, "path": [outer]}));
+            }
+            let split = json!({"body": "Block", "plane": plane});
+            let id = run(&mut s, "solid.split_body", split.clone())["feature"].as_u64().unwrap();
+            let st = s.model.state();
+            let mut volumes: Vec<f64> = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert!(volumes.len() == 2 && volumes.iter().zip(halves).all(|(a, b)| (a - b).abs() < 1e-3), "{case}: {volumes:?}");
+            // The split keeps the plane itself, not a copy of where it was.
+            let kind = |s: &Session| serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            let saved = kind(&s);
+            assert!(saved["plane"]["plane"].is_null(), "{case}: {saved}");
+            run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.split_body", "params": split}));
+            assert_eq!(kind(&s), saved, "{case}, edited with the body removed later");
+        }
     }
 }
 
@@ -3839,8 +4146,15 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let mut sweep = edge;
             sweep["sketch"] = json!("Prof");
             sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep.clone());
+            // Square to the block's underside, which the edge lies on (#40204): the face is found
+            // where the part is shown too, or the path would be off it and refused.
+            let under = shown(&frame, 20.0, 15.0, 0.0);
+            let under = if object { json!({"x": under[0], "y": under[1], "z": under[2]}) } else { under };
+            sweep["orientation"] = json!({"faces": [under], "body": "Block"});
+            sweep["body_name"] = json!("Square");
             run(&mut s, "solid.sweep", sweep);
-            for body in ["Tube", "Rail"] {
+            for body in ["Tube", "Rail", "Square"] {
                 let got = body_volume(&s, body);
                 assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
             }
@@ -3848,7 +4162,7 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let designed = Vec3::new(20.0, 0.0, 0.0);
             let shown_middle = solidcraft_doc::apply_point(&frame, designed);
             let lies_about = |s: &Session, about: Vec3| {
-                for body in ["Tube", "Rail"] {
+                for body in ["Tube", "Rail", "Square"] {
                     let (lo, hi) = world_bbox(s, body);
                     let middle = (lo + hi) * 0.5;
                     assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
@@ -3913,4 +4227,193 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     let centre = s.execute("construct.point.center", &json!({"of": {"face": [20, 0, 0]}, "name": "Middle"}));
     assert!(centre.is_err(), "{centre:?}");
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
+}
+
+/// #40140: a redefine with the values a feature was made with, in the world, leaves it as it was.
+#[test]
+fn an_unchanged_edit_in_a_moved_or_turned_part_changes_nothing() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    };
+    let cylinder = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"}));
+    };
+    let profile = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let rib = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 30], [40, 30]], "ids": ["a"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let rib_params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2});
+    // The parameters with the points (`true`) and directions, in the part's own coordinates.
+    type Case<'a> = (&'static str, &'a dyn Fn(&mut Session), Value, Vec<(&'static str, bool, Vec3)>);
+    let v = Vec3::new;
+    let cases: Vec<Case> = vec![
+        ("surface.extrude", &profile, json!({"sketch": "S", "profiles": "all"}), vec![("/to", true, v(20.0, 15.0, 30.0))]),
+        ("solid.rib", &rib, rib_params.clone(), vec![("/pull", false, v(0.0, 0.0, 1.0))]),
+        ("solid.web", &rib, rib_params, vec![("/pull", false, v(0.0, 0.0, 1.0))]),
+        (
+            "construct.plane.tangent",
+            &cylinder,
+            json!({"face": {}}),
+            vec![("/face/face", true, v(20.0, 10.0, 10.0)), ("/at", true, v(20.0, 10.0, 10.0))],
+        ),
+        (
+            "construct.plane.midplane",
+            &block,
+            json!({"a": {}, "b": {}}),
+            vec![("/a/face", true, v(0.0, 15.0, 10.0)), ("/b/face", true, v(40.0, 15.0, 10.0))],
+        ),
+        ("construct.plane.along_path", &block, json!({"path": {}, "t": 0.25}), vec![("/path/edge", true, v(20.0, 0.0, 20.0))]),
+        (
+            "construct.plane.square_to_line",
+            &block,
+            json!({"line": {}, "point": {}}),
+            vec![("/line/edge", true, v(20.0, 0.0, 20.0)), ("/point/vertex", true, v(0.0, 30.0, 20.0))],
+        ),
+    ];
+    // The second one puts the block's back edge where its front edge is picked.
+    let placings =
+        [json!({"translate": [100, 0, 10]}), json!({"translate": [0, 30, 0]}), json!({"matrix": [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0]]})];
+    let mut failed = Vec::new();
+    for (command, build, params, values) in &cases {
+        for placing in &placings {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            build(&mut s);
+            let mut mv = placing.clone();
+            mv["occurrence"] = json!("Part:1");
+            run(&mut s, "occurrence.move", mv);
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let frame = s.active_component_frame();
+            let mut shown = params.clone();
+            for (at, point, value) in values {
+                let w = if *point { solidcraft_doc::apply_point(&frame, *value) } else { solidcraft_doc::apply_vector(&frame, *value) };
+                let (parent, key) = at.rsplit_once('/').unwrap();
+                shown.pointer_mut(parent).unwrap()[key] = json!([w.x, w.y, w.z]);
+            }
+            let id = run(&mut s, command, shown.clone())["feature"].as_u64().unwrap();
+            let before = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            let size = run(&mut s, "inspect.measure", json!({}));
+            let edit = s.execute("timeline.redefine", &json!({"feature": id, "command": command, "params": shown, "world": true}));
+            if let Err(e) = edit {
+                failed.push(format!("{command} {placing}: {e}"));
+                continue;
+            }
+            let after = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            if !alike(&before, &after) {
+                failed.push(format!("{command} {placing}: {before} became {after}"));
+            }
+            let now = run(&mut s, "inspect.measure", json!({}));
+            if !alike(&size["total"], &now["total"]) {
+                failed.push(format!("{command} {placing}: {} became {}", size["total"], now["total"]));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "after an unchanged edit:\n{}", failed.join("\n"));
+}
+
+/// The same values, numbers to a millionth: a turned part's points come back with float dust.
+fn alike(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-6,
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| alike(v, w))),
+        _ => a == b,
+    }
+}
+
+/// A Rib's pull sent back as `timeline.inspect` prints it, in the part's coordinates, is kept
+/// as saved, as a Draft's is; `world: true` reads it in the world.
+#[test]
+fn a_ribs_saved_pull_sent_back_stays_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], [40, 30]], "ids": ["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, 1]});
+    let id = run(&mut s, "solid.rib", params.clone())["feature"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0]]}));
+    let before = s.doc.feature(id).unwrap().kind.clone();
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.rib", "params": params}));
+    assert_eq!(s.doc.feature(id).unwrap().kind, before, "{reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("`pull`")), "{reply}");
+    let turned = json!({"feature": id, "command": "solid.rib", "world": true,
+        "params": {"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, -1, 0]}});
+    run(&mut s, "timeline.redefine", turned);
+    assert!(alike(&serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap(), &serde_json::to_value(&before).unwrap()));
+}
+
+/// A pattern in the root whose source stands in a moved component, ending To Object on the
+/// plate's far edge: the copies are spaced from where the source is shown, as they are with the
+/// component left where it was made (#40322). Plate 80 x 40 x 10 with a boss at (15, 20); the
+/// three copies lie 15, 47.5 and 80 along the plate, so the boss count and place are those.
+#[test]
+fn a_to_object_pattern_measures_a_moved_source_where_it_is_shown() {
+    for shift in [0.0, 100.0] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [15, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [shift, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let v0 = body_volume(&s, "Plate");
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [80.0 + shift, 20, 10]}}),
+        );
+        // The last copy ends at x = 80 along the plate: half of its boss stands over the edge.
+        let (_, max) = world_bbox(&s, "Plate");
+        assert!((max.x - (82.0 + shift)).abs() < 1e-2, "shift {shift}: {max:?}");
+        assert!(body_volume(&s, "Plate") > v0, "shift {shift}");
+    }
+}
+
+/// The same with a hole as the source, and with the component turned after the body was moved
+/// inside it: each is measured where it is shown (#40322).
+#[test]
+fn a_to_object_pattern_measures_a_hole_and_a_turned_source_where_they_are_shown() {
+    let part = |s: &mut Session| {
+        run(s, "component.create", json!({"name": "P", "grounded": false}));
+        run(s, "solid.box", json!({"length": 80, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    };
+    let bore = std::f64::consts::PI * 2.0 * 2.0 * 5.0;
+
+    // Holes at x = 115, 147.5 and 180: the last is half over the plate's end.
+    let mut s = Session::default();
+    part(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 4, "depth": 5, "name": "C"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let v0 = body_volume(&s, "Plate");
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [180, 20, 10]}}),
+    );
+    let cut = v0 - body_volume(&s, "Plate");
+    assert!((cut - 1.5 * bore).abs() < 1e-3, "cut {cut}, want {}", 1.5 * bore);
+
+    // The boss is shown at y = 25 and the edge at y = 90, so the last copy ends at y = 92.
+    let mut s = Session::default();
+    part(&mut s);
+    run(&mut s, "solid.cylinder", json!({"base": [15, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "P:1", "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["C"], "dir1": [0, 1, 0], "count1": 3, "name": "Pat", "reference1": {"edge": [-20, 90, 10]}}),
+    );
+    let (_, max) = world_bbox(&s, "Plate");
+    assert!((max.y - 92.0).abs() < 1e-2, "{max:?}");
 }

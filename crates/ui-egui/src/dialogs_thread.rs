@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::thread::LocalKey;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::thread_forms::{self as threads, ClassLimitsMm, ScrewThread, SteepFlank, ThreadHand, ThreadTip};
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, ThreadLimit, ThreadRunout};
@@ -872,6 +873,11 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Does the thread run a typed length, not the whole face or up to a place?
+    pub(crate) fn has_length(&self) -> bool {
+        self.extent == LENGTH
+    }
+
     /// A taper has a direction even at full length. Use the actual size, since a single
     /// series can include both tapered and parallel threads (Rc and Rp).
     pub fn starts_at_an_end(&self, doc: &Document, designation: &str) -> bool {
@@ -1608,6 +1614,69 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
     let Some(Sel::Face { body, point, .. }) = picks.first() else { return None };
     let world = crate::open_meshing::session_world(s);
     solidcraft_engine::kernel::cylinder_face_at(&world.body(body)?.body, *point).map(|c| (c.internal, 2.0 * c.radius))
+}
+
+/// What [`start`] was worked out for, besides the model.
+#[derive(PartialEq)]
+struct StartKey {
+    body: String,
+    point: Vec3,
+    series: ThreadItem,
+    designation: Option<String>,
+    from: Option<Vec3>,
+    offset: f64,
+    modeled: bool,
+}
+
+type Start = Option<(Vec3, Vec3)>;
+
+thread_local! {
+    static START: RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::ModelState>, StartKey, Start)>> = const { RefCell::new(None) };
+}
+
+/// Where the thread of the first picked face starts, beside the pick, and the way it runs from
+/// there, as the rebuild finds them (#41268); none while the command would refuse to choose an
+/// end. Kept until the model or what it depends on changes: it is asked for in every frame, and
+/// the Length pulled there does not change it.
+pub(crate) fn start(app: &crate::SolveApp, d: &Dialog) -> Start {
+    let Kind::Thread { designation, options, .. } = &d.kind else { return None };
+    let Sel::Face { body, point, .. } = d.inputs.first()?.items.first()? else { return None };
+    let doc = &app.session.doc;
+    let typed = options.offset.trim();
+    let key = StartKey {
+        body: body.clone(),
+        point: *point,
+        series: options.series,
+        designation: (!designation.trim().is_empty()).then(|| evaluated_designation(doc, designation)),
+        from: d.inputs.iter().find(|i| i.label == START_END).and_then(|i| match i.items.first()? {
+            Sel::Edge { point, .. } | Sel::Vertex { point, .. } => Some(*point),
+            _ => None,
+        }),
+        offset: if typed.is_empty() { 0.0 } else { doc.eval(typed, solidcraft_engine::doc::expr::Kind::Length).ok()? },
+        modeled: d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
+    };
+    let world = crate::open_meshing::session_world(&app.session);
+    let model = std::sync::Arc::downgrade(&world);
+    START.with(|slot| {
+        if let Some((known, asked, start)) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(known, &model)
+            && *asked == key
+        {
+            return *start;
+        }
+        let mut state = solidcraft_engine::doc::ModelState::default();
+        state.bodies = world.bodies.iter().filter(|candidate| candidate.name == *body).cloned().collect();
+        let ask = solidcraft_engine::doc::ThreadStartAsk {
+            series: key.series,
+            designation: key.designation.as_deref(),
+            from: key.from,
+            offset: key.offset,
+            modeled: key.modeled,
+        };
+        let start = solidcraft_engine::doc::thread_start_in(&state, key.point, &ask).ok();
+        *slot.borrow_mut() = Some((model, key, start));
+        start
+    })
 }
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,

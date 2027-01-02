@@ -3671,6 +3671,12 @@ mod tests {
     /// sides of the axis, and so does the profile: 1, not a refusal. So do the profiles the
     /// controls cannot bound, a weight below or at zero (the quadratic with controls
     /// `(-1, 0)`, `(-2, 1)`, `(-1, 2)` and the middle weight -0.5 or 0).
+    /// Three profiles reach the axis and read -1: the controls of the first moved by their
+    /// largest `x` so that control 6 lies on the axis (the profile itself keeps 3.53e-3 from
+    /// it), the same moved on by the side's zero `EFF_ZERO (1 + size)` (5e-12 with size 4),
+    /// and the first's controls scaled by `(11 - i) / 11`, which ends on the axis. Each lies
+    /// on the true offset 0.1 away from the axis, and the first two 1e-3 towards it, which
+    /// leaves room to the axis: read +1, the offset would go the other way.
     #[test]
     fn a_generator_of_any_degree_has_its_side_read_or_kept() {
         let k = k();
@@ -3689,11 +3695,21 @@ mod tests {
         let behind = profile(&|i| -2.0 + 0.3 * det::sin(1.3 * i));
         let ahead = profile(&|i| 2.0 - 0.3 * det::sin(1.3 * i));
         let across = profile(&|i| -1.0 + 2.0 * i / 11.0 + 0.3 * det::sin(1.3 * i));
+        let last = (0..12).fold(f64::NEG_INFINITY, |m, i| {
+            m.max(-2.0 + 0.3 * det::sin(1.3 * f64::from(i)))
+        });
+        let touching = profile(&|i| -2.0 + 0.3 * det::sin(1.3 * i) - last);
+        let zero = EFF_ZERO * (1.0 + 4.0);
+        let grazing = profile(&|i| -2.0 + 0.3 * det::sin(1.3 * i) - last + zero);
+        let ending = profile(&|i| (-2.0 + 0.3 * det::sin(1.3 * i)) * (11.0 - i) / 11.0);
         let mut wrong = Vec::new();
         for (name, gen, want) in [
             ("behind", &behind, -1.0),
             ("ahead", &ahead, 1.0),
             ("across", &across, 1.0),
+            ("touching", &touching, -1.0),
+            ("grazing", &grazing, -1.0),
+            ("ending on the axis", &ending, -1.0),
         ] {
             match side(gen) {
                 Ok(got) if got == want => {}
@@ -3744,7 +3760,85 @@ mod tests {
                 }
             }
         }
+        // `d` away from the axis, unswapped: towards it by no more than leaves room to it
+        for (name, gen, by) in [
+            ("touching", &touching, &[0.1, -1e-3][..]),
+            ("grazing", &grazing, &[0.1, -1e-3][..]),
+            ("ending on the axis", &ending, &[0.1][..]),
+        ] {
+            for swap in [false, true] {
+                let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+                let mut s = SurfOfRevolution::new(
+                    &k,
+                    gen.clone(),
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    domain,
+                    swap,
+                )
+                .unwrap();
+                s.make_nurb(&k).unwrap();
+                let surface = Surface::from(s.clone());
+                for &away in by {
+                    let d = if swap { -away } else { away };
+                    match surface.create_offset_surface(&k, d, 1e-6) {
+                        Ok(Some(off)) => {
+                            let e = distance_to_the_offset_profile(&s, &off, d, 0.02, 0.98);
+                            if e.is_nan() || e > 1e-6 {
+                                wrong.push(format!("{name}, swapped {swap}, by {d}: {e:.3e} off"));
+                            }
+                        }
+                        Ok(None) => {
+                            wrong.push(format!("{name}, swapped {swap}, by {d}: no offset"));
+                        }
+                        Err(e) => wrong.push(format!("{name}, swapped {swap}, by {d}: {e}")),
+                    }
+                }
+            }
+        }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// solidcraft#42740: the cubic profile `x = (-1, 0.328667, 0.328667, -1)`,
+    /// `z = (0, 4/3, 8/3, 4)` lies behind the axis, 3.5e-3 from it at its middle. Elevated to
+    /// degree 11, its controls run from -1 to 0.0871, across the axis. Its side is still -1, and
+    /// an offset away from the axis stays on the profile's side of the axis.
+    #[test]
+    fn a_degree_11_profile_behind_the_axis_with_controls_across_it_offsets_on_its_side() {
+        let k = k();
+        let cubic = NurbCurve::new(
+            vec![
+                CPoint::new(-1.0, 0.0, 0.0, NOW),
+                CPoint::new(0.328667, 0.0, 4.0 / 3.0, NOW),
+                CPoint::new(0.328667, 0.0, 8.0 / 3.0, NOW),
+                CPoint::new(-1.0, 0.0, 4.0, NOW),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let elevated = cubic.elevate_degree(8).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(elevated, 3, false));
+        assert_eq!(
+            super::super::p2::generator_side(&k, &gen, Vec3::ZERO, Vec3::X).unwrap(),
+            -1.0
+        );
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        for swap in [false, true] {
+            let mut s =
+                SurfOfRevolution::new(&k, gen.clone(), Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let surface = Surface::from(s.clone());
+            let d = if swap { -0.1 } else { 0.1 };
+            let off = surface
+                .create_offset_surface(&k, d, 1e-6)
+                .unwrap()
+                .expect("an offset away from the axis");
+            let error = distance_to_the_offset_profile(&s, &off, d, 0.02, 0.98);
+            assert!(error <= 1e-6, "swap {swap}: {error:.3e} off");
+        }
     }
 
     /// A profile a hair off the X axis's half plane is measured from itself too: the line from

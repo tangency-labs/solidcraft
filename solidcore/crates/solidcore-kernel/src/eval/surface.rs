@@ -309,6 +309,15 @@ impl SurfaceEval {
         self.derivs(uv[0], uv[1]).map(|d| d.0)
     }
 
+    /// Natural normal, including the spline evaluator's limit at a pole.
+    pub(super) fn natural_normal(&self, [u, v]: [f64; 2]) -> Option<Vec3> {
+        if let Self::Eval(s @ EvalSurface::Nurbs(_), _) = self {
+            return s.eval(u, v).ok().map(|(_, n)| n);
+        }
+        let (_, du, dv) = self.derivs(u, v)?;
+        du.cross(dv).normalized()
+    }
+
     /// Whether the natural orientations of two qualified coplanar supports
     /// oppose each other. Each parameter rectangle must have a regular interior.
     pub fn opposed_to(
@@ -319,8 +328,7 @@ impl SurfaceEval {
     ) -> Option<bool> {
         let normal = |surface: &Self, domain: [[f64; 2]; 2]| {
             let [u, v] = domain.map(|[a, b]| a + (b - a) * 0.37);
-            let (_, du, dv) = surface.derivs(u, v)?;
-            du.cross(dv).normalized()
+            surface.natural_normal([u, v])
         };
         Some(normal(self, domain)?.dot(normal(support, support_domain)?) < 0.0)
     }
@@ -377,6 +385,16 @@ impl SurfaceEval {
     pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
         match self {
             SurfaceEval::Eval(e, _) => e.spline_line_derivatives(uv, direction),
+            _ => None,
+        }
+    }
+
+    /// The partials of a spline on the side of a knot a face keeps, where the face's boundary runs
+    /// along it ([`EvalSurface::partials_kept`]). `None` elsewhere and on every other surface.
+    #[must_use]
+    pub fn partials_kept(&self, uv: [f64; 2], run: Vec3, along: Vec3) -> Option<Partials> {
+        match self {
+            SurfaceEval::Eval(e, _) => e.partials_kept(uv, run, along),
             _ => None,
         }
     }
@@ -510,6 +528,20 @@ impl SurfaceEval {
         let d = p - q;
         let sideways = d - n * (d.dot(n) / nn);
         Some(sideways.length() <= reach)
+    }
+
+    /// Whether this surface's natural normal (`∂S/∂u × ∂S/∂v`) and `other`'s, each at the point of
+    /// its surface nearest `p`, lean against each other: are more than a right angle apart. `None`
+    /// where a surface has no point for `p` or its partials are parallel there (a pole, an apex).
+    pub fn normals_oppose(&self, other: &SurfaceEval, p: Vec3) -> Option<bool> {
+        let normal = |s: &SurfaceEval| {
+            let [u, v] = s.project(p, None, f64::INFINITY)?;
+            let (_, su, sv) = s.derivs(u, v)?;
+            let n = su.cross(sv);
+            let nn = n.dot(n);
+            (nn > 0.0 && nn.is_finite()).then_some(n)
+        };
+        Some(normal(self)?.dot(normal(other)?) < 0.0)
     }
 
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
@@ -841,21 +873,8 @@ const GAUSS4: [(f64, f64); 4] = [
 /// surface and an axis of no length.
 #[must_use]
 pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach: f64) -> bool {
-    let (own_origin, own_axis) = match surface {
-        Surface::Cylinder { frame, .. }
-        | Surface::Cone { frame, .. }
-        | Surface::Sphere { frame, .. }
-        | Surface::Torus { frame, .. } => {
-            let own = Axis2Placement::new(v3(frame.origin), v3(frame.x_axis), v3(frame.y_axis));
-            (own.origin(), own.z_axis())
-        }
-        Surface::PlacedRevolution {
-            origin,
-            axis,
-            matrix,
-            ..
-        } => Transform { m: *matrix }.transform_line(v3(*origin), v3(*axis)),
-        _ => return false,
+    let Some((own_origin, own_axis)) = turning_line(surface) else {
+        return false;
     };
     let line = |origin: Vec3, axis: Vec3| {
         let mut line = Axis2Placement::from_plane(axis.unit_axis_direction(0.0)?, 0.0);
@@ -866,6 +885,68 @@ pub fn turns_about(surface: &Surface, origin: Vec3, axis: Vec3, tol: f64, reach:
         (Some(own), Some(line)) => own.are_coaxial(&line, tol, reach),
         _ => false,
     }
+}
+
+/// A point on the line `surface` is turned about, and the line's direction (any length): the
+/// frame's z of a cylinder, cone, sphere or torus, or a placed revolution's axis mapped by its
+/// matrix. `None` for any other surface.
+fn turning_line(surface: &Surface) -> Option<(Vec3, Vec3)> {
+    match surface {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Sphere { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            let own = Axis2Placement::new(v3(frame.origin), v3(frame.x_axis), v3(frame.y_axis));
+            Some((own.origin(), own.z_axis()))
+        }
+        Surface::PlacedRevolution {
+            origin,
+            axis,
+            matrix,
+            ..
+        } => Some(Transform { m: *matrix }.transform_line(v3(*origin), v3(*axis))),
+        _ => None,
+    }
+}
+
+/// Whether the curve through `points` (in order, on `surface`) runs down it as the line that closes
+/// a turned or an extruded face does: every point lies within `tol` of the line from the first to
+/// the last, or of one half plane from the line the surface is turned about. A helix round a coil
+/// and the long way round a bent pipe do neither. `false` for fewer than two points, or a curve
+/// that starts and ends at one point and is in no such half plane.
+#[must_use]
+pub fn runs_down(surface: &Surface, points: &[Vec3], tol: f64) -> bool {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let straight = (*last - *first)
+        .unit_axis_direction(0.0)
+        .is_some_and(|along| {
+            points
+                .iter()
+                .all(|p| (*p - *first).cross(along).length() <= tol)
+        });
+    straight || points.len() > 1 && in_a_half_plane(surface, points, tol) == Some(true)
+}
+
+/// Whether `points` lie within `tol` of one half plane from the line `surface` is turned about:
+/// that of the point farthest from the line. `None` where it is not turned, or all are on the line.
+fn in_a_half_plane(surface: &Surface, points: &[Vec3], tol: f64) -> Option<bool> {
+    let (origin, axis) = turning_line(surface)?;
+    let axis = axis.unit_axis_direction(0.0)?;
+    let out = |p: &Vec3| {
+        let from = *p - origin;
+        from - axis * from.dot(axis)
+    };
+    let far = points
+        .iter()
+        .map(out)
+        .max_by(|a, b| a.length().total_cmp(&b.length()))?;
+    let way = far.unit_axis_direction(tol)?;
+    Some(points.iter().map(out).all(|w| {
+        let along = w.dot(way);
+        (w - way * along).length() <= tol && along >= -tol
+    }))
 }
 
 /// Pieces each pcurve is integrated in, and how many Gauss panels cover a v range.

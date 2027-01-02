@@ -220,6 +220,9 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
 /// meant is named in `left_out`. `bodies`: the bodies the copy keeps.
 fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<String>) -> Document {
     let mut flat = doc.clone();
+    for body in bodies {
+        flat.keep_material_in_force(body);
+    }
     flat.features.clear();
     flat.marker = None;
     flat.params.clear();
@@ -240,9 +243,11 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.materials.retain(|b, _| keep(b));
     flat.print_faces.retain(|b, _| keep(b));
     flat.collision_shapes.retain(|b, _| keep(b));
+    flat.body_visual_styles.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
     flat.triangle_edge_bodies.retain(keep);
     flat.massless_bodies.retain(keep);
+    flat.body_masses.retain(|b, _| keep(b));
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
     flat.identification.bodies.retain(|b, _| keep(b));
@@ -272,6 +277,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         left_out.push(format!("{} weld symbols", doc.welds.len()));
         flat.welds.clear();
         flat.weld_sequence.clear();
+    }
+    if !doc.measurements.is_empty() {
+        left_out.push(format!("{} kept measurements: their faces and edges are named by the history", doc.measurements.len()));
+        flat.measurements.clear();
     }
     if !doc.design_notes.entries.is_empty() {
         left_out.push("the Assistant's saved notes: they are about the history".into());

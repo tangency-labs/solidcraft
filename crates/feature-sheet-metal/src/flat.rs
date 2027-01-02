@@ -61,6 +61,7 @@
 //! | [`inside_corner_depth`]      | `crates/doc`'s `sheet_eval`          |
 //! | [`corner_spread`]            | `crates/doc`'s `sheet_eval`          |
 //! | [`stretch_through`]          | `crates/doc`'s `slit_edge`           |
+//! | [`free_stretches`]           | `crates/doc`'s `parted_beside_flanges` |
 //! | [`opening_corner_slit`]      | `crates/doc`'s `cut_opening_corners` |
 //! | [`opening_corner_apart`]     | `crates/doc`'s `cut_opening_corners` |
 //! | [`wall_to_corner`]           | `crates/doc`'s `cut_opening_corners` |
@@ -72,6 +73,7 @@
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
 //! | [`shared_sides`]             | `crates/doc`'s `refuse_overlaps`     |
 //! | [`join_stretches`]           | `crates/doc`'s `refuse_overlaps`     |
+//! | [`uncut_stretches`]          | `crates/doc`'s `cut_along`           |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
@@ -107,7 +109,7 @@ pub use bead::{
     BeadAgainst, BeadRefusal, CREASE_TOL, MIN_BEAD_RADIUS, MIN_BEND_RISE, bead_against, bead_flank_angle, bead_footprint, bead_form, bead_note,
     bead_outline, line_in_chart, segment_in_region,
 };
-pub use contour::{ContourRefusal, offset_closed_contour, offset_contour};
+pub use contour::{ContourRefusal, contour_line_too_short, offset_closed_contour, offset_contour};
 pub use corner_tail::{
     CornerTailParent, CornerTailWithHistory, retarget_corner_tail, retarget_corner_tail_with_history, set_back_past, set_back_past_to_line,
     set_back_past_to_line_with_history, set_back_past_with_history,
@@ -119,13 +121,13 @@ pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
 #[cfg(feature = "test-support")]
 pub use layout::{folds_so_far, the_flat_fails_from_now_on};
-pub use meet::{join_stretches, overlap_across, rip_gap_limit, shared_edge_ways, shared_sides, zone_middle, zones_cross};
+pub use meet::{join_stretches, overlap_across, rip_gap_limit, shared_edge_ways, shared_sides, uncut_stretches, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
 
 pub use slit::{
-    ApartCorner, corner_spread, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across,
+    ApartCorner, corner_spread, free_stretches, inside_corner_depth, inside_corner_slit, opening_corner_apart, opening_corner_slit, slit_side_across,
     stretch_through, tear_slit, wall_beyond_slit, wall_to_corner,
 };
 
