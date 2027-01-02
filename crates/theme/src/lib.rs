@@ -660,6 +660,9 @@ pub fn tinted(surface: Color32, hue: Color32) -> (Color32, Color32) {
     (fill, ink)
 }
 
+/// The greys to check contrast on where a picture of any brightness can lie behind.
+pub const PICTURE_GREYS: [Color32; 3] = [Color32::BLACK, Color32::GRAY, Color32::WHITE];
+
 /// Composite a translucent foreground over an opaque background in sRGB for contrast checks.
 pub fn composite(fill: Color32, background: Color32) -> Color32 {
     let rgb = fill.to_srgba_unmultiplied();

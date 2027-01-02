@@ -42,21 +42,27 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
     let top = ui.cursor().top();
     let available_height = ui.available_height();
+    // The pinned buttons start where the rows above them do.
+    let side = ui_kit::Panel::environment_inset();
+    let side = egui::Margin { top: 0, bottom: 0, ..side };
+    let width = ui.available_width() - side.sum().x;
     if matches!(selection, RenderSelection::Object(_)) {
-        let stacked = selection_appearance::footer_stacked(app, ui);
+        let stacked = selection_appearance::footer_stacked(app, ui, width);
         let band = ui_kit::Panel::pinned_footer(ui, "render_appearance_footer", if stacked { 2 } else { 1 }, |ui| {
-            selection_appearance::footer(app, ui, stacked);
+            egui::Frame::NONE.inner_margin(side).show(ui, |ui| selection_appearance::footer(app, ui, stacked));
         });
         crate::scenario::publish_rect("render:appearance-footer", band.response.rect);
     } else if *selection == RenderSelection::Output {
-        let labels =
-            [tr!(app, "cmd.render_start").to_owned(), tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string())];
-        let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), true)
+        let labels = [
+            tr!(app, "render.frame_render_shot").to_owned(),
+            tr!("render.batch_all_shots", count = &app.session.doc.render.setups.len().to_string()),
+        ];
+        let stacked = ui_kit::icon_label_width(ui, &labels[0], Some("play"), false)
             + ui.spacing().item_spacing.x
             + ui_kit::icon_label_width(ui, &labels[1], Some("play"), false)
-            > ui.available_width();
+            > width;
         ui_kit::Panel::pinned_footer(ui, "render_output_footer", if stacked { 2 } else { 1 }, |ui| {
-            output_actions(app, ui, labels, stacked);
+            egui::Frame::NONE.inner_margin(side).show(ui, |ui| output_actions(app, ui, labels, stacked));
             crate::scenario::publish_rect("render:output-footer", ui.min_rect());
         });
     }
@@ -86,11 +92,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
                 RenderSelection::Check => inspector::check_editor(app, ui),
             };
             // The frame supplies the editor's one child scope. Nesting it would change saved section IDs.
-            let response = if matches!(selection, RenderSelection::Nothing) {
-                egui::Frame::NONE.inner_margin(ui_kit::Panel::environment_inset()).show(ui, draw)
-            } else {
-                ui.scope(draw)
-            };
+            let response = egui::Frame::NONE.inner_margin(ui_kit::Panel::environment_inset()).show(ui, draw);
             if matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear)
                 && let Some(before) = before
                 && let Err(error) = setups::persist_editor(app, &before)
@@ -110,11 +112,10 @@ fn output_actions(app: &mut SolveApp, ui: &mut egui::Ui, labels: [String; 2], st
     let draw = |ui: &mut egui::Ui| {
         for ((id, target), label) in [("render.start", "render:output:render"), ("render.batch", "render:output:all-shots")].into_iter().zip(labels) {
             let ready = super::ribbon::action_ready(app, id);
-            let primary = id == "render.start";
-            let response = if ui_kit::icon_label_width(ui, &label, Some("play"), primary) > ui.available_width() {
+            let response = if ui_kit::icon_label_width(ui, &label, Some("play"), false) > ui.available_width() {
                 ui_kit::icon_action(ui, &label, "play", ready.is_ok(), false)
             } else {
-                ui_kit::icon_label_action(ui, &label, Some("play"), ready.is_ok(), primary)
+                ui_kit::icon_label_action(ui, &label, Some("play"), ready.is_ok(), false)
             };
             let response = if let Err(reason) = ready { response.backing_on_disabled_hover_text(reason) } else { response };
             crate::scenario::publish_target(target, response.rect);

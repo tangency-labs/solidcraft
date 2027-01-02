@@ -6067,6 +6067,18 @@ fn render_workspace_chrome_uses_tokens_instead_of_literal_colours() {
     }
 }
 
+/// The Scene panel's header buttons, by object, by look and find, have an icon each (#39157).
+#[test]
+fn the_scene_panels_two_orders_have_icons_of_their_own() {
+    use solidcraft_engine::panels::PanelKind;
+    let mut h = Harness::new();
+    enter(&mut h.app, true).unwrap();
+    h.frames(3);
+    let scene = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_browser").unwrap()).unwrap();
+    let icons: Vec<_> = scene.header_actions.iter().map(|a| a.icon.as_str()).collect();
+    assert_eq!(icons, ["body", "appearance", "zoom"]);
+}
+
 #[test]
 fn render_workspace_shots_toggle_persists_and_design_roundtrip_preserves_state() {
     let mut h = Harness::new();

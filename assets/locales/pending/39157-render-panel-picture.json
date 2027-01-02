@@ -1,0 +1,26 @@
+{
+  "en": {
+    "render.scene_picture": "In this picture"
+  },
+  "ar": {
+    "render.scene_picture": "في هذه الصورة"
+  },
+  "de": {
+    "render.scene_picture": "In diesem Bild"
+  },
+  "he": {
+    "render.scene_picture": "בתמונה הזאת"
+  },
+  "ja": {
+    "render.scene_picture": "この画像の内容"
+  },
+  "ko": {
+    "render.scene_picture": "이 이미지의 구성"
+  },
+  "vi": {
+    "render.scene_picture": "Trong ảnh này"
+  },
+  "zh": {
+    "render.scene_picture": "此图片的内容"
+  }
+}

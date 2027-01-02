@@ -31,6 +31,7 @@ fn bar() -> Bar<'static> {
         size: Default::default(),
         edge: NavigationEdge::Bottom,
         idle: NavigationIdle::Always,
+        behind: solidcraft_theme::PICTURE_GREYS,
         active: false,
         slots: vec![
             slot(0, "fit", NavigationKind::Action, 100.0),

@@ -161,13 +161,37 @@ pub fn navigation_ink(t: &Tokens, fill: NavigationFill) -> egui::Color32 {
 /// WCAG small-text contrast for an active slot's label on its selected fill.
 pub const NAV_ACTIVE_MIN_CONTRAST: f64 = 4.5;
 
-pub fn navigation_opacity(idle: NavigationIdle, active: bool) -> f32 {
+/// WCAG contrast for an idle bar's icons on the bar, faded as they are over what lies behind it.
+pub const NAV_IDLE_MIN_CONTRAST: f64 = 3.0;
+
+/// How strongly the bar is painted; `behind` are the colours that lie behind it.
+pub fn navigation_opacity(t: &Tokens, idle: NavigationIdle, behind: &[egui::Color32], active: bool) -> f32 {
     match idle {
         _ if active => 1.0,
         NavigationIdle::Always => 1.0,
-        NavigationIdle::Fade => NAV_IDLE_OPACITY,
+        NavigationIdle::Fade => navigation_idle_opacity(t, behind),
         NavigationIdle::Hide => 0.0,
     }
+}
+
+/// The strength an idle bar fades to: [`NAV_IDLE_OPACITY`], or as much more as its icons need to
+/// read at [`NAV_IDLE_MIN_CONTRAST`].
+fn navigation_idle_opacity(t: &Tokens, behind: &[egui::Color32]) -> f32 {
+    let reads = |opacity: f32| behind.iter().all(|b| navigation_idle_contrast(t, opacity, *b) >= NAV_IDLE_MIN_CONTRAST);
+    let start = (NAV_IDLE_OPACITY * 100.0).round() as u8;
+    (start..100).map(|percent| f32::from(percent) / 100.0).find(|opacity| reads(*opacity)).unwrap_or(1.0)
+}
+
+/// How a slot's icon contrasts with the bar when the whole bar is painted at `opacity` over
+/// `behind`: the bar's fill shows what is behind it, and the icon the bar.
+pub fn navigation_idle_contrast(t: &Tokens, opacity: f32, behind: egui::Color32) -> f64 {
+    let bar = solidcraft_theme::composite(navigation_surface_fill(t).gamma_multiply(opacity), behind.to_opaque());
+    let icon = solidcraft_theme::composite(navigation_ink(t, NavigationFill::None).gamma_multiply(opacity), bar);
+    solidcraft_theme::contrast_ratio(icon, bar)
+}
+
+fn navigation_surface_fill(t: &Tokens) -> egui::Color32 {
+    t.dialog_body.gamma_multiply(0.97)
 }
 
 pub fn navigation_button(ui: &mut Ui, rect: Rect, button: NavigationButton<'_>) -> Response {
@@ -281,7 +305,7 @@ pub fn navigation_surface(ui: &Ui, rect: Rect, size: NavigationSize, editing: bo
     let t = Tokens::get();
     let frame = super::Container::new(ui.ctx(), super::Surface::Navigation)
         .frame(ui.ctx(), t.dialog_body, crate::frame::Side::Left)
-        .fill(if editing { t.dialog_body } else { t.dialog_body.gamma_multiply(0.97) })
+        .fill(if editing { t.dialog_body } else { navigation_surface_fill(&t) })
         .stroke(egui::Stroke::new(NAV_BORDER, t.dialog_border))
         .corner_radius(NavigationMetrics::for_size(size).radius);
     super::Container::paint_frame(ui.painter(), frame, rect.shrink(NAV_BORDER));

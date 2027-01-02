@@ -659,10 +659,55 @@ fn navigation_board_metrics_and_state_colors_are_shared_in_both_themes() {
         assert_eq!(frame.shadow, Container::menu_frame().shadow, "navigation inherits the shared popup elevation");
     }
     assert_eq!((NAV_POPUP_WIDTH, NAV_CONTEXT_WIDTH, NAV_MORE_WIDTH, NAV_POPUP_GAP), (244.0, 232.0, 200.0, 6.0));
+    let dark = solidcraft_theme::Tokens::dark();
     for (idle, opacity) in [(NavigationIdle::Always, 1.0), (NavigationIdle::Fade, 0.45), (NavigationIdle::Hide, 0.0)] {
-        assert_eq!(navigation_opacity(idle, false), opacity);
-        assert_eq!(navigation_opacity(idle, true), 1.0);
+        assert_eq!(navigation_opacity(&dark, idle, &[dark.viewport_top, dark.viewport_bottom], false), opacity);
+        assert_eq!(navigation_opacity(&dark, idle, &[dark.viewport_top, dark.viewport_bottom], true), 1.0);
     }
+}
+
+/// An idle bar's icons read at 3:1 (WCAG 2.2, 1.4.11) on the theme's own view and, in Render, over
+/// a picture of any brightness (#39157: 2.47:1 on the light backdrop). It fades no less than it did
+/// where its icons already read, and it always fades.
+#[test]
+fn an_idle_bars_icons_read_on_what_lies_behind_it() {
+    use crate::ui_kit::*;
+    use egui::Color32;
+    let (light, dark) = (solidcraft_theme::Tokens::light(), solidcraft_theme::Tokens::dark());
+    for (name, t) in [("light", light), ("dark", dark)] {
+        // The view can have the other theme, or a colour of its own (`Tokens::view`).
+        for view in [light, dark] {
+            let behind = [view.viewport_top, view.viewport_bottom];
+            let opacity = navigation_opacity(&t, NavigationIdle::Fade, &behind, false);
+            assert!((NAV_IDLE_OPACITY..0.8).contains(&opacity), "{name}: {opacity}");
+            for colour in behind {
+                let contrast = navigation_idle_contrast(&t, opacity, colour);
+                assert!(contrast >= 3.0, "{name} on {colour:?}: {contrast}");
+            }
+        }
+        let opacity = navigation_opacity(&t, NavigationIdle::Fade, &solidcraft_theme::PICTURE_GREYS, false);
+        assert!((NAV_IDLE_OPACITY..0.8).contains(&opacity), "{name}: {opacity}");
+        for grey in 0..=255 {
+            let contrast = navigation_idle_contrast(&t, opacity, Color32::from_gray(grey));
+            assert!(contrast >= 3.0, "{name} on grey {grey}: {contrast}");
+        }
+    }
+    assert!(navigation_idle_contrast(&dark, NAV_IDLE_OPACITY, light.viewport_top) < 3.0, "what the issue saw");
+}
+
+/// The bar takes what lies behind it from the view, which can differ from the window's theme, and in
+/// Render from the picture.
+#[test]
+fn an_idle_bar_fades_by_the_background_of_its_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.viewport_theme = crate::theme::ViewportTheme::Light;
+    h.app.ui.dark = true;
+    h.frames(2);
+    let view = crate::navigation_bar_view::behind(&h.app);
+    assert_eq!(view[0], solidcraft_theme::Tokens::light().viewport_top);
+    crate::render_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(2);
+    assert_eq!(crate::navigation_bar_view::behind(&h.app), solidcraft_theme::PICTURE_GREYS);
 }
 
 #[test]
