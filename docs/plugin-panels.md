@@ -106,7 +106,7 @@ sample a few pixels past the edge, and frost more towards the rim.
 | `blur` | no | The blur radius of `sc_blurred`, 1 to 60 pixels. Default 12. |
 | `settings` | no | Up to 4 settings, shown as sliders on the card: `{"id", "name", "min", "max", "default"}`. `id` is lowercase letters, digits and `-`, unique in the shader; `name` is 1 to 40 characters; `min` < `max`, and `default` lies between them. |
 | `textures` | no | Up to 4 pictures: `{"name": "<wgsl name>", "file": "<file>.png"}` or `.jpg`. |
-| `animated` | no | `true`: redrawn about 30 times a second while shown, with `sc.time` running. `false` (the default): `sc.time` is 0. |
+| `animated` | no | `true`: redrawn at the display's rate while shown (up to about 250 times a second; two Plugins preferences can limit it to 30, or to 10 behind another window), with `sc.time` running. `false` (the default): `sc.time` is 0. |
 
 A plugin declares at most 8 shaders in all. A plugin with shaders and no `runtime` is fine.
 

@@ -1,0 +1,50 @@
+{
+  "en": {
+    "prefs.plugin_animations_full_speed_unfocused": "Keep animations running at full speed when SolidCraft isn't focused",
+    "prefs.plugin_animations_full_speed_unfocused_help": "On by default. Plugin effects that animate (backgrounds, panel backdrops, tints) keep drawing at your screen's rate while another window has focus. Off slows them to about 10 frames a second then, which uses less of the graphics card.",
+    "prefs.plugin_animations_limit_30fps": "Limit plugin animations to 30 frames a second",
+    "prefs.plugin_animations_limit_30fps_help": "Off by default. On draws plugin effects that animate (backgrounds, panel backdrops, tints) at about 30 frames a second instead of your screen's rate, which uses less of the graphics card."
+  },
+  "ar": {
+    "prefs.plugin_animations_full_speed_unfocused": "إبقاء الرسوم المتحركة تعمل بأقصى سرعة عندما لا يكون SolidCraft في المقدمة",
+    "prefs.plugin_animations_full_speed_unfocused_help": "مفعّل افتراضيًا. تستمر تأثيرات الإضافات المتحركة (الخلفيات وخلفية اللوحات والتلوين) في الرسم بمعدل شاشتك بينما تكون نافذة أخرى في المقدمة. عند الإيقاف تُبطَّأ إلى نحو 10 إطارات في الثانية حينها، مما يستهلك قدرًا أقل من بطاقة الرسومات.",
+    "prefs.plugin_animations_limit_30fps": "تحديد الرسوم المتحركة للإضافات بـ 30 إطارًا في الثانية",
+    "prefs.plugin_animations_limit_30fps_help": "معطّل افتراضيًا. عند التفعيل تُرسم تأثيرات الإضافات المتحركة (الخلفيات وخلفية اللوحات والتلوين) بنحو 30 إطارًا في الثانية بدل معدل شاشتك، مما يستهلك قدرًا أقل من بطاقة الرسومات."
+  },
+  "de": {
+    "prefs.plugin_animations_full_speed_unfocused": "Animationen mit voller Geschwindigkeit weiterlaufen lassen, wenn SolidCraft nicht im Vordergrund ist",
+    "prefs.plugin_animations_full_speed_unfocused_help": "Standardmäßig an. Animierte Plugin-Effekte (Hintergründe, Bereichshintergründe, Tönungen) werden weiter mit der Bildrate Ihres Bildschirms gezeichnet, während ein anderes Fenster den Fokus hat. Aus verlangsamt sie dann auf etwa 10 Bilder pro Sekunde und schont die Grafikkarte.",
+    "prefs.plugin_animations_limit_30fps": "Animationen von Plugins auf 30 Bilder pro Sekunde begrenzen",
+    "prefs.plugin_animations_limit_30fps_help": "Standardmäßig aus. An zeichnet animierte Plugin-Effekte (Hintergründe, Bereichshintergründe, Tönungen) mit etwa 30 Bildern pro Sekunde statt mit der Bildrate Ihres Bildschirms und schont die Grafikkarte."
+  },
+  "he": {
+    "prefs.plugin_animations_full_speed_unfocused": "להמשיך להריץ הנפשות במהירות מלאה כש-SolidCraft אינו בפוקוס",
+    "prefs.plugin_animations_full_speed_unfocused_help": "מופעל כברירת מחדל. אפקטים מונפשים של תוספים (רקעים, רקע חלוניות, גוונים) ממשיכים להיות מצוירים בקצב המסך שלכם בזמן שחלון אחר בפוקוס. כשהאפשרות כבויה הם מואטים אז לכ-10 פריימים בשנייה, מה שמשתמש פחות בכרטיס המסך.",
+    "prefs.plugin_animations_limit_30fps": "הגבלת הנפשות התוספים ל-30 פריימים בשנייה",
+    "prefs.plugin_animations_limit_30fps_help": "כבוי כברירת מחדל. כשהאפשרות מופעלת, אפקטים מונפשים של תוספים (רקעים, רקע חלוניות, גוונים) מצוירים בכ-30 פריימים בשנייה במקום בקצב המסך שלכם, מה שמשתמש פחות בכרטיס המסך."
+  },
+  "ja": {
+    "prefs.plugin_animations_full_speed_unfocused": "SolidCraft がフォーカスされていないときもアニメーションを全速力で動かす",
+    "prefs.plugin_animations_full_speed_unfocused_help": "既定でオンです。アニメーションするプラグインの効果（背景、パネル背景、色付け）は、別のウィンドウがフォーカスされている間も画面のリフレッシュレートで描画され続けます。オフにすると、そのときは毎秒約 10 フレームに落とされ、グラフィックスカードの負荷が下がります。",
+    "prefs.plugin_animations_limit_30fps": "プラグインのアニメーションを毎秒 30 フレームに制限する",
+    "prefs.plugin_animations_limit_30fps_help": "既定でオフです。オンにすると、アニメーションするプラグインの効果（背景、パネル背景、色付け）は、画面のリフレッシュレートではなく毎秒約 30 フレームで描画され、グラフィックスカードの負荷が下がります。"
+  },
+  "ko": {
+    "prefs.plugin_animations_full_speed_unfocused": "SolidCraft가 활성 창이 아닐 때도 애니메이션을 최대 속도로 실행",
+    "prefs.plugin_animations_full_speed_unfocused_help": "기본적으로 켜져 있습니다. 애니메이션되는 플러그인 효과(배경, 패널 배경, 색조)는 다른 창이 활성 상태일 때도 화면 주사율로 계속 그려집니다. 끄면 그때는 초당 약 10프레임으로 느려져 그래픽 카드를 덜 사용합니다.",
+    "prefs.plugin_animations_limit_30fps": "플러그인 애니메이션을 초당 30프레임으로 제한",
+    "prefs.plugin_animations_limit_30fps_help": "기본적으로 꺼져 있습니다. 켜면 애니메이션되는 플러그인 효과(배경, 패널 배경, 색조)가 화면 주사율 대신 초당 약 30프레임으로 그려져 그래픽 카드를 덜 사용합니다."
+  },
+  "vi": {
+    "prefs.plugin_animations_full_speed_unfocused": "Giữ hoạt ảnh chạy hết tốc độ khi SolidCraft không được chọn",
+    "prefs.plugin_animations_full_speed_unfocused_help": "Bật theo mặc định. Các hiệu ứng plugin có hoạt ảnh (nền, nền bảng, tô màu) tiếp tục được vẽ theo tốc độ màn hình của bạn khi cửa sổ khác đang được chọn. Tắt sẽ làm chúng chậm lại còn khoảng 10 khung hình mỗi giây khi đó, giúp dùng ít card đồ họa hơn.",
+    "prefs.plugin_animations_limit_30fps": "Giới hạn hoạt ảnh plugin ở 30 khung hình mỗi giây",
+    "prefs.plugin_animations_limit_30fps_help": "Tắt theo mặc định. Bật sẽ vẽ các hiệu ứng plugin có hoạt ảnh (nền, nền bảng, tô màu) ở khoảng 30 khung hình mỗi giây thay vì theo tốc độ màn hình của bạn, giúp dùng ít card đồ họa hơn."
+  },
+  "zh": {
+    "prefs.plugin_animations_full_speed_unfocused": "SolidCraft 不在前台时仍让动画全速运行",
+    "prefs.plugin_animations_full_speed_unfocused_help": "默认开启。带动画的插件效果（背景、面板背景、着色）在其他窗口处于前台时，仍按屏幕刷新率持续绘制。关闭后，此时会降到约每秒 10 帧，从而占用更少的显卡资源。",
+    "prefs.plugin_animations_limit_30fps": "将插件动画限制为每秒 30 帧",
+    "prefs.plugin_animations_limit_30fps_help": "默认关闭。开启后，带动画的插件效果（背景、面板背景、着色）按约每秒 30 帧绘制，而不是按屏幕刷新率，从而占用更少的显卡资源。"
+  }
+}

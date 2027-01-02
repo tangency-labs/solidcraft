@@ -18,6 +18,13 @@ macro_rules! plugins_preferences {
             /// A plugin's shader for see-through panels' backgrounds, `plugin-id/shader-id` (`shaders@0.2`);
             /// empty for none.
             panel_shader: String = String::new(), PAGE_PLUGINS;
+            /// Keep an animated plugin effect (background, panel shader, tint) at full speed when
+            /// SolidCraft is not the focused window (#35729). Off: 10 frames a second behind another window.
+            plugin_animations_full_speed_unfocused: bool = true, PAGE_PLUGINS;
+            /// Draw animated plugin effects at about 30 frames a second instead of the display's
+            /// rate (#35729). Off by default. On, with full speed unfocused off, is the old
+            /// 30 / 10 frames a second.
+            plugin_animations_limit_30fps: bool = false, PAGE_PLUGINS;
             /// Show the global fuel and memory controls on Preferences > Plugins (#18764).
             /// Off keeps advanced controls folded; on exposes the prior always-visible controls.
             plugin_limits_expanded: bool = false, PAGE_PLUGINS;

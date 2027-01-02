@@ -118,7 +118,7 @@ pictures or state grid, as before). Each entry of `shaders`:
 | `kind` | yes | `"background"`, or `"tint"` ([Tints](#tints), 0.2). |
 | `source` | yes | A `.wgsl` file name in the plugin's folder (lowercase, no folders). |
 | `textures` | no | Up to 4 pictures: `{"name": "<wgsl name>", "file": "<file>.png"}` or `.jpg`, and/or `"choose": "<label>"` for a picture the person picks (see below). |
-| `animated` | no | `true`: redrawn about 30 times a second while shown (10 behind another window), with `sc.time` running. `false` (the default): drawn again only when the view turns or resizes or the theme changes; `sc.time` is 0. |
+| `animated` | no | `true`: redrawn at the display's rate while shown (up to about 250 times a second; two Plugins preferences can limit it to 30, or to 10 behind another window), with `sc.time` running. `false` (the default): drawn again only when the view turns or resizes or the theme changes; `sc.time` is 0. |
 | `settings` | no | 0.2: up to 4 sliders on the plugin's card, `{"id", "name", "min", "max", "default"}`; the shader reads their values, in order, as `sc.settings.x` to `.w`. |
 | `state` | no | 0.2, backgrounds: `{"width": w, "height": h}`, 1 to 1024 texels a side: a grid the shader keeps from frame to frame. Needs `animated: true`, and then a `fn state` (below). |
 
@@ -252,8 +252,9 @@ spends the same 1024 per pixel. With a grid, the names `sc_state` and `sc_state_
 `fn state` is refused. A shader with no `"state"` is unchanged: `fn state` and `sc_` names are its
 own, and using `ScStatePixel` or `sc_state` without declaring them is refused with a note to add `"state"`.
 
-The step runs once per frame the shader is drawn, so its speed depends on the frame rate (30 a
-second in focus, 10 behind another window). Write the rules per frame, not per second, and use
+The step runs once per frame the shader is drawn, so its speed depends on the frame rate (up to
+about 83 a second, whatever the display; 30 with the limit preference on, and 10 behind another
+window if the keep-full-speed preference is off). Write the rules per frame, not per second, and use
 `sc.time` for anything that must keep pace with the clock.
 
 [`plugin-examples/trails/`](plugin-examples/trails/) is the smallest state shader: a spot circles
@@ -302,8 +303,9 @@ gets it laid over its fill, blended smoothly between the points asked about, ins
 
 The answers are read back for a later frame, so a tint follows a region a frame late; a region not
 answered yet (just opened or scrolled) takes the nearest answer of its kind. At most 8192 regions
-are asked about in a frame. An animated tint runs about 30 times a second; a still one runs when
-what it colours moves or changes.
+are asked about in a frame. An animated tint runs at the display's rate, like a
+background (the same two Plugins preferences limit it); a still one runs when what it colours moves
+or changes.
 
 [`plugin-examples/accent-sweep`](plugin-examples/accent-sweep) sweeps a band of the theme's accent
 across the icons and buttons, with its width and speed as settings.
