@@ -8664,6 +8664,3 @@ mod ux_tests;
 #[cfg(test)]
 #[path = "sketch_drag_live_tests.rs"]
 mod drag_live_tests;
-#[cfg(test)]
-#[path = "sketch_infinite_tests.rs"]
-mod infinite_tests;

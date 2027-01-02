@@ -199,7 +199,3 @@ impl WeldPapersPlan {
         WeldPapers { left_out: all - procedures.len(), procedures, differs, fillers: library.fillers, unread, settings: self.settings.clone() }
     }
 }
-
-#[cfg(test)]
-#[path = "weld_papers_tests.rs"]
-mod tests;

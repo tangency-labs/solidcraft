@@ -98,7 +98,3 @@ pub(super) fn check(s: &Session, cmd: &str, params: WeldCoverCheckParams, mut pr
     let welds = known(s, cmd, params.ids, procedures.len())?.into_iter().map(against).collect();
     reply(cmd, &WeldCoverChecked { welds, param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "weld_cover_tests.rs"]
-mod tests;

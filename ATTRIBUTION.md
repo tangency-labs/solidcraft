@@ -2538,7 +2538,7 @@ in THIRD-PARTY-LICENSES.txt; no images or artwork from that project are copied.
 | lazy_static 1.5.1 (through gltf-json) | | MIT OR Apache-2.0 |
 
 The glTF test files are built by the tests themselves (crates/io/src/gltf_in_tests.rs,
-crates/engine/src/tests/gltf_import.rs); no third-party models are committed.
+crates/engine/tests/unit/tests/gltf_import.rs); no third-party models are committed.
 
 ## Geometry kernel crates
 

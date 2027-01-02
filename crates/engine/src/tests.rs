@@ -5664,32 +5664,6 @@ mod weld_tests {
 mod helpers;
 pub(crate) use helpers::*;
 
-/// weld.create's parameters for a fillet on a T joint of its own: a base plate and a web standing
-/// on it, made here `n` x 100 mm along y from the others, the web's +x side and the base's top
-/// picked; `extra` keys are added. A weld needs picks or a path (no symbol-only welds, 18 Dec),
-/// so a test that needs a saved weld places it here.
-pub(crate) fn tee_weld(s: &mut Session, n: u32, extra: Value) -> Value {
-    let (base, web, y) = (format!("Base{n}"), format!("Web{n}"), f64::from(n) * 100.0);
-    let corner = y - 20.0;
-    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,corner,0],"operation":"new","body_name":&base})).unwrap();
-    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,corner,8],"operation":"new","body_name":&web})).unwrap();
-    let state = s.model.state();
-    // the face hit on the plane `axis` = `at`
-    let hit = |name: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
-        state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap().into_iter().find(|h| (h.point[axis] - at).abs() < 1e-6).unwrap()
-    };
-    let side = hit(&web, [20.0, y, 20.0], [-1.0, 0.0, 0.0], 0, 4.0);
-    let top = hit(&base, [8.0, y, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
-    let mut weld = json!({"weld_type":"fillet","picks":{"line":[
-        {"face":side.point,"body":web,"index":side.face},
-        {"face":top.point,"body":base,"index":top.face}
-    ]}});
-    if let (Some(weld), Some(extra)) = (weld.as_object_mut(), extra.as_object()) {
-        weld.extend(extra.clone());
-    }
-    weld
-}
-
 pub(crate) mod mesh_convert;
 
 /// Counts the copies `Session::doc_mut` makes of a shared document.
@@ -5752,52 +5726,6 @@ pub(crate) mod hardware_holes_read {
         COUNT.with(|c| c.replace(0))
     }
 }
-
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    match s.execute(id, &p) {
-        Ok(v) => v,
-        Err(e) => panic!("{id} {p}: {e}"),
-    }
-}
-
-/// [`run`] for a Move or Scale whose `p` names each body once, with `bodies` then put in its
-/// feature's list. The commands refuse a body listed twice (#41338), but a design saved before they
-/// did can hold such a list, and is built by it.
-pub(crate) fn run_as_saved(s: &mut Session, id: &str, p: Value, bodies: &[&str]) -> Value {
-    use solidcraft_doc::{BodyName, FeatureKind};
-    let reply = run(s, id, p);
-    let feature = reply["feature"].as_u64().unwrap();
-    match s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) {
-        Some(FeatureKind::Move { bodies: listed, .. } | FeatureKind::Scale { bodies: listed, .. }) => {
-            *listed = bodies.iter().map(|b| BodyName((*b).to_string())).collect();
-        }
-        other => panic!("{id} made {other:?}"),
-    }
-    s.refresh();
-    let error = s.model.result(feature).and_then(|r| r.error.clone());
-    assert!(error.is_none(), "{id} with {bodies:?}: {error:?}");
-    reply
-}
-
-fn volume(s: &mut Session) -> f64 {
-    let m = run(s, "inspect.measure", json!({}));
-    m["total"]["volume_mm3"].as_f64().unwrap()
-}
-
-fn rel(a: f64, b: f64) -> f64 {
-    (a - b).abs() / b.abs().max(1e-12)
-}
-
-/// The volume of `name`, which must be one closed body that the kernel's own check takes.
-#[track_caller]
-fn sound_volume(s: &Session, name: &str) -> f64 {
-    let state = s.world_state().unwrap();
-    let body = &state.body(name).unwrap().body;
-    assert!(body.validity().is_empty() && !body.is_surface() && body.shell_count() == 1, "{name}: {:?}", body.validity());
-    solidcraft_kernel::measure(body).unwrap().volume
-}
-
-mod threaded_rod_shell_saved;
 
 #[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
@@ -5909,8 +5837,6 @@ fn edge_picks_at_a_corner_are_refused() {
     }
 }
 
-mod curves_that_nearly_cross;
-
 /// Edge picks on bodies apart: one pick keeps its body on the feature (the model has two), and
 /// picks on both keep none, each found where it lies.
 #[test]
@@ -5937,11 +5863,6 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
     let [low, high] = each(&s);
     assert!((low - 11980.0).abs() < 0.02 && (high - 11980.0).abs() < 0.02, "{low} {high}");
 }
-
-mod sheet_cut_into_relief;
-mod sheet_extrude_cut_beside_relief;
-mod sheet_relief_corner_loose;
-mod sketch_face_plane_saved;
 
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
 /// halves, and `body` cuts the half named.
@@ -6028,8 +5949,6 @@ fn a_construction_plane_on_the_cut_face_of_a_split_body_finds_its_half() {
         assert!((plane.origin.x - want).abs() < 1e-9, "{half}: {plane:?}");
     }
 }
-
-mod setback_corner_saved;
 
 /// A box touching a cylinder along the cylinder's seam: the seam is not an edge to blend, so the
 /// box's edge there is cut.
@@ -7868,9 +7787,6 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
-mod creased_bulge_join_saved;
-mod leaning_walls_joined_saved;
-
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
 /// whole disc with the target, and joining them was refused as too much contact work (#1029).
 #[test]
@@ -7895,331 +7811,35 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
-mod rings_ends_apart_saved;
-
-mod arc_and_rim_chamfer_saved;
-mod ball_corner_delete_saved;
-mod ball_post_rim_round_saved;
-mod ball_seam_on_loose_edge;
-mod ball_split_by_touching_sheet_saved;
-mod ball_trim_saved;
-mod balls_off_their_seam_saved;
-mod barrel_axis_off_its_circles_saved;
-mod barrel_join;
-mod bent_rod_saved;
-mod bent_tube_loop_reversed_saved;
 mod blend_fit;
-mod blend_past_a_split_wall_saved;
 mod blend_surface_seam_saved;
-mod bodies_by_pick_saved;
-mod bore_rim_box_side;
-mod boss_on_cut_corner_saved;
-mod boundary_crown_saved;
-mod boundary_crown_thicken;
 mod boundary_fill_keeps_its_cell;
-mod boundary_network_on_a_face_saved;
-mod chamfer_beside_a_seam_saved;
-mod chamfer_beside_round_faces;
-mod chamfer_foot_v_top_saved;
-mod chamfer_groove_chain_saved;
-mod chamfer_hair_past_step_saved;
-mod chamfer_on_a_shelled_rings_open_end;
-mod chamfer_open_rim_saved;
-mod chamfer_past_a_short_round_saved;
-mod chamfer_post_seam_saved;
-mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
-mod chamfer_slanted_rim_width_saved;
-mod chamfer_two_distance_saved;
-mod chamfered_slot_seam_saved;
-mod chord_g2_band_features;
-mod coaxial_tori_rounds_saved;
-mod coil_touches_rod_saved;
-mod combine_pattern_saved;
-mod component_frames;
-mod cone_past_apex_import_saved;
-mod cone_section_region_saved;
-mod conic_profile_member_saved;
-mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
-mod copied_hole_wall_piece_saved;
-mod copied_plastic_rule;
-mod counterbore_on_bore_saved;
-mod countersink_seat_saved;
-mod cove_round_past_strip_saved;
-mod crossed_rods_saved;
-mod crossing_cylinders_touching_saved;
-mod crossing_rods_saved;
-mod crowned_patch_walls;
-mod cube_hair_notch_saved;
-mod curvature_mitre_saved;
-mod curvature_radius;
-mod curved_seam_round;
-mod cut_a_hair_off_two_ways;
-mod cut_hole_clips_rod_saved;
 mod cut_join_copies;
-mod cut_round_press_pull_saved;
-mod cylinder_join_lost_saved;
-mod cylinder_parts_saved;
-mod delete_face_cone_saved;
-mod dogbone_corner_off_square_saved;
-mod drafted_octagon_shell_saved;
-mod drafted_off_xy_saved;
-mod drafted_round_shell_saved;
-mod ellipse_rim_chamfer_saved;
-mod elliptic_shell_far_out_saved;
-mod extend_beside;
-mod extend_up_to_bodies_saved;
-mod extend_up_to_longer_saved;
-mod extended_split_thicken_saved;
-mod fillet_cone_run_out_saved;
-mod fillet_corner_beside_a_round_saved;
-mod fillet_ends_on_round_saved;
-mod fillet_half_pocket_saved;
-mod fillet_inside_out_saved;
-mod fillet_keep_edges_saved;
-mod fillet_leaves_narrow_round_sharp_saved;
-mod fillet_of_a_taken_edge_saved;
-mod fillet_post_on_rounded_rim_saved;
-mod fillet_recess_corner_saved;
-mod fillet_reduce_failed;
-mod fillet_rib_top_and_foot_saved;
-mod fillet_rim_touching_a_foot_saved;
-mod fillet_slit_past_a_stepped_wall_saved;
-mod fillet_thin_round_end_saved;
-mod flush_join_loft;
-mod flush_side_that_dips;
-mod flush_side_that_dips_saved;
 mod flush_slot_cut_saved;
-mod foot_round_second_try;
-mod g2_setback_corner_saved;
-mod gltf_import;
-mod graze_corner_intersect_saved;
-mod graze_side_saved;
-mod groove_a_hair_beside_a_disc;
-mod grown_dome_flat_cap_saved;
-mod hair_offset_cut_saved;
-mod half_ball_inside_out_import_saved;
-mod hole_across_two_breaks_saved;
-mod hole_touches_bore_saved;
-mod hole_wider_than_pocket_saved;
-mod hollow_ball_trimmed_block_saved;
-mod hopper_corner_one_fillet_saved;
 mod import_component;
-mod import_kept;
-mod import_loose_edge_saved;
-mod imported_ball_pocket_saved;
-mod imported_band_rims_wind_alike_saved;
-mod imported_bent_seam_saved;
-mod imported_face_with_branched_slit_saved;
-mod imported_roof_tiny_ridge_saved;
-mod imported_strips_on_two_rounds_saved;
-mod join_beside_chamfered_bore;
 mod join_copies_saved;
-mod join_cylinder_sliver_saved;
 mod join_pieces_copied;
-mod join_targets_merged_saved;
-mod join_touching_cylinders_saved;
-mod joined_body_made_a_part;
-mod joined_body_used_up;
 mod joined_pattern_names_saved;
-mod kernel_pool;
-mod kicad_import;
 pub(crate) mod large_step_import;
-mod leaning_common_saved;
-mod leaning_loft_shell_saved;
-mod leaning_round_walls_saved;
-mod leg_foot_cut_saved;
-mod loft_between_sizes_saved;
-mod loft_connector_after_a_gap_saved;
-mod loft_rail_shell_saved;
-mod loft_rails_level_saved;
-mod loft_ring;
-mod loft_round_rims_import_saved;
-mod loft_shell_inside_out_saved;
-mod loft_shell_refused_saved;
-mod loft_spacing;
-mod loft_spiral_shell_saved;
-mod lofted_bend_arc_on_a_loft_row_saved;
-mod loose_hole_rim_join_refused_saved;
-mod lost_piece_beside_rounded_bore_saved;
-mod match_surface_gap_saved;
-mod midsurface_blend_pairs_saved;
-mod midsurface_root_fillets_saved;
-mod midsurface_stepped_wall_saved;
-mod mirror_placed;
-mod mirror_planes;
-mod mutual_trim_shelf_saved;
-mod narrow_bevelled_end_chamfer_saved;
-#[cfg(not(target_arch = "wasm32"))]
-mod native_cad_import;
-mod near_crossings_saved;
-mod needle_top_taper_saved;
-mod notch_rounds_ball_saved;
-mod notched_bar_import_saved;
-mod nudge_slivers;
-mod nut_chamfer_saved;
-mod offset_after_curvature_corner_saved;
-mod offset_behind_bend_saved;
-mod offset_blunt_rounds_saved;
-mod offset_curve_past_a_seam_saved;
-mod offset_face_keeps_bends_saved;
-mod offset_face_ring_saved;
-mod offset_face_round_past_corner;
 mod offset_flanged_plate;
-mod offset_flat_past_round_saved;
-mod offset_over_a_piece_saved;
-mod offset_over_features;
-mod offset_part_turn_saved;
-mod offset_part_turn_twice;
-mod offset_pieces_that_touch;
-mod offset_side_beside_foot_round;
-mod offset_two_bosses_saved;
-mod old_body_picks_saved;
 mod old_sections_saved;
-mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
-mod patch_half_discs_saved;
-mod patch_knots_beside_a_cut_saved;
-mod patch_plate_plug_saved;
-mod patch_round_holes;
-mod path_scope;
-mod patterned_chamfer_split_rims_saved;
-mod patterned_cut_saved;
-mod pin_tilted_past_side_join_refused_saved;
-mod pleat_join;
-mod pocket_corners_saved;
-mod pocket_mitre_seam_copy_saved;
-mod pointed_pin_saved;
-mod post_foot_round_saved;
-mod primitive_points;
-mod reduced_rim_round_saved;
 mod renamed_join_pieces;
-mod repair_flat_face_with_a_hole_saved;
-mod repair_loose_faces_saved;
-mod rib_roots_saved;
-mod rim_blend_past_the_side_saved;
-mod rim_cut;
-mod ring_lost_saved;
-mod ring_sliver_saved;
 mod robustness;
-mod rod_round_picks_saved;
-mod rods_and_caps_by_a_hair;
-mod round_beside_a_duct_refused_saved;
-mod round_beside_seam_saved;
-mod round_both_pieces_saved;
-mod round_end_at_square_crease_saved;
-mod round_just_past_a_wall;
 mod round_names_settled;
-mod round_over_two_holes_saved;
-mod round_past_plate_saved;
-mod round_past_slanted_wall_saved;
-mod round_under_taller_wall_saved;
-mod rounded_boxes_join;
-mod rounded_end_shell_saved;
-mod rounded_loft_face;
-mod rounds_at_chamfer_size_saved;
-mod rounds_in_turns_left_sharp_saved;
-mod scaled_ball_import_saved;
-mod seam_end_closed_saved;
-mod seam_point_follows_height_saved;
-mod sheet_takes_moved_end;
-mod shell_a_duct_whose_quick_try_gaps;
-mod shell_bar_across_edge_saved;
-mod shell_bars_that_part_at_their_ends;
-mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
-mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
-mod shell_hollow_added_saved;
-mod shell_hollow_touching_pocket_saved;
-mod shell_lost_far_corners_saved;
-mod shell_lost_pocket_saved;
-mod shell_lost_top_saved;
-mod shell_off_centre_reducer;
-mod shell_one_face_round;
-mod shell_outward_void_saved;
-mod shell_post_with_a_side_boss;
-mod shell_ring_open_end_saved;
-mod shell_ring_round_read_back_saved;
-mod shell_round_past_corner_saved;
-mod shell_strip_beside_hole_saved;
-mod shell_thin_rounds_saved;
-mod shelled_ball_saved;
-mod shelled_rim_sweep_saved;
-mod short_pin_under_a_blend;
-mod short_trim_saved;
-mod sketch_line_beside_a_projected_edge;
-mod slope_foot_round_saved;
-mod slot_across_two_breaks_refused_saved;
-mod slot_under_a_leaning_tool_saved;
-mod small_chamfer_on_a_steep_flat_saved;
-mod solid_sweep_saved;
-mod sphere_lens;
-mod spindle_torus_flag_saved;
-mod spiral_join;
-mod spline_corner_side_saved;
 mod split_copies;
-mod split_face_past_a_sharp_corner_saved;
-mod split_openings_shelled_saved;
 mod split_part_passed_by_saved;
 mod split_picks;
 mod split_sides;
-mod square_bar_ball_corners_saved;
-mod step_ball_blind_hole_saved;
 mod step_import_options;
-mod step_loose_edge_saved;
 mod step_materials;
-mod steps_fixed_since_saved;
-mod stitch_face_history_saved;
-mod stitch_mirrored_nose_saved;
-mod stitch_overlapping_solids_saved;
-mod stitch_squeezed_corner_saved;
-mod stl_coarse_chord;
-mod surface_fillet_arch_saved;
-mod surface_fillet_shelf_saved;
-mod surface_loft_tangent_ends_saved;
-mod surface_offset_apart_saved;
-mod surface_offset_far_saved;
-mod surface_pick_near_edge_end_saved;
-mod surface_pick_on_seam_saved;
-mod surface_sweep_corner_saved;
-mod sweep_beside_short_piece_saved;
-mod sweep_into_itself;
-mod tab_slot_moved_saved;
-mod tangent_split_refused_saved;
-mod thickened_bent_tube_end;
-mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;
-mod thickened_slot_cover_saved;
-mod thin_lens_saved;
-mod thin_lofts_join_refused_saved;
-mod thin_slab_kept_saved;
-mod thin_wall_fillet_saved;
-mod torus_junction_saved;
-mod torus_round_used_saved;
-mod torus_seam_touched_saved;
-mod touching_holes_saved;
-mod transform_face_through_saved;
-mod trim_further_side;
-mod trim_past_a_sharp_corner_saved;
-mod trim_three_kept_end_saved;
-mod tspline_sheets_saved;
-mod tube_trim_extended_saved;
-mod tube_under_a_fillet;
-mod turned_pocket_wall_lost_saved;
-mod uprights_between_unequal_rims_saved;
 mod variable_rim_round_start_saved;
-mod variable_round_of_cut_rims_saved;
-mod variable_round_on_a_closed_rim;
-mod variable_round_one_face_saved;
-mod varying_round_curved_side_saved;
-mod weaving_blend_saved;
-mod window_round_saved;
-mod xz_plane;
-
-mod lid_block_cavity_saved;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
 /// (c2, r2) cross: the triangle of its contacts and the corner, less the three circular segments.
@@ -8283,9 +7903,6 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     let (v, expect) = (volume(&mut s), (profile + round_gap(c1, r1, c2, r2, q, 13.0)) * 10.0);
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
-
-mod extend_cut_the_other_leg_off_saved;
-mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
 /// circle round to it again, with an opening of radius 11 about the same centre, which touches the
@@ -10625,8 +10242,6 @@ fn a_hole_position_of_expressions_follows_the_parameters() {
     assert!(s.execute("solid.hole", &json!({"position": ["40", "nope/2", "t"], "diameter": 3})).is_err());
 }
 
-mod notched_cone_raised_saved;
-
 /// #9088: an unreadable hole direction must not silently drill along the face normal.
 #[test]
 fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
@@ -10642,8 +10257,6 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
         assert!((volume(&mut s) - 12_000.0).abs() < 1e-6);
     }
 }
-
-mod leftover_wedge_at_hole_exit_saved;
 
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]

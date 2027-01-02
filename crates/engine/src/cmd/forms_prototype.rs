@@ -9,20 +9,8 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 mod blend;
-#[cfg(test)]
-mod bridge_edges_tests;
-#[cfg(test)]
-mod cage_check_tests;
-#[cfg(test)]
-mod corner_tests;
 mod edit_curve;
-#[cfg(test)]
-mod edit_curve_tests;
 mod extrude;
-#[cfg(test)]
-mod freeze_tests;
-#[cfg(test)]
-mod inset_tests;
 #[cfg(test)]
 mod interpolate_tests;
 mod merge_edge;
@@ -32,8 +20,6 @@ mod refined_weld;
 mod revolve;
 #[cfg(test)]
 mod slide_tests;
-#[cfg(test)]
-mod spin_tests;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();

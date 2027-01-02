@@ -449,7 +449,3 @@ fn union(parts: impl Iterator<Item = String>) -> String {
     }
     if seen.is_empty() { "null".into() } else { seen.join(" | ") }
 }
-
-#[cfg(test)]
-#[path = "script_api_tests.rs"]
-mod tests;

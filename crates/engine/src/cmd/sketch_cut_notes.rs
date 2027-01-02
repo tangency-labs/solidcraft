@@ -105,7 +105,3 @@ fn has(sk: &Sketch, id: &str) -> bool {
 fn length(sk: &Sketch, id: &str) -> Option<f64> {
     Some(sk.segs(sk.curve_index(id)?).iter().map(Seg2::length).sum())
 }
-
-#[cfg(test)]
-#[path = "sketch_cut_notes_tests.rs"]
-mod tests;

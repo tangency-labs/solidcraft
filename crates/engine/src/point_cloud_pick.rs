@@ -270,7 +270,3 @@ pub fn add_sketch_projection(hit: &mut serde_json::Value, point: Vec3, plane: Op
         hit["off_plane"] = serde_json::json!(projection.off_plane);
     }
 }
-
-#[cfg(test)]
-#[path = "point_cloud_pick_tests.rs"]
-mod tests;

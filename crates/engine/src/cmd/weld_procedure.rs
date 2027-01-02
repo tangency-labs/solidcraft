@@ -194,7 +194,3 @@ pub(super) fn apply_to(s: &mut Session, cmd: &str, procedure: &WeldProcedure, or
     }
     reply(cmd, &WeldProcedureApplied { number: procedure.number.clone(), applied: ids, param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "weld_procedure_tests.rs"]
-mod tests;

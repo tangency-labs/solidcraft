@@ -504,8 +504,6 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
-mod save_refresh_tests;
-#[cfg(test)]
 mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;

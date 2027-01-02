@@ -601,7 +601,3 @@ pub fn shaft_spline_preview(p: &Value) -> std::result::Result<SplinePreview, Spl
     });
     Ok(SplinePreview { outlines, circles, master, pitch, tooth_at, numbers: reply })
 }
-
-#[cfg(test)]
-#[path = "shaft_spline_tests.rs"]
-mod tests;

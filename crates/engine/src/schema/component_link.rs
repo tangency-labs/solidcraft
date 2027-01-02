@@ -1140,10 +1140,6 @@ pub struct ReplaceWithLinkResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "component_link_tests.rs"]
-mod tests;
-
 /// `component.set_link_parameters` parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_and_parameters_required)]

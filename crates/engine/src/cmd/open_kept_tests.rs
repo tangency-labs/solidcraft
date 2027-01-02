@@ -262,7 +262,7 @@ fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_dif
     assert!((rebuilt - 4496.2150).abs() < 1e-3, "Undo shows the rebuilt body, without the ledge: {rebuilt}");
     let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
     let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
-    for r in crate::thread_tests::end_radii(&window, top, down, 2.55, true, 9.0) {
+    for r in crate::tests::end_radii(&window, top, down, 2.55, true, 9.0) {
         assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has no ledge: radius {r} at 2.55 mm depth");
     }
     crate::wait_for_kept_designs();

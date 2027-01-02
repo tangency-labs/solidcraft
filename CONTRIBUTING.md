@@ -357,9 +357,9 @@ Check that validation after merging. They are listed in
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
-    `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
+    `unit::thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
     `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
-    `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+    `unit::cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
     `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
     `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
   - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,

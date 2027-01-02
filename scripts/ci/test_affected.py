@@ -459,10 +459,14 @@ class RealWorkspace(unittest.TestCase):
             for package, tests_of in filters.items():
                 for pattern in re.findall(r"/\^(.*?)/\)", tests_of):
                     head, words = re.fullmatch(r"([\w:?()]*?)(?:\.\*\(?([\w|]+)\)?)?", pattern).groups()
+                    # The engine's tests in tests/unit/ are `unit::...`: a filter without that misses them.
+                    either, head = "(unit::)?" in head, head.replace("(unit::)?", "")
+                    unit = head.startswith("unit::")
                     for word in (words or "").split("|"):
                         # A file's `mod tests` is `<file>::tests::`, or `<file>_tests.rs`.
                         parts = [x for x in head.split("::") if x and x != "tests"] or ["tests"]
-                        found = [n for n in names[package] if all(re.search(x, n) for x in parts) and word in n]
+                        found = [n for n in names[package] if all(re.search(x, n) for x in parts) and word in n
+                                 and (either or n.startswith("tests::unit::") == unit)]
                         self.assertTrue(found, f"{kind}: {package} has no test for {pattern!r}, word {word!r}")
 
     def test_a_changed_package_whose_tests_are_not_found_is_named(self):
