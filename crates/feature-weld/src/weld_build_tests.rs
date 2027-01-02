@@ -12777,8 +12777,8 @@ fn shaped_ends_on_a_channel_s_slanted_end_leave_its_web_corners_w979zt() {
 /// web's corners, with no bare length beside the web, in neither part. Where the flanges' tips lean
 /// away it stops with them, and says so. The volumes by hand: the web's wedge along 100 mm (19.30 mm2
 /// in its 130 degree corner, 4.20 in the 50 degree one), 9 mm2 along each flange, and at each corner
-/// the 43.067 or 12.461 mm3 under its one smooth face (W244) less or with the 10.680 that the flange loses or gains up to the web's
-/// edge, which leans: 9 x 4.243 tan 40 / 3.
+/// the cone from the bead's tip over the quarter ellipse between the toes with what each side gains
+/// or loses up to it (24.5 mm3 and 19.6).
 #[test]
 fn a_fillet_on_a_channel_s_slanted_end_wraps_its_web_corners() {
     use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -12788,7 +12788,7 @@ fn a_fillet_on_a_channel_s_slanted_end_wraps_its_web_corners() {
     let ring: Vec<Vec2> = half.iter().map(|&[x, y]| Vec2::new(x, -y)).chain(half.iter().rev().map(|&[x, y]| Vec2::new(x, y))).collect();
     // the flanges are 50 / cos 40 = 65.27 long on the plate; a tip leaning away leaves the 4.243 leg
     // 4.243 * 0.98 * tan 40 = 3.49 early, less the 0.11 the builder's touch tolerances give back
-    for (what, s, volume, end) in [("the web leaning away", sine, 3169.7, 65.27), ("the web leaning over", -sine, 1580.0, 61.89)] {
+    for (what, s, volume, end) in [("the web leaning away", sine, 3153.9, 65.27), ("the web leaning over", -sine, 1572.9, 61.89)] {
         let square = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(-s, c, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
         let region = Region2 { outer: Loop2::polygon(&ring), holes: Vec::new() };
         let bar = solidcraft_kernel::extrude_planar_regions(&square, &[region], -60.0, 300.0).unwrap();
@@ -19721,13 +19721,13 @@ fn shaped(name: &str) -> (Vec<(&'static str, f64)>, impl Fn(&mut WeldSettings) +
 
 /// W143 (AlexanderMech, 21 Dec: "needs corners obviously"), FT09: a brace on a flat square tube, leaning
 /// 45 degrees and upright, all around from any one foot edge: one closed bead with every side and
-/// corner in it. The leaning one's volume is its four wedges and its corners under one smooth face each (W244), by hand: 2 x 47.956 beside
-/// the side that leans away, 2 x 11.792 beside the one that leans over. The upright one's corners are cones.
+/// corner in it. By hand (W244): the four wedges of 9 tan(θ / 2), the corners 2 x 48.267 beside the side that leans away and 2 x 15.302 beside the
+/// one that leans over, and 2 x 9.441 and 2 x 6.704 where a lower side comes down from the corner's tip. The upright one's corners are cones.
 #[test]
 fn all_around_a_leaning_brace_closes_its_four_corners() {
     let (run, long) = (square_run(), 56.5685);
     let at = [[28.0, 0.0, 0.0], [long, 20.0, 0.0], [28.0, 40.0, 0.0], [0.0, 20.0, 0.0]];
-    for (what, lean, volume) in [("a brace at 45 degrees", 70.0, 2155.96), ("the same foot upright", 0.0, 1818.2)] {
+    for (what, lean, volume) in [("a brace at 45 degrees", 70.0, 2195.90), ("the same foot upright", 0.0, 1818.2)] {
         let post = brace(0.0, lean);
         for p in at {
             let got = round_the_feet(what, &[("post", &post), ("run", &run)], &[("post", p)], &[("a", 3.0)], |_| {});
@@ -19742,11 +19742,28 @@ fn all_around_a_leaning_brace_closes_its_four_corners() {
     }
 }
 
-/// W244: round each corner of a square tube that leans the bead's skin is one smooth face, tangent to both sides: no crease along any line
-/// from the floor up. It had three pieces with creases of up to 23, 25 and 30 degrees, round a point beside the tube's edge, and a throat of
-/// 2.46, 2.38 and 2.28 where the wall leans away. By hand (integrated from the corner over the ruled face, apart) with the throat of 2.5 held all the way
-/// round: 1556.586, 1649.773 and 2190.472 mm3, and upright, where the corner is a cone, 1546.280. A convex or a concave face is an arc in every
-/// section, along the sides too, where it lay in flat strips: 2187.633 and 2903.545 with one 0.6 high, 1848.470 and 2453.669 with one 0.5 deep.
+/// The kernel's own check finds nothing in `bead`, and it joins `parts` to one body.
+fn sound_and_joined(what: &str, bead: &Body, parts: &[&Body]) {
+    let checked = solidcraft_kernel::validity(bead);
+    assert!(checked.ok(), "{what}: {checked:?}");
+    let mut whole = bead.clone();
+    for part in parts {
+        whole = solidcraft_kernel::boolean(&whole, part, BoolOp::Union).unwrap_or_else(|e| panic!("{what}: {e}")).unwrap();
+    }
+    assert_eq!(whole.lumps().unwrap().len(), 1, "{what}");
+    let want = volume_of(std::slice::from_ref(bead)) + parts.iter().map(|part| part.volume_at(1e-9).unwrap()).sum::<f64>();
+    let got = whole.volume_at(1e-9).unwrap();
+    assert!((got - want).abs() < 1e-6 * want, "{what}: {got} joined, {want} apart");
+}
+
+/// W244: round each corner of a square tube that leans the bead has no crease along any line from the floor up, and the kernel takes it for
+/// sound and joins it. It had three pieces with creases of up to 23, 25 and 30 degrees, round a point beside the tube's edge, and a throat of
+/// 2.46, 2.38 and 2.28 where the wall leans away. Now the corner has one tip on the tube's edge, as high as the higher side, and the lower side comes
+/// down from there to its own height. By hand, integrated over the skin from the corner, with the toe on the floor the quarter ellipse between the
+/// two sides' toes: 1555.107, 1657.149 and 2213.583 mm3, and upright, where no side is higher, 1546.280. The throat is the 2.5 asked all the way
+/// round. A convex or a concave face is an arc in every section, along the sides too, where it lay in flat strips: 2202.265 and 2940.512 with
+/// one 0.6 high, 1866.957 and 2505.492 with one 0.5 deep, which is less
+/// deep where its toe is raised to the corner: it meets the wall at the angle the side's own does.
 #[test]
 fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
     use solidcraft_geom::Vec3Geom as _;
@@ -19756,13 +19773,13 @@ fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
     let mut off = Vec::new();
     for (degrees, shape, high, want) in [
         (0.0_f64, "flat", 0.0, 1546.280),
-        (5.0, "flat", 0.0, 1556.586),
-        (20.0, "flat", 0.0, 1649.773),
-        (45.0, "flat", 0.0, 2190.472),
-        (20.0, "convex", 0.6, 2187.633),
-        (45.0, "convex", 0.6, 2903.545),
-        (20.0, "concave", 0.5, 1848.470),
-        (45.0, "concave", 0.5, 2453.669),
+        (5.0, "flat", 0.0, 1555.107),
+        (20.0, "flat", 0.0, 1657.149),
+        (45.0, "flat", 0.0, 2213.583),
+        (20.0, "convex", 0.6, 2202.265),
+        (45.0, "convex", 0.6, 2940.512),
+        (20.0, "concave", 0.5, 1866.957),
+        (45.0, "concave", 0.5, 2505.492),
     ] {
         let size: &[(&str, f64)] = if shape == "flat" { &[("a", 2.5)] } else { &[("a", 2.5), ("h", high)] };
         let leans = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), degrees.to_radians()).unwrap();
@@ -19772,14 +19789,13 @@ fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
         let s = saved("fillet", size, vec![("line", vec![edge_pick("tube", edge, at)])], |s| (s.face, s.all_around) = (shape.into(), true));
         let got = build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap_or_else(|e| panic!("{degrees}: {e}"));
         let [bead] = &got.bodies[..] else { panic!("{degrees}: {} bodies, {:?}", got.bodies.len(), got.notices) };
-        // (the climb up the tube's edge, from the lower side's height to the higher one's, is no toe cut short there)
         let told = |n: &WeldNotice| matches!(n, WeldNotice::CornerUnderSize { .. } | WeldNotice::Curved(_) | WeldNotice::FaceHeightReduced { .. });
         assert!(!got.notices.iter().any(told), "{degrees}, {shape}: {:?}", got.notices);
         let v = bead.volume_at(1e-9).unwrap();
-        // (the throat of an arched face is read to a ten-thousandth, which is so much metal)
-        if (v - want).abs() > 0.01 {
+        if (v - want).abs() > 2e-3 {
             off.push(format!("{degrees}, {shape}: {v}, {want} by hand"));
         }
+        sound_and_joined(&format!("{degrees}, {shape}"), bead, &[&plate, &tube]);
         let mut lines = 0;
         for e in 0..bead.edge_count() {
             let (Some(curve), Some([f, g])) = (bead.edge_curve(e), bead.topology().edge_face_pair(e)) else { continue };
@@ -19799,20 +19815,21 @@ fn the_bead_round_a_leaning_tube_s_corner_is_one_smooth_face_w244() {
                 assert!(crease < 0.01, "{degrees}, {shape}: a crease of {crease} at {p:?}");
             }
         }
-        assert_eq!(lines, 8, "{degrees}, {shape}: two lines at each corner");
+        // (two lines at each corner, and where a lower side has come down to its own height a third one)
+        assert_eq!(lines, if degrees > 0.0 { 12 } else { 8 }, "{degrees}, {shape}");
     }
     assert!(off.is_empty(), "{off:#?}");
 }
 
-/// W244: the same tube leaning 0.3 to 2 degrees, where its sides end 0.00007 to 0.06 mm apart on its edges: one closed bead with all four corners.
-/// By hand as above.
+/// W244: the same tube leaning 0.3 to 2 degrees, where its sides are 0.00007 to 0.06 mm higher the one than the next: one closed bead with
+/// all four corners, and hardly more metal than upright. By hand as above.
 #[test]
 fn a_tube_that_leans_a_little_has_a_bead_round_all_its_corners_w244() {
     let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
     let plate = block([-200.0, -200.0, -8.0], [200.0, 200.0, 0.0]);
     let tube = cut(&block([-30.0, -30.0, -150.0], [30.0, 30.0, 220.0]), &block([-26.0, -26.0, -151.0], [26.0, 26.0, 221.0]));
     let mut bad = Vec::new();
-    for (degrees, by_throat, by_legs) in [(0.3_f64, 1550.146, 3130.899), (1.0, 1550.856, 3130.890), (2.0, 1551.609, 3130.860)] {
+    for (degrees, by_throat, by_legs) in [(0.3_f64, 1546.477, 3130.901), (1.0, 1547.102, 3130.919), (2.0, 1548.395, 3130.976)] {
         let leans = solidcraft_kernel::transform(&tube, [0.0; 3].into(), [0.0; 3].into(), [0.0, 1.0, 0.0].into(), degrees.to_radians()).unwrap();
         let tube = cut(&leans, &block([-400.0, -400.0, -400.0], [400.0, 400.0, 0.0]));
         let at = [0.0, -30.0, 0.0];
@@ -19822,9 +19839,10 @@ fn a_tube_that_leans_a_little_has_a_bead_round_all_its_corners_w244() {
             let got = build_weld(&s, &[("plate", &plate), ("tube", &tube)]).unwrap_or_else(|e| panic!("{degrees}, {size:?}: {e}"));
             let told = |n: &WeldNotice| matches!(n, WeldNotice::AroundNotBuilt { .. } | WeldNotice::CornerUnderSize { .. } | WeldNotice::Curved(_));
             let v = volume_of(&got.bodies);
-            if got.bodies.len() != 1 || got.notices.iter().any(told) || (v - want).abs() > 0.1 {
+            if got.bodies.len() != 1 || got.notices.iter().any(told) || (v - want).abs() > 2e-3 {
                 bad.push(format!("{degrees}, {size:?}: {} bodies, {v}, {want} by hand, {:?}", got.bodies.len(), got.notices));
             }
+            sound_and_joined(&format!("{degrees}, {size:?}"), &got.bodies[0], &[&plate, &tube]);
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
@@ -19832,9 +19850,9 @@ fn a_tube_that_leans_a_little_has_a_bead_round_all_its_corners_w244() {
 
 /// W318 (B15-10): a 2 mm sheet leaning 45 degrees, its foot 2.83 x 100, legs of 2 (its thickness) all
 /// around: one closed bead at that size, though across its ends the high tip at the one corner stands
-/// over the other corner's toe. By hand 301.307: the sides 2 x 141.42 (half of 2 x 2 x sin 135, 100
-/// long), the ends 2 x 5.657 (the triangle of 2 x 2, 2.83 long), the corners 4 x 1.788 under one smooth face each (W244), from the
-/// quarter circle of radius 2 to the sheet's edge, where the one side ends 2 high and the other 2 sin 45.
+/// over the other corner's toe. By hand 304.877: the sides 2 x 141.42 (half of 2 x 2 x sin 135, 100
+/// long), the ends 2 x 5.657 (the triangle of 2 x 2, 2.83 long), the corners four quarter cones of 2.094 (radius 2, 2 high), and 4 x 0.586
+/// where a long side comes down from a corner's tip, 2 high, to its own 2 sin 45 (W244).
 #[test]
 fn all_around_a_leaning_sheet_at_its_own_thickness_wraps_its_ends() {
     let (foot, up, wide) = (2.0 * std::f64::consts::SQRT_2, 21.213_203_436, 18.384_776_311);
@@ -19844,7 +19862,7 @@ fn all_around_a_leaning_sheet_at_its_own_thickness_wraps_its_ends() {
     let plate = block([-90.0, -10.0, -10.0], [90.0, 110.0, 0.0]);
     for p in [[0.0, 50.0, 0.0], [-foot, 50.0, 0.0]] {
         let got = round_the_feet("a leaning sheet", &[("web", &web), ("plate", &plate)], &[("web", p)], &[("z", 2.0)], |_| {});
-        about("a leaning sheet", &got, 301.307, 0.002);
+        about("a leaning sheet", &got, 304.877, 0.002);
         for q in [[1.0, 50.0, 0.3], [-3.3, 50.0, 0.3], [-1.0, -0.5, 0.5], [-1.0, 100.5, 0.5], [0.9, -0.9, 0.3], [-3.5, 100.7, 0.3]] {
             assert!(holds(&got, q), "open at {q:?}");
         }
@@ -19871,13 +19889,14 @@ fn all_around_a_leaning_sheet_at_its_own_thickness_wraps_its_ends() {
 /// sin 45 = 3.7103 high; it meets the upright sides', 3 root 2 + 2 = 6.2426 high, all along, and that is told
 /// (24 Dec: "A but notify the user"). The upright sides, 6.9575 at the one end, differ less.
 ///
-/// W244: convex, the crown is an arc in every section too, 3157.75 by hand. Its chords in strips lay under it, and had 3094.9.
+/// W244: convex and concave, the face is an arc in every section, and the corners have one tip each: 3223.54 and 2660.89 by hand.
+/// In strips, with the corners round a point beside the edge, they had 3094.9 and 2552.1.
 #[test]
 fn all_around_a_leaning_brace_is_shaped_convex_concave_and_blended() {
     let run = square_run();
     let plate = block([-60.0, -40.0, -8.0], [160.0, 80.0, 0.0]);
     let post = brace(0.0, 70.0);
-    for (name, volume) in [("convex", 3157.75), ("concave", 2552.1), ("blended", 2369.15)] {
+    for (name, volume) in [("convex", 3223.54), ("concave", 2660.89), ("blended", 2369.15)] {
         let (size, edit) = shaped(name);
         let on = if name == "concave" { &plate } else { &run };
         let got = round_the_feet(name, &[("post", &post), ("run", on)], &[("post", [28.0, 0.0, 0.0])], &size, edit);
@@ -20422,7 +20441,7 @@ fn all_around_two_feet_in_one_weld_lays_a_closed_bead_round_each() {
     let plate = block([-60.0, -40.0, -8.0], [320.0, 80.0, 0.0]);
     let parts = [("one", &one), ("two", &two), ("plate", &plate)];
     let got = round_the_feet("two braces", &parts, &[("one", [28.0, 0.0, 0.0]), ("two", [178.0, 0.0, 0.0])], &[("a", 3.0)], |_| {});
-    about("two braces", &got, 2.0 * 2155.96, 0.002);
+    about("two braces", &got, 2.0 * 2195.90, 0.002);
     let round = courses(&got);
     assert_eq!(round.len(), 2);
     for (course, bead) in round.iter().zip(&got.bodies) {
@@ -24454,7 +24473,7 @@ fn a_curved_bead_s_penetration_is_one_arc_from_toe_to_toe_w106() {
 /// W106: a penetration of 4 all around a leaning foot, a 3. The box section's sides run on into each other round its
 /// corners, so the root is in the bead's own skin: the volume is the section's, its root in 12 strips, carried round the
 /// foot, worked out by a script that gives the bead without it the 2549.9 of W143's test. Under FT09's sharp brace it is
-/// a prism under each side, cut off in the walls beside it: the bead's 2155.96 and the four together, less what they
+/// a prism under each side, cut off in the walls beside it: the bead's 2195.90 and the four together, less what they
 /// share behind the corners, 2481.8 summed over slices of them.
 #[test]
 fn all_around_a_leaning_foot_has_its_penetration_w106() {
@@ -24470,7 +24489,7 @@ fn all_around_a_leaning_foot_has_its_penetration_w106() {
     let got = weld("post", &brace(0.0, 70.0), [28.0, 0.0, 0.0], &plate);
     assert!(got.notices.contains(&WeldNotice::PenetrationNotAtCorners), "{:?}", got.notices);
     let v = fused_w106("a brace", &got);
-    assert!((v - 2155.96 - 2481.8).abs() < 2e-3 * v, "a brace: {v}");
+    assert!((v - 2195.90 - 2481.8).abs() < 2e-3 * v, "a brace: {v}");
 }
 
 /// W621: a 3 with s 4 all around an upright post 60 x 60. The root's circle has the radius (4 + 9 / 4) / 2 = 3.125, its
