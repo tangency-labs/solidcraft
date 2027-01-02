@@ -363,6 +363,13 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
+   A start point where the surfaces cross at less than 6e-4 rad is a touch when the gap grows
+   along straight steps into both domains. That says nothing at an end of a domain that passes
+   through the other surface, from more than the tolerance on one side of it to more on the other
+   (`end_passes_through`, `p2.rs`): the surface's two sides there are on opposite sides of the
+   other one, so a curve ends between them. Two round walls whose axes lean apart by 3e-4 cross so
+   at a rim, in a curve that bends away from the straight steps; read as touches, both its ends
+   were lost, and the curve with them.
    A boundary curve of an offset surface is fitted, and at a parameter it can be further along the
    side than the surface is. A ring traced from such a start point ends beside it, on the
    intersection; that start point is moved along its side to where the surfaces meet when this closes

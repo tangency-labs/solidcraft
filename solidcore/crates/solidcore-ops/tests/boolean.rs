@@ -31723,3 +31723,73 @@ fn a_rounded_block_intersected_with_a_tilted_wall_builds_in_both_orders() {
         }
     }
 }
+
+/// tangency-labs/solidcraft#43027: an upright peg joined into a round pocket that leans by a hair.
+/// With the same radius the walls cross beside the two seams and leave a sliver on each wall, far
+/// thinner than the tolerance: one was kept and the other deleted ("SMLib's result is not a closed
+/// solid"). With a peg 1e-5 wider they cross in one line from rim to rim, at the angle of the
+/// lean, and both its ends were read as touches: the line was lost, and the join refused or empty.
+///
+/// The volume: the block, and the peg's part above it, less the two gaps the lean leaves. The
+/// pocket's flat floor sinks below the peg's end by `lean x`, over half a disc `2/3 lean r³`. At
+/// the height `t` the pocket's wall stands `lean t cos φ - wider` outside the peg's, where that is
+/// positive, for `φ` up to `acos(wider / (lean t))`. Both to the first order in the lean.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn a_peg_joins_a_round_pocket_that_leans_by_a_hair() {
+    use solidcore_ops::{affine::rotation, make_cylinder};
+    all_fixes();
+    let (l, w, top) = (44.0, 42.0, 12.0);
+    let mut failed = Vec::new();
+    let mut n = 0;
+    for lean in [1e-4_f64, 3e-4, 1e-3] {
+        for wider in [0.0, 1e-5] {
+            for (r, depth) in [(3.5_f64, 2.5), (6.0, 4.0)] {
+                let steps = 4000;
+                let beside: f64 = (0..steps)
+                    .map(|i| {
+                        let out = lean * depth * (f64::from(i) + 0.5) / f64::from(steps);
+                        let c = wider / out;
+                        if c >= 1.0 {
+                            return 0.0;
+                        }
+                        2.0 * r * out * ((1.0 - c * c).sqrt() - c * c.acos())
+                    })
+                    .sum::<f64>()
+                    * depth
+                    / f64::from(steps);
+                for toward in [0.0_f64, 45.0, 90.0, 180.0, 225.0, 270.0] {
+                    for height in [depth, 9.0] {
+                        n += 1;
+                        let (s, c) = det::sin_cos(toward.to_radians());
+                        let base = [21.0, 20.0, top - depth];
+                        let drill = make_cylinder(base, r, depth + 3.0).unwrap();
+                        let turn = rotation(base, [-s, c, 0.0], lean.atan()).unwrap();
+                        drill.transform(&turn).unwrap();
+                        let block = make_box([0.0; 3], [l, w, top]).unwrap();
+                        let pocket = boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
+                        let peg = make_cylinder(base, r + wider, height).unwrap();
+                        let expected = l * w * top + PI * (r + wider).powi(2) * (height - depth)
+                            - 2.0 / 3.0 * lean * r.powi(3)
+                            - beside;
+                        let got = boolean(pocket, peg, BooleanOp::Union);
+                        let got = got.map(|b| b.map(|b| volume(&b)));
+                        let within = 10.0 * lean * lean * r.powi(3) + 2e-6;
+                        if !matches!(&got, Ok(Some(v)) if (v - expected).abs() <= within) {
+                            failed.push(format!(
+                                "lean {lean} wider {wider} r {r} toward {toward} height {height}: \
+                                 {got:?}, expected {expected}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {n}\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
