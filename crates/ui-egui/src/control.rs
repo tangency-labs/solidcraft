@@ -7186,7 +7186,8 @@ pub(crate) mod tests {
         }
         let _ = write!(
             s,
-            "{:?} {:?} {} {} {:?} {:?} {:?} {} {:?} {:?}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {:?} {} {:?} {:?}",
+            scene.grooves,
             scene.background,
             scene.background_middle,
             scene.transparent,
