@@ -118,6 +118,23 @@ fn a_solid_or_reduced_copy_beside_a_mesh_keeps_its_material_and_appearance() {
     }
 }
 
+/// A refused Convert Mesh of a child component's mesh leaves the active component as it was.
+#[test]
+fn a_refused_convert_leaves_the_active_component_alone() {
+    let dir = crate::tests::Folder::new("convert-refused");
+    let stl = dir.path("box.stl");
+    let mut src = Session::default();
+    run(&mut src, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    run(&mut src, "file.export_stl", json!({ "path": stl }));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({ "path": stl }));
+    let body = s.model.state().bodies[0].name.clone();
+    assert_eq!(s.active_component, 0);
+    let error = s.execute("mesh.convert", &json!({"body": body, "replace_source": "false"})).unwrap_err().to_string();
+    assert!(error.contains("`replace_source` must be true or false"), "{error}");
+    assert_eq!(s.active_component, 0);
+}
+
 #[test]
 fn stack_offsets_space_the_planes_from_the_lower_end_and_always_cut_the_upper_one() {
     let wide = [-100.0, 100.0];

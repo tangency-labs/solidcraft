@@ -1106,6 +1106,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             k_factor: _,
             bend_allowance: _,
             open_picks: _,
+            setback_from: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.

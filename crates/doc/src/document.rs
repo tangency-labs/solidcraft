@@ -1610,6 +1610,22 @@ impl FlangeEdge {
     }
 }
 
+/// Where an edge flange's set-back is measured from on an edge part of which an earlier flange
+/// stands on. With either of the last two, the flange takes the free part of the edge it was
+/// picked on and never starts inside the other flange.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum SetbackFrom {
+    /// As the edge was read before this was saved (#46502): from the end of the whole edge where
+    /// the earlier flange leaves it one line, from that of the free part where it parts it.
+    #[default]
+    AsSaved,
+    /// The end of the whole edge, past the earlier flange.
+    WholeEdge,
+    /// The end of the free part the flange is on.
+    FreePart,
+}
+
 /// One segment of an edge flange's edge: a stretch of the edge as fractions of the stretch the
 /// sheet still has (`from`, `to`, 0…1), with its own angle, height and side where given (the
 /// edge's, then the feature's, where left out). See `eval_more::segment_runs`.
@@ -4097,6 +4113,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, where its start's and its end's set-back are measured
+        /// from when an earlier flange stands on part of the same edge (#46502). Empty, or twice
+        /// `as_saved`: the edge is read as designs saved before had it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        setback_from: Vec<[SetbackFrom; 2]>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -9819,6 +9840,8 @@ pub enum DesignPart {
     Browser,
     /// [`Document::drawings`].
     Drawings,
+    /// The notes and annotations on the model, and [`Document::next_id`], which a new one takes its id from.
+    Callouts,
 }
 
 /// Every field, by [`Document::same_apart_from`] with nothing left out.
@@ -11111,8 +11134,8 @@ impl Document {
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
             && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
-            && (leave(DesignPart::Browser)
-                || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
+            && (leave(DesignPart::Browser) || (*browser_groups == other.browser_groups && *browser_order == other.browser_order))
+            && (leave(DesignPart::Browser) || leave(DesignPart::Callouts) || *next_id == other.next_id)
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
             && *placed_after == other.placed_after
@@ -11124,8 +11147,7 @@ impl Document {
             && *saved_sections == other.saved_sections
             && *measurements == other.measurements
             && *plane_extents == other.plane_extents
-            && *notes == other.notes
-            && *annotations == other.annotations
+            && (leave(DesignPart::Callouts) || (*notes == other.notes && *annotations == other.annotations))
             && *welds == other.welds
             && *beads_rebuilt == other.beads_rebuilt
             && *weld_standard == other.weld_standard
@@ -11254,6 +11276,24 @@ impl Document {
             return false;
         }
         self.same_apart_from(previous, &[DesignPart::Appearances])
+    }
+
+    /// Only what is written on the model changed (a note, an annotation plane, a frame or a datum
+    /// added, edited, hidden or removed): evaluation never reads it, so the model and its placed
+    /// world stay valid. The sketches of the annotation planes are not among it: a plane whose
+    /// sketch changed, or one added or removed with a sketch, answers no. The same whole-Document
+    /// proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_callouts(&self, previous: &Document) -> bool {
+        if self.notes == previous.notes && self.annotations == previous.annotations {
+            return false;
+        }
+        let same_sketch = |a: &Document, b: &Document| {
+            a.annotations.planes.iter().all(|p| match b.annotations.plane(p.id) {
+                Some(other) => p.sketch == other.sketch,
+                None => p.sketch == solidcraft_sketch::Sketch::new(),
+            })
+        };
+        same_sketch(self, previous) && same_sketch(previous, self) && self.same_apart_from(previous, &[DesignPart::Callouts])
     }
 
     /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's

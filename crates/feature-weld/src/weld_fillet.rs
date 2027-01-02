@@ -51,11 +51,17 @@ pub(crate) mod openings;
 pub const DEFAULT_HEIGHT: f64 = 1.0;
 
 /// Where the fusion faces' band ([`FILLET_CORNER_DEGREES`], 60 to 120 degrees) comes from: EN
-/// 1993-1-8 4.3.2.1 (a fillet weld connects parts whose fusion faces form 60 to 120 degrees; under
-/// 60 it counts as a partial penetration butt weld, over 120 its strength is found by testing) and
-/// ISO 9692-1 Table 3 row 3.1.3 (a corner joint's fillet, 60 to 120 degrees). AWS documents use the
-/// same (D1.1's skewed-T limits not read).
-pub const FUSION_FACES: &str = "EN 1993-1-8 4.3.2.1 and ISO 9692-1 Table 3 row 3.1.3: fusion faces at 60° to 120°";
+/// 1993-1-8:2005 4.3.2.1 (a fillet weld connects parts whose fusion faces form 60 to 120 degrees;
+/// under 60 it counts as a partial penetration butt weld, over 120 its strength is found by
+/// testing), EN 1993-1-8:2024 6.3.2.1 (the same band; under 60 it no longer counts as a partial
+/// penetration butt weld, see [`ANGLE_UNDER_EDITIONS`]) and ISO 9692-1 Table 3 row 3.1.3 (a corner
+/// joint's fillet, 60 to 120 degrees). AWS documents use the same (D1.1's skewed-T limits not read).
+pub const FUSION_FACES: &str = "EN 1993-1-8:2005 4.3.2.1, EN 1993-1-8:2024 6.3.2.1 and ISO 9692-1 Table 3 row 3.1.3: fusion faces at 60° to 120°";
+
+/// The sentence added to a fillet angle under the fusion faces' band ([`FILLET_CORNER_DEGREES`]):
+/// the two editions of EN 1993-1-8 differ on such a weld.
+pub const ANGLE_UNDER_EDITIONS: &str = "EN 1993-1-8:2005 counts a fillet weld at such an angle as a partial penetration butt weld. EN 1993-1-8:2024 \
+     no longer does: the weld's strength may be found by testing.";
 
 /// Where the preparation band of a T joint ([`FILLET_T_DEGREES`], 70 to 100 degrees) comes from:
 /// ISO 9692-1 Table 3, a T joint's fillet welded from one side. Advice on how the joint is
@@ -63,11 +69,11 @@ pub const FUSION_FACES: &str = "EN 1993-1-8 4.3.2.1 and ISO 9692-1 Table 3 row 3
 pub const T_PREPARATION: &str = "ISO 9692-1 Table 3: recommended preparation angle of a T joint's fillet welded from one side, 70° to 100°";
 
 /// Where an ISO document's least fillet throat ([`MIN_THROAT_MM`]) comes from: EN 1993-1-8:2005
-/// 4.5.2(2). Read only where the faces meet within the fusion faces' band (4.3.2.1: outside it the
+/// 4.5.2(2) and EN 1993-1-8:2024 6.5.2(2). Read only where the faces meet within the fusion faces' band (4.3.2.1: outside it the
 /// weld is no fillet weld in its sense, and says so) and on parts at least [`MIN_THROAT_PARTS`]
 /// thick (4.1(1): the clause covers structural steel 4 mm and over; thinner material is EN
 /// 1993-1-3's).
-pub const MIN_THROAT: &str = "EN 1993-1-8:2005 4.5.2(2): a fillet weld's effective throat is at least 3 mm";
+pub const MIN_THROAT: &str = "EN 1993-1-8:2005 4.5.2(2), EN 1993-1-8:2024 6.5.2(2): a fillet weld's effective throat is at least 3 mm";
 
 /// Where the zones round a tube on a tube come from ([`TubeZone`]): AWS D1.1:2025 Figure 10.5
 /// details a tubular connection's fillet by the local dihedral angle Ψ round the joint, the heel
@@ -4750,6 +4756,18 @@ mod tests {
         }
     }
 
+    /// W230: the fusion faces' band and the least throat are cited from both editions of EN 1993-1-8.
+    #[test]
+    fn the_fillet_sources_name_both_editions_w230() {
+        for (source, clauses) in [(FUSION_FACES, ["4.3.2.1", "6.3.2.1"]), (MIN_THROAT, ["4.5.2(2)", "6.5.2(2)"])] {
+            let named = ["EN 1993-1-8:2005 ", "EN 1993-1-8:2024 "]
+                .iter()
+                .zip(clauses)
+                .all(|(edition, clause)| source.contains(&format!("{edition}{clause}")));
+            assert!(named, "{source}");
+        }
+    }
+
     /// T207 (7 Dec): a T joint's preparation band holds its ends: 70° and 100° are within, 69.9°
     /// and 100.1° outside (told once per joint); a corner joint at the same angles is never told it.
     #[test]
@@ -4852,7 +4870,7 @@ mod tests {
         (part, FilletPick::Edge([50.0 - web / 2.0, 50.0, base]))
     }
 
-    /// ISO documents: a throat under EN 1993-1-8 4.5.2(2)'s 3 mm builds with the notice; 3 mm
+    /// ISO documents: a throat under EN 1993-1-8:2005 4.5.2(2)'s and 2024 6.5.2(2)'s 3 mm builds with the notice; 3 mm
     /// itself is silent, and so is a throat 2 on parts 3 thick (EN 1993-1-8 starts at 4 mm, 4.1(1)).
     /// Unequal legs 3 and 6 at 90° have the throat 18 / sqrt 45 = 2.68. Faces outside 60° to 120°
     /// are not told it (the 20° and 160° tests above: their notices are the angle's only).

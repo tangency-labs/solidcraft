@@ -8334,3 +8334,15 @@ fn a_built_weld_s_bead_is_drawn_in_the_viewport_but_is_not_a_body() {
     h.app.run("weld.delete", json!({"id": id})).unwrap();
     assert_eq!(drawn(&h), parts, "weld.delete takes it out too");
 }
+
+/// W230: the window's text of a fillet angle gets the sentence on the two editions only under 60 degrees, not at 60, 120 or 121.
+#[test]
+fn the_window_says_both_editions_of_an_angle_under_60_w230() {
+    let app = app();
+    let sentence = "EN 1993-1-8:2024 no longer does: the weld's strength may be found by testing.";
+    for (degrees, under) in [(59.0, true), (60.0, false), (120.0, false), (121.0, false)] {
+        let text = angle_outside_text(&app, degrees, 60.0, 120.0, "EN 1993-1-8:2005 4.3.2.1, EN 1993-1-8:2024 6.3.2.1");
+        assert_eq!(text.contains(sentence), under, "{degrees}°: {text}");
+        assert!(text.starts_with("The faces meet at"), "{degrees}°: {text}");
+    }
+}
