@@ -444,6 +444,27 @@ something asks for the proof (`ProceduralBlend::prove`): within its stated bound
 else not proved, and the caller decides what that means (an export warns). `prove_in_place` keeps
 what it proved and clears the mark. A certified blend reads as before.
 
+### 4.8 The feet of a line beside an axis
+
+A curve is dropped square onto a face by a trace that steps along the curve
+(`drop_and_trim_curve`). The trace measures its error at the curve and takes no step where the
+curve runs within 3° of the surface's normal. Beside the axis of a cylinder or a cone, a ball's
+middle or the middle of a ring's tube neither works: at a distance d from it an error e at the curve
+is e R / d on the wall, and a straight line runs along the normal nearly all the way.
+
+`Beside` (`query/line_beside_axis.rs`) takes these lines over, chosen by their place alone: a
+straight line that comes nearer the axis than a tenth of the radius, but not as near as 1e-7 mm,
+where its feet jump to the other side. On these four walls the foot F of a point has a closed form.
+The feet become cubics H from foot to foot, and with L the line and t(s) a cubic that runs its
+parameter from end to end, the gap
+
+    D(s) = F(L(t(s))) - H(s)
+
+is enclosed over each stretch I of s in D(m) + D'(I) (I - m), m the middle of I (§4.2). A cubic whose
+stretches are not all within the tolerance is made again as two. So every foot is within the
+tolerance of the curve, and every point of the curve within it of a foot. Curved lines, and walls
+without such a closed form, are still traced.
+
 ## 5. Exactness classes
 
 Every face is in one of three classes:

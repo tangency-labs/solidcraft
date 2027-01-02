@@ -590,7 +590,8 @@ fn way_of_feet(foot: impl Fn([f64; 3]) -> [f64; 3], start: [f64; 3], end: [f64; 
 }
 
 /// The length of the curves `line` drops to on the wall of `body`, each point on it within ten
-/// tolerances; `None` where it is refused.
+/// tolerances and the feet of places along the line, its ends among them, on the curves; `None`
+/// where it is refused.
 fn dropped_length(
     body: &Body,
     line: [[f64; 3]; 2],
@@ -599,22 +600,42 @@ fn dropped_length(
 ) -> Option<f64> {
     let (_, order) = body.to_record().unwrap();
     let wall = face(body, &order, None);
-    let line = Curve::Line {
+    let given = Curve::Line {
         start: line[0],
         end: line[1],
     };
-    let DroppedPath::Whole(made) = drop_path(body, &order, wall, &[line], tolerance).unwrap()
+    let DroppedPath::Whole(made) = drop_path(body, &order, wall, &[given], tolerance).unwrap()
     else {
         return None;
     };
     let mut length = 0.0;
+    let feet: [[f64; 3]; 33] = std::array::from_fn(|i| {
+        let t = i as f64 / 32.0;
+        foot(std::array::from_fn(|x| {
+            line[0][x] + t * (line[1][x] - line[0][x])
+        }))
+    });
+    let mut off = [f64::INFINITY; 33];
     for (c, [a, b]) in &made {
         let place = |i: i32| at(c, a + (b - a) * f64::from(i) / 20000.0);
-        for i in 1..=20000 {
+        for i in 0..=20000 {
             let q = place(i);
+            for (off, foot) in off.iter_mut().zip(feet) {
+                *off = off.min(apart(q, foot));
+            }
+            if i == 0 {
+                continue;
+            }
             assert!(apart(q, foot(q)) < 10.0 * tolerance, "off the wall: {q:?}");
             length += apart(q, place(i - 1));
         }
+    }
+    // (the places looked at are a 20000th of a curve apart)
+    let near = 10.0 * tolerance + length / 20000.0;
+    for (off, foot) in off.iter().zip(feet) {
+        // (a place on the axis itself has no one foot)
+        let one = foot.iter().all(|x| x.is_finite());
+        assert!(!one || *off < near, "{off} from the foot {foot:?}");
     }
     Some(length)
 }

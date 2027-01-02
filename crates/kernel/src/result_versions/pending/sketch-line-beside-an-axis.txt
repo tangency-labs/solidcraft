@@ -1,0 +1,1 @@
+sketch: a straight line close beside the axis of a round wall is projected onto it by the closed form of its feet (#40797)
