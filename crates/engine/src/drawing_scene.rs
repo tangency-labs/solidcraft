@@ -119,7 +119,7 @@ use solidcraft_sketch::PaperFonts;
 use solidcraft_viewport::surface::OpaqueSurface;
 
 use crate::drawing_dimension_paper::{ViewShape, text_box};
-use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
+use crate::drawing_picture::{PictureRows, PictureSource, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
     CHORD_MM, Choice, DrawnView, KeptKind, LineRequest, MIN_MODEL_CHORD_MM, MeasuredSection, PreparedBodies, Shown, ShownSet, Stats, Styles,
@@ -580,6 +580,12 @@ impl SheetScene {
     /// shows of the model, a deferred drawing's as it last was.
     pub fn bodies_drawn(&self) -> impl Iterator<Item = (&Arc<ModelState>, &Shown)> {
         self.drawn.iter().flat_map(|(state, owners)| owners.bodies.iter().map(move |shown| (state, shown)))
+    }
+
+    /// Only views whose pictures were accepted into this scene, with the model
+    /// and body choices that drew them, even while the drawing is deferred.
+    pub(crate) fn picture_sources(&self) -> impl Iterator<Item = (&PictureSource, &Arc<ModelState>, &[Shown])> {
+        self.drawn.iter().filter_map(|(state, owners)| Some((owners.picture.as_ref()?, state, owners.bodies.as_slice())))
     }
 }
 
@@ -1374,13 +1380,18 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    let Some(FlatOf { body, .. }) = d.resolve_view(view).ok().and_then(|resolved| resolved.flat) else { return Ok(None) };
+    let Ok(resolved) = d.resolve_view(view) else { return Ok(None) };
+    let Some(FlatOf { body, .. }) = resolved.flat else { return Ok(None) };
     if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
     let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
     let Some(frame) = entry.drawn.frame else { return Ok(None) };
+    // Past a detail's region the flat goes on, but the view draws none of it.
+    if resolved.detail.is_some_and(|region| !crate::drawing_view::detail_window(&region, &frame).contains(point_mm - centre)) {
+        return Ok(None);
+    }
     let state = s.model.state();
     let Some(sheet_metal) = state.surface_sheets.iter().find(|x| x.body == body).filter(|x| x.flat_matches_body().is_ok()) else { return Ok(None) };
     let flat = FlatFeatures::of(sheet_metal);
@@ -2229,8 +2240,10 @@ impl Drawn {
 
 /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
 /// of it; nothing for a picture.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Owners {
+    /// Keep the geometry so an appearance edit can refresh the pixels without new lines.
+    picture: Option<PictureSource>,
     bodies: Vec<Shown>,
     items: Vec<Option<(usize, Source)>>,
     covered_edges: Vec<(usize, Source, Seg2)>,
@@ -2419,12 +2432,14 @@ impl Annotation {
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a dimension that follows a sketch dimension reads its tolerance and role, a note's
     /// text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, and a
-    /// balloon's number its parts list and the design's parts.
+    /// drawing's unit and language, a joint its drawing's language and a balloon its parts list and
+    /// the design's parts.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(dimension) => dimension.tolerance_from.is_some(),
-            Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
+            Annotation::Note(note, _) => {
+                note.hardware.is_some() || note.joint.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. }))
+            }
             Annotation::Balloon(_) => true,
         }
     }
@@ -2441,6 +2456,8 @@ struct Lettering {
     /// The second unit its dimensions' lengths show (#22084).
     alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
     number: solidcraft_doc::display_units::NumberFormat,
+    /// The decimal mark of its tolerances and frames ([`Drawing::decimal_marker`]).
+    marker: solidcraft_doc::display_units::DecimalMarker,
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
@@ -2458,6 +2475,7 @@ impl Lettering {
             show_units: d.show_units,
             alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),
+            marker: d.decimal_marker(),
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
@@ -2706,8 +2724,7 @@ fn draw_with_width(
             };
             // With its border, it draws its window's outline round itself, thin, as its parent draws it.
             if let Some(window) = window.filter(|_| view.border) {
-                let width_mm = view.pens().width_mm(Pen::Dimension);
-                group.items.push(Item::Stroke { path: window.path(), closed: true, width_mm, pattern: None });
+                group.items.push(window_outline(&window, view.pens()));
                 drew.push(None);
             }
             let mut unbroken = None;
@@ -2732,6 +2749,8 @@ fn draw_with_width(
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
             let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
+            let picture =
+                (!under.is_empty()).then(|| PictureSource { view: id, frame, styles, section: view.cut.as_ref().map(|_| set.state.clone()) });
             let drawn_hatch = match hatch_items(&hatched.bodies, view.pens(), window.as_ref()) {
                 Ok((items, counts)) => {
                     under.extend(items);
@@ -2812,7 +2831,7 @@ fn draw_with_width(
                     _ => None,
                 };
             }
-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges, picks: Default::default() }));
+            let owners = Some(Arc::new(Owners { picture, bodies: set.into_owned().bodies, items, covered_edges, picks: Default::default() }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
@@ -2975,6 +2994,11 @@ fn wall_outlines(s: &Session, set: &ShownSet, frame: &ViewFrame, request: &LineR
             Item::Stroke { path, closed: false, width_mm: pens.width_mm(pen), pattern }
         })
         .collect())
+}
+
+/// A detail view's border: its `window`'s outline, thin, as its parent draws it.
+fn window_outline(window: &Shape, pens: Pens) -> Item {
+    Item::Stroke { path: window.path(), closed: true, width_mm: pens.width_mm(Pen::Dimension), pattern: None }
 }
 
 /// `group`'s items cut to `window`, one at a time ([`solidcraft_geom::paper::clip::clipped`]), and
@@ -3154,6 +3178,8 @@ const HATCH_CUT_TOLERANCE_MM: f64 = 1e-6;
 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
+/// A detail of a flat pattern view (#35304) draws the same, cut to its window as [`draw`]'s are, with
+/// the bend notes that lie wholly inside it.
 fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
@@ -3185,16 +3211,26 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         Ok(flat) => flat,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let frame = match crate::drawing_view::frame(view.drawn(), view.scale.value, &flat.model, Vec2::ZERO, CMD) {
+    let frame = match crate::drawing_view::view_frame(view, &flat.extents(), Vec2::ZERO, CMD) {
         Ok(frame) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
+    let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
     let mut group = crate::drawing_view::flat_group(&flat, &frame, id, view.pens());
+    if let Some(window) = &window {
+        group = match cut_to_window(&group, &[], window) {
+            Ok((cut, _)) => cut,
+            Err(e) => return none(Status::Failed(e)),
+        };
+        if view.border {
+            group.items.push(window_outline(window, view.pens()));
+        }
+    }
     // Its bend notes, written along their bend lines as the flat DXF writes them.
     let mut fonts = Vec::new();
     if let Some(noted) = &view.bend_notes {
         let lettering = PaperFonts::new(&noted.font, &noted.language, true);
-        let (items, used) = crate::drawing_view::bend_note_items(&flat, &frame, &noted.notes, &lettering);
+        let (items, used) = crate::drawing_view::bend_note_items(&flat, &frame, &noted.notes, &lettering, window.as_ref());
         group.items.extend(items);
         fonts = used;
     }
@@ -3206,10 +3242,27 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         Ok(holes) => holes,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
+    // A detail draws those in its region.
+    let holes = match view.detail {
+        Some(region) => crate::drawing_view::holes_near(holes, of, view.rotation, &region.shape().bounds()),
+        None => holes,
+    };
+    let mut count = holes.len();
+    let mut circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
         let items = crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.pens());
-        Arc::new(Group { object: id, kind: ObjectKind::View, items })
+        Group { object: id, kind: ObjectKind::View, items }
     });
+    if let (Some(whole), Some(window)) = (&circles, &window) {
+        let each: Vec<Option<usize>> = (0..whole.items.len()).map(Some).collect();
+        let (cut, mut kept) = match cut_to_window(whole, &each, window) {
+            Ok(cut) => cut,
+            Err(e) => return none(Status::Failed(e)),
+        };
+        // The window's edge can leave one hole in several parts, which follow one another.
+        kept.dedup();
+        count = kept.len();
+        circles = Some(cut);
+    }
     Drawn {
         group: Some(Arc::new(group)),
         status: Status::Drawn,
@@ -3227,7 +3280,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         unhatched: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
-        holes: Holes { count: holes.len(), circles },
+        holes: Holes { count, circles: circles.map(Arc::new) },
         cuts_nothing: false,
     }
 }
@@ -3286,7 +3339,7 @@ fn draw_dimensions<'a>(
         Ok(Some(resolved)) => {
             // On a view that draws none of the model's edges, only one that measures its flat has a place to draw.
             let flat = record.kind.flat_body().is_some();
-            let placed = flat || !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
+            let placed = flat || crate::drawing_view::no_model_edges(d, record.view).is_none();
             let rotation = view_turn(d, record.view);
             let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
                 let breaks = d.view(record.view)?.break_map(frame.scale()).ok()?;
@@ -3424,7 +3477,7 @@ fn drawn_notes(
             neighbours: Vec::new(),
         };
         // A leader on a view that draws none of the model's edges has no place to end.
-        if note.paths().next().is_some() && d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        if note.paths().next().is_some() && crate::drawing_view::no_model_edges(d, view).is_some() {
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
@@ -3445,11 +3498,23 @@ fn drawn_notes(
     notes.iter().enumerate().map(|(at, note)| one(at, note, &mut tree)).collect()
 }
 
+/// The same callout for inspection, preview and plot. A joint uses words, without a standard symbol.
+pub(crate) fn callout_text(s: &Session, d: &Drawing, note: &Note) -> Option<String> {
+    use solidcraft_doc::drawing::note::JointKind;
+    let Some(kind) = note.joint else { return crate::drawing_hardware_callout::text(s, d, note) };
+    let [Part::Text(reference)] = note.content.0.as_slice() else { return None };
+    let id = match kind {
+        JointKind::Folded => "drawing.paper.callout.folded_seam",
+        JointKind::Pressed => "drawing.paper.callout.pressed_joint",
+    };
+    Some(format!("{} {reference}", crate::paper_words::word(d.words_language(), id)))
+}
+
 /// What `note` of `d` says on its sheet now, as the sheet sets it: a hardware callout what its hole's
 /// record says now on `from`, the design its view draws (lost, the text it had); any other note its
 /// content, its fields read for its sheet.
 fn note_text(s: &Session, from: &Session, d: &Drawing, note: &Note, tree: &mut Tree<'_>) -> String {
-    crate::drawing_hardware_callout::text(from, d, note).unwrap_or_else(|| {
+    callout_text(from, d, note).unwrap_or_else(|| {
         d.sheet_of(&note.anchor).and_then(|at| title_block_text::read(s, tree, d, at, std::iter::once(&note.content)).pop()).unwrap_or_default()
     })
 }
@@ -3495,7 +3560,7 @@ fn drawn_balloons(
             neighbours: Vec::new(),
         };
         // Its leader ends on the model, which a view that draws none of its edges has no place for.
-        if d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        if crate::drawing_view::no_model_edges(d, view).is_some() {
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
@@ -4463,7 +4528,10 @@ impl Assembly {
         for (_, group) in self.groups.iter_mut().filter(|(_, group)| group.kind == ObjectKind::View) {
             let Some((centre, holes)) = waiting.remove(&group.object) else { continue };
             let Some(state) = self.states.iter_mut().find(|state| state.view == group.object) else { continue };
-            let circles = holes.circles.filter(|_| crate::drawing_view::holes_fit(self.records, holes.count));
+            // What they add to the sheet, as their group joins the view's: a hole a detail cuts can take
+            // more records than a whole one.
+            let more = holes.circles.as_ref().map_or(0, |circles| circles.records().saturating_sub(1));
+            let circles = holes.circles.filter(|_| self.records.saturating_add(more) <= MAX_RECORDS);
             let Some(circles) = circles else {
                 state.left_out = Some(ViewOmission::PerforationLimit(holes.count));
                 continue;
@@ -4475,7 +4543,6 @@ impl Assembly {
             match checked {
                 Ok(()) => {
                     group.items.extend(joined.into_iter().flat_map(|one| one.items));
-                    let more = holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS);
                     self.records = self.records.saturating_add(more);
                     state.records = state.records.map(|own| own.saturating_add(more));
                 }
@@ -5897,7 +5964,7 @@ impl Cache {
         let logos = crate::drawing_pictures::logo_items(d, record.id);
         let views = on.iter().map(|(id, _, centre)| (*id, serial(id), *centre)).collect();
         let centre_foreign_views = on.iter().filter_map(|(id, _, _)| crate::drawing_view::centre_on_another_design(d, *id).then_some(*id)).collect();
-        let centre_flat_views = on.iter().filter_map(|(id, _, _)| d.view(*id).and_then(crate::drawing_view::no_model_edges).map(|_| *id)).collect();
+        let centre_flat_views = on.iter().filter_map(|(id, _, _)| crate::drawing_view::no_model_edges(d, *id).map(|_| *id)).collect();
         let read = dimensions_on(d, on.iter().map(|(id, ..)| *id));
         let dimensions = read.iter().filter_map(|record| self.dimensions.get(&record.id()).map(|e| (record.id(), e.serial))).collect();
         let sketches = sketches_on(d, record.id).iter().map(|record| (record.id, self.sketches.get(&record.id).map_or(0, |e| e.serial))).collect();
@@ -6218,6 +6285,8 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
             if !last.pending
                 && !pending
                 && (inputs.welds.is_empty() || last.lettering == lettering)
+                // A frame writes its tolerance in the drawing's units, with its decimal mark.
+                && (inputs.frames.is_empty() || (last.lettering.units == lettering.units && last.lettering.marker == lettering.marker))
                 && last.inputs == inputs
                 && last.cells == cells
                 // The block's text whole: a label's words or a date's hint can change with no cell's value.
@@ -6451,7 +6520,7 @@ fn provider_marks(
             } else {
                 "centre annotations on a view of another design are not supported yet"
             })
-        } else if d.view(group.view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        } else if crate::drawing_view::no_model_edges(d, group.view).is_some() {
             Some(if weld {
                 "weld annotations on a flat pattern view are not supported yet"
             } else {
@@ -7386,8 +7455,8 @@ fn draw_bands(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
 struct PictureJob {
     copy: Session,
     ticket: PictureTicket,
-    /// Its view as it resolved when drawn.
-    resolved: DrawnView,
+    /// The body choices, frame and any cut that produced the lines.
+    owners: Arc<Owners>,
     /// Its grid on the page, or the grid it has none on and why.
     grid: std::result::Result<PixelGrid, (PixelGrid, String)>,
     scene: std::result::Result<Arc<ProductScene>, String>,
@@ -7420,15 +7489,22 @@ impl PictureJob {
     /// Sets the picture up from the frame and the parts its lines were drawn by ([`view_pictures`],
     /// centred on the view), within its view's pixel-test limit.
     fn run(self) -> PictureDone {
-        let PictureJob { copy, ticket, resolved, grid, scene, others, max_pixel_tests } = self;
+        let PictureJob { copy, ticket, owners, grid, scene, others, max_pixel_tests } = self;
         let started = grid.and_then(|grid| {
             let fail = |why: String| (grid, why);
             let scene = scene.map_err(fail)?;
-            let shown = crate::drawing_view::shown(&copy);
-            let pictures = view_pictures(&shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
+            let from = owners.picture.as_ref().ok_or_else(|| fail("its view no longer draws it".into()))?;
+            let pictures = view_pictures(from, &owners.bodies, Vec2::ZERO);
             let source = ticket.picture.source;
             let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
-            let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
+            let cut = from
+                .section
+                .as_ref()
+                .map(|state| crate::product_scene::extract_state(&copy, state, Some(&ticket.state)))
+                .transpose()
+                .map_err(|e| fail(reason(e)))?;
+            let whole = cut.as_ref().unwrap_or(&scene);
+            let mut rows = PictureRows::new(whole, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
             let tests = rows.pixel_tests();
             if others.saturating_add(tests) > max_pixel_tests {
                 return Err(fail(over_budget(max_pixel_tests)));
@@ -7445,7 +7521,7 @@ impl PictureJob {
 fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<ModelState>) -> Option<PictureJob> {
     let (view, picture, from) = waiting;
     let entry = s.drawing_scenes.views.get(&view)?;
-    let resolved = entry.view.clone();
+    let owners = entry.drawn.owners.clone()?;
     let others = entry.pixels.iter().filter(|(source, p)| **source != picture.source && p.current(&from)).map(|(_, p)| p.tests).sum();
     let max_pixel_tests = s.drawing_scenes.max_pixel_tests.unwrap_or(MAX_PICTURE_PIXEL_TESTS);
     let grid = page_grid(&picture, from.dpi).map_err(|why| (no_pixels(&picture), why));
@@ -7453,7 +7529,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.ask(Request { number: request, view: None });
     let ticket = PictureTicket { request, drawing: s.open_drawing?, model_revision: s.model_revision(), state: state.clone(), view, picture, from };
-    Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
+    Some(PictureJob { copy: designed(s), ticket, owners, grid, scene, others, max_pixel_tests })
 }
 
 /// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model
