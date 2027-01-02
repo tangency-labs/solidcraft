@@ -3261,8 +3261,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     let name = j.name.clone();
     // A new joint starts shown, even if a stale visibility entry came from an older design.
     s.visibility.hidden_joints.retain(|h| *h != id);
-    // Where every part stood before the joint, for the capture of the move it makes.
+    // Where every part stood before the joint, and started the timeline, for the capture of the
+    // move it makes.
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let starts: BTreeMap<u64, solidcraft_doc::Mat> = s.doc.occurrences.iter().filter_map(|o| Some((o.id, o.base_transform?))).collect();
     s.doc_mut().assembly.joints.push(j);
     let mut sol = if let Some((origin, _)) = &fixed_face
         && match_kind == Some(JointKind::LineOnPlane)
@@ -3323,8 +3325,21 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
                 .any(|o| o.id == *occ && o.transform.iter().flatten().zip(was.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9))
         })
         .collect();
-    let marker =
-        if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
+    let marker = if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) {
+        // The solve moved each part's start along with it. The marker records that move, so a
+        // part an earlier marker placed starts where it did, or the move would count twice. A move
+        // a marker can't record stays in the start, or it would be kept nowhere.
+        for (id, was) in &moved {
+            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)
+                && crate::occurrences::captured_delta_move(*id, was, &o.transform).is_some()
+            {
+                o.base_transform = starts.get(id).copied();
+            }
+        }
+        super::component::capture_now(s, &moved, &[id], &[id])?
+    } else {
+        None
+    };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
 }
 

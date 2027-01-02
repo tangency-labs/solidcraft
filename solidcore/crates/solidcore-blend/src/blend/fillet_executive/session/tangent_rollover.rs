@@ -5444,7 +5444,8 @@ fn stub_on_inward_side(stub: &[RailPiece], ends: [Point3; 2], inward: Vec3, gap:
 /// explicitly terminate on `other` (an End face, Join seam neighbour, or Turn side face).
 /// A rail can touch the face it rolled off at a shared section of a split edge
 /// ([`seam_section_end`]) or at the seam of a transferred contact. For the latter
-/// the trimmed seam bounds the departure and the interior of the rail.
+/// the trimmed seam bounds the departure and the interior of the rail. A rail with neither end on
+/// `other` has to be clear of it over its whole length.
 ///
 /// # Errors
 /// Those of the topology lookups, evaluations, distance bounds and curve decomposition.
@@ -5521,7 +5522,9 @@ fn rail_clear_with_end_touches(
         Some(v) => touches(target, v, p_hi)?,
         None => false,
     };
-    if !touch_lo && !touch_hi {
+    // With no end near `other` the whole rail is bounded below: the caller's bound, over the box of
+    // `other`'s trims, can be too coarse for a rail that is clear of it.
+    if !touch_lo && !touch_hi && own {
         return Ok(false);
     }
     let lo_in = if touch_lo {

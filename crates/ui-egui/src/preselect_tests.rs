@@ -11158,6 +11158,100 @@ fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
     assert_eq!(solidcraft_engine::view::construction_planes(&h.app.session).len(), 1);
 }
 
+/// A mesh corner on no outline is found by whether it is in view itself, not by the face under the
+/// pointer: on a steep sheet the pointer beside it meets the sheet far in front of it, and an inactive
+/// part drawn over the mesh lets the pick through. A corner that an active part covers is not taken, also
+/// with the pointer on the mesh beside that part.
+#[test]
+fn a_mesh_corner_in_view_is_snapped_to_whatever_lies_beside_it() {
+    let sheet = |h: &mut crate::scenario::Harness, slope: f64| {
+        let path = h.dir.join("sheet.stl");
+        let at = |x: f64, y: f64| [x, y, slope * x];
+        let (rim, middle) = ([at(0., 0.), at(40., 0.), at(40., 30.), at(0., 30.)], at(20., 15.));
+        let mut stl = String::from("solid sheet\n");
+        for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+            stl += "facet normal 0 0 1\nouter loop\n";
+            for [x, y, z] in [rim[a], rim[b], middle] {
+                stl += &format!("vertex {x} {y} {z}\n");
+            }
+            stl += "endloop\nendfacet\n";
+        }
+        std::fs::write(&path, stl + "endsolid sheet\n").unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
+        Vec3::from(middle)
+    };
+    // Where Point at Vertex goes for a click `by` pixels from `corner` towards +X, seen from above.
+    let picked = |h: &mut crate::scenario::Harness, corner: Vec3, by: f32| {
+        h.app.cam = h.app.cam.looking_from(Vec3::Z);
+        h.app.cam.fov = 0.0;
+        h.app.fit_view();
+        // A small window, so a few pixels are some millimetres.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(250.0, 200.0));
+        let proj = crate::viewport::projection(&h.app, rect);
+        h.app.start("construct.point.vertex");
+        let d = h.app.dialog.as_ref().unwrap();
+        let (at, along) = (proj.to_screen(corner).unwrap(), proj.to_screen(corner + Vec3::X).unwrap());
+        let hits = crate::viewport::pick(&h.app, &proj, at + (along - at).normalized() * by);
+        hits.iter()
+            .find_map(|hit| d.candidate(&h.app.session, hit))
+            .and_then(|sel| if let Sel::Vertex { point, .. } = sel { Some(point) } else { None })
+    };
+    let near = |p: Option<Vec3>, corner: Vec3| p.is_some_and(|p| p.dist(corner) < 1e-6);
+    let mut wrong = Vec::new();
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, -4.);
+    for by in [-6., 6.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("steep, {by}: {p:?}"));
+        }
+    }
+
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    let made = h.app.run("component.create", json!({"name": "Plate", "grounded": false})).unwrap();
+    // Over the corner, with its side 0.2 mm past it.
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let p = picked(&mut h, middle, 5.);
+    if near(p, middle) {
+        wrong.push("taken under an active part".into());
+    }
+    h.app.run("occurrence.enable", json!({"paths": [[made["occurrence"]]], "enabled": false})).unwrap();
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under an inactive part, {by}: {p:?}"));
+        }
+    }
+    // Cut through the inactive part, with the pointer beside it: its cut hides the corner no more than
+    // its faces do.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 6})).unwrap();
+    let p = picked(&mut h, middle, 4.);
+    if !near(p, middle) {
+        wrong.push(format!("under the cut of an inactive part: {p:?}"));
+    }
+
+    // A part drawn as its edges alone, among shaded ones, has no face to hide the corner.
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    let plate = h.app.session.model.state().bodies.last().unwrap().name.clone();
+    if near(picked(&mut h, middle, 5.), middle) {
+        wrong.push("taken under a shaded body".into());
+    }
+    h.app.ui.use_body_styles = true;
+    h.app.session.doc_mut().body_visual_styles.insert(plate, solidcraft_engine::doc::BodyVisualStyle::Wireframe);
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under a wireframe body, {by}: {p:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The point inputs of Point At Vertex, Axis Through Two Points and Plane Through Three Points snap
 /// to a mesh body's corner within 7 pixels of the pointer: a corner of its outline, with the pointer
 /// on the mesh or beside it, and one inside a smooth surface, on no outline. Further away they take

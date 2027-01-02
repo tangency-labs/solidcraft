@@ -472,11 +472,6 @@ approximation deviation, so its growth is the construction's measured δ, not a 
 certificates. The merge refuses a gap past the two inputs' tolerances (`merge_edge_interval` and
 `merge_face_interval` in `intersect/curve_class/p6.rs`), because it identifies two existing
 representations of one exact entity and constructs no new approximation between them.
-Where two trims are made to meet at a corner on an edge that lies off its face, the other edge's
-trim ends off that edge's own curve by the gap there, the data's error again. An edge that covered
-its trim before is raised to cover it after (`keep_trim_covered`, `topology/face/p2.rs`), within what
-the check takes as an edge's tolerance: to the gap's proved bound, or, with "Certify geometry" off,
-to twice the sampled gap where the check takes that much.
 The merge keeps it along a seam edge too: a seam edge stands for the surface's own parameter
 seam, not for S1 ∩ S2, so a curve it runs along is not a second representation of the edge's
 exact curve and their distance is the merge's own identification of the two. The seam merge and

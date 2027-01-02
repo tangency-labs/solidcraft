@@ -69,7 +69,6 @@ fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
         Corners::Filled,
         BlendOptions::default(),
         InTurn::No,
-        SplitEnds::No,
     )
 }
 
@@ -147,6 +146,65 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
         room_reason(NoRoomReason::CreaseAcrossTangentEdge),
         Some(RoomReason::RailLeavesFace)
     );
+}
+
+/// #36093 review: whether a refusal is a failure that was only given a size is its own reason's to
+/// say. It was a mark the session left beside the refusal, which stayed when a later try refused
+/// for want of room: that refusal then went on to a build meant for blends that failed. And a
+/// round's end that could not be met with a sphere is still what a turn of the sphere's seam
+/// answers once it names a size, which hid it from that turn.
+#[test]
+fn a_failure_given_a_size_is_known_by_the_refusal_s_own_reason() {
+    use RoomReason as R;
+    let refused = |why| Error::TooLarge {
+        size: 4.0,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why,
+        builds: false,
+        below: None,
+    };
+    let failures = [
+        R::PastFacesNotBuilt,
+        R::PastFacesCornerNotBuilt,
+        R::PastFacesEndNotBuilt,
+    ];
+    for why in failures {
+        assert!(refused(Some(why)).is_a_failure_given_a_size(), "{why:?}");
+        assert!(why.sized_on_its_faces(), "{why:?}");
+        assert_eq!(
+            refused(Some(why)).remedy(),
+            Some(crate::error::Remedy::Resize { fit: None }),
+            "no bound: {why:?}"
+        );
+        assert_eq!(
+            side_face_across_seam(&refused(Some(why))),
+            why == R::PastFacesEndNotBuilt,
+            "{why:?}"
+        );
+    }
+    for why in [
+        None,
+        Some(R::RailLeavesFace),
+        Some(R::RailLeavesFaceAtEnd),
+        Some(R::FaceConsumed),
+        Some(R::CornerNotBuilt),
+        Some(R::PastFaces),
+    ] {
+        assert!(!refused(why).is_a_failure_given_a_size(), "{why:?}");
+        // a want of room given a size is one still, for whoever builds such a blend another way
+        assert_eq!(
+            refused(why).is_no_room_given_a_size(),
+            matches!(why, Some(R::PastFaces | R::RailLeavesFaceAtEnd)),
+            "{why:?}"
+        );
+        assert_eq!(
+            why.is_some_and(R::sized_on_its_faces),
+            why == Some(R::PastFaces)
+        );
+        assert!(!side_face_across_seam(&refused(why)), "{why:?}");
+    }
 }
 
 /// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
@@ -794,7 +852,6 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             edges: &edges,
             each: &[100.0; 2],
             edge_turns: &[],
-            split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
@@ -854,7 +911,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &low_picks,
         each: &[4.767; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let opts = BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
@@ -904,7 +960,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &tall_picks,
         each: &[3.0; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let tall_cc = tall.copy().unwrap();
     let tall_cx = tall.copy().unwrap();
@@ -1209,7 +1264,6 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -1258,7 +1312,6 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(

@@ -1,1 +1,0 @@
-split: where a split ends an edge on an imported edge that lies off its face, that edge's tolerance covers the gap there (#46356)
