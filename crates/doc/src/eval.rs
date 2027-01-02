@@ -23397,7 +23397,8 @@ pub(crate) fn blend_edges_on(
     let mut warning = (!notes.is_empty()).then(|| notes.join("; "));
     // A body an earlier step turned or moved whole takes its edges along, and their picks stay behind.
     if !placed {
-        edge_picks::moved_walls(mb, &taken, has_own_per_pick(&f.kind))?.say(&mut warning);
+        let by_face = |edge: usize| on_picked_face(mb, f, edge);
+        edge_picks::moved_walls(mb, &taken, has_own_per_pick(&f.kind), &by_face)?.say(&mut warning);
     }
     let lost = if collect_lost { lost } else { Vec::new() };
     Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
@@ -23414,6 +23415,20 @@ fn other_edges_by_name(kind: &FeatureKind, picks: &[(usize, usize)]) -> bool {
     let named: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.0).collect();
     let taken: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.1).collect();
     has_own_per_pick(kind) || named != taken
+}
+
+/// Whether `edge` of `mb` bounds a face that fillet `f` picks whole, so that it is rounded whether it is
+/// picked itself or not.
+fn on_picked_face(mb: &ModelBody, f: &Feature, edge: usize) -> bool {
+    let FeatureKind::Fillet { faces, .. } = &f.kind else { return false };
+    let bounded = mb.body.topology().edge_faces(edge);
+    faces.iter().enumerate().any(|(slot, pick)| {
+        let face = match f.face_names.get(slot).filter(|name| !name.is_empty()) {
+            Some(name) => crate::name_lookup::face_called(mb, name),
+            None => mb.body.face_at_point(pick.0).ok().flatten(),
+        };
+        face.is_some_and(|face| bounded.contains(&face))
+    })
 }
 
 /// Whether something of blend `kind` belongs to one pick: a radius of its own, or a corner set back.

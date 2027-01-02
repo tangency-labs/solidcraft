@@ -1150,6 +1150,18 @@ fn a_round_of_all_sides_of_a_thickened_patch_says_nothing_unless_their_radii_dif
     }
 }
 
+/// One top edge picked with the top face is a round of all four as well, whichever edge has which number.
+#[test]
+fn a_round_of_an_edge_and_the_top_face_of_a_thickened_patch_says_nothing() {
+    let mut s = trimmed_patch();
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+    let made = run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[-20, 14, 1.2]], "faces": [[-9, 14, 1.2]], "radius": 0.36}));
+    let (name, id) = (made["name"].as_str().unwrap().to_string(), made["feature"].as_u64().unwrap());
+    assert_eq!((blended(&mut s, id).len(), said(&mut s, &name)), (4, String::new()));
+    trim(&mut s, false);
+    assert_eq!((blended(&mut s, id).len(), said(&mut s, &name)), (4, String::new()));
+}
+
 /// The plate itself turned by a Move before the round, by 180 and then by 90 degrees about the origin:
 /// its walls keep their names, so the round stays on the left side, now along y = -20, and says nothing.
 #[test]

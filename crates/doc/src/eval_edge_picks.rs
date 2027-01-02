@@ -372,11 +372,17 @@ pub fn extend_picks_now(sheet: &ModelBody, names: &[String], picks: &[Position])
 /// what its name finds and the place kept of it. Less is said than of a pick on the sheet itself: only
 /// where the edge runs another way than the picked one did, or the pick still lies on another of those
 /// edges. `in_order`: each pick has something of its own, such as a radius. Else a blend of all the
-/// edges that can trade their numbers is the same whichever has which.
+/// edges that can trade their numbers is the same whichever has which; `by_face` says of an edge that
+/// the blend takes it with a face picked whole.
 ///
 /// # Errors
 /// A lookup that was stopped.
-pub(super) fn moved_walls(b: &ModelBody, picks: &[(Vec3, EdgeHit, Option<&EdgeRef>)], in_order: bool) -> Result<Doubts> {
+pub(super) fn moved_walls(
+    b: &ModelBody,
+    picks: &[(Vec3, EdgeHit, Option<&EdgeRef>)],
+    in_order: bool,
+    by_face: &dyn Fn(usize) -> bool,
+) -> Result<Doubts> {
     let mut doubts = Doubts::default();
     if b.body.is_mesh() {
         return Ok(doubts);
@@ -393,7 +399,7 @@ pub(super) fn moved_walls(b: &ModelBody, picks: &[(Vec3, EdgeHit, Option<&EdgeRe
         if !matches!(on.by_place(hit, *p, held, &counted, &on.like(held, &counted)), ByPlace::Another) {
             continue;
         }
-        if in_order || !counted().all(|edge| picks.iter().any(|(_, taken, _)| taken.edge == edge)) {
+        if in_order || !counted().all(|edge| picks.iter().any(|(_, taken, _)| taken.edge == edge) || by_face(edge)) {
             go_on()?;
             doubts.may_be_another(*p, hit);
         }
