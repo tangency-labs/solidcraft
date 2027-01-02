@@ -1325,7 +1325,7 @@ mod layout_tests {
             })
             .collect();
         let plan = SheetShadowPlan::from_capture(&geometry, &cancel).unwrap().unwrap();
-        assert_eq!(plan, SheetShadowPlan { marked_occurrences: 2, triangles: 259, scans: 5, searches: 3 });
+        assert_eq!(plan, SheetShadowPlan { marked_occurrences: 2, triangle_count: 259, scans: 5, searches: 3 });
         let mut camera = vec![0; 8016];
         plan.camera(&mut camera).unwrap();
         assert_eq!(camera[8012..8016], 2u32.to_le_bytes());
