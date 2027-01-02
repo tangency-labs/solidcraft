@@ -63,8 +63,30 @@ pub const MIN_BLEND_STATIONS: usize = 2;
 pub const MAX_BLEND_STATIONS: usize = 257;
 
 /// The least share of the leave direction the support face's tangent plane must keep for
-/// [`section_frames`]: a direction nearer the face's normal has no tangent plane to leave in.
-const MIN_IN_PLANE: f64 = 0.2;
+/// [`section_frames`]: a direction nearer the face's normal has no tangent plane to leave in. A
+/// shallow loft whose next section lies well to the side keeps a small share (0.18 for one 3.6 out
+/// and 0.6 down) and still builds smooth; one across the wall, at a right angle to it, keeps none.
+const MIN_IN_PLANE: f64 = 0.05;
+
+/// The share of the leave direction from which a blend is not looked at for a fold
+/// ([`refuse_folded`]). Below it the direction, turned into a curved face at each station, swings
+/// within a few degrees from straight on to nearly along the edge, and a wide blend can run over
+/// itself there while a narrow one is smooth: no single share tells the two apart.
+const CLEAR_IN_PLANE: f64 = 0.2;
+
+/// The share of the leave direction from which a blend is taken as it is ([`straight_on_is_clear`]).
+/// Of 672 blends from a round wall to arcs from half to 2.5 times as wide, none with a larger share
+/// folded or bent to less than half the radius of the one left from the middle of the edge; the
+/// largest share of one that did was 0.59.
+const STRAIGHT_IN_PLANE: f64 = 0.7;
+
+/// How much tighter a blend straight on may bend than the one left from the middle of the edge
+/// before that one is taken ([`bends_much_tighter`]).
+const MUCH_TIGHTER: f64 = 0.5;
+
+/// What an end held past G0 is told where the blend cannot leave through its face.
+const LIES_IN_NO_FACE: &str =
+    "the direction towards the next section lies in no face at the picked edges: set that end to G0, or move the next section";
 
 /// A blend surface through `sections`, in order, that leaves the first and the last of them with
 /// the continuity their frames ask for.
@@ -113,6 +135,56 @@ pub fn loft_blend_strips(strips: &[Vec<Vec<Frame>>], orders: [Continuity; 2], cr
     crate::surfaces::stitch(&refs, 0.0)
 }
 
+/// Refuses the blend `body` where it runs over itself and one of its ends leaves its face with
+/// less than [`CLEAR_IN_PLANE`] of its direction in the face's plane. `ends` are the frames of
+/// [`section_frames_in_parts`] for each end held past G0, with the direction they were read along.
+pub fn refuse_folded(body: &Body, ends: &[(Vec<Frame>, Vec3)]) -> Result<()> {
+    if keeps_in_face(ends, CLEAR_IN_PLANE) || tightest_bend(body)?.is_some() {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(LIES_IN_NO_FACE.into()))
+}
+
+/// Whether every one of `ends` (as [`refuse_folded`] takes them) leaves so far along its face that
+/// the blend neither folds nor bends much more tightly than a steeper one would.
+pub fn straight_on_is_clear(ends: &[(Vec<Frame>, Vec3)]) -> bool {
+    keeps_in_face(ends, STRAIGHT_IN_PLANE)
+}
+
+/// Whether the blend `straight` runs over itself, or bends to less than half the least radius of
+/// `steeper`, which does not run over itself.
+pub fn bends_much_tighter(straight: &Body, steeper: &Body) -> Result<bool> {
+    let Some(steeper) = tightest_bend(steeper)? else { return Ok(false) };
+    Ok(tightest_bend(straight)?.is_none_or(|least| least < steeper * MUCH_TIGHTER))
+}
+
+/// Whether the blend `body` runs over itself.
+pub fn folds(body: &Body) -> Result<bool> {
+    Ok(tightest_bend(body)?.is_none())
+}
+
+/// Whether each of `ends` keeps at least `share` of its direction in its face's plane.
+fn keeps_in_face(ends: &[(Vec<Frame>, Vec3)], share: f64) -> bool {
+    ends.iter().all(|(frames, leave)| railed::share_in_face(&ops_frames(frames), [leave.x, leave.y, leave.z]) >= share)
+}
+
+/// The least radius the blend `body` bends to, infinite for a flat one; `None` where it runs over
+/// itself.
+fn tightest_bend(body: &Body) -> Result<Option<f64>> {
+    let form = body.ops_body_result("loft blend", || KernelError::Invalid("a mesh body has no blend to look at".into()))?;
+    let failed = |e| crate::body::ops_failure("loft blend", e);
+    if railed::blend_folds(&form.0).map_err(failed)? {
+        return Ok(None);
+    }
+    Ok(Some(railed::blend_least_radius(&form.0).map_err(failed)?.unwrap_or(f64::INFINITY)))
+}
+
+/// Frames as solidcore's.
+fn ops_frames(frames: &[Frame]) -> Vec<railed::BlendFrame> {
+    let a = |v: Vec3| [v.x, v.y, v.z];
+    frames.iter().map(|f| railed::BlendFrame { p: a(f.p), leave: a(f.leave), bend: a(f.bend), bend_change: a(f.bend_change) }).collect()
+}
+
 /// A blend's cross-sections as solidcore's, each checked to have `samples` stations.
 fn blend_sections(sections: &[Vec<Frame>], samples: usize) -> Result<Vec<Vec<railed::BlendFrame>>> {
     if !(MIN_BLEND_STATIONS..=MAX_BLEND_STATIONS).contains(&samples) {
@@ -126,11 +198,7 @@ fn blend_sections(sections: &[Vec<Frame>], samples: usize) -> Result<Vec<Vec<rai
     if sections.iter().flatten().any(|f| f.leave.x == 0.0 && f.leave.y == 0.0 && f.leave.z == 0.0) {
         return Err(KernelError::Invalid("a cross-section's frame leaves in no direction".into()));
     }
-    let a = |v: Vec3| [v.x, v.y, v.z];
-    Ok(sections
-        .iter()
-        .map(|s| s.iter().map(|f| railed::BlendFrame { p: a(f.p), leave: a(f.leave), bend: a(f.bend), bend_change: a(f.bend_change) }).collect())
-        .collect())
+    Ok(sections.iter().map(|s| ops_frames(s)).collect())
 }
 
 fn sheet_body(sheet: &solidcore_ops::Body) -> Result<Body> {
@@ -278,7 +346,7 @@ pub fn section_frames_in_parts(body: &Body, edges: &[Vec3], leave: Vec3, station
             // solidcore names its own routine; the caller's refusal says what to change: the run
             // lies across the face's normal, so an end held past G0 cannot leave through it.
             solidcore_ops::Error::Refused { reason, .. } if reason.contains("lies in no face at the chain") => {
-                KernelError::Invalid("the direction towards the next section lies in no face at the picked edges".into())
+                KernelError::Invalid(LIES_IN_NO_FACE.into())
             }
             solidcore_ops::Error::Refused { reason, .. }
                 if reason.contains("direction that is not finite") || reason.contains("direction of no length") =>

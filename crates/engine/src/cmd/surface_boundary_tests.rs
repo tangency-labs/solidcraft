@@ -1319,11 +1319,8 @@ fn edits_in_a_moved_part_read_the_picks_where_they_are_shown() {
 /// 30 below it, the same chain moved out by 5. The loft is one strip for each face, tangent to it
 /// across the edge they share, and stitches to the wall: 6 faces, each of 4 edges, 2 seams in the
 /// wall, 2 in the loft and 3 between them leave 24 - 7 = 17 edges. With the section straight below
-/// the wall the loft carries on in the wall's own planes and cylinder: 30 x (60 + 5 pi) mm². The
-/// lower arc is drawn in chords within 0.01 mm of it, so the loft may lie 0.01 mm off: over 30 mm
-/// of height that is 0.3 mm² at each of the two free sides. A chord of angle t stands off by
-/// 10 t²/8, so t < 0.09, and is short by t²/24 of its arc: 0.0053 mm over the quarter, at most
-/// 0.16 mm². Together 0.76 mm².
+/// the wall the loft carries on in the wall's own planes and cylinder: 30 x (60 + 5 pi) mm², as
+/// the loft follows the lower arc itself (#41939).
 #[test]
 fn a_loft_leaves_an_edge_chain_over_several_faces_smoothly() {
     let out = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
@@ -1351,7 +1348,7 @@ fn a_loft_leaves_an_edge_chain_over_several_faces_smoothly() {
         if d == 0.0 {
             let area: f64 = faces.iter().filter_map(|f| f["area"].as_f64()).sum();
             let want = 30.0 * (60.0 + 5.0 * std::f64::consts::PI);
-            assert!((area - want).abs() < 0.76, "{g}: {area}, not {want}");
+            assert!((area - want).abs() < 1e-3, "{g}: {area}, not {want}");
         }
         run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Loft"], "allow_open": true}));
         let sewn = run(&mut s, "inspect.measure", json!({}));
@@ -1364,6 +1361,118 @@ fn a_loft_leaves_an_edge_chain_over_several_faces_smoothly() {
         for e in &seams {
             let angle = e["normal_angle_deg"]["value"].as_f64().unwrap_or(f64::NAN);
             assert!(angle < 0.1, "{g} {d}: normals {angle}° apart across the wall's edge: {e}");
+        }
+    }
+}
+
+/// #41939: a loft held past G0 on the lower edge of a quarter cylinder, to the same arc 40 below,
+/// is the next piece of that cylinder: R pi/2 x 40 mm². Neither where along the edge it was picked
+/// nor the arc being drawn in a 3D sketch changes that.
+#[test]
+fn a_loft_straight_on_below_a_round_wall_is_its_cylinder_wherever_it_is_picked() {
+    for (r, g, picked, space) in
+        [(40.0, "g1", 45.0, false), (40.0, "g1", 5.0, false), (40.0, "g2", 70.0, false), (10.0, "g1", 20.0, false), (40.0, "g1", 45.0, true)]
+    {
+        let at = |degrees: f64| {
+            let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+            [r * cos, r * sin]
+        };
+        let ([mx, my], [px, py]) = (at(45.0), at(picked));
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Top"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 40, "body_name": "Wall"}));
+        let curve = if space {
+            run(&mut s, "sketch.create3d", json!({"name": "Below"}));
+            let arc = json!({"start": [r, 0.0, -40.0], "through": [mx, my, -40.0], "end": [0.0, r, -40.0]});
+            first(&run(&mut s, "sketch.arc3d", arc)["curves"])
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Below"}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+            "a1".to_string()
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"body": "Wall", "edges": [[px, py, 0.0]]}, {"sketch": "Below", "curves": [curve]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft"}));
+        let faces = run(&mut s, "model.faces", json!({"body": "Loft"}));
+        let area: f64 = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["area"].as_f64()).sum();
+        let want = r * std::f64::consts::FRAC_PI_2 * 40.0;
+        assert!((area - want).abs() < 1e-3, "R{r} {g} picked at {picked}, 3D sketch {space}: {area}, not {want}");
+    }
+}
+
+/// #41939: a shallow loft held at G1 below a quarter cylinder of radius 12, to an arc of radius 15.6
+/// only 0.6 lower. The middle of a quarter arc's length lies 0.9 of its radius out, so the way between
+/// the two sections goes 3.24 out and 0.6 down: only 0.18 of it runs along the wall. That is enough to
+/// leave it smoothly: the seam's normals agree along the whole edge.
+#[test]
+fn a_shallow_loft_to_a_wider_arc_leaves_the_wall_smoothly() {
+    let mut s = Session::default();
+    for (name, z, r) in [("Top", 0.0, 12.0), ("Below", -0.6, 15.6)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+    let middle = 12.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let sections = json!([{"body": "Wall", "edges": [[middle, middle, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "continuity": ["g1", "g0"], "body_name": "Loft"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Loft"], "allow_open": true}));
+    let seams = run(&mut s, "inspect.continuity", json!({"edges": [[middle, middle, 0.0]], "angle_tolerance_deg": 0.01}));
+    let edges = seams["bodies"][0]["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{seams}");
+    assert!(edges[0]["normal_angle_deg"]["value"].as_f64().unwrap() < 0.01, "{seams}");
+}
+
+/// #41939: a loft held past G0 below a quarter cylinder of radius 20, to an arc of radius 40 only 1.0
+/// lower: 18.0 out and 1.0 down, so 0.055 of the way between the two runs along the wall. Turned into
+/// the wall beside its middle that way points back at the middle from both sides, and so wide a loft
+/// would run over itself there. It is refused with what to change, and 10 lower it builds.
+#[test]
+fn a_shallow_loft_that_would_fold_at_its_middle_is_refused() {
+    for g in ["g1", "g2"] {
+        for (below, builds) in [(1.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            for (name, z, r) in [("Top", 0.0, 20.0), ("Below", -below, 40.0)] {
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+                run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+            let middle = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let sections = json!([{"body": "Wall", "edges": [[middle, middle, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+            match s.execute("surface.loft", &json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft"})) {
+                Ok(_) => assert!(builds, "{g}, {below} lower"),
+                Err(e) => assert!(!builds && e.to_string().contains("set that end to G0, or move the next section"), "{g}, {below} lower: {e}"),
+            }
+        }
+    }
+}
+
+/// #41939: lofts from the middle of the lower edge of a round wall of radius 20 to a wider arc a
+/// little lower. Straight on they would fold or crease beside the edge, or bend too tightly there to
+/// be thickened by 0.05 both ways. They leave the edge more steeply and say so.
+#[test]
+fn a_shallow_loft_that_would_fold_straight_on_leaves_more_steeply() {
+    for (degrees, below, g, r) in [(170.0_f64, 0.8, "g2", 36.0), (190.0, 0.4, "g1", 36.0), (175.0, 0.6, "g2", 34.0), (150.0, 2.4, "g1", 34.0)] {
+        let mut s = Session::default();
+        for (name, z, r) in [("Top", 0.0, 20.0), ("Below", -below, r)] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "sweep": degrees}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+        let (sin, cos) = (degrees / 2.0).to_radians().det_sin_cos();
+        let sections = json!([{"body": "Wall", "edges": [[20.0 * cos, 20.0 * sin, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft", "name": "Loft"}));
+        let loft = s.doc.find_feature("Loft").unwrap().id;
+        let says = s.model.result(loft).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(says.contains("leaves its edge more steeply"), "{degrees}: {says}");
+        if degrees == 150.0 {
+            for thickness in [0.05, -0.05] {
+                run(&mut s, "surface.thicken", json!({"bodies": ["Loft"], "thickness": thickness, "operation": "new_body"}));
+            }
         }
     }
 }

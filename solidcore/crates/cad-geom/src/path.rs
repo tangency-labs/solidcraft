@@ -435,18 +435,16 @@ impl PathSpan {
     /// no direction.
     #[must_use]
     pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let f = f.clamp(0.0, 1.0);
         match *self {
-            PathSpan::Line { a, b } => Some((a + (b - a) * f, unit3(b - a)?)),
+            PathSpan::Line { a, b } => Some((self.point_along(f)?, unit3(b - a)?)),
             PathSpan::Arc {
-                a,
                 center,
                 axis,
                 angle,
+                ..
             } => {
-                let k = unit3(axis)?;
-                let p = rotate_about(a, center, k, angle * f);
-                Some((p, unit3(cross3(k, p - center) * angle.signum())?))
+                let p = self.point_along(f)?;
+                Some((p, unit3(cross3(unit3(axis)?, p - center) * angle.signum())?))
             }
             PathSpan::Curve {
                 plane,
@@ -454,6 +452,77 @@ impl PathSpan {
             } => PathSpan::of_sketch(&plane, &seg).along(f),
             PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.along(f),
         }
+    }
+
+    /// The point of [`PathSpan::along`] alone, also where the segment has no direction: where a
+    /// free-form span stops for a moment. `None` for a segment that does not evaluate.
+    #[must_use]
+    pub fn point_along(&self, f: f64) -> Option<Vec3> {
+        let f = f.clamp(0.0, 1.0);
+        match *self {
+            PathSpan::Line { a, b } => Some(a + (b - a) * f),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some(rotate_about(a, center, unit3(axis)?, angle * f)),
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).point_along(f),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => self.space_bezier()?.point_along(f),
+        }
+    }
+
+    /// `count` points on the path of `spans` at even arc length on the part of it `between` two
+    /// shares of its length (0 its start, 1 its end), the ends of the part included. Each point is
+    /// on its span's own curve ([`PathSpan::point_along`]), and the ends of the path are its own. A span
+    /// of no length adds no point. `None` for fewer than two points, a part that does not run from
+    /// one share on to a later one, a path of no length and a span that does not evaluate.
+    #[must_use]
+    pub fn stations(spans: &[PathSpan], count: usize, between: [f64; 2]) -> Option<Vec<Vec3>> {
+        let [from, to] = between;
+        if count < 2 || !(0.0 <= from && from < to && to <= 1.0) {
+            return None;
+        }
+        let lengths: Vec<f64> = spans.iter().map(PathSpan::length).collect::<Option<_>>()?;
+        let total: f64 = lengths.iter().sum();
+        if !(total > 0.0 && total.is_finite()) {
+            return None;
+        }
+        let long: Vec<(&PathSpan, f64)> = spans
+            .iter()
+            .zip(lengths)
+            .filter(|(_, l)| *l > 0.0)
+            .collect();
+        let (mut at, mut walked) = (0, 0.0);
+        let last = count - 1;
+        (0..count)
+            .map(|i| {
+                let share = if i == last {
+                    to
+                } else {
+                    from + (to - from) * (i as f64 / last as f64)
+                };
+                if share <= 0.0 {
+                    return spans.first().map(PathSpan::start);
+                }
+                if share >= 1.0 {
+                    return spans.last().map(PathSpan::end);
+                }
+                // Past every span that ends short of the station, the last one never.
+                let want = total * share;
+                loop {
+                    let (span, length) = *long.get(at)?;
+                    if walked + length >= want || at + 1 == long.len() {
+                        return span.point_along((want - walked) / length);
+                    }
+                    walked += length;
+                    at += 1;
+                }
+            })
+            .collect()
     }
 
     /// How far along `spans`, a path leading away from `corner` (each span starting where the
@@ -2071,6 +2140,93 @@ mod tests {
         let s = PathSpan::length_until_beyond([round], Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 1.0);
         let (s, want) = (s.unwrap(), std::f64::consts::FRAC_PI_3);
         assert!(s >= want - 1e-12 && s <= want + 1.0 / 16.0, "{s}");
+    }
+
+    /// #41939: the stations of a line and a quarter circle lie on both at even arc length, on the
+    /// whole path and on a part of it, over a span of no length; one free curve's divide its
+    /// length evenly. So do those of a cubic along a line that stops for a moment at its middle, a
+    /// station: 10 (2t - 1)³, from -10 to 10.
+    #[test]
+    fn stations_lie_on_the_curves_at_even_arc_length() {
+        use crate::det::DetMath;
+        use crate::vec_geom::Vec3Geom;
+        use std::f64::consts::FRAC_PI_2;
+        let plane = Plane::XY;
+        let r = 40.0;
+        let spans = [
+            PathSpan::Line {
+                a: Vec3::new(r, -10.0, 0.0),
+                b: Vec3::new(r, 0.0, 0.0),
+            },
+            PathSpan::Line {
+                a: Vec3::new(r, 0.0, 0.0),
+                b: Vec3::new(r, 0.0, 0.0),
+            },
+            PathSpan::Curve {
+                plane,
+                seg: Seg2::Arc {
+                    center: Vec2::new(0.0, 0.0),
+                    radius: r,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+            },
+        ];
+        let total = 10.0 + r * FRAC_PI_2;
+        for (from, to) in [(0.0, 1.0), (0.1, 0.7), (0.5, 1.0)] {
+            let points = PathSpan::stations(&spans, 33, [from, to]).unwrap();
+            assert_eq!(points.len(), 33);
+            for (i, p) in points.iter().enumerate() {
+                let s = total * (from + (to - from) * i as f64 / 32.0);
+                let want = if s <= 10.0 {
+                    Vec3::new(r, s - 10.0, 0.0)
+                } else {
+                    let (sin, cos) = ((s - 10.0) / r).det_sin_cos();
+                    Vec3::new(r * cos, r * sin, 0.0)
+                };
+                assert!((*p - want).length() < 1e-10, "{from}..{to} at {i}: {p:?}");
+            }
+        }
+        let cubic = PathSpan::Curve {
+            plane,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(0.0, 0.0),
+                p1: Vec2::new(1.0, 9.0),
+                p2: Vec2::new(20.0, 9.0),
+                p3: Vec2::new(30.0, 0.0),
+            },
+        };
+        let points = PathSpan::stations(&[cubic], 1025, [0.0, 1.0]).unwrap();
+        let steps: Vec<f64> = points.windows(2).map(|w| (w[1] - w[0]).length()).collect();
+        let even = cubic.length().unwrap() / 1024.0;
+        assert!(steps.iter().all(|s| (s - even).abs() < 1e-5 * even));
+
+        let stops = PathSpan::Curve {
+            plane,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(-10.0, 0.0),
+                p1: Vec2::new(10.0, 0.0),
+                p2: Vec2::new(-10.0, 0.0),
+                p3: Vec2::new(10.0, 0.0),
+            },
+        };
+        assert!(stops.along(0.5).is_none(), "no direction at its middle");
+        let points = PathSpan::stations(&[stops], 41, [0.0, 1.0]).unwrap();
+        for (i, p) in points.iter().enumerate() {
+            let want = Vec3::new(-10.0 + 0.5 * i as f64, 0.0, 0.0);
+            assert!((*p - want).length() < 1e-10, "at {i}: {p:?}");
+        }
+
+        for (spans, count, part) in [
+            (&spans[..], 1, [0.0, 1.0]),
+            (&spans, 5, [0.5, 0.5]),
+            (&spans, 5, [0.5, 1.5]),
+            (&spans, 5, [f64::NAN, 1.0]),
+            (&spans[1..2], 5, [0.0, 1.0]),
+            (&[], 5, [0.0, 1.0]),
+        ] {
+            assert!(PathSpan::stations(spans, count, part).is_none());
+        }
     }
 
     /// A path from the origin 10 along x, then 3 up y, then 10 back: past length 4 it is at

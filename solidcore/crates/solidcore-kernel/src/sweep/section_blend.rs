@@ -822,6 +822,18 @@ fn unique(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
 
 const OP_RECERTIFY: &str = "sweep::section_blend::SectionBlendDefinition::recertify";
 
+/// The share of the direction `leave` that the support face keeps at the middle one of `frames`,
+/// read through that face along `leave` ([`section_frames`]): 1 where `leave` runs in the face, 0
+/// where it is square to it. 0 without a frame and for a direction of no length.
+#[must_use]
+pub fn share_in_face(frames: &[SectionFrame], leave: Vec3) -> f64 {
+    let middle = frames.get(frames.len() / 2).map(|f| f.leave.unitize());
+    match (middle, leave.unitize()) {
+        (Some(Ok(kept)), Ok(leave)) => kept.dot(leave),
+        _ => 0.0,
+    }
+}
+
 /// The blend surface through `sections` ([`section_blend`]) as a surface keeping its
 /// definition ([`SectionBlendDefinition`]): what a face of the blend carries, and what
 /// [`Surface::procedural_blend`] reads back and re-certifies.

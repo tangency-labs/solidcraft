@@ -741,18 +741,19 @@ pub fn loft_blend_strips(
 
 /// The frames of a blend's cross-sections as the kernel's.
 fn kernel_sections(sections: &[Vec<BlendFrame>]) -> Vec<Vec<SectionFrame>> {
+    sections.iter().map(|s| kernel_frames(s)).collect()
+}
+
+/// The frames of a cross-section as the kernel's.
+fn kernel_frames(frames: &[BlendFrame]) -> Vec<SectionFrame> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    sections
+    frames
         .iter()
-        .map(|s| {
-            s.iter()
-                .map(|f| SectionFrame {
-                    p: v(f.p),
-                    leave: v(f.leave),
-                    bend: v(f.bend),
-                    bend_change: v(f.bend_change),
-                })
-                .collect()
+        .map(|f| SectionFrame {
+            p: v(f.p),
+            leave: v(f.leave),
+            bend: v(f.bend),
+            bend_change: v(f.bend_change),
         })
         .collect()
 }
@@ -1094,7 +1095,7 @@ pub(super) fn refused(e: solidcore::SolidError) -> Error {
 /// list, in order, each sharing a vertex with the next) of `body`, at `stations` stations of
 /// even arc length, leaving along `leave` ([`solidcore::sweep::section_blend::section_frames`]):
 /// a section for [`loft_blend`]. `min_in_plane` is the least share of `leave` the support
-/// face's tangent plane keeps (SolidCraft's is 0.2).
+/// face's tangent plane keeps (SolidCraft's is 0.05).
 ///
 /// # Errors
 /// [`Error::Argument`] for an edge index not in the body; the kernel's refusals
@@ -1273,6 +1274,57 @@ pub fn face_breaks_ordered(
         };
         Ok(solidcore::sweep::section_blend::face_breaks(k, b, &chain).map_err(status))
     })?
+}
+
+/// Whether a face of `sheet`, a blend's ([`loft_blend`]), runs over itself
+/// ([`solidcore::query::sheet_bend::net_folds`]).
+///
+/// # Errors
+/// The kernel's, from the faces' surfaces and their evaluation.
+pub fn blend_folds(sheet: &Body) -> Result<bool> {
+    let folds = |net: &_| solidcore::query::sheet_bend::net_folds(net);
+    Ok(of_blend_nets("blend_folds", sheet, folds)?.contains(&true))
+}
+
+/// The least radius the faces of `sheet`, a blend's ([`loft_blend`]), bend to, read at stations
+/// ([`solidcore::query::sheet_bend::net_least_radius`]); `None` where they are flat.
+///
+/// # Errors
+/// The kernel's, from the faces' surfaces and their evaluation.
+pub fn blend_least_radius(sheet: &Body) -> Result<Option<f64>> {
+    let least = |net: &_| solidcore::query::sheet_bend::net_least_radius(net);
+    let radii = of_blend_nets("blend_least_radius", sheet, least)?;
+    Ok(radii.into_iter().flatten().reduce(f64::min))
+}
+
+/// What `read` gives for the net of each face of `sheet` that has one.
+fn of_blend_nets<T>(
+    op: &'static str,
+    sheet: &Body,
+    read: impl Fn(&solidcore::nurbs::b_spline_surface::BSplineSurface) -> solidcore::error::Result<T>,
+) -> Result<Vec<T>> {
+    use solidcore::blend::fillet_section::station::as_b_spline;
+    let found = crate::session::read_body(op, sheet, |k, b| {
+        let mut found = Vec::new();
+        for &f in b.face_list() {
+            let Some(surface) = solidcore::topology::face::p2::surface(b, f)? else {
+                continue;
+            };
+            if let Some(net) = as_b_spline(k, surface)? {
+                found.push(read(&net)?);
+            }
+        }
+        Ok(Some(found))
+    })?;
+    Ok(found.unwrap_or_default())
+}
+
+/// The share of the direction `leave` that the support face keeps at the middle one of `frames`,
+/// read through that face along `leave` ([`solidcore::sweep::section_blend::share_in_face`]).
+#[must_use]
+pub fn share_in_face(frames: &[BlendFrame], leave: [f64; 3]) -> f64 {
+    let frames = kernel_frames(frames);
+    solidcore::sweep::section_blend::share_in_face(&frames, Vec3::new(leave[0], leave[1], leave[2]))
 }
 
 /// The kernel's frames as this crate's.
