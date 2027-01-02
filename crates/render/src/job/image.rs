@@ -75,9 +75,26 @@ impl Admission {
 fn limit(message: &str) -> JobError {
     JobError::new(ErrorCode::LimitExceeded, message)
 }
-/// The scene has more triangles, face appearances or edge polylines than the CPU profile admits:
-/// say which, how many were counted when the cap was passed, the cap, and where it is chosen (#16623).
-fn over_cap(triangles: u64, faces: u64, polylines: u64, cap: u64) -> JobError {
+/// Paper pictures have no render-workspace profile. They can carry more small
+/// triangles within the same byte, tile-visit and sample limits (#33453).
+#[derive(Clone, Copy)]
+enum CountLimit {
+    Product(u64),
+    Paper,
+}
+
+impl CountLimit {
+    fn maximum(self) -> u64 {
+        match self {
+            Self::Product(n) => n,
+            Self::Paper => super::CpuBudget::Studio.limits().max_triangles,
+        }
+    }
+}
+
+/// Say which count crossed the limit and what the caller can change (#16623).
+fn over_cap(triangles: u64, faces: u64, polylines: u64, counts: CountLimit) -> JobError {
+    let cap = counts.maximum();
     let (what, count) = if triangles > cap {
         ("triangles", triangles)
     } else if faces > cap {
@@ -85,6 +102,9 @@ fn over_cap(triangles: u64, faces: u64, polylines: u64, cap: u64) -> JobError {
     } else {
         ("edge polylines", polylines)
     };
+    if matches!(counts, CountLimit::Paper) {
+        return limit(&format!("shaded drawing view has at least {count} {what}, over the cap of {cap}; show fewer parts or use a line style"));
+    }
     JobError::new(
         ErrorCode::LimitExceeded,
         format!(
@@ -203,8 +223,14 @@ pub(crate) fn admit_raytrace_source(
     budget.validate_camera_samples(dimensions.0, dimensions.1, request.raytrace.as_ref().unwrap_or(&defaults))?;
     validate_request(request)?;
     let limits = budget.limits();
-    let source =
-        admit_source_with_limits(scene, dimensions, limits.max_triangles, limits.max_bodies, limits.max_geometry_bytes, budget.image_limits(false))?;
+    let source = admit_source_with_limits(
+        scene,
+        dimensions,
+        CountLimit::Product(limits.max_triangles),
+        limits.max_bodies,
+        limits.max_geometry_bytes,
+        budget.image_limits(false),
+    )?;
     let mut a = source.admission;
     // The codec and retained previews have the requested final dimensions.
     a.encoded_limit = u64::from(request.width) * u64::from(request.height) * 8 + 65_536;
@@ -227,7 +253,7 @@ fn admit_source_with_budget(scene: &ProductScene, request: &ImageRequest, max_tr
     admit_source_with_limits(
         scene,
         (request.width, request.height),
-        max_triangles,
+        CountLimit::Product(max_triangles),
         limits.max_bodies,
         limits.max_geometry_bytes,
         budget.image_limits(false),
@@ -257,7 +283,8 @@ pub fn admit_geometry_with_limits(
         return Err(limit("registered source envelope exceeds implementation bounds"));
     }
     validate_request(request)?;
-    Ok(admit_source_with_limits(scene, (request.width, request.height), max_triangles, max_bodies, max_geometry_bytes, image_limits)?.admission)
+    let counts = CountLimit::Product(max_triangles);
+    Ok(admit_source_with_limits(scene, (request.width, request.height), counts, max_bodies, max_geometry_bytes, image_limits)?.admission)
 }
 
 /// What an image request must be, whichever executor runs it.
@@ -278,11 +305,12 @@ fn validate_request(request: &ImageRequest) -> Result<()> {
 fn admit_source_with_limits(
     scene: &ProductScene,
     (width, height): (u32, u32),
-    max_triangles: u64,
+    counts: CountLimit,
     max_bodies: usize,
     max_geometry_bytes: u64,
     image_limits: crate::RenderLimits,
 ) -> Result<Source> {
+    let max_triangles = counts.maximum();
     if scene.meshes.len() > max_bodies {
         return Err(limit("too many product bodies"));
     }
@@ -312,7 +340,7 @@ fn admit_source_with_limits(
         faces = faces.checked_add(body.faces.len() as u64).ok_or_else(|| limit("appearance count overflow"))?;
         polylines = polylines.checked_add(m.edges.len() as u64 + m.edge_faces.len() as u64).ok_or_else(|| limit("edge count overflow"))?;
         if triangles > max_triangles || faces > max_triangles || polylines > max_triangles {
-            return Err(over_cap(triangles, faces, polylines, max_triangles));
+            return Err(over_cap(triangles, faces, polylines, counts));
         }
         add_bytes(&mut geometry, m.positions.capacity(), std::mem::size_of::<Vec3>(), max_geometry_bytes)?;
         add_bytes(&mut geometry, m.normals.capacity(), std::mem::size_of::<Vec3>(), max_geometry_bytes)?;
@@ -691,10 +719,16 @@ pub fn admit_picture(scene: &ProductScene, request: &PictureRequest) -> Result<A
     let tallest = request.tiles.iter().map(|t| t.y1 - t.y0).max().unwrap_or(1);
     let budget = super::CpuBudget::Compact;
     let limits = budget.limits();
+    // Only the count changes. Keep Compact's 128 MiB geometry allowance
+    // and the raster's 384 MiB estimate before allocating any work lists.
+    let counts = match request.projection {
+        Projection::Camera { .. } => CountLimit::Product(MAX_TRIANGLES),
+        Projection::Ortho { .. } => CountLimit::Paper,
+    };
     let mut admission = admit_raster(admit_source_with_limits(
         scene,
         (widest, tallest),
-        MAX_TRIANGLES,
+        counts,
         limits.max_bodies,
         limits.max_geometry_bytes,
         budget.image_limits(false),
@@ -926,7 +960,8 @@ struct Raster {
     tiles: Vec<PixelWindow>,
     tile: usize,
     studio_weights: Option<[f64; 3]>,
-    looks: Vec<BTreeMap<u32, FaceAppearance>>,
+    // Index the retained appearances. A second copy would exceed the map allowance.
+    looks: Vec<BTreeMap<u32, usize>>,
     body: usize,
     item: usize,
     prepare_done: u64,
@@ -1020,11 +1055,13 @@ impl Raster {
 
     fn progress(&self) -> Progress {
         match self.stage {
-            Stage::Looks | Stage::Prepare | Stage::Sort => Progress {
-                phase: Phase::Preparing,
-                done: self.prepare_done,
-                total: self.admission.face_appearances + self.admission.triangles + self.scene.meshes.len() as u64 + self.glass.len() as u64 * 19,
-            },
+            Stage::Looks | Stage::Prepare | Stage::Sort => {
+                // Each merge pass copies every visible transparent triangle once.
+                let glass = self.glass.len() as u64;
+                let passes = glass.next_power_of_two().ilog2();
+                let total = self.admission.face_appearances + self.admission.triangles + self.scene.meshes.len() as u64 + glass * u64::from(passes);
+                Progress { phase: Phase::Preparing, done: self.prepare_done, total }
+            }
             Stage::Clear | Stage::Opaque | Stage::Glass | Stage::Downsample | Stage::Encode => {
                 // In u64: a large picture's canvas outgrows a 32-bit usize.
                 let samples: u64 = self.tiles.iter().map(|t| (t.width() * t.height() * self.ss * self.ss) as u64).sum();
@@ -1072,7 +1109,7 @@ impl Raster {
             validate_face(face)?;
             let looks = self.looks.get_mut(self.body).ok_or_else(|| invalid("missing body appearances"))?;
             // Match the document policy: the last assignment of a face wins.
-            looks.insert(face.face, face.clone());
+            looks.insert(face.face, self.item);
             self.item += 1;
         } else {
             self.body += 1;
@@ -1094,8 +1131,12 @@ impl Raster {
     fn look(&self, draw: Draw, normals: [Vec3; 3]) -> Result<Option<Look>> {
         let body = self.body(draw)?;
         let role = body_role(&self.roles, draw.body as usize);
-        let face =
-            self.looks.get(draw.body as usize).and_then(|looks| body.mesh.tri_face.get(draw.triangle as usize).and_then(|face| looks.get(face)));
+        let face = body
+            .mesh
+            .tri_face
+            .get(draw.triangle as usize)
+            .and_then(|id| self.looks.get(draw.body as usize)?.get(id))
+            .and_then(|&index| body.faces.get(index));
         look(body, face, role, normals)
     }
 

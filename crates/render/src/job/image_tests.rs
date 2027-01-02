@@ -655,6 +655,133 @@ fn a_depth_only_body_hides_what_is_behind_it() {
     }
 }
 
+/// A small visible square with a dense part outside the paper. Use the
+/// triangle count from #33453, without building a grid of solids in this test.
+#[test]
+fn a_shaded_drawing_admits_dense_geometry_within_the_raster_budget() {
+    let (frame, grid) = front_view();
+    let paper = PictureRequest {
+        projection: Projection::Ortho { frame, grid },
+        tiles: tiles(100, 50, 1, 1),
+        supersample: Supersample::One,
+        roles: Vec::new(),
+        background: None,
+    };
+    let seen = square("Visible", [100; 3], 1.0, Vec3::ZERO);
+    let mut dense = square("Outside", [200; 3], 1.0, Vec3::new(200.0, 0.0, 0.0));
+    let mesh = Arc::make_mut(&mut dense.mesh);
+    mesh.triangles.resize(265_758, [0, 1, 2]);
+    mesh.tri_face.resize(265_758, 0);
+    let parts = scene(vec![seen.clone(), dense.clone()]);
+    let a = admit_picture(&parts, &paper).unwrap();
+    assert_eq!(a.triangles, 265_760);
+    assert!(a.estimated_total_bytes <= MAX_JOB_BYTES);
+    assert!(a.geometry_bytes <= MAX_GEOMETRY_BYTES);
+    let expected = picture(scene(vec![seen]), paper.clone());
+    assert!(expected.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert_eq!(picture(parts.clone(), paper.clone()), expected);
+
+    let camera = Projection::Camera { camera: request().camera, width: 100, height: 50 };
+    let product = admit_picture(&parts, &PictureRequest { projection: camera, ..paper.clone() }).unwrap_err();
+    assert_eq!(product.code, ErrorCode::LimitExceeded);
+    assert!(product.message.contains("CPU profile"));
+
+    // Count the retained triangles even when several bodies share the mesh.
+    let mesh = Arc::make_mut(&mut dense.mesh);
+    mesh.triangles.truncate(250_000);
+    mesh.tri_face.truncate(250_000);
+    let mut limit = scene(vec![dense; 8]);
+    assert_eq!(admit_picture(&limit, &paper).unwrap().triangles, 2_000_000);
+    let mesh = Arc::make_mut(&mut limit.meshes[0].mesh);
+    mesh.triangles.push([0, 1, 2]);
+    mesh.tri_face.push(0);
+    let over = admit_picture(&limit, &paper).unwrap_err();
+    assert_eq!(over.code, ErrorCode::LimitExceeded);
+    assert!(over.message.contains("shaded drawing view"));
+    assert!(over.message.contains("2000001 triangles"));
+    assert!(over.message.contains("cap of 2000000"));
+    assert!(!over.message.contains("CPU profile"));
+}
+
+#[test]
+fn a_dense_glass_picture_accounts_for_every_merge_pass() {
+    let (mut frame, _) = front_view();
+    frame.shift = Vec2::new(0.5, 0.5);
+    let grid = PixelGrid::new(0.0, 0.0, 1.0, 1.0, 25.4).unwrap();
+    let paper = PictureRequest {
+        projection: Projection::Ortho { frame, grid },
+        tiles: tiles(1, 1, 1, 1),
+        supersample: Supersample::One,
+        roles: Vec::new(),
+        background: None,
+    };
+    // One more than 2^19 visible triangles needs a twentieth merge pass.
+    let mut glass = square("Glass", [200; 3], 0.5, Vec3::ZERO);
+    let mesh = Arc::make_mut(&mut glass.mesh);
+    mesh.triangles.resize(524_289, [0, 1, 2]);
+    mesh.tri_face.resize(524_289, 0);
+    // picture checks done <= total on every poll.
+    let pixels = picture(scene(vec![glass]), paper);
+    assert!(pixels[3] > 0);
+}
+
+#[test]
+fn a_picture_uses_the_last_appearance_of_each_face() {
+    let (frame, grid) = front_view();
+    let paper = PictureRequest {
+        projection: Projection::Ortho { frame, grid },
+        tiles: tiles(100, 50, 1, 1),
+        supersample: Supersample::One,
+        roles: Vec::new(),
+        background: None,
+    };
+    let mut part = square("Paint", [200; 3], 1.0, Vec3::ZERO);
+    let red = FaceAppearance { transmission: None, face: 0, color: [255, 0, 0], opacity: 1.0, surface: None };
+    let blue = FaceAppearance { color: [0, 0, 255], ..red.clone() };
+    part.faces = vec![red.clone()];
+    let first = picture(scene(vec![part.clone()]), paper.clone());
+    part.faces = vec![blue.clone()];
+    let last = picture(scene(vec![part.clone()]), paper.clone());
+    assert_ne!(first, last);
+    part.faces = vec![red, blue];
+    assert_eq!(picture(scene(vec![part]), paper), last);
+}
+
+#[test]
+fn drawing_counts_keep_the_memory_and_tile_limits() {
+    let (frame, grid) = front_view();
+    let mut dense = square("Dense", [200; 3], 1.0, Vec3::ZERO);
+    let mesh = Arc::make_mut(&mut dense.mesh);
+    mesh.triangles.resize(MAX_TRIANGLES as usize + 1, [0, 1, 2]);
+    mesh.tri_face.resize(MAX_TRIANGLES as usize + 1, 0);
+    let paper = PictureRequest {
+        projection: Projection::Ortho { frame, grid },
+        tiles: vec![PixelWindow { x0: 0, y0: 0, x1: 1, y1: 1 }; 1024],
+        supersample: Supersample::One,
+        roles: Vec::new(),
+        background: None,
+    };
+    let error = admit_picture(&scene(vec![dense]), &paper).unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+    assert!(error.message.contains("tile visits"));
+
+    // A shared mesh's spare capacity counts once per body, even with few triangles.
+    let mut spare = square("Spare", [200; 3], 1.0, Vec3::ZERO);
+    Arc::make_mut(&mut spare.mesh).positions.reserve_exact(65_536);
+    let error = admit_picture(&scene(vec![spare; 128]), &paper).unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+    assert!(error.message.contains("128 MiB"));
+
+    // Charge all three raster lists as well as the source, even on paper.
+    let mut source = admit_source(&opaque_and_glass(), &request(), MAX_TRIANGLES).unwrap();
+    source.admission.triangles = CountLimit::Paper.maximum();
+    source.admission.face_appearances = CountLimit::Paper.maximum();
+    source.admission.geometry_bytes = MAX_GEOMETRY_BYTES;
+    let error = admit_raster(source).unwrap_err();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+    assert!(error.message.contains("384 MiB"));
+}
+
 /// A picture's pixel work is admitted as a product image's is, by the raster's own projection:
 /// under a cap that grows with its samples, and counting a depth-only body, which is never see-through.
 #[test]
