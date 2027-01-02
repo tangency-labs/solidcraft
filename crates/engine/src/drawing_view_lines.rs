@@ -189,6 +189,7 @@ pub fn lines(s: &Session, shown: &ShownSet, frame: &ViewFrame, request: &LineReq
 /// is visible and none is worked out from the rest of the part. Threads draw where these lines
 /// show their crests.
 pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOutline], chord_mm: f64) -> Lines {
+    let edgeless = |face: &&FaceOutline| shown.bodies.get(face.shown).is_some_and(|body| body.edgeless);
     let line = |shown: usize, edge: usize, run: &super::hatch::EdgeRun| {
         let (accuracy, chorded) = match run.sampled_mm {
             None => (CurveAccuracy::Analytic, false),
@@ -198,7 +199,8 @@ pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOut
         let pieces = vec![Piece { visibility: Visibility::Visible, path, accuracy }];
         ViewLine { shown, reference: false, source: Source::Edge { edge, tangent: false }, pieces }
     };
-    let lines: Vec<ViewLine> = faces.iter().flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
+    let lines: Vec<ViewLine> =
+        faces.iter().filter(|face| !edgeless(face)).flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
     let model_chord_mm = chord_mm / frame.scale().factor();
     let threads = threads(shown, frame, &lines, model_chord_mm);
     let stats = Stats { bodies: faces.len(), ..Stats::default() };
@@ -255,6 +257,8 @@ fn lines_with(
     let mut from_mesh = vec![false; placed.len()];
     for (i, lines) in drawn.drawn.into_iter().enumerate() {
         match lines {
+            // It draws no lines, so none has to come from the mesh.
+            Err(_) if shown.bodies.get(i).is_some_and(|body| body.edgeless) => {}
             Ok(lines) => {
                 made.exact += 1;
                 out.extend(lines);
@@ -322,6 +326,7 @@ fn meshed(
         && shown.cut.is_empty()
         && shown.uncut.is_none()
         && shown.closed.is_none()
+        && !shown.bodies.iter().any(|body| body.edgeless)
         && !has_reference
         && prepared.serves(&shown.state);
     let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
@@ -343,6 +348,7 @@ fn meshed(
         // The scene places the shown bodies in the shown set's order, one placement each.
         for (placement, body) in scene.placements.iter_mut().zip(&shown.bodies) {
             placement.reference = body.reference;
+            placement.edgeless = body.edgeless;
             if let Some(omit) = shown.section_edges.get(&body.index) {
                 omit.show_wall_edges(&mut placement.visibility, &mut placement.tangent);
                 for edge in &omit.omitted {

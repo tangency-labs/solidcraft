@@ -915,11 +915,6 @@ crate::dialog_descriptor::dialog_descriptors! {
     }
 }
 
-/// The Single hole placement's input: places on planar faces. A pick on or near a sketch point
-/// that lies on the face (a circle's centre) is taken at that point, as Multiple picks it.
-/// Holes go on any face (flat or curved; the engine drills against the face's normal there).
-pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
-
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
@@ -927,9 +922,11 @@ fn hole_targets_input() -> SelInput {
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
-/// bodies to cut (#25466).
+/// bodies to cut (#25466). Holes go on any face (flat or curved; the engine drills against the
+/// face's normal there). A pick on or near a sketch point that lies on the face (a circle's
+/// centre) is taken at that point, as Multiple picks it.
 fn single_hole_inputs() -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Face", HOLE_FACES, true)];
+    let mut v = vec![SelInput { multi: true, ..SelInput::face_place("Face") }];
     v.extend(crate::hole_refs::inputs());
     v.push(hole_targets_input());
     v
@@ -1463,6 +1460,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if matches!(&d.kind, Kind::Frame(m) if m.put_back) {
+        // The edit, and the tubes' own materials taken off.
+        prepared.coalesce_undo("Edit Frame Member");
     } else if d.align_matches.is_some() {
         // Each selected occurrence gets its own placement in the same Align transaction.
         prepared.coalesce_undo("Align");
@@ -3734,7 +3734,7 @@ impl Dialog {
         // unresolved ID.
         if matches!(h, Hit::SketchPoint3d { .. })
             && !matches!(self.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. } | Kind::Frame(_))
-            && !crate::dialogs_move::placement_input(inp.accept)
+            && !inp.is_move_point()
             && !crate::dialogs_move::coordinates::pick_active(self)
             && !crate::dialogs_weld::takes_points(self)
         {
@@ -11299,6 +11299,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             previous.ghost = fresh.ghost;
             previous.picked_tubes.clear();
             previous.overrides.clone_from(&fresh.overrides);
+            // The material is the last frame's in this design, and the tubes that have their own were that edit's.
+            previous.material.clone_from(&fresh.material);
+            previous.own_material.clone_from(&fresh.own_material);
+            previous.put_back = fresh.put_back;
         }
         _ => {}
     }
@@ -13647,6 +13651,12 @@ fn commands_without_parameter(app: &SolveApp, d: &Dialog, preview: bool) -> Resu
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
+        if let Kind::Frame(m) = &d.kind
+            && m.put_back
+        {
+            // First: the edit can take away a tube that has its own.
+            cmds.insert(0, ("material.assign".into(), json!({"bodies": m.own_material, "follow": true})));
+        }
         return Ok(cmds);
     }
     Ok(cmds)
@@ -13752,6 +13762,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     }
     if let Kind::WeldPart(k) = &d.kind {
         crate::dialogs_weld_part::preview(k, &mut cmds);
+    }
+    if matches!(d.kind, Kind::Frame(_) | Kind::EndPlate(_)) {
+        crate::material_picker::strip(&mut cmds);
     }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
@@ -15325,6 +15338,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let bodies = resolve_sel_body_names(&s.doc, &s.model.state(), sels(d, 0));
             if bodies.is_empty() {
                 return Err("select bodies first".into());
+            }
+            if editor.follows() && crate::material_picker::follow_row(&s.doc, &bodies).is_some() {
+                return Ok(vec![("material.assign".into(), json!({"bodies": bodies, "follow": true}))]);
             }
             let name = s.doc.material_names().get(*index).cloned().ok_or_else(|| tr!("material.selection.choose").to_string())?;
             ("material.assign", json!({"bodies": bodies, "material": name}))
@@ -16926,6 +16942,13 @@ pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel
     face_sel_on(s, Some(body), p0)
 }
 
+/// [`edge_sel_on`], on the body called `body` only, of a point already where the model shows it: the
+/// nearest edge, however far off, as an Untrim's holes are found.
+pub(crate) fn nearest_edge_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    edge_sel_on(s, Some(body), p0)
+}
+
 /// [`edge_sel_on`] of a point already where the model shows it, on the body called `body` only, as
 /// the engine picks an edge there: `None` when no body has that very name, or it has no edge near
 /// the point.
@@ -17263,6 +17286,8 @@ enum Takes {
     Plane,
     /// One direction ([`SelInput::direction`]), but from these kinds.
     Direction(Accept),
+    /// One round face ([`SelInput::round_face`]).
+    RoundFace,
     /// These kinds, for no shared purpose.
     Kinds(Accept),
 }
@@ -17272,6 +17297,7 @@ impl Takes {
         match self {
             Takes::Plane => SelInput { multi: many, ..SelInput::plane(label) },
             Takes::Direction(accept) => SelInput { accept: *accept, multi: many, ..SelInput::direction(label) },
+            Takes::RoundFace => SelInput { multi: many, ..SelInput::round_face(label) },
             Takes::Kinds(accept) => SelInput::new(label, *accept, many),
         }
     }
@@ -17284,7 +17310,7 @@ impl Takes {
 /// An input that takes any number of picks fills a list parameter: everything picked goes into
 /// it, in the order it was picked. Only the average of points does, and its order means nothing.
 fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&'static str, Takes, &'static str, bool)])> {
-    use Takes::{Direction, Kinds, Plane};
+    use Takes::{Direction, Kinds, Plane, RoundFace};
     const POINT: Takes =
         Kinds(selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS | selection::CLOUD_POINTS);
     // Where the line lies counts as well, so it is no direction.
@@ -17292,9 +17318,7 @@ fn construct_picks(id: &str) -> Option<(&'static str, &'static str, &'static [(&
     const PATH: Takes = Kinds(EDGES | CURVES);
     const CURVE: Takes = Kinds(EDGES | CURVES | AXES);
     Some(match id {
-        "construct.axis.through_cylinder" => {
-            ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", Kinds(FACES | EDGES), "face", false)])
-        }
+        "construct.axis.through_cylinder" => ("construct.axis.through_cylinder", "AXIS THROUGH CYLINDER", &[("Face", RoundFace, "face", false)]),
         "construct.axis.normal_to_face" => (
             "construct.axis.normal_to_face",
             "AXIS PERPENDICULAR TO FACE OR PLANE",
@@ -20405,6 +20429,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_joint_plate::for_feature(app, id, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
+                .or_else(|| crate::dialogs_surface::untrim_for_feature(app, &f, &feature_frame(s, f.component)))
                 .or_else(|| {
                     let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
                     crate::dialogs_surface::for_feature(app, &kind, f.component, &feature_frame(s, f.component), &f.face_names)

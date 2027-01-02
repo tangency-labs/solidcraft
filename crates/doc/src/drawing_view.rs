@@ -275,6 +275,10 @@ pub struct ViewOverrides {
     /// its chain sets it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shows: Option<Shows>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides
+    /// ([`crate::Document::edgeless_bodies`]): it draws them when no view of its chain sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_edge_lines: Option<bool>,
     /// The ISO 128 line group its lines are drawn in: its sheet's, then its drawing's, when no view
     /// of its chain sets one.
     #[serde(skip_serializing_if = "Option::is_none")]

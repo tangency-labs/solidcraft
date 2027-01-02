@@ -1680,10 +1680,12 @@ pub(super) fn sync(
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
     let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
-    // What is attached to the linked bodies' faces stays on them where the link has started or
-    // stopped keeping components, which gave the bodies to other components.
+    // What is attached to the linked bodies' faces, or reads the bodies by name, stays on them where
+    // the link has started or stopped keeping components, which gave the bodies to other components.
     if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {
-        on_faces.keep(&mut d, &made.state, top);
+        for (reader, body) in on_faces.keep(&mut d, &made.state, top) {
+            warnings.push(format!("{top_name}: {reader} reads `{body}`, which is not where it was in the linked design: check what it reads now"));
+        }
     }
     if out.synced.changed {
         if out.needs_refresh {
@@ -1698,6 +1700,15 @@ pub(super) fn sync(
             for r in s.model.results.iter().filter(|r| !failing.contains(&r.id)) {
                 if let Some(e) = &r.error {
                     warnings.push(format!("{top_name}: feature {} now fails: {e}", r.name));
+                }
+            }
+            // So does one that reads them otherwise now: a Combine keeps a tool that is one of several
+            // placements, and a projection whose body is gone keeps its last shape.
+            for r in s.model.results.iter().filter(|r| r.id != feature && r.error.is_none()) {
+                if let (Some(on_faces), Some(w)) = (on_faces, &r.warning)
+                    && on_faces.warned.get(&r.id) != Some(w)
+                {
+                    warnings.push(format!("{top_name}: feature {} now warns: {w}", r.name));
                 }
             }
         } else {

@@ -1964,7 +1964,17 @@ fn dimension_value_or_definition(
     if let Some(p) = source.param(param) {
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
         let expr = if length {
-            crate::length_input::stored(source, &p.expr)
+            // A bare value is read in the dimension's own unit here, but in the design's unit in
+            // the new variable: write the unit out.
+            let value = without_formula_marker(&p.expr).trim();
+            let unit = p.unit.trim();
+            if solidcraft_engine::doc::expr::is_bare_number(value) {
+                format!("{value} {unit}")
+            } else if unit != crate::length_input::unit(source) && source.eval(value, solidcraft_engine::doc::expr::Kind::Unitless).is_ok() {
+                format!("({value}) * 1 {unit}")
+            } else {
+                value.to_string()
+            }
         } else if let Some(ratio) = diametral_taper_ratio(&p.expr)
             && solidcraft_engine::cmd::is_taper_dimension(source, param)
         {
@@ -1986,14 +1996,23 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
-    let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|_| {
-        if unchanged {
+    let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|first| {
+        let next = if unchanged {
             Ok(json!({}))
         } else if let Some(constraint) = &e.driven {
             make_driving(app, constraint, &e.expr)
         } else {
             change_value(app, &e.param, &e.expr)
-        }
+        };
+        next.map(|mut reply| {
+            if let Some(notes) = first.get("sketch_notes").filter(|n| n.as_array().is_some_and(|a| !a.is_empty()))
+                && reply.get("sketch_notes").and_then(serde_json::Value::as_array).is_none_or(Vec::is_empty)
+                && let Some(obj) = reply.as_object_mut()
+            {
+                obj.insert("sketch_notes".into(), notes.clone());
+            }
+            reply
+        })
     });
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
@@ -4266,6 +4285,11 @@ fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, S
         Ok(_) if e.sheet.is_some() => {}
         Ok(reply) => {
             finish_dimension(app);
+            // `parameters.change` has put its `sketch_notes` in the status line: they stay there instead
+            // of the confirmation.
+            if reply.get("sketch_notes").and_then(serde_json::Value::as_array).is_some_and(|notes| !notes.is_empty()) {
+                return;
+            }
             // A new dimension defines its parameter; an edited one renames its own (#4071).
             // The sentence comes from the catalog, so it reads in the interface language (#8863).
             let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
@@ -5816,6 +5840,72 @@ mod tests {
         assert_eq!(EDIT.with(|e| e.borrow().as_ref().and_then(|e| e.draft.as_ref()?.error.clone())), None);
         h.step(&json!({"key": "Enter"})).unwrap();
         assert!(!editing(), "{:?}", h.app.status);
+        cancel();
+    }
+
+    #[test]
+    fn a_value_edit_that_turns_a_corner_shows_sketch_notes_in_status_line() {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("parameters.add", json!({"name": "D", "expression": "20 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Profile"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true})).unwrap();
+        for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+            h.app.run("sketch.dimension", json!({"entities": [line], "value": value})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10, "name": "Block"})).unwrap();
+
+        h.app.status = None;
+        h.app.run("parameters.change", json!({"name": "D", "expression": "35 mm"})).unwrap();
+        let status = h.app.status.clone().expect("turned-corner note should show on status line");
+        assert!(!status.2, "{status:?}");
+        assert!(
+            status.0.contains("`Profile`") && status.0.contains("turned 2 corner(s)") && status.0.contains("check that this is intended"),
+            "{status:?}"
+        );
+
+        h.app.status = None;
+        h.app.run("parameters.change", json!({"name": "D", "expression": "40 mm"})).unwrap();
+        assert!(h.app.status.is_none(), "no corner turned on 35 -> 40: {:?}", h.app.status);
+
+        // Editing a sketch's own dimension in the viewport keeps the note on the status line
+        // rather than replacing it with "Dimension applied".
+        let mut h = crate::scenario::Harness::new();
+        let (r, l, c) = (12.5, 100.0, 0.5);
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Profile"})).unwrap();
+        let drawn = h.app.run("sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true})).unwrap();
+        let lines: Vec<String> =
+            drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+        h.app.run("sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": "origin"})).unwrap();
+        for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+            h.app.run("sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode})).unwrap();
+        }
+        h.app.run("sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()})).unwrap();
+        let face =
+            h.app.run("sketch.dimension", json!({"entities": [lines[3].as_str()], "value": r - c})).unwrap()["param"].as_str().unwrap().to_string();
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.distance = 200.;
+        h.app.cam.target = cad_values::Vec3::new(50., 6., 0.);
+        h.settle();
+
+        h.app.status = None;
+        edit_param(&h.app, &face);
+        h.settle();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "13"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        let status = h.app.status.clone().expect("dimension edit turned-corner note on status line");
+        assert!(!status.2, "{status:?}");
+        assert!(
+            status.0.contains("`Profile`")
+                && status.0.contains(&format!("`{face}`"))
+                && status.0.contains("turned")
+                && status.0.contains("check that this is intended"),
+            "{status:?}"
+        );
         cancel();
     }
 }

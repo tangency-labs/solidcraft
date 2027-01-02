@@ -976,6 +976,65 @@ fn counted(counts: &[(&str, u64)]) -> std::collections::BTreeMap<String, u64> {
     counts.iter().map(|(name, n)| ((*name).to_owned(), *n)).collect()
 }
 
+/// The bodies of each block of the model scene, in its order.
+fn block_bodies(app: &SolveApp) -> Vec<Vec<String>> {
+    let published = app.viewport.published.lock().unwrap();
+    published.as_ref().unwrap().blocks.iter().map(|block| block.iter().map(|d| d.name.clone()).collect()).collect()
+}
+
+/// How many bodies stand in the blocks that differ between a scene `with` one body more and the one `without` it, in
+/// each of the two. Checks that they are only the blocks that had to change.
+///
+/// A block ends at a body whose own key says so, or when it is full (64). The key holds where the body's mesh lies in
+/// memory, so the blocks are cut differently in every run, and no fixed number of bodies is the limit. What holds for
+/// every cut: a block that ends at a body of its own still ends there when another body goes. So the change starts at
+/// the block the body is in, and passes on to the next block only from one that was full (it takes a body from the
+/// next) or that ended at the body itself (it joins the next).
+fn blocks_changed(with: &[Vec<String>], without: &[Vec<String>]) -> (usize, usize) {
+    let left: std::collections::HashSet<&String> = without.iter().flatten().collect();
+    let gone: Vec<&String> = with.iter().flatten().filter(|name| !left.contains(name)).collect();
+    assert_eq!((gone.len(), left.len() + 1), (1, with.iter().flatten().count()), "one body more: {gone:?}");
+    let full = with.iter().filter(|block| block.len() >= 64).count();
+    assert!(full * 4 < with.len(), "most blocks end at a body of their own, or a change would pass on through all: {full} of {}", with.len());
+    let first = with.iter().position(|block| block.contains(gone[0])).unwrap();
+    assert_eq!(with[..first], without[..first], "the blocks before the one {} is in", gone[0]);
+    let (old, new) = (&with[first..], &without[first..]);
+    let same = old[1..].iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[..old.len() - same], &new[..new.len() - same]);
+    for block in &old[..old.len() - 1] {
+        assert!(block.len() >= 64 || block.last() == Some(gone[0]), "the change passed a block that ends at a body of its own: {block:?}");
+    }
+    (old.iter().flatten().count(), new.iter().flatten().count())
+}
+
+/// The check itself ([`blocks_changed`]), on blocks cut by hand: a change passes on from a full block and from one that
+/// ended at the body that goes, and a block that had to stay and did not is found.
+#[test]
+fn a_change_passes_on_only_from_a_full_block_or_one_that_ended_at_the_body() {
+    let cut = |ends: &[usize], gone: Option<usize>| {
+        let mut blocks = vec![Vec::new()];
+        for body in (0..150).filter(|body| Some(*body) != gone) {
+            let block = blocks.last_mut().unwrap();
+            block.push(body.to_string());
+            if ends.contains(&body) || block.len() == 64 {
+                blocks.push(Vec::new());
+            }
+        }
+        blocks.retain(|block| !block.is_empty());
+        blocks
+    };
+    let ends = [9, 99, 109, 119, 129, 139, 149];
+    let all = cut(&ends, None);
+    assert_eq!(all.iter().map(Vec::len).collect::<Vec<_>>(), [10, 64, 26, 10, 10, 10, 10, 10]);
+    assert_eq!(blocks_changed(&all, &cut(&ends, Some(105))), (10, 9), "its own block");
+    assert_eq!(blocks_changed(&all, &cut(&ends, Some(20))), (90, 89), "a full block and the next");
+    assert_eq!(blocks_changed(&all, &cut(&ends, Some(9))), (100, 99), "the block it ended, the full one and the next");
+    for more in [5, 115, 145] {
+        let other = cut(&[&ends[..], &[more]].concat(), Some(105));
+        assert!(std::panic::catch_unwind(|| blocks_changed(&all, &other)).is_err(), "a block that had to stay is cut at {more}");
+    }
+}
+
 /// #36651: in a file with 1,000 copies of a part and 2,000 callouts, hiding a kind of callout, one plane of them or
 /// one of the copies leaves everything else as it was made: counted, with no body meshed again, and the camera, the
 /// selection and what it measures stay. An edit of the shape makes anew what depends on it.
@@ -1030,17 +1089,21 @@ fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_w
         let work = step(&mut app, "one callout", "annotation.frame.edit", json!({"frame": one, "set": {"tolerance_mm": 0.2}}));
         assert_eq!(work, counted(&[("annotations_found", 20), ("annotations_kept", 1980), ("scenes_kept", 1)]));
         // One copy of the part: the scene is put together again from what it had, and where the copies draw
-        // their edges for themselves, the block that copy was in is written again.
+        // their edges for themselves, the block that copy was in is written again (see `blocks_changed`).
+        let made = |work: &std::collections::BTreeMap<String, u64>| work.get("bodies_built").map_or(0, |n| *n as usize);
         let path = app.session.occurrence_children(&[]).unwrap()[500].path.clone();
         let hide = |visible: bool| json!({"paths": [path], "visible": visible});
+        let all = block_bodies(&app);
         let work = step(&mut app, "one copy", "browser.visibility", hide(false));
-        let bodies = work["bodies_built"] + work["bodies_kept"];
-        assert_eq!(bodies, 1063, "{work:?}");
-        assert!(work["bodies_built"] < 64, "only the block the copy was in: {work:?}");
+        let fewer = block_bodies(&app);
+        let (_, without) = blocks_changed(&all, &fewer);
+        assert_eq!(made(&work), without, "only the blocks that changed: {work:?}");
+        assert_eq!(made(&work) as u64 + work["bodies_kept"], 1063, "{work:?}");
         assert_eq!((work["scenes_built"], work["parts_kept"], work.get("parts_built")), (1, 2, None), "{work:?}");
         assert!(!work.contains_key("annotations_found"), "{work:?}");
         let work = step(&mut app, "one copy, shown", "browser.visibility", hide(true));
-        assert!(work["bodies_built"] <= 64 && !work.contains_key("parts_built"), "{work:?}");
+        let (with, _) = blocks_changed(&block_bodies(&app), &fewer);
+        assert_eq!((made(&work), work.get("parts_built")), (with, None), "{work:?}");
         // What is measured is the exact body, whether it is shown or not.
         for visible in [false, true] {
             app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
@@ -1048,12 +1111,13 @@ fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_w
             assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"]);
         }
         // An edit of the shape: the callouts are found again, and the bodies that changed are made.
-        let before = crate::view_work::inspect(&app);
+        let (before, all) = (crate::view_work::inspect(&app), block_bodies(&app));
         app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-20, 0, 0], "body_name": "New"})).unwrap();
         frame(&mut app, &ctx);
         let work = work_since(&app, &before);
         assert_eq!((work["annotations_found"], work.get("annotations_kept")), (2000, None), "{work:?}");
-        assert!(work["features_evaluated"] >= 1 && work["scenes_built"] == 1 && work["bodies_built"] <= 64, "{work:?}");
+        assert!(work["features_evaluated"] >= 1 && work["scenes_built"] == 1, "{work:?}");
+        assert_eq!(made(&work), blocks_changed(&block_bodies(&app), &all).0, "{work:?}");
     }
 }
 

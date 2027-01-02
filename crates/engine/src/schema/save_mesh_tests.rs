@@ -35,6 +35,7 @@ fn schemas_and_the_key_check_agree() {
             "flat_faces",
             "format",
             "lay_on_print_faces",
+            "model_threads",
             "named_selections",
             "objects",
             "path",
@@ -43,6 +44,7 @@ fn schemas_and_the_key_check_agree() {
             "single_instance",
             "slicer",
             "solids",
+            "thread_clearance",
             "units",
         ],
     );
@@ -326,6 +328,7 @@ fn the_reply_type_serializes_as_before() {
         print_faces: Vec::new(),
         side_by_side: None,
         warnings: Vec::new(),
+        modelled_threads: None,
         delivery,
         param_warnings: Vec::new(),
     };
@@ -363,6 +366,7 @@ fn the_one_window_setting_goes_beside_the_slicer() {
         print_faces: Vec::new(),
         side_by_side: None,
         warnings: Vec::new(),
+        modelled_threads: None,
         delivery: SlicerDelivery {
             slicer: Some("OrcaSlicer".into()),
             one_window_setting: Some("Allow only one OrcaSlicer instance".into()),

@@ -236,6 +236,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod material_picker;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -1170,8 +1171,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
-    /// Send to App: the program just started, whose early exit is read without blocking the window.
-    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
+    /// Send to App: the programs just started, whose early exits are read without blocking the window.
+    pub(crate) app_exits: Vec<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1864,7 +1865,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
-            app_exit: None,
+            app_exits: Vec::new(),
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
@@ -3141,6 +3142,11 @@ impl SolveApp {
                 }
             }
             match id {
+                "parameters.change" => {
+                    for note in v.get("sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(note.to_string(), false);
+                    }
+                }
                 "ui.appBarReset" => self.toolbar_custom.reset_app_bar(),
                 "plugin.screen_run" => plugin_screens::run_command(self, v),
                 "sketch.create" | "sketch.edit" => {
@@ -5876,7 +5882,12 @@ impl SolveApp {
         if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            if dialogs_surface::loft_guides(self).is_empty() {
+                v.extend(d.highlighted(&self.session));
+            } else if let Some(sections) = d.inputs.first() {
+                // The viewport draws the adapted guide in place of its source curve's highlight.
+                v.extend(sections.items.iter().cloned());
+            }
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));

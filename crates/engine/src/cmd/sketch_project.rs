@@ -1028,34 +1028,41 @@ fn apply_placed_renames<'r>(
 fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashMap<String, String>) -> bool {
     let mut changed = false;
     for f in &mut doc.features {
-        match &mut f.kind {
-            FeatureKind::Sketch { sketch, .. } => {
-                for link in &mut sketch.links {
-                    if rename_link_body(&mut link.source, renames) {
-                        changed = true;
-                    }
-                }
-                // So do the model faces its 3D constraints hold points to (#9957).
-                for constraint in &mut sketch.wire_constraints {
-                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
-                        && rename_link_body(&mut plane.source, renames)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-            // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
-            // a Bounding Solid is around (#44514).
-            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
-                for tool in tools {
-                    if let Some(new) = renames.get(tool.0.as_str()) {
-                        tool.0.clone_from(new);
-                        changed = true;
-                    }
+        changed |= rename_placed(f, renames);
+    }
+    changed
+}
+
+/// Each placed body `f` names that `renames` has is called what it gives. Returns whether any was.
+pub(super) fn rename_placed(f: &mut solidcraft_doc::Feature, renames: &std::collections::HashMap<String, String>) -> bool {
+    let mut changed = false;
+    match &mut f.kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            for link in &mut sketch.links {
+                if rename_link_body(&mut link.source, renames) {
+                    changed = true;
                 }
             }
-            _ => {}
+            // So do the model faces its 3D constraints hold points to (#9957).
+            for constraint in &mut sketch.wire_constraints {
+                if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
+                    && rename_link_body(&mut plane.source, renames)
+                {
+                    changed = true;
+                }
+            }
         }
+        // So do a combine's tools (#20040), a Split Body's other surface bodies and the bodies
+        // a Bounding Solid is around (#44514).
+        FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } | FeatureKind::BoundingSolid { bodies: tools, .. } => {
+            for tool in tools {
+                if let Some(new) = renames.get(tool.0.as_str()) {
+                    tool.0.clone_from(new);
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
     }
     changed
 }

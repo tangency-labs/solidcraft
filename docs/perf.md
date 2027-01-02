@@ -2328,3 +2328,34 @@ What changed:
   model changed.
 - The annotation filter is no part of the scene's key: annotations are drawn over the scene.
 - The pictures of render shots are kept while something is picked or annotations are filtered.
+
+# Motion studies
+
+## Motion Interference: close pairs measured on several cores (2027-01-02, #287)
+
+`motion.interference` measured one pair of bodies at a time. Nearly all of its time is spent there
+on machines whose parts stand close together (screws in their holes, parts that turn in place), so
+the other cores had nothing to do.
+
+Now the pairs to measure at a position are measured ahead on up to 16 threads (`measure_ahead` in
+`contact_sweep.rs`), in the steps the check takes them through: the short depth search, the volume of
+the pairs it leaves open, and the full search of those that share some. What is found is kept where the
+check looks for what it measured before, and the check then goes over the pairs in order and counts their
+work as it did, so the collisions, their depths and where a work limit runs out do not depend on the
+number of threads. A check that stops at the first collision still measures one pair at a time.
+
+Three generated machines (two of linear axes with screws, four-bar linkages, an arm and a gear train, and
+ten gears 1 mm apart), one study of 17 samples that moves everything. Medians of `motion.interference` from
+`--timings`, the builds alternating; main 1fa596e18d; Windows, Core i5-12400F (6 cores, 12 threads),
+`profiling` profile:
+
+| | Runs | Main | With the change |
+|---|---:|---:|---:|
+| 38 parts | 5 | 2.00 s | 0.95 s |
+| Ten gears 1 mm apart | 5 | 0.42 s | 0.19 s |
+| 112 parts, 6 with modelled threads | 2 | 16.6 s | 4.49 s |
+| 38 parts, held to one core | 3 | 1.95 s | 2.10 s |
+| 112 parts, held to one core | 1 | 16.6 s | 17.4 s |
+
+The replies are the same from both builds. The gain is less than the number of cores: a position
+waits for its slowest pair. Held to one core the check is 5 to 8 % slower.
