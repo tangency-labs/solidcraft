@@ -1183,6 +1183,35 @@ fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
 }
 
+/// #18668: a name used in the active component is refused for a new body there, and free for a
+/// revolve that starts a component of its own.
+#[test]
+fn a_revolve_into_a_new_component_may_take_a_name_used_outside_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = make(Harness::new(), json!("Y"));
+    let sketch = h.app.session.doc.find_feature("Profile").unwrap().id;
+    h.app.start("solid.revolve");
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the Revolve window");
+    d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("feature_edit_name".into(), json!("Turn"));
+    choose_operation(&mut h, 0);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone()).unwrap_or_default();
+    assert!(refused.contains("another feature is called `Turn`"), "{refused}");
+
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("Turn"));
+    choose_operation(&mut h, NEW_COMPONENT);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.name, "Turn");
+    assert_ne!(made.component, 0, "it has a component of its own");
+}
+
 #[test]
 fn revolve_dialog_centreline_closes_profile_and_edits_angle() {
     let mut h = Harness::new();
