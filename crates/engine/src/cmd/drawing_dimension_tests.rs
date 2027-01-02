@@ -3318,6 +3318,37 @@ fn a_mesh_bodys_edge_is_refused_as_a_mesh_with_the_way_out() {
     assert_eq!(measured, 8, "the converted cube's edges can be picked");
 }
 
+/// An overall size over a pattern holds on to the original's face, which stays when copies are taken
+/// away (#46688). Five fins of 21 mm go up from a 6 mm plate or down from it, 27 high; with the plate
+/// on a rod of radius 10 along it, whose tangent bounds the other side, 37 high. With two fins the
+/// size is the same, and so it is with seven.
+#[test]
+fn an_overall_size_over_a_pattern_stays_when_copies_are_taken_away() {
+    for (case, fin, rod, high) in [("up", 6, false, 27.0), ("down", -21, false, 27.0), ("up, on a rod", 6, true, 37.0)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "5", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 6, "body_name": "Plate"}));
+        if rod {
+            let rod = json!({"base": [0, 15, 0], "axis": "X", "radius": 10, "height": 100, "operation": "join", "targets": ["Plate"]});
+            run(&mut s, "solid.cylinder", rod);
+        }
+        let first = json!({"corner": [5, 0, fin], "length": 4, "width": 30, "height": 21, "operation": "join", "targets": ["Plate"], "name": "Fin"});
+        run(&mut s, "solid.box", first);
+        let row = json!({"features": ["Fin"], "dir1": [1, 0, 0], "count1": "n", "spacing1": "14 mm"});
+        run(&mut s, "solid.pattern.rectangular", row);
+        let (mut s, view) = drawn_from_the_front(s);
+        let text = format!("{high:.2}");
+        let height = add(&mut s, view, json!({"overall": {"body": "Plate", "direction": "vertical"}}));
+        reads(&height, high, &text);
+        for count in ["2", "7"] {
+            run(&mut s, "parameters.change", json!({"name": "n", "expression": count}));
+            let read = run(&mut s, INSPECT, json!({"dimension": height["dimension"]}));
+            assert_eq!(read["status"], "ok", "{case}, {count} fins: {read}");
+            reads(&read, high, &text);
+        }
+    }
+}
+
 /// An overall size for a body name that doesn't exist says so and names the bodies there are; for
 /// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
 #[test]
