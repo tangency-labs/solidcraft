@@ -149,6 +149,6 @@
     "ui.properties.about_tip": "Inertzia-momentua zeren inguruan hartzen den: masa-zentroa, edo ikuspegian aukeratutako ertz, aurpegi biribil, ardatz edo puntu bat",
     "ui.properties.about_vertex": "{body}(r)en erpina",
     "ui.properties.about_world_axis": "{axis} ardatza",
-    "ui.properties.radius_of_gyration": "Giro-erradioa"
+    "ui.properties.radius_of_gyration": "Biraketa-erradioa"
   }
 }
