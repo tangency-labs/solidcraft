@@ -153,14 +153,14 @@ pub(crate) fn circle(r: f64, err: f64, reach: f64) -> Result<bool, EvalError> {
 /// A homogeneous point with certified bounds on the rounding of its coordinates (`ex` on each
 /// of x, y, z; `ew` on w).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Hom {
-    h: [f64; 4],
-    ex: f64,
-    ew: f64,
+pub(super) struct Hom {
+    pub(super) h: [f64; 4],
+    pub(super) ex: f64,
+    pub(super) ew: f64,
 }
 
 impl Hom {
-    fn exact(h: [f64; 4]) -> Hom {
+    pub(super) fn exact(h: [f64; 4]) -> Hom {
         Hom {
             h,
             ex: 0.0,
@@ -170,7 +170,7 @@ impl Hom {
 
     /// The Euclidean point and a certified bound on its error; refused when the weight is not
     /// certified non-zero or a coordinate is not finite.
-    fn euclid(self) -> Result<(Vec3, f64), EvalError> {
+    pub(super) fn euclid(self) -> Result<(Vec3, f64), EvalError> {
         let [x, y, z, w] = self.h;
         if !self.h.iter().all(|c| c.is_finite()) {
             return Err(refused("a control point is not finite"));
@@ -195,7 +195,7 @@ impl Hom {
 
 /// Why de Boor's algorithm has no point.
 #[derive(Clone, Copy)]
-enum Off {
+pub(super) enum Off {
     /// The parameter is off the knot range.
     Range,
     /// The knots have an empty span where one is needed, or the data do not fit them.
@@ -641,7 +641,7 @@ fn iso_line(
 /// `sqrt(‖M‖₁ ‖M‖∞)` of a row-major affine map's linear part (a bound on its spectral norm, 1
 /// for a rotation), rounded up, and a lower bound on its smallest singular value
 /// (`|det| / ‖M‖₂²`, the product of the singular values over the largest's square).
-fn norms(m: &[[f64; 4]; 3]) -> (f64, f64) {
+pub(super) fn norms(m: &[[f64; 4]; 3]) -> (f64, f64) {
     let at = |r: usize, c: usize| m.get(r).and_then(|row| row.get(c)).copied().unwrap_or(0.0);
     let one = (0..3)
         .map(|c| (0..3).map(|r| at(r, c).abs()).sum::<f64>())
@@ -1730,7 +1730,7 @@ pub fn partial_bound(
 /// with those arguments; a level whose coefficient `α` lies outside [0, 1] grows its inputs by
 /// at most `|1 − α| + |α|`, so the rounding is the inputs' and de Boor's `γ_(12p+4)` of their
 /// largest coordinate ([`de_boor`]), both times the product `G` of the levels' growths.
-fn bezier_piece(
+pub(super) fn bezier_piece(
     p: usize,
     knots: &[f64],
     k: usize,
@@ -1790,6 +1790,31 @@ fn bezier_piece(
         out.push(b);
     }
     Ok(out)
+}
+
+/// The knot spans (`t ∈ [knots[s], knots[s + 1]]`, not empty) of a direction of degree `deg` over
+/// `count` points that meet `[a, b]`, the first and last taking in what lies past the range's ends:
+/// each with its part of `[a, b]`. `None` for knots that do not fit.
+pub(super) fn spans_met(
+    knots: &[f64],
+    deg: usize,
+    count: usize,
+    [a, b]: [f64; 2],
+) -> Option<Vec<(usize, [f64; 2])>> {
+    let open: Vec<usize> = (deg..count)
+        .filter(|&s| matches!((knots.get(s), knots.get(s + 1)), (Some(x), Some(y)) if x < y))
+        .collect();
+    let (&first, &last) = (open.first()?, open.last()?);
+    let mut out = Vec::new();
+    for &s in &open {
+        let (&x, &y) = (knots.get(s)?, knots.get(s + 1)?);
+        let lo = if s == first { a } else { a.max(x) };
+        let hi = if s == last { b } else { b.min(y) };
+        if lo <= hi {
+            out.push((s, [lo, hi]));
+        }
+    }
+    Some(out)
 }
 
 /// The finest level [`rational_partial_bound`] cuts a piece at: 2^6 = 64 parts, as a blend's
@@ -1920,30 +1945,7 @@ fn rational_partial_bound(
             .copied()
             .map(Hom::exact)
     };
-    // The knot spans (`t ∈ [knots[s], knots[s + 1]]`, not empty) of a direction of degree `deg`
-    // over `count` points that meet `[a, b]`, the first and last taking in what lies past the
-    // range's ends: each with its part of `[a, b]`.
-    let spans = |kk: &[f64], deg: usize, count: usize, [a, b]: [f64; 2]| {
-        let open: Vec<usize> = (deg..count)
-            .filter(|&s| matches!((kk.get(s), kk.get(s + 1)), (Some(x), Some(y)) if x < y))
-            .collect();
-        let (Some(&first), Some(&last)) = (open.first(), open.last()) else {
-            return Err(bad());
-        };
-        let mut out = Vec::new();
-        for &s in &open {
-            let (Some(&x), Some(&y)) = (kk.get(s), kk.get(s + 1)) else {
-                return Err(bad());
-            };
-            let lo = if s == first { a } else { a.max(x) };
-            let hi = if s == last { b } else { b.min(y) };
-            if lo <= hi {
-                out.push((s, [lo, hi]));
-            }
-        }
-        Ok(out)
-    };
-    let windows = spans(kf, q, mf, across)?;
+    let windows = spans_met(kf, q, mf, across).ok_or_else(bad)?;
     // The bound over one piece `[x0, x1]` of knot span `sd` along d, every span across.
     // With it, the least weight there (a lower bound of the weight over the piece).
     let on_piece = |sd: usize, piece: [f64; 2]| -> Result<(f64, f64), EvalError> {
@@ -2097,7 +2099,7 @@ fn rational_partial_bound(
             ));
         }
     }
-    let pieces = spans(k, p, m, along)?;
+    let pieces = spans_met(k, p, m, along).ok_or_else(bad)?;
     let (mut bound, mut least) = (f64::INFINITY, f64::INFINITY);
     'levels: for level in 0..=RATIONAL_BOUND_LEVELS {
         let cuts = 1usize << level;

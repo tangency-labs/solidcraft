@@ -191,7 +191,7 @@ fn copy_state(t: &Session) -> Vec<String> {
 fn posing_a_position_again_gives_the_same_copy() {
     let cases = [(slider(), "Rail", [10.0, -2.5, 3.0, -10.0, 0.0]), (hinge(), "Hinge", [0.0, 45.0, 180.0, 97.5, -30.0])];
     for (s, name, positions) in cases {
-        let motion = Motion::Joint { id: joint(&s, name) };
+        let motion = Motion::Joint { id: joint(&s, name), step: 15.0 };
         let cache: Arc<Mutex<PairCache>> = Arc::default();
         let pairs = [("BB".to_string(), "BA".to_string()), ("BB".to_string(), "BC".to_string())];
         let firsts: Vec<(Vec<String>, Vec<String>)> = positions
@@ -1147,7 +1147,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(CMD, "`direction` must not be zero"))?;
             Motion::Slide { occurrence, direction }
         }
-        (false, true) => Motion::Joint { id: crate::cmd::joints::joint_id(s, p.get("joint"), CMD)? },
+        (false, true) => Motion::Joint { id: crate::cmd::joints::joint_id(s, p.get("joint"), CMD)?, step },
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 

@@ -168,21 +168,11 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
             }
         }
     };
-    let [hover_or_picked, picked] = acts.lit.features_from_view(app);
-    let mut lit_features: BTreeSet<u64> = [hover_or_picked, picked].into_iter().flatten().collect();
-    if compact {
-        lit_features.extend(lit_by_selection(app));
-    }
-    for thing in acts.lit.selected.iter().chain(&acts.lit.hovered) {
-        match thing {
-            Thing::Feature(id) | Thing::Sketch(id) => {
-                lit_features.insert(*id);
-            }
-            _ => {}
-        }
-    }
-    let mark = if !flat
-        && acts.lit.any()
+    let lit_features = lit_features(app, &mut acts.lit, compact);
+    let searched = !flat && acts.lit.any() && super::shows_mark(rows);
+    #[cfg(test)]
+    super::FOLDERS_SEARCHED.set(super::FOLDERS_SEARCHED.get() + usize::from(searched));
+    let mark = if searched
         && app
             .session
             .doc
@@ -666,6 +656,8 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folder: &TimelineGroup, d
     }
     if r.fold {
         crate::timeline_folders::set_open(app, folder.id, !open);
+    } else if r.double && crate::timeline::edit_weld_part(app, folder.id) {
+        // (a weld-on part opens as a feature does)
     } else if r.slow_rename || r.double {
         start_inline_rename(app, what.clone(), r.name_at());
     } else if r.clicked || (r.secondary.is_some() && !selected) {
@@ -727,6 +719,27 @@ fn history_plan(app: &SolveApp, indices: &[usize], marker: usize) -> HistoryRows
     }
     let local = indices.iter().take_while(|index| **index < marker).count();
     crate::history_rows::rows(&features, &doc.timeline_groups, (local < features.len()).then_some(local), false)
+}
+
+/// The features lit by the selection and the 3D view's pointer. Worked out once a frame: each
+/// component's folder collected them again, every selected sketch among them.
+fn lit_features(app: &SolveApp, lit: &mut super::Lit, compact: bool) -> std::rc::Rc<BTreeSet<u64>> {
+    if let Some(features) = &lit.features {
+        return features.clone();
+    }
+    #[cfg(test)]
+    super::FEATURES_COLLECTED.set(super::FEATURES_COLLECTED.get() + 1);
+    let mut features: BTreeSet<u64> = lit.features_from_view(app).into_iter().flatten().collect();
+    if compact {
+        features.extend(lit_by_selection(app));
+    }
+    features.extend(lit.selected.iter().chain(&lit.hovered).filter_map(|thing| match thing {
+        Thing::Feature(id) | Thing::Sketch(id) => Some(*id),
+        _ => None,
+    }));
+    let features = std::rc::Rc::new(features);
+    lit.features = Some(features.clone());
+    features
 }
 
 /// What a selected history row lights up: a feature's sketches, and the features built from a

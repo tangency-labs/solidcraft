@@ -20,7 +20,7 @@ use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
+use crate::dialogs::{Dialog, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -742,7 +742,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "sheet.hardware" => (
             Sm::Hardware { kind: 0, thread: "M3".into(), length: crate::dialogs::length_default(&app.session, "10") },
-            vec![SelInput::new("ui.hardware_place", HOLE_FACES, true)],
+            vec![SelInput { multi: true, ..SelInput::face_place("ui.hardware_place") }],
         ),
         "sheet.flat_pattern" => (
             Sm::FlatPattern { data: None, key: None, status: None, export: None, hardware_notes: false, profile: None },
@@ -2949,6 +2949,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             k_factor,
             bend_allowance,
             open_picks: _,
+            setback_from: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3204,7 +3205,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         FeatureKind::SheetUnfold { body, refold, .. } => {
             (Sm::Unfold { refold: *refold }, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect())
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body, panel_clearance: _ } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3239,7 +3240,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance: _ } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];

@@ -16,6 +16,7 @@
 //! Surfaces*, §3.2 (normal sections, Meusnier).
 
 pub mod agreement;
+pub mod bend;
 mod boundary_mobius;
 mod boundary_reparam;
 pub mod check;
@@ -52,6 +53,7 @@ pub mod sweep_along;
 pub mod uv;
 pub mod vec;
 
+pub use bend::Bend;
 pub use collapse::{Collapse, OntoKnots};
 pub use curve::{CurveEval, CurveJet};
 pub use geometry::{Curve, Curve2, Curve2Eval, Frame, Surface};

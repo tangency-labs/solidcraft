@@ -115,6 +115,7 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // design shows it (#41827).
     let owner = doc.model_body_component(body);
     super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| owners.get_or_insert_default().push(owner));
+    super::FOUND_ON_ANOTHER_PART.set(super::FOUND_ON_ANOTHER_PART.get() + 1);
     let own = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
     let offset = mat_mul(&seen_from(doc, component, owner).ok_or_else(|| gone(name))?, &own);
     if offset == IDENTITY {
@@ -1353,6 +1354,27 @@ pub fn face_is_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3
         Some(s @ solidcraft_kernel::FaceSurface::Torus { .. }) => !s.is_lemon() && named_torus_on_surface(&f, pick).1,
         _ => false,
     })
+}
+
+/// The supporting axis of a round wall, without the name or location of either rim.
+/// The saved pick only chooses a point along the line, not a restriction on axial travel.
+pub fn round_face_axis(doc: &Document, st: &ModelState, component: u64, pick: Vec3, name: &str, x: Option<super::XRef>) -> Result<Snap> {
+    let nf = named_face(doc, st, component, pick, name)?;
+    if !matches!(
+        solidcraft_kernel::face_surface(&nf.body.body, nf.face),
+        Some(solidcraft_kernel::FaceSurface::Cylinder { .. } | solidcraft_kernel::FaceSurface::Cone { .. })
+    ) {
+        return Err(DocError::Invalid("joint origin: pick a cylindrical or conical wall".into()));
+    }
+    let at = nf.local(nf.point);
+    // Normally the feature-derived face name identifies the wall on its own. Name the body
+    // as well when two bodies share that face name, rather than taking another body's axis.
+    let unique = crate::name_lookup::locate_axis_face(st, None, name, at)
+        .and_then(|hit| st.bodies.get(hit.body))
+        .is_some_and(|body| body.name == nf.body.name);
+    let body = (!unique).then(|| nf.body.name.as_str().into());
+    let geo = crate::construct::GeoRef::Face { at, name: Some(name.to_owned()), body };
+    Ok(Snap::Axis { axis: Box::new(super::AxisRef::geo(geo)), pick: Some(pick), x })
 }
 
 /// The axis two between-faces walls `a` and `b` of `component` share when they are the flat ends

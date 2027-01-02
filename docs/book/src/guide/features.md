@@ -62,13 +62,41 @@ does the same.
 | Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
-| Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
+| Inspect | measure, section analysis, interference, check body, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types, weld check |
 
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
 To move the same part again, select it again. **Done** applies the last move and closes the
 window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
 History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
+
+### Move/Copy, Align or a joint?
+
+All three can place a part. They differ in what they remember.
+
+| I want to | Use |
+|---|---|
+| move a part by a distance or an angle, or to a typed position | **Move/Copy** |
+| place a part once against a face, an axis or a point | **Align** |
+| keep two parts connected so that they still move together | a **joint** (see [Components and joints](assemblies.md)) |
+
+Move/Copy places the part once and keeps nothing: if the other part moves later, this one stays
+where it was put. Align can keep a plane or frame it was set on and follows that reference when
+the design is rebuilt, but it does not keep two parts connected. A joint is kept in the design and is solved again whenever the parts
+change. For a joint, both parts must be components.
+
+Example: a 60 × 40 × 10 mm plate with its lower corner at (0, 0, 0), its length along X, width
+along Y and thickness along Z (Z 0 to 10 mm), with a ⌀8 mm through hole at (45, 20), and a ⌀8 × 6 mm
+peg with its base at (100, 20, 0).
+
+- **Move/Copy** by X -55 mm puts the peg in the hole, from Z 0 to 6 mm.
+- **Align** from the peg's top rim to the hole's top rim centres the peg without measuring. It
+  then stands on the plate, from Z 10 to 16 mm. With **Flip** it sits in the hole, flush with the
+  top face, from Z 4 to 10 mm.
+- A **rigid joint** between the peg and the hole keeps the peg in the hole when the plate moves.
+
+Components can also be placed from the Assemble Mode tab: see **Align on the Assemble Mode tab** in
+[Components and joints](assemblies.md).
 
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
@@ -104,6 +132,26 @@ it with how long that feature took to build (the kernel keeps no time per face).
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
 
+**Weld Check** (Solid › Inspect) colours the weld beads by how each weld stands in the model: green
+with nothing off, yellow with a notice, red (hatched) where it passes the last limit its standard
+gives, is not built, when its last good bead is what you see, or closes a space without a hole in a
+galvanised part (below). The process textures and the beads'
+own colours are not shown while it is on, and nothing in the design changes. It checks the model
+against the limits the weld tool already reads; it says nothing about the weld that is made. Welds
+made into bodies keep their look and are not checked. Under the legend are the findings, the worst
+first: the weld, what was said of it, and the value beside the limit it is past. The button on a row
+selects its weld and frames it. Information that is the same on several welds is one row. A missing WPS is listed only once you have entered a weld procedure, in the design or in your own library. A fillet laid in lengths has a notice where the gaps between them are wider,
+or a length shorter, than EN 1993-1-8 or AWS D1.1 gives, with the load each limit is for. A weld at a lower ISO 5817 quality level than the design's execution
+class asks for (EN 1090-2, 7.6) has a notice, and what its record leaves empty (quality level,
+process, WPS) is listed as information; neither changes the weld. Where the **Finish** of welded parts
+says hot dip galvanised, **Check vent and drain holes** under the legend reads the hollow spaces the
+welds close, by ISO 14713-2, Annex A. A closed space with no hole, and two faces welded shut on each
+other all round, are red; holes that are too small or in the wrong place are yellow. (EN 1090-2, 10.6,
+excepts an overlap so small that the risk is not significant, but gives no size.) It is a warning
+only. On a large weldment it takes a while and can be stopped; what was read stays until a part or a
+bead changes. Scripts and agents use `inspect.weld_check`, which returns the same
+rows with the source of each limit.
+
 **Quick measurement** shows the size of your selection in the bottom right corner of the view,
 above History. It is off by default. To turn it on, open Measure (**I**), tick
 **Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
@@ -111,8 +159,9 @@ on the navigation bar, press **S** and search for **Quick Measurement**, or use
 **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
 Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
-perimeter, or a point for its position. Select two items for their distance or angle. Click the
-readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+perimeter, or a point for its position. Select a whole body, in the Browser or in the view, for its
+volume. Select two items for their distance or angle; either can be a whole body. Click the readout
+to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
 The Measure tool (**I**) does more. With one circle selected, click its ⌀ or R row to show that value
 on the circle in the view, and click the row again to hide it. With its **Spacing of several holes** option ticked, three or more round edges or
@@ -395,7 +444,9 @@ keeps those further on where the path curves back across that plane. For a profi
 to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
 back toward that plane before the whole profile is past it, the walls beside the corner and those
 further on can't be told apart on that plane, so the surface sweep is refused and says where. A
-wider arc there, or Sweep, makes it.
+wider arc there, or Sweep, makes it. So is a path that ends past a corner before the whole profile
+is past that plane, which would leave part of the walls out from the corner to the end: a longer
+path there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -801,10 +852,15 @@ the dot on the path: the position follows in steps of 0.01.
 or with a solid.
 
 1. Start **Split Body**.
-2. For **Body to split**, pick the body you want to cut.
+2. For **Body to split**, pick the body you want to cut. To cut several bodies with the same tool,
+   hold Ctrl and click them, or drag a box over them, and then click the **Splitting tool** field.
 3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
+
+Several bodies are split in one step for Undo, and each gets a **Split** of its own in the timeline,
+so you can change or delete one without the others. If the tool misses one of the bodies, none is
+split.
 
 The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
 name stays on that piece when a later change of size makes another piece larger, and in a copy of the
@@ -999,6 +1055,12 @@ to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
+`inspect.section.curves` gives the outline of the cut instead, as exact curves, without a sketch.
+It takes `bodies` and `planes` (each a `plane`, with `offset` or `at` as above). For each body and
+plane it lists the regions, with the lines, arcs and other curves of their outer loop and holes, in
+the plane's own coordinates. A cut that can't be read exactly is listed in `unmeasured` with the
+reason, and the others are still given.
+
 To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
 Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
 press **Save as…**. Save the design to keep the named section for the next time you open it.
@@ -1038,6 +1100,36 @@ once. Subsequent rebuilds use the stored topology and path. An explicit `plane` 
 the initial world position and direction. The saved `offset` can be a length expression.
 `inspect.section.list` returns the saved section ID and reports `reference` and `stale`
 for attached planes.
+
+## Checking a body
+
+**Check Body** (`inspect.check_body`, in the menu of **INSPECT › CHECK**) says whether a body is
+sound, for example an imported part or one an operation fails on. Pick bodies and press **Check**,
+or press it with nothing picked to check the whole design, hidden bodies too. A body picked before
+you open the window is checked at once. The check runs on a copy beside the window, and **Cancel**
+stops it and keeps what it found, also on the body it was at. In the browser version the page
+itself does the check, so press **Check** there for picked bodies too. The button goes once
+everything was checked, and comes back when you change the picks, the limit or the design.
+
+The answer is one line:
+
+- **Sound**: every check ran and found nothing.
+- **Usable, 8 notes**: nothing is wrong, but there are things worth knowing.
+- **2 errors**: the body has faults that operations can fail on.
+- **Not fully checked**: no error was found, but something could not be checked, and the line or
+  the list says what and why. Mesh bodies are not checked, and a check you cancel is never called
+  sound.
+
+The list below it has the errors first, then open edges, edges shared by more than two faces, tiny
+edges and faces, and edges that lie off their faces. **Tiny is below** sets what counts as tiny:
+the length of an edge, or the width of a face. Click a row to see its face or edge in the view; a
+hidden body shows while its row is selected. The list shows the first 200 rows and says how many
+there are in all. **Copy as table** copies every row for a spreadsheet, in millimetres, also those
+the list has no room for. Of one body at most 200 findings are listed and copied.
+
+Whether a tiny face is a fault or wanted is for you to say. **Check Body** changes nothing;
+**Repair part** is offered under the list when a listed body with an error is one that command is
+made for.
 
 ## Comparing two bodies
 

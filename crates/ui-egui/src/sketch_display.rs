@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use egui::Rect;
+
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::render::{
@@ -23,6 +25,25 @@ pub fn projection_key(proj: &Proj, ppp: f32) -> u64 {
         n.to_bits().hash(&mut h);
     }
     h.finish()
+}
+
+fn plane_key(plane: &Plane) -> [u64; 9] {
+    [plane.origin.x, plane.origin.y, plane.origin.z, plane.x.x, plane.x.y, plane.x.z, plane.y.x, plane.y.y, plane.y.z].map(f64::to_bits)
+}
+
+/// The box round a sampled curve on the screen. Everywhere for a curve with a point that does not
+/// project (behind the eye), or one so far out that single precision no longer places it to a
+/// small part of a point.
+fn screen_box(path: &SampledPath, proj: &Proj) -> Rect {
+    const FAR: f32 = 1e5;
+    let mut around = Rect::NOTHING;
+    for at in path.parts.iter().flatten().map(|p| proj.to_screen(*p)) {
+        match at.filter(|at| at.x.abs() < FAR && at.y.abs() < FAR) {
+            Some(at) => around.extend_with(at),
+            None => return Rect::EVERYTHING,
+        }
+    }
+    around
 }
 
 pub fn pixel_view(proj: &Proj, ppp: f32) -> PixelCurveView {
@@ -287,7 +308,9 @@ fn sample_region(
             };
             budget.remaining_vertices = left;
         }
-        let closed = points.first().zip(points.last()).is_some_and(|(first, last)| first.dist(*last) <= 1e-8);
+        // A cut boundary is refused above, curve by curve; what is left here is the gap the
+        // profile itself was found with, which must not depend on where its loop starts (#42300).
+        let closed = points.first().zip(points.last()).is_some_and(|(first, last)| first.dist(*last) <= solidcraft_engine::sketch::END_TOL);
         if points.len() < 3 || !closed {
             return Err(FillFailure::Unclosed);
         }
@@ -442,6 +465,8 @@ pub struct DisplayCache {
     state: Option<Arc<ModelState>>,
     view: u64,
     curves: HashMap<(u64, usize, [u64; 9]), Arc<SampledPath>>,
+    /// Where each sketch's curves lie on the screen ([`curve_boxes`]), on the plane last asked for.
+    boxes: HashMap<u64, ([u64; 9], Arc<Vec<Rect>>)>,
     profiles: HashMap<(u64, usize, [u64; 9]), Arc<Option<Region2>>>,
     budgets: HashMap<u64, SketchBudget>,
     /// Each curve's exact pieces ([`pieces`]), by sketch and curve: they depend on the model
@@ -467,6 +492,7 @@ impl DisplayCache {
         self.adopt(state);
         if view != self.view {
             self.curves.clear();
+            self.boxes.clear();
             self.profiles.clear();
             self.budgets.clear();
             self.view = view;
@@ -477,6 +503,7 @@ impl DisplayCache {
     fn adopt(&mut self, state: &Arc<ModelState>) {
         if self.state.as_ref().is_none_or(|old| !Arc::ptr_eq(old, state)) {
             self.curves.clear();
+            self.boxes.clear();
             self.profiles.clear();
             self.budgets.clear();
             self.pieces.clear();
@@ -504,9 +531,7 @@ impl DisplayCache {
 
     fn curve(&mut self, state: Arc<ModelState>, sketch: u64, index: usize, plane: &Plane, proj: &Proj, ppp: f32) -> Arc<SampledPath> {
         self.reset(&state, proj, ppp);
-        let plane_key =
-            [plane.origin.x, plane.origin.y, plane.origin.z, plane.x.x, plane.x.y, plane.x.z, plane.y.x, plane.y.y, plane.y.z].map(f64::to_bits);
-        let key = (sketch, index, plane_key);
+        let key = (sketch, index, plane_key(plane));
         if let Some(path) = self.curves.get(&key) {
             return path.clone();
         }
@@ -531,11 +556,24 @@ impl DisplayCache {
         path
     }
 
+    fn curve_boxes(&mut self, state: Arc<ModelState>, sketch: u64, shown: &[bool], plane: &Plane, proj: &Proj, ppp: f32) -> Arc<Vec<Rect>> {
+        self.reset(&state, proj, ppp);
+        let on = plane_key(plane);
+        if let Some((_, boxes)) = self.boxes.get(&sketch).filter(|(held, _)| *held == on) {
+            return boxes.clone();
+        }
+        let boxes = shown.iter().enumerate().map(|(index, shown)| {
+            // One not shown now is not sampled, so its place is not known if it shows later.
+            if *shown { screen_box(&self.curve(state.clone(), sketch, index, plane, proj, ppp), proj) } else { Rect::EVERYTHING }
+        });
+        let boxes = Arc::new(boxes.collect::<Vec<_>>());
+        self.boxes.insert(sketch, (on, boxes.clone()));
+        boxes
+    }
+
     fn profile(&mut self, state: Arc<ModelState>, sketch: u64, index: usize, plane: &Plane, proj: &Proj, ppp: f32) -> Arc<Option<Region2>> {
         self.reset(&state, proj, ppp);
-        let plane_key =
-            [plane.origin.x, plane.origin.y, plane.origin.z, plane.x.x, plane.x.y, plane.x.z, plane.y.x, plane.y.y, plane.y.z].map(f64::to_bits);
-        let key = (sketch, index, plane_key);
+        let key = (sketch, index, plane_key(plane));
         if let Some(region) = self.profiles.get(&key) {
             return region.clone();
         }
@@ -560,7 +598,25 @@ pub fn profile_region(app: &SolveApp, sketch: u64, index: usize, plane: &Plane, 
     }
 }
 
+/// The box round each curve of a sketch on the screen, as [`curve_sample`] draws it, by the curve's
+/// index: a pick passes over the curves far from the pointer without looking each one up. `shown`
+/// says which curves the sketch shows. Kept while the design and the view stay as they are; a curve
+/// without a box may be anywhere.
+pub(crate) fn curve_boxes(app: &SolveApp, sketch: u64, shown: &[bool], plane: &Plane, proj: &Proj) -> Arc<Vec<Rect>> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let ppp = app.viewport.pixels_per_point();
+    app.viewport.display.lock().map_or_else(|_| Arc::default(), |mut cache| cache.curve_boxes(state, sketch, shown, plane, proj, ppp))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many single curves this thread asked [`curve_sample`] for (tests).
+    pub(crate) static CURVES_LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn curve_sample(app: &SolveApp, sketch: u64, index: usize, plane: &Plane, proj: &Proj) -> Arc<SampledPath> {
+    #[cfg(test)]
+    CURVES_LOOKED_UP.with(|n| n.set(n.get() + 1));
     let state = crate::open_meshing::session_world(&app.session);
     let ppp = app.viewport.pixels_per_point();
     match app.viewport.display.lock() {

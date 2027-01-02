@@ -267,6 +267,7 @@ fn labels(record: &Sheet) -> Set {
             show_units: false,
             alternate_unit: None,
             number: Default::default(),
+            marker: solidcraft_doc::display_units::DecimalMarker::Point,
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
@@ -1313,14 +1314,16 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
     let stroke = |seg| Item::Stroke { path: vec![seg], closed: false, width_mm: 0.5, pattern: None };
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
-    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
+    let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false, edgeless: false };
     let owners = Owners {
+        picture: None,
         picks: Default::default(),
         bodies: vec![shown],
         covered_edges: Vec::new(),
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
     let drawn = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -1331,11 +1334,13 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -2449,6 +2454,20 @@ fn views_of_one_row_share_one_copy_and_the_active_row_needs_none() {
     assert!((drawn_width(&s, sheet, own_row) - 50.0).abs() < 1e-6, "the row, not the design's 55: {:?}", widths(&s));
 }
 
+/// A preview's copy of the session, made at every step of the pointer, shares its page's lines rather than
+/// copying them (#32755): a view of a large assembly has hundreds of thousands, and their memory with them.
+#[test]
+fn a_previews_copy_shares_the_lines_of_its_page() {
+    let (mut s, sheet, [front, top], _) = configured_front_and_top();
+    run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+    let copy = s.scratch_for_preview();
+    for view in [front, top] {
+        let lines = |s: &Session| s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.group.clone());
+        let (page, kept) = (lines(&s).expect("the page drew the view"), lines(&copy).expect("the copy keeps the view"));
+        assert!(Arc::ptr_eq(&page, &kept), "the copy has lines of its own");
+    }
+}
+
 /// A view of a row the design no longer has is its placeholder, and so are the views that follow it:
 /// each can still be picked, by the 20 x 20 mm round its centre (#13048).
 #[test]
@@ -3175,6 +3194,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let path = (0..n).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let items = vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }];
         Drawn {
+            uncut_bodies: None,
             tessellation_failure: None,
             hatches: Vec::new(),
             unhatched: Vec::new(),
@@ -3185,11 +3205,13 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3359,12 +3381,16 @@ fn a_change_of_line_group_redraws_the_views_in_its_widths() {
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": shown_whole}));
     let added = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"linear": {"a": [0, 0, 10], "b": [20, 0, 10]}}}));
     let dimension = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    // Exercise the same line-group replay with reference parts, dashes and a dimension.
+    s.drawing_scenes.width_min_bytes = Some(0);
     let before = settled(&mut s, sheet);
+    let projection = projection_for_width(&s, front);
     let set = |s: &mut Session, group: Value| run(s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": group}));
     set(&mut s, json!("0.7"));
     let stale = extract(&mut s, sheet).unwrap().stale;
     assert!(stale.len() == 2 && stale.contains(&front) && stale.contains(&top), "{stale:?}");
     let after = settled(&mut s, sheet);
+    assert!(Arc::ptr_eq(&projection, &projection_for_width(&s, front)));
     let strokes = |group: &Group| {
         let mut found: Vec<(f64, Option<Vec<f64>>)> = group
             .items
@@ -3582,6 +3608,7 @@ fn a_views_box_is_what_it_draws() {
     let moved_to = [105.0, 107.0];
     for (items, min, max) in [(vec![], [70.0, 80.0], [130.0, 120.0]), (vec![fill], moved, moved_to), (vec![picture], moved, moved_to)] {
         let drawn = Drawn {
+            uncut_bodies: None,
             tessellation_failure: None,
             hatches: Vec::new(),
             unhatched: Vec::new(),
@@ -3592,11 +3619,13 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3839,6 +3868,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
     std::mem::replace(
         &mut entry.drawn,
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -3846,6 +3876,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -3854,6 +3885,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         },
     )
 }
@@ -4213,6 +4245,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
     let record = sheet_of(&d, sheet).unwrap();
     let group = |items| Group { object: front, kind: ObjectKind::View, items };
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -4223,11 +4256,13 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -4271,6 +4306,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
     let frame = ViewFrame::new(Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let centre = |i: usize| Vec2::new(2.0 + 2.0 * (i % 39) as f64, 2.0 + 2.0 * (i / 39) as f64);
     let view = |id, items| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -4278,6 +4314,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -4286,6 +4323,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -4326,6 +4364,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 first_end: None,
                 second_end: None,
                 extension_from_point: false,
+                extension_beside_round: false,
                 text_height: None,
                 text_direction: None,
                 length_format: None,
@@ -4406,6 +4445,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
     };
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -4416,11 +4456,13 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -4776,7 +4818,7 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
     ]));
     let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
     sources[1024] = None;
-    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let owners = Owners { picture: None, bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((512, 1.0)));
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0_f64.next_down()), None);
     let mut candidates = 0;
@@ -4809,7 +4851,7 @@ fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
     items[2047] = stroke(0.0, true);
     let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
     sources[2047] = None;
-    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let owners = Owners { picture: None, bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     let dashed = |item: &Item| matches!(item, Item::Stroke { pattern: Some(_), .. });
     let visited = std::cell::Cell::new(0);
     let hidden = owners.nearest_matching(&items, Vec2::ZERO, 1.0, |item| {
@@ -4839,7 +4881,7 @@ fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
     items[32_768] = stroke(-1.0);
     sources[1] = Some((0, Source::Edge { edge: 0, tangent: false }));
     sources[32_768] = Some((0, Source::Edge { edge: 1, tangent: false }));
-    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let owners = Owners { picture: None, bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((32_768, 1.0)));
     assert_eq!(owners.nearest(&items, Vec2::ZERO, 0.1), None);
     assert_eq!(owners.nearest(&items, Vec2::new(1.0, 0.0), 0.0), Some((1, 0.0)));
@@ -4860,7 +4902,7 @@ fn indexed_line_picks_follow_a_move_and_a_redraw() {
         group.items.extend_from_within(..);
         items.extend_from_within(..);
     }
-    let owners = Arc::new(Owners { bodies: old.bodies.clone(), items, covered_edges: Vec::new(), picks: Default::default() });
+    let owners = Arc::new(Owners { picture: None, bodies: old.bodies.clone(), items, covered_edges: Vec::new(), picks: Default::default() });
     drawn.owners = Some(owners.clone());
     let right = Vec2::new(175.0, 150.0);
     let hover = line_shown_at(&mut s, sheet, right, 0.1).unwrap().unwrap();
@@ -5461,6 +5503,140 @@ fn a_read_of_a_sheet_takes_the_views_the_window_drew() {
     // what drawing it says besides is not in what was kept.
     s.drawing_scenes.views.get_mut(&front).unwrap().retold = true;
     assert_eq!(read(&mut s, &d), (scaled, 1));
+}
+
+fn projection_for_width(s: &Session, view: u64) -> Arc<WidthLines> {
+    let (_, _, input) = s.drawing_scenes.widths.iter().find(|(id, ..)| *id == view).expect("a retained projection");
+    input.clone()
+}
+
+/// Exercise projection reuse on a small block. The front view and its section
+/// inherit a new width together. The hatch pattern and owners must be made anew.
+#[test]
+fn line_width_reuses_projection_but_rebuilds_hatching_and_owners() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 40.0);
+    run(&mut s, "drawing.set", json!({"line_weights": {"visible": 0.6}}));
+    s.drawing_scenes.width_min_bytes = Some(0);
+    let before = settled(&mut s, sheet);
+    // Matching scene bytes do not tell us whether the same strokes can still be picked.
+    let picks = |s: &Session| {
+        [front, section].map(|id| {
+            let drawn = &s.drawing_scenes.views[&id].drawn;
+            let owners = drawn.owners.as_ref().unwrap();
+            let items = &drawn.group.as_ref().unwrap().items;
+            let point = items
+                .iter()
+                .zip(&owners.items)
+                .find_map(|(item, owner)| match item {
+                    Item::Stroke { path, .. } if owner.is_some() => path.iter().find_map(|seg| match seg {
+                        Seg2::Line { a, b } => Some((*a + *b) * 0.5),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .unwrap();
+            let (at, _) = owners.nearest(items, point, 0.1).unwrap();
+            let (body, source) = owners.items[at].unwrap();
+            (owners.bodies[body].clone(), source)
+        })
+    };
+    let original_picks = picks(&s);
+    let front_lines = projection_for_width(&s, front);
+    let cut_lines = projection_for_width(&s, section);
+    let original = s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm;
+    let old_owners = s.drawing_scenes.views[&section].drawn.owners.clone().unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let after = settled(&mut s, sheet);
+    assert_ne!(bytes(&before.scene), bytes(&after.scene));
+    assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
+    // The new group changes the hatch spacing but keeps the visible layer's own pen.
+    assert!(group_of(&after.scene, front).items.iter().any(|item| matches!(item, Item::Stroke { width_mm, .. } if *width_mm == 0.6)));
+    let cut = &s.drawing_scenes.views[&section].drawn;
+    assert_ne!(cut.hatches[0].spacing_mm, original);
+    let owners = cut.owners.as_ref().unwrap();
+    assert!(!Arc::ptr_eq(owners, &old_owners));
+    assert_eq!(owners.items.len(), cut.group.as_ref().unwrap().items.len());
+    assert_eq!(picks(&s), original_picks);
+    for (id, old) in [(front, &front_lines), (section, &cut_lines)] {
+        assert!(Arc::ptr_eq(old, &projection_for_width(&s, id)), "view {id} projected again");
+        let stats = s.drawing_scenes.views[&id].drawn.stats.unwrap();
+        assert_eq!((stats.prepared, stats.scenes, stats.prepare_ms, stats.projection_ms, stats.occlusion_ms), (0, 0, 0.0, 0.0, 0.0));
+        assert_eq!(stats.bodies, old.lines.stats.bodies);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    let restored = settled(&mut s, sheet);
+    assert_eq!(bytes(&restored.scene), bytes(&before.scene));
+    assert_eq!(picks(&s), original_picks);
+    assert_eq!(s.drawing_scenes.views[&section].drawn.hatches[0].spacing_mm, original);
+    assert!(Arc::ptr_eq(&front_lines, &projection_for_width(&s, front)));
+    assert!(Arc::ptr_eq(&cut_lines, &projection_for_width(&s, section)));
+}
+
+#[test]
+fn line_width_rejects_a_different_scale_world_or_measured_cut() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 40.0);
+    s.drawing_scenes.width_min_bytes = Some(0);
+    settled(&mut s, sheet);
+    let first = projection_for_width(&s, front);
+    let cut = projection_for_width(&s, section);
+    // The old numbered cut is no longer held. Even an identical cut made again must project again.
+    s.drawing_scenes.section_prepared = SectionCaches::default();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    assert!(Arc::ptr_eq(&first, &projection_for_width(&s, front)));
+    assert!(!Arc::ptr_eq(&cut, &projection_for_width(&s, section)));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.35", "scale": "1:4"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    let scaled = projection_for_width(&s, front);
+    assert!(!Arc::ptr_eq(&first, &scaled));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [120, 0, 0], "operation": "new"}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
+    assert!(!Arc::ptr_eq(&scaled, &projection_for_width(&s, front)));
+}
+
+#[test]
+fn line_width_jobs_can_finish_in_reverse_order() {
+    let (mut s, sheet, views) = front_and_top();
+    s.drawing_scenes.width_min_bytes = Some(0);
+    let before = settled(&mut s, sheet);
+    let inputs = views.map(|id| projection_for_width(&s, id));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "line_group": "0.7"}));
+    let jobs = begin_together(&mut s);
+    assert_eq!(jobs.len(), 2);
+    for done in run_together(jobs).into_iter().rev() {
+        assert!(finish(&mut s, done));
+    }
+    let after = settled(&mut s, sheet);
+    assert_ne!(bytes(&before.scene), bytes(&after.scene));
+    assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
+    for (id, input) in views.into_iter().zip(inputs) {
+        assert!(Arc::ptr_eq(&input, &projection_for_width(&s, id)));
+    }
+}
+
+#[test]
+fn line_width_respects_the_cache_budget_and_cancelled_jobs() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    assert!(s.drawing_scenes.widths.is_empty(), "small exact views normally keep no extra projection");
+    s.drawing_scenes.width_min_bytes = Some(0);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"line_group": "0.7"}}));
+    let cancelled = begin(&mut s).unwrap().run();
+    cancel(&mut s);
+    assert!(!finish(&mut s, cancelled));
+    assert!(s.drawing_scenes.widths.is_empty());
+    let hot = settled(&mut s, sheet);
+    let bytes_held: usize = s.drawing_scenes.widths.iter().map(|(_, _, source)| source.bytes).sum();
+    assert!(bytes_held > 0);
+    s.drawing_scenes.keep_within(bytes_held - 1);
+    let now: usize = s.drawing_scenes.widths.iter().map(|(_, _, source)| source.bytes).sum();
+    assert!(now < bytes_held);
+    s.drawing_scenes.keep_within(0);
+    assert!(s.drawing_scenes.widths.is_empty());
+    assert_eq!(bytes(&hot.scene), bytes(&settled(&mut s, sheet).scene));
 }
 
 fn add_full_section(s: &mut Session, front: u64, x: f64) -> u64 {
@@ -9208,6 +9384,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
     let frame = ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
     let group = Some(Arc::new(Group { object: front, kind: ObjectKind::View, items: Vec::new() }));
     let view = Drawn {
+        uncut_bodies: None,
         group,
         status: Status::Drawn,
         stats: None,
@@ -9215,6 +9392,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -9223,6 +9401,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -9418,6 +9597,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
     let lines = record.border.as_ref().unwrap().layout(&record.sheet).unwrap().paper(sheet);
     let left = MAX_RECORDS - lines.iter().map(Group::records).sum::<usize>();
     let view = Drawn {
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -9428,11 +9608,13 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -9766,8 +9948,9 @@ fn sheet_fill_provider_failed_source_is_cached_and_draws_no_retained_fill() {
     assert_eq!(before.fills[0].status, FillStatus::Drawn);
     assert!(before.scene.groups.iter().any(|group| group.kind == ObjectKind::Fill && group.object == fill));
     let retained = s.doc.drawing(drawing).unwrap().fills[0].last_region.clone();
-    assert!(s.doc.param_users("MissingFillSource").is_empty(), "sheet expressions are resolved from declared source definitions");
-    s.doc_mut().remove_param("MissingFillSource").unwrap();
+    assert!(!s.doc.param_users("MissingFillSource").is_empty(), "a sheet sketch uses the parameters it names");
+    assert!(s.doc_mut().remove_param("MissingFillSource").is_err());
+    s.doc_mut().params.retain(|p| p.name != "MissingFillSource");
     assert!(s.doc.param("MissingFillSource").is_none());
     let doc = s.doc.clone();
     let evaluations = s.evaluations;
@@ -11015,15 +11198,215 @@ fn a_shaded_views_picture_is_drawn_a_band_a_step_and_handed_on_whole() {
     assert!(!step(&mut s));
 }
 
-/// A shaded section view draws no picture while nothing cuts its bodies (#13046): the sheet page's
-/// pictures and an export's leave it out, and its parent's picture is drawn.
+/// Keep z <= 10. The underside pocket at the centre reaches z=14, so the section
+/// sees through it but the uncut top would cover it. The pocket near x=15 stops
+/// at z=5, leaving a hidden edge under the opaque top of the cut block.
+#[test]
+fn a_shaded_section_uses_cut_pixels_and_inherits_its_parent_style() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    for (x, width, height) in [(30, 40, 15), (10, 10, 6)] {
+        let p = json!({"corner": [x, 20, -1], "length": width, "width": 10, "height": height, "operation": "cut", "targets": ["Block"]});
+        run(&mut s, "solid.box", p);
+    }
+    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [180, 200], "visual_style": "shaded_visible"});
+    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let line = json!({"kind": "full", "points": [[-5, 10], [105, 10]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [180, 80]}}));
+    let cut = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible", "unlit_visible", "shaded"] {
+        run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"visual_style": style}}));
+        let page = settled(&mut s, sheet);
+        let group = page.scene.groups.iter().find(|g| g.object == cut && g.kind == ObjectKind::View).unwrap();
+        let dashed = group.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+        assert_eq!(dashed, style == "shaded_visible_hidden", "{style}");
+        let d = s.drawing("test").unwrap().clone();
+        let pictures = crate::drawing_picture::ViewPictures::new(&s, &d, sheet).unwrap();
+        if style == "visible" {
+            assert!(page.pictures.is_empty() && !pictures.has(cut));
+            continue;
+        }
+        let picture = picture_of(&page, cut);
+        assert!(!picture.stale && picture.why.is_none(), "{style}");
+        let grid = picture.grid;
+        let rows = picture.rows.as_deref().unwrap();
+        let pixel = |x: usize| {
+            let i = (grid.height as usize / 2 * grid.width as usize + x) * 4;
+            &rows[i..i + 4]
+        };
+        assert_eq!(pixel(grid.width as usize / 2)[3], 0, "{style}: pocket exposed by the cut");
+        let solid = pixel(grid.width as usize / 8);
+        assert!(solid[3] == 255 && solid[2] > solid[0], "{style}: {solid:?}");
+        if style == "unlit_visible" {
+            assert_eq!(solid, &[37, 117, 214, 255]);
+        }
+        let all = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
+        let export = solidcraft_geom::paper::Pictures::rows(&pictures, cut, &grid, all).unwrap();
+        assert!(rows == export.as_slice(), "{style}: the page and the writer differ");
+    }
+}
+
+/// The top face was picked at x=5. Both cuts remove that point and leave
+/// the original top only to the right of x=50. The cap keeps the body colour.
+#[test]
+fn a_shaded_section_keeps_the_colour_of_a_face_picked_in_the_removed_half() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 25, 20]], "color": "#e56d28"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 200], "visual_style": "unlit_visible"});
+    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let mut cuts = Vec::new();
+    for (kind, points, x) in
+        [("half", json!([[-10, 10], [50, 10], [50, 30]]), 120), ("offset", json!([[-10, 10], [50, 10], [50, 30], [110, 30]]), 260)]
+    {
+        let line = json!({"kind": kind, "points": points, "arrows": "right"});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [x, 80]}}));
+        cuts.push((kind, ids::decode(made["view"].as_str().unwrap()).unwrap()));
+    }
+    let page = settled(&mut s, sheet);
+    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "svg"}));
+    for (kind, cut) in cuts {
+        let picture = picture_of(&page, cut);
+        let pixels = picture.rows.as_deref().unwrap();
+        let width = picture.grid.width as usize;
+        let at = |x| {
+            let i = (picture.grid.height as usize / 2 * width + x) * 4;
+            &pixels[i..i + 4]
+        };
+        let samples = [at(width / 4), at(3 * width / 4)];
+        assert!(samples.iter().any(|p| *p == [229, 109, 40, 255]), "{kind} lost its painted top: {samples:?}");
+        assert!(samples.iter().any(|p| *p == [37, 117, 214, 255]), "{kind} painted its cap: {samples:?}");
+        let png = shaded_svg_image(&export, cut);
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (picture.grid.width, picture.grid.height));
+        assert!(image.as_raw().as_slice() == pixels, "{kind} on the page and in the SVG");
+    }
+}
+
+/// The PNG a writer embedded under this view's lines.
+fn shaded_svg_image(export: &Value, view: u64) -> Vec<u8> {
+    let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
+    let group = export["svg"].as_str().unwrap().split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+    let image = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap().0;
+    solidcraft_doc::canvas::base64_decode(image).unwrap()
+}
+
+fn shaded_section() -> (Session, u64, u64) {
+    let (mut s, sheet, front) = shaded_front([180.0, 200.0]);
+    let line = json!({"kind": "full", "points": [[-5, 10], [135, 10]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [180, 80]}}));
+    let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(cut), "set": {"visual_style": "shaded_visible"}}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "visible"}}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    (s, sheet, cut)
+}
+
+/// The accepted section is 120 mm long. The checkpoint restores a shorter
+/// model while the drawing stays open. Its new cut must wait for update.
+#[test]
+fn a_deferred_shaded_section_exports_the_cut_that_supplied_its_lines() {
+    let (mut s, sheet, cut) = shaded_section();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    let block = s.doc.features[0].id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"length": 120}}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
+    let accepted = shaded_svg_image(&run(&mut s, "drawing.export", svg.clone()), cut);
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(settled(&mut s, sheet).stale.contains(&cut));
+    let mut copy = s.scratch_as_shown();
+    for source in [&mut copy, &mut s] {
+        let held = run(source, "drawing.export", svg.clone());
+        assert!(shaded_svg_image(&held, cut) == accepted, "the held lines and pixels belong to the same cut");
+    }
+    run(&mut s, "drawing.update", json!({}));
+    let updated = run(&mut s, "drawing.export", svg);
+    assert!(shaded_svg_image(&updated, cut) != accepted, "the updated section follows the shorter model");
+}
+
+/// Closing drops all cut geometry. Held lines remain exportable as DXF, but
+/// drawing their pixels requires a fresh cut even with the very same model.
+#[test]
+fn closing_a_shaded_section_releases_its_cut_and_requires_a_redraw_for_pixels() {
+    let (mut s, sheet, cut) = shaded_section();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.update", json!({}));
+    let before = settled(&mut s, sheet);
+    let last = picture_of(&before, cut).rows.clone().unwrap();
+    let owners = s.drawing_scenes.views[&cut].drawn.owners.as_ref().unwrap();
+    let state = Arc::downgrade(owners.picture.as_ref().unwrap().section.as_ref().unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    assert!(state.upgrade().is_none(), "the closed drawing must release its section model");
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let held = extract(&mut s, sheet).unwrap();
+    assert!(held.stale.contains(&cut) && picture_of(&held, cut).stale);
+    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
+    let why = s.execute("drawing.export", &svg).unwrap_err().to_string();
+    assert!(why.contains("drawing.update"), "{why}");
+    let dxf = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "dxf"}));
+    assert_eq!(dxf["report"]["pictures_left_out"], 1);
+    run(&mut s, "drawing.update", json!({}));
+    let current = settled(&mut s, sheet);
+    let picture = picture_of(&current, cut);
+    assert!(!picture.stale && picture.rows.as_deref() == Some(last.as_ref()));
+    assert!(!shaded_svg_image(&run(&mut s, "drawing.export", svg), cut).is_empty());
+}
+
+/// A deferred drawing closed and opened again holds its lines without the model they were drawn from.
+/// An edit in between that leaves a view as it was doesn't stop its export: a through hole made deeper
+/// than the block, and a blind hole from above made deeper, which the front view doesn't show. The
+/// picture is the one from before. One that changes the view does: its lines are of the block at
+/// 100 mm, and no model of that is left to shade.
+#[test]
+fn a_shaded_view_still_right_after_closing_exports_and_one_out_of_date_is_refused() {
+    let hole = |depth: f64| json!({"position": [30, 25, 20], "direction": [0, 0, -1], "diameter": 12, "depth": depth});
+    for style in ["shaded", "shaded_visible"] {
+        for (depth, feature, set, right) in
+            [(20.0, "Hole", json!({"depth": 25}), true), (8.0, "Hole", json!({"depth": 12}), true), (20.0, "Block", json!({"length": 120}), false)]
+        {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+            run(&mut s, "solid.hole", hole(depth));
+            let feature = if feature == "Hole" { s.doc.features.last() } else { s.doc.features.first() }.unwrap().id;
+            run(&mut s, "drawing.create", json!({"name": "D1"}));
+            let view = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150], "visual_style": style});
+            let view = ids::decode(run(&mut s, "drawing.view.base", view)["view"].as_str().unwrap()).unwrap();
+            let svg = json!({"sheet": "Sheet 1", "format": "svg"});
+            let before = shaded_svg_image(&run(&mut s, "drawing.export", svg.clone()), view);
+            run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+            run(&mut s, "drawing.close", json!({}));
+            run(&mut s, "timeline.edit", json!({"feature": feature.to_string(), "set": set}));
+            run(&mut s, "drawing.open", json!({"drawing": "D1"}));
+            if right {
+                assert_eq!(shaded_svg_image(&run(&mut s, "drawing.export", svg), view), before, "{style} {set}");
+            } else {
+                let why = refused(&mut s, "drawing.export", svg.clone());
+                assert!(why.contains("Run drawing.update before exporting"), "{style}: {why}");
+                run(&mut s, "drawing.update", json!({}));
+                assert_ne!(shaded_svg_image(&run(&mut s, "drawing.export", svg), view), before, "{style}");
+            }
+        }
+    }
+}
+
+/// A saved cut that keeps nothing still has no picture, on the page or in an export.
+/// Its parent's picture is unaffected.
 #[test]
 fn an_uncut_section_view_draws_no_picture() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
-    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
+    // Keep z <= -1, strictly outside the block at z=0..20.
+    let ends = vec![cad_values::Vec2::new(-60.0, -1.0), cad_values::Vec2::new(60.0, -1.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
     let view = View {
@@ -12252,6 +12635,37 @@ fn a_detail_of_a_section_cuts_a_filled_face_to_its_region() {
     assert!(across > 19.0, "across the whole region: {across}");
 }
 
+/// A section view cutting through a round flange with a central bore and a 6-hole bolt circle
+/// passes multiple circular holes inside a circular outer boundary through `solidcore-ops` and
+/// hatches cleanly without warning.
+#[test]
+fn a_section_through_a_round_flange_with_bore_and_bolt_circle_hatches() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 50.0, "height": 10.0, "body_name": "Flange"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10.0], "diameter": 30.0, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [35.0, 0.0, 10.0], "diameter": 8.0, "name": "BoltHole"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["BoltHole"], "axis": {"dir": [0, 0, 1], "origin": [0, 0, 0]}, "count": 6, "name": "BoltCircle"}),
+    );
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 200]}));
+    let line = json!({"kind": "full", "points": [[-60.0, 5.0], [60.0, 5.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [150.0, 100.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == section).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.why.is_none(), "expected no hatch refusal warning, got {:?}", state.why);
+    assert!(
+        state.hatches.iter().any(|h| h.body == "Flange" && !h.filled && h.strokes > 0),
+        "expected hatched flange section, got {:?}",
+        state.hatches
+    );
+}
+
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
 /// its picture fills the window's box and carries the window as its own clip, a circle of 10 mm
 /// round (300, 100) or the 10 mm square round (300, 220), so every writer cuts its pixels to the
@@ -13088,6 +13502,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             (0..segs).map(|i| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) }).collect();
         let group = Group { object: id, kind: ObjectKind::View, items: vec![Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None }] };
         Drawn {
+            uncut_bodies: None,
             group: Some(Arc::new(group)),
             status: Status::Drawn,
             stats: None,
@@ -13095,6 +13510,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
+            middle: Vec2::ZERO,
             owners: None,
             why: None,
             tessellation_failure: None,
@@ -13103,6 +13519,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     let centre = Vec2::new(150.0, 150.0);
@@ -13158,6 +13575,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let d = s.drawing("test").unwrap().clone();
     let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
     let view = |id: u64, items: Vec<Item>, holes: Holes| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
@@ -13165,6 +13583,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
         tessellation_failure: None,
@@ -13173,6 +13592,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         chord_mm: Some(CHORD_MM),
         fonts: Vec::new(),
         holes,
+        cuts_nothing: false,
     };
     let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
     let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };

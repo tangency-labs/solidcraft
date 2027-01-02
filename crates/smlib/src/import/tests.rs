@@ -391,6 +391,29 @@ fn a_narrow_far_cylinder_comes_back_as_the_cylinder_written() {
     assert_eq!(cylinder(&again), Some(wall));
 }
 
+/// #38997: a cylinder of radius 5 at (100009.99998, -200000, 50000), read back from its record,
+/// is read on the cylinder written, which SMLib's test finds a few 1e-11 off in its NURBS form, and
+/// says so; the same cylinder at the origin, found as written, does not. Read again in an operation
+/// tried on the found cylinders (`settling_cylinders`), it is on the found one. It passes the whole
+/// check each time.
+#[test]
+fn a_far_cylinder_read_on_the_one_written_says_so() {
+    let read = |at: [f64; 3]| {
+        let made = crate::Brep::make_cylinder(at, 5.0, 30.0).unwrap();
+        let (written, _) = made.to_native_ordered().unwrap();
+        let read = crate::Brep::from_record(&written, true).unwrap();
+        let report = read.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "at {at:?}, found {}: {report:?}", solidcore_ops::session::cylinders_as_found());
+        read.reads_written_cylinders()
+    };
+    let far = [100009.99998, -200000.0, 50000.0];
+    assert!(!read([0.0; 3]));
+    assert!(read(far));
+    let second = solidcore_ops::session::settling_cylinders(|| read(far), |written| !written, || true);
+    assert!(!second, "tried again, the face is read on the found cylinder");
+    assert!(!solidcore_ops::session::cylinders_as_found());
+}
+
 /// #32254: a hole of radius 0.0001 through a box at (5000, 30000), read back from its record,
 /// passes the whole check. The reader tries its seam tests on a copy, so that the B-rep it returns
 /// is untouched where no face fails them.

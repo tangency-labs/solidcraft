@@ -395,6 +395,19 @@ fn mirror_preview_distinguishes_a_touch_from_a_crossing_in_either_pick_order() {
     assert_eq!(contact(&["Whole", "Half"]), Some(MirrorContact::Crossing));
 }
 
+/// The plane touches only the vertical edge through the box's corner. Translating
+/// them together must not turn the small Y component into a millimetre of overlap.
+#[test]
+fn mirror_tilted_plane_touches_the_same_edge_far_from_the_origin() {
+    for y in [0, 1_000_000] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,y,0],"body_name":"Block"}));
+        let plane = json!({"origin":[0,y,0],"normal":[1,0.000001,0]});
+        let contact = s.mirror_contact(&json!({"bodies":["Block"],"plane":plane})).unwrap();
+        assert_eq!(contact, Some(super::MirrorContact::Touching), "box and plane at y = {y}");
+    }
+}
+
 /// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
 /// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
 /// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
@@ -11326,6 +11339,53 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
+/// #34820: a Through All tapped hole runs on past its plate across the edge of a post below,
+/// so its bore leaves only part of a cylinder in the post. Every copy of a circular pattern
+/// finds that partial wall and is threaded on it, whichever side of the hole the wall lies on;
+/// some copies used to be left unthreaded with a warning.
+#[test]
+fn a_through_all_tapped_hole_copy_threads_a_wall_that_is_part_of_a_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "name": "Post"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 20], "name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 30], "thread": "M6", "name": "Tap"}));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Tap"], "axis": "Z", "count": 4, "name": "Taps"}));
+    assert!(r["error"].is_null() && !r.to_string().contains("not threaded"), "{r}");
+    // Each hole is threaded in the plate (z 20..30) and in the post below it (z 0..20).
+    let st = s.world_state().unwrap();
+    let mut spots: Vec<(i64, i64, bool)> = st
+        .threads
+        .iter()
+        .map(|t| {
+            let low = (t.axis_point + t.axis * t.start).z.min((t.axis_point + t.axis * t.end).z);
+            (t.axis_point.x.round() as i64, t.axis_point.y.round() as i64, low < 19.0)
+        })
+        .collect();
+    spots.sort_unstable();
+    let want = [(-20, 0, false), (-20, 0, true), (0, -20, false), (0, -20, true), (0, 20, false), (0, 20, true), (20, 0, false), (20, 0, true)];
+    assert_eq!(spots, want, "every hole's thread in the plate and in the post");
+}
+
+/// `tapped-pattern-over-a-post-0.69.0.sc` is the design of the test above, saved by SolidCraft 0.69.0
+/// (`solidcraft-cli run --allow-errors --save`): it left one copy of `Taps` unthreaded, with the warning
+/// "1 hole copies are not threaded: their walls cannot take the thread". Opened now, the pattern is
+/// made again: every hole is threaded in the plate and in the post, and the warning is gone.
+#[test]
+fn a_tapped_pattern_saved_by_0_69_0_with_an_unthreaded_copy_opens_threaded() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tapped-pattern-over-a-post-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    if said.contains("came out differently") {
+        // Opening kept the saved shape and offers the new one: this takes it.
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let id = s.doc.find_feature("Taps").unwrap().id;
+    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
+    assert!(!warning.as_ref().is_some_and(|w| w.contains("not threaded")), "{warning:?} ({said})");
+    assert_eq!(s.world_state().unwrap().threads.len(), 8, "every hole's thread in the plate and in the post ({said})");
+}
+
 /// #34136: mirroring a through tapped hole whose thread is longer than the plate does not leave
 /// a lasting warning on the mirror. The thread runs the whole wall, which is the right result.
 #[test]
@@ -15279,6 +15339,36 @@ fn a_pattern_of_a_component_pattern_refuses_skips_for_what_they_are() {
     assert_eq!(placed["occurrences"].as_array().map(Vec::len), Some(6), "two pins turned three times: {placed}");
 }
 
+/// Editing a pattern of components, or of a component pattern, refuses copies to leave out as
+/// making one does. It answered ok, kept the numbers and still placed every copy.
+#[test]
+fn an_edit_refuses_skips_in_a_pattern_of_components() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [10, 0, 5], "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10, "name": "Row"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Row"], "axis": "Z", "count": 3, "name": "Ring"}));
+    for (feature, pattern) in [("Row", json!({"skip": [3]})), ("Row", json!({"count1": 5, "skip": [2]})), ("Ring", json!({"skip": [2]}))] {
+        let error =
+            reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": feature, "set": {"pattern": pattern.clone()}}));
+        assert!(error.contains("skipping instances is available for features and bodies"), "{feature} {pattern}: {error}");
+    }
+    // Other edits go through, an empty list too.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": [], "count1": 3}}}));
+    assert_eq!(s.doc.occurrences.len(), 9, "three pins turned twice");
+
+    // A design saved with such numbers: they do nothing, and what else it holds can be edited.
+    let row = s.doc.features.iter().position(|f| f.name == "Row").unwrap();
+    let mut kind = serde_json::to_value(&s.doc.features[row].kind).unwrap();
+    kind["pattern"]["skip"] = json!([3]);
+    s.doc_mut().features[row].kind = serde_json::from_value(kind).unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"spacing1": 12}}}));
+    let pattern = json!({"skip": [2]});
+    reject_pattern_without_changing_design(&mut s, "timeline.edit", &json!({"feature": "Row", "set": {"pattern": pattern}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"skip": []}}}));
+}
+
 #[test]
 fn chained_component_pattern_validates_inputs_and_cross_component_frames() {
     let mut s = Session::default();
@@ -15876,7 +15966,16 @@ mod combine_placement_reads {
                 "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
             );
             let id = s.doc_mut().new_object_id()?;
-            s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
+            s.doc_mut().notes.push(solidcraft_doc::notes::Note {
+                id,
+                anchor: *anchor,
+                text,
+                hidden: false,
+                component: 0,
+                plane: None,
+                color: None,
+                requirement: false,
+            });
         }
         Ok((target, tools, done))
     }
@@ -18966,6 +19065,215 @@ fn copies_of_a_split_face_follow_its_tool_face_when_the_tool_moves() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A pattern or mirror of an Emboss repeats it, raised or sunk as it is, instead of failing with
+/// "Emboss1 cannot be patterned or mirrored yet" (#23815). A right triangle with corners (3, 13),
+/// (9, 13) and (3, 17), of area 6 × 4 / 2 = 12 mm², is drawn on the top (z = 20) of a
+/// 30 × 30 × 20 block (18000 mm³) and raised or sunk 1 mm: 12 mm³. Three copies 10 apart leave
+/// 18000 ± 3 × 12, a mirror across x = 15 leaves 18000 ± 2 × 12. Both ways an Emboss is made are
+/// copied: with no face picked (prisms from its sketch's plane), and on a picked face (projected
+/// onto it). The face is picked under the triangle, at (5, 14), and far from it, at (27, 27): the
+/// pick tells the face, and a copy lies where its profiles do. Moved as the pattern's copies are,
+/// the far pick lies off the block, at x = 37 and x = 47, where the copied triangles are on it.
+///
+/// Copy k of the pattern is the triangle moved 10k along x: (4 + 10k, 14) lies in it, under its
+/// slope at y = 13 + 5 × 4 / 6 = 16.33, and (8.5 + 10k, 16) beside it, over its slope at 13.33.
+/// The mirrored copy is the mirror image, not the triangle moved: its right angle is at (27, 13)
+/// and its slope runs from (21, 13) up to (27, 17). So (26.5, 16) lies in it, under the slope at
+/// 13 + 5.5 × 4 / 6 = 16.67, and (21.5, 16) beside it, over the slope at 13.33; in the triangle
+/// only moved, to (21, 13), (27, 13), (21, 17), it would be the other way about.
+#[test]
+fn pattern_and_mirror_of_an_emboss_repeat_it() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let pattern = json!({"features": ["Emboss1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10});
+    let mirror = json!({"features": ["Emboss1"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}});
+    let block = 18000.0;
+    let copies = [
+        ("solid.pattern.rectangular", &pattern, 3.0, vec![([14.0, 14.0], [18.5, 16.0]), ([24.0, 14.0], [28.5, 16.0])]),
+        ("solid.mirror", &mirror, 2.0, vec![([26.5, 16.0], [21.5, 16.0])]),
+    ];
+    for pick in [None, Some([5, 14, 20]), Some([27, 27, 20])] {
+        let picked = pick.is_some();
+        for mode in ["emboss", "deboss"] {
+            let raised = mode == "emboss";
+            let sign = if raised { 1.0 } else { -1.0 };
+            for (copy, params, count, spots) in &copies {
+                let what = format!("{mode}, {}, {copy}", pick.map_or("no face picked".to_string(), |p| format!("on a face picked at {p:?}")));
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 20}));
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Mark"}));
+                run(&mut s, "sketch.line", json!({"points": [[3, 13], [9, 13], [3, 17]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut emboss = json!({"sketch": "Mark", "depth": 1, "mode": mode, "name": "Emboss1"});
+                if let Some(pick) = pick {
+                    emboss["face"] = json!(pick);
+                }
+                run(&mut s, "solid.emboss", emboss);
+                let on_face = matches!(&s.doc.find_feature("Emboss1").unwrap().kind, solidcraft_doc::FeatureKind::Emboss { face: Some(_), .. });
+                assert_eq!(on_face, picked, "{what}: which way the Emboss was made");
+                assert!(rel(volume(&mut s), block + sign * 12.0) < 1e-9, "{what}: the Emboss alone leaves {}", volume(&mut s));
+                let r = run(&mut s, copy, (*params).clone());
+                assert!(r["error"].is_null() && r["warning"].is_null(), "{what}: {r}");
+                let want = block + sign * count * 12.0;
+                assert!(rel(volume(&mut s), want) < 1e-9, "{what}: {} vs {want}", volume(&mut s));
+                // Half way up each copy, or half way down it: the copy's material, or its recess.
+                let state = s.model.state();
+                assert_eq!(state.bodies.len(), 1, "{what}: the copies change the block");
+                let body = &state.bodies[0].body;
+                let at = |p: &[f64; 2]| body.classify_point(Vec3::new(p[0], p[1], 20.0 + sign * 0.5)).unwrap();
+                for (within, beside) in spots {
+                    assert_eq!(at(within), if raised { Inside } else { Outside }, "{what}: in the copy at {within:?}");
+                    assert_eq!(at(beside), if raised { Outside } else { Inside }, "{what}: beside the copy at {beside:?}");
+                }
+                // Saved and opened again, the copies are built as they were.
+                let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+                loaded.refresh();
+                assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{what}: {:?}", loaded.model.results);
+                assert!(rel(volume(&mut loaded), want) < 1e-9, "{what}: opened again, {} vs {want}", volume(&mut loaded));
+            }
+        }
+    }
+}
+
+/// A pattern or mirror of an Emboss wrapped round a cylinder wall wraps each copy round the wall
+/// where it lands (#23815). The wall is a cylinder of radius 10 and height 20 about z; the sketch
+/// lies on the plane y = 10, tangent to it, and holds a 4 × 5 rectangle. Wrapped, the rectangle
+/// spans 4 / 10 rad of the wall and 5 mm of its height, so raised 1 mm it adds
+/// (11² − 10²) / 2 × 0.4 × 5 = 21 mm³, and sunk 1 mm it takes (10² − 9²) / 2 × 0.4 × 5 = 19 mm³.
+/// Four copies a quarter turn apart about the axis change the cylinder by four times that, and a
+/// mirror across y = 0, which puts the copy on the far side of the wall, by twice that.
+///
+/// The mirror is the case that needs the copy's sketch plane seen from its other side: mirrored
+/// as it is, the plane's normal would point at the axis, and the wrap takes the side of the wall
+/// from it. The volumes are measured on meshes within 1e-4 of the surfaces, as the cylinder
+/// Emboss's own tests measure them: the tolerance is theirs.
+///
+/// The wall is picked where the rectangle is wrapped, at y = 10, and on its far side, at y = -10:
+/// the pick tells the wall, and each copy is wrapped where its own profiles lie. Turned as the
+/// copies are, the far pick comes to lie under the Emboss itself, a half turn on.
+#[test]
+fn pattern_and_mirror_of_an_emboss_on_a_cylinder_wrap_each_copy() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let measured =
+        |s: &Session| s.model.state().body("Sleeve").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().measure().volume;
+    let pattern = json!({"features": ["Badge Wrap"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4});
+    let mirror = json!({"features": ["Badge Wrap"], "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}});
+    // Where each copy's middle is, as a direction from the axis.
+    let quarter_turns = vec![[-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+    let copies = [("solid.pattern.circular", &pattern, 4.0, quarter_turns), ("solid.mirror", &mirror, 2.0, vec![[0.0, -1.0]])];
+    for (mode, each, pick) in [("emboss", 21.0, 10), ("deboss", -19.0, 10), ("emboss", 21.0, -10)] {
+        for (copy, params, count, middles) in &copies {
+            let what = format!("{mode}, picked at y = {pick}, {copy}");
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "body_name": "Sleeve"}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Badge"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, 5], "p1": [2, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = measured(&s);
+            run(
+                &mut s,
+                "solid.emboss",
+                json!({"sketch": "Badge", "face": [0, pick, 7.5], "depth": 1, "mode": mode, "targets": ["Sleeve"], "name": "Badge Wrap"}),
+            );
+            assert!((measured(&s) - before - each).abs() < 0.02, "{what}: the Emboss alone changes the cylinder by {}", measured(&s) - before);
+            let r = run(&mut s, copy, (*params).clone());
+            assert!(r["error"].is_null() && r["warning"].is_null(), "{what}: {r}");
+            let changed = measured(&s) - before;
+            assert!((changed - count * each).abs() < 0.02 * count, "{what}: {changed} vs {}", count * each);
+            // Half the depth outside the wall, or inside it, at each copy's middle (z = 7.5).
+            let state = s.model.state();
+            let body = &state.body("Sleeve").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{what}: one piece");
+            let radius = if mode == "emboss" { 10.5 } else { 9.5 };
+            for [x, y] in middles {
+                let p = Vec3::new(x * radius, y * radius, 7.5);
+                assert_eq!(body.classify_point(p).unwrap(), if mode == "emboss" { Inside } else { Outside }, "{what}: at the copy {p:?}");
+                // Above the rectangle, at z = 12.5, the wall is as it was.
+                let above = Vec3::new(x * radius, y * radius, 12.5);
+                assert_eq!(body.classify_point(above).unwrap(), if mode == "emboss" { Outside } else { Inside }, "{what}: above the copy {above:?}");
+            }
+        }
+    }
+}
+
+/// A copy of an Emboss that runs off the body says so (#23815). The triangle of
+/// [`pattern_and_mirror_of_an_emboss_repeat_it`] reaches x = 9 on a block 30 wide, so of four
+/// copies 10 apart the last lies at x = 33 to 39, clear of the block. An Emboss on a picked face
+/// is built again on the face under each copy, and that copy has none: the pattern is refused
+/// naming copy 4 (the Emboss itself is copy 1) and the 5 mm from its point at x = 35 to the
+/// block's side at x = 30, and the design stays as it was. An Emboss sunk with no face picked is
+/// cut as its prisms are: three cut 12 mm³ each and the fourth, which cuts nothing, is counted.
+#[test]
+fn a_copy_of_an_emboss_off_the_body_is_named() {
+    let pattern = json!({"features": ["Emboss1"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 10});
+    let made = |picked: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 20}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Mark"}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 13], [9, 13], [3, 17]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut emboss = json!({"sketch": "Mark", "depth": 1, "mode": "deboss", "name": "Emboss1"});
+        if picked {
+            emboss["face"] = json!([5, 14, 20]);
+        }
+        run(&mut s, "solid.emboss", emboss);
+        s
+    };
+    let mut s = made(true);
+    let saved = s.doc.to_json();
+    let e = s.execute("solid.pattern.rectangular", &pattern).unwrap_err().to_string();
+    assert!(e.contains("copy 4 of Emboss1: it lands off `Body1`: the nearest face is 5 mm from where it would lie"), "{e}");
+    assert_eq!(s.doc.to_json(), saved, "the refused pattern leaves the design as it was");
+    assert!(rel(volume(&mut s), 18000.0 - 12.0) < 1e-9, "{}", volume(&mut s));
+
+    let mut s = made(false);
+    let r = run(&mut s, "solid.pattern.rectangular", pattern);
+    assert_eq!(r["warning"], "1 of 3 cut copies remove no material");
+    assert!(rel(volume(&mut s), 18000.0 - 3.0 * 12.0) < 1e-9, "{}", volume(&mut s));
+}
+
+/// A pattern of an Emboss on a picked face follows its body into another part (#23815). The block
+/// of [`pattern_and_mirror_of_an_emboss_repeat_it`] is moved, after the Emboss, into a part placed
+/// 40 mm up and a quarter turn about x. The block stays where it is, and from then on its shape
+/// is kept in that part's frame, the Emboss on it with it: there the face the Emboss picked lies
+/// 40 mm from where it was. The copies are built in that frame from the Emboss as the transfer
+/// carried it. So three copies leave 18000 ± 3 × 12, and lie where they do on a block left where
+/// it was made.
+#[test]
+fn a_pattern_of_an_emboss_follows_its_body_into_another_part() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for mode in ["emboss", "deboss"] {
+        let raised = mode == "emboss";
+        let sign = if raised { 1.0 } else { -1.0 };
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 20}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Mark"}));
+        run(&mut s, "sketch.line", json!({"points": [[3, 13], [9, 13], [3, 17]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Mark", "depth": 1, "mode": mode, "name": "Emboss1", "face": [5, 14, 20]}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let placed = json!({"occurrence": part["occurrence"], "translate": [0, 0, 40], "axis": [1, 0, 0], "angle": 90, "capture": true});
+        run(&mut s, "occurrence.move", placed);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.move_bodies", json!({"component": part["component"], "bodies": ["Body1"]}));
+        assert!(rel(volume(&mut s), 18000.0 + sign * 12.0) < 1e-9, "{mode}: moved into the part, {}", volume(&mut s));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Emboss1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{mode}: {r}");
+        let want = 18000.0 + sign * 3.0 * 12.0;
+        assert!(rel(volume(&mut s), want) < 1e-9, "{mode}: {} vs {want}", volume(&mut s));
+        // Half way up each copy, or half way down it, where the block is shown.
+        let shown = s.world_state().unwrap();
+        let body = &shown.body("Body1").unwrap().body;
+        let at = |p: [f64; 2]| body.classify_point(Vec3::new(p[0], p[1], 20.0 + sign * 0.5)).unwrap();
+        for (within, beside) in [([14.0, 14.0], [18.5, 16.0]), ([24.0, 14.0], [28.5, 16.0])] {
+            assert_eq!(at(within), if raised { Inside } else { Outside }, "{mode}: in the copy at {within:?}");
+            assert_eq!(at(beside), if raised { Outside } else { Inside }, "{mode}: beside the copy at {beside:?}");
         }
     }
 }

@@ -88,7 +88,14 @@ pub fn handle(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response
     if rect.is_positive() {
         with_reaches(ui.ctx(), |r| r.note(Known { id, usual: Reach::Area(rect), grows: false }, false));
     }
-    primary_only(ui.interact(rect, id, sense))
+    primary_only(over_views(ui, rect, id, sense))
+}
+
+/// [`ui.interact`](Ui::interact) for what a view shows on its model under an id that is the same in
+/// every view. Side by side, the views are drawn into one layer, the focused one last: there `id`
+/// moves up over that view's picture, not left where another view put it, under the picture.
+pub fn over_views(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response {
+    ui.interact_opt(rect, id, sense, egui::InteractOptions { move_to_top: true })
 }
 
 /// Where a press takes a handle of the usual size.
@@ -179,6 +186,14 @@ fn with_reaches<R>(ctx: &Context, f: impl FnOnce(&mut Reaches) -> R) -> R {
         }
         f(r)
     })
+}
+
+/// Whether the press under way is on a handle made with [`handle`], moved yet or not. An arrow seen
+/// end on, no longer on screen than its tip, can't be pulled and doesn't count.
+pub(crate) fn handle_pressed(ctx: &Context) -> bool {
+    let Some(pressed) = ctx.dragged_id() else { return false };
+    let end_on = |known: &Known| matches!(known.usual, Reach::Arrow { from, to, tip, .. } if from.distance(to) <= tip);
+    with_reaches(ctx, |r| r.last.iter().chain(&r.now).any(|known| known.id == pressed && !end_on(known)))
 }
 
 /// How much larger than `usual` the handle `id` is to be taken now, when its handles are drawn at

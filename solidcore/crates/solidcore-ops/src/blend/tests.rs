@@ -69,7 +69,6 @@ fn round_once(body: &Body, rim: &[usize]) -> Result<Blended> {
         Corners::Filled,
         BlendOptions::default(),
         InTurn::No,
-        SplitEnds::No,
     )
 }
 
@@ -147,6 +146,65 @@ fn a_crease_across_a_tangent_edge_is_a_rail_leaving_its_face() {
         room_reason(NoRoomReason::CreaseAcrossTangentEdge),
         Some(RoomReason::RailLeavesFace)
     );
+}
+
+/// #36093 review: whether a refusal is a failure that was only given a size is its own reason's to
+/// say. It was a mark the session left beside the refusal, which stayed when a later try refused
+/// for want of room: that refusal then went on to a build meant for blends that failed. And a
+/// round's end that could not be met with a sphere is still what a turn of the sphere's seam
+/// answers once it names a size, which hid it from that turn.
+#[test]
+fn a_failure_given_a_size_is_known_by_the_refusal_s_own_reason() {
+    use RoomReason as R;
+    let refused = |why| Error::TooLarge {
+        size: 4.0,
+        kind: FitKind::Radius,
+        at: None,
+        face: None,
+        why,
+        builds: false,
+        below: None,
+    };
+    let failures = [
+        R::PastFacesNotBuilt,
+        R::PastFacesCornerNotBuilt,
+        R::PastFacesEndNotBuilt,
+    ];
+    for why in failures {
+        assert!(refused(Some(why)).is_a_failure_given_a_size(), "{why:?}");
+        assert!(why.sized_on_its_faces(), "{why:?}");
+        assert_eq!(
+            refused(Some(why)).remedy(),
+            Some(crate::error::Remedy::Resize { fit: None }),
+            "no bound: {why:?}"
+        );
+        assert_eq!(
+            side_face_across_seam(&refused(Some(why))),
+            why == R::PastFacesEndNotBuilt,
+            "{why:?}"
+        );
+    }
+    for why in [
+        None,
+        Some(R::RailLeavesFace),
+        Some(R::RailLeavesFaceAtEnd),
+        Some(R::FaceConsumed),
+        Some(R::CornerNotBuilt),
+        Some(R::PastFaces),
+    ] {
+        assert!(!refused(why).is_a_failure_given_a_size(), "{why:?}");
+        // a want of room given a size is one still, for whoever builds such a blend another way
+        assert_eq!(
+            refused(why).is_no_room_given_a_size(),
+            matches!(why, Some(R::PastFaces | R::RailLeavesFaceAtEnd)),
+            "{why:?}"
+        );
+        assert_eq!(
+            why.is_some_and(R::sized_on_its_faces),
+            why == Some(R::PastFaces)
+        );
+        assert!(!side_face_across_seam(&refused(why)), "{why:?}");
+    }
 }
 
 /// #13832: each cause the kernel gives for a corner no setback builds is the operation's own of
@@ -390,8 +448,10 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
         .unwrap()
         .is_valid());
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
 
     let mut made = boxed(&mut k);
@@ -432,6 +492,47 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     );
 }
 
+/// tangency-labs/solidcraft#40400: a closed result the validity check refuses says where: here
+/// one face of a box has a domain its edges' trims lie outside of, and the point given is the
+/// middle of one of the box's edges, each of which runs from a corner to the next (0 or 10 in two
+/// coordinates, 5 in the third). The words name the point and do not call the box open.
+#[test]
+fn a_closed_result_the_check_refuses_says_where() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = boxed(&mut k);
+    create_missing_uv_trim_curves(&k, &mut made).unwrap();
+    let f = made.face_list()[0];
+    made.face_mut(f).unwrap().uv_domain = Extent2d::from_bounds(100.0, 100.0, 110.0, 110.0);
+    assert!(is_manifold_solid(&made).unwrap(), "the box is closed");
+    let e = done(&mut k, &mut made, expect, Contract::Closed)
+        .unwrap()
+        .unwrap_err();
+    assert!(e.not_solid_test().is_some(), "{e:?}");
+    let at = e.not_solid_at().unwrap();
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-9;
+    assert_eq!(at.iter().filter(|&&x| near(x, 5.0)).count(), 1, "{at:?}");
+    assert_eq!(
+        at.iter()
+            .filter(|&&x| near(x, 0.0) || near(x, 10.0))
+            .count(),
+        2,
+        "{at:?}"
+    );
+    let words = e.to_string();
+    let [x, y, z] = at;
+    assert!(
+        words.contains(&format!("through ({x:.3}, {y:.3}, {z:.3})")),
+        "{words}"
+    );
+    assert!(!words.contains("not a closed solid"), "{words}");
+}
+
 /// solidcore#3370: a Roll-over's result under `Contract::Closed` is held to its input's
 /// validity even where the input is not proved a solid facing out. A box with its material
 /// outside passes the validity check at level 2 and is a closed manifold, but its volume is
@@ -462,8 +563,11 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let v = made.vertex_list()[0];
     made.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
     assert_eq!(
-        finish(&mut k, made, proved).unwrap().err(),
-        Some(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        finish(&mut k, made, proved)
+            .unwrap()
+            .err()
+            .and_then(|e| e.not_solid_test()),
+        Some(SolidTest::PointersInvalid)
     );
 
     let made = boxed(&mut k);
@@ -500,8 +604,10 @@ fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
     assert_eq!(expect, own);
     let mut made = moved(&mut k);
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
     // once: the same body again is checked
     blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
@@ -746,7 +852,6 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             edges: &edges,
             each: &[100.0; 2],
             edge_turns: &[],
-            split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
@@ -806,7 +911,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &low_picks,
         each: &[4.767; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let opts = BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
@@ -856,7 +960,6 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         edges: &tall_picks,
         each: &[3.0; 2],
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let tall_cc = tall.copy().unwrap();
     let tall_cx = tall.copy().unwrap();
@@ -960,6 +1063,101 @@ fn an_elliptic_rims_chamfer_is_read_back_without_a_second_proof() {
         });
         assert_eq!(proofs, 0);
     });
+}
+
+/// A round's record whose net is a rounding off the one proved when it was built (a body's
+/// arrays divide its points by their weights, and the reader multiplies them back) is read
+/// without proving the round's spans again: their certificates are about its definition, and the
+/// net's own distance is taken again (tangency-labs/solidcraft#11848, a round proved three times
+/// over). A reader that shares no certificates proves every span, and a net that is not the
+/// definition's is refused by both.
+#[test]
+fn a_rounds_net_a_rounding_off_is_read_on_the_spans_proved_before() {
+    use solidcore::kernel::{UpstreamFixes, WorkCounters};
+    use solidcore_record::brep::{Brep as Record, Surface};
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    let fixes = || crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
+    fixes();
+    let at = |x, y| Vec2::new(x, y);
+    let line = |a, b| Seg2::Line { a, b };
+    let wave = Seg2::Cubic {
+        p0: at(30.0, 12.0),
+        p1: at(20.0, 22.0),
+        p2: at(10.0, 6.0),
+        p3: at(0.0, 14.0),
+    };
+    let outline = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                line(at(0.0, 0.0), at(30.0, 0.0)),
+                line(at(30.0, 0.0), at(30.0, 12.0)),
+                wave,
+                line(at(0.0, 14.0), at(0.0, 0.0)),
+            ],
+        },
+        holes: vec![],
+    };
+    let part = crate::prism::extrude_planar_regions(&Plane::XY, &[outline], 0.0, 8.0).unwrap();
+    // the cubic's middle, on the top
+    let edge = crate::ball_corner_tests::edge_at(&part, [15.0, 13.75, 8.0]);
+    let record = crate::session::certifying(true, || {
+        blend(&part, Blend::Round, &[edge], &[1.5], &[], Corners::Filled).unwrap();
+        part.to_record().unwrap().0
+    });
+    // the round's net with `by` done to the first coordinate of one of its points in seven
+    let with = |by: fn(f64) -> f64| {
+        let mut out: Record = record.clone();
+        let mut moved = 0;
+        for f in &mut out.faces {
+            if !matches!(f.surface, Surface::Blend { .. }) {
+                continue;
+            }
+            let Some(Surface::RationalSpline { homogeneous, .. }) = f.nurbs.as_deref_mut() else {
+                panic!("a circular round's net has weights");
+            };
+            for p in homogeneous.iter_mut().flatten().step_by(7) {
+                p[0] = by(p[0]);
+                moved += 1;
+            }
+        }
+        assert!(moved > 3, "{moved}");
+        out
+    };
+    // whether `r` is read, and how many of the round's spans that proves
+    let read_at = |r: &Record, certify: bool| {
+        crate::session::certifying(certify, || {
+            crate::session::counted(WorkCounters::blend_spans_recertified, || {
+                Body::from_record(r, true).is_ok()
+            })
+        })
+    };
+    let read = |r: &Record| read_at(r, true);
+    let nudged = with(|x| f64::from_bits(x.to_bits() ^ 1));
+    let far = with(|x| x + 1e-3);
+    let elsewhere_at = |r: &Record, certify: bool| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                fixes();
+                read_at(r, certify)
+            })
+            .join()
+            .unwrap()
+        })
+    };
+    let elsewhere = |r: &Record| elsewhere_at(r, true);
+    let (taken, whole) = elsewhere(&nudged);
+    assert!(taken && whole > 1, "{whole} spans");
+    // (the few spans proved on pieces of the longer one they are halves of are proved again)
+    let (taken, again) = read(&nudged);
+    assert!(taken && 4 * again < whole, "{again} of {whole} spans");
+    assert!(!read(&far).0);
+    assert!(!elsewhere(&far).0);
+    // with "Certify geometry" off the stated bound is taken as it is: nothing is proved, and so
+    // nothing refused, whether spans of the round are known or not
+    for r in [&nudged, &far] {
+        assert_eq!(read_at(r, false), (true, 0));
+        assert_eq!(elsewhere_at(r, false), (true, 0));
+    }
 }
 
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
@@ -1161,7 +1359,6 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -1210,7 +1407,6 @@ fn crossing_in_turns_refuses_to_overwrite_a_concurrent_edit() {
         edges: &picks,
         each: &each,
         edge_turns: &[],
-        split: SplitEnds::No,
     };
     let alone = body.copy().unwrap();
     assert!(
@@ -1327,8 +1523,12 @@ fn a_selected_run_out_keeps_its_build_failure() {
         Err(Error::NotSolid)
     ));
     assert!(matches!(
-        run_out_if_planned(Ok(Some(())), |()| Ok(Some(vec![3]))),
-        Ok(Some(made)) if made == [3]
+        run_out_if_planned(Ok(Some(())), |()| Ok(Some(Blended {
+            dropped: vec![false],
+            holes: Vec::new(),
+            made: vec![3],
+        }))),
+        Ok(Some(blend)) if blend.made == [3]
     ));
 }
 

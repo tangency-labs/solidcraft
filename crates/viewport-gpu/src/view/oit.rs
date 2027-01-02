@@ -77,6 +77,7 @@ impl Pipelines {
         format: wgpu::TextureFormat,
         depth: Option<wgpu::TextureFormat>,
         samples: u32,
+        slope_bias: &super::slope_bias::Pipelines,
     ) -> Option<Pipelines> {
         let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
         let reversed = super::reversed_depth(depth);
@@ -112,8 +113,9 @@ impl Pipelines {
             bias: depth_bias(reversed, with_slope_gain(SEE_THROUGH_BIAS, slope_gain(device.adapter_info().backend))),
         }));
         let push = face_push(push);
+        let create_pipeline = |desc: &wgpu::RenderPipelineDescriptor<'_>| slope_bias.create(device, desc);
         let pipeline = |label: &str, source: TriSource| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {

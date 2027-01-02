@@ -642,6 +642,20 @@ pub enum FileAction {
     Quit,
 }
 
+/// Whether Undo and Redo have something to take back and to bring back: the Form's own steps
+/// while a Form is edited, as that is where `edit.undo` and `edit.redo` go, else the design's.
+pub(crate) fn undo_redo_available(app: &SolveApp) -> (bool, bool) {
+    let (undo, redo) = match &app.session.forms_prototype {
+        Some(form) => {
+            let (undo, redo) = form.history_available();
+            (undo || crate::forms_prototype::can_undo_insert_point(app), redo)
+        }
+        None => (!app.session.undo.is_empty(), !app.session.redo.is_empty()),
+    };
+    // A command that waits for a weld's bead is taken back first, and brought back first.
+    (undo || crate::weld_wait::can_take_back(app), redo || crate::weld_wait::can_redo(app))
+}
+
 impl FileAction {
     /// Whether this action is available in the current document, picker and report state.
     pub fn enabled(&self, app: &SolveApp) -> bool {
@@ -664,8 +678,8 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
-            Self::Redo => !app.session.redo.is_empty(),
+            Self::Undo => undo_redo_available(app).0,
+            Self::Redo => undo_redo_available(app).1,
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
@@ -673,6 +687,13 @@ impl FileAction {
             Self::Command("document.metadata") => app.session.forms_prototype.is_none(),
             _ => true,
         };
+        // An open dialog's picks and handle drags go back with Undo before the design does.
+        let available = available
+            || match self {
+                Self::Undo => crate::dialog_drag_undo::offers(app, true),
+                Self::Redo => crate::dialog_drag_undo::offers(app, false),
+                _ => false,
+            };
         !app.file_picker_busy() && !app.file_load_holds() && !behind_report && (!needs_design || design_shown(app)) && available
     }
 
@@ -697,13 +718,18 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            // An open dialog's last pick or drag, or a spline's last point while it is placed, goes
+            // back first, as with Ctrl+Z.
             Self::Undo => {
-                if !crate::tools::undo_spline_point(app) {
+                if !crate::dialog_drag_undo::button(app, true) && !crate::tools::undo_spline_point(app) {
                     app.undo_or_redo("edit.undo");
                 }
             }
-            Self::Redo => app.undo_or_redo("edit.redo"),
+            Self::Redo => {
+                if !crate::dialog_drag_undo::button(app, false) {
+                    app.undo_or_redo("edit.redo");
+                }
+            }
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
             Self::VerifySignature => {
@@ -1039,7 +1065,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         }
         "export_step_options" => {
             let pmi = step_pmi_default(app);
-            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, unit: 0, sketch_curves: false });
         }
         "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
@@ -1070,9 +1096,47 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+    sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
+}
+
+/// Whether `key` begins a two-key shortcut that works here: over the model (`shown`), or on a
+/// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
+/// sheet by itself does so at once.
+fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
+}
+
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+    if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
+        return false;
+    }
+    if let Some(tool) = sheet_tool(app, sheet, both) {
+        app.start(tool);
+        return true;
+    }
+    match crate::keymap::command_for(app, both) {
+        Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
+        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
+        None if !shown => return false,
+        _ => crate::keymap::press(app, both, false),
+    }
+    true
+}
+
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -1116,6 +1180,9 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE, Value::Null) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1147,6 +1214,9 @@ pub fn save(app: &mut SolveApp) {
 
 /// Save every open tab that is dirty and already has a writable file path.
 pub fn save_all(app: &mut SolveApp) {
+    if crate::weld_wait::save_all_behind(app) {
+        return;
+    }
     crate::save_job::start_all(app);
 }
 
@@ -1212,6 +1282,9 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE_AS, json!([name, extension])) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1357,6 +1430,8 @@ pub(crate) struct StepOptions {
     pmi: bool,
     /// An index into [`STEP_EDITIONS`].
     edition: usize,
+    /// An index into `LengthUnit::ALL`.
+    unit: usize,
     /// File › Export › Visible bodies only (#26619).
     visible_only: bool,
     instance_suffix: bool,
@@ -1365,9 +1440,9 @@ pub(crate) struct StepOptions {
 
 impl StepOptions {
     /// The dialog's choices with the preferences every STEP export follows.
-    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) -> Self {
         let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
-        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+        Self { named_selections, pmi, edition, unit, visible_only, instance_suffix, sketch_curves }
     }
 
     /// `file.export_step`'s parameters for the design of `session`, without the path.
@@ -1375,6 +1450,9 @@ impl StepOptions {
         let mut params = json!({"instance_suffix": self.instance_suffix});
         if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
             params["ap242_edition"] = json!(edition);
+        }
+        if let Some(unit) = solidcraft_kernel::LengthUnit::ALL.get(self.unit).filter(|_| self.unit > 0) {
+            params["units"] = json!(unit.symbol());
         }
         if self.sketch_curves {
             params["sketch_curves"] = json!(true);
@@ -1411,17 +1489,18 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
 }
 
 /// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
-/// usual writer and assembly structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
-    if !named_selections && !pmi && edition == 0 && !sketch_curves {
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]), another length `unit` (an index into
+/// `LengthUnit::ALL`, millimetres first) and the curves of sketches. Leave the user's usual writer
+/// and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && unit == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
-            crate::file_load::export_command(app, &path, "file.export_step", params, true);
+            let params = StepOptions::of(app, named_selections, pmi, edition, unit, sketch_curves).params(&app.session);
+            crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
 }
@@ -1503,8 +1582,10 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
-    let warnings = listed("warnings");
+    // (a list of a component's welds says which are in no component there)
+    let warnings = [listed("warnings"), listed("param_warnings")].concat();
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let warnings: Vec<String> = warnings.iter().map(|told| crate::dialogs_weld::in_words_of(told, language)).collect();
     for warning in &warnings {
         let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
@@ -1618,7 +1699,12 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
+    (enabled
+        && command.id != COMPONENT_COLORS
+        && command.id != SURFACE_TYPES
+        && command.id != state::WELD_CHECK
+        && persistent_pressed(app, command.id))
+    .then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -1997,20 +2083,35 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
 /// open, the one whose tap opened them included. `None` once a mouse has left the window.
 fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
     let id = egui::Id::unique("sc_ribbon_last_touch");
-    let (pointer, touch) = ctx.input(|i| {
-        let touch = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::Touch { pos, .. } => Some(*pos),
-            _ => None,
-        });
-        (i.pointer.latest_pos(), touch)
+    let mut last_touch = ctx.data(|d| d.get_temp::<egui::Pos2>(id));
+    let pointer = ctx.input(|i| {
+        let pointer = i.pointer.latest_pos();
+        let mut finger_down = i.any_touches();
+        if pointer.is_some() && !finger_down {
+            // A mouse has taken over from the finger.
+            last_touch = None;
+        }
+        // In order, as a mouse can come and leave the window within one frame. A finger moves the
+        // pointer too, but only while it is down, or to the place where it was lifted.
+        for event in &i.events {
+            match event {
+                egui::Event::Touch { phase, pos, .. } => {
+                    finger_down = matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move);
+                    last_touch = Some(*pos);
+                }
+                egui::Event::PointerMoved(to) if !finger_down && last_touch != Some(*to) => last_touch = None,
+                _ => {}
+            }
+        }
+        pointer
     });
-    if let Some(at) = touch {
-        ctx.data_mut(|d| d.insert_temp(id, at));
-    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
-        // A mouse has taken over from the finger.
-        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
-    }
-    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
+    ctx.data_mut(|d| match last_touch {
+        Some(at) => {
+            d.insert_temp(id, at);
+        }
+        None => d.remove::<egui::Pos2>(id),
+    });
+    pointer.or(last_touch)
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -3681,12 +3782,26 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 
 /// Global keyboard shortcuts (when no text field has focus).
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
+    if crate::save_typed::step(app, ctx) {
+        return;
+    }
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
     // closed the dialog.
     let waiting = crate::sketch_text::waiting(app);
+    crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
+    // An Escape that closed something else ends the wait for a second key too.
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
+        crate::keymap::take_first(app);
+    }
     if let Some(tool) = held
         && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
@@ -3712,7 +3827,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         || (matches!(chord.as_str(), "Shift+V" | "Alt+V" | "Alt+Shift+V")
                             && crate::keymap::effective(app, "ui.toggle_visibility").as_deref() == Some("V")
                             && crate::keymap::commands_for(app, &chord).is_empty());
-                let tag = if key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
+                let tag = if !app.embedded && key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
                     Some("F2")
                 } else if visibility {
                     Some("V")
@@ -3808,7 +3923,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
-    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+    if crate::weld_import::cancel_on_escape(app, ctx) || crate::revision_dialog::cancel_on_escape(app, ctx) {
         return;
     }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
@@ -3823,7 +3938,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_weld::presets::name_prompt_open(app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_fabrication_rules::is_open(ctx, app.dialog.as_ref())
         || crate::thread_sizes::name_prompt_open(app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
     // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
@@ -3862,12 +3979,17 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
         return;
     }
+    // Dialog Apply's and Dialog OK's own keys too: a click in the view leaves the keyboard there (#24180).
+    if !popup_owner && !inline_editor && !chat_owner && crate::dialogs::confirm_by_key(app, ctx) {
+        return;
+    }
     // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
     // box shows a live preview value with no local text edits yet. Undo and Redo must reach the
     // design even while one of those fields has the keyboard (#24744, #26206).
     if !popup_owner
         && !inline_editor
         && !chat_owner
+        && !app.embedded
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open
@@ -3944,6 +4066,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 app.last_escape = None;
             }
         }
+        // No box has a use of its own for Save's keys (#42084). A menu or a popup over the design
+        // is answered first, as for the other shortcuts.
+        if !popup_owner {
+            crate::save_typed::key(app, ctx);
+        }
         return;
     }
     // A theme pasted on the Interface page is a theme, not copied components (#8226).
@@ -3956,7 +4083,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    let clipboard_resets = if shown {
+    let clipboard_resets = if shown && !app.embedded {
         crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
@@ -3975,10 +4102,44 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
         use egui::Key;
+        // The view-only embed: Escape as everywhere, any other key only for looking.
+        if app.embedded && k != Key::Escape {
+            app.last_escape = None;
+            // The Browser, drawn later in the frame, has the keyboard and takes this key.
+            if shown && !crate::browser::takes_key(app, ctx, k) && viewer_key(app, ctx, k, repeat, mods) {
+                ran.push(index);
+            }
+            continue;
+        }
+        let name = crate::keymap::key_name(k, mods);
+        // The second key of a two-key shortcut (#12190). Escape only ends the wait; a key that
+        // completes no shortcut ends it too, and then does what it does alone.
+        if let Some(first) = crate::keymap::waiting_first(app) {
+            if crate::keymap::is_modifier(k) {
+                continue;
+            }
+            let both = format!("{first} {name}");
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
+                crate::keymap::take_first(app);
+            }
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+                if k == Key::Escape {
+                    app.esc_handled = true;
+                    app.escape_owner = Some(crate::EscapeOwner::Overlay);
+                }
+                app.last_escape = None;
+                ran.push(index);
+                consumed.push(index);
+                continue;
+            }
+        }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
@@ -4035,6 +4196,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // The Browser, drawn later in the frame, has the keyboard and takes this key.
         if crate::browser::takes_key(app, ctx, k) {
+            continue;
+        }
+        if !repeat && begins_two_keys(app, shown, drawing_history, &name) {
+            crate::keymap::wait_for_second(app, name, ctx.input(|i| i.time));
+            ran.push(index);
+            consumed.push(index);
             continue;
         }
         if shown
@@ -4271,6 +4438,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 if cancel_unfinished(app) {
                     continue;
                 }
+                // Only the pick ends: the Properties window that asked for it is drawn later in
+                // the frame and closes on Escape too.
+                if crate::inertia_about_row::escape(app) {
+                    ran.push(index);
+                    consumed.push(index);
+                    continue;
+                }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::escape(app);
                 } else if crate::thickness_job::cancel(app) {
@@ -4330,9 +4504,30 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
+}
+
+/// A key in the view-only embed: the camera's own keys, else a command that only changes what is
+/// shown or selected ([`crate::keymap::command_for`] offers no other there). True when the key ran
+/// a command, so the character it typed goes nowhere.
+fn viewer_key(app: &mut SolveApp, ctx: &egui::Context, k: egui::Key, repeat: bool, mods: egui::Modifiers) -> bool {
+    if crate::keymap::drag_zoom_key(app, k, mods)
+        || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
+        || crate::navigation::view_key(app, ctx, k, mods, repeat)
+    {
+        return false;
+    }
+    if k == egui::Key::F6 && !mods.command {
+        app.animate_view("fit");
+        return false;
+    }
+    let key = crate::keymap::key_name(k, mods);
+    let runs = crate::keymap::command_for(app, &key).is_some();
+    crate::keymap::press(app, &key, repeat);
+    runs
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
@@ -4663,6 +4858,35 @@ mod header_report_tests {
     }
 
     #[test]
+    fn undo_and_redo_actions_follow_the_form_being_edited() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let offered = |app: &SolveApp| (FileAction::Undo.enabled(app), FileAction::Redo.enabled(app));
+        let gesture = |app: &SolveApp| crate::mouse_gesture::item(app, "undo").unwrap().enabled;
+        let faces = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().inspect()["faces"].as_array().unwrap().len();
+
+        // A new design has no steps of its own, the Form has.
+        h.app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        assert_eq!(offered(&h.app), (false, false));
+        h.app.session.execute("form.prototype.topology", &json!({"tool":"subdivide","faces":[0]})).unwrap();
+        let split = faces(&h.app);
+        assert_eq!(offered(&h.app), (true, false));
+        assert!(gesture(&h.app));
+        FileAction::Undo.run(&mut h.app);
+        assert_eq!(faces(&h.app), 6);
+        assert_eq!(offered(&h.app), (false, true));
+        FileAction::Redo.run(&mut h.app);
+        assert_eq!(faces(&h.app), split);
+
+        // The design's steps are not offered in place of the Form's.
+        h.app.session.execute("form.prototype.close", &json!({})).unwrap();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.execute("form.prototype.create", &json!({"segments":[1,1,1],"size":10})).unwrap();
+        assert_eq!(offered(&h.app), (false, false));
+        assert!(!gesture(&h.app));
+    }
+
+    #[test]
     fn native_menu_actions_share_settings_and_unsaved_quit() {
         let mut h = crate::scenario::Harness::new();
         FileAction::Settings.run(&mut h.app);
@@ -4898,6 +5122,41 @@ mod header_report_tests {
         ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #34015: STEP options › Length unit: as it starts the file is the one the plain STEP… row
+    /// writes; another unit is what the file is then written in, with the box the same size.
+    #[test]
+    fn step_options_choose_the_length_unit_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("block.step");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        run_file_row(&mut h.app, "file.export_step");
+        h.settle();
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for unit in [None, Some("cm"), Some("m"), Some("in"), Some("ft")] {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if let Some(unit) = unit {
+                h.step(&json!({"click":{"handle":"dialog:step:unit"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:Length unit:step_export.unit_{unit}")}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text == plain, unit.is_none(), "{unit:?}");
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), unit == Some("in"));
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), unit == Some("ft"));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+            assert!((volume - 12_000.0).abs() < 1e-3, "{unit:?}: {volume}");
         }
     }
 
@@ -5933,6 +6192,275 @@ mod header_report_tests {
         assert!(!h.app.session.is_dirty(), "Ctrl+S saved the design with the drawing open");
     }
 
+    /// A design saved as `source.sc` with the parameter `width` at 10 mm and a 10 mm plate, with
+    /// the Parameters window open.
+    fn saved_with_parameters() -> (crate::scenario::Harness, std::path::PathBuf) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"width","width":10,"height":10})).unwrap();
+        let path = h.dir.join("source.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(3);
+        assert!(!h.app.session.is_dirty());
+        (h, path)
+    }
+
+    fn type_over(h: &mut crate::scenario::Harness, handle: &str, text: &str) {
+        h.run(&json!([{"click":{"handle":handle}}, {"key":"A","cmd":true}, {"text":text}])).unwrap();
+        assert!(h.ctx.egui_wants_keyboard_input(), "the box has the keyboard");
+    }
+
+    fn save_key(h: &mut crate::scenario::Harness, save_as: bool) {
+        h.step(&json!({"key":"S","cmd":true,"shift":save_as})).unwrap();
+        h.frames(6);
+        h.settle();
+    }
+
+    /// The expression of `width` in the design file at `path`.
+    fn saved_width(path: &std::path::Path) -> String {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("doc.open", &json!({"path":path})).unwrap();
+        session.doc.param("width").unwrap().expr.clone()
+    }
+
+    /// `width` typed as `text` in Parameters and Ctrl+S, its rebuild held off the window thread until
+    /// the sender is dropped.
+    fn saving_a_slow_value(text: &str) -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let (mut h, path) = saved_with_parameters();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        type_over(&mut h, "param:width", text);
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+        assert_eq!(saved_width(&path), "10 mm", "nothing is written before the value is in");
+        (h, path, release)
+    }
+
+    fn until_in(h: &mut crate::scenario::Harness) {
+        for _ in 0..1000 {
+            if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() && h.app.save_typed.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.settle();
+    }
+
+    fn status_error(h: &crate::scenario::Harness) -> String {
+        h.app.status.as_ref().filter(|(_, _, error)| *error).map(|(text, ..)| text.clone()).unwrap_or_default()
+    }
+
+    /// #42084: Ctrl+S in a parameter's Expression box takes the typed value, then saves it.
+    #[test]
+    fn ctrl_s_in_a_parameters_box_saves_the_value_being_typed() {
+        let (mut h, path) = saved_with_parameters();
+        type_over(&mut h, "param:width", "15 mm");
+        save_key(&mut h, false);
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "15 mm");
+        assert_eq!(saved_width(&path), "15 mm", "{:?}", h.app.status);
+        assert!(!h.app.session.is_dirty(), "nothing is left unsaved");
+        assert!(h.app.params.is_some(), "the window stays open");
+    }
+
+    /// #42084: a value that can't be read is said so, and the file keeps waiting for a save
+    /// instead of being written with the old one.
+    #[test]
+    fn ctrl_s_with_an_unreadable_value_says_so_and_saves_nothing() {
+        // `width * 2` can be read, but not as the value of `width` itself.
+        for (save_as, live, typed) in [(false, true, "12 +"), (true, true, "12 +"), (false, false, "12 +"), (false, true, "width * 2")] {
+            let (mut h, path) = saved_with_parameters();
+            h.app.preferences.parameters_apply_live = live;
+            h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+            h.app.session.doc_mut().name = "Copy".into();
+            h.frames(3);
+            let bytes = std::fs::read(&path).unwrap();
+            // Typed a second time over the refused draft, it is refused again.
+            for time in ["first", "second"] {
+                h.app.status = None;
+                type_over(&mut h, "param:width", typed);
+                save_key(&mut h, save_as);
+                assert!(status_error(&h).starts_with("The design was not saved"), "{typed}, {time}, live {live}: {:?}", h.app.status);
+                let banner = h.app.params.as_ref().unwrap().banner().unwrap_or_default();
+                assert!(banner.starts_with("The design was not saved"), "the window over the message says it too: {banner}");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{time}, live {live}: the file is as it was");
+            }
+            assert_eq!(h.app.session.path.as_deref(), path.to_str(), "Save As did not go on");
+            assert!(h.app.session.is_dirty());
+            assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
+        }
+    }
+
+    /// #42084: a new parameter without a name is no parameter yet: the save says so instead of
+    /// leaving it out, and with a name it is saved.
+    #[test]
+    fn ctrl_s_with_an_unnamed_new_parameter_says_so_and_saves_nothing() {
+        let (mut h, path) = saved_with_parameters();
+        h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+        h.frames(2);
+        let bytes = std::fs::read(&path).unwrap();
+        type_over(&mut h, "param:new:expression", "25 mm");
+        save_key(&mut h, false);
+        assert!(status_error(&h).starts_with("The design was not saved"), "{:?}", h.app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the file is as it was");
+        assert_eq!(h.app.params.as_ref().unwrap().new_expr, "25 mm", "what was typed stays in the row");
+        type_over(&mut h, "param:new:name", "depth");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("depth").unwrap().expr, "25 mm");
+    }
+
+    /// #42084: Ctrl+Shift+S in a box is Save As with the value being typed.
+    #[test]
+    fn ctrl_shift_s_in_a_parameters_box_saves_the_value_in_the_new_file() {
+        let (mut h, path) = saved_with_parameters();
+        h.app.session.doc_mut().name = "Copy".into();
+        type_over(&mut h, "param:width", "15 mm");
+        save_key(&mut h, true);
+        let copy = h.dir.join("Copy.sc");
+        assert_eq!(h.app.session.path.as_deref(), copy.to_str(), "{:?}", h.app.status);
+        assert_eq!(saved_width(&copy), "15 mm");
+        assert_eq!(saved_width(&path), "10 mm", "the first file is as it was");
+    }
+
+    /// #42084: a value whose rebuild computes off the window thread is waited for, whether it is
+    /// taken or refused.
+    #[test]
+    fn ctrl_s_waits_for_a_typed_value_that_computes_off_the_window_thread() {
+        for (text, saved) in [("15 mm", "15 mm"), ("width * 2", "10 mm")] {
+            let (mut h, path, release) = saving_a_slow_value(text);
+            // Someone else's error meanwhile says nothing about the value.
+            h.app.set_status("an unrelated failure", true);
+            drop(release);
+            until_in(&mut h);
+            assert_eq!(saved_width(&path), saved, "{:?}", h.app.status);
+            assert_eq!(status_error(&h).starts_with("The design was not saved"), saved == "10 mm", "{:?}", h.app.status);
+        }
+    }
+
+    /// #42084: a second Ctrl+S from another box while the first box's value computes waits for that
+    /// value too, and cancelling the computation saves nothing: the file would hold the old value.
+    #[test]
+    fn ctrl_s_never_saves_the_old_value_while_the_typed_one_computes() {
+        let (mut h, path, release) = saving_a_slow_value("15 mm");
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert_eq!(saved_width(&path), "10 mm", "still waiting");
+        drop(release);
+        until_in(&mut h);
+        assert_eq!(saved_width(&path), "15 mm", "{:?}", h.app.status);
+
+        let (mut h, path, _release) = saving_a_slow_value("15 mm");
+        let bytes = std::fs::read(&path).unwrap();
+        let serial = h.app.deferred.as_ref().unwrap().serial;
+        crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        until_in(&mut h);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "a cancelled value is not saved, nor is the old one");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
+    }
+
+    /// #42084: a value typed in a box left before Ctrl+S, and still computing, is waited for too.
+    #[test]
+    fn ctrl_s_waits_for_the_value_of_a_box_left_before() {
+        for cancelled in [false, true] {
+            let (mut h, path) = saved_with_parameters();
+            h.app.run("parameters.add", json!({"name":"other","expression":"1 mm"})).unwrap();
+            h.frames(3);
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+            type_over(&mut h, "param:width", "15 mm");
+            h.step(&json!({"click":{"handle":"param:other"}})).unwrap();
+            h.frames(2);
+            assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+            assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+            h.step(&json!({"key":"S","cmd":true})).unwrap();
+            h.frames(6);
+            assert_eq!(saved_width(&path), "10 mm", "still waiting");
+            let bytes = std::fs::read(&path).unwrap();
+            if cancelled {
+                let serial = h.app.deferred.as_ref().unwrap().serial;
+                crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+                until_in(&mut h);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "neither value is saved");
+            }
+            drop(release);
+            until_in(&mut h);
+            assert_eq!(saved_width(&path), if cancelled { "10 mm" } else { "15 mm" }, "{:?}", h.app.status);
+        }
+    }
+
+    /// #42084: in a sketch tool's second value box, the keyboard is back in that box after the save.
+    #[test]
+    fn ctrl_s_in_a_sketch_tools_second_box_hands_the_keyboard_back_to_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("sketch.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        h.settle();
+        assert!(h.app.session.is_dirty());
+        h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();
+        h.step(&json!({"move":{"world":[20, 10, 0]}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"text":"40"}, {"key":"Tab"}, {"text":"30"}])).unwrap();
+        let height = egui::Id::unique(("sc_dim", 1usize));
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "the keyboard is in Height");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "and still is after the save");
+        let values: Vec<_> = h.app.tool.as_ref().unwrap().dims.iter().map(|b| b.value.clone()).collect();
+        assert_eq!(values, ["40", "30"], "both typed values are kept");
+    }
+
+    /// #42084: in a command's box the value stays with the open command, as in the box left by a
+    /// click, and the box keeps the keyboard; the design is saved as it is.
+    #[test]
+    fn ctrl_s_in_extrudes_distance_box_saves_and_keeps_the_keyboard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let path = h.dir.join("block.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.settle();
+        for typed in ["12 +", "12 +,", "10 mm; 12 +"] {
+            h.app.status = None;
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(status_error(&h).starts_with("The design was not saved"), "{typed}: {:?}", h.app.status);
+            assert!(h.app.session.is_dirty(), "{typed}");
+        }
+        // A pattern's spacing list and a ratio are typed in boxes of the same kind.
+        for typed in ["10 mm; 20 mm;", "1:16", "12,5 mm"] {
+            h.app.session.doc_mut().name.push('2');
+            assert!(h.app.session.is_dirty());
+            type_over(&mut h, "dialog:Distance", typed);
+            save_key(&mut h, false);
+            assert!(!h.app.session.is_dirty(), "{typed}: {:?}", h.app.status);
+        }
+        h.app.session.doc_mut().name.push('2');
+        type_over(&mut h, "dialog:Distance", "12 mm");
+        let field = h.ctx.memory(|memory| memory.focused());
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(saved_width(&path), "10 mm");
+        assert!(h.app.dialog.is_some(), "Extrude stays open");
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), field, "typing goes on in the box");
+    }
+
     /// Ctrl+Alt+S saves all dirty open tabs with a writable path without switching tabs or opening
     /// Save As, and the File menu shows Save All with its shortcut.
     #[test]
@@ -6473,6 +7001,97 @@ mod header_report_tests {
         h.settle();
         assert_eq!(std::fs::read(&file).unwrap(), written, "the bytes main wrote on the window");
         assert_eq!(told(&h), ours);
+    }
+
+    /// A part turning on a grounded one, with no effort or velocity given for its joint: a robot
+    /// whose URDF has something to warn about. The exports go to the folder returned.
+    fn jointed_pair(h: &mut crate::scenario::Harness) -> std::path::PathBuf {
+        for (name, x) in [("H", 0), ("A", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let (a, b) = (json!({"occurrence": "H:1", "face": [5, 5, 10]}), json!({"occurrence": "A:1", "face": [25, 5, 0]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Hinge"})).unwrap();
+        let out = h.dir.join("robots");
+        std::fs::create_dir_all(&out).unwrap();
+        out
+    }
+
+    /// The Export button of Export SDF Model (`sdf`) or of Export URDF with Options, the file
+    /// chosen being `file`, until the export is held on the file worker. Sending lets it go on.
+    fn held_robot_export(h: &mut crate::scenario::Harness, file: &std::path::Path, sdf: bool) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        if sdf {
+            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport::default()).unwrap();
+        } else {
+            crate::dialogs_urdf::run(&mut h.app, &crate::dialogs_urdf::UrdfExport::default()).unwrap();
+        }
+        held_export(h, &started);
+        release
+    }
+
+    /// Export URDF with Options and Export SDF Model are written on the file worker as File ›
+    /// Export is (#39406): the window goes on drawing meanwhile, and the file, the status line,
+    /// Messages and the log line are those of the same command run on the window.
+    #[test]
+    fn urdf_with_options_and_sdf_are_written_off_the_window_as_the_window_wrote_them() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        let folder = out.join("Robot");
+        for (chosen, written, sdf) in [("arm.urdf", out.join("arm.urdf"), false), ("Robot.sdf", folder.join("model.sdf"), true)] {
+            let file = out.join(chosen);
+            let release = held_robot_export(&mut h, &file, sdf);
+            h.frames(3);
+            assert!(h.app.file_load.busy() && !written.exists(), "{chosen}: the window draws while the file is still to be written");
+            release.send(()).unwrap();
+            h.settle();
+            let bytes = std::fs::read(&written).unwrap();
+            let ours = told(&h);
+            let (line, error) = ours.0.clone().expect("a status line");
+            if sdf {
+                // The folder made, not the name typed.
+                assert!(line.contains(&*folder.to_string_lossy()) && !line.contains(chosen) && !error, "{line}");
+            } else {
+                assert!(line.starts_with("Exported ") && error, "a warning: {line}");
+                assert!(h.app.session.log.iter().any(|l| l.starts_with("URDF: joint effort")), "each warning in the output");
+            }
+
+            h.app.messages.clear();
+            let path = file.to_string_lossy().into_owned();
+            if sdf {
+                let params = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &path);
+                let result = h.app.run("file.export", params).unwrap();
+                exported(&mut h.app, &folder.to_string_lossy(), &result, false);
+            } else {
+                let params = crate::dialogs_urdf::params(&crate::dialogs_urdf::UrdfExport::default(), &path).unwrap();
+                let result = h.app.run("file.export", params).unwrap();
+                crate::dialogs_urdf::report(&mut h.app, &path, &result);
+            }
+            h.settle();
+            assert_eq!(std::fs::read(&written).unwrap(), bytes, "{chosen}: the bytes written on the window");
+            assert_eq!(told(&h), ours, "{chosen}");
+        }
+    }
+
+    /// Cancel stops both as it stops File › Export: nothing is written and nothing says it was.
+    #[test]
+    fn cancelling_urdf_with_options_or_sdf_writes_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        for (chosen, sdf) in [("arm.urdf", false), ("Robot", true)] {
+            let release = held_robot_export(&mut h, &out.join(chosen), sdf);
+            h.app.file_load.cancel();
+            release.send(()).unwrap();
+            h.settle();
+            assert!(h.app.file_load.idle());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{chosen}: nothing written");
+            assert!(!h.app.messages.iter().any(|m| m.text.starts_with("Exported ")), "{chosen}");
+        }
     }
 
     /// A second export asked for while the first is written waits its turn and is written after it;
@@ -8253,6 +8872,12 @@ mod dropdown_toggle_tests {
                 h.frame_with(vec![egui::Event::PointerGone]);
                 h.frames(2);
                 assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+
+                tap(&mut h, tab);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a finger opens them after a mouse");
+                h.frame_with(vec![egui::Event::PointerMoved(tab + egui::vec2(2.0, 0.0)), egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse that comes and leaves in one frame closes the panels");
             }
         }
     }
@@ -11425,6 +12050,10 @@ mod persistent_ribbon_tests {
         h.frame();
         assert_paint(&h, "inspect.draft", false);
         assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), false).is_none());
+        // (Weld Check is a view toggle, as Component Colors: its button turns it off, Esc does not, and the tip promises no Esc, W69)
+        h.app.session.set_weld_check(true);
+        assert!(persistent_pressed(&h.app, state::WELD_CHECK));
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command(state::WELD_CHECK).unwrap(), true).is_none());
     }
 
     #[test]

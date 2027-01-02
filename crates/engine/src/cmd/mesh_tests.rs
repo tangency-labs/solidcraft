@@ -118,6 +118,23 @@ fn a_solid_or_reduced_copy_beside_a_mesh_keeps_its_material_and_appearance() {
     }
 }
 
+/// A refused Convert Mesh of a child component's mesh leaves the active component as it was.
+#[test]
+fn a_refused_convert_leaves_the_active_component_alone() {
+    let dir = crate::tests::Folder::new("convert-refused");
+    let stl = dir.path("box.stl");
+    let mut src = Session::default();
+    run(&mut src, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    run(&mut src, "file.export_stl", json!({ "path": stl }));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({ "path": stl }));
+    let body = s.model.state().bodies[0].name.clone();
+    assert_eq!(s.active_component, 0);
+    let error = s.execute("mesh.convert", &json!({"body": body, "replace_source": "false"})).unwrap_err().to_string();
+    assert!(error.contains("`replace_source` must be true or false"), "{error}");
+    assert_eq!(s.active_component, 0);
+}
+
 #[test]
 fn stack_offsets_space_the_planes_from_the_lower_end_and_always_cut_the_upper_one() {
     let wide = [-100.0, 100.0];
@@ -769,4 +786,30 @@ fn a_second_stack_of_slabs_numbers_its_slabs_on() {
     assert_eq!(names(&second), ["Mesh slab 6", "Mesh slab 7", "Mesh slab 8", "Mesh slab 9", "Mesh slab 10"], "{second}");
     let st = s.model.state();
     assert!(names(&second).iter().all(|n| st.body(n).is_some()), "{second}");
+}
+
+/// The distance to a mesh body is the true one on a very small mesh too (a part modelled in metres
+/// and read as millimetres). The box is 0.001 mm wide. The point is 0.0004 above its top and
+/// 0.0002 inside the plane of its x = 0 side, which ends at the top: it is 0.0004 from the box.
+#[test]
+fn the_distance_to_a_tiny_mesh_is_not_to_the_plane_of_a_side_the_point_lies_past() {
+    let w = 1e-3;
+    let positions: Vec<f64> = (0..8).flat_map(|i| [(i & 1) as f64 * w, (i >> 1 & 1) as f64 * w, (i >> 2) as f64 * w]).collect();
+    // Two outward triangles a side: x = 0 first, the top last.
+    let sides: [[u32; 4]; 6] = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+    let triangles: Vec<u32> = sides.iter().flat_map(|[a, b, c, d]| [*a, *b, *c, *a, *c, *d]).collect();
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "tiny.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let s = Session::new(doc);
+    let st = s.model.state();
+    let (_, distance) = super::nearest_facet(st.body("Mesh").unwrap(), Vec3::new(0.2 * w, 0.5 * w, 1.4 * w)).unwrap();
+    assert!((distance - 0.4 * w).abs() < 1e-12, "{distance}");
 }

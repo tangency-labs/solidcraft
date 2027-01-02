@@ -706,3 +706,36 @@ fn an_inside_corner_with_a_hole_through_its_round_follows() {
         assert!(rel(now.0, want.0) < 1e-6, "cut {cut}: {} against {}", now.0, want.0);
     }
 }
+
+/// #43491: exact CLI command sequence for a stepped pocket whose lower round rolls directly into
+/// the upper round. Moving the step's lower wall on the rolled side (`d = 0.25`) succeeds with the
+/// exact two-round volume; moving it past where the rounds meet (`d = 1.4874`) is refused instead
+/// of silently undercutting the upper round (`9365.8204 mm³`).
+#[test]
+fn pocket_wall_moved_past_touching_rounds_is_refused() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [12.652, 20], [12.652, 13.534], [0, 13.534]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"corner": [-4, -4, 0], "length": 48, "width": 28, "height": 14.475, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.475, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[12.652, 20, 7.2375]], "radius": 4.074, "body": "P"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[12.652, 13.534, 7.2375]], "radius": 2.657, "body": "P"}));
+        s
+    };
+
+    // Rolled-side move succeeds cleanly.
+    let mut rolled = build();
+    let (before, faces) = sheet(&mut rolled);
+    run(&mut rolled, "solid.offset_face", json!({"faces": [[0.8, 13.534, 7.2375]], "distance": 0.25, "body": "P"}));
+    let (after_rolled, faces_rolled) = sheet(&mut rolled);
+    assert!(rel(after_rolled, 9_133.981_4) < 1e-6 && faces_rolled == faces, "{after_rolled} ({faces_rolled} faces)");
+
+    // Past-touching move is refused instead of undercutting to 9365.8204 mm³.
+    let mut past = build();
+    let err = past.execute("solid.offset_face", &json!({"faces": [[0.8, 13.534, 7.2375]], "distance": 1.4874, "body": "P"}));
+    assert!(err.is_err(), "expected refusal past touching rounds, got {err:?}");
+    let (after_refused, _) = sheet(&mut past);
+    assert!(rel(after_refused, before) < 1e-9, "body changed on refusal: {after_refused} vs {before}");
+}

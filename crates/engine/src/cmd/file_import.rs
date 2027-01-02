@@ -22,6 +22,10 @@ use crate::{EngineError, Result, Session};
 pub(super) const MAX_COMPONENTS: usize = 5_000;
 /// Deepest nesting followed (below the document's placement depth limit).
 const MAX_DEPTH: usize = 32;
+/// Most bodies that are gone an import moves aside for its own ([`move_gone_bodies_aside`]): each
+/// builds the whole history again. With more, none moves, and the import's bodies pass over the
+/// names of them all.
+const MAX_MOVED_ASIDE: usize = 8;
 
 /// A component the import makes below its own.
 #[derive(Default)]
@@ -139,7 +143,8 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         body_index: None,
     };
     let mut body_names = Vec::new();
-    avoid_stale_body_names(s, &kind, Some(&imp), &[], &Default::default(), &mut body_names);
+    let held = kept_by_gone_bodies(s).into_iter().collect();
+    avoid_stale_body_names(s, &kind, Some(&imp), &[], &held, &mut body_names);
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
@@ -765,6 +770,11 @@ pub(crate) fn add_in_component(
     tree: Tree<'_>,
     seed_metadata: bool,
 ) -> Result<(u64, Placed)> {
+    let imp = match &tree {
+        Tree::Step(imp) | Tree::StepFlat(imp) => Some(*imp),
+        Tree::Flat(_) | Tree::Mesh(_) => None,
+    };
+    move_gone_bodies_aside(s, slot_names(&kind, imp, &body_names).into_iter().map(|(_, name)| name));
     let (top, top_occ) = new_component(s, name)?;
     // A single root product is the import's own component; seed it with the root's metadata.
     if seed_metadata
@@ -863,7 +873,8 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
-    avoid_stale_body_names(s, &kind, imp, &[], &Default::default(), &mut body_names);
+    let held = kept_by_gone_bodies(s).into_iter().collect();
+    avoid_stale_body_names(s, &kind, imp, &[], &held, &mut body_names);
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -1164,6 +1175,7 @@ pub(crate) fn move_to_origin(s: &mut Session, placed: &Placed) -> Result<Option<
 /// parameter of its own, and a body named like one the design already has is numbered.
 /// Evaluates the design. Returns the features made and the component.
 pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, name: &str) -> Result<(Vec<u64>, Placed)> {
+    move_gone_bodies_aside(s, design.doc.features.iter().flat_map(|f| f.body_names.iter().cloned()));
     let (top, top_occ) = new_component(s, name)?;
     let made = add_design_in(s, design, top)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
@@ -1171,7 +1183,8 @@ pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, 
 }
 
 /// Add a design rebuilt from a file (as [`add_design`] does) inside component `top`, which
-/// already exists. Evaluates the design. Returns the features made.
+/// already exists. Evaluates the design. A sketch the file hides starts hidden; one that a feature
+/// uses is not drawn anyway. Returns the features made.
 pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesign, top: u64) -> Result<Vec<u64>> {
     let source = &design.doc;
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
@@ -1185,6 +1198,7 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         .map(|b| b.name.clone())
         .chain(s.doc.body_components.keys().cloned())
         .chain(s.doc.body_offsets.keys().cloned())
+        .chain(kept_by_gone_bodies(s))
         .collect();
     let left_out = s.doc_mut().ids_for_left_out_sources(&source.features, false)?;
     let mut made = Vec::new();
@@ -1254,6 +1268,11 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
     if let Some(e) = made.iter().find_map(|id| s.model.result(*id).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
+    for id in design.hidden_sketches.iter().filter_map(|id| sketches.get(id)) {
+        if !crate::view::sketch_consumed(s, *id) && !s.visibility.hidden_sketches.contains(id) {
+            s.visibility.hidden_sketches.push(*id);
+        }
+    }
     Ok(made)
 }
 
@@ -1279,6 +1298,65 @@ fn slot_base_name<'a>(body_names: &'a [String], index: usize, fallback: &'a str)
     if base.is_empty() { "Body" } else { base }
 }
 
+/// The names of the bodies import `kind` builds, by their place in the file, as they are asked for:
+/// before one that is taken is numbered.
+fn slot_names(kind: &FeatureKind, imp: Option<&StepImport>, body_names: &[String]) -> Vec<(usize, String)> {
+    match (kind, imp) {
+        (FeatureKind::Import { skip, .. }, Some(imp)) => {
+            let skipped: std::collections::HashSet<u64> = skip.iter().copied().collect();
+            imp.bodies
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !skipped.contains(&(*k as u64)))
+                .map(|(k, b)| (k, slot_base_name(body_names, k, &b.name).to_string()))
+                .collect()
+        }
+        (FeatureKind::MeshImport { meshes, .. }, _) => {
+            meshes.iter().enumerate().map(|(k, m)| (k, slot_base_name(body_names, k, &m.name).to_string())).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The names the design keeps a material, the mass setting or another record under for a body that
+/// is not there: a Remove took it, a Combine used it up (#42482), its feature fails or comes after
+/// the history marker. A new body of that name would take them over. A suppressed feature's names
+/// are left out before the marker: the alternatives of a configuration table share them on purpose.
+fn kept_by_gone_bodies(s: &Session) -> BTreeSet<String> {
+    let recorded = s.doc.recorded_body_names();
+    if recorded.is_empty() {
+        return BTreeSet::new();
+    }
+    let state = s.model.state();
+    let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    let mut kept = crate::cmd::clipboard::taken_body_names(s);
+    kept.retain(|name| recorded.contains(name.as_str()) && !live.contains(name.as_str()));
+    kept
+}
+
+/// A body that is gone and that the design keeps settings for moves aside with them, so the body
+/// of the inserted file that is to be called as one of `wanted` takes that name and starts clean,
+/// as a body named in a command does (#41597). What stays under its name (one that can't move, one
+/// with a component or a place of its own, more than [`MAX_MOVED_ASIDE`]) is passed over when the
+/// file's bodies are named.
+fn move_gone_bodies_aside(s: &mut Session, wanted: impl Iterator<Item = String>) {
+    let kept = kept_by_gone_bodies(s);
+    if kept.is_empty() {
+        return;
+    }
+    let owned = |name: &String| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name);
+    let gone: BTreeSet<String> = wanted.filter(|name| kept.contains(name) && !owned(name)).collect();
+    // With a feature suppressed or failing no body can move: not found out for each by a build.
+    let end = s.doc.marker.unwrap_or(usize::MAX);
+    let stuck = |f: &solidcraft_doc::Feature| s.model.result(f.id).is_some_and(|r| r.skipped || r.error.is_some());
+    if gone.is_empty() || gone.len() > MAX_MOVED_ASIDE || s.doc.features.iter().take(end).any(stuck) {
+        return;
+    }
+    for name in &gone {
+        crate::cmd::browser::move_recorded_body_aside(s, "file.insert", name, &[]);
+    }
+}
+
 /// Give a fresh name (`copy_name`) to any body this import will build whose name has an entry in
 /// `body_components` or `body_offsets`. Those maps are design-wide and keyed by name, so removing
 /// or overwriting an entry would change the ownership or frame of an earlier body of that name at
@@ -1298,21 +1376,7 @@ pub(crate) fn avoid_stale_body_names(
     if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() && also_held.is_empty() {
         return;
     }
-    let slots: Vec<(usize, String)> = match (kind, imp) {
-        (FeatureKind::Import { skip, .. }, Some(imp)) => {
-            let skipped: std::collections::HashSet<u64> = skip.iter().copied().collect();
-            imp.bodies
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| !skipped.contains(&(*k as u64)))
-                .map(|(k, b)| (k, slot_base_name(body_names, k, &b.name).to_string()))
-                .collect()
-        }
-        (FeatureKind::MeshImport { meshes, .. }, _) => {
-            meshes.iter().enumerate().map(|(k, m)| (k, slot_base_name(body_names, k, &m.name).to_string())).collect()
-        }
-        _ => return,
-    };
+    let slots = slot_names(kind, imp, body_names);
     if slots.is_empty() {
         return;
     }
@@ -1498,10 +1562,17 @@ struct Made {
 impl Made {
     /// Was `o` where the file last read put it? (`false` for a copy of the user's, or a
     /// placement moved since.)
-    fn as_filed(&self, o: &solidcraft_doc::Occurrence) -> bool {
-        self.products
-            .get(&o.component)
-            .is_some_and(|product| self.places.iter().any(|p| p.parent == o.parent && p.product == *product && same_placement(&p.at, &o.transform)))
+    fn as_filed(&self) -> impl Fn(&solidcraft_doc::Occurrence) -> bool + '_ {
+        let mut by_product: HashMap<(u64, &str), Vec<&Mat>> = HashMap::new();
+        for p in &self.places {
+            by_product.entry((p.parent, &p.product)).or_default().push(&p.at);
+        }
+        move |o| {
+            self.products
+                .get(&o.component)
+                .and_then(|product| by_product.get(&(o.parent, product.as_str())))
+                .is_some_and(|at| at.iter().any(|m| same_placement(m, &o.transform)))
+        }
     }
 
     /// The file's placements that none of `occurrences` stands for any more, by name or by
@@ -1509,16 +1580,22 @@ impl Made {
     /// which have not moved by themselves: one stands for a placement even where the design an
     /// earlier release updated has it elsewhere.
     fn lost(&self, occurrences: &[solidcraft_doc::Occurrence], grouped: &BTreeSet<u64>) -> Vec<&FilePlace> {
+        // A placement only competes with the same product in the same parent. Keep the
+        // document order within each set: each pass takes the first match not yet used.
+        let mut candidates: HashMap<(u64, &str), Vec<_>> = HashMap::new();
+        for o in occurrences {
+            if let Some(product) = self.products.get(&o.component) {
+                candidates.entry((o.parent, product)).or_default().push(o);
+            }
+        }
         let mut used: BTreeSet<u64> = BTreeSet::new();
         let mut left: Vec<&FilePlace> = self.places.iter().collect();
         for pass in 0..4 {
             left.retain(|p| {
-                let found = occurrences.iter().find(|o| {
+                let found = candidates.get(&(p.parent, p.product.as_str())).into_iter().flatten().find(|o| {
                     let named = p.name.as_deref().is_some_and(|n| n.trim() == o.name);
                     let there = same_placement(&p.at, &o.transform);
-                    o.parent == p.parent
-                        && !used.contains(&o.id)
-                        && self.products.get(&o.component) == Some(&p.product)
+                    !used.contains(&o.id)
                         && match pass {
                             0 => named && there,
                             1 => named,
@@ -1691,7 +1768,20 @@ pub(crate) fn sync_step_structure(
         [root] if !selected || selected_root_was_top(doc, top, old, root).unwrap_or(imp.report.single_root) => root.children.iter().collect(),
         roots => roots.to_vec(),
     };
+    // Once the import filled all its component slots, later products stayed as bodies in
+    // the parent. They never had occurrences for the user to delete. Count distinct rigid
+    // products in the original file, including ones removed from the design since. A name
+    // can stand for several products, so this gives a lower bound on the slots used.
+    let mut products = std::collections::HashSet::new();
     for node in &nodes {
+        if nodes.len() > MAX_COMPONENTS {
+            if products.len() >= MAX_COMPONENTS {
+                break;
+            }
+            if has_bodies(node, 0) && subtree_rigid(node, 0) && solidcraft_doc::mat_inverse(&node.transform).is_some() {
+                products.insert(node.name.as_str());
+            }
+        }
         made.walk(doc, top, old, node, top, 0);
     }
     if made.products.is_empty() {
@@ -1713,6 +1803,15 @@ pub(crate) fn sync_step_structure(
     let mut taken: BTreeSet<u64> = BTreeSet::new();
     let mut claimed: BTreeSet<u64> = BTreeSet::new();
     let mut at: Vec<Option<u64>> = vec![None; plan.places.len()];
+    // A translator's label may be renumbered. Those products still compete with one
+    // another by body name; every other product competes only with its namesakes.
+    fn product_key(name: &str) -> Option<&str> {
+        (!solidcraft_io::translator_name(name)).then_some(name)
+    }
+    let mut products: HashMap<Option<&str>, Vec<(u64, &str)>> = HashMap::new();
+    for (&component, name) in &made.products {
+        products.entry(product_key(name)).or_default().push((component, name));
+    }
     // The components: the one the same product had, else a new one, placed by its first place.
     for (k, place) in plan.places.iter().enumerate() {
         if place.slot != comps.len() {
@@ -1724,14 +1823,11 @@ pub(crate) fn sync_step_structure(
         let wanted: BTreeSet<&String> = plan.bodies.iter().filter(|(_, s, _)| *s == place.slot).filter_map(|(b, ..)| built.get(b)).collect();
         let shares = |c: u64| made.bodies.get(&c).is_some_and(|held| held.iter().any(|n| wanted.contains(n)));
         let sits_in = |c: u64| doc.components.iter().any(|x| x.id == c && x.parent == parent);
-        let found = made
-            .products
-            .iter()
-            .filter(|(c, was)| {
-                // A translator's made-up name may be numbered anew: then the bodies say.
-                !taken.contains(*c)
-                    && (was.as_str() == product || (solidcraft_io::translator_name(product) && solidcraft_io::translator_name(was) && shares(**c)))
-            })
+        let found = products
+            .get(&product_key(product))
+            .into_iter()
+            .flatten()
+            .filter(|(c, was)| !taken.contains(c) && (*was == product || shares(*c)))
             .map(|(c, _)| *c)
             .max_by_key(|c| (sits_in(*c), shares(*c), std::cmp::Reverse(*c)));
         let component = match found {
@@ -1767,6 +1863,11 @@ pub(crate) fn sync_step_structure(
     }
     // What the design deleted stays deleted: no occurrence is matched with it or made for it.
     let deleted = made.deleted(made.lost(&before, &grouped), &plan, top, &comps, &at);
+    let as_filed = made.as_filed();
+    let mut candidates: HashMap<(u64, u64), Vec<_>> = HashMap::new();
+    for o in &before {
+        candidates.entry((o.parent, o.component)).or_default().push(o);
+    }
     // The placements each place keeps: first those that are just where and what it says, then by
     // place alone, by name, and last any other the file had made.
     for pass in 0..4 {
@@ -1776,19 +1877,16 @@ pub(crate) fn sync_step_structure(
             }
             let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
             let Some(&component) = comps.get(place.slot) else { continue };
-            let found = before.iter().find(|o| {
+            let found = candidates.get(&(parent, component)).into_iter().flatten().find(|o| {
                 let named = place.name.as_deref().is_some_and(|n| n.trim() == o.name);
                 let there = same_placement(&place.transform, &o.transform);
-                o.component == component
-                    && !claimed.contains(&o.id)
-                    // A part that moved into another sub-assembly is placed anew.
-                    && o.parent == parent
+                !claimed.contains(&o.id)
                     && match pass {
                         0 => there && (named || place.name.is_none()),
                         // By place alone, never one the user moved there.
-                        1 => there && made.as_filed(o),
+                        1 => there && as_filed(o),
                         2 => named,
-                        _ => grouped.contains(&o.id) || made.as_filed(o),
+                        _ => grouped.contains(&o.id) || as_filed(o),
                     }
             });
             if let Some(o) = found {
@@ -1808,7 +1906,7 @@ pub(crate) fn sync_step_structure(
     let mut stale: BTreeSet<u64> = before
         .iter()
         .filter(|o| made.products.contains_key(&o.component) && ours(o.parent) && !claimed.contains(&o.id))
-        .filter(|o| grouped.contains(&o.id) || made.as_filed(o) || reversed(o))
+        .filter(|o| grouped.contains(&o.id) || as_filed(o) || reversed(o))
         .map(|o| o.id)
         .collect();
     // A part the file no longer has keeps a placement while it holds something of the design's
@@ -1848,6 +1946,10 @@ pub(crate) fn sync_step_structure(
         names = PlacementNames::new(&doc.occurrences);
     }
 
+    let mut previous = HashMap::new();
+    for o in &before {
+        *previous.entry(o.id).or_insert(false) |= as_filed(o);
+    }
     let mut new_members: Vec<u64> = Vec::new();
     for (k, (place, a)) in plan.places.iter().zip(&at).enumerate() {
         if deleted.contains(&k) {
@@ -1856,10 +1958,11 @@ pub(crate) fn sync_step_structure(
         let parent = place.parent.and_then(|p| comps.get(p).copied()).unwrap_or(top);
         let Some(&component) = comps.get(place.slot) else { continue };
         match a {
-            Some(id) if before.iter().any(|o| o.id == *id) => {
+            Some(id) if previous.contains_key(id) => {
                 // A placement the user moved stays where the user put it.
-                let filed = before.iter().any(|o| o.id == *id && made.as_filed(o));
-                if filed && let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id) {
+                if previous.get(id) == Some(&true)
+                    && let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == *id)
+                {
                     o.transform = place.transform;
                 }
             }

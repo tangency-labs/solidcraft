@@ -716,12 +716,13 @@ fn an_auto_screenshot_follows_a_moved_app_before_checking_body_labels() {
     use crate::Backend;
     use std::cell::Cell;
     use std::rc::Rc;
+    // The app is bound first, so the free port picked for `gone` can never be its port.
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let gone = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}));
-    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");
@@ -824,7 +825,11 @@ fn handshake_and_tools_list() {
 
     let cmds = tool(&mut s, "list_commands", json!({"filter": "fillet"}));
     assert!(cmds.as_array().unwrap().iter().any(|c| c["id"] == "solid.fillet"), "{cmds}");
-    assert!(cmds.as_array().unwrap().len() < 5);
+    // Each has the word where the filter reads, not only in the words about its parameters.
+    for c in cmds.as_array().unwrap() {
+        let named = |key: &str| c[key].as_str().is_some_and(|text| text.to_lowercase().contains("fillet"));
+        assert!(["id", "label", "panel", "tab"].into_iter().any(named), "{c}");
+    }
     // Headless, calls run one at a time: none is running while `running` is asked (#3654).
     assert_eq!(tool(&mut s, "running", json!({})), json!({"running": []}));
 
@@ -1065,6 +1070,12 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // `side_by_side` goes the same two ways (#36380), and lays the body on its print face too.
+    let apart = json!({"path": at("apart.stl"), "side_by_side": true});
+    let r = tool(&mut s, "export", apart.clone());
+    assert_eq!((&r["print_faces"], &r["side_by_side"]["parts"]), (&json!(["Block"]), &json!(1)), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": apart}]}));
+    assert_eq!(r["results"][0]["side_by_side"]["parts"], 1, "{r}");
     // Without it the body is written as it lies, as before.
     let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
     assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
@@ -2480,7 +2491,9 @@ fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
         };
         let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
         crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
-        let checkpoints: Vec<Value> = app.calls.iter().take(first.len()).map(|(_, p)| p.clone()).collect();
+        // The design shown is asked for before the first of them (#42039).
+        assert_eq!(app.calls[0].1["command"], "document.list", "{count} steps, knows held: {knows_held}");
+        let checkpoints: Vec<Value> = app.calls.iter().skip(1).take(first.len()).map(|(_, p)| p.clone()).collect();
         assert_eq!(checkpoints, first, "{count} steps, knows held: {knows_held}");
         let own = app.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").count();
         assert_eq!(own, first.iter().filter(|p| p["command"] == "edit.checkpoint").count(), "{count} steps, knows held: {knows_held}");
@@ -2672,6 +2685,130 @@ fn batch_coalesces_parameter_edits() {
     let rows = tool(&mut s, "execute", json!({"command": "parameters.list", "params": {"filter": "user"}}));
     let h1 = rows.to_string();
     assert!(h1.contains("11 mm"), "h1 kept its value after the refused batch: {h1}");
+}
+
+/// #33320: `coalesce_edits` in MCP `batch` — exposed in the tool schema (default false), coalesces
+/// a mixed 12-step run (`set_parameter` / `parameters.change` + `timeline.edit` +
+/// `timeline.delete`) into 1 evaluation in headless mode, preserves bit-for-bit results and undo
+/// history, replays step by step on mid-batch errors (with `rollback: true` and `rollback: false`),
+/// never returns stale values with `delta: true`, and forwards `coalesce_edits: true` to a bridged
+/// app only when asked and `delta` is off.
+#[test]
+fn batch_coalesce_edits_schema_headless_and_bridged_forwarding() {
+    // 1. Schema exposes `coalesce_edits` boolean property.
+    let mut s = server();
+    let list = call(&mut s, 1, "tools/list", json!({}));
+    let batch_tool = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "batch").unwrap();
+    assert_eq!(batch_tool["inputSchema"]["properties"]["coalesce_edits"]["type"], "boolean", "schema must expose coalesce_edits");
+
+    // 2. Headless 12-step mixed batch: 1 evaluation vs step-by-step, bit-for-bit equivalent.
+    let build = |srv: &mut Server| {
+        let r = tool(
+            srv,
+            "batch",
+            json!({"commands": [
+                {"command": "parameters.add", "params": {"name": "p1", "expression": "10 mm"}},
+                {"command": "parameters.add", "params": {"name": "p2", "expression": "12 mm"}},
+                {"command": "parameters.add", "params": {"name": "p3", "expression": "14 mm"}},
+                {"command": "parameters.add", "params": {"name": "p4", "expression": "16 mm"}},
+                {"command": "solid.box", "params": {"length": "p1", "width": "p2", "height": "p3", "body_name": "Base"}},
+                {"command": "solid.box", "params": {"length": "p4", "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B2"}},
+                {"command": "solid.box", "params": {"length": 8, "width": 8, "height": 8, "corner": [80, 0, 0], "operation": "new_body", "body_name": "B3"}},
+                {"command": "solid.box", "params": {"length": 6, "width": 6, "height": 6, "corner": [120, 0, 0], "operation": "new_body", "body_name": "B4"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [160, 0, 0], "operation": "new_body", "body_name": "D1"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "body_name": "D2"}},
+                {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [240, 0, 0], "operation": "new_body", "body_name": "D3"}},
+            ]}),
+        );
+        let res = r["results"].as_array().unwrap();
+        let fid = |i: usize| res[i]["feature"].as_u64().unwrap();
+        (fid(6), fid(7), fid(8), fid(9), fid(10))
+    };
+    let (b3, b4, d1, d2, d3) = build(&mut s);
+    let mut plain = server();
+    assert_eq!(build(&mut plain), (b3, b4, d1, d2, d3));
+
+    let mixed = json!([
+        {"command": "set_parameter", "params": {"name": "p1", "value": "15 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "11"}}},
+        {"command": "timeline.delete", "params": {"feature": d1}},
+        {"command": "parameters.change", "params": {"name": "p2", "expression": "18 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"length": "9"}}},
+        {"command": "parameters.change", "params": {"name": "p3", "expression": "20 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d2}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"width": "13"}}},
+        {"command": "set_parameter", "params": {"name": "p4", "value": "22 mm"}},
+        {"command": "timeline.delete", "params": {"feature": d3}},
+        {"command": "timeline.edit", "params": {"feature": b4, "set": {"height": "12"}}},
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "25 mm"}},
+    ]);
+    let rc = tool(&mut s, "batch", json!({"commands": mixed, "coalesce_edits": true}));
+    let rp = tool(&mut plain, "batch", json!({"commands": mixed}));
+    let res_c = rc["results"].as_array().unwrap();
+    let res_p = rp["results"].as_array().unwrap();
+    assert_eq!(res_c.len(), 12, "{rc}");
+    let eval_steps_c = res_c.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    let eval_steps_p = res_p.iter().filter(|r| r.get("recomputed").and_then(Value::as_u64).unwrap_or(0) > 0).count();
+    assert_eq!(eval_steps_c, 1, "only the final step should evaluate in coalesced 12-step run: {rc}");
+    assert!(eval_steps_p >= 9, "default without coalesce_edits evaluates each param/edit step: {eval_steps_p}");
+    assert_eq!(tool(&mut s, "measure", json!({})), tool(&mut plain, "measure", json!({})));
+    assert_eq!(
+        tool(&mut s, "execute", json!({"command": "parameters.list", "params": {}})),
+        tool(&mut plain, "execute", json!({"command": "parameters.list", "params": {}}))
+    );
+    assert_eq!(
+        tool(&mut s, "inspect_design", json!({"measure": false}))["undo"],
+        tool(&mut plain, "inspect_design", json!({"measure": false}))["undo"]
+    );
+
+    // 3. `delta: true` must never return stale step deltas even if `coalesce_edits: true` is passed.
+    let delta_steps = json!([
+        {"command": "parameters.change", "params": {"name": "p1", "expression": "30 mm"}},
+        {"command": "timeline.edit", "params": {"feature": b3, "set": {"height": "14"}}},
+    ]);
+    let dc = tool(&mut s, "batch", json!({"commands": delta_steps, "coalesce_edits": true, "delta": true}));
+    let dp = tool(&mut plain, "batch", json!({"commands": delta_steps, "delta": true}));
+    assert_eq!(dc["results"][0]["delta"], dp["results"][0]["delta"], "step 0 delta must not be stale");
+    assert_eq!(dc["results"][1]["delta"], dp["results"][1]["delta"], "step 1 delta must not be stale");
+
+    // 4. Mid-batch failure replays step by step with both rollback: true and rollback: false.
+    for rollback in [true, false] {
+        let mut sc = server();
+        let mut sp = server();
+        let (cb3, _, cd1, _, _) = build(&mut sc);
+        let (pb3, _, pd1, _, _) = build(&mut sp);
+        assert_eq!((cb3, cd1), (pb3, pd1));
+        let failing = json!([
+            {"command": "parameters.change", "params": {"name": "p1", "expression": "35 mm"}},
+            {"command": "timeline.edit", "params": {"feature": cb3, "set": {"height": "0"}}},
+            {"command": "timeline.delete", "params": {"feature": cd1}},
+        ]);
+        let r_c = raw_tool(&mut sc, "batch", json!({"commands": failing, "rollback": rollback, "coalesce_edits": true}));
+        let r_p = raw_tool(&mut sp, "batch", json!({"commands": failing, "rollback": rollback}));
+        let bc: Value = serde_json::from_str(r_c["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let bp: Value = serde_json::from_str(r_p["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bc["failed"], bp["failed"], "rollback={rollback}: {bc} vs {bp}");
+        assert_eq!(bc["completed"], bp["completed"], "rollback={rollback}");
+        assert_eq!(bc["rolled_back"], bp["rolled_back"], "rollback={rollback}");
+        assert_eq!(bc["undone"], bp["undone"], "rollback={rollback}");
+        assert_eq!(tool(&mut sc, "measure", json!({})), tool(&mut sp, "measure", json!({})));
+        assert_eq!(
+            tool(&mut sc, "execute", json!({"command": "parameters.list", "params": {}})),
+            tool(&mut sp, "execute", json!({"command": "parameters.list", "params": {}}))
+        );
+    }
+
+    // 5. Bridged forwarding: forwards `coalesce_edits: true` only when asked and `delta` is false.
+    let batch_params = |b: &Recorder| b.calls.iter().find(|(m, _)| m == "engine.batch").map(|(_, p)| p.clone()).unwrap();
+    let ok_reply = json!({"completed": 2, "results": [{"name": "w"}, {"feature": 1}], "undone": 0});
+    let steps = json!([
+        {"command": "parameters.change", "params": {"name": "w", "expression": "10 mm"}},
+        {"command": "timeline.edit", "params": {"feature": 1, "set": {"height": "12"}}},
+    ]);
+    let (b, _, _) = recorded_batch(Ok(ok_reply.clone()), json!({"commands": steps, "coalesce_edits": true}));
+    assert_eq!(batch_params(&b)["coalesce_edits"], true);
+    let (b, _, _) = recorded_batch(Ok(ok_reply), json!({"commands": steps}));
+    assert!(batch_params(&b).get("coalesce_edits").is_none());
 }
 
 /// Regression: with a full undo history a failed batch reported `undone: 0` and left its
@@ -2988,6 +3125,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
 }
 
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
+}
+
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
@@ -3034,6 +3191,19 @@ fn execute_delta_reports_what_each_step_did() {
     assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(3)), "{d}");
     assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
     assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+
+    // Moving the hole keeps the volume, area, box and counts: only the centre of mass says so.
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "timeline.edit", "params": {"feature": "Hole1", "set": {"position": [30, 10, 10]}}, "delta": true}),
+    );
+    let d = &r["delta"];
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(changed.get("volume_change_mm3").is_none() && changed.get("bbox").is_none(), "{d}");
+    let x = (12000.0 * 20.0 - hole * 30.0) / (12000.0 - hole);
+    assert!((changed["center_of_mass"][0].as_f64().unwrap() - x).abs() < 1e-4, "{d}");
 
     let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
     assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
@@ -4259,6 +4429,51 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
     let proj = std::fs::canonicalize(&proj).unwrap();
     assert_eq!(*sent.lock().unwrap(), [Value::Null, Value::Null, Value::Null, json!([proj.to_string_lossy()])]);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #35583: an agent without a folder limit is told as well when it saved a design in the system's
+/// temporary folder, headless and bridged, by any tool. It is a note: the design is saved. Opening one
+/// there, or a save elsewhere, says nothing.
+#[test]
+fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
+    solidcraft_engine_app::install();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-temp-note-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
+    // The scripted app writes nothing; `slow.sc` is a save it has not finished.
+    let (addr, _) = scripted_app(|req| {
+        let slow = req["params"].to_string().contains("slow.sc");
+        json!({"ok": true, "result": if slow { json!({"note": crate::backend::STILL_RUNNING}) } else { json!({}) }})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
+        let mut noted = |name: &str, args: Value| {
+            let r = raw_tool(&mut s, name, args);
+            assert_ne!(r["result"]["isError"], json!(true), "{name}: {r}");
+            let notes = r["result"]["content"].as_array().unwrap().iter().filter(|c| c.to_string().contains("system's temporary folder")).count();
+            assert!(notes <= 1, "said once: {r}");
+            notes == 1
+        };
+        let save = |path: String| json!({"command": "file.save", "params": {"path": path}});
+        assert!(noted("save", json!({"path": at(&dir, "a.sc")})));
+        assert!(noted("execute", save(at(&dir, "b.sc"))));
+        assert!(noted("batch", json!({"commands": [save(at(&dir, "c.sc")), save(at(&dir, "d.sc"))]})));
+        assert!(bridged || dir.join("d.sc").is_file(), "a note, not a refusal");
+        // A relative path is the app's to resolve, against a folder this side doesn't know.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+            let relative = format!("{up}{}", at(&dir, "f.sc").trim_start_matches('/'));
+            assert_eq!(noted("save", json!({"path": relative})), !bridged);
+        }
+        if bridged {
+            assert!(!noted("save", json!({"path": at(&dir, "slow.sc")})), "not known to be saved");
+            assert!(!noted("save", json!({"path": at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "e.sc")})));
+        } else {
+            assert!(!noted("open", json!({"path": at(&dir, "a.sc")})));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #528: an agent saves the angle of a product photo as a named view once, then renders the
@@ -5912,7 +6127,7 @@ fn rollback_batch_can_still_fall_back_for_a_loader_in_the_same_design() {
     let (b, body, is_error) = recorded_batch(Err(e.into()), json!({"commands": [{"command": "file.insert_step", "params": {"path": "part.step"}}]}));
     assert!(!is_error, "{body}");
     let ran: Vec<_> = b.calls.iter().filter_map(|(_, p)| p["command"].as_str()).collect();
-    assert_eq!(ran, ["edit.checkpoint", "file.insert_step", "edit.restore_checkpoint"]);
+    assert_eq!(ran, ["document.list", "edit.checkpoint", "file.insert_step", "edit.restore_checkpoint"]);
 }
 
 #[test]
@@ -9206,16 +9421,16 @@ fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_ca
         b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or_default().to_string()).collect()
     };
 
-    // `report: true` with `dry_run`: checkpoint, the reads, the one batch, the same reads, and only then the restore.
+    // `report: true` with `dry_run`: the design shown, checkpoint, the reads, the one batch, the same reads, and only then the restore.
     let (b, body, is_error) = recorded_batch(Ok(reply.clone()), json!({"dry_run": true, "report": true, "commands": steps}));
     assert!(!is_error, "{body}");
-    let mut expected = vec!["engine.execute"];
+    let mut expected = vec!["engine.execute", "engine.execute"];
     expected.extend(reads);
     expected.push("engine.batch");
     expected.extend(reads);
     expected.push("engine.execute");
     assert_eq!(methods(&b), expected);
-    let mut expected_commands = vec!["edit.checkpoint"];
+    let mut expected_commands = vec!["document.list", "edit.checkpoint"];
     expected_commands.extend(read_commands);
     expected_commands.extend(read_commands);
     expected_commands.push("edit.restore_checkpoint");
@@ -9239,14 +9454,14 @@ fn batch_report_on_a_bridged_app_reads_the_design_around_the_one_engine_batch_ca
         assert!(body.get("report").is_none(), "{body}");
     }
     let (b, body, _) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
     assert!(body.get("report").is_none(), "{body}");
 }
 
 #[test]
 fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_restore_failure() {
     solidcraft_engine_app::install();
-    // Bridged app WITH `engine.batch`: takes checkpoint, runs one `engine.batch`, then restores checkpoint.
+    // Bridged app WITH `engine.batch`: asks which design is shown, takes checkpoint, runs one `engine.batch`, then restores checkpoint.
     let reply = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
     let steps = json!([{"command": "solid.box"}, {"command": "inspect.measure"}]);
     let (b, body, is_error) = recorded_batch(Ok(reply), json!({"dry_run": true, "commands": steps}));
@@ -9256,18 +9471,18 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
         (&json!(true), &json!(true), &json!(true), &json!(2)),
         "{body}"
     );
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
-    assert_eq!(b.calls[0].1["command"], "edit.checkpoint");
-    assert_eq!(b.calls[2].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(b.calls[1].1["command"], "edit.checkpoint");
+    assert_eq!(b.calls[3].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // Bridged app WITH `engine.batch` and `expect`: measures BEFORE restoring checkpoint.
     let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) };
     let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}], "expect": {"bodies": 0}}));
     assert_ne!(r["isError"], true, "{r}");
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute", "engine.execute"]);
-    assert_eq!(b.calls[0].1["command"], "edit.checkpoint");
-    assert_eq!(b.calls[2].1["command"], "inspect.measure");
-    assert_eq!(b.calls[3].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute", "engine.execute"]);
+    assert_eq!(b.calls[1].1["command"], "edit.checkpoint");
+    assert_eq!(b.calls[3].1["command"], "inspect.measure");
+    assert_eq!(b.calls[4].1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // Bridged app WITHOUT `engine.batch`: falls back step-by-step reusing the same checkpoint.
     let (b, body, is_error) = recorded_batch(
@@ -9281,7 +9496,7 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
         "{body}"
     );
     let exec_cmds: Vec<&str> = b.calls.iter().filter(|(m, _)| m == "engine.execute").map(|(_, p)| p["command"].as_str().unwrap_or("")).collect();
-    assert_eq!(exec_cmds, ["edit.checkpoint", "parameters.add", "parameters.list", "edit.restore_checkpoint"]);
+    assert_eq!(exec_cmds, ["document.list", "edit.checkpoint", "parameters.add", "parameters.list", "edit.restore_checkpoint"]);
     assert_eq!(b.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 3}}));
 
     // App without `edit.checkpoint`: refuses before running anything.
@@ -9292,7 +9507,7 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     let r = crate::tools::call_tool(&mut no_cp, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
     assert_eq!(r["isError"], true, "{r}");
     assert!(r["content"][0]["text"].as_str().unwrap().contains("edit.checkpoint"), "{r}");
-    assert_eq!(no_cp.calls.len(), 1, "nothing ran after missing checkpoint: {:?}", no_cp.calls);
+    assert_eq!(no_cp.calls.len(), 2, "nothing ran after missing checkpoint: {:?}", no_cp.calls);
 
     // Restore failure: fails loudly with `rolled_back: false` and `restore_error`.
     let mut bad_restore = Answers {
@@ -9312,11 +9527,53 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
 }
 
+/// A dry run that names no `document` is pinned to the tab it started on, so bringing another tab
+/// to the front meanwhile cannot make the way back restore the wrong design (#42039).
+struct TabbedRecorder(Recorder);
+
+impl crate::backend::Backend for TabbedRecorder {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "tabbed recorder".into()
+    }
+    fn design_state(&mut self) -> Option<crate::DesignState> {
+        Some(crate::DesignState { document_id: "doc-a".into(), revision: 1, structure: None })
+    }
+}
+
+#[test]
+fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
+    solidcraft_engine_app::install();
+    let mut b = TabbedRecorder(Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) });
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    let restore = b.0.calls.iter().find(|(_, p)| p["command"] == "edit.restore_checkpoint").expect("the dry run went back");
+    assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
+}
+
+/// A dry run that starts a new design on its way still goes back to the design it started from.
+#[test]
+fn a_dry_run_that_starts_a_new_design_goes_back() {
+    use crate::Backend;
+    let mut b = Headless::new(app_session());
+    let sides = json!({"length": 7, "width": 7, "height": 7, "body_name": "Mine"});
+    b.call("engine.execute", json!({"command": "solid.box", "params": sides})).unwrap();
+    let steps = json!([{"command": "file.new"}, {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]);
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": steps}));
+    let names: Vec<String> = b.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Mine"], "{r}");
+}
+
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
 /// app that does not know the field ran it on the design, which the checkpoint restores as before.
-/// With `expect` or `report` the batch is sent without `discard`.
+/// With `expect` or `report` the batch is sent as a `dry_run`, without `discard`.
 #[test]
 fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     solidcraft_engine_app::install();
@@ -9334,9 +9591,9 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
         "{body}"
     );
     assert!(body.get("discarded").is_none(), "{body}");
-    assert_eq!(methods(&b), ["engine.execute", "engine.batch", "engine.execute"]);
+    assert_eq!(methods(&b), ["engine.execute", "engine.execute", "engine.batch", "engine.execute"]);
     assert_eq!(batch_params(&b)["discard"], true);
-    assert_eq!(b.calls[2].1, forget);
+    assert_eq!(b.calls[3].1, forget);
 
     let failed = json!({
         "completed": 1, "results": [{"feature": 1}], "undone": 1, "rolled_back": true, "discarded": true,
@@ -9345,7 +9602,7 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     let (b, body, is_error) = recorded_batch(Ok(failed), json!({"dry_run": true, "commands": steps}));
     assert!(is_error, "{body}");
     assert_eq!((&body["dry_run"], &body["rolled_back"], &body["applied"]), (&json!(true), &json!(true), &json!([])), "{body}");
-    assert_eq!(b.calls[2].1, forget);
+    assert_eq!(b.calls[3].1, forget);
 
     // An app from before `discard`: no `discarded`, the checkpoint is restored.
     let plain = json!({"completed": 2, "results": [{"feature": 1}, {"body_count": 1}], "undone": 0});
@@ -9353,7 +9610,7 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     assert!(!is_error, "{body}");
     assert_eq!((&body["dry_run"], &body["rolled_back"]), (&json!(true), &json!(true)), "{body}");
     assert_eq!(batch_params(&b)["discard"], true);
-    assert_eq!(b.calls[2].1, restore);
+    assert_eq!(b.calls[3].1, restore);
 
     // `expect` and `report` read the simulated design after the batch: no `discard`.
     let (b, _, _) = recorded_batch(Ok(plain.clone()), json!({"dry_run": true, "commands": steps, "expect": {"bodies": 0}}));
@@ -9364,6 +9621,37 @@ fn batch_dry_run_drops_the_checkpoint_when_the_app_ran_it_on_a_copy() {
     // Nor a batch that is no dry run.
     let (b, _, _) = recorded_batch(Ok(plain), json!({"commands": steps}));
     assert!(batch_params(&b).get("discard").is_none(), "{:?}", b.calls);
+}
+
+/// #45157: every dry run says so to the app, which then keeps none of the library picks its steps
+/// make: a batch the client reads the changed design after, the steps of one sent one by one, and
+/// a script's. The same calls without `dry_run` are ordinary edits.
+#[test]
+fn every_dry_run_tells_the_app_that_its_steps_are_one() {
+    solidcraft_engine_app::install();
+    let assign = json!({"bodies": ["Block"], "entry": "solidcraft.builtin/material-steel"});
+    let steps = json!([{"command": "material.assign", "params": assign}]);
+    let whole = json!({"completed": 1, "results": [{}], "undone": 0});
+    let said = |b: &Recorder, method: &str| -> Vec<Value> {
+        let assigns = |p: &Value| method == "engine.batch" || p["command"] == "material.assign";
+        b.calls.iter().filter(|(m, p)| m == method && assigns(p)).map(|(_, p)| p["dry_run"].clone()).collect()
+    };
+    for dry in [true, false] {
+        let want = [if dry { json!(true) } else { Value::Null }];
+        for read in [json!({"report": true}), json!({"expect": {"bodies": 0}})] {
+            let mut args = json!({"dry_run": dry, "commands": steps});
+            args.as_object_mut().unwrap().extend(read.as_object().unwrap().clone());
+            let (b, _, _) = recorded_batch(Ok(whole.clone()), args);
+            assert_eq!(said(&b, "engine.batch"), want, "{read}: {:?}", b.calls);
+        }
+        let (b, _, _) = recorded_batch(Err("unknown method `engine.batch`".into()), json!({"dry_run": dry, "commands": steps}));
+        assert_eq!(said(&b, "engine.execute"), want, "one by one: {:?}", b.calls);
+
+        let mut b = Recorder { calls: Vec::new(), batch: Ok(whole.clone()) };
+        let source = format!("material.assign({assign})");
+        crate::tools::call_tool(&mut b, "run_script", &json!({"source": source, "dry_run": dry, "deltas": false}));
+        assert_eq!(said(&b, "engine.execute"), want, "a script: {:?}", b.calls);
+    }
 }
 
 /// Standard MCP `notifications/progress` during `batch` steps for string and integer
@@ -9800,6 +10088,75 @@ fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
     server_thread.join().unwrap();
     let measured: Value = serde_json::from_str(measured["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
+/// Over `--http` the calls of every client wait for the one running, so a cancel has to reach it
+/// while it runs (stdio's reader does the same).
+#[test]
+fn notifications_cancelled_ends_an_endless_script_over_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use solidcraft_mcp_server::{HttpConfig, HttpStop};
+
+    let token = "http-cancel-token-0123456789abcdef";
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = HttpConfig::new(token);
+    let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+    let server_thread = std::thread::spawn(move || server().serve_http_listener(listener, config));
+    let post = |session: Option<&str>, body: &Value| {
+        let payload = body.to_string();
+        let session = session.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |stream: TcpStream| {
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut body) = (String::new(), String::new());
+        while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+        reader.read_to_string(&mut body).unwrap();
+        (head, body)
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}});
+    let (head, _) = read(post(None, &init));
+    let session = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string())).unwrap();
+
+    let call = json!({"name": "run_script", "arguments": {"source": "while (true) {}", "timeout_ms": 20000}});
+    let running = post(Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}));
+    let done = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let reply = std::thread::scope(|scope| {
+        // Sent until answered: one that lands before the server has the call changes nothing.
+        scope.spawn(|| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+            let mut sent = Vec::new();
+            while !done.load(Ordering::SeqCst) && sent.len() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                sent.push(post(Some(&session), &cancel));
+            }
+        });
+        let (_, body) = read(running);
+        done.store(true, Ordering::SeqCst);
+        body
+    });
+    stop.stop();
+    server_thread.join().unwrap().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}: {reply}", started.elapsed());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["error"]["type"], "cancelled", "{body}");
 }
 
 /// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
@@ -11986,6 +12343,48 @@ fn conjure_auto_rollback_and_silent_noop_warning() {
     assert!(miss_body["conjure_warning"].as_str().is_some_and(|w| w.contains("No body geometry changed")), "{miss_body}");
 }
 
+/// Outside Conjure mode the options work when they are given, and nothing else is added to the
+/// reply (#45283).
+#[test]
+fn set_parameter_undo_and_redo_keep_to_their_options_in_every_mode() {
+    let has_gpu = renders();
+    let mut s = server();
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let volume = |s: &mut Server| tool(s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let good = volume(&mut s);
+
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm", "auto_rollback": true}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    assert!((volume(&mut s) - good).abs() < 1e-3);
+    assert!(!has_image_block(&r), "no picture was asked for");
+
+    // Asked for, a picture comes with it; a change that works stays, and has no `delta`.
+    for (name, args) in [
+        ("set_parameter", json!({"name": "hdepth", "value": "7 mm", "auto_rollback": true, "screenshot": true})),
+        ("undo", json!({"screenshot": true})),
+        ("redo", json!({"screenshot": true})),
+    ] {
+        let r = raw_tool(&mut s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{name}: {r}");
+        assert_eq!(has_image_block(&r), has_gpu, "{name}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body.get("delta").is_none(), "{name}: {body}");
+    }
+    assert!(volume(&mut s) > good, "a shallower hole");
+
+    // Without the options the change stays, broken as it is, and the reply says so.
+    let r = raw_tool(&mut s, "set_parameter", json!({"name": "hdepth", "value": "0 mm"}));
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["errors"][0]["feature"], "Hole1", "{body}");
+    assert!(body.get("delta").is_none() && !has_image_block(&r), "{body}");
+}
+
 #[test]
 fn conjure_capture_views_cross_section_and_checkpoints() {
     let has_gpu = renders();
@@ -12032,6 +12431,108 @@ fn conjure_capture_views_cross_section_and_checkpoints() {
     }
     let vol_restored = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     assert!((vol_restored - 6000.0).abs() < 1e-2, "restore_checkpoint must restore 30x20x10 box: {vol_restored}");
+}
+
+#[test]
+fn capture_views_forwards_opt_in_labels_and_visibility_overrides() {
+    // 1. Invalid `labels` fails fast at schema validation before looping views.
+    let mut s = conjure_server(false);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let bad = raw_tool(&mut s, "capture_views", json!({"labels": "invalid"}));
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(bad["error"]["message"].as_str().is_some_and(|t| t.contains("capture_views: `labels`")), "{bad}");
+
+    // 2. Deterministic mock backend verifies forwarding of labels/hide/isolate/opacity,
+    // surfacing of labelled/unlabelled/hidden, null-control omission, and camera restoration.
+    let render_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let render_calls_srv = render_calls.clone();
+    let camera_restores = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let camera_restores_srv = camera_restores.clone();
+    let initial_cam = json!({"eye": [40.0, -30.0, 25.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0], "fov": 0.56});
+    let cam_for_srv = initial_cam.clone();
+
+    let (addr, _guard) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        if method == "control.capabilities" {
+            return json!({"ok": true, "result": {"screenshot_labels": ["bodies"], "screenshot_shown": ["isolate", "hide", "opacity"]}});
+        }
+        if method == "ui.camera" {
+            if params.as_object().is_some_and(|m| !m.is_empty()) {
+                camera_restores_srv.lock().unwrap().push(params.clone());
+            }
+            return json!({"ok": true, "result": cam_for_srv});
+        }
+        if method == "ui.view" {
+            return json!({"ok": true, "result": {}});
+        }
+        if method == "ui.render" {
+            render_calls_srv.lock().unwrap().push(params.clone());
+            if let Some(path) = params["path"].as_str() {
+                let _ = std::fs::write(path, b"\x89PNG\r\n\x1a\nfake");
+            }
+            let mut res = json!({"renderer": "mock"});
+            if params.get("labels").and_then(Value::as_str) == Some("bodies") {
+                res["labels"] = json!("bodies");
+                res["labelled"] = json!(["BoxA"]);
+                res["unlabelled"] = json!([]);
+                res["hidden"] = json!(["BoxB"]);
+            }
+            return json!({"ok": true, "result": res});
+        }
+        json!({"ok": true, "result": {}})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut ms = Server::new(Box::new(remote)).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: false,
+        ..Default::default()
+    });
+    let _ = call(&mut ms, 1, "tools/list", json!({}));
+
+    // Null control: omitting overrides produces no label metadata and forwards no override keys.
+    let plain = raw_tool(&mut ms, "capture_views", json!({"views": ["iso"]}));
+    assert_ne!(plain["result"]["isError"], true, "{plain}");
+    let plain_summary: Value = serde_json::from_str(plain["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(plain_summary["views"][0].get("labelled").is_none(), "{plain_summary}");
+
+    // Opt-in overrides forwarded and label metadata surfaced per view.
+    let styled = raw_tool(
+        &mut ms,
+        "capture_views",
+        json!({
+            "views": ["top", "iso"],
+            "labels": "bodies",
+            "isolate": ["BoxA"],
+            "hide": ["BoxB"],
+            "opacity": [{"percent": 25, "bodies": ["BoxA"]}],
+        }),
+    );
+    assert_ne!(styled["result"]["isError"], true, "{styled}");
+    let styled_summary: Value = serde_json::from_str(styled["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(styled_summary["views"][0]["labelled"], json!(["BoxA"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][0]["hidden"], json!(["BoxB"]), "{styled_summary}");
+    assert_eq!(styled_summary["views"][1]["labelled"], json!(["BoxA"]), "{styled_summary}");
+
+    let calls = render_calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls[0].get("labels").is_none() && calls[0].get("hide").is_none() && calls[0].get("isolate").is_none() && calls[0].get("opacity").is_none()
+    );
+    for c in &calls[1..] {
+        assert_eq!(c["labels"], json!("bodies"), "{c}");
+        assert_eq!(c["isolate"], json!(["BoxA"]), "{c}");
+        assert_eq!(c["hide"], json!(["BoxB"]), "{c}");
+        assert_eq!(c["opacity"], json!([{"percent": 25, "bodies": ["BoxA"]}]), "{c}");
+    }
+    let restores = camera_restores.lock().unwrap();
+    assert_eq!(restores.len(), 2, "{restores:?}");
+    for r in restores.iter() {
+        for key in ["eye", "target", "up", "fov"] {
+            assert_eq!(r[key], initial_cam[key], "{r}");
+        }
+    }
 }
 
 #[test]
@@ -12815,6 +13316,59 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
 }
 
+/// Deleting a sketch behind a rollback marker whose extrude feeds a post-marker pattern leaves
+/// the post-marker feature absent from `StepState::failing`; `timeline.delete` reports it in
+/// `reply.failing`, so `run_script` surfaces it in the step delta and stops with `invalid_step`
+/// (#36073).
+#[test]
+fn run_script_surfaces_post_marker_failure_from_delete_reply() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "sketch.create({ plane: 'XY', name: 'SeedSketch' });\n\
+        sketch.rectangle.two_point({ p0: [0, 0], p1: [10, 10] });\n\
+        sketch.finish({});\n\
+        solid.extrude({ distance: 5, operation: 'new', name: 'SeedExt', body_name: 'Seed' });\n\
+        solid.pattern.rectangular({ bodies: ['Seed'], dir1: [1, 0, 0], count1: 2, spacing1: 40, name: 'Pat' });\n\
+        timeline.rollback({ position: 2 });\n\
+        timeline.delete({ feature: 'SeedSketch' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": source}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 7, "{r}");
+    assert_eq!(r["failed_step"]["command"], "timeline.delete", "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    assert_eq!(r["failed_step"]["delta"]["valid"], false, "{r}");
+    assert!(
+        r["failed_step"]["delta"]["problems"].as_array().is_some_and(|p| p.iter().any(|e| e.as_str().is_some_and(|s| s.starts_with("Pat fails: ")))),
+        "{r}"
+    );
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("Pat fails: ")), "{r}");
+}
+
+/// `batch` reports newly failing features with `name` (not `feature`): the step delta reads
+/// `name` before falling back to `"a feature"`, so each broken feature appears once in `problems`.
+#[test]
+fn batch_delta_lists_newly_failing_feature_once() {
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({
+            "commands": [
+                {"command": "parameters.add", "params": {"name": "W", "expression": "20 mm"}},
+                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "body_name": "Base"}},
+                {"command": "solid.shell", "params": {"body": "Base", "faces": [[10, 10, 20]], "thickness": 3, "name": "Hollow"}},
+            ]
+        }),
+    );
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let problems = broken["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
+    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
+}
+
 /// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
 /// that step. The block is held 5 mm off the plate by two distances, `G` and `10 mm - G`: at 8 mm
 /// they ask for 8 and 2, 6 mm apart.
@@ -13231,8 +13785,16 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
                 || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
         })
         .collect();
-    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
-    {
+    for id in [
+        "drawing.export",
+        "drawing.print",
+        "drawing.template.save",
+        "drawing.save_file",
+        "frame.export_cope_dxf",
+        "render.start",
+        "file.save",
+        "weld.library.delete",
+    ] {
         assert!(writers.contains(&id), "{id} is not seen as writing a file");
     }
     let mut s = server();
@@ -13674,6 +14236,352 @@ fn check_parameters_keeps_what_someone_else_made_meanwhile() {
             assert_eq!(body_names(&mut s), ["Ours", "Theirs"], "{edits:?} {args}");
         }
     }
+}
+
+/// What the person at the window does once a certain command has run, in [`two_designs`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Person {
+    /// Shows design B.
+    Turns,
+    /// Closes design A, which leaves B in front.
+    Closes,
+    /// Nothing: B is in front from the start, and the client names A.
+    Watches,
+    /// Saves design A, which the client names by its title, under another name.
+    Renames,
+}
+
+/// An app with two open designs, neither saved. `tabs[0]` is A, with the parameter `w` and a box;
+/// `tabs[1]` is B, with a checkpoint of its own, a box made after it and a step to redo.
+struct TwoDesigns {
+    tabs: Vec<Headless>,
+    front: usize,
+    closed: bool,
+    /// What A is called.
+    title: &'static str,
+}
+
+/// Everything a call that goes back must leave as it was: the design, its checkpoints, and what
+/// Undo and Redo hold.
+fn all_of(h: &Headless) -> (String, Vec<u64>, usize, usize) {
+    (h.session.doc.to_json(), h.session.checkpoints().collect(), h.session.undo.len(), h.session.redo.len())
+}
+
+fn names_in(h: &Headless) -> Vec<String> {
+    h.session.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+}
+
+/// [`TwoDesigns`] behind a control port, where `person` acts right after command `at`. With
+/// `same_revision` both designs say one revision, whatever changes in them.
+fn two_designs(at: &'static str, person: Person, same_revision: bool) -> (String, std::sync::Arc<std::sync::Mutex<TwoDesigns>>) {
+    use crate::Backend;
+    use std::sync::{Arc, Mutex};
+    solidcraft_engine_app::install();
+    let (mut a, mut b) = (app_session(), app_session());
+    let boxed = |name: &str| json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name});
+    a.execute("parameters.change", &json!({"name": "w", "expression": "10"})).unwrap();
+    a.execute("solid.box", &boxed("A")).unwrap();
+    b.execute("edit.checkpoint", &json!({})).unwrap();
+    b.execute("solid.box", &boxed("B")).unwrap();
+    b.execute("solid.box", &boxed("Undone")).unwrap();
+    b.execute("edit.undo", &json!({})).unwrap();
+    let front = usize::from(person == Person::Watches);
+    let app = Arc::new(Mutex::new(TwoDesigns { tabs: vec![Headless::new(a), Headless::new(b)], front, closed: false, title: "Mine" }));
+    let window = app.clone();
+    let (addr, _) = scripted_app(move |request| {
+        let (method, mut params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
+        let mut guard = window.lock().unwrap();
+        let app = &mut *guard;
+        let command = params["command"].as_str().unwrap_or("").to_owned();
+        let id = |app: &TwoDesigns, i: usize| app.tabs[i].session.document_id.clone();
+        if command == "document.list" {
+            let ids: Vec<Value> = (usize::from(app.closed)..2).map(|i| json!({"document_id": id(app, i)})).collect();
+            return json!({"ok": true, "result": {"active_document_id": id(app, app.front), "documents": ids}});
+        }
+        if command == "document.activate" {
+            app.front = 1;
+            return json!({"ok": true, "result": {"document_id": id(app, 1)}});
+        }
+        let on = match params.as_object_mut().and_then(|p| p.remove("document")) {
+            Some(named) => (usize::from(app.closed)..2).find(|i| named == json!(id(app, *i)) || *i == 0 && named == app.title),
+            None => Some(app.front),
+        };
+        let Some(on) = on else {
+            return json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"});
+        };
+        if same_revision && let Some(p) = params["params"].as_object_mut() {
+            // Always the revision the design is at.
+            p.remove("expected_revision");
+        }
+        let h = &mut app.tabs[on];
+        let before = h.session.design_revision();
+        let res = match method {
+            "engine.batch" => Err("engine.batch unavailable: the steps go one by one".to_string()),
+            _ => h.call(method, params),
+        };
+        let after = h.session.design_revision();
+        let mut reply = match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        };
+        if method == "engine.execute" {
+            reply["revisions"] = if same_revision { json!({"before": 5, "after": 5}) } else { json!({"before": before, "after": after}) };
+        }
+        if command == at {
+            app.closed |= person == Person::Closes;
+            if person == Person::Renames {
+                app.title = "Theirs";
+            }
+            app.front = 1;
+        }
+        reply
+    });
+    (addr, app)
+}
+
+/// A server bridged to [`two_designs`].
+fn server_of(addr: &str) -> Server {
+    let remote = crate::Remote::connect_with_token(addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote)).with_options(crate::Options { core_tools: false, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    s
+}
+
+fn cylinder_line(name: &str) -> String {
+    format!(r#"solid.cylinder({{diameter: 4, height: 9, operation: "new", body_name: "{name}"}});"#)
+}
+
+fn cylinder_step(name: &str) -> Value {
+    json!({"command": "solid.cylinder", "params": {"diameter": 4, "height": 9, "operation": "new", "body_name": name}})
+}
+
+/// #42039: a script or batch that names no `document` keeps to the design it began on when the
+/// person turns to another tab meanwhile. Its later steps and its way back went to the design shown
+/// by then, which lost what was made since its own checkpoint of the same number.
+#[test]
+fn a_call_goes_back_in_its_own_design_after_a_tab_change() {
+    let two = format!("{}\n{}", cylinder_line("First"), cylinder_line("Second"));
+    let steps = [cylinder_step("First"), cylinder_step("Second")];
+    let bad = json!({"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}});
+    let calls = [
+        ("run_script", json!({"source": cylinder_line("First"), "dry_run": true})),
+        ("run_script", json!({"source": two, "dry_run": true})),
+        ("run_script", json!({"source": format!("{two}\nthrow new Error('stop');")})),
+        ("batch", json!({"commands": steps, "dry_run": true, "expect": {"bodies": 3}})),
+        ("batch", json!({"commands": [steps[0], steps[1], bad]})),
+    ];
+    for (person, same_revision) in [(Person::Turns, false), (Person::Turns, true), (Person::Watches, false)] {
+        for (name, args) in &calls {
+            let (addr, app) = two_designs("solid.cylinder", person, same_revision);
+            let mut s = server_of(&addr);
+            let (before, id) = {
+                let app = app.lock().unwrap();
+                ((all_of(&app.tabs[0]), all_of(&app.tabs[1])), app.tabs[0].session.document_id.clone())
+            };
+            let mut args = args.clone();
+            if person == Person::Watches {
+                args["document"] = json!(id);
+            }
+            let body = tool_body(&raw_tool(&mut s, name, args.clone()));
+            let app = app.lock().unwrap();
+            assert_eq!(app.front, 1);
+            assert_eq!(body["rolled_back"], true, "{person:?} {same_revision} {name} {args}: {body}");
+            assert!((all_of(&app.tabs[0]), all_of(&app.tabs[1])) == before, "{person:?} {same_revision} {name} {args}: {body}");
+        }
+    }
+
+    // One that goes through leaves all its steps in the design it began on.
+    for (name, args) in [("run_script", json!({"source": two})), ("batch", json!({"commands": steps}))] {
+        let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
+        assert_eq!(names_in(&app.tabs[1]), ["B"], "{reply}");
+    }
+
+    // What it expects is measured there too, with a delta for each step or without.
+    for args in [
+        json!({"commands": steps, "expect": {"bodies": 3}}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "delta": true}),
+        json!({"commands": steps, "expect": {"bodies": 3}, "rollback": false}),
+    ] {
+        let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+        let reply = raw_tool(&mut server_of(&addr), "batch", args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(names_in(&app.lock().unwrap().tabs[0]), ["A", "First", "Second"], "{reply}");
+    }
+
+    // The checkpoint round a batch is taken and dropped there as well: B has one with its number.
+    let (addr, app) = two_designs("solid.cylinder", Person::Turns, true);
+    let before = all_of(&app.lock().unwrap().tabs[1]);
+    let held = app.lock().unwrap().tabs[0].session.checkpoints().collect::<Vec<_>>();
+    let opts = crate::Options { conjure: true, core_tools: false, ..Default::default() };
+    let reply = raw_tool(&mut server_of(&addr).with_options(opts), "batch", json!({"commands": steps, "screenshot": false}));
+    {
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A", "First", "Second"], "{reply}");
+        assert_eq!(app.tabs[0].session.checkpoints().collect::<Vec<_>>(), held, "{reply}");
+        assert!(all_of(&app.tabs[1]) == before, "{reply}");
+    }
+
+    // A batch that shows another tab itself goes on there.
+    let (addr, app) = two_designs("never", Person::Turns, false);
+    let other = app.lock().unwrap().tabs[1].session.document_id.clone();
+    let turns = json!([steps[0], {"command": "document.activate", "params": {"document_id": other}}, steps[1]]);
+    let reply = raw_tool(&mut server_of(&addr), "batch", json!({"commands": turns, "rollback": false}));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let app = app.lock().unwrap();
+    assert_eq!(names_in(&app.tabs[0]), ["A", "First"], "{reply}");
+    assert_eq!(names_in(&app.tabs[1]), ["B", "Second"], "{reply}");
+}
+
+/// Two tabs with copies of one file have one id, which the app looks up as the first of them: a call
+/// made with the second in front still goes there.
+#[test]
+fn a_script_or_batch_stays_in_the_copy_shown_of_a_file_open_twice() {
+    let copies = || {
+        let (addr, app) = two_designs("never", Person::Watches, false);
+        {
+            let mut app = app.lock().unwrap();
+            app.tabs[1].session.document_id = app.tabs[0].session.document_id.clone();
+        }
+        (addr, app)
+    };
+    for (name, args) in [("run_script", json!({"source": cylinder_line("First")})), ("batch", json!({"commands": [cylinder_step("First")]}))] {
+        let (addr, app) = copies();
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let app = app.lock().unwrap();
+        assert_eq!(names_in(&app.tabs[0]), ["A"], "{reply}");
+        assert_eq!(names_in(&app.tabs[1]), ["B", "First"], "{reply}");
+    }
+
+    // A dry run leaves both as they were either way: what it measured says which one it ran in.
+    let measured = format!("{}\ninspect.measure({{}});", cylinder_line("First"));
+    let steps = json!([cylinder_step("First"), {"command": "inspect.measure", "params": {}}]);
+    for (name, args) in [("run_script", json!({"source": measured, "dry_run": true})), ("batch", json!({"commands": steps, "dry_run": true}))] {
+        let (addr, app) = copies();
+        let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+        let before = states(&app.lock().unwrap());
+        let body = tool_body(&raw_tool(&mut server_of(&addr), name, args));
+        assert_eq!(body["rolled_back"], true, "{name}: {body}");
+        assert!(states(&app.lock().unwrap()) == before, "{name}: {body}");
+        let said = body.to_string();
+        assert!(said.contains(r#""name":"B""#) && !said.contains(r#""name":"A""#), "{name}: {body}");
+    }
+}
+
+/// #42039, for the tools that try something and put the design back on their own.
+#[test]
+fn a_check_or_export_goes_back_in_its_own_design_after_a_tab_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("part.step");
+    let calls = [
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}})),
+        ("cross_section", "inspect.section", json!({"plane": "XY", "at": 2})),
+        ("finalize_part", "solid.move", json!({"path": part.to_string_lossy(), "canonical_pose": true})),
+    ];
+    for (name, at, mut args) in calls.iter().cloned().chain(calls.iter().cloned().map(|(name, _, args)| (name, "never", args))) {
+        // The second time B is in front from the start, and the call names A.
+        let person = if at == "never" { Person::Watches } else { Person::Turns };
+        let (addr, app) = two_designs(at, person, false);
+        if person == Person::Watches {
+            args["document"] = json!(app.lock().unwrap().tabs[0].session.document_id);
+        }
+        let mut s = server_of(&addr);
+        let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+        let before = states(&app.lock().unwrap());
+        let reply = raw_tool(&mut s, name, args);
+        let app = app.lock().unwrap();
+        assert_eq!(app.front, 1, "{name}: the person turned to the other tab: {reply}");
+        assert!(states(&app) == before, "{name} {person:?}: {reply}");
+        assert!(!reply.to_string().contains("did not restore"), "{name} {person:?}: {reply}");
+        if name == "check_parameters" {
+            let body = tool_body(&reply);
+            assert_eq!(body["restored"], true, "{body}");
+            assert_eq!(body["measure"]["bodies"][0]["name"], "A", "it measures the design it tried the value in: {body}");
+        }
+    }
+}
+
+/// #42039: with its design closed meanwhile, a call touches no other one, and says so.
+#[test]
+fn a_call_whose_design_was_closed_leaves_the_others_alone() {
+    let calls = [
+        ("run_script", "solid.cylinder", json!({"source": cylinder_line("First"), "dry_run": true}), "rollback_refused"),
+        ("run_script", "solid.cylinder", json!({"source": format!("{}\n{}", cylinder_line("First"), cylinder_line("Second"))}), "rollback_refused"),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First"), cylinder_step("Second")]}), "rollback_refused"),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First")], "dry_run": true}), "restore_error"),
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}}), "restore_error"),
+    ];
+    for (name, at, args, why) in calls {
+        let (addr, app) = two_designs(at, Person::Closes, false);
+        let mut s = server_of(&addr);
+        let before = all_of(&app.lock().unwrap().tabs[1]);
+        let reply = raw_tool(&mut s, name, args);
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let body = tool_body(&reply);
+        assert!(body[why].as_str().is_some_and(|w| w.contains("was closed")), "{name}: {body}");
+        let done = if name == "check_parameters" { "restored" } else { "rolled_back" };
+        assert_eq!(body[done], false, "{name}: {body}");
+        let app = app.lock().unwrap();
+        assert!(app.closed && all_of(&app.tabs[1]) == before, "{name}: {body}");
+    }
+}
+
+/// A design that the client named by its title and that someone saves under another name meanwhile is
+/// still open, with what was tried in it: the reply warns of that and does not call it closed.
+#[test]
+fn a_design_saved_under_another_name_meanwhile_is_not_called_closed() {
+    let calls = [
+        ("run_script", "solid.cylinder", json!({"source": cylinder_line("First"), "dry_run": true})),
+        ("batch", "solid.cylinder", json!({"commands": [cylinder_step("First")], "dry_run": true})),
+        ("check_parameters", "parameters.change", json!({"set": {"w": 20}})),
+    ];
+    for (name, at, mut args) in calls {
+        let (addr, app) = two_designs(at, Person::Renames, false);
+        args["document"] = json!("Mine");
+        let before = all_of(&app.lock().unwrap().tabs[1]);
+        let reply = raw_tool(&mut server_of(&addr), name, args);
+        assert!(!reply.to_string().contains("was closed"), "{name}: {reply}");
+        let body = tool_body(&reply);
+        let done = if name == "check_parameters" { "restored" } else { "rolled_back" };
+        assert_eq!(body[done], false, "{name}: {body}");
+        if name != "run_script" {
+            assert!(body["restore_error"].as_str().is_some_and(|w| w.contains("no open design matches")), "{name}: {body}");
+            assert!(body["note"].as_str().is_some_and(|n| n.contains("STILL HOLD")), "{name}: {body}");
+        }
+        assert!(all_of(&app.lock().unwrap().tabs[1]) == before, "{name}: {body}");
+    }
+}
+
+/// #42039: a script cancelled after the person turned to another tab goes back in its own design.
+#[test]
+fn a_cancelled_script_goes_back_in_its_own_design_after_a_tab_change() {
+    use std::io::{BufRead, Write};
+    let (addr, app) = two_designs("solid.cylinder", Person::Turns, false);
+    let states = |app: &TwoDesigns| (all_of(&app.tabs[0]), all_of(&app.tabs[1]));
+    let before = states(&app.lock().unwrap());
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || server_of(&addr).serve(std::io::BufReader::new(stdin), stdout).unwrap());
+    let source = format!("{}\nwhile (true) {{}}", cylinder_line("First"));
+    let call = json!({"name": "run_script", "arguments": {"source": source}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": call})).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.lock().unwrap().front == 0 {
+        assert!(std::time::Instant::now() < until, "the cylinder was never made");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}})).unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(from_server).read_line(&mut line).unwrap();
+    drop(to_server);
+    server_thread.join().unwrap();
+    let body = tool_body(&serde_json::from_str(&line).unwrap());
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+    assert!(states(&app.lock().unwrap()) == before, "{body}");
 }
 
 /// The revisions come with the replies: nothing more is asked of the app. A script that goes

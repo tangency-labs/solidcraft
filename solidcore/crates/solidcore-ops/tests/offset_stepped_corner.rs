@@ -267,3 +267,170 @@ fn a_wall_beside_a_fold_that_runs_almost_along_it_moves_out() {
         }
     }
 }
+
+/// A part with the walls y = 0 (x < 20) and y = `slope` (x - 20) in front and y = 30 behind, from
+/// x = 0 to 40, whose bottom and top fold where the two walls meet: they pass z = 0 and z = 40 at
+/// x = 20, with the slopes `lower` and `upper` before and after it. And its volume: its section at x
+/// is a square in x at most on each side of 20, so Simpson's rule is exact.
+fn folded_at_both_ends(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> (Body, f64) {
+    let height = |base: f64, [left, right]: [f64; 2], x: f64| {
+        base + (x - 20.0) * if x < 20.0 { left } else { right }
+    };
+    let far = slope * 20.0;
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, far],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [-5.0, height(0.0, lower, -5.0)],
+        [20.0, 0.0],
+        [45.0, height(0.0, lower, 45.0)],
+        [45.0, height(40.0, upper, 45.0)],
+        [20.0, 40.0],
+        [-5.0, height(40.0, upper, -5.0)],
+    ];
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let b = combine(
+        prism(&Plane::XY, &plan, -60.0, 100.0),
+        prism(&upright, &side, -100.0, 100.0),
+        BooleanOp::Intersect,
+    );
+    let section = |x: f64| {
+        let front = (slope * (x - 20.0)) * if x < 20.0 { 0.0 } else { 1.0 };
+        (30.0 - front) * (height(40.0, upper, x) - height(0.0, lower, x))
+    };
+    let half = |a: f64| 20.0 / 6.0 * (section(a) + 4.0 * section(a + 10.0) + section(a + 20.0));
+    (b, half(0.0) + half(20.0))
+}
+
+/// Each wall in turn moved out or in and back by as much, where the bottom and the top both fold at
+/// the walls' corner: the part is as it was, with as many faces.
+///
+/// After the first move a short edge stands at each fold, and the move back closes it to a point.
+/// The wall closes one at each end, which was refused as an edge that vanishes
+/// (tangency-labs/solidcraft#39955).
+#[test]
+fn a_wall_moved_beside_two_folds_goes_back() {
+    let ends = [([0.4, -0.2], [-0.2, 0.7]), ([-0.3, 0.1], [0.25, 0.45])];
+    let mut wrong = Vec::new();
+    for slope in [-0.5_f64, 0.5] {
+        let length = (1.0 + slope * slope).sqrt();
+        let walls = [
+            ([5.0, 0.0, 20.0], [0.0, -1.0]),
+            ([35.0, 15.0 * slope, 20.0], [slope / length, -1.0 / length]),
+        ];
+        // at the inside corner the first move in is refused
+        let moves: &[f64] = if slope < 0.0 {
+            &[0.3, 1.5, 3.0]
+        } else {
+            &[-1.5, -0.3, 0.3, 3.0]
+        };
+        for (lower, upper) in ends {
+            let (start, want) = folded_at_both_ends(slope, lower, upper);
+            is_right(&start, want);
+            let faces = start.to_record().unwrap().0.faces.len();
+            for &d in moves {
+                for ([px, py, pz], [x, y]) in walls {
+                    let what = format!("slope {slope}, {lower:?} {upper:?}, y {py} by {d}");
+                    let b = start.copy().unwrap();
+                    let there = [px + d * x, py + d * y, pz];
+                    let by = |at: [f64; 3], d: f64| {
+                        let order = b.to_record().unwrap().1;
+                        let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+                        offset_faces(&b, &order, &[f], d)
+                    };
+                    let done = by([px, py, pz], d).and_then(|()| by(there, -d));
+                    if let Err(e) = done {
+                        wrong.push(format!("{what}: {e}"));
+                        continue;
+                    }
+                    is_right(&b, want);
+                    let left = b.to_record().unwrap().0.faces.len();
+                    if left != faces {
+                        wrong.push(format!("{what}: {left} faces, not {faces}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A part cut 18.4 high out of a block of 1000: its wall is a small piece of the plane it lies
+/// on, of which the search for room behind the wall found one point, beside an edge, and moving
+/// the wall back in after it had moved out 0.827 was refused for want of room
+/// (tangency-labs/solidcraft#39955).
+///
+/// The lower face falls by half of the way past the crease, so the volume is the plan's area
+/// times the height, and half the first moment of the plan's piece past the crease.
+#[test]
+fn a_wall_that_is_a_small_piece_of_its_plane_goes_back() {
+    let top = 18.448_392_965_707_612;
+    let along = [0.961_799_568_742_818_8, -0.273_754_615_606_984_4];
+    let plan = [
+        [-17.432_492_503_388_04, 0.0],
+        [0.0, 0.0],
+        [33.132_722_541_690_17, -20.523_647_087_161_37],
+        [33.646_674_145_920_56, 44.113_496_572_961_33],
+        [-17.067_069_384_602_384, 44.113_496_572_961_33],
+    ];
+    let block = prism(&Plane::XY, &plan, -500.0, 500.0);
+    let upright = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(along[0], along[1], 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let side = [
+        [-250.0, 0.0],
+        [0.0, 0.0],
+        [250.0, -125.0],
+        [250.0, top],
+        [-250.0, top],
+    ];
+    let b = combine(
+        block,
+        prism(&upright, &side, -350.0, 350.0),
+        BooleanOp::Intersect,
+    );
+
+    // a polygon's area, and its first moment over the way past the crease
+    let past = |p: [f64; 2]| p[0] * along[0] + p[1] * along[1];
+    let sums = |points: &[[f64; 2]]| {
+        let next = points.iter().cycle().skip(1);
+        points
+            .iter()
+            .zip(next)
+            .fold([0.0; 2], |[area, moment], (&p, &q)| {
+                let twice = p[0] * q[1] - q[0] * p[1];
+                [
+                    area + twice / 2.0,
+                    moment + twice * (past(p) + past(q)) / 6.0,
+                ]
+            })
+    };
+    let mut beyond = Vec::new();
+    for (&p, &q) in plan.iter().zip(plan.iter().cycle().skip(1)) {
+        let (a, b) = (past(p), past(q));
+        if a >= 0.0 {
+            beyond.push(p);
+        }
+        if a * b < 0.0 {
+            let t = a / (a - b);
+            beyond.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+        }
+    }
+    let want = sums(&plan)[0] * top + sums(&beyond)[1] / 2.0;
+    for (y, d) in [(0.0, 0.827), (-0.827, -0.827)] {
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [-8.7, y, 9.2], 1e-3).unwrap();
+        offset_faces(&b, &order, &[f.expect("the wall")], d).unwrap();
+    }
+    is_right(&b, want);
+}
