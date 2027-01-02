@@ -316,6 +316,7 @@ struct CalcState {
 
 /// The locals of the trace (:2028-2090), set by C3.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent locals, and one of ours
 struct TraceLocals {
     /// `sDomain1`, `sDomain2` after `SetupOffsetExtension`.
     domains: [Extent2d; 2],
@@ -331,6 +332,9 @@ struct TraceLocals {
     extend_before: bool,
     /// `bExtendAfter` (the local).
     extend_after: bool,
+    /// Not upstream (#44221): the trace runs to an end where the offsets are a hair off
+    /// touching ([`offsets_nearly_touch_at`]).
+    end_nearly_touches: bool,
 }
 
 impl CalcState {
@@ -367,6 +371,7 @@ impl CalcState {
                 reverse_tracing: false,
                 extend_before: false,
                 extend_after: false,
+                end_nearly_touches: false,
             },
         }
     }
@@ -2566,6 +2571,48 @@ fn c3_make_intersector<'s>(
     Ok(fi)
 }
 
+/// Not upstream (#44221): whether the offsets' normals at the through point `at` are parallel
+/// to within `EFF_ZERO_RAD`, as `c6_compute_point_values` judges a tangent point.
+fn offsets_touch_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<bool> {
+    Ok(offsets_angle_at(ops, cx, st, at)? < crate::math::EFF_ZERO_RAD)
+}
+
+/// Whether the offsets touch at the through point `at` within the angle the kernel takes two
+/// faces for tangent at (`ANG_TOL_DEG`).
+fn offsets_nearly_touch_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<bool> {
+    Ok(offsets_angle_at(ops, cx, st, at)?
+        < crate::geom::tol::ANG_TOL_DEG * (crate::math::PI / 180.0))
+}
+
+/// The sine of the angle between the offsets' normals at the through point `at`.
+fn offsets_angle_at(
+    ops: &mut dyn FilletSolverOps,
+    cx: &Cx<'_>,
+    st: &CalcState,
+    at: TsRef,
+) -> Result<f64> {
+    use crate::intersect::surface_intersector::p1::SrfIndex;
+
+    let point = st.store.get(cx.fillets, at)?;
+    let (uv0, uv1) = (
+        point.uv_pos(SrfIndex::First),
+        point.uv_pos(SrfIndex::Second),
+    );
+    let n0 = offset_evaluate_normal(cx.k, ops, 0, uv0)?;
+    let n1 = offset_evaluate_normal(cx.k, ops, 1, uv1)?;
+    Ok(n0.cross(n1).length())
+}
+
 /// The vertices a tip's rails run to.
 fn rail_far_ends(
     fillets: &FilletBrep,
@@ -2657,10 +2704,39 @@ fn c3_trace_start(
         // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
         // rails meet at the vertex there, so the offsets touch at the ball's centre and a
         // trace toward it runs past it.
-        if matches!(
+        //
+        // Not upstream (#44221): so is an end where the offsets' normals are parallel, however
+        // the corner that found it typed it (`compute_point_values` leaves every point a
+        // crossing): an edge along which the faces turn tangent at its end, as a loft's side
+        // that leaves a block's face. The offsets' other branch passes through it, and a trace
+        // toward it stops short. Both ends so leave the order as it is.
+        let typed_tangent = matches!(
             st.store.get(cx.fillets, end)?.point_type,
             IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
-        ) {
+        );
+        let turns_tangent = !typed_tangent
+            && offsets_touch_at(ops, cx, st, end)?
+            && match st.tsect_pnts.first() {
+                Some(&first) if first != end => !offsets_touch_at(ops, cx, st, first)?,
+                _ => false,
+            };
+        // Not upstream (#44221): an end a hair off touching, as a sketch's rounding leaves one,
+        // is no tangency to start from: the offsets' branches come apart beside it, and the
+        // normals' cross product changes side. The trace runs to it from the regular end, and
+        // closes onto it where the offsets run together.
+        let mut from_regular_end = false;
+        if let (false, false, Some(&first)) = (typed_tangent, turns_tangent, st.tsect_pnts.first())
+        {
+            let crossing =
+                st.store.get(cx.fillets, first)?.point_type == IntersectionPointType::Crossing;
+            if crossing && first != end {
+                let first_near = offsets_nearly_touch_at(ops, cx, st, first)?;
+                let last_near = offsets_nearly_touch_at(ops, cx, st, end)?;
+                st.trace.end_nearly_touches = first_near != last_near;
+                from_regular_end = first_near && !last_near;
+            }
+        }
+        if typed_tangent || turns_tangent || from_regular_end {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
@@ -3136,6 +3212,7 @@ fn c4_trace(
             approx_tol_3d: st.trace.approx_tol_3d,
             ang_tol_rad: st.trace.angle_tol,
         };
+        fi.base.base.end_nearly_touches = st.trace.end_nearly_touches;
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
         let stat = do_point_intersection(fi, ops, cx, &mut points, args);
         // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces at the

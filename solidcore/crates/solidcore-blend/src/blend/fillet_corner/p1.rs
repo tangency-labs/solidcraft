@@ -141,6 +141,7 @@
 use crate::math::det;
 use std::collections::BTreeMap;
 
+use crate::blend::blend_corner::proved_trim::proved_trim_gap;
 use crate::blend::fillet_corner::p2::{
     is_b_spline_kind, no_cross_section_geom, no_curve, no_fillet_geom, no_fillet_surface,
     no_rail_curve, no_surface, patch_miss,
@@ -1346,6 +1347,15 @@ pub(crate) fn check_nx1_degeneracy_status_tol(
 
 const OP_VERT_GEOM: &str = "blend::fillet_corner::p1::calc_corner_vert_geom";
 const OP_EDGE_GEOM: &str = "blend::fillet_corner::p1::calc_corner_edge_geom";
+/// Not upstream (#44221): how far apart (mm) two faces' offsets may be over the whole way between
+/// two ends of a round for the two to be one end ([`FilletCorner::end_at_touch`]): what the
+/// solve of a rail's end leaves between them, far below any modelling tolerance.
+const TOUCHING_FACES_GAP: f64 = 1.0e-8;
+/// Not upstream (#44221): how far apart, in approximation tolerances, the two ends of a round may
+/// be to be asked whether they are one end ([`FilletCorner::end_at_touch`]). Ends farther apart
+/// are two, and the offsets are not evaluated for them: a fillet of a 0.69.0 design was refused
+/// after such an evaluation (#37198's bar).
+const TOUCHING_ENDS_APART: f64 = 10.0;
 const OP_DEGENERACY: &str = "blend::fillet_corner::p1::check_and_fix_degeneracy";
 const OP_END_PATCH: &str = "blend::fillet_corner::p1::create_end_patch";
 
@@ -2518,6 +2528,150 @@ impl FilletCorner {
         Ok(true)
     }
 
+    /// Not upstream (#44221): which of the two rail ends of an End lies on the filleted vertex
+    /// (`corner_point`), where the other is the same end of the round although it is past the
+    /// corner's tolerance: the faces turn tangent there, and the ball touches both between the
+    /// two. The offsets are within [`TOUCHING_FACES_GAP`] of each other at nine places on the
+    /// way, and proved within the corner's tolerance over all of it ([`proved_trim_gap`]).
+    ///
+    /// Faces that a sketch's rounding leaves 1e-5 radians off tangent cross twice beside the
+    /// vertex, and the ball that touches both sits at either crossing: one rail's end was the
+    /// vertex and the other's 1e-4 mm along the end face, with no round between them to cut.
+    ///
+    /// # Errors
+    /// Those of the topology lookups; a cancelled or unported evaluation's.
+    fn end_at_touch<'s>(
+        &self,
+        k: &Kernel,
+        pseudo: &FilletBrep,
+        corner_point: Point3,
+        solver: &impl Fn(FilletSolverId) -> Result<&'s FilletSolver>,
+    ) -> Result<Option<usize>> {
+        let (FilletCornerKind::NByOne, &[one, other]) = (self.kind, self.vertices.as_slice())
+        else {
+            return Ok(None);
+        };
+        let mut ends = [[Point2::ZERO; 2]; 2];
+        let mut slots = None;
+        for (fv, end) in [one, other].into_iter().zip(&mut ends) {
+            if !pseudo.fillet_vertex(fv)?.is_processed() {
+                return Ok(None);
+            }
+            // the rail's own end: its intersection point has the place on both faces
+            let mut rail_ends = Vec::new();
+            for vu in vertex::vertexuses(pseudo.brep(), fv)? {
+                let Some(eu) = eu1::vertexuse_edgeuse(pseudo.brep(), vu)? else {
+                    continue;
+                };
+                let Some(rail) = eu1::edge(pseudo.brep(), eu)? else {
+                    continue;
+                };
+                let Some(geom) = pseudo.fillet_edgeuse(eu)?.fillet_geom else {
+                    continue;
+                };
+                if self.edges.contains(&rail) {
+                    continue;
+                }
+                if let Some(id) = pseudo.geom(geom)?.solver {
+                    rail_ends.push((vu, id));
+                }
+            }
+            let &[(vu, id)] = rail_ends.as_slice() else {
+                return Ok(None);
+            };
+            if slots.is_some_and(|known| known != id) {
+                return Ok(None);
+            }
+            slots = Some(id);
+            let point = pseudo.fillet_vertexuse(vu)?.tsect_pnt();
+            *end = [
+                point.uv_pos(SrfIndex::First),
+                point.uv_pos(SrfIndex::Second),
+            ];
+        }
+        let Some(id) = slots else {
+            return Ok(None);
+        };
+        let base = solver(id)?;
+        let (Some(first), Some(second)) = (base.surface(0)?, base.surface(1)?) else {
+            return Ok(None);
+        };
+        let between = pseudo
+            .vertex_point(one)?
+            .distance(pseudo.vertex_point(other)?);
+        if between > TOUCHING_ENDS_APART * self.approx_tol_3d {
+            return Ok(None);
+        }
+        let offsets = [&first.surface, &second.surface];
+        let [one_uv, other_uv] = ends;
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let mut at = [Point3::ZERO; 2];
+            let mut normals = [Vec3::ZERO; 2];
+            for (((offset, a), b), (at, normal)) in offsets
+                .into_iter()
+                .zip(one_uv)
+                .zip(other_uv)
+                .zip(at.iter_mut().zip(&mut normals))
+            {
+                let uv = a + (b - a) * t;
+                let evaluated = offset.surface.evaluate_point(k, uv).and_then(|p| {
+                    Ok((
+                        p,
+                        offset
+                            .surface
+                            .evaluate_normal(k, uv, Side::Left, Side::Left)?,
+                    ))
+                });
+                match evaluated {
+                    Ok((p, n)) => (*at, *normal) = (p, n),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
+            let [p0, p1] = at;
+            let [n0, n1] = normals;
+            // the gap is what lies across the offsets: along them the two places are only as near
+            // as the faces' parametrizations run alike
+            let apart = p1 - p0;
+            if apart.dot(n0).abs() > TOUCHING_FACES_GAP
+                || apart.length() > self.approx_tol_3d
+                || n0.cross(n1).length() > crate::geom::tol::ANG_TOL_DEG * (PI / 180.0)
+            {
+                return Ok(None);
+            }
+        }
+        // between the samples: each offset is proved within half the tolerance of one straight run,
+        // so the two are within the tolerance of each other all the way
+        let from = first.surface.surface.evaluate_point(k, one_uv[0])?;
+        let to = first.surface.surface.evaluate_point(k, other_uv[0])?;
+        let run = Curve::from(BSplineCurve::create_line_segment(3, from, to)?);
+        for ((offset, a), b) in offsets.into_iter().zip(one_uv).zip(other_uv) {
+            let way = BSplineCurve::create_line_segment(
+                2,
+                Point3::new(a.x, a.y, 0.0),
+                Point3::new(b.x, b.y, 0.0),
+            )?;
+            let proved = proved_trim_gap(
+                k,
+                &Surface::from(offset.surface.clone()),
+                &Curve::from(way),
+                &run,
+                run.natural_interval(),
+                0.5 * self.approx_tol_3d,
+            )?;
+            if proved.is_none() {
+                return Ok(None);
+            }
+        }
+        for (i, fv) in [one, other].into_iter().enumerate() {
+            if pseudo.vertex_point(fv)?.distance(corner_point) <= self.approx_tol_3d {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
+    }
+
     /// `CheckAndFixDegeneracy`: a corner whose processed fillet vertices all lie within
     /// the corner's approximation tolerance of the filleted vertex is degenerate: its
     /// corner edges are deleted (and dropped from the executive's topology edges), its
@@ -2578,8 +2732,16 @@ impl FilletCorner {
         let corner_vertex = self.vertex.ok_or_else(null)?;
         let corner_pnt = target.vertex(corner_vertex)?.point;
 
+        let mut one_touching_end = false;
         if !self.vertices_are_degenerate(pseudo, corner_pnt)? {
-            return Ok(false);
+            let Some(at_corner) = self.end_at_touch(k, pseudo, corner_pnt, &solver)? else {
+                return Ok(false);
+            };
+            one_touching_end = true;
+            // the end on the vertex is the one kept below
+            if at_corner == 1 {
+                self.vertices.reverse();
+            }
         }
 
         // arrive here when all corner filletVertices are within tolerance
@@ -2606,9 +2768,12 @@ impl FilletCorner {
                 // move vertexuse to 1st FilletVertex
                 move_vertexuse(pseudo, vu, fv, fv0)?;
 
-                // set associated TsectPnt type to SM_IP_SINGULARITY
-                pseudo.fillet_vertexuse_mut(vu)?.tsect_pnt_mut().point_type =
-                    IntersectionPointType::Singularity;
+                // set associated TsectPnt type to SM_IP_SINGULARITY (not where the offsets are
+                // a hair off touching: the trace has to run to such an end, not from it)
+                if !one_touching_end {
+                    pseudo.fillet_vertexuse_mut(vu)?.tsect_pnt_mut().point_type =
+                        IntersectionPointType::Singularity;
+                }
             }
 
             // delete the FilletVertex
@@ -2688,15 +2853,17 @@ impl FilletCorner {
             // tangent there (`FilletCorner::create`'s Turn of two edges), shrink to it:
             // their section there is the vertex on both faces, so the position on the
             // other rail's face is the vertex's too (not left unset).
-            if pinch {
+            if pinch || one_touching_end {
                 // Not upstream (#31367): every rail end of a pinch is the merged point, the
                 // first corner vertex's own too (the upstream loop above marks only those
                 // it moves): which side's vertex is first is the ring's order, and a trace
                 // ending at an unmarked one runs past the pinch (`c3_trace_start`).
-                pseudo
-                    .fillet_vertexuse_mut(fil_vu)?
-                    .tsect_pnt_mut()
-                    .point_type = IntersectionPointType::Singularity;
+                if pinch {
+                    pseudo
+                        .fillet_vertexuse_mut(fil_vu)?
+                        .tsect_pnt_mut()
+                        .point_type = IntersectionPointType::Singularity;
+                }
                 let other_srf = if rail_index == 0 {
                     SrfIndex::Second
                 } else {
