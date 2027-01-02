@@ -733,11 +733,17 @@ impl Choice {
         Choice { pose, study, ..self.clone() }
     }
 
-    /// The same choice with its modelled threads cut, as they are in the design, whether or not its view
-    /// draws them as symbols: the key of the session to read a shape or a mass from. The bodies of a copy
-    /// with thread symbols lack the threads' grooves ([`copy_for`]).
-    pub fn with_threads_cut(&self) -> Choice {
-        Choice { thread_symbols: false, ..self.clone() }
+    /// The design in row `configuration` of its table, or as it is, with its parts where it places them,
+    /// and its modelled threads as symbols (`thread_symbols`) or cut: the key of the session to read a
+    /// mass or a parts list from, which no position changes.
+    pub fn placed(configuration: Option<u64>, thread_symbols: bool) -> Choice {
+        Choice { configuration, thread_symbols, ..Choice::default() }
+    }
+
+    /// Whether its modelled threads are thread symbols: the bodies of its copy lack their grooves
+    /// ([`copy_for`]).
+    pub fn thread_symbols(&self) -> bool {
+        self.thread_symbols
     }
 
     /// Whether it draws the design as it places its parts, as the default choice does.

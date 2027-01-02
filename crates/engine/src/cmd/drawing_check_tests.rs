@@ -2041,65 +2041,136 @@ fn a_sheet_of_the_active_configuration_makes_no_copy_of_the_design() {
     assert_eq!(read(&s), (0, 0), "both of the active configuration by its name");
 }
 
-/// A view that draws its modelled threads as symbols is told the mass its configuration has with them cut, as
-/// the title block prints it (#43638): `Same` has nothing to list, alone or beside a view with the threads
-/// cut, whichever of the two has the symbols, and `Long` has the mass the sheet prints once it is active.
-///
-/// By hand, for steel of 7.85 g/cm³: a rod 64 mm across loses to an M64x6 thread, in each pitch P = 6, a
-/// ring as deep as 5H/8 (H = P√3/2), 7P/8 wide at the surface and P/4 at its root.
-#[test]
-fn a_view_with_thread_symbols_is_read_with_its_threads_cut_in_another_configuration() {
-    let by_hand = |length: f64| {
-        let (pitch, pi) = (6.0, std::f64::consts::PI);
-        let (wide, narrow, deep) = (7.0 * pitch / 8.0, pitch / 4.0, 5.0 / 8.0 * pitch * 3f64.sqrt() / 2.0);
-        let middle = 32.0 - deep / 3.0 * (wide + 2.0 * narrow) / (wide + narrow);
-        let ring = (wide + narrow) / 2.0 * deep * 2.0 * pi * middle;
-        format!("{:.2} kg", (pi * 32.0 * 32.0 - ring / pitch) * length * 7.85e-6)
-    };
-    let (short, long) = (by_hand(24.0), by_hand(36.0));
-    assert_eq!((short.as_str(), long.as_str()), ("0.54 kg", "0.81 kg"), "0.61 kg and 0.91 kg with no thread cut");
+/// The mass by hand, as a title block prints it, of a steel rod (7.85 g/cm³) 64 mm across and `length` long with
+/// an M64x6 thread cut along it: the thread takes, in each pitch P = 6, a ring as deep as 5H/8 (H = P√3/2),
+/// 7P/8 wide at the surface and P/4 at its root.
+fn rod_by_hand(length: f64) -> String {
+    let (pitch, pi) = (6.0, std::f64::consts::PI);
+    let (wide, narrow, deep) = (7.0 * pitch / 8.0, pitch / 4.0, 5.0 / 8.0 * pitch * 3f64.sqrt() / 2.0);
+    let middle = 32.0 - deep / 3.0 * (wide + 2.0 * narrow) / (wide + narrow);
+    let ring = (wide + narrow) / 2.0 * deep * 2.0 * pi * middle;
+    format!("{:.2} kg", (pi * 32.0 * 32.0 - ring / pitch) * length * 7.85e-6)
+}
 
+/// The rod of [`rod_by_hand`], and a drawing of it, open, with a parts list and two views of `Same`. `Default`,
+/// which is active, and `Same` have it 24 mm long, `Long` 36 mm and `Half` 12 mm. The two views and the sheet.
+fn threaded_rod() -> (Session, [Value; 2], Value) {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "l", "expression": "24 mm"}));
     run(&mut s, "solid.cylinder", json!({"radius": 32, "height": "l", "body_name": "Rod"}));
     run(&mut s, "material.assign", json!({"bodies": ["Rod"], "material": "Steel"}));
     run(&mut s, "solid.thread", json!({"face": [32, 0, 12], "designation": "M64x6", "modeled": true}));
     run(&mut s, "config.configure", json!({"params": ["l"]}));
-    for (name, length) in [("Same", "24 mm"), ("Long", "36 mm")] {
+    for (name, length) in [("Same", "24 mm"), ("Long", "36 mm"), ("Half", "12 mm")] {
         run(&mut s, "config.row", json!({"name": name, "values": {"l": length}}));
     }
     run(&mut s, "config.activate", json!({"row": "Default"}));
     let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
-    let mass = |s: &mut Session| {
-        let cells = run(s, "drawing.inspect", json!({}))["sheets"][0]["title_block_cells"].clone();
-        cells.as_array().unwrap().iter().find(|cell| cell["name"] == "mass").unwrap()["text"].clone()
-    };
-    assert_eq!(mass(&mut s), short);
+    run(&mut s, "drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}));
+    let views = [100.0, 200.0].map(|x| {
+        let base = json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "Same"});
+        run(&mut s, "drawing.view.base", base)["view"].clone()
+    });
+    (s, views, sheet)
+}
 
-    let base = |x: f64| json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [x, 150], "configuration": "Same"});
-    let set = |s: &mut Session, view: &Value, set: Value| run(s, "drawing.view.edit", json!({"view": view, "set": set}));
-    let first = run(&mut s, "drawing.view.base", base(100.0))["view"].clone();
-    set(&mut s, &first, json!({"thread_symbols": true}));
-    let reply = checked(&mut s, json!({}));
-    assert!(of_kind(&reply, "other_configuration").is_empty(), "alone: {reply}");
-    let second = run(&mut s, "drawing.view.base", base(200.0))["view"].clone();
-    for (cut, symbols) in [(&second, &first), (&first, &second)] {
-        set(&mut s, cut, json!({"thread_symbols": null}));
-        set(&mut s, symbols, json!({"thread_symbols": true}));
-        let reply = checked(&mut s, json!({}));
-        assert!(of_kind(&reply, "other_configuration").is_empty(), "beside a view with the threads cut: {reply}");
+/// A sheet whose views draw their modelled threads as symbols is told of another configuration without a
+/// thread being cut for it (#43638): the design and the configuration are both read with the threads as
+/// symbols. `Same` has nothing to list, and `Long` is told to have a different mass, with no number, as
+/// that one is of uncut threads. Where a view has the threads cut, whichever of the two it is, its copy is the
+/// only one made, and the mass is the one a title block prints.
+#[test]
+fn a_view_with_thread_symbols_tells_of_another_configuration_without_cutting_a_thread() {
+    use solidcraft_doc::drawing_view::ViewConfiguration;
+    let (short, long) = (rod_by_hand(24.0), rod_by_hand(36.0));
+    assert_eq!((short.as_str(), long.as_str()), ("0.54 kg", "0.81 kg"), "0.61 kg and 0.91 kg with no thread cut");
+    let (mut s, views, sheet) = threaded_rod();
+    let cases = [
+        ("Same", [true, true]),
+        ("Same", [true, false]),
+        ("Same", [false, true]),
+        ("Long", [true, true]),
+        ("Long", [true, false]),
+        ("Long", [false, true]),
+        ("Long", [false, false]),
+    ];
+    for (shows, symbols) in cases {
+        for (view, symbols) in views.iter().zip(symbols) {
+            run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": shows, "thread_symbols": symbols}}));
+        }
+        let d = s.drawing("test").unwrap().clone();
+        let mut sessions = ViewSessions::new(&s);
+        let found = other_configuration(&s, &mut sessions, &d, &[id(&sheet)]);
+        let case = format!("{shows}, symbols {symbols:?}: {:?}", found.iter().map(|f| &f.why).collect::<Vec<_>>());
+        let uncut = symbols == [true, true];
+        if shows == "Same" {
+            assert!(found.is_empty(), "{case}");
+        } else {
+            let block = found.iter().find(|f| f.object.kind == CheckedKind::TitleBlock).unwrap_or_else(|| panic!("{case}"));
+            let there = if uncut { "different".to_string() } else { format!("\"{long}\"") };
+            let why = format!(
+                "its mass is \"{short}\", from the active configuration `Default`, but every view on the sheet shows `Long`, where it is {there}:"
+            );
+            assert!(block.why.starts_with(&why), "{case}");
+            let list = found.iter().find(|f| f.object.kind == CheckedKind::Table).unwrap_or_else(|| panic!("{case}"));
+            assert!(
+                found.len() == 2 && list.why.starts_with("its mass in row 1 is ") && list.why.contains("where it is different") == uncut,
+                "{case}"
+            );
+        }
+        // With symbols only, a copy of the configuration and one of the design, both with the symbols.
+        assert_eq!(sessions.copies(), if uncut { 2 } else { 1 }, "{case}");
+        let mut view = d.resolve_view(id(&views[0])).unwrap();
+        for configuration in [view.configuration.value, ViewConfiguration::Active] {
+            (view.configuration.value, view.thread_symbols.value) = (configuration, true);
+            let choice = sessions.choice(&view);
+            assert_eq!(sessions.made(&choice).is_some(), uncut, "{case}");
+        }
     }
-
-    for view in [&first, &second] {
-        set(&mut s, view, json!({"configuration": "Long"}));
-    }
-    let why = other_why(&checked(&mut s, json!({})), &sheet);
-    let told = format!(
-        "its mass is \"{short}\", from the active configuration `Default`, but every view on the sheet shows `Long`, where it is \"{long}\":"
-    );
-    assert!(why.starts_with(&told), "{why}");
     with_the_model(&mut s, |s| run(s, "config.activate", json!({"row": "Long"})));
-    assert_eq!(mass(&mut s), long, "as the sheet prints once `Long` is active");
+    let cells = run(&mut s, "drawing.inspect", json!({}))["sheets"][0]["title_block_cells"].clone();
+    let mass = cells.as_array().unwrap().iter().find(|cell| cell["name"] == "mass").unwrap();
+    assert_eq!(mass["text"], long, "as the sheet prints once `Long` is active");
+}
+
+/// Two configurations shown, one of them only with thread symbols: each has what can be said of it (#43638).
+#[test]
+fn a_mass_of_cut_threads_is_given_beside_another_configuration_with_symbols() {
+    let (mut s, [symbols, cut], sheet) = threaded_rod();
+    run(&mut s, "drawing.view.edit", json!({"view": symbols, "set": {"configuration": "Long", "thread_symbols": true}}));
+    run(&mut s, "drawing.view.edit", json!({"view": cut, "set": {"configuration": "Half"}}));
+    let why = other_why(&checked(&mut s, json!({})), &sheet);
+    let half = rod_by_hand(12.0);
+    assert!(why.contains("different in `Long`") && why.contains(&format!("\"{half}\" in `Half`")), "{why}");
+}
+
+/// What a view does to where the parts are is left out of what its configuration prints (#43638): with
+/// its exploded view deleted it is a placeholder, and the sheet is still told of, from one copy, also
+/// beside a second view of that configuration, exploded or not.
+#[test]
+fn a_sheet_of_another_configuration_is_told_of_when_its_exploded_view_is_gone() {
+    let (mut s, view, _, sheet) = bolted("One bolt");
+    let read = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let mut sessions = ViewSessions::new(s);
+        let found = other_configuration(s, &mut sessions, &d, &[id(&sheet)]);
+        (found.into_iter().map(|f| f.why).collect::<Vec<_>>(), sessions.copies())
+    };
+    let assembled = read(&s);
+    assert_eq!((assembled.0.len(), assembled.1), (2, 1), "{assembled:?}");
+    let [apart, gone] = ["Apart", "Gone"].map(|name| {
+        let moves = json!([{"occurrence": "Base", "translate": [0, 0, -30]}]);
+        with_the_model(&mut s, |s| run(s, "explode.create", json!({"name": name, "moves": moves})))["view"].clone()
+    });
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"exploded": gone}}));
+    assert_eq!(read(&s), assembled, "exploded");
+    with_the_model(&mut s, |s| run(s, "explode.delete", json!({"view": gone})));
+    assert_eq!(read(&s), assembled, "its exploded view deleted");
+    let base = json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [120, 80], "configuration": "One bolt"});
+    let top = run(&mut s, "drawing.view.base", base)["view"].clone();
+    assert_eq!(read(&s), assembled, "beside a view with its parts in place");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"exploded": apart}}));
+    assert_eq!(read(&s), assembled, "beside an exploded one");
 }
 
 /// A configuration with the same numbers has nothing to list. Views of two others are listed with both
