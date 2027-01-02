@@ -204,7 +204,8 @@ leaves its sketch unread.
 ## Changing a curve
 
 Right-click the curve and choose **Edit Equation Curve**. The same window opens with the rules
-in it; change them and click **OK**.
+in it; change them and click **OK**. What is joined to the curve's start or end, or built on it (a
+construction point, an extrude up to it), stays there when the curve gets longer or shorter.
 
 ## When something goes wrong
 
