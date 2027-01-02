@@ -257,6 +257,37 @@ fn a_face_left_out_by_the_marker_or_a_configuration_is_hidden_and_a_deleted_one_
 }
 
 #[test]
+fn a_markup_on_an_edge_of_a_suppressed_boss_chamfer_or_fillet_is_hidden() {
+    let (mut s, _dir) = session("feature-edges");
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
+    let hole = json!({"radius": 5, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    let boss = json!({"radius": 4, "height": 5, "base": [45, 20, 10], "operation": "join", "targets": ["Plate"], "name": "Boss"});
+    run(&mut s, "solid.cylinder", boss);
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 20, 10]], "distance": 1, "name": "Chamfer"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 20, 0]], "radius": 1, "name": "Fillet"}));
+    for (feature, edge) in [
+        // The boss's foot, the chamfer's edge on the hole's wall, the fillet's edge on the plate's bottom.
+        ("Boss", "F1:+z|F3:side"),
+        ("Chamfer", "F2:side|F4:blend(F1:+z|F2:side)"),
+        ("Fillet", "F1:-z|F5:blend(F1:-z|F2:side)"),
+    ] {
+        let id = mark(&mut s, json!({"body": "Plate", "edge": edge, "text": feature}));
+        assert_eq!(state_of(&mut s, id), "anchored", "{feature}");
+
+        run(&mut s, "timeline.suppress", json!({"features": [feature], "suppressed": true}));
+        let found = listed(&mut s).iter().find(|m| m["id"] == json!(id)).map(|m| m["found"].clone()).unwrap();
+        assert_eq!(found["state"], "hidden", "{feature}: {found}");
+        assert_eq!(found["why"], json!(format!("the edge of `Plate` it was on is made by `{feature}`, which is suppressed")));
+        run(&mut s, "timeline.suppress", json!({"features": [feature], "suppressed": false}));
+        assert_eq!(state_of(&mut s, id), "anchored", "{feature}");
+
+        run(&mut s, "timeline.delete", json!({"features": [feature]}));
+        assert_eq!(state_of(&mut s, id), "gone", "{feature}");
+    }
+}
+
+#[test]
 fn an_agent_says_it_in_280_characters_and_only_the_maker_changes_the_note() {
     let (mut s, _dir) = session("limits");
     let id = run(&mut s, "markup.add", json!({"at": [0.0, 0.0, 0.0], "text": "Here.", "by": "Reviewer"}))["markup"].as_u64().unwrap();
