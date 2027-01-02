@@ -1,1 +1,0 @@
-split: a mutual trim that extends a trimmed tube reads the straightest paths its edge moves along at the seam and at the lines between the quarters, so its edges may move within the tolerance (#34042)

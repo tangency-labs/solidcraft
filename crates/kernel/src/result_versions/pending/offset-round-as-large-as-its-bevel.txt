@@ -1,1 +1,0 @@
-offset: a round put back after a face move builds where its edge ends at one point with an earlier round and the end face, where it was refused (#44157)

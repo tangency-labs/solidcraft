@@ -1,1 +1,0 @@
-offset: a rebuilt boss's foot round beside a slot or end keeps the same shape when the boss's seam lies at or near the foot (#43460)

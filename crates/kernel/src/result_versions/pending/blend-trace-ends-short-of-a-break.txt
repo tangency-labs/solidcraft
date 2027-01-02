@@ -1,1 +1,0 @@
-blend: a chamfer or round whose trace runs on past its edge to where the curve itself ends stops a tolerance short of that place, which builds some chamfers on cones that were refused and moves others within the tolerance (#42941)

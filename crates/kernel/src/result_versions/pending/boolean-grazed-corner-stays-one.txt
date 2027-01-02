@@ -1,1 +1,0 @@
-boolean: a corner that a cut's edge or ring grazes stays one corner (#20533)

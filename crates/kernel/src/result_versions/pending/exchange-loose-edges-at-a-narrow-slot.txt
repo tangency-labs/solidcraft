@@ -1,1 +1,0 @@
-exchange: a body whose own tolerance is fine but with a few edges held looser than the narrow slot they bound (they read as partially coincident edges) gets those edges and corners lowered to their proved widths on import and in repair; no geometry moves

@@ -1,1 +1,0 @@
-split: a body whose corner lies a hair from the end of the cutting face's seam is split where it was refused (#43995)

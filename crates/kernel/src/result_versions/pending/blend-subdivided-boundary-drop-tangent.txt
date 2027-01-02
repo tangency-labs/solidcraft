@@ -1,1 +1,0 @@
-blend: subdivided near-boundary UV drop spans keep the original start tangent instead of leaking a zeroed tangent from a rejected parent span
