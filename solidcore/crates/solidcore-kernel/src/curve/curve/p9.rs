@@ -508,7 +508,34 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             min_dist = min2(min_dist, dist_es);
             min_dist = min2(min_dist, dist_ee);
 
-            if min_dist < self.base.best_answer_so_far_sq {
+            // (not upstream) The end points nearest each other are points of both curves, so
+            // within the reach they are the answer. The bound alone, with no solution to
+            // show for it, would refuse every one farther apart than they are.
+            if self.base.solution_requested == SolutionRequested::AnyWithin {
+                let ends = [
+                    (dist_ss, ivl1.min(), ivl2.min()),
+                    (dist_se, ivl1.min(), ivl2.max()),
+                    (dist_es, ivl1.max(), ivl2.min()),
+                    (dist_ee, ivl1.max(), ivl2.max()),
+                ];
+                if let Some((_, t1, t2)) = ends.into_iter().find(|end| end.0 == min_dist) {
+                    let mut solution: Solution<O> = Solution::new();
+                    solution.solution_type = SolutionType::SingleValue;
+                    solution.nodes[0] = branch[0];
+                    solution.nodes[1] = branch[1];
+                    solution.num_variables = 2;
+                    solution.start.solution_value = sqrt(min_dist);
+                    solution.start.parameters[0] = t1;
+                    solution.start.parameters[1] = t2;
+                    solution.num_objects = 2;
+                    solution.objects[0] = handles[0];
+                    solution.objects[1] = handles[1];
+                    self.add_sorted_solution(&solution, SortKey::ByValueWithParameter, true)?;
+                }
+                if self.base.is_answered() {
+                    return Ok(needs_more_subdivision);
+                }
+            } else if min_dist < self.base.best_answer_so_far_sq {
                 self.base.best_answer_so_far_sq = min_dist;
             }
 
