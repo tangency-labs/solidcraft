@@ -3749,6 +3749,21 @@ mod tests {
         assert!((volume(&s, "Box") - 7500.0).abs() < 1e-9);
     }
 
+    /// `surface-fillet-mitred-corner-0.79.0.sc` was saved by SolidCraft 0.79.0 (`solidcraft-cli run
+    /// --save`): the L on a floor above, rounded outside its corner at radius 2, before a Surface
+    /// Fillet had a turn. It opens mitred, and built again it is the same, with nothing said.
+    #[test]
+    fn a_surface_fillet_saved_by_0_79_0_without_a_turn_stays_mitred() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-mitred-corner-0.79.0.sc");
+        let want = 320.0 + 266.0 + 44.0 * std::f64::consts::PI - 8.0;
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        one_surface(&s, "L", 5, want, "opened");
+        assert!(s.settle_recheck(true).is_empty(), "came out the same");
+        one_surface(&s, "L", 5, want, "rebuilt");
+        assert!(!s.doc.to_json().contains("\"turn\""));
+    }
+
     /// Only a constant round sweeps its corners (#32435): with a chord or curvature-continuous
     /// round `swept` is refused, and the other two are taken and save no turn.
     #[test]
