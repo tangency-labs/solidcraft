@@ -87,6 +87,9 @@ pub struct ViewLine {
     /// The body is a reference part.
     pub reference: bool,
     pub source: Source,
+    /// A tangent edge that lies on the view's outline ([`mark_outline`]): it stands in for the outline
+    /// there, so it draws as one. `false` for every other line.
+    pub outline: bool,
     pub pieces: Vec<Piece>,
 }
 
@@ -197,7 +200,7 @@ pub(super) fn of_cut_faces(shown: &ShownSet, frame: &ViewFrame, faces: &[FaceOut
         };
         let (path, accuracy) = exact::on_paper(&run.segs, accuracy, frame, chord_mm, chorded);
         let pieces = vec![Piece { visibility: Visibility::Visible, path, accuracy }];
-        ViewLine { shown, reference: false, source: Source::Edge { edge, tangent: false }, pieces }
+        ViewLine { shown, reference: false, source: Source::Edge { edge, tangent: false }, outline: false, pieces }
     };
     let lines: Vec<ViewLine> =
         faces.iter().filter(|face| !edgeless(face)).flat_map(|face| face.edges.iter().map(|(edge, run)| line(face.shown, *edge, run))).collect();
@@ -292,12 +295,36 @@ fn lines_with(
     }
     // Each body's lines together, in the shown set's order.
     out.sort_by_key(|line| line.shown);
+    mark_outline(&mut out, &placed, frame);
     let threads = threads(shown, frame, &out, model_chord_mm);
     let pieces = out.iter().map(|line| line.pieces.len()).chain(threads.iter().map(|thread| thread.pieces.len()));
     if pieces.fold(0usize, usize::saturating_add) > MAX_RECORDS {
         return Err(bad(cmd, format!("the view has more than {MAX_RECORDS} line pieces: {SIMPLIFY_VIEW}")));
     }
     Ok(Lines { lines: out, threads, covered, model_chord_mm, stats, made })
+}
+
+/// Marks the tangent edges among `lines` that lie on the view's outline: those where the surface is
+/// seen side on at every station measured along the edge. There the edge and the outline are one line on paper and only the
+/// edge is kept, exact or from the mesh, so without the mark the outline would take the tangent
+/// edges' weight. `lines` are in the shown set's order, as `placed` is.
+fn mark_outline(lines: &mut [ViewLine], placed: &[Placed<'_>], frame: &ViewFrame) {
+    let toward = frame.basis().normal();
+    for of_body in lines.chunk_by_mut(|a, b| a.shown == b.shown) {
+        let Some(item) = of_body.first().and_then(|line| placed.get(line.shown)) else { continue };
+        let tangent = |line: &ViewLine| match line.source {
+            Source::Edge { edge, tangent: true } => Some(edge),
+            _ => None,
+        };
+        let edges: Vec<usize> = of_body.iter().filter_map(tangent).collect();
+        if edges.is_empty() {
+            continue;
+        }
+        let side_on = item.body.body.edges_seen_side_on(&edges, toward);
+        for (line, side_on) in of_body.iter_mut().filter(|line| tangent(line).is_some()).zip(side_on) {
+            line.outline = side_on;
+        }
+    }
 }
 
 /// The lines the mesh projection draws whose owners `keep` takes, each tested against every shown
@@ -426,7 +453,7 @@ fn meshed(
             }
         };
         let pieces: Vec<Piece> = runs.iter().map(piece).collect();
-        out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, pieces });
+        out.push(ViewLine { shown: owner.placement as usize, reference: is_reference(owner), source, outline: false, pieces });
     }
     let stats = Stats {
         bodies: placed.len(),
@@ -466,8 +493,8 @@ pub fn paper_group(lines: &Lines, object: u64, pens: impl Into<Pens>) -> Group {
 /// of the line each stroke draws (none for a thread's): each piece one stroke, closed when it ends
 /// where it starts. Painted from the bottom: hidden pieces, dashed hidden lines, then reference
 /// parts' visible ones as thin lines, then the model's as visible lines (its tangent edges on their
-/// own layer); each with its threads after it: root lines thin, limit lines as the part's edges.
-/// Widths come from the pens' layers; dash lengths from the line group alone.
+/// own layer, but for those on the view's outline); each with its threads after it: root lines thin,
+/// limit lines as the part's edges. Widths come from the pens' layers; dash lengths from the line group alone.
 pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group, Vec<Option<usize>>) {
     let pens = pens.into();
     let group = pens.group;
@@ -477,11 +504,12 @@ pub fn paper_lines(lines: &Lines, object: u64, pens: impl Into<Pens>) -> (Group,
     };
     let visible_mm = pens.width_mm(Pen::Visible);
     let tangent_mm = pens.width_mm(Pen::Tangent);
-    let is_tangent = |line: &ViewLine| matches!(line.source, Source::Edge { tangent: true, .. });
+    let is_tangent = |line: &ViewLine| !line.outline && matches!(line.source, Source::Edge { tangent: true, .. });
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
         pieces.flat_map(move |(at, line)| {
-            // A model's visible tangent edge is on its own layer; every other line keeps the width given.
+            // A model's visible tangent edge is on its own layer, unless it draws the outline; every
+            // other line keeps the width given.
             let width_mm = if !reference && visibility == Visibility::Visible && is_tangent(line) { tangent_mm } else { width_mm };
             let mut phase = cad_geom::path::DashPhase::default();
             line.pieces.iter().filter_map(move |piece| {
@@ -863,7 +891,7 @@ mod tests {
     }
 
     fn lines_of(pieces: Vec<Piece>) -> Lines {
-        let line = ViewLine { shown: 0, reference: false, source: Source::Edge { edge: 0, tangent: false }, pieces };
+        let line = ViewLine { shown: 0, reference: false, source: Source::Edge { edge: 0, tangent: false }, outline: false, pieces };
         Lines { lines: vec![line], threads: Vec::new(), covered: 0, model_chord_mm: 0.01, stats: Stats::default(), made: Made::default() }
     }
 
@@ -942,6 +970,7 @@ mod tests {
             shown: 0,
             reference,
             source: Source::Edge { edge: 0, tangent: false },
+            outline: false,
             pieces: vec![piece(Visibility::Visible, vec![Seg2::Line { a, b }])],
         };
         let lines = Lines {
@@ -977,7 +1006,13 @@ mod tests {
     #[test]
     fn hidden_pieces_are_dashed_strokes_under_the_visible_ones() {
         let (a, b, c) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 5.0));
-        let line = |reference: bool, pieces: Vec<Piece>| ViewLine { shown: 0, reference, source: Source::Edge { edge: 0, tangent: false }, pieces };
+        let line = |reference: bool, pieces: Vec<Piece>| ViewLine {
+            shown: 0,
+            reference,
+            source: Source::Edge { edge: 0, tangent: false },
+            outline: false,
+            pieces,
+        };
         let model = line(
             false,
             vec![
@@ -1034,6 +1069,7 @@ mod tests {
             shown: 0,
             reference,
             source: Source::Edge { edge: 0, tangent: false },
+            outline: false,
             pieces: vec![piece(visibility, vec![Seg2::Line { a, b }])],
         };
         let lines = Lines {
@@ -1422,6 +1458,76 @@ mod tests {
         }
     }
 
+    /// A tangent edge on the view's outline draws at the visible weight, and one inside it at its own.
+    /// A 40 x 30 x 20 box with its top right edge rounded 5, from the top: the round meets the top face
+    /// at x 35, where the surface faces the view, and the side at x 40, where it is seen side on and
+    /// the edge is the part's outline. A circular round draws exact, a curvature-continuous one from
+    /// the mesh.
+    #[test]
+    fn a_tangent_edge_on_the_outline_draws_at_the_visible_weight() {
+        use serde_json::json;
+        use solidcraft_geom::drawing_view::NamedView::Top;
+        use solidcraft_geom::paper::line::LineWeights;
+        for (kind, provenance) in [("constant", "hidden_lines"), ("curvature", "mesh_projection")] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Rounded"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 20]], "radius": 5, "body": "Rounded", "type": kind}));
+            let (set, frame, request) = asked(&s, Top, true);
+            let lines = lines(&s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
+            assert_eq!(lines.made.provenance(), provenance, "{kind}: {:?}", lines.made);
+            let weights: LineWeights = serde_json::from_value(json!({"visible": 0.5, "tangent": 0.1})).unwrap();
+            let group = paper_group(&lines, 7, Pens::new(LineGroup::DEFAULT, weights));
+            // The widths of the visible strokes that run up the sheet at x, each from the front to the back.
+            let widths = |x: f64| -> Vec<f64> {
+                let at = frame.to_paper(Vec3::new(x, 0.0, 0.0)).x;
+                let up = |path: &[Seg2]| path.iter().all(|seg| (seg.start().x - at).abs() < 1e-6 && (seg.end().x - at).abs() < 1e-6);
+                let stroke = |item: &Item| match item {
+                    Item::Stroke { path, width_mm, pattern: None, .. } if up(path) => Some(*width_mm),
+                    _ => None,
+                };
+                group.items.iter().filter_map(stroke).collect()
+            };
+            assert_eq!(widths(35.0), [0.1], "{kind}: inside the outline");
+            assert_eq!(widths(40.0), [0.5], "{kind}: on the outline");
+        }
+    }
+
+    /// The top edge of a wall drafted by 0.4 degrees is inside the outline, which is at the wall's foot,
+    /// so it keeps the tangent weight from the top: a 200 mm high box, its right wall leaning in by the
+    /// draft from the base and its top right edge rounded 5, has the edge 1.36 mm inside the foot.
+    #[test]
+    fn a_tangent_edge_on_a_slightly_drafted_wall_keeps_the_tangent_weight() {
+        use serde_json::json;
+        use solidcraft_geom::drawing_view::NamedView::Top;
+        use solidcraft_geom::paper::line::LineWeights;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 200, "body_name": "Drafted"}));
+        run(&mut s, "solid.draft", json!({"faces": [[40, 15, 100]], "angle": 0.4, "neutral": "XY"}));
+        let slope = 0.4_f64.to_radians().det_tan();
+        run(&mut s, "solid.fillet", json!({"edges": [[40.0 - 200.0 * slope, 15, 200]], "radius": 5, "body": "Drafted"}));
+        let (set, frame, request) = asked(&s, Top, true);
+        let lines = lines(&s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
+        let weights: LineWeights = serde_json::from_value(json!({"visible": 0.5, "tangent": 0.1})).unwrap();
+        let group = paper_group(&lines, 7, Pens::new(LineGroup::DEFAULT, weights));
+        // The visible strokes that run up the sheet, as their distance inside the foot and their width.
+        let foot = frame.to_paper(Vec3::new(40.0, 0.0, 0.0)).x;
+        let scale = frame.scale().factor();
+        let up = |item: &Item| match item {
+            Item::Stroke { path, width_mm, pattern: None, .. } => {
+                let x = path.first()?.start().x;
+                let straight = path.iter().all(|seg| (seg.start().x - x).abs() < 1e-6 && (seg.end().x - x).abs() < 1e-6);
+                straight.then_some(((foot - x) / scale, *width_mm))
+            }
+            _ => None,
+        };
+        let near: Vec<(f64, f64)> = group.items.iter().filter_map(up).filter(|(inside, _)| inside.abs() < 3.0).collect();
+        // The round starts about 5 mm below the top, where the wall has leaned in by 195 * tan 0.4 degrees.
+        let edge = |inside: f64| (inside - 1.36).abs() < 0.01;
+        assert!(near.iter().any(|(inside, width)| edge(*inside) && *width == 0.1), "{near:?}");
+        assert!(near.iter().all(|(inside, width)| if edge(*inside) { *width == 0.1 } else { *width == 0.5 }), "{near:?}");
+        assert!(near.iter().any(|(inside, width)| inside.abs() < 1e-6 && *width == 0.5), "the foot: {near:?}");
+    }
+
     /// Stretches of one source in any order and either way round join into one run per visibility
     /// that meets end to end, across a gap within the join; a wider gap starts another run.
     #[test]
@@ -1544,12 +1650,14 @@ mod tests {
             shown: 1,
             reference: false,
             source: Source::Edge { edge: 0, tangent: false },
+            outline: false,
             pieces: vec![piece(Visibility::Hidden, vec![line(6.0, 7.0)])],
         });
         lines.lines.push(ViewLine {
             shown: 0,
             reference: true,
             source: Source::Edge { edge: 1, tangent: false },
+            outline: false,
             pieces: vec![piece(Visibility::Hidden, vec![line(7.0, 8.0)])],
         });
         let (group, owners) = paper_lines(&lines, 7, LineGroup::DEFAULT);

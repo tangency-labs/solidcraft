@@ -5,10 +5,18 @@
 //! Nothing here computes: every answer is the kernel's, its vectors copied field by field.
 
 use solidcore::eval::outline::pieces as k;
-use solidcore_convert::{record_vec2, vec2};
-use solidcore_record::Vec2;
+use solidcore_convert::{record_vec2, vec2, vec3};
+use solidcore_record::{Vec2, Vec3};
 
+pub use solidcore::eval::outline::EDGE_ON;
 pub use solidcore_record::projection::OutlinePiece as Piece;
+
+/// How far a surface with normal `normal` leans toward a viewer in the direction `view`
+/// ([`solidcore::eval::outline::lean`]): 0 where it is seen edge-on, to within [`EDGE_ON`].
+#[must_use]
+pub fn lean(normal: Vec3, view: Vec3) -> Option<f64> {
+    solidcore::eval::outline::lean(vec3(normal), vec3(view))
+}
 
 fn to_kernel(p: Piece) -> k::Piece {
     match p {
