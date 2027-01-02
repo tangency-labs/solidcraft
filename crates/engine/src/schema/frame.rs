@@ -1488,10 +1488,39 @@ pub struct FrameMemberKeys {
     /// members only. A whole turn is none. Default: none.
     #[serde(default)]
     pub turns: Option<MemberTurns>,
+    /// The material of the members, their pieces and copies, by name (`material.list`) (default: not set); one called
+    /// `member` as `{"named": "member"}`. `null`:
+    /// not set, they weigh as the default. A redefine that leaves it out keeps the feature's.
+    #[serde(default, deserialize_with = "step_material")]
+    #[schemars(schema_with = "step_material_schema")]
+    pub material: Option<String>,
+    /// A library material entry's id (`library.entry.list`), in place of `material`: it is copied
+    /// into the design with a receipt in the same undo step.
+    #[serde(default)]
+    pub entry: Option<String>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. Members
     /// are new bodies, whatever this lists.
     #[serde(default)]
     pub participants: Option<Participants>,
+}
+
+/// A step's `material`: a name, `{"named": name}` or `null`, refused in the handler's words otherwise.
+pub(super) fn step_material<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(name) => Ok(Some(name)),
+        Value::Null => Ok(None),
+        v => match crate::cmd::step_material::as_named(&v) {
+            Some(name) => Ok(Some(name.to_string())),
+            None => Err(D::Error::custom(whole("`material` must be a material name, or null for none"))),
+        },
+    }
+}
+
+pub(super) fn step_material_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [
+        {"type": ["string", "null"]},
+        {"type": "object", "properties": {"named": {"type": "string"}}, "required": ["named"], "additionalProperties": false},
+    ]})
 }
 
 /// `frame.member`'s parameters: [`FrameMemberKeys`], reading the section's keys only as the

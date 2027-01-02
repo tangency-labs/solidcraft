@@ -3815,6 +3815,160 @@ fn two_equal_holes_that_both_move_keep_their_halves() {
     }
 }
 
+/// #45331: two equal holes, each saved as its halves, in a plate that changes size as well. Where the
+/// holes lie in the outline then changes by a tenth of it or more, so they were found again and
+/// refused all the same: the sketch kept the old outline.
+#[test]
+fn two_equal_holes_keep_their_halves_in_a_plate_that_changes_size() {
+    let p = Vec2::new;
+    let plate = |height: f64| {
+        let corners = [p(0.0, 0.0), p(0.0, -height), p(30.0, -height), p(30.0, 0.0)];
+        (0..4).map(|i| LinkGeom::Line(corners[i], corners[(i + 1) % 4])).collect::<Vec<_>>()
+    };
+    let half = |c: Vec2, r: f64| LinkGeom::Arc { c, a: c + Vec2::new(r, 0.0), b: c - Vec2::new(r, 0.0) };
+    let holes = [p(7.0, -7.0), p(23.0, -7.0)];
+    for (name, height, now) in [
+        ("both move", 37.0, [p(6.0, -7.0), p(24.0, -7.0)]),
+        ("neither moves", 80.0, holes),
+        ("one moves", 80.0, [p(7.0, -7.0), p(25.0, -9.0)]),
+        ("a smaller plate", 10.0, [p(6.0, -7.0), p(24.0, -7.0)]),
+    ] {
+        let mut saved = plate(20.0);
+        saved.extend(holes.iter().flat_map(|c| [half(*c, 2.0), half(*c, -2.0)]));
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curves[*c].id.clone()).collect::<Vec<_>>();
+        let before = ids(&sk);
+        let mut fresh = plate(height);
+        fresh.extend(now.map(|c| LinkGeom::Circle(c, 2.0)));
+        let updated = sk.update_link(&link, &fresh);
+        assert!(updated.is_ok(), "{name}: {updated:?}");
+        assert_eq!(ids(&sk), before, "{name}");
+        for (k, id) in before[4..].iter().enumerate() {
+            let CurveKind::Arc { c, a, .. } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("an arc") };
+            let side = p(if k % 2 == 0 { 2.0 } else { -2.0 }, 0.0);
+            assert!(sk.points[c].pos.dist(now[k / 2]) < 1e-12 && sk.points[a].pos.dist(now[k / 2] + side) < 1e-12, "{name}: {id}");
+        }
+        assert_eq!(crate::find_profiles(&sk).len(), 3, "{name}: the plate and its two holes");
+    }
+}
+
+/// #45331: of three equal holes two move together, so that one comes close to where the other was.
+/// Halves may not end up at another hole, whether that one is saved as halves too or whole.
+#[test]
+fn halves_are_not_given_to_an_equal_hole_that_came_close() {
+    let p = Vec2::new;
+    let plate = |x: [f64; 2], y: [f64; 2]| {
+        let corners = [p(x[0], y[0]), p(x[1], y[0]), p(x[1], y[1]), p(x[0], y[1])];
+        (0..4).map(|i| LinkGeom::Line(corners[i], corners[(i + 1) % 4])).collect::<Vec<_>>()
+    };
+    let half = |c: Vec2, r: f64| LinkGeom::Arc { c, a: c + Vec2::new(r, 0.0), b: c - Vec2::new(r, 0.0) };
+    for whole in [false, true] {
+        let mut saved = plate([0.0, 100.0], [0.0, 20.0]);
+        saved.extend([20.0, 60.0].iter().flat_map(|x| [half(p(*x, 10.0), 2.0), half(p(*x, 10.0), -2.0)]));
+        if whole {
+            saved.push(LinkGeom::Circle(p(54.0, 10.0), 2.0));
+        } else {
+            saved.extend([half(p(54.0, 10.0), 2.0), half(p(54.0, 10.0), -2.0)]);
+        }
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+        let before = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+        // Both 5 to the right: the one from 54 is at 59 now, next to where the other was.
+        let mut fresh = plate([0.0, 100.0], [-12.0, 20.0]);
+        fresh.extend([20.0, 65.0, 59.0].map(|x| LinkGeom::Circle(p(x, 10.0), 2.0)));
+        assert!(sk.update_link(&link, &fresh).is_err(), "whole {whole}");
+        assert_eq!(sk.points.iter().map(|p| p.pos).collect::<Vec<_>>(), before, "whole {whole}: nothing moved");
+    }
+}
+
+/// Each curve of a link by its id, with the centre and radius of its circle.
+fn circles_of(sk: &Sketch, link: &str) -> Vec<(String, Vec2, f64)> {
+    let circle = |i: &usize| match sk.curves[*i].kind {
+        CurveKind::Arc { c, a, .. } => (sk.curves[*i].id.clone(), sk.points[c].pos, sk.points[c].pos.dist(sk.points[a].pos)),
+        _ => panic!("only arcs are saved"),
+    };
+    sk.link_curves(link).iter().map(circle).collect()
+}
+
+/// #45331: a ring whose rim and hole both change size about the same centre. Either can then be as
+/// large as the other was, so the halves are not told by their size: each loop is told by where it
+/// lies, whichever was saved first.
+#[test]
+fn a_ring_saved_as_halves_follows_a_new_size() {
+    let halves = |r: f64| [r, -r].map(|r| LinkGeom::Arc { c: Vec2::ZERO, a: Vec2::new(r, 0.0), b: Vec2::new(-r, 0.0) });
+    let saved = [10.0, 5.0];
+    for now in [[16.0, 8.0], [20.0, 10.0], [5.0, 2.5]] {
+        for order in [[0, 1], [1, 0]] {
+            let name = format!("{saved:?} to {now:?}, saved in the order {order:?}");
+            let mut sk = Sketch::new();
+            let link = sk.add_link(LinkKind::Project, face(), &order.map(|k: usize| halves(saved[k])).concat()).unwrap();
+            let before = circles_of(&sk, &link);
+            let updated = sk.update_link(&link, &now.map(|r| LinkGeom::Circle(Vec2::ZERO, r)));
+            assert!(updated.is_ok(), "{name}: {updated:?}");
+            let after = circles_of(&sk, &link);
+            assert_eq!(after.len(), 4, "{name}");
+            for (k, (was, is)) in before.iter().zip(&after).enumerate() {
+                assert_eq!(was.0, is.0, "{name}");
+                assert!((is.2 - now[order[k / 2]]).abs() < 1e-9, "{name}: {was:?} is {is:?}");
+            }
+        }
+    }
+}
+
+/// #45331: a round plate, its rim saved whole and its two equal holes as halves, grows as the holes
+/// move with it. The rim is of another size than the holes, so it need not keep its own.
+#[test]
+fn two_holes_saved_as_halves_move_in_a_round_plate_that_grows() {
+    let p = Vec2::new;
+    for rim_first in [true, false] {
+        let mut saved = vec![LinkGeom::Circle(Vec2::ZERO, 20.0)];
+        let halves = [8.0, 14.0].map(|x| [2.0, -2.0].map(|r| LinkGeom::Arc { c: p(x, 0.0), a: p(x + r, 0.0), b: p(x - r, 0.0) }));
+        saved.splice(if rim_first { 1..1 } else { 0..0 }, halves.concat());
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
+        let ids = |sk: &Sketch| sk.link_curves(&link).iter().map(|i| sk.curves[*i].id.clone()).collect::<Vec<_>>();
+        let before = ids(&sk);
+        let now = [(Vec2::ZERO, 60.0), (p(9.0, 0.0), 2.0), (p(15.0, 0.0), 2.0)];
+        let updated = sk.update_link(&link, &now.map(|(c, r)| LinkGeom::Circle(c, r)));
+        assert!(updated.is_ok(), "rim first {rim_first}: {updated:?}");
+        assert_eq!(ids(&sk), before, "rim first {rim_first}");
+        let mut centres = Vec::new();
+        for i in sk.link_curves(&link) {
+            match sk.curves[i].kind {
+                CurveKind::Arc { c, .. } => centres.push(sk.points[c].pos),
+                CurveKind::Circle { r, .. } => assert_eq!(r, 60.0, "rim first {rim_first}"),
+                _ => panic!("the rim and the halves of the holes"),
+            }
+        }
+        assert_eq!(centres, [now[1].0, now[1].0, now[2].0, now[2].0], "rim first {rim_first}");
+    }
+}
+
+/// #45331: two holes of a round plate trade their sizes and move a little. Each stays where it was:
+/// the hole of its old size is at the other end of the plate, and one of another size is next to it.
+#[test]
+fn two_holes_that_trade_sizes_keep_their_places() {
+    let p = Vec2::new;
+    let halves = |(c, r): (Vec2, f64)| [r, -r].map(|r| LinkGeom::Arc { c, a: c + p(r, 0.0), b: c - p(r, 0.0) });
+    let saved = [(Vec2::ZERO, 25.0), (p(18.0, 9.0), 2.0), (p(-19.0, 10.0), 3.0)];
+    let now = [(Vec2::ZERO, 25.0), (p(21.0, 6.0), 3.0), (p(-19.0, 8.0), 2.0)];
+    for order in [[0, 1, 2], [0, 2, 1], [2, 1, 0]] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Project, face(), &order.map(|k: usize| halves(saved[k])).concat()).unwrap();
+        let before = circles_of(&sk, &link);
+        let updated = sk.update_link(&link, &now.map(|(c, r)| LinkGeom::Circle(c, r)));
+        assert!(updated.is_ok(), "{order:?}: {updated:?}");
+        let after = circles_of(&sk, &link);
+        assert_eq!(after.len(), 6, "{order:?}");
+        for (k, (was, is)) in before.iter().zip(&after).enumerate() {
+            let (c, r) = now[order[k / 2]];
+            assert_eq!(was.0, is.0, "{order:?}");
+            assert!(is.1.dist(c) < 1e-9 && (is.2 - r).abs() < 1e-9, "{order:?}: {was:?} is {is:?}");
+        }
+    }
+}
+
 /// #15447: a moved hole is only told from others of its size when it is clearly the nearest, and
 /// no other hole is about as near to where it is now.
 #[test]
@@ -3854,7 +4008,7 @@ fn a_hole_taken_away_does_not_claim_an_equal_one_that_moved() {
         let mut sk = Sketch::new();
         let link = sk.add_link(LinkKind::Project, face(), &saved).unwrap();
         let fresh: Vec<LinkGeom> = now.iter().flatten().map(|x| LinkGeom::Circle(Vec2::new(*x, 0.0), 3.0)).collect();
-        let cut = sk.saved_halves(&link, &fresh).unwrap();
+        let (cut, _) = sk.saved_halves(&link, &fresh).unwrap();
         let expected: Vec<(Vec2, Vec2)> = now
             .iter()
             .zip(turn)

@@ -124,8 +124,13 @@ const BOX_EDIT: &str = "solid.box (edit)";
 
 /// The construction planes made of picks alone (`cmd::picked_plane`): their references are
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
-const PICKED_PLANES: [&str; 4] =
-    ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+const PICKED_PLANES: [&str; 5] = [
+    "construct.plane.axis_point",
+    "construct.plane.two_edges",
+    "construct.plane.three_points",
+    "construct.plane.best_fit",
+    "construct.plane.perpendicular",
+];
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
@@ -165,6 +170,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "more_bodies",
     "part",
     "participants",
     "path_body",
@@ -288,6 +294,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("tool_faces", ToolPicks),
             ("bodies", Body),
             ("body", Body),
+            ("more_bodies", Body),
             ("keep_name_at", BodyPoint),
         ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
@@ -355,6 +362,7 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
         id,
         "surface.offset"
             | "surface.sweep"
+            | "surface.thicken"
             | "surface.ruled"
             | "surface.match"
             | "surface.fair"
@@ -2030,6 +2038,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // where nothing is placed (`map_local`).
     let axis_edit = id == "timeline.redefine"
         && matches!(params.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve" | "solid.coil"));
+    // A split of several bodies maps each body's own call (`split_body`): their parts may be
+    // placed apart, and the tool goes into the frame of the body it splits.
+    if id == "solid.split_body" && params.get("more_bodies").and_then(Value::as_array).is_some_and(|more| !more.is_empty()) {
+        return Ok(None);
+    }
     let grouped_thread = grouped_thread_faces(id, params);
     let copying = id == "solid.move" && params.get("copy").and_then(Value::as_bool) == Some(true);
     let copy_edit = id == "timeline.redefine" && edited_copy_frames(s, params).is_some();
@@ -2463,6 +2476,17 @@ fn map_local_with_input(
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
+        // The one parameter that is a list. A scan point given back as saved is in the feature's
+        // frame already, unlike one picked now.
+        if let solidcraft_doc::PlaneRef::BestFit { points } = plane {
+            let given = params.get("points").and_then(Value::as_array)?;
+            let mapped = points.iter().zip(given).map(|(point, given)| {
+                let saved = given.get("type").is_some_and(|t| t == "cloud_point");
+                if saved { Some(given.clone()) } else { serde_json::to_value(point).ok() }
+            });
+            out["points"] = Value::Array(mapped.collect::<Option<_>>()?);
+            return Some(out);
+        }
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }
@@ -2704,6 +2728,17 @@ fn map_local_with_input(
     for pass in [true, false] {
         for (k, kind) in keys {
             let Some(v) = obj.get(*k) else { continue };
+            // A plane given without an origin passes through the world's (#45065). The mapping
+            // moves only what is given, so it is written out first.
+            let whole;
+            let v = if *kind == HerePlane && lacks_origin(v) {
+                let mut plane = v.clone();
+                plane["origin"] = pt(Vec3::ZERO);
+                whole = plane;
+                &whole
+            } else {
+                v
+            };
             // Exact face capture retains world coordinates and occurrence identity (#27739).
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
@@ -2946,6 +2981,13 @@ fn map_local_with_input(
         }
     }
     m.changed.then_some(Value::Object(out))
+}
+
+/// Whether `v` is an explicit plane (`{x_dir, y_dir}` or `{normal}`) that leaves its origin out.
+fn lacks_origin(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("origin").is_none_or(Value::is_null) && !o.contains_key("face") && ["x_dir", "y_dir", "normal"].iter().any(|k| o.contains_key(*k))
+    })
 }
 
 /// The key under which `timeline.redefine`'s mapped params name the saved values to keep (`at`)

@@ -173,7 +173,7 @@ use crate::query::edge::{
     CurveSectorClass, RadialSectorClass, SideRead,
 };
 use crate::surface::surface::p2::PLANE_TYPE;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{self as brep_p2, NotifyArg as BrepNotifyArg};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2 as eu2;
@@ -206,6 +206,19 @@ pub const CLASS_STRING: &str = "SmEdge";
 
 /// `SmBrep_TYPE` (the `SM_CAST_PTR(SmBrep, ..)` of `Notify`).
 const BREP_TYPE: i64 = 16011;
+
+/// Whether two faces have exact plane supports with no common point. Missing or
+/// non-planar supports supply no proof. Shared by corner separation and [`pinched_parallel_walls`](crate::topology::brep::pinched_parallel_walls):
+/// two such faces can bound a wall, but cannot meet at one edge after that wall is pinched.
+pub(crate) fn separate_plane_supports(b: &Brep, a: FaceId, c: FaceId) -> Result<bool> {
+    let (Some(a), Some(c)) = (&b.face(a)?.surface, &b.face(c)?.surface) else {
+        return Ok(false);
+    };
+    match (a.kind(), c.kind()) {
+        (SurfaceKind::Plane(a), SurfaceKind::Plane(c)) => Ok(a.proved_disjoint(c)),
+        _ => Ok(false),
+    }
+}
 
 /// `SmEdge::IsKindOf`: `SmEdge_TYPE` or a base class type.
 #[must_use]

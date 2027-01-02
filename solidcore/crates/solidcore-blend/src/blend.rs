@@ -22,6 +22,7 @@ pub mod chamfer_side;
 pub mod closed_rim;
 pub mod consume;
 pub mod contact_crossings;
+pub mod cut_apart;
 pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
 pub mod end_past_corner;
