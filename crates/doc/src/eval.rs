@@ -6446,6 +6446,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once.
         "separate-rib-copies-apart-38232".hash(&mut h);
     }
+    if let FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Rib { new_body: true, .. }))
+    {
+        // Copies of a separate rib or web beside a body placed in another frame had no history, so
+        // their faces were named by where they lie: they rebuild once.
+        "separate-rib-copies-keep-history-44880".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
@@ -6481,6 +6490,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         "rib-exact-body-probes".hash(&mut h);
         // A rib refused with a step beside a hole's edge is built with that step off the edge (#43908).
         "rib-step-off-a-hole-43908".hash(&mut h);
+        // A separate rib or web of a sketch in another, placed component stood where that
+        // component was before it was placed: it rebuilds once.
+        if tools_component(doc, f).is_some_and(|c| c != f.component) {
+            "rib-body-where-its-sketch-is-44880".hash(&mut h);
+        }
         if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
@@ -13988,8 +14002,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
         FeatureKind::Rib { sketch, .. } => {
-            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            let sketch_component = doc.feature(sketch.0).map(|s| s.component);
+            frame = sketch_component.map(|c| doc.component_transform(c));
             reads.drawn_targets(st, f);
+            // A body of its own is taken from there into the rib's component (#44880). Below, a
+            // feature's own component counts without its placement, so that is read here.
+            if let Some(at) = sketch_component.and_then(|c| component_in(doc, f.component, c)) {
+                reads.components.insert(f.component);
+                hash_placement(&at, &mut h);
+            }
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
         // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
@@ -21792,7 +21813,11 @@ fn apply_traced_with(
         // features, and copies whose source body is gone, keep `BodyN`.
         let requested = f.requested_body_names.iter().any(|n| !n.trim().is_empty());
         let mut copy_names = BodyNames::new(state);
+        // The body belongs to the feature's own component, while a rib's walls are made where its
+        // sketch is, which can be in another, placed component (#44880).
+        let into = tools_component(doc, f).and_then(|c| component_in(doc, f.component, c));
         for (k, t) in tools.into_iter().enumerate() {
+            let t = tool_in(&t, into)?;
             let slot = name_slots.get(k).copied().unwrap_or(k);
             let seed = seed_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty() && !crate::is_counted_body_name(n));
             // A copy with a stored name keeps it. Once stored names number copies after the seed,
@@ -40847,7 +40872,19 @@ fn replay_planned(
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
-            let shown = targets_as_shown(st, src, &["*".to_string()])?;
+            let all = ["*".to_string()];
+            let mut shown = targets_as_shown(st, src, &all)?;
+            // A separate rib's walls are cut by those bodies, and one moved there has lost what it came
+            // from. The copy then had no history either, so a face edit copied with the rib did not
+            // find it and was made on the rib itself (#44880).
+            if *new_body && let std::borrow::Cow::Owned(moved) = &mut shown {
+                for (there, b) in moved.bodies.iter_mut().zip(&st.bodies) {
+                    if let Some(back) = shown_back(src, &all, b) {
+                        let lineage = Traced::step(there.body.clone(), &[&b.traced()]).placed_by(&back).lineage;
+                        *there = there.clone().with_lineage(lineage);
+                    }
+                }
+            }
             // The join can consume the edge defining the seed's direction. Resolve
             // that vector once before the join, but stop each copy on today's bodies.
             let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
@@ -41643,7 +41680,12 @@ fn replay_planned(
             let copies = maker.map_or_else(Vec::new, |_| replayed_face_owners(st, f.id, owner));
             // For a rebuilt tool, start in its constructor's frame and use the same instance
             // transform as build_replay_copies. A whole-body copy instead starts in the pattern frame.
-            let in_tool = if whole_body { frame } else { maker_feature.and_then(|g| body_in(doc, g.component, owner)) };
+            // A new body stands in its feature's component, and a separate rib's tool in its sketch's.
+            let tool_home = |g: &Feature| match &g.kind {
+                FeatureKind::Rib { new_body: true, .. } => tools_component(doc, g).unwrap_or(g.component),
+                _ => g.component,
+            };
+            let in_tool = if whole_body { frame } else { maker_feature.and_then(|g| body_in(doc, tool_home(g), owner)) };
             let tool_frame = maker_feature.and_then(|g| tools_component(doc, g)).and_then(|c| component_in(doc, own, c));
             let new_body_at = maker_feature.and_then(|g| new_body_frame(doc, own, g));
             let tool_motion = in_tool.as_ref().map_or(motion, |at| motion.copied(at));
