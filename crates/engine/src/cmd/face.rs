@@ -603,9 +603,11 @@ fn point_inside(b: &solidcraft_doc::ModelBody, face: u32) -> Option<Vec3> {
     b.body.point_inside_face(face as usize).ok().filter(|p| p.is_finite())
 }
 
-/// Most edges a face used as a profile may have. Each one goes into the sketch as projected
-/// geometry, which holds no more of it (#18061).
-const MAX_PROFILE_EDGES: usize = solidcraft_sketch::MAX_LINK_ENTITIES;
+/// Most edges a face used as a profile may have: what a sketch takes as projected geometry, where
+/// each edge needs a point of its own beside the sketch's origin (#18061).
+fn max_profile_edges() -> usize {
+    solidcraft_sketch::MAX_LINK_ENTITIES.min(solidcraft_sketch::limits::max_points().saturating_sub(1))
+}
 
 /// Whether a face with `edges` edges (seams left out) can be a profile. A face with too many is
 /// refused with its count and the limit, so the user knows what is wrong (#18061).
@@ -613,10 +615,18 @@ fn profile_edge_count(cmd: &str, edges: usize) -> Result<()> {
     if edges == 0 {
         return Err(bad(cmd, "the face has no usable boundary"));
     }
-    if edges > MAX_PROFILE_EDGES {
-        return Err(bad(cmd, format!("the face has {edges} edges; a face used as a profile can have at most {MAX_PROFILE_EDGES}")));
+    let most = max_profile_edges();
+    if edges > most {
+        return Err(bad(cmd, format!("the face has {edges} edges; a face used as a profile can have at most {most}")));
     }
     Ok(())
+}
+
+/// The refusal `e` of a face's own sketch: one that the outline's points, an arc's centre among them,
+/// do not fit in says that it is the face.
+fn outline_refused(cmd: &str, edges: usize, e: crate::EngineError) -> crate::EngineError {
+    let full = solidcraft_sketch::SketchError::TooLarge.to_string();
+    if e.to_string() == full { bad(cmd, format!("the outline of the face, with {edges} edges, does not fit: {full}")) } else { e }
 }
 
 /// Start a sketch on the planar face at `point` holding a copy of the face boundary. Returns
@@ -714,7 +724,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         point,
     );
     s.project_construction = construction;
-    let r = r?;
+    let r = r.map_err(|e| outline_refused(cmd, edges.len(), e))?;
     let sid = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the face"))?;
     s.refresh();
     let plane = s.model.state().sketch(sid).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "could not start a sketch on the face"))?;

@@ -1357,8 +1357,14 @@ fn replace_face_ignores_a_face_of_another_body_near_the_target_plane() {
 #[test]
 fn a_face_with_too_many_edges_is_refused_with_its_count_and_the_limit() {
     let many = super::profile_edge_count("solid.extrude", 20_001).unwrap_err().to_string();
-    assert!(many.contains("the face has 20001 edges; a face used as a profile can have at most 20000"), "{many}");
-    assert!(super::profile_edge_count("solid.extrude", 20_000).is_ok());
+    assert!(many.contains("the face has 20001 edges; a face used as a profile can have at most 19999"), "{many}");
+    // the sketch's origin is one of the 20,000 points it may have
+    assert!(super::profile_edge_count("solid.extrude", 19_999).is_ok());
+    // arcs and circles need their centres too, which only the sketch can count
+    let full = super::outline_refused("solid.extrude", 15_000, solidcraft_sketch::SketchError::TooLarge.into()).to_string();
+    assert!(full.contains("the outline of the face, with 15000 edges, does not fit: sketch is too large (at most 20000 points"), "{full}");
+    let other = super::outline_refused("solid.extrude", 4, solidcraft_sketch::SketchError::Invalid("x".into()).into()).to_string();
+    assert_eq!(other, solidcraft_sketch::SketchError::Invalid("x".into()).to_string());
     let none = super::profile_edge_count("solid.revolve", 0).unwrap_err().to_string();
     assert!(none.contains("the face has no usable boundary"), "{none}");
 }

@@ -10,6 +10,7 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::boolean::api_brep::boolean_union;
+use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::primitive::api_primitives::create_box;
 use solidcore::query::api_queries::get_faces;
@@ -420,9 +421,11 @@ fn star(k: &mut Kernel, n: u32, turn: f64, low: f64, high: f64) -> solidcore::Br
 /// one crosses two of the other's.
 fn stacked_stars_work(n: u32, turned: bool) -> (u64, u64) {
     let mut k = Kernel::default();
-    let lower = star(&mut k, n, 0.0, 0.0, 5.0);
-    let upper = star(&mut k, n, if turned { 1.0 } else { 0.0 }, 5.0, 8.0);
+    let mut lower = star(&mut k, n, 0.0, 0.0, 5.0);
+    let mut upper = star(&mut k, n, if turned { 1.0 } else { 0.0 }, 5.0, 8.0);
     k.work_counters.reset();
+    // as every boolean of the app prepares its operands: this is what measures the planes
+    matched_tolerances(&mut k, &mut lower, &mut upper).unwrap();
     let mut whole = boolean_union(&mut k, lower, upper).unwrap();
     let measured = k.work_counters.flat_face_pairs();
     let compared = k.work_counters.strip_face_pairs();
@@ -463,7 +466,7 @@ fn a_prism_on_a_face_of_many_edges_measures_a_few_planes_for_each_of_its_walls()
             let (measured, compared) = stacked_stars_work(n, turned);
             let most = 4 * u64::from(n);
             assert!(
-                measured <= most,
+                (1..=most).contains(&measured),
                 "{n} {turned}: {measured} distances measured"
             );
             assert!(compared <= most, "{n} {turned}: {compared} pairs compared");
