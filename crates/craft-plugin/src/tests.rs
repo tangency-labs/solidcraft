@@ -1340,7 +1340,7 @@ fn capabilities_are_checked_at_load_with_plain_refusals() {
     assert_eq!(WIT_VERSIONS.first().copied(), API.split_once('@').map(|(_, v)| v));
     // The commands capability is the WIT package's version.
     let (_, version) = API.split_once('@').unwrap();
-    let (major, minor) = CAPABILITIES.iter().find(|(name, _)| *name == "commands").unwrap().1;
+    let (major, minor) = CAPABILITIES.iter().find(|(name, _, _)| *name == "commands").unwrap().1;
     assert!(version.starts_with(&format!("{major}.{minor}.")));
     let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert!(check_capabilities(&caps(&["commands@0.1"]), "Craft").is_ok());
@@ -2853,6 +2853,54 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn command_namespace_patterns_validate_segments_and_count_manifest_items() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "command-namespaces@0.1"]);
+    for pattern in ["drawing.*", "drawing.sheet.*", "a_b-c.2.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(parse(&value).is_ok(), "{pattern}");
+    }
+    for pattern in ["*", ".*", "drawing*", "drawing.*.edit", "drawing.**", "drawing..*", ".drawing.*", "Drawing.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"), "{pattern}");
+    }
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 128]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 129]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"));
+}
+
+#[test]
+fn command_namespace_patterns_require_the_capability() {
+    let mut value = manifest();
+    value["runtime"]["commands"] = json!(["drawing.*"]);
+    let error = parse(&value).unwrap_err().to_string();
+    assert!(error.contains("command-namespaces@0.1"), "{error}");
+    assert!(check_capabilities(&["command-namespaces@0.1".into()], "SolidCraft").is_ok());
+}
+
+#[test]
+fn own_undo_capability_is_additive_and_versioned() {
+    assert!(check_capabilities(&["commands@0.1".into(), "undo-own@0.1".into()], "Craft").is_ok());
+    assert!(matches!(check_capabilities(&["undo-own@0.2".into()], "Craft"), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn timers_require_panels_and_background_timers_remain_refused() {
+    let mut value = panel_manifest();
+    value["capabilities"].as_array_mut().unwrap().push(json!("timer@0.1"));
+    assert!(parse(&value).is_ok());
+    value["runtime"]["role"] = json!("background");
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { reason, .. }) if reason.contains("background")));
+    value["runtime"].as_object_mut().unwrap().remove("role");
+    value["runtime"].as_object_mut().unwrap().remove("ui");
+    value["capabilities"] = json!(["commands@0.2", "timer@0.1"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { reason, .. }) if reason.contains("panel")));
+    value["capabilities"] = json!(["commands@0.2", "timer@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
 fn panel_on_show_requires_a_capability_and_a_read_command() {
     let mut value = panel_manifest();
     value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
@@ -2876,6 +2924,24 @@ fn panel_on_show_accepts_a_numeric_patch_version() {
     value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
     value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1.0"]);
     assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn view_listeners_require_capability_and_read_effect() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"refresh","effect":"read"}]);
+    value["runtime"]["listeners"] = json!([{"entry":"refresh","on":["view.changed"]}]);
+    assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1", "view@0.1.0"]);
+    assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1", "view@0.2.0"]);
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.1"]);
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
+    value["runtime"]["entries"][0]["effect"] = json!("edit");
+    assert!(parse(&value).is_err());
 }
 
 #[test]
@@ -2915,4 +2981,18 @@ fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
     assert!(declared.get("title").is_some());
     assert!(declared.get("description").is_some());
+}
+
+#[test]
+fn only_a_command_the_app_lacks_or_a_storage_command_belongs_to_a_missing_optional_capability() {
+    let missing =
+        |optional: &str, command: &str, app_has: bool| unavailable_optional_command(&[optional.to_owned()], command, || app_has).map(str::to_owned);
+    // Ordinary app commands whose names begin like the capability's.
+    assert_eq!(missing("ui@0.2", "ui.palette", true), None);
+    assert_eq!(missing("ui@0.2", "ui.future", false).as_deref(), Some("ui@0.2"));
+    // The storage commands exist in the app, and still need the version the plugin asks for.
+    assert_eq!(missing("storage@0.2", "storage.get", true).as_deref(), Some("storage@0.2"));
+    assert_eq!(missing("storage@0.1", "storage.get", true), None, "this version is granted");
+    assert_eq!(missing("future@0.1", "future.run", false), None, "an unknown name owns nothing");
+    assert_eq!(missing("ui@0.2", "palette", false), None);
 }

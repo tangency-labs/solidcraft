@@ -19,7 +19,7 @@ use crate::math::{det3, Vec3};
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
-use crate::nurbs::srf_basic::Surface as NlSurface;
+use crate::nurbs::srf_basic::{NetSide, Surface as NlSurface};
 use crate::nurbs::srf_nurb::EuclidNet;
 
 /// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
@@ -690,6 +690,15 @@ impl EvalSurface {
         }))
     }
 
+    /// Convert a spline's tangents to derivatives on the unit square. A plane or
+    /// revolution keeps its native coordinates.
+    pub(super) fn spline_spans(&self) -> [f64; 2] {
+        match self {
+            Self::Nurbs(_) => [0, 1].map(|d| self.interval(d).map_or(1.0, |(a, b)| b - a)),
+            _ => [1.0, 1.0],
+        }
+    }
+
     /// Point and unit normal (`S_u × S_v`, oriented as the surface) at `(u, v)`. At a
     /// degenerate point (a cone's apex, a sphere's pole) the normal is the limit there from
     /// the second derivatives, oriented by NLib's rule. [`EvalError::Unevaluable`] where the
@@ -698,12 +707,52 @@ impl EvalSurface {
     pub fn eval(&self, u: f64, v: f64) -> Result<(Vec3, Vec3), EvalError> {
         let unevaluable = || EvalError::Unevaluable(format!("the surface at ({u}, {v})"));
         let (p, du, dv) = self.derivs(u, v).ok_or_else(unevaluable)?;
-        let n = self.oriented(du.cross(dv));
-        if let Some(n) = n
-            .normalized()
-            .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300))
-        {
-            return Ok((p, n));
+        // At a collapsed boundary, summing weighted points can leave a small
+        // residual. Inside the domain the rounding bound on a translated
+        // iso-line can hide real motion, so keep the actual tangent there.
+        let limit = crate::surface::surface::p2::derivative_limit(p);
+        let at_pole = |d, across, t: Vec3, min, max| {
+            let Self::Nurbs(net) = self else {
+                return false;
+            };
+            let Some((lo, hi)) = self.interval(1 - d) else {
+                return false;
+            };
+            let side = if across == lo {
+                min
+            } else if across == hi {
+                max
+            } else {
+                return false;
+            };
+            if t.len2() < limit * limit {
+                matches!(super::collapse::collapsed(self, [u, v], d, 0.0), Ok(true))
+            } else {
+                net.nl_surface().is_some_and(|s| s.rounded_pole(side, true))
+            }
+        };
+        let du_pole = at_pole(0, v, du, NetSide::VMin, NetSide::VMax);
+        let dv_pole = at_pole(1, u, dv, NetSide::UMin, NetSide::UMax);
+        if !du_pole && !dv_pole {
+            let n = self.oriented(du.cross(dv));
+            if let Some(n) = n
+                .normalized()
+                .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300))
+            {
+                return Ok((p, n));
+            }
+        }
+        let [u_span, v_span] = self.spline_spans().map(|span| span.max(1.0));
+        let du = if du_pole { Vec3::ZERO } else { du * u_span };
+        let dv = if dv_pole { Vec3::ZERO } else { dv * v_span };
+        // A shear or a long knot interval can make the unscaled cross product
+        // fail the threshold above on a regular spline. Once pole residuals are
+        // removed, only a zero cross product is singular.
+        if let Self::Nurbs(_) = self {
+            let n = self.oriented(du.cross(dv));
+            if let Some((_, unit)) = n.length_and_unit() {
+                return Ok((p, unit));
+            }
         }
         // The limit at the pole, by NLib's rule (N_SrfEvalPtNormalAtPole): where S_u vanishes,
         // S_uv × S_v, with S_v turned round at the end of v (S_u ≈ S_uv (v − v_end) there);
@@ -711,6 +760,7 @@ impl EvalSurface {
         // vanishes too, there is no normal (NLib's NL_GEO_ERR).
         let at_end = |d: usize, t: f64| self.interval(d).is_some_and(|(_, hi)| t >= hi);
         let (_, suv, _) = self.second(u, v).ok_or_else(unevaluable)?;
+        let suv = suv * u_span * v_span;
         let m = if du.len2() <= dv.len2() {
             suv.cross(if at_end(1, v) { -dv } else { dv })
         } else {

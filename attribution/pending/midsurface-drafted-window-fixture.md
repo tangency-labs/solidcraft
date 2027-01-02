@@ -1,1 +1,0 @@
-| crates/engine/src/tests/fixtures/midsurface-drafted-window-0.76.0.sc | SolidCraft contributors | original test design (a drafted wall with a square window and its Midsurface), made with SolidCraft 0.76.0; no third-party geometry | MIT OR Apache-2.0 |

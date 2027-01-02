@@ -88,6 +88,20 @@ fn a_pattern_copys_piece_names_match_as_the_originals_do() {
     assert_eq!(matches(&names, 4, stored), None, "the original");
     assert_eq!(matches(&names, 0, "top@F9.1"), Some(Match::Piece), "a piece of the copy's face");
     assert_eq!(matches(&names, 0, "top#[left,slot:a]@F9.1"), Some(Match::Exact));
+    // A copy's face split after it was copied has its instance before the qualifier (#41120).
+    let split = qualify(named(&["top@F9.1#[left]", "top@F9.1#[right]", "top@F9.2#[left]", "top#[left]"]), &[]);
+    for (name, found) in [("top@F9.1", [true, true, false, false]), ("top@F9.2", [false, false, true, false]), ("top", [false, false, false, true])] {
+        for (face, found) in found.into_iter().enumerate() {
+            assert_eq!(matches(&split, face, name), found.then_some(Match::Piece), "{name}, face {face}");
+        }
+        // The index saved colors are looked up in finds the same pieces, joined or not.
+        let expected: Vec<usize> = (0..found.len()).filter(|face| found[*face]).collect();
+        let lookup = crate::name_lookup::FaceNameLookup::new(&split);
+        assert_eq!(lookup.look_faces(name, found.len()), expected, "{name}");
+        assert_eq!(lookup.matching_faces(name, found.len()), expected, "{name}");
+    }
+    let whole = qualify(named(&["top@F9.1", "top@F9.2", "top"]), &[]);
+    assert_eq!([0, 1, 2].map(|face| matches(&whole, face, "top@F9.1#[left]")), [Some(Match::Stem), None, None]);
     // Copies of copies carry one instance after another.
     let names = qualify(named(&["top#[left]@F9.1@F12.2", "top#[left]@F9.1@F12.1"]), &[]);
     assert_eq!(matches(&names, 0, "top#[slot:c]@F9.1@F12.2"), Some(Match::Stem));
@@ -193,6 +207,40 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     // name finds no more than it did then.
     let names = qualify(named(&["F5:blend(F2:+x#[F6:-y]|F2:+z)", "F2:+x#[F6:-y]", "F2:+z"]), &[]);
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
+}
+
+/// A blend saved before a side of its edge was in pieces is found as the one blend beside a piece of
+/// that side, whichever side it is and however deep it is in the name (#45384). A name that fits a blend
+/// on each piece finds both, so its caller takes neither.
+#[test]
+fn a_blend_is_found_once_either_side_of_its_edge_is_in_pieces() {
+    let saved = "F5:blend(F2:+x#[F6:-y]|F2:+z)";
+    let faces = [
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:+y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:-z#[F7:-y])",
+        "F8:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1#[F2:-x]",
+        "F5:blend(F2:-y#[F7:-y]|F2:+z#[F6:-y])",
+        "F9:blend(F5:blend(F2:-y#[F7:-y]|F2:+z)|F2:-x)",
+        "F5:blend(F2:+y#[F6:-x]|F2:-x)",
+        "F5:blend(F2:+y#[F6:+x]|F2:-x)",
+    ];
+    let names = qualify(named(&faces), &[]);
+    let found = |saved: &str| crate::split_since::blends(&names, &crate::persistent_name::FaceName::parse(saved).unwrap());
+    // Not beside another piece of the first side, nor of another edge or feature, nor on a copy.
+    assert_eq!(found(saved), [0], "the second side is in pieces since");
+    assert_eq!(found("F5:blend(F2:+x#[F6:-y]|F2:+z)@F9.1"), [4, 5], "on the copy alone");
+    assert_eq!(found("F5:blend(F2:-y|F2:+z#[F6:-y])"), [6], "the first side is");
+    assert_eq!(found("F5:blend:F2:-y|F2:+z#[F6:-y]"), Vec::<usize>::new(), "the older form's qualifier is the blend's own");
+    assert_eq!(found("F9:blend(F5:blend(F2:-y|F2:+z)|F2:-x)"), [7], "a side of the blend it stands beside is");
+    assert_eq!(found("F5:blend(F2:+y|F2:-x)"), [8, 9], "a blend on each piece");
+    for other in ["F2:+x", "F5:blend(F2:+x#[F6:-x]|F2:+z)", "F5:blend(F2:+z|F2:+x#[F6:-y])", "F5:blend:0", "?"] {
+        assert_eq!(found(other), Vec::<usize>::new(), "{other}");
+    }
+    // The comparison every body is asked with first still says no: a copy with the very face is found.
+    assert_eq!(matches(&names, 0, saved), None);
 }
 
 /// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
@@ -872,7 +920,7 @@ fn a_planar_face_piece_stays_resolved_when_an_adjacent_cut_shortens() {
     let mut overlap_body = after_body.clone();
     overlap_body.name = "OverlapBody".into();
     let mut mixed = crate::ModelState::default();
-    mixed.bodies = vec![overlap_body, exact_body];
+    mixed.bodies = vec![overlap_body, exact_body].into();
     assert_eq!(crate::name_lookup::face_body(&mixed, &stored).map(|b| b.name.as_str()), Some("ExactBody"));
 
     // Splitting the main +x piece itself so two pieces each keep one hole must stay ambiguous.

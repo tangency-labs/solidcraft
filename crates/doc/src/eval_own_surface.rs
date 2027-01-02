@@ -22,7 +22,7 @@ pub(super) fn asked(kind: &FeatureKind) -> bool {
 /// do it on stays as the feature made it, its faces trims as without the step, and the warning says
 /// why. Stopped work is the feature's own, passed on as stopped: a cancel ends the feature, and a
 /// spent work budget is met as anywhere else in it.
-pub(super) fn eval(kind: &FeatureKind, before: &[ModelBody], st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+pub(super) fn eval(kind: &FeatureKind, before: &BodyList, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let as_it_was = |b: &ModelBody| before.iter().any(|a| a.name == b.name && a.body.same_shape(&b.body));
     let (mut made, mut left) = (0, 0);
     let mut own: Vec<(usize, ModelBody)> = Vec::new();
@@ -61,7 +61,7 @@ pub(super) fn eval(kind: &FeatureKind, before: &[ModelBody], st: &mut ModelState
 /// The faces of `mb`, a body the feature `kind` changed or made from the bodies `before`, that it
 /// made or cut: all but those it left as it found them ([`crate::lineage::Lineage::untouched_faces`]).
 /// `None` where what became of its faces is not known.
-fn cut_faces(kind: &FeatureKind, mb: &ModelBody, before: &[ModelBody]) -> Option<Vec<usize>> {
+fn cut_faces(kind: &FeatureKind, mb: &ModelBody, before: &BodyList) -> Option<Vec<usize>> {
     use crate::lineage::{Lineage, Made};
     let untouched = match &mb.made {
         Made::Traced(lineage) => lineage.untouched_faces(),
