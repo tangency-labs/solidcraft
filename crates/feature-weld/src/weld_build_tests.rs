@@ -24627,7 +24627,9 @@ fn formed_panel(rises: [f64; 3]) -> Body {
 /// W28: a fillet a3 along the foot of a 4 thick rib on a formed panel that bends both ways (a free-form wall), the rib short
 /// of the panel's ends and right up to them, builds with a flat, a convex and a concave face, one valid bead each. The flat one is its
 /// triangle, a^2 = 9 mm2 at the right angle, along the joint, to 1 %: the panel leans a few degrees across the rib. The convex
-/// one is built convex, not flat, and holds more; the concave one more too, as its legs grow to keep the throat.
+/// one is built convex, not flat, and holds more; the concave one more too, as its legs grow to keep the throat. At
+/// x 0, where the panel does not lean across the rib, a point 3.1 from the root on the line that halves the right angle
+/// lies in the convex one's crown, past the throat of 3 that the flat and the concave one end at.
 #[test]
 fn a_fillet_on_a_free_form_panel_builds_flat_convex_and_concave() {
     use cad_geom::vec_geom::Vec3Geom as _;
@@ -24653,6 +24655,11 @@ fn a_fillet_on_a_free_form_panel_builds_flat_convex_and_concave() {
             assert!(!got.notices.contains(&WeldNotice::Fillet(flat)), "{half} {face}: built flat");
             let [bead] = &got.bodies[..] else { panic!("{half} {face}: {} bodies", got.bodies.len()) };
             assert!(solidcraft_kernel::validity(bead).record.is_ok(), "{half} {face}");
+            let holds = |d: f64| {
+                let leg = d / 2f64.sqrt();
+                bead.classify_point(solidcraft_kernel::api::Vec3::new(0.0, 2.0 + leg, leg)).unwrap() == solidcraft_kernel::PointClass::Inside
+            };
+            assert_eq!([holds(2.9), holds(3.1)], [true, face == "convex"], "{half} {face}: the face at the middle");
             bead.volume_at(1e-6).unwrap()
         };
         let (flat, convex, concave) = (volume("flat"), volume("convex"), volume("concave"));

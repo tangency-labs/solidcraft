@@ -695,7 +695,8 @@ fn wavy(r: f64, swing: f64) -> Side {
 
 /// W15: a dimple follows other curved sheets than the wide cylinder too: a ring's on a free-form pair, and an oval's
 /// across a ball and across a cylinder of radius 13, where the sheet bends most under it (the curved marks are then up
-/// to 5.6 % larger or smaller than the flat weld's; 1 to 2 % elsewhere). Every mark is valid and outside both sheets.
+/// to 5.6 % larger or smaller than the flat weld's; 1 to 2 % elsewhere). Every mark is valid, outside both sheets and
+/// where the flat weld's is: a sheet of radius 13 bends 0.6 away from flat at the end of an oval 8 long.
 #[test]
 fn a_dimple_follows_a_free_form_a_ball_and_a_tight_cylinder() {
     let across = [-HALF[1], HALF[0], 0.0];
@@ -727,6 +728,9 @@ fn a_dimple_follows_a_free_form_a_ball_and_a_tight_cylinder() {
             let (va, vb) = (volume(&a.body), volume(&b.body));
             assert!((va - vb).abs() <= 6e-2 * vb, "{what}, {:?} {:?}: {va} for {vb}", a.side, a.zone);
             check(&a.body, what);
+            let [p, q]: [[f64; 3]; 2] = [&a.body, &b.body].map(|m| m.exact_bounds().unwrap().center().into());
+            let off = (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>().sqrt();
+            assert!(off < 1.0, "{what}, {:?} {:?}: {off} from the flat weld's mark", a.side, a.zone);
             for sheet in both {
                 let shared = solidcraft_kernel::boolean(&a.body, sheet, solidcraft_kernel::BoolOp::Intersect);
                 assert!(shared.unwrap().is_none(), "{what}: a mark inside a sheet");
