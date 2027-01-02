@@ -903,8 +903,9 @@ fn a_fillet_tells_a_pick_it_does_not_read_weldpicksunread() {
 
 /// A bevel groove weld on both sides whose other side is a fillet of its own, legs 4: the fillet
 /// reads its joint from the groove's two faces, the bevel and the base, so neither is left out; a
-/// pick that neither side reads (the base's underside in `hole`) is the one pick told. The fillet
-/// lies behind the stem, in the corner of its plain side (y 0) and the base: 4 x 4 / 2 x 120 = 960 mm3.
+/// pick that neither side reads (the base's underside, in `hole` or in `line`) is the one pick told.
+/// The fillet lies behind the stem, in the corner of its plain side (y 0) and the base, along the
+/// stem's 120: 4 x 4 / 2 x 120 = 960 mm3.
 #[test]
 fn a_groove_with_its_own_fillet_behind_tells_only_a_pick_neither_side_reads() {
     let (base, stem) = bevelled_t();
@@ -912,7 +913,12 @@ fn a_groove_with_its_own_fillet_behind_tells_only_a_pick_neither_side_reads() {
     let (top, under) = ([60.0, 30.0, 0.0], [60.0, 30.0, -12.0]);
     let groove = vec![face("stem", bevel.face, bevel.point), face("base", face_at(&base, UP, top), top)];
     let hole = vec![face("base", face_at(&base, [0.0, 0.0, -1.0], under), under)];
-    for (picks, left_out) in [(vec![("groove", groove.clone())], None), (vec![("groove", groove), ("hole", hole)], Some(1))] {
+    let cases = [
+        (vec![("groove", groove.clone())], None),
+        (vec![("groove", groove.clone()), ("hole", hole.clone())], Some(1)),
+        (vec![("groove", groove), ("line", hole)], Some(1)),
+    ];
+    for (picks, left_out) in cases {
         let s = saved("butt", &[("h", 1.0)], picks, |s| {
             (s.groove, s.face, s.both_sides) = ("bevel".into(), "flat".into(), true);
             let size = [("z".to_owned(), 4.0)].into_iter().collect();
@@ -927,6 +933,35 @@ fn a_groove_with_its_own_fillet_behind_tells_only_a_pick_neither_side_reads() {
         let v = fillet.volume_at(1e-9).unwrap();
         assert!((v - 960.0).abs() <= 1e-6 * 960.0, "{v}");
     }
+}
+
+/// A tube (bore 14, outside 20) standing on a plate, bevelled outside from a root face 2 wide up to
+/// 4 tan 50 = 4.767 mm, welded on both sides: the bevel groove outside, the other side its own flat
+/// fillet, legs 4, in the corner of the bore and the plate. It reads its joint from the groove's two
+/// faces, so no pick is left out. The fillet is the triangle of legs 4 turned round the axis, its
+/// centroid at 14 - 4/3 (Pappus): 8 x 2 pi x 38/3 = 636.696 mm3.
+#[test]
+fn a_bevelled_tube_with_its_own_fillet_inside_leaves_no_pick_out() {
+    let zb = 4.767_014_370_376_84;
+    let pts = [[14.0, 0.0], [16.0, 0.0], [20.0, zb], [20.0, 40.0], [14.0, 40.0]];
+    let outline: Vec<Curve> =
+        (0..pts.len()).map(|i| Curve::Line { start: [pts[i][0], 0.0, pts[i][1]], end: [pts[(i + 1) % 5][0], 0.0, pts[(i + 1) % 5][1]] }).collect();
+    let tube = profiles::revolve_curves(&outline, [0.0, 0.0, 0.0], UP, TAU, true, None).unwrap();
+    let base = block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]);
+    let bevel = tube.face_hits_by_ray([40.0, 5.0, zb / 2.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [30.0, 5.0, 0.0];
+    let groove = vec![face("tube", bevel.face, bevel.point), face("base", face_at(&base, UP, top), top)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+        (s.groove, s.face, s.both_sides) = ("bevel".into(), "flat".into(), true);
+        let size = [("z".to_owned(), 4.0)].into_iter().collect();
+        s.other_side = Some(WeldOtherSide { weld_type: "fillet".into(), size, ..WeldOtherSide::of(s) });
+    });
+    let got = build_weld(&s, &[("tube", &tube), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::OtherSideNotBuilt { .. })), "{:?}", got.notices);
+    let inside: Vec<&Body> = got.bodies.iter().filter(|b| b.exact_bounds().unwrap().max.x <= 14.0 + 1e-6).collect();
+    let [fillet] = inside[..] else { panic!("{} beads inside the tube", inside.len()) };
+    let (v, want) = (fillet.volume_at(1e-9).unwrap(), 8.0 * TAU * 38.0 / 3.0);
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
 /// A fixed point in `line` and in `hole` alike is read in neither: a fillet reads the edges and
