@@ -64,6 +64,8 @@ still need an internet connection. [Linux installation details](https://docs.sol
 The builds aren't signed yet. On macOS, right-click `SolidCraft.app` in Applications and choose
 **Open** the first time (or run `xattr -dr com.apple.quarantine /Applications/SolidCraft.app`).
 On Windows, SmartScreen may say "Windows protected your PC": **More info**, then **Run anyway**.
+Windows 11's Smart App Control has no **Run anyway**: if it blocks SolidCraft, use the
+[web app](https://solidcraft.io/app).
 Licences are built in (Help ▸ About ▸ Licences, `solidcraft-cli licences`); the packages also
 install `THIRD-PARTY-LICENSES.txt`.
 
