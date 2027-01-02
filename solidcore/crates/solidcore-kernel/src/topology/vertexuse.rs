@@ -625,6 +625,19 @@ pub fn calc_vertex_face_gap(
     want_out: bool,
     cache: bool,
 ) -> Result<Option<VertexFaceGap>> {
+    measure_vertex_face_gap(k, b, vu, want_out, cache, &mut false)
+}
+
+/// [`calc_vertex_face_gap`], setting `whole_face` when it looked for the vertex's foot over the
+/// whole face ([`foot_on_face`]).
+fn measure_vertex_face_gap(
+    k: &Kernel,
+    b: &mut Brep,
+    vu: VertexuseId,
+    want_out: bool,
+    cache: bool,
+    whole_face: &mut bool,
+) -> Result<Option<VertexFaceGap>> {
     // init output
     let mut out = want_out.then(VertexFaceGap::new);
 
@@ -653,7 +666,7 @@ pub fn calc_vertex_face_gap(
 
     // project vertex to vertexuse->Face->Surface (FALSE = Use GlobalSolve without
     // touching UVTrimCurve)
-    let uv = compute_uv_point(k, b, vu, false)?;
+    let uv = foot_on_face(k, b, vu, false, whole_face)?;
 
     // set output - SmVertexFaceGap::Set assigns m_pVertexuse and m_sFaceUV and computes
     // m_dGap3d. Across a seam the UV jumps, so the other uses are not synchronized.
@@ -710,6 +723,23 @@ pub fn vertex_face_gap(
     vu: VertexuseId,
     force_calc: bool,
 ) -> Result<Option<VertexFaceGap>> {
+    vertex_face_gap_noting(k, b, vu, force_calc, &mut false)
+}
+
+/// [`vertex_face_gap`], setting `whole_face` when measuring it looked for the vertex's foot over
+/// the whole face ([`foot_on_face`]): the gap then hangs on more than the use and its
+/// neighbours, and measuring it may have changed `b`.
+///
+/// # Errors
+///
+/// Those of [`vertex_face_gap`].
+pub(crate) fn vertex_face_gap_noting(
+    k: &Kernel,
+    b: &mut Brep,
+    vu: VertexuseId,
+    force_calc: bool,
+    whole_face: &mut bool,
+) -> Result<Option<VertexFaceGap>> {
     // no work - no Gap
     if !has_vertex_face_gap(b, vu)? {
         return Ok(None);
@@ -717,7 +747,7 @@ pub fn vertex_face_gap(
 
     // when asked - refresh the cache (status ignored)
     if force_calc || !b.vertexuse(vu)?.vertex_face_gap.is_init() {
-        ignored_status(calc_vertex_face_gap(k, b, vu, false, true))?;
+        ignored_status(measure_vertex_face_gap(k, b, vu, false, true, whole_face))?;
     }
 
     // all done
@@ -870,18 +900,31 @@ trait SectorBrep: core::ops::Deref<Target = Brep> {
 }
 
 /// A B-rep the UV point and sector computations may change: every step runs.
-struct Changing<'a>(&'a mut Brep);
+struct Changing<'a> {
+    b: &'a mut Brep,
+    /// Whether a step solved over a whole face ([`SectorBrep::global_point_solve`]).
+    whole_face: bool,
+}
+
+impl<'a> Changing<'a> {
+    fn new(b: &'a mut Brep) -> Self {
+        Self {
+            b,
+            whole_face: false,
+        }
+    }
+}
 
 impl core::ops::Deref for Changing<'_> {
     type Target = Brep;
     fn deref(&self) -> &Brep {
-        self.0
+        self.b
     }
 }
 
 impl SectorBrep for Changing<'_> {
     fn surface(&self, f: FaceId) -> Option<Result<&Surface>> {
-        Some(face_surface(self.0, f))
+        Some(face_surface(self.b, f))
     }
 
     fn normalized_evaluate(
@@ -894,7 +937,7 @@ impl SectorBrep for Changing<'_> {
     ) -> Option<Result<crate::topology::edgeuse::p3::NormalizedEval>> {
         Some(crate::topology::edgeuse::p3::normalized_evaluate(
             k,
-            self.0,
+            self.b,
             eu,
             t,
             true,
@@ -914,8 +957,9 @@ impl SectorBrep for Changing<'_> {
         request: SolutionRequested,
         point_test: bool,
     ) -> Option<Result<Vec<PointDrop>>> {
+        self.whole_face = true;
         Some(global_point_solve(
-            k, self.0, f, domain, op, point, tol, request, point_test,
+            k, self.b, f, domain, op, point, tol, request, point_test,
         ))
     }
 }
@@ -1263,7 +1307,24 @@ pub fn compute_uv_point(
     vu: VertexuseId,
     ok_to_make: bool,
 ) -> Result<Point2> {
-    uv_point_in(k, &mut Changing(b), vu, ok_to_make)?.ok_or_else(|| {
+    foot_on_face(k, b, vu, ok_to_make, &mut false)
+}
+
+/// [`compute_uv_point`], setting `whole_face` when the solve near the trims' ends found no foot
+/// within tolerance and the whole face was searched. That search classifies points by all of the
+/// face's loops and makes the UV trims they lack, which can raise the tolerances of edges and
+/// vertices anywhere on the face.
+fn foot_on_face(
+    k: &Kernel,
+    b: &mut Brep,
+    vu: VertexuseId,
+    ok_to_make: bool,
+    whole_face: &mut bool,
+) -> Result<Point2> {
+    let mut b = Changing::new(b);
+    let uv = uv_point_in(k, &mut b, vu, ok_to_make);
+    *whole_face |= b.whole_face;
+    uv?.ok_or_else(|| {
         SolidError::port_invariant(OP, "ComputeUVPoint gave up on a B-rep it may change")
     })
 }
@@ -1750,7 +1811,7 @@ pub(crate) fn compute_uv_sector_with(
     ok_to_make: bool,
     points: &mut UvPoints,
 ) -> Result<UvSector> {
-    uv_sector_in(k, &mut Changing(b), vu, ok_to_make, points)?.ok_or_else(|| {
+    uv_sector_in(k, &mut Changing::new(b), vu, ok_to_make, points)?.ok_or_else(|| {
         SolidError::port_invariant(OP, "ComputeUVSector gave up on a B-rep it may change")
     })
 }
@@ -2758,7 +2819,7 @@ mod tests {
             for round in 0..2 {
                 solved = 0;
                 for &vu in &uses {
-                    let got = points.solve(&k, &mut Changing(b), vu, true);
+                    let got = points.solve(&k, &mut Changing::new(b), vu, true);
                     let want = compute_uv_point(&k, &mut fresh, vu, true);
                     let got = got.map(|p| p.map(|p| [p.x.to_bits(), p.y.to_bits()]));
                     let want = want.map(|p| Some([p.x.to_bits(), p.y.to_bits()]));
@@ -2772,7 +2833,7 @@ mod tests {
             assert_eq!(points.kept.len(), solved);
             let vu = uses[0];
             b.vertexuse_mut(vu).unwrap();
-            points.solve(&k, &mut Changing(b), vu, true).unwrap();
+            points.solve(&k, &mut Changing::new(b), vu, true).unwrap();
             assert!(points.kept.len() <= 1, "a write kept the old points");
         }
     }

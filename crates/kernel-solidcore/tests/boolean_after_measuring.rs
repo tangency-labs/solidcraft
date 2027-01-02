@@ -180,3 +180,34 @@ fn cutting_away_a_lids_local_edge_gap_remeasures_both_surviving_pieces() {
         }
     }
 }
+
+/// #46274: pockets of 6 x 5 x 6 mm in a 40 x 20 x 10 mm block, two of them 4e-6 and 1.5e-5 mm
+/// off the others' grid. Cut again in the same process, each gives the same body, bit for bit.
+/// The third cut came out another way the second time: the kernel remembered an edge as needing
+/// no wider tolerance that it had just widened while measuring it. A cut after it was refused
+/// in a new process and built later on.
+#[test]
+fn pockets_a_hair_off_each_other_are_cut_the_same_every_time() {
+    let build = || {
+        let mut body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let mut records = Vec::new();
+        for corner in [Vec3::new(15.0, 12.0, 6.000004), Vec3::new(14.999996, 7.0, 6.0), Vec3::new(3.0, 2.000015, 6.0)] {
+            let pocket = box_solid(corner, corner + Vec3::new(6.0, 5.0, 6.0)).unwrap();
+            let (cut, _) = validating(Validation::EachFeature, || boolean(&body, &pocket, BoolOp::Cut));
+            body = cut.unwrap().unwrap();
+            check_kept(&body).unwrap();
+            records.push(format!("{:?}", body.record()));
+        }
+        // no pocket meets another, and the first is 4e-6 less deep
+        let want = 8000.0 - 30.0 * (3.999996 + 4.0 + 4.0);
+        let volume = measure_mass(&body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-7, "{volume} for {want}");
+        records
+    };
+    let first = build();
+    for time in ["second", "third"] {
+        for (n, (a, b)) in first.iter().zip(build()).enumerate() {
+            assert!(*a == b, "pocket {} differs the {time} time", n + 1);
+        }
+    }
+}
