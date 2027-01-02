@@ -1608,7 +1608,8 @@ pub fn meridian_collapse(
 /// all along.
 ///
 /// The surface the projection sweeps is within `tol` of the generatrix's. The distance times the
-/// weight is charged to every coefficient, and the projection may come up to `tol` past the axis
+/// weight is charged to the curvature, not to the distance from the axis, which the projection
+/// keeps; and the projection may come up to `tol` past the axis
 /// between its ends too, as at an end there ([`Touch::Anywhere`]: `x >= -max(tol, 2 e / w)`
 /// everywhere). A horn torus is such a surface when its axis was fitted to its circles, or its
 /// circle placed, with a few units in the last place more than the rounding charged there (a
@@ -1661,7 +1662,7 @@ fn collapse_of(
     }
     let a = axis / axis_len;
     // (finite control points and positive weights: checked here first)
-    let mut spans = RailSpans::about(nurb, center)?;
+    let spans = RailSpans::about(nurb, center)?;
     // the bounds are taken about a point of the axis near the generatrix, never about a far
     // `axis_point` (solidcraft#18018's review)
     let Some((foot, off)) = axis_foot(axis_point, axis, center) else {
@@ -1675,7 +1676,7 @@ fn collapse_of(
                 return Ok(Collapse::Unproved);
             }
             collapse_pieces(k, &spans, |h, e, ends| {
-                meridian_piece(h, e, Touch::AtEnds(ends), &plane, q, tol, &bi)
+                meridian_piece(h, e, 0.0, Touch::AtEnds(ends), &plane, q, tol, &bi)
             })?
         }
         None => profile_collapse(k, nurb, axis, foot, off, q, &bi)?,
@@ -1684,14 +1685,13 @@ fn collapse_of(
         return Ok(strict);
     }
     // to the tolerance: the generatrix's projection onto the plane, which may touch the axis
-    // inside (each coefficient within `out` of the generatrix's, charged to the spans' error)
+    // inside (each coefficient within `out` of the generatrix's, along the plane's normal)
     let Some((plane, out)) = meridian_plane(nurb, &spans, a, foot, off, center, Some(tol), &bi)?
     else {
         return Ok(strict);
     };
-    spans.err = (spans.err + out) * (1.0 + gamma(1));
     collapse_pieces(k, &spans, |h, e, _| {
-        meridian_piece(h, e, Touch::Anywhere, &plane, q, tol, &bi)
+        meridian_piece(h, e, out, Touch::Anywhere, &plane, q, tol, &bi)
     })
 }
 
@@ -1956,10 +1956,15 @@ fn one_sign(p: &Bernstein2, err: f64, touch: Touch, end_allow: f64) -> Option<bo
 
 /// [`meridian_collapse`] on one piece `h` of a generatrix in the plane `plane`
 /// (homogeneous about the centre, within `e`), which may `touch` the axis, with
-/// `q = along + tol`: the radial coordinate's sign, then [`collapse_piece`].
+/// `q = along + tol`: the radial coordinate's sign, then [`collapse_piece`]. The generatrix is
+/// the projection of `h` onto the plane, its coefficients within `out` of `h`'s along the plane's
+/// normal: square to the radial direction, so the radial coordinate is `h`'s own, and only the
+/// curvature is charged with `out`.
+#[allow(clippy::too_many_arguments)]
 fn meridian_piece(
     h: &[Bernstein2; 4],
     e: f64,
+    out: f64,
     touch: Touch,
     plane: &Meridian,
     q: f64,
@@ -2002,6 +2007,7 @@ fn meridian_piece(
     let Some(outside) = one_sign(&x, ex, touch, end_allow) else {
         return Ok(PieceCollapse::Halve);
     };
+    let e = (e + out) * (1.0 + gamma(1));
     Ok(match collapse_piece(h, e, plane.m, q, bi)? {
         PieceCollapse::Decided([bends, _], collapses) => {
             PieceCollapse::Decided([bends, outside], collapses)
@@ -2751,6 +2757,52 @@ mod circle_tests {
         assert_eq!(at(2.0), Collapse::Unproved);
         assert_eq!(at(4.0), Collapse::Everywhere);
         assert_eq!(at(1.0), Collapse::Nowhere);
+    }
+
+    /// The half circle of radius `r` whose middle, a knot, is `past` beyond the axis Z through the
+    /// origin, in the plane `y = aside`, and its centre.
+    fn half_beside_the_axis(r: f64, past: f64, aside: f64) -> (NurbCurve, Point3) {
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        let c = r - past;
+        let pw = [
+            (c, r, 1.0),
+            (-past, r, h),
+            (-past, 0.0, 1.0),
+            (-past, -r, h),
+            (c, -r, 1.0),
+        ]
+        .iter()
+        .map(|&(x, z, w)| CPoint::new(x * w, aside * w, z * w, w))
+        .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let curve = NurbCurve::new(pw, 2, knots).unwrap();
+        (curve, Point3::new(c, aside, 0.0))
+    }
+
+    /// solidcraft#45613: how far a generatrix may come past the axis does not grow with its
+    /// radius. Its distance `aside` of the plane is square to the radial direction, so it moves
+    /// no point nearer the axis. Charged to the radial sign times the centre's distance from the
+    /// axis, `5e-8` aside let a circle r 1000 come about `5e-5` past it at a tolerance of `1e-7`.
+    #[test]
+    fn a_generatrix_beside_its_plane_comes_no_further_past_the_axis_than_the_tolerance() {
+        let k = kernel();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        for r in [1.0, 1000.0] {
+            let at = |past: f64, aside: f64, along: f64| {
+                let (c, centre) = half_beside_the_axis(r, past, aside);
+                planar_meridian_collapse(&k, &c, o, Z, centre, along, 1e-7).unwrap()
+            };
+            for (past, aside) in [(0.0, 5e-8), (4e-8, 0.0), (4e-8, 5e-8)] {
+                let what = format!("r {r}, {past} past, {aside} aside");
+                assert_eq!(at(past, aside, 2.0 * r), Collapse::Everywhere, "{what}");
+                assert_eq!(at(past, aside, 0.5 * r), Collapse::Nowhere, "{what}");
+            }
+            for (past, aside) in [(2e-5, 5e-8), (1e-6, 5e-8), (1e-6, 0.0)] {
+                let what = format!("r {r}, {past} past, {aside} aside");
+                assert_eq!(at(past, aside, 2.0 * r), Collapse::Unproved, "{what}");
+                assert_eq!(at(past, aside, 0.5 * r), Collapse::Unproved, "{what}");
+            }
+        }
     }
 }
 
