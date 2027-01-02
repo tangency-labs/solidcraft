@@ -24,6 +24,7 @@ pub use calibration::Kind;
 pub use calibration::MAX_DEAD_ZONE_SHARE;
 pub use calibration::MIN_SHARE;
 pub use calibration::NO_SOURCE;
+pub use calibration::PAUSE_SECONDS;
 pub use calibration::Problem;
 pub use calibration::REST_SECONDS;
 pub use calibration::RESTARTS_FOR_TRACKBALL;
