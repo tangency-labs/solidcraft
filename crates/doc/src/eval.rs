@@ -16823,7 +16823,12 @@ impl Model {
                                                         .get(&f.id)
                                                         .filter(|_| !self.no_cache && subset_imports.contains(&f.id))
                                                         .zip(self.results.get(i).filter(|r| r.id == f.id)),
-                                                    &ReplayHistory { doc, results: &out, empty: &self.empty },
+                                                    &ReplayHistory {
+                                                        doc,
+                                                        results: &out,
+                                                        empty: &self.empty,
+                                                        read_slots: reads.map_or(&[], |reads| reads.read.bodies.as_slice()),
+                                                    },
                                                     Some(&before_states),
                                                 )
                                             });
@@ -39602,6 +39607,8 @@ struct ReplayHistory<'a> {
     doc: &'a Document,
     results: &'a [FeatureResult],
     empty: &'a ModelState,
+    /// Body indices resolved by Feature::reads for this step's input, in read order.
+    read_slots: &'a [usize],
 }
 
 /// The finite end of a To Object extrude is part of the seed's shape. Through All uses the
@@ -45938,7 +45945,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
                 None,
                 None,
                 None,
-                &ReplayHistory { doc, results: &[], empty: st },
+                &ReplayHistory { doc, results: &[], empty: st, read_slots: &[] },
                 None,
                 None,
                 &surface::SeamSides::new(kernel::ShortSides::Every),
@@ -46384,7 +46391,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), history.read_slots, *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
