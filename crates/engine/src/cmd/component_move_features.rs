@@ -246,7 +246,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(anchor) = anchor_mut(plane) else { return Ok(()) };
         let moved = |from: u64| mat_mul(&to_dest, &s.doc.component_transform(from));
         let placed = |path: &[u64], from: u64| carried_path(&s.doc, path, from, dest).unwrap_or_else(|| dest_path.clone());
-        let source = Some(anchor.component).filter(|_| moved_bodies.contains(&anchor.target.body));
+        let source = moved_bodies.contains(&anchor.target.body).then_some(anchor.component);
         anchor.reframe_placement(&authored.map_or(solidcraft_doc::IDENTITY, moved), &source.map_or(solidcraft_doc::IDENTITY, moved))?;
         if let Some(from) = authored {
             anchor.author_path = placed(&anchor.author_path, from);
