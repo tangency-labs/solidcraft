@@ -682,14 +682,24 @@ fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacement
     Ok(())
 }
 
-/// Point `link` of a sketch at the copies of what it reads.
+/// Point `link` of a sketch at the copies of what it reads. `frozen` says which bodies an import
+/// stands in for.
 fn remap_sketch_link(
     link: &mut solidcraft_sketch::Link,
     ids: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
     frozen_faces: FrozenFaces<'_>,
+    frozen: impl Fn(&str) -> bool,
 ) -> crate::Result<()> {
-    let faces = frozen_faces.linked(&link.source);
+    // A projected edge and its target face can belong to different bodies.
+    // Resolve both owners before remap_link renames them.
+    let faces = if let solidcraft_sketch::LinkSource::EdgeOnSurface { source_body, edge, body, .. } = &mut link.source {
+        let faces = |name: &str| if frozen(name) { frozen_faces.on(name) } else { FrozenFaces::none() };
+        *edge = remap_frozen_faces(edge, ids, bodies, faces(source_body))?;
+        faces(body)
+    } else {
+        frozen_faces.linked(&link.source)
+    };
     remap_link(&mut link.source, ids, bodies, 0);
     for pin in &mut link.sketch_placements {
         if let Some(id) = ids.get(&pin.sketch) {
@@ -726,7 +736,7 @@ pub fn remap_link_clone(
     static NONE: FaceMap = BTreeMap::new();
     check_link_copied(&link.source, ids, bodies, 0)?;
     let mut copy = link.clone();
-    remap_sketch_link(&mut copy, ids, bodies, FrozenFaces::of_bodies(&NONE, faces))?;
+    remap_sketch_link(&mut copy, ids, bodies, FrozenFaces::of_bodies(&NONE, faces), |body| faces.contains_key(body))?;
     *link = copy;
     Ok(())
 }
@@ -744,6 +754,7 @@ fn check_link_copied(
         L::SketchCurve { sketch: id, .. }
         | L::SketchPoint { sketch: id, .. }
         | L::OnSurface { sketch: id, .. }
+        | L::ProfileOnSurface { sketch: id, .. }
         | L::ConstructionPoint { feature: id }
         | L::ConstructionAxis { feature: id }
         | L::ConstructionPlane { feature: id }
@@ -764,6 +775,7 @@ fn check_link_copied(
         | L::Face { .. }
         | L::Body { .. }
         | L::Vertex { .. }
+        | L::EdgeOnSurface { .. }
         | L::Iso { .. }
         | L::Helix { .. }
         | L::Spun { .. }
@@ -794,7 +806,11 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } => {
+        LinkSource::EdgeOnSurface { source_body, body, .. } => {
+            mapped_name(source_body, bodies);
+            mapped_name(body, bodies);
+        }
+        LinkSource::OnSurface { sketch, body, .. } | LinkSource::ProfileOnSurface { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -1166,7 +1182,7 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    remap_sketch_link(link, ids, bodies, frozen_faces)?;
+                    remap_sketch_link(link, ids, bodies, frozen_faces, |body| frozen_body_imports.contains_key(body))?;
                 }
             }
             K::FrameEndCap { ends, .. } => {

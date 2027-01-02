@@ -89,6 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::profiles)
         .params(concat!(
+            "A sketch containing one closed Project To Surface profile on a plane or cylinder can supply both the source profile and the start face for a one-sided distance. Project along the source normal and omit profiles and from. ",
             "distance: expr (or through_all: true, or to_next: true); ",
             "to_next?: bool (To Next, or extent: to_next: each part of the profile runs on, one way as `direction` says, until it first meets a solid body's material, or, where it starts inside it, until it leaves it; a part that meets no body, or runs on past the side of a body covering only part of it, is refused; a profile partly inside a body and partly outside is refused too, except for a Cut, which cuts from the part that starts inside; a Cut that starts wholly outside every body is refused; not with to, through_all, a second side, symmetric, a taper or a thin wall); ",
             "profile_offset?: expr (default 0: every side of the profile moved by this in the sketch plane before it is extruded, per side: positive outward, so a cut of a 10 mm circle with 0.2 mm makes a 10.4 mm hole, negative into the material; the sketch stays as drawn, holes of the profile move the other way, and corners stay sharp; refused where nothing of the profile is left; not with thin); ",
@@ -2899,6 +2900,25 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
+    // Use the ordinary named profile and From Object references also shown in the dialog.
+    // The projected wire itself is spatial and cannot be fed to a planar region builder.
+    if s.active_component == 0
+        && p.get("sketch").is_some()
+        && !["face", "faces", "profiles", "curves", "from"].iter().any(|key| p.get(key).is_some())
+        && bool_(p, "thin") != Some(true)
+    {
+        let id = feature_sketch(s, p, "solid.extrude")?;
+        if s.doc.feature(id).is_some_and(|f| f.component == 0)
+            && let Some(profile) = solidcraft_doc::project::projected_profile(&s.model.state(), id, &[])
+        {
+            let mut input = p.clone();
+            input["sketch"] = json!(profile.sketch);
+            input["profiles"] = json!([profile.index]);
+            input["exact_regions"] = json!(true);
+            input["from"] = json!([profile.point.x, profile.point.y, profile.point.z]);
+            return super::extrude_component::construct(s, &input, "solid.extrude", extrude_profiles);
+        }
+    }
     super::extrude_component::construct(s, p, "solid.extrude", extrude_profiles)
 }
 

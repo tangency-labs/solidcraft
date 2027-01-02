@@ -811,6 +811,27 @@ mod extrude_view_preference {
     }
 }
 
+#[test]
+fn project_to_surface_opens_extrude_with_the_source_profile_and_curved_start() {
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius":20,"height":40,"body_name":"Drum"})).unwrap();
+    let src = h.app.run("sketch.create", json!({"plane":"XZ","offset":35})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,-20],"radius":3})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let dst = h.app.run("sketch.create", json!({"plane":"XZ","offset":38})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":0}],"body":"Drum","face":[0,20,20]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection = vec![Sel::Feature { id: dst }];
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert_eq!(dialog.inputs[0].items, vec![Sel::Profile { sketch: src, index: 0 }]);
+    let from = dialog.inputs.iter().find(|i| i.label == "From Object").unwrap();
+    assert!(matches!(from.items.as_slice(), [Sel::Face { body, .. }] if body == "Drum"));
+}
+
 /// #14128: Extrude clicked while an edited sketch is still open ends the sketch on its way. The
 /// sketch is already used by an earlier extrude, so once it is finished it is hidden, and its new
 /// rectangle could not be picked: the Extrude dialog showed no profiles to click. The sketch stays

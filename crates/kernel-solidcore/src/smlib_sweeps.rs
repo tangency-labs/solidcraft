@@ -85,8 +85,8 @@ pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
     loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, path_runs,
-    placed_at_path_start, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw,
-    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    placed_at_path_start, project_curves_with_turns, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin,
+    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -505,9 +505,14 @@ mod imp {
     /// outline seen along `direction` (smlib_project_curves_with_turns).
     pub(crate) fn project_onto_face_with_turns(body: &Body, face_at: Vec3, path: &[crate::PathSeg], direction: Vec3) -> Result<Vec<crate::Turning>> {
         let c = path.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        project_curves_with_turns(body, face_at, &c, direction)
+    }
+
+    /// [`project_onto_face_with_turns`] for curves in space: path spans and exact model edges.
+    pub(crate) fn project_curves_with_turns(body: &Body, face_at: Vec3, curves: &[Curve], direction: Vec3) -> Result<Vec<crate::Turning>> {
         let out = body
             .smlib()?
-            .project_curves_with_turns(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .project_curves_with_turns(p(face_at), pick_reach(body), curves, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         let (curves, turns): (Vec<_>, Vec<_>) = out.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
         let curves = record_curves(curves, "curve projection")?;

@@ -454,20 +454,56 @@ impl JsonSchema for TargetFaces {
     }
 }
 
-/// Project curves of other sketches along the active sketch's normal onto one or more faces of
-/// the model, as linked 3D curves. One undo step.
+/// Geometry to project. Give just the sketch for its non-construction curves and its 3D curves.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(transform = surface_source_shape)]
+pub enum SurfaceSource {
+    Sketch {
+        sketch: SketchTarget,
+        /// A single curve's id. Leave out when giving a profile.
+        #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String", length(min = 1))]
+        curve: Option<String>,
+        /// The zero-based profile index in the source sketch. Includes its holes.
+        #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "usize")]
+        profile: Option<usize>,
+    },
+    /// One model edge.
+    Edge {
+        #[schemars(length(min = 1))]
+        body: String,
+        edge: Point3,
+    },
+    /// All boundary edges of a model face, including holes.
+    Face {
+        #[schemars(length(min = 1))]
+        body: String,
+        face: Point3,
+    },
+}
+
+fn surface_source_shape(schema: &mut Schema) {
+    schema.insert("not".into(), json!({"required": ["curve", "profile"]}));
+}
+
+/// Project curves of other sketches, model edges or face boundaries along the active sketch's normal
+/// onto one or more faces of the model, as linked 3D curves. One undo step.
+#[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
 pub struct ProjectToSurfaceParams {
-    // Optional in the type and required in the schema (`surface_required`): left out, the handler
-    // refuses it with its own message, not the check's "is required".
+    /// Whole sketches, curves, profiles, model edges or face boundaries. Use instead of `curves`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<SurfaceSource>", length(min = 1, max = 500))]
+    pub sources: Option<Vec<SurfaceSource>>,
     /// The curves to project: 1 to 500 of `{"sketch": id or name, "curve": id}`, curves of other
     /// sketches.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceCurves")]
     pub curves: Option<SurfaceCurves>,
     /// A point [x, y, z] in mm on the target face. Needed unless `faces` is given.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TargetFacePoint")]
     pub face: Option<TargetFacePoint>,
     /// Further faces to project onto in the same step, or all of them: each curve gets its piece on
@@ -482,15 +518,70 @@ pub struct ProjectToSurfaceParams {
     /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
     /// `curve`, that of the sketch each curve is drawn in (refused for a 3D curve, which is drawn
     /// in no plane); `face_normal`, the face's own, each point going to its nearest point on the
-    /// face's surface.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    /// face's surface. Model edges and face boundaries always use the active sketch's normal; they
+    /// and a profile cut by crossing curves refuse `face_normal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
     /// A curve that runs past the face's edge goes on along the face's surface continued (the
     /// cylinder, cone, sphere, plane or spline surface the face lies on) until the curve ends,
-    /// instead of stopping at the edge. Default: false.
+    /// instead of stopping at the edge. Default: false. Works with whole sketch curves: refused with
+    /// model edges, model faces or a profile cut by crossing curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_edge: Option<bool>,
+}
+
+impl ProjectToSurfaceParams {
+    /// The `sources`, read for both the handler and the contract. When absent, the handler reads
+    /// `curves` with its own diagnostics.
+    pub(crate) fn sources(p: &Value) -> Result<Option<Vec<SurfaceSource>>, String> {
+        if p.get("sources").is_some() && p.get("curves").is_some() {
+            return Err("give either `sources` or `curves`".into());
+        }
+        surface_sources(p)
+    }
+}
+
+fn surface_sources(p: &Value) -> Result<Option<Vec<SurfaceSource>>, String> {
+    let Some(value) = p.get("sources") else { return Ok(None) };
+    let list = value.as_array().filter(|a| (1..=500).contains(&a.len())).ok_or("`sources` must list 1…500 selections")?;
+    let mut picks = Vec::with_capacity(list.len());
+    for (i, pick) in list.iter().enumerate() {
+        let invalid = || format!("`sources[{i}]` must be a sketch, curve, profile, model edge or face");
+        if !pick.is_object() || pick.get("sketch").is_some_and(|s| !s.is_u64() && !s.is_string()) {
+            return Err(invalid());
+        }
+        if pick.get("curve").is_some() && pick.get("profile").is_some() {
+            return Err(format!("give either `curve` or `profile` in `sources[{i}]`"));
+        }
+        for field in ["body", "curve", "sketch"] {
+            if pick.get(field).and_then(Value::as_str).is_some_and(|name| name.trim().is_empty()) {
+                return Err(format!("`sources[{i}].{field}` must not be blank"));
+            }
+        }
+        picks.push(SurfaceSource::deserialize(pick).map_err(|_| invalid())?);
+    }
+    Ok(Some(picks))
+}
+
+impl<'de> Deserialize<'de> for ProjectToSurfaceParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = Value::deserialize(d)?;
+        let sources = Self::sources(&p).map_err(|why| D::Error::custom(whole(why)))?;
+        let face = p.get("face").map(TargetFacePoint::deserialize).transpose().map_err(D::Error::custom)?;
+        let faces = p.get("faces").filter(|v| !v.is_null()).map(TargetFaces::deserialize).transpose().map_err(D::Error::custom)?;
+        let curves = p.get("curves").map(SurfaceCurves::deserialize).transpose().map_err(D::Error::custom)?;
+        let direction = p.get("direction").map(SurfaceDirectionParam::deserialize).transpose().map_err(D::Error::custom)?;
+        let body =
+            p.get("body").filter(|v| !v.is_null()).map(String::deserialize).transpose().map_err(|_| D::Error::custom("`body` must be text"))?;
+        let past_edge = p
+            .get("past_edge")
+            .filter(|v| !v.is_null())
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|_| D::Error::custom(whole("`past_edge` must be true or false")))?;
+        Ok(Self { sources, curves, faces, face, body, direction, past_edge })
+    }
 }
 
 /// `sketch.project_to_surface`'s `direction`: `sketch`, `curve` or `face_normal`, any case.
@@ -522,8 +613,14 @@ impl JsonSchema for SurfaceDirectionParam {
 }
 
 fn surface_required(schema: &mut Schema) {
-    require(schema, "curves");
-    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
+    schema.insert(
+        "allOf".into(),
+        json!([
+            {"anyOf": [{"required": ["curves"]}, {"required": ["sources"]}]},
+            {"anyOf": [{"required": ["face"]}, {"required": ["faces"]}]},
+            {"not": {"required": ["curves", "sources"]}}
+        ]),
+    );
 }
 
 /// One side of `sketch.intersection_curve`: a body, a face, or a curve of another sketch.
@@ -872,7 +969,7 @@ pub struct SketchLinkResult {
 pub struct ProjectToSurfaceResult {
     /// One link for each curve and each face it lands on: curve by curve, in the order of the faces.
     pub links: Vec<LinkMade>,
-    /// The curves that miss every face (beside it, seen along the direction), left out, each with
+    /// The sources that miss every face (beside it, seen along the direction), left out, each with
     /// the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedCurve>,
@@ -893,12 +990,13 @@ pub struct ProjectToSurfaceResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A curve `sketch.project_to_surface` left out, as it misses the face.
+/// A curve or edge that misses all the selected faces.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SkippedCurve {
-    /// The sketch the curve is drawn in.
-    pub sketch: u64,
-    /// The curve's id.
+    /// The source sketch's id. Omitted for model edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
+    /// The sketch curve's id or the model edge's name.
     pub curve: String,
     /// Why it was left out.
     pub reason: String,

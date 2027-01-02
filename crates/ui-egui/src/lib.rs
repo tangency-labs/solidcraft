@@ -4926,7 +4926,13 @@ impl SolveApp {
                 .session
                 .selection
                 .iter()
-                .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
+                .filter(|sel| match sel {
+                    solidcraft_engine::Sel::Profile { sketch: owner, .. } => *owner == sketch,
+                    solidcraft_engine::Sel::SketchCurve { sketch: owner, id: wire } if id == "solid.extrude" && owner.is_none_or(|k| k == sketch) => {
+                        self.session.doc.sketch(sketch).is_ok_and(|sk| sk.wire_index(wire).is_some())
+                    }
+                    _ => false,
+                })
                 .cloned()
                 .collect(),
             (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
@@ -5158,6 +5164,7 @@ impl SolveApp {
                 d.take_sketch_profile(&self.session, sketch);
                 d.name_finished_sketch(&self.session, sketch);
             }
+            d.take_projected_profile(&self.session, finished_sketch);
             d.take_centreline_axis(&self.session, finished_sketch);
             // Not in `for_command`, which also builds the dialog an edit fills in.
             hole_presets::recall_last(self, &mut d);
@@ -5877,7 +5884,7 @@ impl SolveApp {
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));
         v.extend(sketch_text::highlighted(self));
-        v.extend(sketch_tools::highlighted(self));
+        v.extend(sketch_tools::highlighted(self).cloned());
         v.extend(sketch_text_move::highlighted(self));
         v.extend(dialogs_move::contact::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).

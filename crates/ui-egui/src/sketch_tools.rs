@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
+use solidcraft_engine::Sel;
 use solidcraft_engine::kernel::Continuity;
 
 use crate::SolveApp;
@@ -704,6 +705,19 @@ pub(crate) fn set_surface_along_curves(along: bool) {
 /// Whether Project to Surface continues a curve past the face's edge on the face's surface.
 pub(crate) fn surface_past_edge() -> bool {
     SURFACE_PAST_EDGE.with(Cell::get)
+}
+
+/// Why Past Edge does not work with the picks, in words, where the command refuses it for them:
+/// it takes whole sketch curves.
+pub(crate) fn surface_past_edge_refusal<'a>(app: &'a SolveApp, tool: &Tool) -> Option<&'a str> {
+    let whole = |source: &Sel| match source {
+        Sel::Feature { .. } => true,
+        Sel::Profile { sketch, index } => {
+            solved_sketch(app, *sketch).is_some_and(|ss| ss.profiles.get(*index).is_some_and(|profile| profile.whole_curve_boundaries().is_some()))
+        }
+        _ => false,
+    };
+    (!tool.surface.sources.iter().all(whole)).then(|| tr!(app, "sketch.surface.past_edge_whole_curves"))
 }
 
 /// Set Project to Surface's Past Edge: continue curves past the face's edge (true) or stop there.
@@ -1979,6 +1993,7 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         pts: Vec::new(),
         hover: None,
         picks: Vec::new(),
+        surface: Default::default(),
         picks_dropped: false,
         point_picks: Vec::new(),
         dims: Vec::new(),
@@ -2346,7 +2361,8 @@ pub fn periodic_start_snap(app: &SolveApp, tool: &Tool, proj: &Proj, pos: Pos2) 
 /// tool's mode. Sketch Project goes through `project_click`.
 pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
     let Some(m) = mode(tool.cmd) else { return };
-    let hits = pick(app, proj, pos);
+    let hits =
+        if tool.cmd == "sketch.project_to_surface" { crate::viewport::pick_with_tool(app, Some(tool), proj, pos) } else { pick(app, proj, pos) };
     let cmd = tool.cmd;
     let at = tool_point_at(app, proj, pos, Some(cmd));
     match m {
@@ -2630,82 +2646,185 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SurfaceSource {
+    #[default]
+    Curve,
+    Sketch,
+    Profile,
+    Edge,
+    Face,
+}
+
+/// Individual curves remain in Tool::picks, which draws them on their own sketch plane.
+/// Other picks use the shared selection identity, including the index of a face or edge.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SurfacePicks {
+    pub source: SurfaceSource,
+    pub picking_targets: bool,
+    pub sources: Vec<Sel>,
+    /// The faces to project onto: picked under Target faces, or with Shift or Ctrl held (#41886).
+    pub targets: Vec<Sel>,
+}
+
+impl SurfacePicks {
+    fn quick(&self) -> bool {
+        self.source == SurfaceSource::Curve && self.sources.is_empty() && !self.picking_targets
+    }
+}
+
+pub(crate) fn surface_source_count(tool: &Tool) -> usize {
+    tool.surface.sources.len() + tool.picks.iter().filter(|id| *id != "|").count()
+}
+
+/// Hover and click take the same hit. In the original curve workflow a click on the face
+/// applies at once. A right-click first gives that face priority over a curve in front of it.
+/// With Shift or Ctrl held a face is a target whatever the source is.
+pub(crate) fn surface_hit<'a>(app: &SolveApp, tool: &Tool, hits: &'a [Hit]) -> Option<&'a Hit> {
+    let picks = &tool.surface;
+    let adding = ADD_FACE.with(Cell::get);
+    let face = hits.iter().find(|h| matches!(h, Hit::Face { .. }));
+    if picks.picking_targets || (picks.quick() && face.is_some() && tool.picks.last().is_some_and(|x| x == "|")) {
+        return face;
+    }
+    let source = hits.iter().find(|hit| match (picks.source, hit) {
+        (SurfaceSource::Curve | SurfaceSource::Sketch, Hit::SketchCurve { sketch, .. })
+        | (SurfaceSource::Profile | SurfaceSource::Sketch, Hit::Profile { sketch, .. }) => Some(*sketch) != active_sketch(app),
+        (SurfaceSource::Edge, Hit::Edge { .. }) | (SurfaceSource::Face, Hit::Face { .. }) => true,
+        _ => false,
+    });
+    if picks.quick() || adding { source.or(face) } else { source }
+}
+
+/// Put `item` into `items`, or take it out again.
+fn toggle_pick(items: &mut Vec<Sel>, item: Sel) {
+    if let Some(i) = items.iter().position(|x| crate::selection::same_item(x, &item)) {
+        items.remove(i);
+    } else {
+        items.push(item);
+    }
+}
+
 /// A click with Project to Surface. A curve of another sketch is picked (clicked again, it is
 /// dropped); once curves are picked, a click on a face projects them onto it straight away. A
 /// curve under the cursor comes before the face, unless the right-click that once had to come
 /// between the curves and the face was given: then the face comes first, so a face can be
 /// clicked where a curve of another sketch lies over it. A face clicked before any curve says
-/// what to click first. With Shift or Ctrl held, a face is only picked (or dropped again), and
+/// what to click first. With Shift or Ctrl held, a face is only picked (or dropped again), into the
+/// same list as under Target faces, and
 /// the next click on a face without them projects onto it and the picked ones in one step, so
 /// curves can run over several faces (#41886). A projection that is
 /// refused keeps the curves, so another face can be tried; one that left curves out (they miss
 /// the faces) says which.
+///
+/// Under Target faces a click only picks faces, and with another source chosen it only picks that:
+/// Apply projects them.
 fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
-    let cmd = "sketch.project_to_surface";
-    let staged = tool.picks.last().is_some_and(|x| x == "|");
-    let face = hits.iter().find_map(|h| match h {
-        Hit::Face { body, index, point } => Some(json!({"face": [point.x, point.y, point.z], "body": body, "index": index})),
-        _ => None,
-    });
-    let curve = hits.iter().filter_map(|h| model_ref(app, h)).find(|r| r.get("curve").is_some());
-    if let Some(r) = curve.filter(|_| !(staged && face.is_some())) {
-        tool.picks.retain(|x| x != "|");
-        let key = r.to_string();
+    let Some(hit) = surface_hit(app, tool, hits) else { return };
+    let adding = ADD_FACE.with(Cell::get);
+    if tool.surface.quick() && matches!(hit, Hit::Face { .. }) {
+        let Some(clicked) = crate::viewport::hit_sel(hit) else { return };
+        if surface_source_count(tool) == 0 && (!adding || tool.surface.targets.is_empty()) {
+            tool.picks.clear();
+            app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
+        } else if adding {
+            // After a right-click the faces still come first, for the next one.
+            toggle_pick(&mut tool.surface.targets, clicked);
+            app.set_tool_hint(project_to_surface_hint(app, tool));
+        } else {
+            tool.picks.retain(|x| x != "|");
+            project_to_surface_apply(app, tool, Some(clicked));
+        }
+        return;
+    }
+    tool.picks.retain(|x| x != "|");
+    let target = matches!(hit, Hit::Face { .. }) && (adding || tool.surface.picking_targets);
+    if target {
+        let Some(face) = crate::viewport::hit_sel(hit) else { return };
+        toggle_pick(&mut tool.surface.targets, face);
+    } else if tool.surface.source == SurfaceSource::Curve {
+        let Some(curve) = model_ref(app, hit) else { return };
+        let key = curve.to_string();
         if let Some(i) = tool.picks.iter().position(|x| *x == key) {
             tool.picks.remove(i);
         } else {
             tool.picks.push(key);
         }
-        app.set_tool_hint(project_to_surface_hint(app, tool));
-        return;
-    }
-    let Some(clicked) = face else { return };
-    if !tool.picks.iter().any(|x| x != "|") {
-        tool.picks.clear();
-        app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
-        return;
-    }
-    let is_clicked = |pick: &Value| pick["body"] == clicked["body"] && pick["index"] == clicked["index"];
-    let already = tool.picks.iter().position(|x| serde_json::from_str(x).is_ok_and(|pick: Value| pick.get("face").is_some() && is_clicked(&pick)));
-    if ADD_FACE.with(Cell::get) {
-        // After a right-click the faces still come first, for the next one.
-        match already {
-            Some(i) => {
-                tool.picks.remove(i);
+    } else {
+        let item = match hit {
+            Hit::SketchCurve { sketch, .. } | Hit::Profile { sketch, .. } if tool.surface.source == SurfaceSource::Sketch => {
+                Sel::Feature { id: *sketch }
             }
-            None => tool.picks.insert(tool.picks.iter().position(|x| x == "|").unwrap_or(tool.picks.len()), clicked.to_string()),
-        }
-        app.set_tool_hint(project_to_surface_hint(app, tool));
-        return;
+            _ => {
+                let Some(item) = crate::viewport::hit_sel(hit) else { return };
+                item
+            }
+        };
+        toggle_pick(&mut tool.surface.sources, item);
     }
-    tool.picks.retain(|x| x != "|");
-    let (mut faces, curves): (Vec<Value>, Vec<Value>) =
-        tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).partition(|x: &Value| x.get("face").is_some());
-    if curves.is_empty() {
+    app.set_tool_hint(project_to_surface_hint(app, tool));
+}
+
+/// The two pick lists belong to the tool until a single command succeeds.
+pub(crate) fn surface_options(app: &mut SolveApp, source: SurfaceSource, picking_targets: bool, apply: bool) {
+    let Some(mut tool) = app.tool.take_if(|t| t.cmd == "sketch.project_to_surface") else { return };
+    tool.picks.retain(|id| id != "|");
+    tool.surface.source = source;
+    tool.surface.picking_targets = picking_targets;
+    if apply {
+        project_to_surface_apply(app, &mut tool, None);
+    } else {
+        app.set_tool_hint(project_to_surface_hint(app, &tool));
+    }
+    app.tool = Some(tool);
+}
+
+fn surface_ref(item: &Sel) -> Value {
+    match item {
+        Sel::Feature { id } => json!({"sketch": id}),
+        Sel::Profile { sketch, index } => json!({"sketch": sketch, "profile": index}),
+        Sel::Edge { body, point, .. } => json!({"body": body, "edge": [point.x, point.y, point.z]}),
+        Sel::Face { body, point, .. } => json!({"body": body, "face": [point.x, point.y, point.z]}),
+        _ => Value::Null,
+    }
+}
+
+/// Project the picks onto the picked faces, and onto `clicked` when it is not one of them.
+fn project_to_surface_apply(app: &mut SolveApp, tool: &mut Tool, clicked: Option<Sel>) {
+    let mut curves: Vec<Value> = tool.picks.iter().filter_map(|x| serde_json::from_str(x).ok()).collect();
+    let mut faces = tool.surface.targets.clone();
+    if let Some(clicked) = clicked
+        && !faces.iter().any(|x| crate::selection::same_item(x, &clicked))
+    {
+        faces.push(clicked);
+    }
+    if faces.is_empty() || surface_source_count(tool) == 0 {
         app.set_status(tr!(app, "sketch.hint.project_to_surface.curves_first").to_string(), true);
         return;
-    }
-    if already.is_none() {
-        faces.push(clicked);
     }
     let several = faces.len() > 1;
     let mut params = match faces.as_slice() {
-        [one] => json!({"curves": curves, "face": one["face"], "body": one["body"]}),
-        _ => {
-            let faces: Vec<Value> = faces.iter().map(|f| json!({"face": f["face"], "body": f["body"]})).collect();
-            json!({"curves": curves, "faces": faces})
-        }
+        [one] => surface_ref(one),
+        _ => json!({"faces": faces.iter().map(surface_ref).collect::<Vec<_>>()}),
     };
+    // A sketch, profile or face boundary stands for several curves.
+    let whole = !tool.surface.sources.is_empty();
+    curves.extend(tool.surface.sources.iter().map(surface_ref));
+    params[if whole { "sources" } else { "curves" }] = json!(curves);
     // A 3D sketch nobody chose a plane for has no normal of its own to project along.
     if surface_along_curves() || crate::sketch3d::no_plane_chosen(app) {
         params["direction"] = json!("curve");
     }
-    if surface_past_edge() {
+    // The option is shown off for picks it does not work with ([`surface_past_edge_refusal`]).
+    if surface_past_edge() && surface_past_edge_refusal(app, tool).is_none() {
         params["past_edge"] = json!(true);
     }
-    match app.run(cmd, params) {
+    match app.run(tool.cmd, params) {
         Ok(v) => {
             tool.picks.clear();
+            tool.surface.sources.clear();
+            tool.surface.targets.clear();
+            tool.surface.picking_targets = false;
             let left_out: Vec<&str> = v
                 .get("skipped")
                 .and_then(Value::as_array)
@@ -2720,10 +2839,15 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
             } else if left_out.is_empty() {
                 app.set_tool_hint(project_to_surface_hint(app, tool));
             } else {
-                let landed = curves.len().saturating_sub(left_out.len()).to_string();
+                // On one face each source curve that lands makes one link.
+                let links = || v.get("links").and_then(Value::as_array).map_or(0, Vec::len);
+                let landed = if whole { links() } else { curves.len().saturating_sub(left_out.len()) };
+                let landed = landed.to_string();
                 let count = left_out.len().to_string();
                 let names = left_out.join(", ");
-                let text = if several {
+                let text = if several && whole {
+                    tr!(app, "sketch.surface.skipped", curves = &names).to_string()
+                } else if several {
                     tr!(app, "sketch.hint.project_to_surface.left_out_faces", landed = &landed, count = &count, curves = &names).to_string()
                 } else {
                     tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &names).to_string()
@@ -2739,8 +2863,14 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
 /// What Project to Surface asks for next: curves; with curves picked, the face (or more, and that
 /// Shift picks several faces); with faces picked too, the last face.
 fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
-    let faces = tool.picks.iter().filter(|x| face_pick(x).is_some()).count();
-    let count = tool.picks.iter().filter(|x| *x != "|").count() - faces;
+    if tool.surface.picking_targets {
+        return tr!(app, "sketch.surface.pick_targets").to_string();
+    }
+    if !tool.surface.quick() {
+        return tr!(app, "sketch.surface.pick_sources").to_string();
+    }
+    let faces = tool.surface.targets.len();
+    let count = surface_source_count(tool);
     if count == 0 && faces == 0 {
         tr!(app, "sketch.hint.project_to_surface").to_string()
     } else if faces == 0 {
@@ -2752,20 +2882,11 @@ fn project_to_surface_hint(app: &SolveApp, tool: &Tool) -> String {
     }
 }
 
-/// A face Project to Surface has picked, from its entry in [`Tool::picks`].
-fn face_pick(pick: &str) -> Option<solidcraft_engine::Sel> {
-    // Most picks are ids or curves: only a face's entry has a face in it.
-    let v: Value = pick.contains("\"face\"").then(|| serde_json::from_str(pick).ok()).flatten()?;
-    let at: Vec<f64> = v.get("face")?.as_array()?.iter().filter_map(Value::as_f64).collect();
-    let [x, y, z] = at.as_slice() else { return None };
-    let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
-    Some(solidcraft_engine::Sel::Face { body: v.get("body")?.as_str()?.to_string(), index, point: cad_values::Vec3::new(*x, *y, *z) })
-}
-
-/// The faces the running tool has picked to project onto, lit as selected faces are (#41886).
-pub(crate) fn highlighted(app: &SolveApp) -> Vec<solidcraft_engine::Sel> {
-    let Some(tool) = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface") else { return Vec::new() };
-    tool.picks.iter().filter_map(|x| face_pick(x)).collect()
+/// What the running tool has picked to project and to project onto, lit as selected items are
+/// (#41886).
+pub(crate) fn highlighted(app: &SolveApp) -> impl Iterator<Item = &Sel> {
+    let tool = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface");
+    tool.into_iter().flat_map(|t| t.surface.sources.iter().chain(&t.surface.targets))
 }
 
 /// Put down the next point of a point tool, or confirm an extra tool's value box with Enter.
@@ -3082,6 +3203,14 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
             tool.pts.clear();
             !(applied && tool.preselected)
         }
+        Mode::Steps if tool.cmd == "sketch.project_to_surface" && !tool.surface.quick() => {
+            if tool.surface.picking_targets || surface_source_count(tool) == 0 {
+                return false;
+            }
+            tool.surface.picking_targets = true;
+            app.set_tool_hint(project_to_surface_hint(app, tool));
+            true
+        }
         // Intersection Curve: the right-click starts the picks over (#11048).
         Mode::Steps if tool.cmd == "sketch.intersection_curve" && !tool.picks.is_empty() => {
             tool.picks.clear();
@@ -3089,8 +3218,8 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
             true
         }
         // Project to Surface with faces picked: they are dropped, the curves stay (#41886).
-        Mode::Steps if tool.cmd == "sketch.project_to_surface" && tool.picks.iter().any(|x| face_pick(x).is_some()) => {
-            tool.picks.retain(|x| face_pick(x).is_none());
+        Mode::Steps if tool.cmd == "sketch.project_to_surface" && tool.surface.quick() && !tool.surface.targets.is_empty() => {
+            tool.surface.targets.clear();
             app.set_tool_hint(project_to_surface_hint(app, tool));
             true
         }
@@ -5195,6 +5324,155 @@ mod project_surface_tests {
     use cad_geom::det::DetMath;
     use serde_json::json;
 
+    fn two_target_faces() -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        for (x, body) in [(-36, "Left"), (4, "Right")] {
+            h.app.run("solid.box", json!({"corner":[x,-18,0],"length":32,"width":36,"height":10,"operation":"new","body_name":body})).unwrap();
+        }
+        h.app.run("sketch.create", json!({"plane":"XY","offset":25})).unwrap();
+        for x in [-20, 20] {
+            h.app.run("sketch.circle.center", json!({"center":[x,0],"radius":8})).unwrap();
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":30})).unwrap();
+        super::set_surface_along_curves(false);
+        h.step(&json!({"start":"sketch.project_to_surface"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.settle();
+        h
+    }
+
+    #[test]
+    fn whole_sketch_on_two_picked_faces_applies_once() {
+        let mut h = two_target_faces();
+        let history = h.app.session.undo.len();
+        h.run(&json!([
+            {"click":{"handle":"sketch_palette:project_surface:source"}},
+            {"click":{"handle":"dialog:Source:Whole sketch"}},
+            {"click":{"world":[-20,8,25]}},
+            {"click":{"handle":"sketch_palette:project_surface:targets"}},
+            {"click":{"world":[-20,12,10]}},
+            {"click":{"world":[20,12,10]}}
+        ]))
+        .unwrap();
+        let tool = h.app.tool.as_ref().unwrap();
+        assert!(matches!(tool.surface.sources.as_slice(), [super::Sel::Feature { .. }]));
+        assert_eq!(tool.surface.targets.len(), 2);
+        assert_eq!(h.app.session.undo.len(), history);
+        // Toggle a face off from a different point on that face, then put it back.
+        h.step(&json!({"click":{"world":[-20,-12,10]}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().unwrap().surface.targets.len(), 1);
+        h.step(&json!({"click":{"world":[-20,12,10]}})).unwrap();
+        h.step(&json!({"click":{"handle":"sketch_palette:project_surface:apply"}})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.undo.len(), history + 1, "{:?}", h.app.status);
+        let id = h.app.session.active_sketch.unwrap();
+        {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let sk = &state.sketch(id).unwrap().sketch;
+            assert_eq!(sk.links.len(), 2);
+            for x in [-20.0, 20.0] {
+                assert!(sk.wires.iter().any(
+                    |w| !w.pts.is_empty() && w.pts.iter().all(|p| { (p.z - 10.0).abs() < 1e-6 && ((p.x - x).det_hypot(p.y) - 8.0).abs() < 1e-3 })
+                ));
+            }
+        }
+        let tool = h.app.tool.as_ref().unwrap();
+        assert_eq!(super::surface_source_count(tool), 0);
+        assert!(tool.surface.targets.is_empty());
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(crate::open_meshing::session_world(&h.app.session).sketch(id).unwrap().sketch.wires.is_empty());
+    }
+
+    /// Continue past the face's edge works with whole sketch curves, on several faces too. With a
+    /// model edge picked it is shown off with the reason and a click does not turn it. The mode
+    /// itself stays on for picks that take it.
+    #[test]
+    fn continue_past_the_edge_is_off_for_picks_it_does_not_work_with() {
+        let toggle = "sketch_palette:toggle:project_surface_past_edge";
+        let mut h = two_target_faces();
+        super::set_surface_past_edge(true);
+        let refusal = |h: &crate::scenario::Harness| super::surface_past_edge_refusal(&h.app, h.app.tool.as_ref().unwrap()).map(str::to_owned);
+        h.run(&json!([
+            {"click":{"handle":"sketch_palette:project_surface:source"}},
+            {"click":{"handle":"dialog:Source:Whole sketch"}},
+            {"click":{"world":[-20,8,25]}},
+            {"click":{"handle":"sketch_palette:project_surface:targets"}},
+            {"click":{"world":[-20,12,10]}},
+            {"click":{"world":[20,12,10]}}
+        ]))
+        .unwrap();
+        assert_eq!(refusal(&h), None, "several faces take it");
+        h.step(&json!({"click":{"handle":"sketch_palette:project_surface:apply"}})).unwrap();
+        h.settle();
+        {
+            let state = crate::open_meshing::session_world(&h.app.session);
+            let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sk.links.len(), 2, "{:?}", h.app.status);
+            for link in &sk.links {
+                assert!(matches!(link.source, solidcraft_engine::sketch::LinkSource::OnSurface { past_edge: true, .. }), "{:?}", link.source);
+            }
+        }
+        assert_eq!(refusal(&h), None);
+        for step in [
+            json!({"click":{"handle":"sketch_palette:project_surface:source"}}),
+            json!({"click":{"handle":"dialog:Source:Edge"}}),
+            json!({"click":{"world":[-20,18,10]}}),
+        ] {
+            h.step(&step).unwrap();
+        }
+        assert_eq!(refusal(&h).as_deref(), Some("Works with whole sketch curves only"));
+        h.frames(2);
+        h.step(&json!({"click":{"handle":toggle}})).unwrap();
+        assert!(super::surface_past_edge(), "the click on the greyed option changes nothing");
+        super::set_surface_past_edge(false);
+        h.step(&json!({"key":"Escape"})).unwrap();
+    }
+
+    /// Shift+click fills the list Target faces shows, whatever the source is, and Apply takes it.
+    #[test]
+    fn shift_click_and_target_faces_fill_one_list() {
+        let mut h = two_target_faces();
+        h.run(&json!([
+            {"click":{"handle":"sketch_palette:project_surface:source"}},
+            {"click":{"handle":"dialog:Source:Whole sketch"}},
+            {"click":{"world":[-20,8,25]}},
+            {"click":{"world":[-20,12,10]},"shift":true},
+            {"click":{"handle":"sketch_palette:project_surface:targets"}},
+            {"click":{"world":[20,12,10]}}
+        ]))
+        .unwrap();
+        let tool = h.app.tool.as_ref().unwrap();
+        assert_eq!((super::surface_source_count(tool), tool.surface.targets.len()), (1, 2), "{:?}", tool.surface);
+        h.step(&json!({"click":{"handle":"sketch_palette:project_surface:apply"}})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        assert_eq!(state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.links.len(), 2, "{:?}", h.app.status);
+    }
+
+    #[test]
+    fn source_filter_distinguishes_profile_edge_and_face_from_the_target() {
+        use solidcraft_engine::Sel;
+        let mut h = two_target_faces();
+        let history = h.app.session.undo.len();
+        for (label, point) in [("Profile", [-20, 2, 25]), ("Edge", [-20, 18, 10]), ("Face boundary", [-20, 2, 10])] {
+            h.step(&json!({"click":{"handle":"sketch_palette:project_surface:source"}})).unwrap();
+            h.step(&json!({"click":{"handle":format!("dialog:Source:{label}")}})).unwrap();
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        let picks = &h.app.tool.as_ref().unwrap().surface;
+        assert!(matches!(picks.sources.as_slice(), [Sel::Profile { .. }, Sel::Edge { .. }, Sel::Face { .. }]), "{:?}", picks.sources);
+        assert!(picks.targets.is_empty());
+        h.step(&json!({"click":{"handle":"sketch_palette:project_surface:targets"}})).unwrap();
+        h.step(&json!({"click":{"world":[20,2,10]}})).unwrap();
+        let picks = &h.app.tool.as_ref().unwrap().surface;
+        assert!(matches!(picks.targets.as_slice(), [Sel::Face { body, .. }] if body == "Right"));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.tool.is_none());
+        assert_eq!(h.app.session.undo.len(), history);
+    }
+
     /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
     /// front plane meets a vertical cylinder only along its own sketch's normal. Choosing Source
     /// sketch in the tool's options and picking as a user does puts its four sides on the
@@ -5395,7 +5673,10 @@ mod project_surface_tests {
         h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
         h.settle();
         h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": "l"}).to_string());
-        let picked = |h: &crate::scenario::Harness| h.app.tool.as_ref().unwrap().picks.len();
+        let picked = |h: &crate::scenario::Harness| {
+            let tool = h.app.tool.as_ref().unwrap();
+            tool.picks.len() + tool.surface.targets.len()
+        };
         let lit = |h: &crate::scenario::Harness| h.app.highlighted().iter().filter(|x| matches!(x, solidcraft_engine::Sel::Face { .. })).count();
         let levels = |h: &crate::scenario::Harness| -> Vec<f64> {
             let state = crate::open_meshing::session_world(&h.app.session);

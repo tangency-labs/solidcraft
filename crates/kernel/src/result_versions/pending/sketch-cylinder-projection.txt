@@ -1,0 +1,1 @@
+sketch: keep the visible curve at a tangent sketch pick (#36473)
