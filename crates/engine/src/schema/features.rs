@@ -102,6 +102,14 @@ pub struct FingerJointParams {
     /// Two to 32 distinct body names in processing order. Default: the selected bodies.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are joined, tracked across rebuilds as their
+    /// body counts change. Combined with `bodies` when both are given.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
+    /// Place `body_features`' resolved bodies ahead of `bodies` so the first feature pick is the
+    /// anchor plate. Default: false.
+    #[serde(default)]
+    pub features_first: Option<bool>,
     /// The number of alternating finger/slot pairs, producing 2 * count + 1 segments. Default: 3.
     #[serde(default)]
     #[schemars(range(min = 1, max = 64))]
@@ -3129,6 +3137,13 @@ pub struct FeatureResult {
     /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
     /// broke; empty when it broke none. Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]

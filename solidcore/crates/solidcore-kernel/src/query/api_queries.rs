@@ -21,7 +21,7 @@
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
 //! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
-//! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
+//! | [`closest_between_faces`], [`faces_within`] | not upstream: selected-shape minimum on trimmed faces and their boundaries, and whether it is within a reach |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
@@ -1984,10 +1984,7 @@ pub fn closest_between_faces(
     first: &[FaceId],
     second: &[FaceId],
 ) -> Result<MembersClosest> {
-    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
-    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
-    let first = Shape::new(k, &(id, &*brep), &[], &first, &[], &[])?;
-    let second = Shape::new(k, &(id, &*brep), &[], &second, &[], &[])?;
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
@@ -2019,6 +2016,58 @@ pub fn closest_between_faces(
         on_members,
         unproved: 0.0,
     })
+}
+
+/// The shapes of two selections of faces of one B-rep, for a solve between them.
+fn face_shapes(
+    k: &mut Kernel,
+    brep: &Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+) -> Result<(Shape, Shape)> {
+    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
+    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
+    Ok((
+        Shape::new(k, &(id, brep), &[], &first, &[], &[])?,
+        Shape::new(k, &(id, brep), &[], &second, &[], &[])?,
+    ))
+}
+
+/// Whether two sets of trimmed faces of one B-rep, with their boundary edges and vertices, come
+/// within `reach` of each other: whether the distance of [`closest_between_faces`] is at most
+/// `reach`, on the same exact geometry.
+///
+/// The answer costs less than the distance does. The solve starts from `reach`, so that every
+/// part of the faces farther apart than that is culled at once, and it stops at the first two
+/// points within it ([`SolutionRequested::AnyWithin`]). The nearest distance has to be told
+/// from every other near one: where two faces run beside each other at an almost even gap, that
+/// refines both along their whole length.
+///
+/// # Errors
+/// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero; those of
+/// shape construction and the topology solver.
+pub fn faces_within(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+    reach: f64,
+) -> Result<bool> {
+    if !reach.is_finite() || reach < 0.0 {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
+    let (first, second) = face_shapes(k, brep, id, first, second)?;
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let options = TopologySolveOptions {
+        best_answer_so_far_sq: reach * reach,
+        ..solve_options(k, SolutionRequested::AnyWithin)
+    };
+    let solutions = TopologySolver::shape_shape_solve(k, &objects, &first, &second, options)?;
+    Ok(!solutions.as_slice().is_empty())
 }
 
 /// A forced failure of one step of [`faces_closest_distances_within`], for its own tests: the
@@ -4571,6 +4620,12 @@ mod tests {
                 (c.on_probe.distance(c.on_members) - distance).abs() <= 1e-9,
                 "{c:?}"
             );
+            for (reach, near) in [(distance + 1e-6, true), (distance - 1e-6, false)] {
+                if reach >= 0.0 {
+                    let found = faces_within(&mut k, &mut b, id, &[first], &[second], reach);
+                    assert_eq!(found.unwrap(), near, "{distance} apart, within {reach}");
+                }
+            }
             for (f, p) in [(first, c.on_probe), (second, c.on_members)] {
                 let near =
                     closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
@@ -4709,6 +4764,10 @@ mod tests {
         for reach in [-1.0, f64::NAN, f64::INFINITY] {
             let e =
                 faces_closest_distances_within(&mut k, &mut b, id, &faces, &[], reach).unwrap_err();
+            named(e, QueryFailure::InvalidReach, SM_ERR);
+        }
+        for reach in [-1.0, f64::NAN, f64::INFINITY] {
+            let e = faces_within(&mut k, &mut b, id, &faces, &faces, reach).unwrap_err();
             named(e, QueryFailure::InvalidReach, SM_ERR);
         }
         let edge = get_edges(&b).unwrap()[0];

@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Tragerea cu mijlocul orbitează, Shift+mijloc panoramează, tragerea verticală cu Ctrl+mijloc face zoom (în jos pentru apropiere); rotița mouse-ului face zoom",
-  "nav.free_orbit.snap_help": "Mouse-ul și mouse-ul 3D rotesc vizualizarea prin ambii poli și păstrează ruliul. Țineți apăsat Shift în timpul tragerii de orbitare pentru a agăța direcția de privire și ruliul.",
+  "nav.free_orbit.snap_help": "Mouse-ul rotește vizualizarea prin ambii poli și păstrează ruliul. Mouse-ul 3D urmează această setare, cu excepția cazului în care alegeți alt stil de orbitare pe pagina lui. Țineți apăsat Shift în timpul tragerii de orbitare pentru a agăța direcția de privire și ruliul.",
   "nav.free_orbit_upright.help": "Tragerea laterală cu mouse-ul rotește modelul în jurul axei verticale a lumii; tragerea în sus și în jos îl înclină peste vârf, fără limită.",
   "nav.free_orbit_upright.label": "Rotire în jurul axei verticale",
   "nav.right_drag_orbits.label": "Tragerea cu dreapta orbitează",

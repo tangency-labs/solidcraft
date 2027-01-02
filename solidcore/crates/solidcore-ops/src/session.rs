@@ -418,6 +418,9 @@ fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// tangency-labs/solidcraft#38419). The first answer that stands is returned, and the first of all
 /// (not the exact helix's) where none does, with its failure's words and code for
 /// [`take_failure_detail`] and [`take_failure_code`].
+/// So too where two walls cross at an angle a hair into each other: only the second attempt
+/// reads their patches by a point inside the other wall (tangency-labs/solidcraft#31835), so
+/// whatever builds without that stays as it is.
 ///
 /// Where a curve of one body dips through a plane of the other no deeper than about the tolerance,
 /// the dip is first taken for a touch, and where no answer above stands the operation runs once
@@ -1249,9 +1252,13 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
+/// The last of all, on the same terms, is for such a strip that lacked an edge on one of the two
+/// faces: it is given that edge, and the two are one patch ([`ContactReadings::with_strip_edges`],
+/// tangency-labs/solidcraft#43110). What any try before builds stays as it is.
+///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
 /// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
-/// touched so or a wall's own curve was taken.
+/// touched so, a strip lacked an edge or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1277,6 +1284,7 @@ pub fn settling_splits_held<T>(
     let in_part = Cell::new(false);
     let past = Cell::new(false);
     let strip = Cell::new(false);
+    let bare_strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
@@ -1289,6 +1297,7 @@ pub fn settling_splits_held<T>(
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
+                bare_strip.set(bare_strip.get() || readings.lacked_strip_edges());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
@@ -1304,6 +1313,7 @@ pub fn settling_splits_held<T>(
         &in_part,
         &past,
         &strip,
+        &bare_strip,
         &own_curve,
     ];
     if !doubts.into_iter().any(Cell::get) {
@@ -1369,9 +1379,83 @@ pub fn settling_splits_held<T>(
             return patched;
         }
     }
+    if bare_strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (edged, stands) = again(ContactReadings::with_strip_edges);
+        if stands {
+            return edged;
+        }
+    }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt`, an operation on bodies read with a cylinder written on a face where the cylinder
+/// found in the face's NURBS form differs from it by rounding (tangency-labs/solidcraft#38997):
+/// far from the origin, some operations build only on the written cylinder (#29904) and others
+/// only on the found one, which every face was read on before. Where a body was read so in the
+/// operation ([`note_written_cylinder`]) or had been before (`kept_written`, for the bodies whose
+/// form was kept), and the first answer does not stand (`stands`), the operation runs once more
+/// with every such face read on the found cylinder ([`cylinders_as_found`]), and the second
+/// answer, `stands` asked of it in that reading too, is returned only where it stands; else the
+/// first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`]. The tries that only a first try is given do not start again in the
+/// second ([`trying_again`]).
+///
+/// `stands` can cost a full check, so it is asked only of an operation with such a body.
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_cylinders<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    kept_written: impl FnOnce() -> bool,
+) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CYLINDERS_AS_FOUND.with(|c| c.set(self.0));
+        }
+    }
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let first = attempt();
+    let read_written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    if cylinders_as_found() || !(read_written || kept_written()) || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let (second, second_stands) = {
+        let _restore = Restore(CYLINDERS_AS_FOUND.with(|c| c.replace(true)));
+        let second = trying_again(&mut attempt);
+        let second_stands = stands(&second);
+        (second, second_stands)
+    };
+    if second_stands {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// Says that a body was read on this thread with a face on its written cylinder where the one found
+/// in the face's NURBS form differs, for the operation it was read for ([`settling_cylinders`]).
+pub fn note_written_cylinder() {
+    READ_WRITTEN.with(|c| c.set(true));
+}
+
+/// What `attempt` gives, and whether a body was read on a written cylinder in it
+/// ([`note_written_cylinder`]): for a first try made before [`settling_cylinders`], which is to be
+/// told of it.
+pub fn noting_written_cylinders<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
+    let made = attempt();
+    let written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    (made, written)
+}
+
+/// Whether this thread reads a face written as a cylinder on the cylinder found in its NURBS
+/// form, as every face was read before #29904 ([`settling_cylinders`]).
+pub fn cylinders_as_found() -> bool {
+    CYLINDERS_AS_FOUND.with(Cell::get)
 }
 
 /// The names of the fixes the kernel runs with now.
@@ -1810,6 +1894,10 @@ thread_local! {
     static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether this thread reads written cylinders as found ([`settling_cylinders`]).
+    static CYLINDERS_AS_FOUND: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread read a body on a written cylinder ([`note_written_cylinder`]).
+    static READ_WRITTEN: Cell<bool> = const { Cell::new(false) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
@@ -2562,11 +2650,37 @@ pub fn with_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
+    with_body_keeping(call, body, true, f)
+}
+
+/// [`with_body`] for a question about `body` whose kernel calls take `&mut Brep`: whatever `f`
+/// answers, the body is put back as it was and counts as not changed, so a blend refused after
+/// the question leaves the count a retry expects ([`crate::body::expecting_unchanged`]). A body
+/// another call changed since that count is still answered [`Error::ChangedMeanwhile`].
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn ask_body<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    with_body_keeping(call, body, false, f)
+}
+
+/// [`with_body`], or with `keep` not set [`ask_body`].
+fn with_body_keeping<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    keep: bool,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
     let mut f = Some(f);
     let out = Cell::new(None);
     with_body_erased(
         call,
         body,
+        keep,
         &mut |k, br| {
             let Some(f) = f.take() else {
                 return Err(session_invoked_twice("solidcore_ops::session::with_body"));
@@ -2586,6 +2700,7 @@ pub fn with_body<T: Answer>(
 fn with_body_erased(
     call: &'static str,
     body: &Body,
+    keep: bool,
     f: &mut dyn FnMut(&mut Kernel, &mut Brep) -> solidcore::Result<Option<Error>>,
     discard: &mut dyn FnMut(),
 ) -> Result<()> {
@@ -2609,6 +2724,11 @@ fn with_body_erased(
             let log_before = k.blend_face_log.clone();
             let mut committed = false;
             let r = catch_unwind(AssertUnwindSafe(|| {
+                if !keep {
+                    // asked of a copy: the body itself keeps its write stamps, by which a blend
+                    // told that its input passed its caller's check knows it is that body still
+                    return b.with_rollback_untouched(|br| f(k, br), |_| false);
+                }
                 b.with_rollback(
                     |br| f(k, br),
                     |result| {
@@ -2622,8 +2742,8 @@ fn with_body_erased(
             }));
             if !committed || r.is_err() {
                 k.blend_face_log = log_before;
-                if !elsewhere {
-                    // (solidcraft#41907) a blend given up has no ends
+                if keep && !elsewhere {
+                    // (solidcraft#41907) a blend given up has no ends; a question gives up none
                     solidcore::blend::fillet_executive::session::forget_ends_elsewhere();
                 }
                 // put back as it was: as it was counted
