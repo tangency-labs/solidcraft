@@ -86,6 +86,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         mirror,
         turned_side: true,
         keep_other_faces: keep_other_faces(p, cmd)?,
+        edge_middle: true,
         also: Vec::new(),
     };
     super::surface_mirror::keep_positions(s, &kind)?;
@@ -156,6 +157,7 @@ fn match_sides(s: &mut Session, p: &Value, body: String) -> Result<Value> {
         mirror: None,
         turned_side: true,
         keep_other_faces: true,
+        edge_middle: true,
         also,
     };
     add_feature(s, p, kind)
@@ -609,8 +611,10 @@ mod tests {
     fn stored(s: &Session, name: &str) -> Value {
         let mut params = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
         params.as_object_mut().unwrap().remove("type");
-        // No parameter: an edit keeps the side the match has (#42459).
-        params.as_object_mut().unwrap().remove("turned_side");
+        // No parameters: an edit keeps the side the match has (#42459), and the face it goes on from (#46635).
+        for own in ["turned_side", "edge_middle"] {
+            params.as_object_mut().unwrap().remove(own);
+        }
         params
     }
 
@@ -1110,6 +1114,59 @@ mod tests {
         assert!(!side(&s));
     }
 
+    /// `match-uneven-edges-flat-0.80.0.sc`, saved by the 0.80.0 release CLI: two G1 matches to edges
+    /// whose halves differ in length, between a solid's curved wall and its flat top at z = 0 (#46635).
+    /// `P` is a flat sheet that leans over an open edge, `B` a tube over a closed rim. 0.80.0 went on
+    /// from the top, so two rows of control points lie at z = 0, the seam's and the next (three once
+    /// the match is G2, by its CLI). Both stay so when opened, built from nothing, edited, and when the
+    /// edit is undone; the areas are its CLI's too. The same match made again goes on from the wall: the
+    /// seam's row alone is at z = 0.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn matches_to_uneven_edges_saved_by_0_80_0_keep_the_face_they_went_on_from() {
+        let flat_rows = |s: &mut Session, body: &str| {
+            let net = run(s, "model.control_net", json!({"body": body, "face": {"index": 0}}));
+            let z: Vec<Vec<f64>> = net["control_points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row.as_array().unwrap().iter().map(|p| p[2].as_f64().unwrap()).collect())
+                .collect();
+            let rows = z.iter().filter(|row| row.iter().all(|z| z.abs() < 1e-6)).count();
+            let columns = (0..z[0].len()).filter(|k| z.iter().all(|row| row[*k].abs() < 1e-6)).count();
+            rows.max(columns)
+        };
+        let holds = |s: &mut Session, when: &str, want: [(&str, usize, f64); 2]| {
+            assert_eq!(failing(s), Vec::<String>::new(), "{when}");
+            for (body, rows, area) in want {
+                let (got, _) = area_and_edges_of(s, body);
+                assert_eq!(flat_rows(s, body), rows, "{when}: {body}");
+                assert!((got - area).abs() < 1e-3, "{when}: {body} {got} mm² for {area}");
+            }
+        };
+        let saved = [("P", 2, 997.925_827), ("B", 2, 3301.556_450)];
+        let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+        holds(&mut s, "opened", saved);
+        holds(&mut from_nothing(&s), "built from nothing", saved);
+        for name in ["Match P", "Match B"] {
+            press_ok(&mut s, name, "g2");
+        }
+        let edited = [("P", 3, 1009.257_381), ("B", 3, 2962.788_640)];
+        holds(&mut s, "made G2", edited);
+        holds(&mut from_nothing(&s), "made G2, built from nothing", edited);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        holds(&mut s, "undone", saved);
+        for (name, body) in [("Match P", "P"), ("Match B", "B")] {
+            let mut params = stored(&s, name);
+            params["name"] = json!(name);
+            run(&mut s, "timeline.delete", json!({"feature": name}));
+            run(&mut s, "surface.match", params);
+            assert_eq!(flat_rows(&mut s, body), 1, "{name}, made again");
+        }
+    }
+
     /// The message's way on for a sheet of one trimmed face.
     #[cfg(feature = "solidcore")]
     const WAY_ON: &str = "use Untrim on it with Restore outer boundary, edit the new body that makes, then cut that body again (trimmed)";
@@ -1544,6 +1601,7 @@ mod tests {
         assert!((b.min.x - 80.0).abs() < 1e-3 && (b.max.x - 105.0).abs() < 1e-3, "{b:?}");
     }
 
+    #[cfg(feature = "solidcore")]
     /// A flat rectangle as a surface body.
     fn flat_sheet(s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]) {
         let sketch = format!("{name} sketch");
@@ -1553,11 +1611,13 @@ mod tests {
         run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
     }
 
+    #[cfg(feature = "solidcore")]
     fn sheet_area(s: &mut Session) -> f64 {
         let m = run(s, "inspect.measure", json!({}));
         m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "P").unwrap()["area_mm2"].as_f64().unwrap()
     }
 
+    #[cfg(feature = "solidcore")]
     /// Several sides at once (#46636). A 20 x 20 face, x and y from 5 to 25, in a 30 x 30 gap between
     /// four flat sheets: all four sides moved to the gap's edges give 30 · 30 = 900 mm². The left and
     /// the front side alone give the corners (0, 0), (30, 0), (25, 25) and (0, 30), the one between the
@@ -1607,6 +1667,7 @@ mod tests {
         refused(&mut s, json!({"body": "P", "sides": [left, right], "keep_other_faces": false}), "always stay");
     }
 
+    #[cfg(feature = "solidcore")]
     /// A target in a component that was moved is met where it is shown, each in its own place: the
     /// left sheet, modelled with its edge at x = 0, is shown 2 mm further left, so the face runs from
     /// x = -2 to x = 30 and covers 32 · 20 = 640 mm².

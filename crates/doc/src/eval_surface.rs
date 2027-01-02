@@ -1247,7 +1247,7 @@ pub(super) fn eval(
             }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces, also } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, mirror, turned_side, keep_other_faces, edge_middle, also } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // Picked by a point on the face; without picks, the body's first face.
@@ -1288,7 +1288,7 @@ pub(super) fn eval(
                 None => kernel::MatchSeam::Continue(*order),
             };
             let (made, lost) = if also.is_empty() {
-                kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces)?
+                kernel::match_surface(&mb.body, &picked, &tb, &edge_points, seam, *turned_side, *keep_other_faces, *edge_middle)?
             } else {
                 // The sides hold together only when they are matched together (#46636).
                 let more = also.iter().map(|side| Ok((read(&side.target, &side.edges)?, side.order))).collect::<Result<Vec<_>>>()?;
