@@ -1317,20 +1317,13 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Compile tests into a nextest archive
-        env:
-          FULL: ${{ needs.changes.outputs.full }}
-          PACKAGES: ${{ needs.changes.outputs.packages }}
+        # Only the test programs its jobs run: with every test of the workspace in it the archive
+        # grew to 14.9 GB, which no longer fits on the runners that unpack it. `--workspace` keeps
+        # the features, and with them the compiled crates, the same as in the other jobs. A job
+        # that runs another test program from the archive adds it here.
         run: |
-          # Pull requests archive only the affected packages (scripts/ci/affected.py).
-          scope=(--workspace)
-          # `--lib` only when a selected package has a library: cargo refuses it otherwise.
-          kinds=(--lib --bins --tests)
-          if [ "$FULL" != true ]; then
-            scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
-            read -ra pkgs <<< "$PACKAGES"
-            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
-          fi
-          cargo nextest archive "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
+          cargo nextest archive --workspace --test action_matrix --test atomic_commands --test boolean_props \
+            --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
