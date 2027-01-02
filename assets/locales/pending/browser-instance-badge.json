@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.browser_instance_of": "Instance of {component}, first placed as {placement}."
+  },
+  "de": {
+    "ui.browser_instance_of": "Instanz von {component}, zuerst platziert als {placement}."
+  },
+  "ko": {
+    "ui.browser_instance_of": "{component}의 인스턴스입니다. 첫 번째 배치는 {placement}입니다."
+  },
+  "ar": {
+    "ui.browser_instance_of": "نسخة من {component}، موضعها الأول {placement}."
+  },
+  "he": {
+    "ui.browser_instance_of": "מופע של {component}, שמוקם לראשונה בתור {placement}."
+  },
+  "ja": {
+    "ui.browser_instance_of": "{component} のインスタンスです。最初の配置は {placement} です。"
+  },
+  "vi": {
+    "ui.browser_instance_of": "Phiên bản của {component}, vị trí đặt đầu tiên là {placement}."
+  },
+  "zh": {
+    "ui.browser_instance_of": "{component} 的实例，首个放置为 {placement}。"
+  }
+}
