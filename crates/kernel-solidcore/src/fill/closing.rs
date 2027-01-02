@@ -9,6 +9,7 @@
 
 use cad_geom::vec_geom::polyline_distance;
 use solidcore_record::Vec3;
+use solidcraft_geom::mesh_distance::closest_on_segments;
 use solidcraft_geom::prelude::*;
 
 use super::{loop_owners, pick_drawn, pick_owner, pick_reach};
@@ -87,7 +88,8 @@ impl Edge {
         let first_on = |w: &[Vec3]| {
             let &[a, b] = w else { return None };
             let on = self.corners.iter().filter(splits).map(|(_, c)| *c).filter(|c| c.dist_to_segment(a, b) <= 2.0 * self.drawn);
-            on.min_by(|c, d| (*c - a).dot(b - a).total_cmp(&(*d - a).dot(b - a)))
+            let along = |c: Vec3| closest_on_segments(c, c, a, b).1.dist(a);
+            on.min_by(|c, d| along(*c).total_cmp(&along(*d)))
         };
         let end = |way: &[Vec3]| way.windows(2).find_map(first_on).or(way.last().copied());
         let [from, to] = &self.ways;
@@ -100,9 +102,7 @@ impl Edge {
 fn ways_from(p: Vec3, line: &[Vec3], reach: f64) -> Option<([Vec<Vec3>; 2], f64)> {
     let foot = |(k, w): (usize, &[Vec3])| {
         let &[a, b] = w else { return None };
-        let along = b - a;
-        let t = if along.len2() > 0.0 { ((p - a).dot(along) / along.len2()).clamp(0.0, 1.0) } else { 0.0 };
-        let at = a.lerp(b, t);
+        let at = closest_on_segments(p, p, a, b).1;
         Some((k, at, p.dist(at)))
     };
     let (k, at, off) = line.windows(2).enumerate().filter_map(foot).filter(|(.., d)| *d <= reach).min_by(|a, b| a.2.total_cmp(&b.2))?;
