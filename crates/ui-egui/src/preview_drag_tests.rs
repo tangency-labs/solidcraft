@@ -20,6 +20,7 @@ fn colors() -> Colors {
         style: 0,
         wire_edge: [0, 0, 0, 255],
         hidden_edge: [0, 0, 0, 255],
+        origin: Vec3::ZERO,
     }
 }
 

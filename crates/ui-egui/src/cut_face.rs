@@ -335,9 +335,16 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
     let Some((face, mesh)) = known(&app.session, sel) else { return };
     let fill = sc.color(crate::viewport::c4(fill));
     let edge = sc.color(crate::viewport::c4(edge));
+    let origin = sc.origin;
     let mut draw = |line: &[Vec3], width: f32| {
         for pair in line.windows(2) {
-            sc.line(pair[0].to_f32(), pair[1].to_f32(), edge, width, false);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                edge,
+                width,
+                false,
+            );
         }
     };
     if let Sel::CutEdge { point, .. } = sel {
@@ -350,7 +357,7 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
         return;
     }
     mesh.edges.iter().for_each(|line| draw(line, 2.0));
-    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
+    crate::viewport::mesh_faces(&mesh, origin, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
 }
 
 /// Why the active input doesn't take what a section cuts: `None` when it does, or takes nothing of

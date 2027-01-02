@@ -1012,6 +1012,8 @@ fn push_edge_seg(out: &mut Vec<u8>, a: [f32; 3], b: [f32; 3], flags: u32, edge: 
 /// highlight scene (hover, selection, the origin widget) changes often and is small.
 #[derive(Default, Clone)]
 pub struct GpuScene {
+    /// World point subtracted in `f64` from this scene's positions before narrowing to `f32`.
+    pub origin: Vec3,
     /// Every block line outlines a shaded face. Adaptive motion can defer those outlines
     /// without losing wire bodies, markers or other geometry drawn only as lines.
     pub defer_block_edges: bool,
@@ -1799,6 +1801,10 @@ pub struct Frame {
     pub pv_slot: SceneSlot,
     /// Preview reselect: skip drawing the preview while Primary rolls it back.
     pub pv_hide: bool,
+    /// Translation from the preview scene's render origin to the model scene's
+    /// (`pv_origin - view_origin`), applied through `u.model` so a preview built at an earlier
+    /// origin (or another tile's) stays in place without rebuilding.
+    pub pv_offset: [f32; 3],
     /// World bounds of the active preview. Ground effects update their small receiver without
     /// changing the model scene's key or re-uploading model geometry/colours.
     pub preview_bounds: Option<solidcraft_viewport::vec::Bounds>,
@@ -1917,16 +1923,44 @@ pub struct AccessMap {
 /// The accessibility depth map's resolution (pixels per side).
 pub const ACCESS_SIZE: u32 = 1024;
 
+/// Normalised IEEE-754 bit pattern of a scene's render origin (`-0.0` maps to `+0.0`).
+pub fn origin_bits(origin: Vec3) -> [u64; 3] {
+    [(origin.x + 0.0).to_bits(), (origin.y + 0.0).to_bits(), (origin.z + 0.0).to_bits()]
+}
+
+/// Narrow `p` to `f32` relative to `origin`, subtracting in `f64` first.
+#[inline]
+pub fn at_origin(origin: Vec3, p: Vec3) -> [f32; 3] {
+    if origin == Vec3::ZERO { p.to_f32() } else { (p - origin).to_f32() }
+}
+
+/// Rebase rigid motion rows to coordinates shifted by `origin` (`R * origin + t - origin` in `f64`).
+pub fn shift_motion_rows(rows: MotionRows, origin: Vec3) -> MotionRows {
+    if origin == Vec3::ZERO {
+        return rows;
+    }
+    let o = [origin.x, origin.y, origin.z];
+    std::array::from_fn(|r| {
+        let mut out = rows[r];
+        let moved = f64::from(rows[r][0]) * o[0] + f64::from(rows[r][1]) * o[1] + f64::from(rows[r][2]) * o[2] + f64::from(rows[r][3]) - o[r];
+        out[3] = moved as f32;
+        out
+    })
+}
+
 impl AccessMap {
-    /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by):
-    /// rasterise the triangles seen along `dir` (orthographic), keeping the highest point per pixel.
-    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64) -> Option<AccessMap> {
+    /// The depth map of `meshes` seen along `dir` (`version`: what the GPU uploads it by), in
+    /// coordinates shifted by `origin` in `f64` before narrowing to `f32`: rasterise the
+    /// triangles seen along `dir` (orthographic), keeping the highest point per pixel.
+    pub fn build(meshes: &[&cad_mesh::Mesh], dir: Vec3, version: u64, origin: Vec3) -> Option<AccessMap> {
         let d = dir.normalized()?;
         let u = d.cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Y }).normalized()?;
         let v = d.cross(u);
+        let shifted = |p: &Vec3| if origin == Vec3::ZERO { *p } else { *p - origin };
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for m in meshes {
             for p in &m.positions {
+                let p = shifted(p);
                 let (a, b) = (p.dot(u), p.dot(v));
                 lo = [lo[0].min(a), lo[1].min(b)];
                 hi = [hi[0].max(a), hi[1].max(b)];
@@ -1946,7 +1980,10 @@ impl AccessMap {
                 let q: Vec<(f64, f64, f64)> = t
                     .iter()
                     .filter_map(|i| m.positions.get(*i as usize))
-                    .map(|p| ((p.dot(u) + ou) * scale, (p.dot(v) + ov) * scale, p.dot(d)))
+                    .map(|p| {
+                        let p = shifted(p);
+                        ((p.dot(u) + ou) * scale, (p.dot(v) + ov) * scale, p.dot(d))
+                    })
                     .collect();
                 let [a, b, c] = q[..] else { continue };
                 let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
@@ -1993,6 +2030,11 @@ impl AccessMap {
 /// The shader's surface analysis uniform (see [`Frame::analysis`]) for `mode`; Accessibility
 /// reads its depth map's scale and size from `access`.
 pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access: Option<&AccessMap>) -> [f32; 8] {
+    analysis_uniform_at(mode, access, Vec3::ZERO)
+}
+
+/// [`analysis_uniform`] with distances measured from `origin` in `f64` before narrowing to `f32`.
+pub fn analysis_uniform_at(mode: Option<solidcraft_viewport::AnalysisMode>, access: Option<&AccessMap>, origin: Vec3) -> [f32; 8] {
     use solidcraft_viewport::AnalysisMode as A;
     match mode {
         Some(A::Zebra { stripes, direction, width }) => {
@@ -2001,6 +2043,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
         Some(A::Draft { pull, angle }) => [2.0, angle as f32, 0.0, 0.0, pull.x as f32, pull.y as f32, pull.z as f32, 0.0],
         Some(A::Overhang { direction, angle, plate_level: Some(level) }) => {
+            let level = solidcraft_viewport::shift_plane_offset(direction, level, origin);
             let (sine, cosine) = angle.to_radians().sin_cos();
             let uniform = [7.0, sine as f32, cosine as f32, level as f32, direction.x as f32, direction.y as f32, direction.z as f32, 0.0];
             if uniform.iter().all(|v| v.is_finite()) { uniform } else { [0.0; 8] }
@@ -2970,6 +3013,8 @@ struct Batches {
     /// chunk's mesh and its bodies' face colours): a scene rebuilt for a change that leaves the
     /// colours alone keeps it, instead of filling a colour for every vertex of every chunk again.
     chunk_colors: std::collections::HashMap<Vec<usize>, (u64, wgpu::Buffer)>,
+    /// Normalised bit pattern of the render origin this batch's geometry and resident plans use.
+    plan_origin: [u64; 3],
 }
 
 impl Batches {
@@ -3082,8 +3127,14 @@ impl Batches {
             if upload_refused() {
                 return;
             }
+            let origin_bits = origin_bits(sc.origin);
+            if self.plan_origin != origin_bits {
+                self.resident.clear();
+                self.chunk_colors.clear();
+                self.plan_origin = origin_bits;
+            }
             self.planned = match tess {
-                Some((tess, encoder)) => self.planned(device, queue, tess, encoder, &sc.planned, donor.as_deref_mut()),
+                Some((tess, encoder)) => self.planned(device, queue, tess, encoder, &sc.planned, sc.origin, donor.as_deref_mut()),
                 None => Vec::new(),
             };
             if upload_refused() {
@@ -3705,8 +3756,10 @@ impl Batches {
         tess: &crate::TessGpu,
         encoder: &mut wgpu::CommandEncoder,
         bodies: &[PlannedBody],
+        origin: Vec3,
         mut donor: Option<&mut Batches>,
     ) -> Vec<PlannedDraw> {
+        let origin_bits = origin_bits(origin);
         // Chunks end where a body's own plan says (or when full), so a body whose plan changes
         // (an edit, or a refinement as the view zooms in, #1320) re-evaluates only its own
         // chunk, not the whole scene.
@@ -3740,7 +3793,7 @@ impl Batches {
                 break;
             }
             if !self.resident.contains_key(&k)
-                && let Some(shared) = donor.as_deref_mut().and_then(|d| d.resident.remove(&k))
+                && let Some(shared) = donor.as_deref_mut().filter(|d| d.plan_origin == origin_bits).and_then(|d| d.resident.remove(&k))
             {
                 self.resident.insert(k.clone(), shared);
             }
@@ -3748,7 +3801,7 @@ impl Batches {
                 Some((_, m)) => m.clone(),
                 None => {
                     let plans: Vec<&dyn cad_mesh::DisplayPlan> = chunk.iter().map(|b| &*b.plan).collect();
-                    match tess.prepare_many(&plans) {
+                    match tess.prepare_many(&plans, origin) {
                         Ok(m) => {
                             self.uploads.evaluated += plans.iter().map(|p| p.vertex_count() as u64).sum::<u64>();
                             tess.record(encoder, &m);
@@ -3949,6 +4002,8 @@ pub struct Renderer {
     slope_gain: f32,
     moving_uniform: wgpu::Buffer,
     moving_bind: wgpu::BindGroup,
+    preview_uniform: wgpu::Buffer,
+    preview_bind: wgpu::BindGroup,
     product: Batches,
     empty: Batches,
     preview: Batches,
@@ -4006,6 +4061,8 @@ pub struct Renderer {
     hiz_generation: u64,
     /// The picture slot the pyramid was built for (a pyramid is one picture's depth).
     hiz_slot: u64,
+    /// The render origin the pyramid was built with (matrices change when the origin shifts).
+    hiz_origin: [u64; 3],
     frames: u64,
     /// The device refused memory for a frame or its see-through targets ([`DrawStats::lowered`]).
     lowered: bool,
@@ -4626,6 +4683,27 @@ impl Renderer {
             layout: &bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: moving_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dummy_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dummy_material_view) },
+                e3,
+                e4,
+                e5,
+                e6,
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(motions.view()) },
+            ],
+        });
+        let preview_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sc_viewport_preview_u"),
+            size: UNIFORM_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let [e3, e4, e5, e6] = environment.entries();
+        let preview_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sc_viewport_preview"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: preview_uniform.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dummy_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&dummy_material_view) },
                 e3,
@@ -5279,6 +5357,7 @@ impl Renderer {
                 hiz: None,
                 hiz_generation: 0,
                 hiz_slot: 0,
+                hiz_origin: [0; 3],
                 frames: 0,
                 lowered: false,
                 image: image.join(),
@@ -5353,6 +5432,8 @@ impl Renderer {
                 slope_gain: gain,
                 moving_uniform,
                 moving_bind,
+                preview_uniform,
+                preview_bind,
                 product: Batches::default(),
                 empty: Batches::default(),
                 preview: Batches::default(),
@@ -5799,6 +5880,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.hl_key.hash(&mut h);
     cb.pv_key.hash(&mut h);
     cb.pv_hide.hash(&mut h);
+    cb.pv_offset.map(|v| (v + 0.0).to_bits()).hash(&mut h);
     cb.view_proj.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
     cb.turned_depth.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
     cb.back.map(f32::to_bits).hash(&mut h);
@@ -6087,7 +6169,7 @@ impl Renderer {
             Some(&res.pic.model),
         ));
 
-        uploads.push(res.preview.take(device, queue, &res.uniform, &res.uniform_bgl, cb.pv_key, &cb.pv_slot, None, oit));
+        uploads.push(res.preview.take(device, queue, &res.preview_uniform, &res.uniform_bgl, cb.pv_key, &cb.pv_slot, None, oit));
         // A refused scene leaves the previous picture; a capture must not pass it off as the new one.
         res.refused_upload = uploads.into_iter().find_map(Result::err);
         // See-through surfaces are drawn without sorting where the device can (order-independent
@@ -6122,7 +6204,14 @@ impl Renderer {
         let hidden = res
             .hiz
             .as_ref()
-            .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
+            .filter(|h| {
+                cb.occlusion
+                    && own.is_some()
+                    && h.vp.is_some()
+                    && h.built_in == res.frames
+                    && res.hiz_slot == res.pic_slot
+                    && res.hiz_origin == res.pic.model.plan_origin
+            })
             .map(|h| (h, reversed));
         let used_history = hidden.is_some() && res.pic.model.gpu_cull.is_some();
         // Coverage margins must be at least one raster pixel, including a moving frame
@@ -6165,11 +6254,22 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(
-            &res.uniform,
-            0,
-            &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale),
-        );
+        let model_bytes =
+            uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale);
+        queue.write_buffer(&res.uniform, 0, &model_bytes);
+        if cb.pv_offset == [0.0; 3] {
+            queue.write_buffer(&res.preview_uniform, 0, &model_bytes);
+        } else {
+            let mut pv_model = IDENTITY;
+            pv_model[3][0] = cb.pv_offset[0];
+            pv_model[3][1] = cb.pv_offset[1];
+            pv_model[3][2] = cb.pv_offset[2];
+            queue.write_buffer(
+                &res.preview_uniform,
+                0,
+                &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, pv_model, scale),
+            );
+        }
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -6180,7 +6280,7 @@ impl Renderer {
         // Each scene with its own palette's bind (the layer's carries its own uniform too).
         let moving = res.pic.moving_on.then(|| (scene_bind(&res.pic.moving, &res.moving_bind), &res.pic.moving));
         let layers: Vec<(&wgpu::BindGroup, &Batches)> =
-            [Some((scene_bind(&res.pic.model, &res.bind), &res.pic.model)), moving, Some((scene_bind(preview, &res.bind), preview))]
+            [Some((scene_bind(&res.pic.model, &res.bind), &res.pic.model)), moving, Some((scene_bind(preview, &res.preview_bind), preview))]
                 .into_iter()
                 .flatten()
                 .collect();
@@ -6297,9 +6397,19 @@ impl Renderer {
             self.pic.shadow_key = None;
             return;
         };
+        let pv_offset = if cb.pv_hide { [0.0; 3] } else { cb.pv_offset };
         let motion = cb.moving.as_ref().map(|moving| (moving.key, moving.transform.map(|column| column.map(f32::to_bits))));
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (cb.key, cb.pv_key, cb.pv_hide, cb.clip.map(|p| p.map(f32::to_bits)), Arc::as_ptr(&original) as usize, motion, cb.motions.key())
+        (
+            cb.key,
+            cb.pv_key,
+            cb.pv_hide,
+            pv_offset.map(|v| (v + 0.0).to_bits()),
+            cb.clip.map(|p| p.map(f32::to_bits)),
+            Arc::as_ptr(&original) as usize,
+            motion,
+            cb.motions.key(),
+        )
             .hash(&mut hash);
         let key = hash.finish();
         if self.pic.shadow_key == Some(key) {
@@ -6313,7 +6423,7 @@ impl Renderer {
         let preview = if cb.pv_hide { &self.empty } else { &self.preview };
         if let Some(shadow) = &mut self.pic.shadow {
             let moving = cb.moving.as_ref().map(|moving| (&self.pic.moving, moving.transform));
-            shadow.prepare(device, queue, encoder, projection, cb.clip, [&self.pic.model, preview], moving, &self.bind, &cb.motions);
+            shadow.prepare(device, queue, encoder, projection, cb.clip, [&self.pic.model, preview], pv_offset, moving, &self.bind, &cb.motions);
         }
         self.pic.shadow_key = Some(key);
     }
@@ -6519,7 +6629,7 @@ impl Renderer {
                         planned(pass, pick(cut_planned), mv, closed_only);
                         instanced(pass, pick(cut_instanced), pick(cut_flat), mv, closed_only);
                     });
-                    pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                    pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
                     tris(pass, pick(cut), &pv.tris);
                     if closed_only {
                         tris(pass, pick(cut), &pv.cut_glass);
@@ -6558,7 +6668,7 @@ impl Renderer {
                     planned(pass, tri_planned, mv, false);
                     instanced(pass, tri_instanced, tri_instanced_flat, mv, false);
                 });
-                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
                 tris(pass, tri, &pv.tris);
                 tris(pass, tri, &pv.open_tris);
             }
@@ -6649,7 +6759,7 @@ impl Renderer {
         lines(pass, &res.line_hidden, &h.hidden);
         // A preview's edges behind the model: a part a joint poses in Shaded with Hidden Edges
         // (#32861).
-        pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+        pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
         lines(pass, &res.line_hidden, &pv.hidden);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         // On devices without shared edge draws, each segment costs six vertex shader
@@ -6691,7 +6801,7 @@ impl Renderer {
         }
         lines(pass, &res.line, &h.lines);
         lines(pass, &res.guide_line, &h.guide_lines);
-        pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+        pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
         lines(pass, &res.line, &pv.lines);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         if !cb.product && cb.ao_radius > 0.0 {
@@ -6711,7 +6821,7 @@ impl Renderer {
         // The scenes' own images (weld beads' textures), each with its scene's bind: a dragged
         // layer's are placed with it. In a product picture too: they are the beads' look.
         let moved = res.pic.moving_on.then(|| (&res.pic.moving, scene_bind(&res.pic.moving, &res.moving_bind)));
-        for (scene, bind) in [Some((m, scene_bind(m, &res.bind))), moved, Some((pv, scene_bind(pv, &res.bind)))].into_iter().flatten() {
+        for (scene, bind) in [Some((m, scene_bind(m, &res.bind))), moved, Some((pv, scene_bind(pv, &res.preview_bind)))].into_iter().flatten() {
             // (a surface analysis colours the faces itself: nothing lies over its colours)
             if scene.images.is_empty() || cb.analysis[0] != 0.0 {
                 continue;
@@ -6727,7 +6837,7 @@ impl Renderer {
                 }
             }
         }
-        pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+        pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
         tris(pass, &res.ghost, &pv.ghost);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         tris(pass, &res.ghost, &m.ghost);
@@ -6763,7 +6873,7 @@ impl Renderer {
             lines(pass, &res.line_depth, model_lines);
             in_moving(pass, &|pass, mv| lines(pass, &res.line_depth, &mv.lines));
             if pv.glass.is_some() {
-                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
                 lines(pass, &res.line_depth, &pv.lines);
                 pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
             }
@@ -6787,7 +6897,7 @@ impl Renderer {
         // The preview has its own palette, including each new body's opacity.
         let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline| {
             if pv.glass.is_some() {
-                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
                 tris(pass, pipeline, &pv.glass);
                 pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
             }
@@ -6834,7 +6944,7 @@ impl Renderer {
         tris(pass, &res.trans, &h.trans);
         tris(pass, &res.guide_trans, &h.guide_trans);
         tris(pass, &res.xray, &h.xray);
-        pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+        pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
         tris(pass, &res.xray, &pv.xray);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.overlay, &m.overlays);
@@ -6852,7 +6962,7 @@ impl Renderer {
             // their own image in group 1, and wgpu refuses the whole frame for that (#27428).
             pass.set_bind_group(1, &res.access_bind, &[]);
             pass.set_bind_group(2, &res.ao.maps.bind, &[]);
-            pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+            pass.set_bind_group(0, scene_bind(pv, &res.preview_bind), &[]);
             tris(pass, &res.preview_over, &pv.tris);
             tris(pass, &res.preview_over, &pv.open_tris);
             lines(pass, &res.line, &pv.lines);
@@ -6875,7 +6985,7 @@ impl Renderer {
         if !cb.pv_hide
             && let Some(glass) = &self.preview.glass
         {
-            pass.set_bind_group(0, scene_bind(&self.preview, &self.bind), &[]);
+            pass.set_bind_group(0, scene_bind(&self.preview, &self.preview_bind), &[]);
             pass.set_pipeline(&p.built);
             for (buffer, count) in &glass.parts {
                 pass.set_vertex_buffer(0, buffer.slice(..));
@@ -7033,6 +7143,7 @@ impl Renderer {
             h.build(queue, kernel, encoder, drawn_with, reversed, self.frames);
         }
         self.hiz_slot = self.pic_slot;
+        self.hiz_origin = self.pic.model.plan_origin;
     }
 
     /// The frame of its own this one is drawn into, made ready and cleared, if it needs one:
@@ -7199,6 +7310,7 @@ impl Renderer {
         if self.pic.moving_on {
             queue.write_buffer(&self.moving_uniform, DEPTH_SLOPE_OFFSET, &slope);
         }
+        queue.write_buffer(&self.preview_uniform, DEPTH_SLOPE_OFFSET, &slope);
         self.draw_own_frame_inner(encoder, cb, size, see_through);
         // A subsequent direct draw, including the fallback after an allocation refusal, uses
         // the original hardware pipelines. Offscreen commands retain their selected pipelines.
@@ -7386,9 +7498,15 @@ fn load_depth<T>(first: bool, clear: T) -> wgpu::LoadOp<T> {
 /// A section's planes (normal, d) as [`Frame::clip`]: the first [`MAX_SECTION_PLANES`], the
 /// rest of the slots unused.
 pub fn clip_planes(planes: &[(Vec3, f64)]) -> [[f32; 4]; MAX_SECTION_PLANES] {
+    clip_planes_at(planes, Vec3::ZERO)
+}
+
+/// [`clip_planes`] with plane offsets shifted by `origin` in `f64` before narrowing to `f32`.
+pub fn clip_planes_at(planes: &[(Vec3, f64)], origin: Vec3) -> [[f32; 4]; MAX_SECTION_PLANES] {
     let mut clip = [[0.0; 4]; MAX_SECTION_PLANES];
     for (slot, (n, d)) in clip.iter_mut().zip(planes) {
-        *slot = [n.x as f32, n.y as f32, n.z as f32, *d as f32];
+        let d = solidcraft_viewport::shift_plane_offset(*n, *d, origin);
+        *slot = [n.x as f32, n.y as f32, n.z as f32, d as f32];
     }
     clip
 }
@@ -7417,7 +7535,7 @@ pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, s
     uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY, 1.0)
 }
 
-/// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
+/// Uniform bytes for a scene drawn moved by `model` (a moving layer, or a preview offset).
 fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4], screen_scale: f32) -> Vec<u8> {
     uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model, screen_scale)
 }
@@ -8522,6 +8640,7 @@ mod tests {
             pv_key: 4,
             pv_slot: slot(),
             pv_hide: false,
+            pv_offset: [0.0; 3],
             preview_bounds: None,
             view_proj: [[0.0; 4]; 4],
             turned_depth: None,
@@ -8754,6 +8873,7 @@ mod tests {
             ("highlight", key(|f| f.hl_key += 1)),
             ("preview", key(|f| f.pv_key += 1)),
             ("preview hidden", key(|f| f.pv_hide = true)),
+            ("preview offset", key(|f| f.pv_offset = [1.0, 0.0, 0.0])),
             ("camera", key(|f| f.view_proj[0][0] += 1.0)),
             ("lighting", key(|f| f.back[0] += 1.0)),
             ("eye", key(|f| f.eye[0] += 1.0)),
@@ -9908,6 +10028,7 @@ mod glass_tests {
                 pv_key: 0,
                 pv_slot: Default::default(),
                 pv_hide: false,
+                pv_offset: [0.0; 3],
                 preview_bounds: None,
                 view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
                 turned_depth: None,
@@ -10211,6 +10332,7 @@ mod glass_tests {
             pv_key: if preview.is_some() { 4 } else { 0 },
             pv_slot: Arc::new(Mutex::new(preview)),
             pv_hide: false,
+            pv_offset: [0.0; 3],
             preview_bounds: None,
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
             turned_depth: None,
@@ -10425,6 +10547,7 @@ mod glass_tests {
             pv_key: 0,
             pv_slot: none(),
             pv_hide: false,
+            pv_offset: [0.0; 3],
             preview_bounds: None,
             view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
             turned_depth: None,

@@ -164,6 +164,7 @@ struct Plan {
 enum Surface {
     Plane { origin: Vec3, du: Vec3, dv: Vec3 },
     Nurbs { degree: [usize; 2], knots: [Vec<f64>; 2], count: [usize; 2], ctrl: Vec<[f64; 4]> },
+    Revolved { degree: usize, knots: Vec<f64>, ctrl: Vec<[f64; 4]>, origin: Vec3, axis: Vec3, transform: [[f64; 4]; 3], swap: bool },
 }
 
 impl Surface {
@@ -183,6 +184,13 @@ impl DisplayPlan for Plan {
             Surface::Nurbs { degree, knots, count, ctrl } => {
                 PlanSurface::Nurbs { degree: *degree, knots: [&knots[0], &knots[1]], count: *count, ctrl, closed: [false, false] }
             }
+            Surface::Revolved { degree, knots, ctrl, origin, axis, transform, swap } => PlanSurface::Revolved {
+                profile: cad_mesh::PlanCurve { degree: *degree, knots, ctrl },
+                origin: *origin,
+                axis: *axis,
+                transform: *transform,
+                swap: *swap,
+            },
         })
     }
     fn faces(&self) -> &[FacePlan] {
@@ -339,4 +347,69 @@ fn a_metal_pipeline_takes_twice_the_slope_scale_and_no_other_backend_does() {
     let metal = view::with_slope_gain(bias, view::slope_gain(wgpu::Backend::Metal));
     assert_eq!(metal.slope_scale, 2.0 * bias.slope_scale);
     assert_eq!((metal.constant, metal.clamp), (bias.constant, bias.clamp));
+}
+
+#[test]
+fn packed_plans_of_at_rebases_plane_nurbs_revolved_and_pinned_vertices() {
+    let shift = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let make_plan = |offset: Vec3| {
+        let h = |x: f64, y: f64, z: f64, w: f64| [(x + offset.x) * w, (y + offset.y) * w, (z + offset.z) * w, w];
+        let mut plan = Plan {
+            surfaces: vec![
+                Surface::Plane { origin: offset + Vec3::new(0.1, 0.2, 0.3), du: Vec3::X, dv: Vec3::Y },
+                Surface::Nurbs {
+                    degree: [1, 1],
+                    knots: [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+                    count: [2, 2],
+                    ctrl: vec![h(0.0, 0.0, 0.0, 1.0), h(0.6, 0.0, 0.0, 2.0), h(0.0, 0.4, 0.0, 1.0), h(0.6, 0.4, 0.25, 0.5)],
+                },
+                Surface::Revolved {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    ctrl: vec![h(0.05, 0.0, 0.0, 1.0), h(0.05, 0.0, 0.15, 2.0)],
+                    origin: offset + Vec3::new(0.2, 0.2, 0.1),
+                    axis: Vec3::Z,
+                    transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+                    swap: false,
+                },
+            ],
+            faces: vec![FacePlan {
+                face: 0,
+                surface: Some(0),
+                uv: vec![[0.0, 0.0], [0.1, 0.2]],
+                fixed: vec![offset + Vec3::new(0.05, 0.15, 0.25)],
+                ..Default::default()
+            }],
+        };
+        plan.faces.push(FacePlan { face: 1, surface: Some(1), uv: vec![[0.5, 0.5]], ..Default::default() });
+        plan.faces.push(FacePlan { face: 2, surface: Some(2), uv: vec![[0.0, 0.5]], ..Default::default() });
+        plan
+    };
+    let at_zero = make_plan(Vec3::ZERO);
+    let far = make_plan(shift);
+    let want = ok(PackedPlans::of(&[&at_zero]));
+    assert_eq!(ok(PackedPlans::of_at(&[&at_zero], Vec3::ZERO)), want);
+    let got = ok(PackedPlans::of_at(&[&far], shift));
+    assert_eq!(got.surfaces, want.surfaces);
+    assert_eq!(got.vertices, want.vertices);
+    assert_eq!(got.data.len(), want.data.len());
+    // Revolved packs its profile relative to its revolution origin (same offset subtracted from both).
+    let plane_start = want.surfaces[8] as usize;
+    for k in 0..3 {
+        assert!((got.data[plane_start + k] - want.data[plane_start + k]).abs() < 1e-6);
+    }
+    let nurbs_ctrl = want.surfaces[SURFACE_WORDS + 7] as usize;
+    for k in 0..16 {
+        assert!((got.data[nurbs_ctrl + k] - want.data[nurbs_ctrl + k]).abs() < 1e-6, "nurbs[{k}]");
+    }
+    let rev_origin = want.surfaces[2 * SURFACE_WORDS + 8] as usize;
+    assert_eq!(&got.data[rev_origin..rev_origin + 3], &[0.0, 0.0, 0.0]);
+    let rev_transform = rev_origin + 6;
+    assert!((got.data[rev_transform + 3] - 0.2).abs() < 1e-6);
+    assert!((got.data[rev_transform + 7] - 0.2).abs() < 1e-6);
+    assert!((got.data[rev_transform + 11] - 0.1).abs() < 1e-6);
+    // Pinned vertex in far plan is shifted to match zero plan exactly.
+    let pinned_bits = &got.vertices[4..7];
+    let want_pinned = &want.vertices[4..7];
+    assert_eq!(pinned_bits, want_pinned);
 }

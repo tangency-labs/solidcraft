@@ -116,7 +116,7 @@ fn common(motions: &[Mat]) -> Option<Mat> {
 fn layer_key(serial: u64, colors: Colors, copy: bool, fits: &[bool], body_styles: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (serial, format!("{colors:?}"), copy, fits, body_styles).hash(&mut h);
+    (serial, format!("{:?}", crate::preview::key_colors(colors)), copy, fits, body_styles).hash(&mut h);
     h.finish()
 }
 
@@ -203,7 +203,8 @@ impl Cached {
     /// to the layer (`dialogs_move::drawn_as_layer`), so a change of the move builds no triangles
     /// (#17804).
     fn rest_scenes(&self, app: &SolveApp, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
-        let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
+        let (mut still, mut moving) =
+            (GpuScene { origin: colors.origin, ..Default::default() }, GpuScene { origin: colors.origin, ..Default::default() });
         let removed = still.color(colors.removed);
         for ((mesh, look), name) in self.meshes.iter().zip(&self.looks).zip(&self.definitions) {
             let colors = Colors { style: crate::viewport::body_style(app, name), ..colors };
@@ -507,7 +508,7 @@ impl MovePreview {
         if cache.triangles > MAX_TRIANGLES && SCRATCH_BESIDE_WINDOW {
             return None;
         }
-        let mut scene = GpuScene::default();
+        let mut scene = GpuScene { origin: colors.origin, ..Default::default() };
         let removed = scene.color(colors.removed);
         let mut boxes = Vec::with_capacity(motions.len());
         for (((mesh, look), m), name) in cache.meshes.iter().zip(&cache.looks).zip(&motions).zip(&cache.definitions) {
@@ -538,7 +539,7 @@ fn ghost(scene: &mut GpuScene, mesh: &Mesh, removed: crate::gpu::PaletteIndex) {
     for t in &mesh.triangles {
         for k in t {
             if let (Some(p), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) {
-                scene.ghost_tri(p.to_f32(), n.to_f32(), removed);
+                scene.ghost_tri(solidcraft_viewport_gpu::view::at_origin(scene.origin, *p), n.to_f32(), removed);
             }
         }
     }
@@ -567,7 +568,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
                 let p = apply_point(m, *p);
                 bounds.add(p);
                 if !wireframe {
-                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    scene.tri(solidcraft_viewport_gpu::view::at_origin(scene.origin, p), apply_vector(m, *n).to_f32(), colour);
                 }
             }
         }
@@ -583,7 +584,13 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
             continue;
         };
         for w in e.windows(2) {
-            scene.line(apply_point(m, w[0]).to_f32(), apply_point(m, w[1]).to_f32(), ink, width, false);
+            scene.line(
+                solidcraft_viewport_gpu::view::at_origin(scene.origin, apply_point(m, w[0])),
+                solidcraft_viewport_gpu::view::at_origin(scene.origin, apply_point(m, w[1])),
+                ink,
+                width,
+                false,
+            );
         }
     }
     if let Some(hidden_edges) = outline {
@@ -760,6 +767,9 @@ mod tests {
         gpu.preview.show_layer_for_tests(first.key);
         let step = layer(&mut pv, &gpu, &at(30.0), c);
         assert!(step.key == first.key && step.scenes.is_none() && step.motion[3][0] == 30.0);
+        // A different render origin keeps the same layer key and scenes.
+        let shifted = layer(&mut pv, &gpu, &at(30.0), Colors { origin: Vec3::new(200.0, -50.0, 10.0), ..c });
+        assert!(shifted.key == first.key && shifted.scenes.is_none());
         // Other colours, a copy, other bodies: other scenes.
         let tinted = layer(&mut pv, &gpu, &at(30.0), Colors { tint_new: false, ..c });
         assert!(tinted.key != first.key && tinted.scenes.is_some());

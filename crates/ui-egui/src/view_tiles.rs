@@ -41,6 +41,7 @@ pub(crate) struct SelectionPreview {
     design: u64,
     revision: u64,
     camera: solidcraft_viewport::Camera,
+    origin: cad_values::Vec3,
     viewport: crate::viewport::ViewportState,
     scene: solidcraft_viewport::Scene,
     upload: crate::gpu::SceneSlot,
@@ -52,7 +53,8 @@ impl SelectionPreview {
         camera.fov = 0.0;
         let palette = crate::viewport::scene_palette(app.viewport_dark(), app.preferences.color_vision);
         let mut scene = solidcraft_engine::view::selection_scene(&app.session, &mut camera, bodies, &palette).map_err(|e| e.to_string())?;
-        let geometry = solidcraft_viewport_gpu::capture::scene_geometry(&scene);
+        let origin = solidcraft_viewport_gpu::capture::scene_origin_for_bounds(&scene);
+        let geometry = solidcraft_viewport_gpu::capture::scene_geometry(&scene, origin);
         // Keep only the frame parameters after the model has been packed for upload.
         scene.meshes = Vec::new();
         scene.lines = Vec::new();
@@ -65,6 +67,7 @@ impl SelectionPreview {
             design: app.session.uid,
             revision: app.session.model_revision(),
             camera,
+            origin,
             viewport,
             scene,
             upload: std::sync::Arc::new(std::sync::Mutex::new(Some(geometry))),
@@ -90,7 +93,8 @@ impl SelectionPreview {
         if app.viewport.gpu.is_some() {
             let pixels = rect.size() * ui.ctx().pixels_per_point();
             let size = [pixels.x.round() as u32, pixels.y.round() as u32];
-            let frame = solidcraft_viewport_gpu::capture::frame_with_slot(&self.scene, &self.camera, size, self.slot, self.upload.clone(), None);
+            let frame =
+                solidcraft_viewport_gpu::capture::frame_with_slot(&self.scene, &self.camera, size, self.slot, self.upload.clone(), None, self.origin);
             painter.add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::TileCallback(self.slot, frame)));
         } else if let Some(note) = crate::modules::viewport_overlay::gpu_note(app) {
             crate::ui_kit::present::viewport_overlay::note(&painter, rect, &note);

@@ -29,6 +29,7 @@ struct Key {
     data: Vec<usize>,
     len: usize,
     origin: [u64; 3],
+    render_origin: [u64; 3],
     transform: [u64; 16],
     color_by: ColorBy,
     color: Option<[u32; 3]>,
@@ -37,7 +38,7 @@ struct Key {
 }
 
 impl Key {
-    fn of(c: &PointCloud) -> Key {
+    fn of(c: &PointCloud, render_origin: cad_values::Vec3) -> Key {
         let mut data = vec![
             Arc::as_ptr(c.points.values()).cast::<f32>() as usize,
             Arc::as_ptr(&c.colors.0).cast::<u8>() as usize,
@@ -49,6 +50,7 @@ impl Key {
             data,
             len: c.len(),
             origin: [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits),
+            render_origin: solidcraft_viewport_gpu::view::origin_bits(render_origin),
             transform: std::array::from_fn(|i| c.transform[i / 4][i % 4].to_bits()),
             color_by: c.color_by,
             color: c.color.map(|k| k.map(f32::to_bits)),
@@ -88,14 +90,14 @@ pub(crate) fn color_range(ctx: &egui::Context, c: &PointCloud) -> Option<[f64; 2
     })
 }
 
-fn records(c: &PointCloud) -> Records {
-    let world: Vec<[f32; 3]> = (0..c.len())
+fn records(c: &PointCloud, render_origin: cad_values::Vec3) -> Records {
+    let raw_world: Vec<cad_values::Vec3> = (0..c.len())
         .map(|i| {
             // Placed in double precision: the cloud's origin may be far from the design's.
-            let w = c.world_point(i).unwrap_or_default();
-            [w.x as f32, w.y as f32, w.z as f32]
+            c.world_point(i).unwrap_or_default()
         })
         .collect();
+    let world: Vec<[f32; 3]> = raw_world.iter().map(|w| solidcraft_viewport_gpu::view::at_origin(render_origin, *w)).collect();
     let plain = PLAIN.map(byte);
     let single = c.color.unwrap_or(PLAIN).map(byte);
     let own = |i: u32| match c.color_by {
@@ -139,7 +141,10 @@ fn records(c: &PointCloud) -> Records {
                 Cell { corners: corners.map(|i| world.get(i as usize).copied().unwrap_or_default()), rgb: own(corners[0]), ..Default::default() };
             let values = sources.map(|s| {
                 s.map(|s| match s {
-                    Source::Coordinate(k) => cell.corners.map(|p| p[k]),
+                    Source::Coordinate(k) => corners.map(|i| {
+                        let w = raw_world.get(i as usize).copied().unwrap_or_default();
+                        [w.x, w.y, w.z].get(k).copied().unwrap_or(0.0) as f32
+                    }),
                     Source::Corners(v) => corners.map(|i| v.get(i as usize).copied().unwrap_or(0.0)),
                     Source::Element(v) => [v.get(e).copied().unwrap_or(0.0); 3],
                 })
@@ -166,7 +171,10 @@ fn records(c: &PointCloud) -> Records {
         let mut cell = Cell { corners: [*p; 3], rgb: own(i as u32), ..Default::default() };
         let values = sources.map(|s| {
             s.map(|s| match s {
-                Source::Coordinate(k) => [p[k]; 3],
+                Source::Coordinate(k) => {
+                    let w = raw_world.get(i).copied().unwrap_or_default();
+                    [[w.x, w.y, w.z].get(k).copied().unwrap_or(0.0) as f32; 3]
+                }
                 Source::Corners(v) | Source::Element(v) => [v.get(i).copied().unwrap_or(0.0); 3],
             })
         });
@@ -245,6 +253,7 @@ pub(crate) fn previewed<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borro
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
+    let render_origin = crate::viewport::render_origin(app);
     EXTENTS.with(|e| e.borrow_mut().retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id)));
     RECORDS.with(|m| {
         let mut m = m.borrow_mut();
@@ -252,7 +261,7 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
         solidcraft_engine::view::shown_point_clouds(&app.session)
             .map(|raw_c| {
                 let c = previewed(app, raw_c);
-                let key = Key::of(&c);
+                let key = Key::of(&c, render_origin);
                 let (version, [dots, segments, triangles]) = match m.get(&c.id) {
                     Some((k, version, records)) if *k == key => (*version, records.clone()),
                     _ => {
@@ -260,7 +269,7 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                             v.set(v.get() + 1);
                             v.get()
                         });
-                        let records = records(&c);
+                        let records = records(&c, render_origin);
                         m.insert(c.id, (key, version, records.clone()));
                         (version, records)
                     }
@@ -394,6 +403,35 @@ mod tests {
         assert!(settle(&h, None, [2.0, 4.0]), "{:?}", range(&h, None));
         // Played on to 8, the filter is drawn there, and the range follows it.
         assert!(settle(&h, Some([2.0, 8.0]), [2.0, 8.0]), "{:?}", range(&h, Some([2.0, 8.0])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coordinate_attributes_stay_in_world_space_when_rebased() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("far.ply");
+        let ply = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\n\
+                   element edge 1\nproperty int vertex1\nproperty int vertex2\nend_header\n0 0 50000.125\n0.5 0 50000.25\n0 1\n";
+        std::fs::write(&path, ply).unwrap();
+        let id = h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        h.app
+            .run("pointcloud.edit", serde_json::json!({"cloud": id, "color_by": "z", "filters": [{"property": "z", "range": [50000, 50000.5]}]}))
+            .unwrap();
+        let origin = cad_values::Vec3::new(0.0, 0.0, 50_000.0);
+        let recs = records(&h.app.session.doc.point_clouds[0], origin);
+        let read_f32 = |buf: &[u8], off: usize| f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        // Segment record: corner 0 position z is rebased to 0.125, while colored value (at offset 60)
+        // and filter 0 value (at offset 72) stay in world space (50000.125).
+        let seg = &recs[1];
+        assert!((read_f32(seg, 8) - 0.125).abs() < 1e-6, "position z should be rebased");
+        let mut filtered = [[0.0; 3]; FILTERS];
+        filtered[0] = [50000.125, 50000.25, 50000.25];
+        let cell = Cell { value: [50000.125, 50000.25, 50000.25], filtered, has: (1 << FILTERS) | 1, ..Cell::default() };
+        let mut probe = Vec::new();
+        cloud_cell(&mut probe, &cell);
+        assert_eq!(&seg[60..84], &probe[60..84], "colored and filtered z coordinates must remain in world space");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

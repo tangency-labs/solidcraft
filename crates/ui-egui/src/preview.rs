@@ -96,6 +96,9 @@ pub struct Colors {
     /// built on a worker thread, which has the theme's defaults, not the user's theme.
     pub wire_edge: [u8; 4],
     pub hidden_edge: [u8; 4],
+    /// World point subtracted in `f64` from preview coordinates before narrowing to `f32`.
+    #[serde(default)]
+    pub origin: Vec3,
 }
 
 impl Colors {
@@ -125,6 +128,7 @@ impl Colors {
             // The view's side, not `t`'s window text (#34528).
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
+            origin: Vec3::ZERO,
         }
     }
 
@@ -357,7 +361,7 @@ impl WorkerResult {
     }
 }
 
-/// Set in the keys of the scenes a [`Layer`] moves (see [`PreviewState::moving_layer`]).
+/// Set in the keys of the scenes a [`Layer`] moves (see [`PreviewState::moving_layer_at`]).
 const LAYER_KEYS: u64 = 1 << 63;
 
 /// How many obsolete preview jobs may still run, left behind for newer inputs (#7167). Beyond
@@ -580,6 +584,7 @@ pub struct PreviewState {
     /// it last took, so another design's first layer must not come under that key.
     layer_slot: SceneSlot,
     layer_serial: u64,
+    shown_origin: Vec3,
     /// The [`Layer::key`] of the scenes shown and their motion; `None`: no layer is drawn. It
     /// holds while the scenes do: `key` names what they are built from (the bodies, the colours,
     /// the ghost), and the renderer keeps the moving one only as long as every frame draws it
@@ -728,14 +733,49 @@ impl PreviewState {
         self.layer.map(|(key, _)| key)
     }
 
-    /// The bodies the preview draws moved on the GPU, for this frame; none while the preview is
-    /// hidden for a pick (`rolled_back`), as its scene is, and the frame then draws no layer
-    /// ([`PreviewState::layer_not_drawn`]).
+    /// Render origin that the shown preview scene (and any preview moving layer) was built with.
+    pub(crate) fn shown_origin(&self) -> Vec3 {
+        self.shown_origin
+    }
+
+    /// Record the render origin used when another module writes the preview slot directly.
+    pub(crate) fn set_shown_origin(&mut self, origin: Vec3) {
+        self.shown_origin = origin;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_key_for_tests(&self) -> Option<u64> {
+        self.shown_key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running_for_tests(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Calls [`PreviewState::moving_layer_at`] at the world origin.
+    #[cfg(test)]
     pub(crate) fn moving_layer(&mut self) -> Option<crate::gpu::MovingLayer> {
+        self.moving_layer_at(Vec3::ZERO)
+    }
+
+    /// The bodies the preview draws moved on the GPU, for this frame, shifted from the preview
+    /// scene's own [`PreviewState::shown_origin`] into the view's `origin` in `f64` so a camera
+    /// origin change or another tile's origin never drops or recomputes the layer; none while
+    /// hidden for a pick (`rolled_back`), and the frame then draws no layer
+    /// ([`PreviewState::layer_not_drawn`]).
+    pub(crate) fn moving_layer_at(&mut self, origin: Vec3) -> Option<crate::gpu::MovingLayer> {
         let Some((_, motion)) = self.layer.filter(|_| self.active && !self.rolled_back) else {
             self.layer_not_drawn();
             return None;
         };
+        let mut motion = solidcraft_viewport::shift_affine(motion, self.shown_origin);
+        let diff = self.shown_origin - origin;
+        if diff.is_finite() {
+            motion[3][0] += diff.x;
+            motion[3][1] += diff.y;
+            motion[3][2] += diff.z;
+        }
         let transform = std::array::from_fn(|c| std::array::from_fn(|r| motion[c][r] as f32));
         Some(crate::gpu::MovingLayer { key: self.layer_serial, slot: self.layer_slot.clone(), transform })
     }
@@ -802,6 +842,7 @@ impl PreviewState {
             self.bounds = Aabb3::EMPTY;
             self.replaced.clear();
             self.outlines.clear();
+            self.shown_origin = Vec3::ZERO;
             self.set_scene(GpuScene::default());
         }
     }
@@ -1044,6 +1085,7 @@ impl PreviewState {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
                     Some(Layer { key, scenes: Some((still, moving)), motion }) => {
+                        self.shown_origin = still.origin;
                         self.set_scene(still);
                         if let Ok(mut slot) = self.layer_slot.lock() {
                             *slot = Some(moving);
@@ -1056,10 +1098,12 @@ impl PreviewState {
                     // move, so nothing is drawn rather than another preview's scene moved.
                     Some(Layer { scenes: None, .. }) => {
                         self.drop_layer();
+                        self.shown_origin = Vec3::ZERO;
                         self.set_scene(GpuScene::default());
                     }
                     None => {
                         self.drop_layer();
+                        self.shown_origin = b.scene.origin;
                         self.set_scene(b.scene);
                     }
                 }
@@ -1307,7 +1351,7 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(&setup).ok()?.hash(&mut h);
     revision.hash(&mut h);
-    format!("{colors:?}").hash(&mut h);
+    format!("{:?}", key_colors(colors)).hash(&mut h);
     Some(h.finish())
 }
 
@@ -1495,6 +1539,7 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     if app.dialog.as_ref().and_then(|d| d.command()).is_some_and(rounds_edges) {
         colors.cut_tint = false;
     }
+    colors.origin = crate::viewport::render_origin(app);
     colors
 }
 
@@ -1888,13 +1933,18 @@ fn lit_bodies(app: &SolveApp) -> Vec<String> {
     names
 }
 
+/// Colours without the render origin, so camera moves never invalidate preview keys.
+pub(crate) fn key_colors(colors: Colors) -> Colors {
+    Colors { origin: Vec3::ZERO, ..colors }
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
-/// run on and the colours.
+/// run on and the colours (excluding the render origin, which the renderer applies when drawing).
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
     revision.hash(&mut h);
-    format!("{colors:?}").hash(&mut h);
+    format!("{:?}", key_colors(colors)).hash(&mut h);
     h.finish()
 }
 
@@ -2654,7 +2704,7 @@ fn preview_scene(sc: GpuScene) -> Built {
 /// are left out: there the copy is the body's own surface (mirrored about one of its faces, or
 /// a symmetric body about its middle), and the two meshes would fight in slivers.
 fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: Colors) -> Built {
-    let mut sc = GpuScene::default();
+    let mut sc = GpuScene { origin: c.origin, ..Default::default() };
     let fill = sc.color(c.mirrored);
     let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
     let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
@@ -2688,14 +2738,20 @@ fn ghost_mesh(
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
+                sc.ghost_tri(solidcraft_viewport_gpu::view::at_origin(sc.origin, *p), n.to_f32(), fill);
             }
         }
     }
     for (ei, e) in m.edges.iter().enumerate() {
         if let Some((ink, width)) = edges.preview_line(sc, m, ei, edge) {
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, w[0]),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, w[1]),
+                    ink,
+                    width,
+                    false,
+                );
             }
         }
     }
@@ -2716,7 +2772,7 @@ pub(crate) fn by_name(st: &ModelState) -> HashMap<&str, &ModelBody> {
 /// The tool bodies a join/cut/intersect adds: opaque and tinted for join, see-through for cut
 /// (red) and intersect.
 fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> Built {
-    let mut sc = GpuScene::default();
+    let mut sc = GpuScene { origin: c.origin, ..Default::default() };
     let removed = sc.color(c.removed);
     let intersect = sc.color([c.added[0], c.added[1], c.added[2], c.removed[3]]);
     let added = sc.color(c.added);
@@ -2731,11 +2787,12 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
+                    let q = solidcraft_viewport_gpu::view::at_origin(sc.origin, *p);
                     match op {
                         "cut" if !c.cut_tint => {}
-                        "cut" => sc.xray_tri(p.to_f32(), n.to_f32(), removed),
-                        "intersect" => sc.xray_tri(p.to_f32(), n.to_f32(), intersect),
-                        _ => sc.tri(p.to_f32(), n.to_f32(), added),
+                        "cut" => sc.xray_tri(q, n.to_f32(), removed),
+                        "intersect" => sc.xray_tri(q, n.to_f32(), intersect),
+                        _ => sc.tri(q, n.to_f32(), added),
                     }
                 }
             }
@@ -2743,7 +2800,13 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         for (ei, e) in m.edges.iter().enumerate() {
             if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                 for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, op != "join");
+                    sc.line(
+                        solidcraft_viewport_gpu::view::at_origin(sc.origin, w[0]),
+                        solidcraft_viewport_gpu::view::at_origin(sc.origin, w[1]),
+                        ink,
+                        width,
+                        op != "join",
+                    );
                 }
             }
         }
@@ -3013,7 +3076,7 @@ fn build_scene(
     motion: bool,
     looks: &HashMap<String, [u8; 4]>,
 ) -> Built {
-    let mut sc = GpuScene::default();
+    let mut sc = GpuScene { origin: c.origin, ..Default::default() };
     let added_color = sc.color(c.added);
     let added_plane = sc.color([c.added[0], c.added[1], c.added[2], 64]);
     let body_color = sc.color(c.body);
@@ -3051,11 +3114,17 @@ fn build_scene(
             let quad = [o - x - y, o + x - y, o + x + y, o - x + y];
             for triangle in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
                 for p in triangle {
-                    sc.xray_tri(p.to_f32(), plane.normal().to_f32(), added_plane);
+                    sc.xray_tri(solidcraft_viewport_gpu::view::at_origin(sc.origin, p), plane.normal().to_f32(), added_plane);
                 }
             }
             for (a, b) in Ring::from(quad).edges() {
-                sc.line(a.to_f32(), b.to_f32(), added_color, 1.3, true);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, *a),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, *b),
+                    added_color,
+                    1.3,
+                    true,
+                );
             }
         }
     }
@@ -3159,12 +3228,13 @@ fn build_scene(
             for k in t {
                 let i = *k as usize;
                 if let (Some(p), Some(n)) = (am.positions.get(i), am.normals.get(i)) {
+                    let q = solidcraft_viewport_gpu::view::at_origin(sc.origin, *p);
                     if capped {
-                        sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, None);
+                        sc.closed_glass_tri(q, n.to_f32(), col, None);
                     } else if glass {
-                        sc.glass_tri(p.to_f32(), n.to_f32(), col);
+                        sc.glass_tri(q, n.to_f32(), col);
                     } else {
-                        sc.tri(p.to_f32(), n.to_f32(), col);
+                        sc.tri(q, n.to_f32(), col);
                     }
                 }
             }
@@ -3180,9 +3250,10 @@ fn build_scene(
                 continue;
             };
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
+                let (a, b) = (solidcraft_viewport_gpu::view::at_origin(sc.origin, w[0]), solidcraft_viewport_gpu::view::at_origin(sc.origin, w[1]));
+                sc.line(a, b, ink, width, false);
                 if style.hidden_edges {
-                    sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
+                    sc.hidden_line(a, b, hidden_edge, 1.0);
                 }
             }
         }
@@ -3252,7 +3323,7 @@ fn build_scene(
                 for k in t {
                     let i = *k as usize;
                     if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                        sc.ghost_tri(p.to_f32(), n.to_f32(), fill);
+                        sc.ghost_tri(solidcraft_viewport_gpu::view::at_origin(sc.origin, *p), n.to_f32(), fill);
                     }
                 }
             }
@@ -3263,7 +3334,13 @@ fn build_scene(
                 for (ei, e) in m.edges.iter().enumerate() {
                     if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
+                            sc.line(
+                                solidcraft_viewport_gpu::view::at_origin(sc.origin, w[0]),
+                                solidcraft_viewport_gpu::view::at_origin(sc.origin, w[1]),
+                                ink,
+                                width,
+                                false,
+                            );
                         }
                     }
                 }
@@ -3334,16 +3411,18 @@ fn mark_grown(
     let colour = sc.color(c.lost);
     // The faces are those of the body's own mesh; a body of a placed component is drawn in the
     // world, through `frame` (#29480).
+    let origin = sc.origin;
     let place = |v: [f32; 3], point: bool| match &frame {
         None => v,
         Some(m) => {
             let x = Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
             let y = if point { solidcraft_engine::doc::apply_point(m, x) } else { solidcraft_engine::doc::apply_vector(m, x) };
-            [y.x as f32, y.y as f32, y.z as f32]
+            if point { solidcraft_viewport_gpu::view::at_origin(origin, y) } else { y.to_f32() }
         }
     };
     crate::viewport::mesh_faces(
         &body.mesh(),
+        if frame.is_none() { origin } else { Vec3::ZERO },
         |f| grown.faces.contains(&(f as usize)),
         |_, p, n| sc.xray_tri(place(p, true), place(n, false), colour),
     );
@@ -3883,6 +3962,7 @@ mod tests {
             style: 0,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
+            origin: Vec3::ZERO,
         }
     }
 
@@ -5895,6 +5975,53 @@ mod tests {
             let Ok(again) = &retried.job else { panic!("{:?}", retried.job.as_ref().err()) };
             assert_eq!(again.refused.as_deref(), Some(&*listed), "the same faces, listed again");
         });
+    }
+
+    #[test]
+    fn preview_keys_and_moving_layer_ignore_view_origin_changes() {
+        let base = colors();
+        let neg_zero = Colors { origin: Vec3::new(-0.0, 0.0, -0.0), ..base };
+        let far = Colors { origin: Vec3::new(100_000.0, -200_000.0, 50_000.0), ..base };
+
+        let extrude = vec![("solid.extrude".to_string(), json!({"distance": "5 mm"}))];
+        let drive = vec![("joint.drive".to_string(), json!({"joint": 1, "value": "10 deg"}))];
+        for c in [neg_zero, far] {
+            assert_eq!(job_key(&extrude, 7, base), job_key(&extrude, 7, c));
+            assert_eq!(stream_key(&extrude, 7, base), stream_key(&extrude, 7, c));
+            assert_eq!(motion_key(&drive, 7, base), motion_key(&drive, 7, c));
+            assert_eq!(stream_key(&drive, 7, base), stream_key(&drive, 7, c));
+        }
+
+        let mut pv = PreviewState::default();
+        let built_origin = Vec3::new(200.0, 0.0, 0.0);
+        // 90-degree rotation about Z so the shifted translation depends on the origin.
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[0][0] = 0.0;
+        motion[0][1] = 1.0;
+        motion[1][0] = -1.0;
+        motion[1][1] = 0.0;
+        motion[3][0] = 10.0;
+        let still = GpuScene { origin: built_origin, ..Default::default() };
+        let moving = GpuScene { origin: built_origin, ..Default::default() };
+        let mut built = build(&ModelState::default(), &ModelState::default(), far);
+        built.layer = Some(Layer { key: 9, scenes: Some((still, moving)), motion });
+        pv.show(42, Ok(built));
+        assert!(pv.renderer_takes_layer_for_tests());
+
+        // Drawing from a different view origin must keep the layer alive and map its motion from
+        // the preview's shown_origin into the view's origin in f64.
+        let view_origin = Vec3::new(500.0, 0.0, 0.0);
+        let layer = pv.moving_layer_at(view_origin).expect("moving layer must stay alive across origin changes");
+        assert_eq!(pv.shown_key, Some(42));
+        assert_eq!(pv.layer_shown(), Some(9));
+        let mut expected = solidcraft_viewport::shift_affine(motion, built_origin);
+        let diff = built_origin - view_origin;
+        expected[3][0] += diff.x;
+        expected[3][1] += diff.y;
+        expected[3][2] += diff.z;
+        assert_eq!(layer.transform[3][0], expected[3][0] as f32);
+        assert_eq!(layer.transform[3][1], expected[3][1] as f32);
+        assert_ne!(layer.transform[3][0], motion[3][0] as f32);
     }
 }
 

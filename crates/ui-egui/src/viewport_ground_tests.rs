@@ -148,3 +148,351 @@ fn ground_ao_draws_contact_pixels_without_an_ellipse_and_disappears_when_disable
         assert_eq!(&shaded[..4], &[255; 4], "a distant background pixel stays unchanged");
     }
 }
+
+#[test]
+fn far_origin_rebases_scene_ground_section_and_invalidates_caches() {
+    let origin = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let mut session = solidcraft_engine_app::session();
+    session
+        .execute("solid.box", &json!({"length":0.6,"width":0.4,"height":0.25,"corner":[origin.x, origin.y, origin.z],"body_name":"Tiny"}))
+        .unwrap();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.preferences.ground_shadow_follows_model = true;
+    app.cam = Camera { target: origin + Vec3::new(0.3, 0.2, 0.125), distance: 1.6, pitch: 0.7, yaw: -0.8, ..Default::default() };
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(render_origin(&app), app.cam.target);
+
+    let key_far = scene_key(&app);
+    let scene = build_scene(&app);
+    assert_eq!(scene.origin, app.cam.target);
+    let merged = scene.merged();
+    assert!(!merged.tris.is_empty());
+    for v in merged.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+        for i in [0, 4, 8] {
+            let coord = f32::from_le_bytes(v[i..i + 4].try_into().unwrap());
+            assert!(coord.abs() < 1.0, "expected shifted vertex near zero, got {coord}");
+        }
+    }
+    let ao_bytes = merged.ground_ao.expect("ground AO receiver").vertices(None);
+    for v in ao_bytes.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+        let z = f32::from_le_bytes(v[8..12].try_into().unwrap());
+        assert!(z.abs() < 1.0, "expected shifted ground AO near zero, got {z}");
+    }
+
+    let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0)));
+    let sketch = build_sketch_scene(&app, &proj);
+    assert_eq!(sketch.origin, app.cam.target);
+    assert!(!app.viewport.blocks.lock().unwrap().is_empty());
+
+    // Returning near world origin clears caches and changes the scene key.
+    app.cam.target = Vec3::ZERO;
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(render_origin(&app), Vec3::ZERO);
+    assert!(app.viewport.blocks.lock().unwrap().is_empty());
+    assert_ne!(scene_key(&app), key_far);
+}
+
+#[test]
+fn far_origin_rebases_sketch_grid_and_invalidates_key() {
+    let origin = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.ui.show_grid = true;
+    app.run("sketch.create", json!({"plane": {"origin": [origin.x, origin.y, origin.z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    app.cam = Camera { target: origin, distance: 1.6, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(render_origin(&app), origin);
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+    let proj = projection(&app, rect);
+    let place = GridPlace::new(&app, &proj).expect("the sketch grid is on");
+    let render_cam = proj.cam.shifted(origin);
+    let render_vp = render_cam
+        .view_proj_bounds(1.0, &solidcraft_engine::render::view_bounds(&Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) }));
+    let picture = Picture { vp: render_vp, size_px: [256.0, 256.0] };
+    refresh_grid_scene(&mut app, &proj, &picture);
+    assert_ne!(app.viewport.grid_key, 0);
+    let drawn = app.viewport.grid_slot.lock().unwrap().clone().expect("grid scene");
+    assert_eq!(drawn.origin, origin);
+    assert!(!drawn.under.is_empty(), "origin-relative culling must keep the visible sketch grid");
+    for line in drawn.under.as_chunks::<{ crate::gpu::LINE_SIZE }>().0 {
+        for i in [0, 4, 8, 12, 16, 20] {
+            let coord = f32::from_le_bytes(line[i..i + 4].try_into().unwrap());
+            assert!(coord.abs() < place.fade.end as f32 + 10.0, "expected shifted grid vertex near zero, got {coord}");
+        }
+    }
+
+    let far_key = place.key(&app, &picture, [[0; 4]; 2]);
+    app.cam.target = Vec3::ZERO;
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(app.viewport.grid_key, 0, "changing render origin must invalidate the cached grid key");
+    assert_ne!(place.key(&app, &picture, [[0; 4]; 2]), far_key);
+}
+
+#[test]
+fn view_scenes_swap_preserves_each_tiles_render_origin() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    app.viewport.render_origin = far;
+    app.viewport.hl_key = 11;
+    app.viewport.sketch_key = 22;
+
+    let mut other = ViewScenes::default();
+    other.swap(&mut app.viewport);
+    assert_eq!(app.viewport.render_origin, Vec3::ZERO);
+    assert_eq!((app.viewport.hl_key, app.viewport.sketch_key), (0, 0));
+
+    other.swap(&mut app.viewport);
+    assert_eq!(app.viewport.render_origin, far);
+    assert_eq!((app.viewport.hl_key, app.viewport.sketch_key), (11, 22));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn far_origin_placed_copy_and_hovered_face_match_origin_picture() {
+    let render_at = |offset: Vec3| -> Option<Vec<u8>> {
+        let mut session = solidcraft_engine_app::session();
+        let first = session.execute("component.create", &json!({"name": "Chip", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        session.execute("solid.box", &json!({"length": 0.6, "width": 0.4, "height": 0.25, "corner": [0.0, 0.0, 0.0], "body_name": "Block"})).unwrap();
+        session.execute("component.activate", &json!({"component": 0})).unwrap();
+        let copy =
+            session.execute("occurrence.copy", &json!({"component": "Chip", "translate": [0.9, 0.0, 0.0]})).unwrap()["occurrence"].as_u64().unwrap();
+        session.execute("occurrence.move", &json!({"occurrence": copy, "axis": [0, 0, 1], "angle": "90 deg", "capture": true})).unwrap();
+        if offset != Vec3::ZERO {
+            for occ in [first, copy] {
+                session
+                    .execute("occurrence.move", &json!({"occurrence": occ, "translate": [offset.x, offset.y, offset.z], "capture": true}))
+                    .unwrap();
+            }
+        }
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.set_origin_shown(false);
+        app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+        app.viewport.rect = Some(rect);
+        let bounds = scene_bounds(&app);
+        app.cam = Camera { target: bounds.center(), distance: 2.6, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+        let cam = app.cam;
+        sync_render_origin(&mut app, &cam);
+        let origin = render_origin(&app);
+        assert_eq!(origin, if offset == Vec3::ZERO { Vec3::ZERO } else { cam.target });
+        let render_cam = cam.shifted(origin);
+        let vp =
+            render_cam.view_proj_bounds(1.0, &solidcraft_engine::render::view_bounds(&Aabb3 { min: bounds.min - origin, max: bounds.max - origin }));
+        let model = build_scene(&app);
+        let st = crate::open_meshing::session_world(&app.session);
+        let second_body = st.bodies.last().unwrap();
+        let second = second_body.name.clone();
+        let second_bounds = second_body.mesh().bounds();
+        let top_face = (0..second_body.body.face_count()).find(|i| second_body.body.planar_face(*i).is_some_and(|p| p.normal().z > 0.9)).unwrap();
+        app.viewport.hover = Some(Hit::Face {
+            body: second,
+            index: top_face,
+            point: Vec3::new(second_bounds.center().x, second_bounds.center().y, second_bounds.max.z),
+        });
+        let hl = build_highlight(&app);
+        assert!(!hl.tris.is_empty() || !hl.hover_faces.is_empty(), "hovered face fill should be drawn");
+        let eye = render_cam.eye().to_f32();
+        crate::gpu::render_offscreen(
+            model,
+            Some(hl),
+            vp.to_f32(),
+            render_cam.back().to_f32(),
+            [eye[0], eye[1], eye[2], 0.0],
+            256,
+            None,
+            [0.0; 8],
+            [0.0; 44],
+        )
+    };
+    let Some(near) = render_at(Vec3::ZERO) else { return };
+    let far = render_at(Vec3::new(100_000.0, -200_000.0, 50_000.0)).unwrap();
+    let (mut max_diff, mut diff_gt_8) = (0u8, 0usize);
+    for (a, b) in near.iter().zip(&far) {
+        let d = a.abs_diff(*b);
+        max_diff = max_diff.max(d);
+        if d > 8 {
+            diff_gt_8 += 1;
+        }
+    }
+    assert!(diff_gt_8 == 0, "placed copy / hovered face drifted far from origin: diff_gt_8={diff_gt_8}, max_diff={max_diff}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn far_origin_tool_preview_matches_origin_picture() {
+    let render_at = |offset: Vec3| -> Option<Vec<u8>> {
+        let mut session = solidcraft_engine_app::session();
+        session
+            .execute(
+                "solid.box",
+                &json!({"length": 0.6, "width": 0.4, "height": 0.25, "corner": [offset.x, offset.y, offset.z], "body_name": "Block"}),
+            )
+            .unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.set_origin_shown(false);
+        app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+        app.cam = Camera { target: offset + Vec3::new(0.3, 0.2, 0.125), distance: 1.6, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+        let cam = app.cam;
+        sync_render_origin(&mut app, &cam);
+        let origin = render_origin(&app);
+        let cmds = vec![(
+            "solid.cylinder".to_string(),
+            json!({
+                "radius": 0.05,
+                "height": 0.3,
+                "base": [offset.x + 0.3, offset.y + 0.2, offset.z - 0.02],
+                "operation": "cut"
+            }),
+        )];
+        let built = crate::preview::compute(&app.session, &cmds, crate::preview::colors(&app)).unwrap();
+        app.preview.replaced = built.replaced;
+        let model = build_scene(&app);
+        let render_cam = cam.shifted(origin);
+        let vp = render_cam.view_proj_bounds(
+            1.0,
+            &solidcraft_engine::render::view_bounds(&Aabb3 {
+                min: offset - origin - Vec3::new(0.5, 0.5, 0.5),
+                max: offset - origin + Vec3::new(1.0, 1.0, 1.0),
+            }),
+        );
+        let eye = render_cam.eye().to_f32();
+        crate::gpu::render_offscreen_preview(model, built.scene, None, vp.to_f32(), render_cam.back().to_f32(), [eye[0], eye[1], eye[2], 0.0], 256)
+    };
+    let Some(near) = render_at(Vec3::ZERO) else { return };
+    let far = render_at(Vec3::new(100_000.0, -200_000.0, 50_000.0)).unwrap();
+    let (mut max_diff, mut diff_gt_8) = (0u8, 0usize);
+    for (a, b) in near.iter().zip(&far) {
+        let d = a.abs_diff(*b);
+        max_diff = max_diff.max(d);
+        if d > 8 {
+            diff_gt_8 += 1;
+        }
+    }
+    assert!(diff_gt_8 == 0, "tool preview drifted far from origin: diff_gt_8={diff_gt_8}, max_diff={max_diff}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extrude_preview_survives_render_origin_change_without_rebuilding() {
+    let offset = Vec3::new(200.0, 0.0, 0.0);
+    let mut session = solidcraft_engine_app::session();
+    session
+        .execute("solid.box", &json!({"length": 0.6, "width": 0.4, "height": 0.25, "corner": [offset.x, offset.y, offset.z], "body_name": "Block"}))
+        .unwrap();
+    let state = session.world_state().unwrap();
+    let face = state.body("Block").unwrap().body.faces(0.001).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap();
+    session.selection = vec![Sel::Face { body: "Block".into(), index: face.index, point: face.centroid }];
+
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.set_origin_shown(false);
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    app.start("solid.extrude");
+    if let crate::dialogs::Kind::Extrude { distance, operation, auto_op, .. } = &mut app.dialog.as_mut().unwrap().kind {
+        *distance = "0.2".into();
+        *operation = 0;
+        *auto_op = false;
+    }
+
+    // Start zoomed out enough that render_origin stays at the world origin (64 * 4.8 > 200.3).
+    app.cam = Camera { target: offset + Vec3::new(0.3, 0.2, 0.125), distance: 12.0, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+    let far_cam = app.cam;
+    sync_render_origin(&mut app, &far_cam);
+    assert_eq!(render_origin(&app), Vec3::ZERO);
+
+    let ctx = egui::Context::default();
+    crate::preview::update(&mut app, &ctx);
+    assert!(app.preview.active, "extrude preview should be active");
+    assert_eq!(app.preview.error, None);
+    assert!(!app.preview.is_running_for_tests());
+    assert_eq!(app.preview.shown_origin(), Vec3::ZERO);
+    let kept_key = app.preview.key;
+    let kept_shown_key = app.preview.shown_key_for_tests();
+    let kept_scene = app.preview.slot.lock().unwrap().clone().unwrap();
+
+    // Zoom in so render_origin moves to the target (64 * 0.64 < 200.3).
+    app.cam.distance = 1.6;
+    let close_cam = app.cam;
+    sync_render_origin(&mut app, &close_cam);
+    let new_origin = render_origin(&app);
+    assert_eq!(new_origin, close_cam.target);
+
+    // Updating the preview after the origin shift must not rebuild or restart the tool.
+    crate::preview::update(&mut app, &ctx);
+    assert_eq!(app.preview.key, kept_key, "zooming across a render_origin change must not rebuild the preview");
+    assert_eq!(app.preview.shown_key_for_tests(), kept_shown_key, "preview job key must ignore render_origin");
+    assert_eq!(app.preview.shown_origin(), Vec3::ZERO, "existing preview keeps the origin it was built with");
+    assert!(!app.preview.is_running_for_tests(), "zooming across a render_origin change must not start a preview worker");
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+    app.viewport.rect = Some(rect);
+    let bounds = scene_bounds(&app);
+    let pv_offset = preview_offset(&app, new_origin);
+    assert_eq!(pv_offset, (Vec3::ZERO - new_origin).to_f32(), "preview built at old origin must offset into the new origin");
+
+    let render_cam = close_cam.shifted(new_origin);
+    let shifted = Aabb3 { min: bounds.min - new_origin, max: bounds.max - new_origin };
+    let vp = render_cam.view_proj_bounds(1.0, &solidcraft_engine::render::view_bounds(&shifted));
+    let eye = render_cam.eye().to_f32();
+    let model = build_scene(&app);
+    let Some(reused) = crate::gpu::render_offscreen_preview_offset(
+        model.clone(),
+        kept_scene,
+        pv_offset,
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+    ) else {
+        return;
+    };
+
+    let cmds = crate::dialogs::apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    let fresh_scene = crate::extrude_preview::StraightPreview::default().compute(&app, &cmds, crate::preview::colors(&app)).unwrap().unwrap().scene;
+    assert_eq!(solidcraft_viewport_gpu::view::origin_bits(fresh_scene.origin), solidcraft_viewport_gpu::view::origin_bits(new_origin));
+    let rebuilt = crate::gpu::render_offscreen_preview_offset(
+        model.clone(),
+        fresh_scene,
+        [0.0; 3],
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+    )
+    .unwrap();
+    let model_only = crate::gpu::render_offscreen(
+        model,
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+        None,
+        [0.0; 8],
+        [0.0; 44],
+    )
+    .unwrap();
+    let preview_pixels = rebuilt.iter().zip(&model_only).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert!(preview_pixels > 50, "extrude preview should contribute visible pixels: {preview_pixels}");
+
+    let (mut max_diff, mut diff_gt_8) = (0u8, 0usize);
+    for (a, b) in reused.iter().zip(&rebuilt) {
+        let d = a.abs_diff(*b);
+        max_diff = max_diff.max(d);
+        if d > 8 {
+            diff_gt_8 += 1;
+        }
+    }
+    assert!(diff_gt_8 == 0, "kept preview drifted after render_origin changed: diff_gt_8={diff_gt_8}, max_diff={max_diff}");
+}

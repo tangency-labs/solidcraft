@@ -17,7 +17,7 @@
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
-use cad_geom::affine::{apply_point, homogeneous_about, near_point};
+use cad_geom::affine::{homogeneous_about, near_point};
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -525,14 +525,16 @@ impl TessGpu {
     /// [`TessGpu::record`]. Refused (so the caller draws its CPU mesh) for a plan with more than
     /// [`MAX_BATCH`] vertices or a face without an evaluable surface.
     pub fn prepare(&self, plan: &dyn DisplayPlan) -> Result<GpuMesh> {
-        self.prepare_many(&[plan])
+        self.prepare_many(&[plan], Vec3::ZERO)
     }
 
     /// Like [`TessGpu::prepare`] for several plans at once: one upload, one buffer and one
     /// dispatch for all of them (a viewport's whole scene), each plan's vertices and triangles in
-    /// [`GpuMesh::parts`]. Refused past [`MAX_BATCH`] vertices in all.
-    pub fn prepare_many(&self, plans: &[&dyn DisplayPlan]) -> Result<GpuMesh> {
-        let packed = pack(plans)?;
+    /// [`GpuMesh::parts`]. Refused past [`MAX_BATCH`] vertices in all. Surface positions and
+    /// pinned edge nodes are shifted by `-origin` in `f64` before narrowing to `f32`, keeping parts
+    /// far from the world origin exact during GPU evaluation.
+    pub fn prepare_many(&self, plans: &[&dyn DisplayPlan], origin: Vec3) -> Result<GpuMesh> {
+        let packed = pack_at(plans, origin)?;
         if packed.count > MAX_BATCH {
             return Err(GpuError::Unsupported(format!("{} vertices in one dispatch", packed.count)));
         }
@@ -703,7 +705,13 @@ impl PackedPlans {
     /// by the surfaces of the plans before it. Refused for a face without an evaluable surface or
     /// with pole nodes ([`GpuError::PoleNodes`]), and for a surface index past its plan's.
     pub fn of(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
-        pack(plans)
+        pack_at(plans, Vec3::ZERO)
+    }
+
+    /// [`PackedPlans::of`] with coordinates shifted by `-origin` in `f64` before narrowing to
+    /// `f32`.
+    pub fn of_at(plans: &[&dyn DisplayPlan], origin: Vec3) -> Result<PackedPlans> {
+        pack_at(plans, origin)
     }
 }
 
@@ -735,17 +743,29 @@ fn push3(data: &mut Vec<f32>, v: Vec3) {
     data.extend([v.x as f32, v.y as f32, v.z as f32]);
 }
 
-fn push_curve(data: &mut Vec<f32>, c: &PlanCurve<'_>) -> Result<(u32, u32)> {
+fn push_curve(data: &mut Vec<f32>, c: &PlanCurve<'_>, shift: Vec3) -> Result<(u32, u32)> {
     let knots = word(data.len())?;
     data.extend(c.knots.iter().map(|k| *k as f32));
     let ctrl = word(data.len())?;
-    data.extend(c.ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
+    if shift == Vec3::ZERO {
+        data.extend(c.ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
+    } else {
+        data.extend(
+            c.ctrl.iter().flat_map(|h| [(h[0] - h[3] * shift.x) as f32, (h[1] - h[3] * shift.y) as f32, (h[2] - h[3] * shift.z) as f32, h[3] as f32]),
+        );
+    }
     Ok((knots, ctrl))
 }
 
 /// Several plans as one: their surfaces one after another, each face's surface index offset by
 /// the surfaces of the plans before it.
+#[cfg(not(target_arch = "wasm32"))]
 fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
+    pack_at(plans, Vec3::ZERO)
+}
+
+fn pack_at(plans: &[&dyn DisplayPlan], origin: Vec3) -> Result<PackedPlans> {
+    let shift = if origin != Vec3::ZERO && origin.is_finite() { origin } else { Vec3::ZERO };
     let mut surfaces = Vec::with_capacity(plans.iter().map(|p| p.surface_count()).sum::<usize>() * SURFACE_WORDS);
     let mut data: Vec<f32> = Vec::new();
     for s in plans.iter().flat_map(|p| (0..p.surface_count()).filter_map(|i| p.surface(i))) {
@@ -754,7 +774,7 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
             PlanSurface::Plane { origin, du, dv } => {
                 head[0] = 0;
                 head[8] = word(data.len())?;
-                push3(&mut data, origin);
+                push3(&mut data, origin - shift);
                 push3(&mut data, du);
                 push3(&mut data, dv);
             }
@@ -770,37 +790,41 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[6] = word(data.len())?;
                 data.extend(knots[1].iter().map(|k| *k as f32));
                 head[7] = word(data.len())?;
-                match near_point(ctrl) {
+                let shifted = if shift == Vec3::ZERO { None } else { Some(homogeneous_about(ctrl, [shift.x, shift.y, shift.z])) };
+                let local = shifted.as_deref().unwrap_or(ctrl);
+                match near_point(local) {
                     Some(o) => {
-                        data.extend(homogeneous_about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        data.extend(homogeneous_about(local, o).iter().flat_map(|h| h.map(|x| x as f32)));
                         head[8] = word(data.len())?;
                         data.extend(o.map(|x| x as f32));
                     }
-                    None => data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32))),
+                    None => data.extend(local.iter().flat_map(|h| h.map(|x| x as f32))),
                 }
             }
             PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
                 head[0] = 2;
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
-                // (one drawn far from the origin turns about its own axis point, put back by the transform)
-                let own = near_point(profile.ctrl).map(|_| homogeneous_about(profile.ctrl, origin.into()));
-                let (origin, transform) = if own.is_some() {
-                    let [a, b, c] = transform;
-                    let map = [[a[0], b[0], c[0], 0.0], [a[1], b[1], c[1], 0.0], [a[2], b[2], c[2], 0.0], [a[3], b[3], c[3], 1.0]];
-                    let at = apply_point(&map, origin.into());
-                    (Vec3::ZERO, [[a[0], a[1], a[2], at[0]], [b[0], b[1], b[2], at[1]], [c[0], c[1], c[2], at[2]]])
-                } else {
-                    (origin, transform)
-                };
-                let profile = PlanCurve { degree: profile.degree, knots: profile.knots, ctrl: own.as_deref().unwrap_or(profile.ctrl) };
-                let (k, c) = push_curve(&mut data, &profile)?;
+                // Rebase the local profile around its revolution origin so the Rodrigues step
+                // runs near zero (also when far from world origin with no render shift), then
+                // fold `R * local_shift + t - shift` into the transform in f64.
+                let local_shift = if origin.is_finite() && (shift != Vec3::ZERO || near_point(profile.ctrl).is_some()) { origin } else { Vec3::ZERO };
+                let (k, c) = push_curve(&mut data, &profile, local_shift)?;
                 head[5] = k;
                 head[7] = c;
                 head[8] = word(data.len())?;
-                push3(&mut data, origin);
+                push3(&mut data, origin - local_shift);
                 push3(&mut data, axis);
-                data.extend(transform.iter().flatten().map(|x| *x as f32));
+                if shift == Vec3::ZERO && local_shift == Vec3::ZERO {
+                    data.extend(transform.iter().flatten().map(|x| *x as f32));
+                } else {
+                    let s = [shift.x, shift.y, shift.z];
+                    let o = [local_shift.x, local_shift.y, local_shift.z];
+                    for (r, row) in transform.iter().enumerate() {
+                        let t = row[0] * o[0] + row[1] * o[1] + row[2] * o[2] + row[3] - s[r];
+                        data.extend([row[0] as f32, row[1] as f32, row[2] as f32, t as f32]);
+                    }
+                }
                 head[9] = u32::from(swap);
                 let m = transform;
                 let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
@@ -821,7 +845,7 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
             for (k, uv) in f.uv.iter().enumerate() {
                 let pinned = f.fixed.get(k).copied();
                 let flags = u32::from(f.flip) | if pinned.is_some() { 2 } else { 0 };
-                let p = pinned.unwrap_or(Vec3::ZERO);
+                let p = pinned.map_or(Vec3::ZERO, |p| p - shift);
                 vertices.extend([
                     (uv[0] as f32).to_bits(),
                     (uv[1] as f32).to_bits(),

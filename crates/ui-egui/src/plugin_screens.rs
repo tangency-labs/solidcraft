@@ -653,6 +653,14 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
     let settings =
         if app.plugin_screens.runs.iter().any(|run| run.effect.is_some()) { app.preferences.shader_settings.clone() } else { Default::default() };
     let runs: Vec<(String, f32)> = app.plugin_screens.runs.iter().map(|run| (run.plugin.clone(), run.aspect)).collect();
+    let origin = crate::viewport::render_origin(app);
+    let shifted = |corners: [[f32; 3]; 4]| {
+        if origin == cad_values::Vec3::ZERO {
+            corners
+        } else {
+            corners.map(|c| [(f64::from(c[0]) - origin.x) as f32, (f64::from(c[1]) - origin.y) as f32, (f64::from(c[2]) - origin.z) as f32])
+        }
+    };
     let mut pictures = Vec::new();
     for (plugin, aspect) in runs {
         let key = (revision, plugin.clone());
@@ -678,7 +686,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                     plane: placement.plane,
                 });
                 if let [(corners, _)] = placement.tiles.as_slice() {
-                    let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, *corners);
+                    let (version, size, rgba, corners) = (frame.version, frame.size, frame.rgba, shifted(*corners));
                     images.push(GpuImage {
                         id: image_id(&plugin),
                         version,
@@ -704,7 +712,7 @@ pub(crate) fn gpu_images(app: &mut SolveApp) -> Vec<GpuImage> {
                             version: frame.version,
                             size: *size,
                             rgba: rgba.clone(),
-                            corners: *corners,
+                            corners: shifted(*corners),
                             opacity: 1.0,
                             region: None,
                             moved_by: Vec::new(),
