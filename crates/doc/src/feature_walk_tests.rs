@@ -577,3 +577,24 @@ fn move_features_keeps_a_matchs_mirror_plane_on_the_sheet() {
         }
     }
 }
+
+/// #46636: each side of a match keeps its picks on its own target, so the picks go with that body
+/// alone: U moves by 40 along x, T, V, the sheet and the feature stay.
+#[test]
+fn move_features_moves_each_side_of_a_match_with_its_own_target() {
+    use solidcraft_geom::Vec3Geom as _;
+
+    let delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]];
+    let mut kind: FeatureKind = serde_json::from_value(serde_json::json!({"type": "surface_match", "body": "B", "faces": [[1, 2, 3]],
+        "target": "T", "edges": [[1, 2, 3]], "order": "g0", "turned_side": true, "keep_other_faces": true, "edge_middle": true,
+        "also": [{"target": "U", "edges": [[1, 2, 3], [4, 5, 6]], "order": "g1"}, {"target": "V", "edges": [[1, 2, 3]]}]}))
+    .unwrap();
+    assert_eq!(kind.bodies_picked_on(), ["B", "T", "U", "V"]);
+    kind.transform_geometry_with_bodies(&crate::IDENTITY, &|body: &str| (body == "U").then_some(delta));
+    let FeatureKind::SurfaceMatch { faces, edges, also, .. } = &kind else { panic!("not a match") };
+    let near = |a: cad_values::Vec3, b: [f64; 3]| a.dist(cad_values::Vec3::from(b)) < 1e-12;
+    let still = [1.0, 2.0, 3.0];
+    assert!(near(faces[0].0, still) && near(edges[0].0, still) && near(also[1].edges[0].0, still), "{kind:?}");
+    assert!(near(also[0].edges[0].0, [41.0, 2.0, 3.0]) && near(also[0].edges[1].0, [44.0, 5.0, 6.0]), "{kind:?}");
+    assert_eq!(also[1].order, crate::kernel::Continuity::G2, "left out");
+}
