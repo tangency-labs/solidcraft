@@ -186,8 +186,12 @@ mod tests {
     }
 
     fn extended(b: &Body, at: &[Vec3], distance: f64) -> Body {
-        extend_surface(b, at, &ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0 })
-            .unwrap()
+        extend_surface(
+            b,
+            at,
+            &ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(distance), neighbours: true, angle: 0.0, face: None },
+        )
+        .unwrap()
     }
 
     /// The foot of the sheet lies on a base that is flat up to x = 0 and turns down from there: 30 past

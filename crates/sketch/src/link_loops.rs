@@ -441,7 +441,10 @@ fn one_chain(curves: &[LCurve], points: usize) -> bool {
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {
     boundaries(curves, points).is_some()
 }
-pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2], named_order: bool) -> Option<Roles> {
+/// Which loop of the boundary each point is on, before and now, and where on it. `now` says for each
+/// old curve which fresh one it is, where that is known: a loop with all its curves known is told by
+/// them, any other by where it lies in the outline and how large it is there.
+pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2], now: &[Option<usize>]) -> Option<Roles> {
     let (previous, incoming) = (boundaries(old_curves, a)?, boundaries(fresh_curves, b)?);
     if previous.len() != incoming.len() {
         return None;
@@ -452,11 +455,12 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
     let mut used = vec![false; incoming.len()];
     let mut sorted: Vec<Option<Vec<usize>>> = vec![None; incoming.len()];
     for x in &previous {
-        let i = if named_order {
-            // Curves are already in 1-to-1 persistent edge-name order (#18711, #25219):
-            // each loop keeps its identity across arbitrary parameter resizes or hole moves
-            // as long as the same named edges still form a loop at the same nesting depth.
-            let mut x_curves = x.curves.clone();
+        let known: Option<Vec<usize>> = x.curves.iter().map(|k| now.get(*k).copied().flatten()).collect();
+        let i = if let Some(mut x_curves) = known {
+            // Curves are already in 1-to-1 persistent edge-name order (#18711, #25219), or are the
+            // halves of a hole that was found again (#45331): each loop keeps its identity across
+            // arbitrary parameter resizes or hole moves as long as the same edges still form a
+            // loop at the same nesting depth.
             x_curves.sort_unstable();
             let mut found = None;
             for (i, y) in incoming.iter().enumerate() {

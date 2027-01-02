@@ -1115,6 +1115,22 @@ fn the_options_and_advanced_sections_start_folded_and_stay_as_left() {
 }
 
 #[test]
+fn align_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("solid.align", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[1].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
+}
+
+#[test]
 fn align_frame_match_seats_a_keyed_tab_using_each_parts_long_edge() {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"})).unwrap();
@@ -1163,7 +1179,7 @@ fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Tab".into() }];
     d.active = 1;
-    assert!(super::frames::picking(d));
+    assert!(crate::pick_frame::picking(d));
     d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
     d.pick(&h.app.session, Sel::JointOrigin { name: "Seat".into() });
     set_flip(&mut h, true);
@@ -1212,4 +1228,362 @@ fn align_frame_match_rejects_the_browser_target_when_the_source_face_moves_it() 
     }
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![origin(second)];
     assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+}
+
+/// A component and a joint origin on it stand for their frame where they are now: the component
+/// turned a quarter about X and moved by (50, 20, 10) carries (x, y, z) to (x, -z, y) plus that
+/// move, so the origin set at (3, 4, 5) on it is at (53, 15, 14), and Z of both points along -Y.
+/// The design's origin and its Z are the world's (#39314).
+#[test]
+fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name":"Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6,"body_name":"Arm"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let arm = h.app.session.doc.occurrences[0].id;
+    let seat = json!({"name":"Seat","occurrence":arm,"frame":{"origin":[3,4,5],"x":[1,0,0],"z":[0,0,1]}});
+    h.app.run("joint.origin", seat).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":arm,"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":arm,"translate":[50,20,10]})).unwrap();
+    let input = crate::selection::SelInput::frame("From");
+    let origin = |key: &str| Sel::ConstructionPoint { name: key.into(), feature: None };
+    let at_component = (Vec3::new(50., 20., 10.), Vec3::new(0., -1., 0.));
+    for (pick, (at, z), path) in [
+        (Sel::Occurrence { path: vec![arm] }, at_component, Some(vec![arm])),
+        (origin(&solidcraft_engine::origins::key(&[arm], "O")), at_component, Some(vec![arm])),
+        (Sel::JointOrigin { name: "Seat".into() }, (Vec3::new(53., 15., 14.), Vec3::new(0., -1., 0.)), Some(vec![arm])),
+        (Sel::Vertex { body: String::new(), point: Vec3::ZERO }, (Vec3::ZERO, Vec3::new(0., 0., 1.)), None),
+    ] {
+        let s = &h.app.session;
+        let p = crate::pick_frame::reference(&h.app, &input, &pick).unwrap();
+        let place = s.joint_origin_for_alignment(&p).unwrap();
+        let m = solidcraft_engine::doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &place, true).unwrap();
+        let v = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+        assert!(v(m[3]).dist(at) < 1e-9, "{pick:?}: {:?}", m[3]);
+        assert!(v(m[2]).dist(z) < 1e-9 && v(m[0]).dist(Vec3::new(1., 0., 0.)) < 1e-9, "{pick:?}: {m:?}");
+        assert_eq!(crate::pick_frame::owner(s, &pick), path, "{pick:?}");
+    }
+}
+
+/// A tray with a long edge along Y at (17, -4, 0), and a 10 x 4 x 2 latch along X at the origin,
+/// each in its own component when `components`. Match frames is on, the latch's top From, the
+/// tray's top To, and their long edges give U.
+fn latch_and_tray(components: bool) -> Harness {
+    let mut h = Harness::new();
+    for (name, size, corner) in [("Tray", [6, 12, 2], [17, -4, 0]), ("Latch", [10, 4, 2], [0, 0, 0])] {
+        if components {
+            h.app.run("component.create", json!({"name": name, "grounded": name == "Tray"})).unwrap();
+        }
+        let [length, width, height] = size;
+        h.app.run("solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name})).unwrap();
+        if components {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+    }
+    h.app.cam.distance = 45.0;
+    h.settle();
+    h.app.start(if components { "occurrence.align" } else { "solid.align" });
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:align:match"}})).unwrap();
+    h.frames(2);
+    pick_face(&mut h, 1, Vec3::new(4.0, 1.0, 2.0));
+    pick_face(&mut h, 2, Vec3::new(19.0, 3.0, 2.0));
+    pick_edge(&mut h, 3, (LATCH_U[0] + LATCH_U[1]) * 0.5);
+    pick_edge(&mut h, 4, Vec3::new(23.0, 3.0, 2.0));
+    h
+}
+
+/// The latch's long edge that gives its U, where the latch stands.
+const LATCH_U: [Vec3; 2] = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0)];
+/// The same edge where the latch lands on the tray, turned over and a quarter round.
+const LANDED_U: [Vec3; 2] = [Vec3::new(18.0, -3.0, 2.0), Vec3::new(18.0, 7.0, 2.0)];
+
+/// Frames until the preview shows what the open window asks for, eased moves done; `each` sees
+/// every frame. An eased move is a quarter further in each, however long a frame takes here.
+fn until_shown(h: &mut Harness, mut each: impl FnMut(&Harness)) {
+    for _ in 0..400 {
+        let began = crate::now_ms();
+        h.frames_after_preview(1);
+        each(h);
+        if h.app.preview.align_ease().0 {
+            crate::test_support::skip_wall_clock(began + 50.0 - crate::now_ms());
+            continue;
+        }
+        if h.app.preview.active && !h.app.preview.busy {
+            h.frames(1);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("no preview: {:?}", h.app.preview.error);
+}
+
+/// Whether the view lights the straight edge from `a` to `b`.
+fn lit([a, b]: [Vec3; 2], h: &Harness) -> bool {
+    let lines = crate::viewport::build_highlight(&h.app).merged().lines;
+    lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter().any(|line| {
+        let at = |i: usize| f64::from(f32::from_le_bytes(line[4 * i..4 * i + 4].try_into().unwrap()));
+        let ends = [Vec3::new(at(0), at(1), at(2)), Vec3::new(at(3), at(4), at(5))];
+        [[a, b], [b, a]].iter().any(|e| e[0].dist(ends[0]) < 1e-3 && e[1].dist(ends[1]) < 1e-3)
+    })
+}
+
+/// Every plain shape of the last frame.
+fn drawn(h: &Harness) -> Vec<egui::Shape> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            shape => out.push(shape.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    h.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+    out
+}
+
+/// Where the letter `label` of a frame's arrows is drawn: in its small circle, unlike the same
+/// letter in the window.
+fn letters(h: &Harness, label: &str) -> Vec<egui::Pos2> {
+    let shapes = drawn(h);
+    let circled = |p: egui::Pos2| shapes.iter().any(|s| matches!(s, egui::Shape::Circle(c) if c.radius == 9.0 && c.center.distance(p) < 3.0));
+    let text = |s: &egui::Shape| match s {
+        egui::Shape::Text(t) if t.galley.job.text == label => Some(t.visual_bounding_rect().center()),
+        _ => None,
+    };
+    shapes.iter().filter_map(text).filter(|p| circled(*p)).collect()
+}
+
+/// Whether a letter `label` stands past the end of the arrow from `at` along `way`.
+fn letter_on(h: &Harness, label: &str, at: Vec3, way: Vec3) -> bool {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = proj.to_screen(at + way * (h.app.cam.half_height() * 0.16)).unwrap();
+    let dir = (end - proj.to_screen(at).unwrap()).normalized();
+    letters(h, label).iter().any(|p| p.distance(end + dir * 12.0) < 3.0)
+}
+
+/// The From U edge and the From arrows go with the part the preview moves, also in every frame of
+/// the eased move, and at its end the arrows that meet are drawn once. A refused change keeps the part up,
+/// and they stay on it. With the preview off they are where the part is, Cancel changes nothing,
+/// and OK is one step that one undo takes back.
+#[test]
+fn the_from_u_edge_and_arrows_go_with_the_part_the_preview_moves() {
+    use solidcraft_engine::doc::apply_point;
+    let mut h = latch_and_tray(false);
+    let was = bounds_of(&h, "Latch");
+    let (mut part_way, mut poses, mut keys) = (0, Vec::new(), std::collections::HashSet::new());
+    until_shown(&mut h, |h| {
+        if let (true, Some(pose)) = h.app.preview.align_ease() {
+            assert!(lit(LATCH_U.map(|p| apply_point(&pose, p)), h), "the edge is where the part shows: {pose:?}");
+            part_way += usize::from(!lit(LATCH_U, h) && !lit(LANDED_U, h));
+            poses.push(pose);
+            keys.insert(crate::viewport::highlight_key(&h.app));
+        }
+    });
+    assert!(part_way > 0, "the edge was seen on its way");
+    poses.dedup();
+    assert_eq!(keys.len(), poses.len(), "the view draws the edge again at each step");
+    let landed = |h: &Harness, why: &str| {
+        assert!(lit(LANDED_U, h) && !lit(LATCH_U, h), "{why}: the edge is on the moved part");
+        // Face to face the parts' U meet, and V and W stand against each other.
+        assert_eq!(["U", "V", "W"].map(|label| letters(h, label).len()), [1, 2, 2], "{why}");
+        for way in [Vec3::Z, Vec3::Z * -1.0] {
+            assert!(letter_on(h, "W", Vec3::new(20.0, 2.0, 2.0), way), "{why}: {way:?}");
+        }
+        assert!(letter_on(h, "U", Vec3::new(20.0, 2.0, 2.0), Vec3::Y), "{why}");
+    };
+    landed(&h, "shown");
+    let hover = h.app.viewport.hover.take();
+    let item = h.app.dialog.as_ref().unwrap().inputs[3].items[0].clone();
+    let Sel::Edge { body, index, point } = item.clone() else { panic!("{item:?}") };
+    h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
+    h.app.dialog.as_mut().unwrap().list_hover = Some((3, item));
+    assert!(lit(LANDED_U, &h) && !lit(LATCH_U, &h), "its row under the pointer lights it there too");
+    h.app.viewport.hover = hover;
+    h.app.dialog.as_mut().unwrap().list_hover = None;
+
+    let axes = |h: &mut Harness, on: [bool; 6]| {
+        h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!(on));
+    };
+    axes(&mut h, [false; 6]);
+    h.frames(3);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    landed(&h, "refused");
+    axes(&mut h, [true; 6]);
+    until_shown(&mut h, |_| {});
+
+    h.app.dialog.as_mut().unwrap().preview_enabled = false;
+    h.frames(3);
+    assert!(lit(LATCH_U, &h) && !lit(LANDED_U, &h), "without a preview the edge is on the part where it stands");
+    assert!(letter_on(&h, "U", Vec3::new(5.0, 2.0, 2.0), Vec3::X) && letters(&h, "U").len() == 2);
+    h.app.dialog.as_mut().unwrap().preview_enabled = true;
+    until_shown(&mut h, |_| {});
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert_eq!(bounds_of(&h, "Latch"), was, "Cancel changes nothing");
+    assert!(!lit(LATCH_U, &h) && !lit(LANDED_U, &h) && !h.app.preview.active);
+
+    let mut h = latch_and_tray(false);
+    apply_and_bound(&mut h, "Latch");
+    assert!(edge_sel(&h.app.session, Vec3::new(18.0, 2.0, 2.0)).is_some());
+    let align = h.app.session.doc.features.last().unwrap().id;
+    assert!(crate::dialogs::for_feature(&h.app, align, None).is_none(), "a saved Align has no window to show them in");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds_of(&h, "Latch"), was);
+}
+
+/// Components, which are not eased, take their From U edge and From arrows along as bodies do.
+#[test]
+fn a_moved_component_takes_its_from_u_edge_and_arrows_along() {
+    let mut h = latch_and_tray(true);
+    until_shown(&mut h, |_| {});
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].0, "occurrence.align");
+    assert!(lit(LANDED_U, &h) && !lit(LATCH_U, &h));
+    assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1, 2, 2]);
+    set_flip(&mut h, true);
+    until_shown(&mut h, |h| assert!(!lit(LATCH_U, h)));
+    assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1; 3], "flipped, both sets are one");
+}
+
+/// Flip lays both sets of arrows on each other, and they are drawn once. A fixed turn keeps its
+/// rings on the From arrows there, and a fixed travel its square end.
+#[test]
+fn arrows_that_fall_together_are_drawn_once_and_keep_the_marks() {
+    let rings = |h: &Harness| drawn(h).iter().filter(|s| matches!(s, egui::Shape::Circle(c) if c.radius == 3.5)).count();
+    let squares = |h: &Harness| drawn(h).iter().filter(|s| matches!(s, egui::Shape::Rect(r) if r.rect.size() == egui::Vec2::splat(6.0))).count();
+    let mut h = latch_and_tray(false);
+    let marks = (rings(&h), squares(&h));
+    set_flip(&mut h, true);
+    until_shown(&mut h, |_| {});
+    assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1; 3]);
+    assert_eq!((rings(&h), squares(&h)), marks, "nothing is fixed");
+
+    // Laid along the tray first, the latch only has to travel.
+    set_flip(&mut h, false);
+    h.app.dialog = None;
+    h.app.run("solid.move", json!({"bodies": ["Latch"], "axis": [0, 0, 1], "angle": "90 deg", "translate": [0, 0, 20]})).unwrap();
+    h.app.start("solid.align");
+    h.frames(2);
+    if h.app.dialog.as_ref().unwrap().inputs.len() == 3 {
+        h.step(&json!({"click": {"handle": "dialog:align:match"}})).unwrap();
+        h.frames(2);
+    }
+    let [min, max] = bounds_of(&h, "Latch");
+    let middle = (min + max) * 0.5;
+    pick_face(&mut h, 1, Vec3::new(middle.x, middle.y, max.z));
+    pick_face(&mut h, 2, Vec3::new(19.0, 3.0, 2.0));
+    pick_edge(&mut h, 3, Vec3::new(max.x, middle.y, max.z));
+    pick_edge(&mut h, 4, Vec3::new(23.0, 3.0, 2.0));
+    h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([true, true, true, false, false, false]));
+    until_shown(&mut h, |_| {});
+    assert_eq!(["U", "V", "W"].map(|label| letters(&h, label).len()), [1; 3]);
+    assert_eq!((rings(&h), squares(&h)), (marks.0 + 3, marks.1), "the turn is fixed, and says so");
+    h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([false, true, true, false, false, false]));
+    until_shown(&mut h, |_| {});
+    assert_eq!((rings(&h), squares(&h)), (marks.0 + 3, marks.1 + 1), "so does the fixed travel along U");
+}
+
+/// A quarter turn on the target, seen so that an arrow of the target and two of the part end
+/// together: each letter has its own place, none covers another.
+#[test]
+fn three_arrows_that_end_together_keep_their_letters_apart() {
+    let mut h = latch_and_tray(false);
+    set_flip(&mut h, true);
+    if let Some(Kind::Align { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *angle = "90 deg".into();
+    }
+    until_shown(&mut h, |_| {});
+    let ctx = egui::Context::default();
+    let ([from, to], _) = crate::dialogs_align::frames::shown_frames(&h.app, h.app.dialog.as_ref().unwrap(), &ctx);
+    let (from, to) = (from.unwrap(), to.unwrap());
+    let way = |m: &solidcraft_engine::doc::Mat, i: usize| Vec3::new(m[i][0], m[i][1], m[i][2]);
+    let shared = [0, 1].map(|i| way(&from, i)).into_iter().find(|a| [0, 1].iter().any(|&i| way(&to, i).dist(*a) < 1e-9)).unwrap();
+    h.app.cam = h.app.cam.looking_from(Vec3::Z - shared);
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = |way: Vec3| proj.to_screen(way_end(&h, way)).unwrap();
+    assert!(end(shared).distance(end(Vec3::Z)) < 3.0, "W ends with the two arrows along {shared:?}");
+    let placed = ["U", "V", "W"].map(|label| letters(&h, label));
+    assert_eq!(placed.each_ref().map(Vec::len), [2, 2, 1]);
+    let placed = placed.concat();
+    for (i, a) in placed.iter().enumerate() {
+        for b in &placed[i + 1..] {
+            assert!(a.distance(*b) > 17.0, "letters at {a:?} and {b:?} cover each other");
+        }
+    }
+}
+
+/// Where an arrow along `way` ends that starts in the middle of the tray's top.
+fn way_end(h: &Harness, way: Vec3) -> Vec3 {
+    Vec3::new(20.0, 2.0, 2.0) + way * (h.app.cam.half_height() * 0.16)
+}
+
+/// With another part picked as From, its arrows never take the move of the part shown before:
+/// they stay on the new part until the preview moves that one.
+#[test]
+fn the_arrows_of_a_new_from_part_never_take_the_move_of_the_part_before() {
+    let mut h = latch_and_tray(false);
+    let by = Vec3::new(0.0, 12.0, 0.0);
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "corner": [0, 12, 0], "body_name": "Key"})).unwrap();
+    until_shown(&mut h, |_| {});
+    assert_eq!(h.app.preview.effective_replaced(), ["Latch"]);
+    for input in [1, 3] {
+        match &mut h.app.dialog.as_mut().unwrap().inputs[input].items[0] {
+            Sel::Face { body, point, .. } | Sel::Edge { body, point, .. } => {
+                *body = "Key".into();
+                *point += by;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut taken_in = 0;
+    until_shown(&mut h, |h| {
+        if h.app.preview.effective_replaced().iter().any(|body| body == "Key") {
+            return;
+        }
+        taken_in += usize::from(h.app.preview.align_ease().0);
+        assert!(letter_on(h, "U", Vec3::new(5.0, 2.0, 2.0) + by, Vec3::X), "the arrows are on the Key where it stands");
+    });
+    assert!(taken_in > 0, "seen in the frame that takes the new result in");
+    assert_eq!(h.app.preview.effective_replaced(), ["Key"]);
+    assert!(letter_on(&h, "U", Vec3::new(20.0, 2.0, 2.0), Vec3::Y), "then they go with it");
+}
+
+/// The move given for each body is the one the preview draws: it takes the body's points before to
+/// its points after, for a lone body, a component used twice whose copies go different ways, and
+/// a component moved whole.
+#[test]
+fn the_moves_of_an_align_are_those_its_preview_draws() {
+    use solidcraft_engine::doc::apply_point;
+    let check = |h: &Harness, command: &str, params: serde_json::Value, moved: usize| {
+        let commands = vec![(command.to_string(), params)];
+        let p = h.app.session.preview_visible_world(&commands).unwrap();
+        let names: Vec<String> = p.before.bodies.iter().map(|b| b.name.clone()).collect();
+        let moves = crate::dialogs_align::shown_moves(&h.app.session, &p, &commands, &names);
+        assert_eq!(moves.len(), names.len(), "{command}");
+        let mut went = Vec::new();
+        for (name, m) in &moves {
+            let points = |st: &solidcraft_engine::doc::ModelState| st.body(name).unwrap().mesh().edges.concat();
+            let after = points(&p.after);
+            for at in points(&p.before) {
+                let to = apply_point(m, at);
+                assert!(after.iter().any(|q| q.dist(to) < 1e-6), "{command}: {name} at {at:?} is not at {to:?}");
+            }
+            if !crate::dialogs_align::near_pose(m, &solidcraft_engine::doc::IDENTITY) {
+                went.push(*m);
+            }
+        }
+        assert_eq!(went.len(), moved, "{command}");
+        went
+    };
+    let h = latch_and_tray(false);
+    check(&h, "solid.align", json!({"bodies": ["Latch"], "from_face": [4, 1, 2], "to_face": [23, 2, 1]}), 1);
+    let mut h = latch_and_tray(true);
+    let latch = h.app.session.doc.occurrences[1].clone();
+    h.app.dialog = None;
+    let copy = h.app.run("occurrence.copy", json!({"component": latch.component, "translate": [0, 30, 0]})).unwrap()["occurrence"].clone();
+    h.app.run("occurrence.move", json!({"occurrence": copy, "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 30, 0]})).unwrap();
+    let went = check(&h, "solid.align", json!({"bodies": ["Latch"], "from": [0, 0, 0], "to": [5, 0, 0]}), 2);
+    assert!(!crate::dialogs_align::near_pose(&went[0], &went[1]), "each copy goes its own way");
+    check(&h, "occurrence.align", json!({"paths": [[latch.id]], "from_face": [4, 1, 2], "to_face": [23, 2, 1]}), 1);
 }
