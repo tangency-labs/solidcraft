@@ -69,7 +69,8 @@ pub struct MeshRepairReport {
     pub triangles_after: usize,
     /// Facets given more than once taken out.
     pub facets_doubled: usize,
-    /// Open edges split at a corner of another face that lies on them.
+    /// Edges split at a corner of another face that lies on them: open ones, and those of facets
+    /// beside a strip of no area.
     pub edges_split: usize,
     /// Facets taken off edges of more than two facets.
     pub facets_unhooked: usize,
