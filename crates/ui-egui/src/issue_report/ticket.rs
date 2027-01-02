@@ -355,7 +355,7 @@ fn scrub(v: &mut Value, home: &str) {
 }
 
 /// One recent step as a report carries it: the command, whether it worked and why not, and its
-/// parameters, unless they are large or name files (then only the file's name).
+/// parameters, unless they are large, hold a welder's certificate or name files (then only the file's name).
 pub fn step(id: &str, params: Option<&Value>, error: Option<&str>, home: Option<&str>) -> Value {
     let mut s = json!({ "command": super::limited(id, 200), "ok": error.is_none() });
     if let Some(e) = error {
@@ -381,7 +381,7 @@ pub fn step(id: &str, params: Option<&Value>, error: Option<&str>, home: Option<
         }
         return s;
     }
-    if serde_json::to_string(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
+    if solidcraft_engine::old_certificates::held_by(p) || serde_json::to_string(p).map_or(usize::MAX, |t| t.len()) > MAX_STEP_PARAMS {
         s["params_omitted"] = json!(true);
         return s;
     }
@@ -619,7 +619,8 @@ fn failing_of(app: &SolveApp, draft: &Draft) -> Option<payload::Failing> {
         return Some(payload::Failing { command, params, error, origin, code, failure_code: None });
     }
     let super::Origin::View { error: Some(error) } = &draft.origin else { return None };
-    let (command, params) = draft.failed_command.clone().map_or((None, None), |(c, p)| (Some(c), Some(p)));
+    let (command, params) =
+        draft.failed_command.clone().map_or((None, None), |(c, p)| (Some(c), Some(p).filter(|p| !solidcraft_engine::old_certificates::held_by(p))));
     // The kernel call the error was made from, by its stable code: as a failed command or a
     // preview gave it, else as a feature of the timeline that fails with this error keeps it.
     let failure_code = solidcraft_engine::failure_code_of(error).or_else(|| {
@@ -1183,12 +1184,12 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         });
     // Ticking or unticking the model box is kept for the next report, across restarts too.
     if ticket.evidence.design.is_some() {
-        app.preferences.report_include_design = ticket.ticks.design;
+        crate::prefs::remember_send_choice(app, |p| p.report_include_design = ticket.ticks.design);
     }
     // So is the kernel case box, where the report offers it. Not when the box was unticked for
     // the person because this failure has no kernel case: that was not their choice.
     if !matches!(ticket.kernel_case, KernelCaseBuild::NotOffered | KernelCaseBuild::Unavailable) {
-        app.preferences.report_kernel_case = ticket.ticks.kernel_case;
+        crate::prefs::remember_send_choice(app, |p| p.report_kernel_case = ticket.ticks.kernel_case);
     }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
         // Never refused for a missing title: one is made from the description.

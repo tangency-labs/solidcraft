@@ -1130,8 +1130,12 @@ fn the_rule_managers_card_fits_its_90_degree_labels() {
     let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dialog", "SHEET METAL RULES")))).map(|r| r.width());
     let plain = card(&h).expect("the rules card");
     for (choice, label) in [(1, "Bend Deduction at 90°"), (2, "Bend Allowance at 90°")] {
-        if let Some(Kind::Sheet(Sm::Rules { unfold, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        // The dropdown fills the value in with the choice; without it the dialog says what is missing.
+        if let Some(Kind::Sheet(Sm::Rules { unfold, values, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
             *unfold = choice;
+            if let Some(value) = values.last_mut() {
+                *value = "4 mm".into();
+            }
         }
         h.frames(4);
         let drawn: Vec<String> = h
@@ -1475,6 +1479,24 @@ fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
     assert_eq!(own[0], (next, "65 deg".into(), "18 mm".into()));
     assert_eq!(segments[0].0, next);
     assert_eq!(segments[0].1.len(), 1);
+}
+
+/// Remember command dialog values: the stretches an edge was split into belong to that edge, as its
+/// own angle and height do, so a new Flange keeps the height and splits nothing.
+#[test]
+fn a_new_flange_does_not_take_the_last_flanges_stretches() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let mut dialog = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &mut dialog.kind else { panic!("expected a flange") };
+    *height = "25 mm".into();
+    let slot = segments_slot(segments, Vec3::new(50.0, 0.0, 0.0));
+    add_segment(&mut segments[slot].1);
+    crate::dialogs::remember(&mut app, &dialog);
+    let next = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &next.kind else { panic!("expected a flange") };
+    assert_eq!(height, "25 mm");
+    assert_eq!(segments.len(), 0, "the last flange's stretches came back");
 }
 
 /// A three-sided tray with a height override and two individually authored corners.
@@ -4454,4 +4476,60 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     edge.finish(false);
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
+}
+
+/// Convert to Sheet Metal and Recognize keep their face by name when the body's thickness changes.
+/// Their edit windows showed Faces empty then, and OK did nothing.
+#[test]
+fn convert_and_recognize_edit_windows_keep_a_face_an_earlier_change_moved() {
+    for (command, faces_input) in [("sheet.convert", 3), ("sheet.recognize", 1)] {
+        for thickness in ["3.125 mm", "2 mm"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("parameters.add", json!({"name":"t","expression":"2.5 mm"})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch":"S","distance":"t","body_name":"Plate"})).unwrap();
+            h.app.run(command, json!({"body":"Plate","face":[40,25,2.5]})).unwrap();
+            h.app.run("parameters.change", json!({"changes":{"t":thickness}})).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+            let before = volume(&mut h);
+
+            h.app.edit_feature(id);
+            h.frames(5);
+            let shown = h.app.dialog.as_ref().expect("the window opens").inputs[faces_input].items.len();
+            assert_eq!(shown, 1, "{command} at {thickness}: the saved face is shown");
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(5);
+            assert!(h.app.dialog.is_none(), "{command} at {thickness}: OK closes the window, {:?}", h.app.status);
+            assert_eq!(volume(&mut h), before, "{command} at {thickness}");
+        }
+    }
+}
+
+/// The same for a whole body converted with a face left out, which is its own feature kind.
+#[test]
+fn convert_edit_window_keeps_a_skipped_face_an_earlier_change_moved() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name":"h","expression":"30 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"S","distance":"h","body_name":"Block"})).unwrap();
+    let bends = json!([[50, 0, 0], [50, 60, 0], [0, 30, 0], [100, 30, 0]]);
+    h.app.run("sheet.convert", json!({"body":"Block","skip":[[50,30,30]],"bends":bends})).unwrap();
+    h.app.run("parameters.change", json!({"changes":{"h":"40 mm"}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+    let before = volume(&mut h);
+
+    h.app.edit_feature(id);
+    h.frames(5);
+    let shown = h.app.dialog.as_ref().expect("the window opens").inputs[2].items.len();
+    assert_eq!(shown, 1, "the skipped face is shown");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(5);
+    assert!(h.app.dialog.is_none(), "OK closes the window, {:?}", h.app.status);
+    assert_eq!(volume(&mut h), before);
 }

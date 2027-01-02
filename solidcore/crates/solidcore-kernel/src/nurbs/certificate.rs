@@ -11,7 +11,7 @@
 //! | [`on_circle`]      | (none)   |
 //! | [`meridian_collapse`] | (none) |
 //! | [`proved_polyline`] | (none) |
-//! | [`turns_within`], [`leaves`] | (none) |
+//! | [`turns`], [`turns_within`], [`leaves`] | (none) |
 //!
 //! **What is bounded.** Between two stations the rail runs from parameter `t_a` to `t_b`
 //! and the surface holds a point near each end, at `(u_a, v_a)` and `(u_b, v_b)`. With
@@ -115,6 +115,7 @@ use crate::surface::surface::Surface;
 mod bends;
 
 pub use bends::{leaves, turns_within, Beside};
+pub(crate) use bends::{turns, Turns, MAX_PIECES as MAX_TURN_PIECES};
 
 const OP: &str = "nurbs::certificate";
 

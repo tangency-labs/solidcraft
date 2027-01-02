@@ -1,1 +1,0 @@
-sketch: a projected outline follows a shallow arc or equal holes that moved, where the old outline was kept (#15447)

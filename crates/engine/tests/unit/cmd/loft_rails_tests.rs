@@ -262,7 +262,7 @@ fn hostile_rails_are_refused() {
     let g1 =
         json!({"sections": [{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}], "rails": rail, "continuity": ["g1", "g0"]});
     let refused = s.execute("surface.loft", &g1).unwrap_err().to_string();
-    assert!(refused.contains("not supported yet"), "{refused}");
+    assert!(refused.contains("Section 1: G1 and G2 need an open edge of a surface"), "{refused}");
     assert_eq!(s.doc.features.len(), before, "nothing was added");
 }
 
@@ -439,6 +439,242 @@ fn four_corner_rails_make_a_frustum_and_are_an_edit() {
     assert!(s.execute("timeline.edit", &json!({"feature": "Railed", "set": {"rails": stored(&seventeen)}})).is_err());
 }
 
+/// Whether the loft named `Loft` is marked as leaning off its rails, as an older version made it.
+fn leans(s: &Session) -> bool {
+    matches!(s.doc.find_feature("Loft").unwrap().kind, FeatureKind::Loft { rails_leaning: true, .. })
+}
+
+/// The loft `Loft` (body `Hull`) through closed outlines on the four corners (w, -h), (w, h),
+/// (-w, h) and (-w, -h) of each section (name, plane origin, x axis, w, h), drawn as lines or as
+/// one closed spline, along three 3D splines through `rails`; marked as a design that an older
+/// version saved is on opening. Gives the command's parameters without its name.
+fn leaning_hull(s: &mut Session, sections: &[(&str, [f64; 3], [f64; 3], f64, f64)], spline: bool, rails: [Vec<[f64; 3]>; 3]) -> Value {
+    for (name, origin, x_dir, w, h) in sections {
+        run(s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 1, 0]}}));
+        if spline {
+            run(s, "sketch.spline.fit_point", json!({"points": [[w, -h], [w, h], [-w, h], [-w, -h]], "periodic": true}));
+        } else {
+            run(s, "sketch.line", json!({"points": [[w, -h], [w, h], [-w, h], [-w, -h], [w, -h]]}));
+        }
+        run(s, "sketch.finish", json!({}));
+    }
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let rails: Vec<Value> =
+        rails.iter().map(|points| json!({"sketch": "Rails", "curves": run(s, "sketch.spline3d", json!({ "points": points }))["curves"]})).collect();
+    run(s, "sketch.finish", json!({}));
+    let whole: Vec<Value> = sections.iter().map(|(name, ..)| json!({ "sketch": name })).collect();
+    let params = json!({"sections": whole, "rails": rails, "operation": "new", "body_name": "Hull"});
+    let mut named = params.clone();
+    named["name"] = json!("Loft");
+    run(s, "solid.loft", named);
+    run(s, "timeline.edit", json!({"feature": "Loft", "set": {"rails_leaning": true}}));
+    assert!(leans(s));
+    params
+}
+
+/// The three straight rails up the corners (w, -h), (w, h) and (-w, h) of a taper from w = h = 10
+/// at z = 0 to 6 at z = 20.
+fn taper_rails() -> [Vec<[f64; 3]>; 3] {
+    [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]| [(10.0, 0.0), (8.0, 10.0), (6.0, 20.0)].map(|(w, z)| [w * x, w * y, z]).to_vec())
+}
+
+const TAPER: [(&str, [f64; 3], [f64; 3], f64, f64); 2] =
+    [("Big", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, 10.0), ("Small", [0.0, 0.0, 20.0], [1.0, 0.0, 0.0], 6.0, 6.0)];
+
+/// #38405: a loft an older version left leaning off its rails was made anew by a redefine that sent
+/// its whole-sketch sections back as the sketches' profile, by index or by its curves. Those are
+/// the same outlines, so it keeps its shape and says nothing. The hull of the report, its bottom
+/// tilted, is 29128.5307 mm3 as 0.69.0 made it and 29081.1178 on its rails (measured, reported
+/// there: walls bent along rails have no closed form).
+#[test]
+fn a_leaning_loft_keeps_its_shape_when_its_sections_are_picked_another_way() {
+    let mut s = crate::session();
+    let sections = [
+        ("Bottom", [0.0, 0.0, 0.0], [0.8, 0.0, 0.6], 20.0, 10.0),
+        ("Middle", [0.0, 0.0, 40.0], [1.0, 0.0, 0.0], 12.0, 8.0),
+        ("Top", [0.0, 0.0, 70.0], [1.0, 0.0, 0.0], 8.0, 6.0),
+    ];
+    let rail = |x: f64, y: f64| vec![[16.0 * x, 10.0 * y, 12.0 * x], [12.0 * x, 8.0 * y, 40.0], [8.0 * x, 6.0 * y, 70.0]];
+    let mut params = leaning_hull(&mut s, &sections, false, [rail(1.0, -1.0), rail(1.0, 1.0), rail(-1.0, 1.0)]);
+    let saved = 29128.5307;
+    assert!((measure(&s, "Hull").volume - saved).abs() < 1e-6 * saved, "{}", measure(&s, "Hull").volume);
+    params["sections"] = json!(["Bottom", "Middle", "Top"].map(|name| json!({"sketch": name, "profiles": [0]})));
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+    assert!(leans(&s) && said.get("note").is_none(), "{said}");
+    assert!((measure(&s, "Hull").volume - saved).abs() < 1e-6 * saved, "{}", measure(&s, "Hull").volume);
+
+    // One closed spline a section, picked by its index and by its curve.
+    let mut s = crate::session();
+    let mut params = leaning_hull(&mut s, &TAPER, true, taper_rails());
+    let saved = measure(&s, "Hull").volume;
+    for pick in [json!([0]), json!([["s1"]])] {
+        params["sections"] = json!(["Big", "Small"].map(|name| json!({"sketch": name, "profiles": pick})));
+        let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+        assert!(leans(&s) && said.get("note").is_none(), "{pick}: {said}");
+        assert!((measure(&s, "Hull").volume - saved).abs() < 1e-9 * saved, "{pick}: {} was {saved}", measure(&s, "Hull").volume);
+    }
+}
+
+/// Sections that do change drop the mark, and the redefine says so: here the two squares the other
+/// way round, still the frustum 20/3 (20^2 + 12^2 + 20 * 12) = 15680/3.
+#[test]
+fn a_leaning_loft_with_other_sections_is_made_on_its_rails() {
+    let mut s = crate::session();
+    let mut params = leaning_hull(&mut s, &TAPER, false, taper_rails());
+    params["sections"] = json!([{"sketch": "Small", "profiles": [0]}, {"sketch": "Big", "profiles": [0]}]);
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "solid.loft", "params": params}));
+    assert!(!leans(&s), "its sections changed places");
+    assert!(said["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{said}");
+    let (volume, want) = (measure(&s, "Hull").volume, 15680.0 / 3.0);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} vs {want}");
+}
+
+/// What counts as the same sections, for a solid and a surface loft: a square a line cuts in two is
+/// the whole sketch or both its profiles, and neither half alone, nor is one half the other. One
+/// section fewer, or the sections in another order, are other sections.
+#[test]
+fn loft_sections_are_compared_by_their_outlines() {
+    use solidcraft_doc::ProfileSel;
+    let mut s = crate::session();
+    for (name, z, w) in [("Cut", 0, 10), ("Top", 20, 6)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[w, -w], [w, w], [-w, w], [-w, -w], [w, -w]]}));
+        if name == "Cut" {
+            run(&mut s, "sketch.line", json!({"points": [[4, -10], [4, 10]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Cut"}, {"sketch": "Top"}], "operation": "new", "body_name": "Solid", "name": "Solid"}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Cut"}, {"sketch": "Top"}], "body_name": "Sheet", "name": "Sheet"}));
+    let st = s.model.state();
+    for name in ["Solid", "Sheet"] {
+        let f = s.doc.find_feature(name).unwrap();
+        // The loft with profiles `pick` of the cut square for its first section.
+        let with = |pick: &[usize]| {
+            let mut kind = f.kind.clone();
+            let picked = ProfileSel::Indices { indices: pick.to_vec() };
+            match &mut kind {
+                FeatureKind::Loft { sections, .. } => sections[0].profiles = picked,
+                FeatureKind::SurfaceLoft { sections, .. } => sections[0].profiles = Some(picked),
+                _ => panic!("{name} is a loft"),
+            }
+            kind
+        };
+        let same = |a: &FeatureKind, b: &FeatureKind| solidcraft_doc::same_loft_sections(&s.doc, &st, f.component, a, b);
+        assert!(same(&f.kind, &with(&[0, 1])), "{name}: both profiles are the whole sketch");
+        assert!(!same(&f.kind, &with(&[0])) && !same(&f.kind, &with(&[1])), "{name}: one profile fewer");
+        assert!(!same(&with(&[0]), &with(&[1])), "{name}: another profile");
+        let (mut turned, mut fewer) = (f.kind.clone(), f.kind.clone());
+        for (kind, turn) in [(&mut turned, true), (&mut fewer, false)] {
+            match kind {
+                FeatureKind::Loft { sections, .. } if turn => sections.reverse(),
+                FeatureKind::SurfaceLoft { sections, .. } if turn => sections.reverse(),
+                FeatureKind::Loft { sections, .. } => sections.truncate(1),
+                FeatureKind::SurfaceLoft { sections, .. } => sections.truncate(1),
+                _ => panic!("{name} is a loft"),
+            }
+        }
+        assert!(!same(&f.kind, &turned) && !same(&f.kind, &fewer), "{name}: another order, one section fewer");
+    }
+}
+
+/// An older surface loft that builds a construction curve (`omit_construction` false) keeps its
+/// shape when its sections are picked again, in another order and without a word about that choice.
+/// Told to leave the curve out, it is another loft, also with the very same picks. The sections are
+/// three sides of the taper's squares, the third a construction line, so each wall is a trapezoid
+/// of (20 + 12) / 2 * sqrt(20^2 + 4^2) mm2.
+#[test]
+fn a_leaning_surface_loft_keeps_its_construction_curves_when_picked_again() {
+    let mut s = crate::session();
+    for (name, origin, _, w, h) in TAPER {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for (id, from, to) in [("r", [w, -h], [w, h]), ("t", [w, h], [-w, h]), ("l", [-w, h], [-w, -h])] {
+            run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+        }
+        run(&mut s, "sketch.construction", json!({"curves": ["l"], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rails"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let rails: Vec<Value> = taper_rails()
+        .iter()
+        .map(|points| json!({"sketch": "Rails", "curves": run(&mut s, "sketch.spline3d", json!({ "points": points }))["curves"]}))
+        .collect();
+    run(&mut s, "sketch.finish", json!({}));
+    let picked = |curves: Value| json!(["Big", "Small"].map(|name| json!({"sketch": name, "curves": curves})));
+    let mut params = json!({"sections": picked(json!(["r", "t", "l"])), "rails": rails, "body_name": "Hull"});
+    let mut first = params.clone();
+    first["name"] = json!("Loft");
+    first["omit_construction"] = json!(false);
+    run(&mut s, "surface.loft", first);
+    run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"rails_leaning": true}}));
+    let leans = |s: &Session| matches!(s.doc.find_feature("Loft").unwrap().kind, FeatureKind::SurfaceLoft { rails_leaning: true, .. });
+    let wall = 16.0 * 416.0_f64.sqrt();
+    let walls = |s: &Session| measure(s, "Hull").area / wall;
+    assert!(leans(&s) && (walls(&s) - 3.0).abs() < 1e-3, "{}", walls(&s));
+
+    params["sections"] = picked(json!(["t", "l", "r"]));
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    assert!(leans(&s) && said.get("note").is_none(), "{said}");
+    assert!((walls(&s) - 3.0).abs() < 1e-3, "{}", walls(&s));
+
+    params["omit_construction"] = json!(true);
+    let said = run(&mut s, "timeline.redefine", json!({"feature": "Loft", "command": "surface.loft", "params": params}));
+    assert!(!leans(&s), "its outline lost a side");
+    assert!(said["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{said}");
+    assert!((walls(&s) - 2.0).abs() < 1e-3, "{}", walls(&s));
+}
+
+/// Two versions of a surface loft are compared each with its own `omit_construction`, for a
+/// section in a plane and for one through a 3D curve: a construction line counts only in the
+/// version that builds it.
+#[test]
+fn surface_loft_sections_are_compared_with_their_own_construction_choice() {
+    let mut s = crate::session();
+    // the line or curve each section is drawn with, before its construction line `c`
+    let mut drawn = Vec::new();
+    for (name, z) in [("Flat", 0), ("Space", 10)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let made = if name == "Flat" {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))
+        } else {
+            run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+            run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 10], [5, 0, 13], [10, 0, 10]]}))
+        };
+        drawn.push(made["curves"][0].as_str().unwrap().to_owned());
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [16, 0]], "ids": ["c"]}));
+        run(&mut s, "sketch.construction", json!({"curves": ["c"], "value": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let both = json!([{"sketch": "Flat", "curves": [drawn[0], "c"]}, {"sketch": "Space", "curves": [drawn[1], "c"]}]);
+    run(&mut s, "surface.loft", json!({"sections": both, "omit_construction": false, "body_name": "Sheet", "name": "Sheet"}));
+    let st = s.model.state();
+    let f = s.doc.find_feature("Sheet").unwrap();
+    // The loft with section `i` picked as `curves`, and with that choice.
+    let with = |i: usize, curves: &[&str], omit: bool| {
+        let mut kind = f.kind.clone();
+        let FeatureKind::SurfaceLoft { sections, omit_construction, .. } = &mut kind else { panic!("Sheet is a surface loft") };
+        sections[i].curves = curves.iter().map(|&c| c.to_owned()).collect();
+        // the other section holds no construction line, so only section `i` can differ
+        sections[1 - i].curves = vec![drawn[1 - i].clone()];
+        *omit_construction = omit;
+        kind
+    };
+    let same = |a: &FeatureKind, b: &FeatureKind| solidcraft_doc::same_loft_sections(&s.doc, &st, f.component, a, b);
+    for (i, a) in drawn.iter().map(String::as_str).enumerate() {
+        let (built, left_out) = (with(i, &[a, "c"], false), with(i, &[a, "c"], true));
+        // (a 3D path picked from its other end runs the other way, so only the flat one is compared)
+        if i == 0 {
+            assert!(same(&built, &with(i, &["c", a], false)), "the same curves in another order");
+        }
+        assert!(!same(&built, &left_out) && !same(&left_out, &built), "section {i}: the same words, one curve fewer");
+        assert!(!same(&built, &with(i, &[a], false)), "section {i}: the construction line is not picked");
+        assert!(same(&left_out, &with(i, &[a], true)), "section {i}: left out or not picked");
+        assert!(same(&left_out, &with(i, &[a], false)), "section {i}: nothing left to leave out");
+    }
+}
+
 /// #12188: a fuselage lofted through three ellipses along four guide rails (a tester's script on
 /// the pull request) is shelled with no face removed, as the same loft without rails is: the
 /// rails' warp kept the sections tangent where their arcs meet, so the loft has no crease for
@@ -581,6 +817,103 @@ fn a_surface_loft_follows_a_rail_of_curves_from_two_sketches() {
     assert!((m.area - area).abs() < 2e-3 * area, "area {} vs {area}", m.area);
 }
 
+/// A box edge and two sketch sections form a 10 × 30 mm sheet along a straight guide.
+#[test]
+fn a_surface_loft_follows_a_rail_with_a_body_edge_section() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    for (name, z) in [("Middle", 25), ("High", 40)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, -40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut params = json!({
+        "sections": [{"body": "Box", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"sketch": "High", "curves": ["section"]}],
+        "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+        "body_name": "Sheet"
+    });
+    run(&mut s, "surface.loft", params.clone());
+    let area = measure(&s, "Sheet").area;
+    assert!((area - 300.0).abs() < 1e-4, "{area}");
+    // kept from the box's edge, z = 10, to the middle section, z = 25
+    params["keep_between"] = json!([0, 1]);
+    params["body_name"] = json!("Lower");
+    run(&mut s, "surface.loft", params.clone());
+    let area = measure(&s, "Lower").area;
+    assert!((area - 150.0).abs() < 1e-4, "{area}");
+    params["keep_between"] = Value::Null;
+    params["continuity"] = json!(["g1", "g0"]);
+    params["body_name"] = json!("TangentSheet");
+    let error = s.execute("surface.loft", &params).unwrap_err();
+    assert!(error.to_string().contains("G1 and G2 need an open edge of a surface"), "{error}");
+}
+
+/// A guided continuation between coplanar supports keeps its 10 × 30 mm extension at G1
+/// and G2. The guide runs within the plane, so it meets both continuity conditions.
+#[test]
+fn a_surface_loft_follows_a_rail_with_g1_or_g2_at_a_sheet_edge() {
+    let mut s = Session::default();
+    for (name, z) in [("Base", 0), ("Middle", 25), ("High", 40)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Base", "curves": ["section"], "distance": 10, "body_name": "Support"}));
+    run(&mut s, "surface.extrude", json!({"sketch": "High", "curves": ["section"], "distance": 10, "body_name": "FarSupport"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, -40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (order, name) in [("g1", "TangentSheet"), ("g2", "CurvatureSheet")] {
+        let mut params = json!({
+            "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "Middle", "curves": ["section"]}, {"body": "FarSupport", "edges": [[5, 0, 40]]}],
+            "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+            "continuity": [order, order],
+            "crown": [-0.5, 0.0],
+            "body_name": name
+        });
+        run(&mut s, "surface.loft", params.clone());
+        let area = measure(&s, name).area;
+        assert!((area - 300.0).abs() < 1e-4, "{order}: {area}");
+        // it is fitted through its sections, so none of them is a line of its face to stop at
+        params["keep_between"] = json!([0, 1]);
+        let error = s.execute("surface.loft", &params).unwrap_err().to_string();
+        assert!(error.contains("cannot stop at an inner section"), "{order}: {error}");
+    }
+}
+
+/// A straight guide leans out of the support plane. Adaptation keeps its ends and makes
+/// its first two derivatives agree with the plane, while leaving its sketch in the design.
+#[test]
+fn guided_g2_loft_can_adapt_a_copy_of_its_guide() {
+    let mut s = Session::default();
+    for (name, origin) in [("Base", [0, 0, 0]), ("High", [0, 3, 40])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "surface.extrude", json!({"sketch": "Base", "curves": ["section"], "distance": 10, "body_name": "Support"}));
+    run(&mut s, "sketch.create", json!({"name": "Guide", "plane": {"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [3, 40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let guide_before = s.doc.find_feature("Guide").unwrap().kind.clone();
+    let mut params = json!({
+        "sections": [{"body": "Support", "edges": [[5, 0, 10]]}, {"sketch": "High", "curves": ["section"]}],
+        "rails": [{"sketch": "Guide", "curves": ["rail"]}],
+        "continuity": ["g2", "g0"],
+        "crown": [-0.5, 0.0],
+        "body_name": "Sheet"
+    });
+    let error = s.execute("surface.loft", &params).unwrap_err();
+    assert!(error.to_string().contains("must leave the face tangent"), "{error}");
+    params["adapt_guide"] = json!(true);
+    run(&mut s, "surface.loft", params);
+    assert_eq!(s.doc.find_feature("Guide").unwrap().kind, guide_before);
+    assert!(measure(&s, "Sheet").area >= 10.0 * 30.0);
+}
+
 /// A rail's pieces from other sketches are refused when they do not join the rest end to end,
 /// name no sketch or curve, or a sketch that is not there; the design is left as it was.
 #[test]
@@ -600,6 +933,196 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
         assert!(loft(&mut s, "Bad", json!({"rails": rails})).is_err(), "{curves}");
     }
     assert_eq!(s.doc.features.len(), before);
+}
+
+/// To [`setup`]'s sketches, two plates whose edges at y = 0 are the arc rail's halves (#15267):
+/// `Lower` from z = 0 to 20 and `Upper` from there to 40, both on to x = 25 and 6 thick.
+fn plates(s: &mut Session) {
+    let x = C + (R * R - 100.0).sqrt();
+    for (name, from, to, through) in [("Lower", [10.0, 0.0], [15.0, 20.0], [x, 10.0]), ("Upper", [15.0, 20.0], [10.0, 40.0], [x, 30.0])] {
+        let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        run(s, "sketch.create", json!({"plane": plane, "name": format!("{name} outline")}));
+        run(s, "sketch.arc.three_point", json!({"start": from, "end": to, "through": through, "id": "arc"}));
+        run(s, "sketch.line", json!({"points": [to, [25.0, to[1]], [25.0, from[1]], from]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": format!("{name} outline"), "distance": 6, "operation": "new", "body_name": name}));
+    }
+}
+
+/// A point on the edge of [`plates`]' `Lower` (z = 10) and on `Upper`'s (z = 30).
+fn on_edge(z: f64) -> [f64; 3] {
+    [C + (R * R - 100.0).sqrt(), 0.0, z]
+}
+
+/// A body's edges are pieces of a rail as sketch curves are (#15267): the arc on two bodies' edges,
+/// or half on an edge and half in a sketch, shapes the loft as the arc drawn in one sketch does. The
+/// edges are linked curves of one 3D sketch, so the loft follows the body, and one Undo takes both.
+#[test]
+fn a_rail_of_a_bodys_edges_shapes_a_loft_as_a_sketchs_rail_does_and_follows_the_body() {
+    let mut s = setup();
+    split_rail(&mut s);
+    plates(&mut s);
+    let volume = PI * (40.0 * C * C + 2.0 * C * root_integral() + 40.0 * R * R - 2.0 * 8000.0 / 3.0);
+    let before = s.doc.features.len();
+    let lower = json!({"edge": on_edge(10.0), "body": "Lower"});
+    let upper = json!({"edge": on_edge(30.0)});
+    loft(&mut s, "Edges", json!({"rails": [{"curves": [lower, upper]}]})).unwrap();
+    assert_eq!(s.doc.features.len(), before + 2, "one sketch holds both edges");
+    let m = measure(&s, "Edges");
+    assert!((m.volume - volume).abs() < 2e-3 * volume, "volume {} vs {volume}", m.volume);
+    assert!((m.bbox.max.x - 15.0).abs() < 1e-2, "{:?}", m.bbox);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), before, "one Undo takes the loft and its sketch");
+
+    for (name, rail) in [
+        ("Mixed", json!({"sketch": "LowerRail", "curves": ["lower", {"edge": on_edge(30.0), "body": "Upper"}]})),
+        ("Between", json!({"curves": [{"edge": on_edge(10.0)}, {"sketch": "UpperRail", "curve": "upper"}]})),
+    ] {
+        loft(&mut s, name, json!({"rails": [rail]})).unwrap();
+        let m = measure(&s, name);
+        assert!((m.volume - volume).abs() < 2e-3 * volume, "{name}: volume {} vs {volume}", m.volume);
+    }
+
+    // A plate whose edge is a spline: once a control point moves, the loft is the new edge's.
+    let revolved = |out: f64| {
+        let (xs, zs) = ([10.0, out, 18.0, 10.0], [0.0, 12.0, 28.0, 40.0]);
+        let at = |c: [f64; 4], t: f64| {
+            let u = 1.0 - t;
+            c[0] * u * u * u + 3.0 * c[1] * u * u * t + 3.0 * c[2] * u * t * t + c[3] * t * t * t
+        };
+        let n = 2000;
+        let slab = |k: usize| {
+            let (a, b) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
+            PI * at(xs, 0.5 * (a + b)).det_powi(2) * (at(zs, b) - at(zs, a))
+        };
+        (0..n).map(slab).sum::<f64>()
+    };
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Wave"}));
+    let spline = run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [18, 12], [18, 28], [10, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 40], [30, 40], [30, 0], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wave", "distance": 6, "operation": "new", "body_name": "Waved"}));
+    loft(&mut s, "Follows", json!({"rails": [{"curves": [{"edge": [16, 0, 20], "body": "Waved"}]}]})).unwrap();
+    let drawn = measure(&s, "Follows").volume;
+    assert!((drawn - revolved(18.0)).abs() < 2e-3 * drawn, "{drawn} vs {}", revolved(18.0));
+    run(&mut s, "sketch.edit", json!({"sketch": "Wave"}));
+    let second = {
+        let id = s.doc.find_feature("Wave").unwrap().id;
+        let points = s.model.state().sketch(id).unwrap().sketch.points.clone();
+        points.iter().find(|q| (q.pos.x - 18.0).abs() < 1e-9 && (q.pos.y - 12.0).abs() < 1e-9).unwrap_or_else(|| panic!("{spline}")).id.clone()
+    };
+    run(&mut s, "sketch.move_point", json!({"point": second, "to": [24, 12]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let moved = measure(&s, "Follows").volume;
+    assert!((moved - revolved(24.0)).abs() < 2e-3 * moved, "{moved} vs {}", revolved(24.0));
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((measure(&reopened, "Follows").volume - moved).abs() < 1e-9 * moved);
+}
+
+/// Surface Loft, Sweep and Surface Sweep take edges in their rails too (#15267), and a loft's
+/// centerline is an edge as it is a curve.
+#[test]
+fn every_rail_and_a_centerline_take_a_bodys_edges() {
+    let mut s = setup();
+    plates(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Axis"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 40]], "ids": ["axis"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let rails = json!([{"curves": [{"edge": on_edge(10.0)}, {"edge": on_edge(30.0)}]}]);
+    let area = 2.0 * (40.0 * C + root_integral());
+    let volume = PI * (40.0 * C * C + 2.0 * C * root_integral() + 40.0 * R * R - 2.0 * 8000.0 / 3.0);
+    let lines = json!([{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": lines, "rails": rails, "body_name": "Sail"}));
+    let sail = measure(&s, "Sail").area;
+    assert!((sail - area).abs() < 2e-3 * area, "area {sail} vs {area}");
+    let path = json!({"path_sketch": "Axis", "path": ["axis"], "rails": rails});
+    let mut p = json!({"sketch": "Base", "operation": "new", "body_name": "Swept"});
+    p.as_object_mut().unwrap().extend(path.as_object().unwrap().clone());
+    run(&mut s, "solid.sweep", p);
+    let swept = measure(&s, "Swept").volume;
+    assert!((swept - volume).abs() < 2e-3 * volume, "volume {swept} vs {volume}");
+    let mut p = json!({"sketch": "Low", "curves": ["l"], "body_name": "Swept sail"});
+    p.as_object_mut().unwrap().extend(path.as_object().unwrap().clone());
+    run(&mut s, "surface.sweep", p);
+    let sail = measure(&s, "Swept sail").area;
+    assert!((sail - area).abs() < 2e-3 * area, "area {sail} vs {area}");
+    // Without a `sketch`, a sweep takes the last one drawn, not the one its rail's edges go into.
+    let mut circle = json!({"operation": "new", "body_name": "Unnamed"});
+    let mut line = json!({"curves": ["l"], "body_name": "Unnamed sail"});
+    for given in [&mut circle, &mut line] {
+        given.as_object_mut().unwrap().extend(path.as_object().unwrap().clone());
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Last circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", circle);
+    let unnamed = measure(&s, "Unnamed").volume;
+    assert!((unnamed - swept).abs() < 1e-6 * swept, "{unnamed} vs {swept}");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Last line"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.sweep", line);
+    let unnamed = measure(&s, "Unnamed sail").area;
+    assert!((unnamed - sail).abs() < 1e-6 * sail, "{unnamed} vs {sail}");
+    // Along the plates' far edges, straight up from (25, 0, 0), the circles stay a cylinder.
+    let far = json!({"curves": [{"edge": [25, 0, 10], "body": "Lower"}, {"edge": [25, 0, 30], "body": "Upper"}]});
+    loft(&mut s, "Straight", json!({"centerline": far})).unwrap();
+    let straight = measure(&s, "Straight").volume;
+    assert!((straight - 4000.0 * PI).abs() < 1e-3 * 4000.0 * PI, "{straight}");
+}
+
+/// An edge that can't be a rail's piece is refused with what is wrong with it, and nothing is left.
+#[test]
+fn a_rail_edge_that_cannot_be_followed_is_refused() {
+    let mut s = setup();
+    plates(&mut s);
+    let before = s.doc.features.len();
+    for (params, says) in [
+        (json!({"rails": [{"curves": [{"edge": [0, 0, 100]}]}]}), "no body has an edge at [0, 0, 100]"),
+        (json!({"rails": [{"curves": [{"edge": on_edge(10.0), "body": "Nowhere"}]}]}), "no body `Nowhere`"),
+        (json!({"rails": [{"curves": [{"edge": [20, 0, 20]}]}]}), "edges of more than one body"),
+        (json!({"rails": [{"curves": [{"edge": [1, 2]}]}]}), "a point [x, y, z] on the edge"),
+        (json!({"rails": [{"curves": [{"edge": on_edge(10.0), "at": 1}]}]}), "not `at`"),
+        (json!({"rails": [{"curves": ["arc", {"edge": on_edge(10.0)}]}]}), "needs the `sketch`"),
+        (json!({"rails": [{"curves": [{"edge": on_edge(10.0)}]}]}), ""),
+        (json!({"centerline": {"sketch": "Rail", "curves": ["arc", {"edge": on_edge(10.0)}]}}), "not both"),
+    ] {
+        let e = loft(&mut s, "Bad", params.clone()).unwrap_err().to_string();
+        assert!(e.contains(says), "{params}: {e}");
+        assert_eq!(s.doc.features.len(), before, "{params}");
+    }
+}
+
+/// The edges of a part that was moved and turned are followed where they are shown (#15267),
+/// whether its position is captured or not, from the root and from another component.
+#[test]
+fn a_rail_edge_of_a_moved_part_is_followed_where_it_is_shown() {
+    for active in ["root", "Part", "Other"] {
+        for captured in [true, false] {
+            let case = format!("{active} active, captured {captured}");
+            let mut s = setup();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            plates(&mut s);
+            // Half a turn about the z axis: the edges are at x = -r(z).
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "180 deg", "capture": captured}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if active == "Other" {
+                run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [-20, 30, 7], "axis": [0, 0, 1], "angle": "45 deg"}));
+            }
+            if active != "root" {
+                run(&mut s, "component.activate", json!({"component": active}));
+            }
+            let at = |z: f64| [-on_edge(z)[0], 0.0, z];
+            let rails = json!([{"curves": [{"edge": at(10.0), "body": "Lower"}, {"edge": at(30.0), "body": "Upper"}]}]);
+            loft(&mut s, "Turned", json!({"rails": rails})).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let world = s.world_state().unwrap();
+            let shown = world.body("Turned").unwrap().mesh();
+            let far = shown.positions.iter().map(|q| q.x).fold(f64::INFINITY, f64::min);
+            assert!((far + 15.0).abs() < 1e-2, "{case}: the loft reaches x = {far}");
+        }
+    }
 }
 
 /// The reporter's 10 m hull half (#17014): three sections, one spline each (the bow a control
@@ -802,6 +1325,20 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!((whole.volume - 2.0 * half.volume).abs() <= 1e-6 * whole.volume, "rails {rails}: {} against twice {}", whole.volume, half.volume);
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
     }
+}
+
+/// 0.69.0 rejects the guided command, so the rail was added to the plain G1
+/// document before saving it with the release CLI (--allow-errors). Its cache
+/// contains the refusal and only Support. Opening must build the missing sheet.
+#[test]
+fn guided_g1_loft_refused_by_0_69_0_builds_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/guided-g1-loft-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let messages = opened.settle_recheck(true);
+    // The straight guide extends the 10 mm edge from z = 10 to z = 40.
+    let area = measure(&opened, "TangentSheet").area;
+    assert!((area - 300.0).abs() < 1e-4, "{area} mm² after opening: {messages:?}");
 }
 
 /// Our own airfoil, two cubic Bezier sides with the front edge at x = 0 and 40 long, at each height

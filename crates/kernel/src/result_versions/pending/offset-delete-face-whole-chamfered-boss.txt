@@ -1,0 +1,1 @@
+offset: Delete Face with the walls and the top or floor of a chamfered boss or pocket picked takes its chamfers along and removes all of it, and so do its walls alone where its chamfered corners would be left with nothing, as in 0.79.0; 0.80.0 left a larger roof or refused (#46681)

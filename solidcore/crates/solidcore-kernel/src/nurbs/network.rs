@@ -259,6 +259,7 @@ use crate::offset::construction::bernstein::{
 };
 use crate::query::api_queries::point_distance;
 
+pub mod mirror;
 pub mod sources;
 mod turns;
 
@@ -440,6 +441,14 @@ pub trait NetCurve {
     /// piece. None for a curve of one piece.
     fn joints(&self) -> Vec<f64> {
         Vec::new()
+    }
+
+    /// The least and the greatest height of the curve over the plane through `origin` with the
+    /// unit normal `normal`: bounds of the whole curve, not of points on it, each within `slack`
+    /// of a height it has. `None` for a curve that is known by its points alone.
+    fn heights(&self, origin: Vec3, normal: Vec3, slack: f64) -> Option<[f64; 2]> {
+        let _ = (origin, normal, slack);
+        None
     }
 }
 
@@ -888,6 +897,13 @@ pub enum NetworkSurfaceRefusal {
         what: Option<Fitted>,
         /// The spline space's reason.
         failure: NurbsFailure,
+    },
+    /// A curve that is to leave its mirror plane square, and cannot ([`mirror::set_conditions`]).
+    Mirror {
+        /// The curve.
+        curve: CurveId,
+        /// Why.
+        problem: mirror::MirrorRefusal,
     },
 }
 

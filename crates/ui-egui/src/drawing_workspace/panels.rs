@@ -56,7 +56,10 @@ pub(super) enum Tool {
 impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
-    pub(super) fn carded(self) -> bool {
+    pub(super) fn carded(self, app: &SolveApp) -> bool {
+        if self == Self::Dimension(None) {
+            return app.preferences.drawing_dimension_card;
+        }
         matches!(
             self,
             Self::PartsList(_)
@@ -314,15 +317,30 @@ pub(super) struct ViewEdit {
     tangent: TangentEdges,
     /// Whether it draws modeled threads as thread symbols (#30710).
     thread_symbols: bool,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides (#37057).
+    follow_edge_lines: bool,
     hatch_thin_faces: Option<bool>,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The scale, style, tangent edges (and whether threads are symbols), assembly state, base orientation, name, thin-face
-    /// hatching and centre marks the fields were read from. When an Apply, an undo or another command changes them, the
+    /// The scale, style, tangent edges (and whether threads are symbols and hidden edge lines are followed), assembly state,
+    /// base orientation, name, thin-face hatching, centre marks and flat's body the fields were read
+    /// from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, (TangentEdges, bool), Option<Exploded>, Option<ViewDirection>, String, Option<bool>, Option<MarksRead>),
+    read: (
+        ViewScale,
+        VisualStyle,
+        (TangentEdges, bool, bool),
+        Option<Exploded>,
+        Option<ViewDirection>,
+        String,
+        Option<bool>,
+        Option<MarksRead>,
+        Option<String>,
+    ),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
+    /// The sheet metal body whose flat it shows, as chosen in the Body list; none for any other view.
+    flat_body: Option<String>,
     /// Its automatic centre marks as their fields show them (#32487); none on a view whose marks
     /// can't be read (another design or configuration, a flat pattern, a broken view).
     marks: Option<MarksEdit>,
@@ -442,7 +460,7 @@ type MarksRead = (bool, bool, AutoKinds, AutoKinds);
 /// flat pattern, a broken view.
 fn marks_read(drawing: &Drawing, view: &solidcraft_engine::doc::drawing::view::View) -> Option<MarksRead> {
     use solidcraft_engine::drawing_view::{no_model_edges, unsupported_centre_view};
-    let readable = view.breaks.is_none() && no_model_edges(view).is_none() && unsupported_centre_view(drawing, view.id).is_none();
+    let readable = view.breaks.is_none() && no_model_edges(drawing, view.id).is_none() && unsupported_centre_view(drawing, view.id).is_none();
     let followed = view.kind.parent().map_or(drawing.auto_centres().kinds, |parent| drawing.auto_kinds(parent));
     let own = view.centre_marks.as_ref().is_some_and(|rule| rule.kinds.is_some());
     readable.then(|| (view.centre_marks.is_some(), own, drawing.auto_kinds(view.id), followed))
@@ -620,8 +638,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let has_threads = solidcraft_engine::drawing_view::has_modelled_threads(&app.session, drawing, settings.source);
-            let edges = (settings.tangent_edges.value, settings.thread_symbols.value);
-            let display = (settings.visual_style.value, (edges, has_threads), drawing.hatch_thin_faces(view.id));
+            // Only the design the drawing is in can say which bodies hide their edge lines.
+            let has_edgeless = !app.session.doc.edgeless_bodies.is_empty()
+                && drawing.sources.iter().any(|source| source.id == settings.source && source.path.is_none());
+            let edges = (settings.tangent_edges.value, settings.thread_symbols.value, settings.follow_edge_lines.value);
+            let display = (settings.visual_style.value, (edges, has_threads, has_edgeless), drawing.hatch_thin_faces(view.id));
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
             let scale = ViewScale {
@@ -630,17 +651,17 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
             };
             let marks = marks_read(drawing, view);
-            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names, marks)
+            (view.id, scale, display, from, inherited, settings.flat.map(|flat| flat.body), has_parent, exploded, base_direction, names, marks)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
     let Some((
         view,
         scale,
-        (style, ((tangent, thread_symbols), has_threads), hatch_thin_faces),
+        (style, ((tangent, thread_symbols, follow_edge_lines), has_threads, has_edgeless), hatch_thin_faces),
         from,
         inherited,
-        flat,
+        flat_body,
         has_parent,
         exploded,
         base_direction,
@@ -650,6 +671,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
+    let flat = flat_body.is_some();
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
     let holes = app
         .session
@@ -676,7 +698,17 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut show_line = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, (tangent, thread_symbols), exploded, base_direction, name.clone(), hatch_thin_faces, marks);
+    let read = (
+        scale,
+        style,
+        (tangent, thread_symbols, follow_edge_lines),
+        exploded,
+        base_direction,
+        name.clone(),
+        hatch_thin_faces,
+        marks,
+        flat_body.clone(),
+    );
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -685,6 +717,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         ViewEdit {
             view,
             name: name.clone(),
+            flat_body: flat_body.clone(),
             marks: marks.map(MarksEdit::of),
             orientation,
             angle,
@@ -692,6 +725,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             style,
             tangent,
             thread_symbols,
+            follow_edge_lines,
             hatch_thin_faces,
             exploded,
             read,
@@ -723,6 +757,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             field.request_focus();
         }
         clip_to_bytes(&mut edit.name, MAX_VIEW_NAME_BYTES);
+        if let Some(body) = &mut edit.flat_body {
+            flat_body_row(ui, app, body);
+        }
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
@@ -766,6 +803,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         if !flat && (has_threads || thread_symbols) {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.thread_symbols"), &mut edit.thread_symbols)
                 .backing_on_hover_text(tr!("ui.drawing_panel.thread_symbols_tip"));
+        }
+        // Only a design with bodies set to Hide Edge Lines (or a view that follows them) has a choice
+        // to make. A view of a linked design can't follow them.
+        if !flat && (has_edgeless || follow_edge_lines) {
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.follow_edge_lines"), &mut edit.follow_edge_lines)
+                .on_hover_text(tr!("ui.drawing_panel.follow_edge_lines_tip"));
         }
         if let Some(hatch) = &mut edit.hatch_thin_faces {
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.hatch_thin_faces"), hatch);
@@ -889,6 +932,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.name.trim() != name {
         settings.insert("name".into(), json!(edit.name.trim()));
     }
+    if edit.flat_body != flat_body {
+        settings.insert("body".into(), json!(edit.flat_body));
+    }
     if let Some(original) = current_direction
         && let Some(named) = edit.orientation
         && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
@@ -907,6 +953,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     }
     if edit.thread_symbols != thread_symbols {
         settings.insert("thread_symbols".into(), json!(edit.thread_symbols));
+    }
+    if edit.follow_edge_lines != follow_edge_lines {
+        settings.insert("follow_edge_lines".into(), json!(edit.follow_edge_lines));
     }
     if edit.hatch_thin_faces != hatch_thin_faces {
         settings.insert("hatch_thin_faces".into(), json!(edit.hatch_thin_faces));
@@ -966,6 +1015,27 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             super::say_refused(app, "drawing.view.edit", &error);
             false
         }
+    }
+}
+
+/// The sheet metal body whose flat a flat pattern view shows, chosen from the design's (#37216), when
+/// there is another to choose. A `body` the design no longer has by that name is listed too, so the view
+/// keeps it until another is chosen.
+fn flat_body_row(ui: &mut egui::Ui, app: &SolveApp, body: &mut String) {
+    let state = app.session.model.state();
+    let mut bodies: Vec<&str> = state.surface_sheets.iter().map(|sheet| sheet.body.as_str()).collect();
+    let mut chosen = bodies.iter().position(|sheet| *sheet == body.as_str()).unwrap_or(bodies.len());
+    let gone = body.clone();
+    if chosen == bodies.len() {
+        bodies.push(&gone);
+    }
+    if bodies.len() < 2 {
+        return;
+    }
+    let row = ui_kit::choice_row(ui, tr!("Body"), "drawing:edit:body", &mut chosen, &bodies);
+    crate::scenario::publish_handle("drawing:edit:body", row.rect.right_center() - egui::vec2(12.0, 0.0));
+    if let Some(picked) = bodies.get(chosen) {
+        *body = (*picked).to_owned();
     }
 }
 
@@ -1039,6 +1109,18 @@ fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: 
 /// minus or a hyphen for below 0.
 pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
     parse_number(typed.trim().trim_end_matches(suffix))
+}
+
+/// The upper and lower limit that Plus and Minus give, from the size and with the sign each is
+/// printed with: Minus is taken off, so a negative one there is above the size (#46009). Rounded to
+/// the six decimals a drawing prints at most, so a third reads 0.333333.
+fn limits_from_size(fields: &ToleranceFields, suffix: &str) -> Option<[String; 2]> {
+    let signed = |value: f64| match (value * 1e6).round() / 1e6 {
+        v if v > 0.0 => format!("+{v}"),
+        v if v < 0.0 => format!("\u{2212}{}", -v),
+        _ => "0".to_string(),
+    };
+    Some([signed(tolerance_number(&fields.first, suffix)?), signed(-tolerance_number(&fields.second, suffix)?)])
 }
 
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
@@ -1174,6 +1256,10 @@ fn role_and_tolerance(ui: &mut egui::Ui, edit: &mut DimensionEdit, suffix: &str)
             1 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+                if let Some([upper, lower]) = limits_from_size(fields, suffix) {
+                    let text = tr!("ui.drawing_panel.tolerance_from_size", upper = &upper, lower = &lower);
+                    ui_kit::text(ui, &text, ui_kit::Text::Note("ui.drawing_panel.tolerance_from_size"));
+                }
             }
             2 => {
                 ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
@@ -2062,6 +2148,9 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         {
             change_sheet(app, sheet.id, "scale", json!(scale));
         }
+        if !typed.is_empty() && typed_scale(typed).is_none() {
+            ui_kit::refuse_typed(&context, "");
+        }
         context.data_mut(|data| data.remove::<String>(id));
     } else if response.changed() {
         context.data_mut(|data| data.insert_temp(id, text));
@@ -2144,6 +2233,9 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
             && value != sheet.dpi
         {
             change_sheet(app, sheet.id, "dpi", json!(value));
+        }
+        if picture_dpi(&dpi).is_none() {
+            ui_kit::refuse_typed(&context, "");
         }
         context.data_mut(|data| data.remove::<String>(dpi_id));
     } else if response.changed() {

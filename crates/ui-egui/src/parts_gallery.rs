@@ -64,6 +64,8 @@ pub struct Gallery {
     /// The pictures the drawing thread sends as it finishes them.
     #[cfg(not(target_arch = "wasm32"))]
     drawing: Option<std::sync::mpsc::Receiver<(String, Option<ui_kit::PreviewImage>)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    starter: crate::worker::Starter,
     /// The resource a card's picture was handed to the dialog under, while that dialog is open:
     /// freed again once it closes (`show`), so a closed dialog holds no picture of its own.
     handed: Option<String>,
@@ -121,11 +123,9 @@ impl Gallery {
             return;
         }
         let queued = std::mem::take(&mut self.queued);
-        for (key, _) in &queued {
-            self.pictures.insert(key.clone(), None);
-        }
+        let keys: Vec<String> = queued.iter().map(|(key, _)| key.clone()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("part pictures".into()).spawn(move || {
+        let started = self.starter.start("part pictures", queued, move |queued| {
             for (key, recipe) in queued {
                 let image = std::panic::catch_unwind(|| picture(&recipe)).ok().flatten();
                 if tx.send((key, image)).is_err() {
@@ -133,8 +133,13 @@ impl Gallery {
                 }
             }
         });
-        if spawned.is_ok() {
-            self.drawing = Some(rx);
+        match started {
+            Ok(()) => {
+                self.pictures.extend(keys.into_iter().map(|key| (key, None)));
+                self.drawing = Some(rx);
+            }
+            // Asked for again once the starter has waited.
+            Err(queued) => self.queued = queued,
         }
     }
 
@@ -490,6 +495,22 @@ mod tests {
         ]}))
     }
 
+    /// Pictures whose thread did not start stay queued and are drawn at a later try (#44490).
+    #[test]
+    fn pictures_whose_thread_did_not_start_are_asked_for_again() {
+        let mut gallery = Gallery { queued: vec![("nut".into(), json!({})), ("bolt".into(), json!({}))], ..Gallery::default() };
+        crate::worker::refused(|| gallery.start_drawing());
+        assert!(!gallery.drawing() && gallery.pictures.is_empty());
+        gallery.start_drawing();
+        assert!(!gallery.drawing(), "it waits before it tries again");
+        assert_eq!(gallery.queued.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["nut", "bolt"]);
+        gallery.starter.waited();
+        gallery.start_drawing();
+        assert!(gallery.drawing() && gallery.queued.is_empty());
+        let answered: Vec<String> = gallery.drawing.take().unwrap().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(answered, ["nut", "bolt"]);
+    }
+
     /// A material the search names opens the dialog on it and does not hide the card (#24215).
     #[test]
     fn the_search_names_the_material() {
@@ -624,6 +645,65 @@ mod tests {
         assert_eq!(match_family(pin, "unhardened pin"), Some(None));
         let pin_recipe = dialogs_parts::picture_recipe(pin).expect("parallel_pin_unhardened picture recipe");
         assert!(s.scratch().execute("parts.insert", &pin_recipe).is_ok());
+    }
+
+    /// The Torx screws appear in the gallery with their name, standard and sizes, are found by
+    /// "torx", their standard and their driver's other name, and have a picture.
+    #[test]
+    fn hexalobular_screws_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, searches) in [
+            (
+                "socket_head_cap_screw_hexalobular",
+                "Socket head cap screw, hexalobular (Torx)",
+                "ISO 14579",
+                "M2 – M20",
+                &["M6 iso14579", "torx M6", "M6 hexalobular cap"][..],
+            ),
+            ("pan_head_screw_hexalobular", "Pan head screw, hexalobular (Torx)", "ISO 14583", "M2 – M10", &["M6 iso14583", "M6 torx pan head"][..]),
+            (
+                "countersunk_screw_hexalobular",
+                "Countersunk screw, hexalobular (Torx)",
+                "ISO 14581",
+                "M2 – M10",
+                &["M6 iso14581", "M6 torx countersunk"][..],
+            ),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && in_system(f, 1) && !in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            for search in searches {
+                assert_eq!(match_family(f, search), Some(Some("M6".into())), "{id}: {search}");
+            }
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
+    }
+
+    /// The inch socket screws, set screws, small nuts and lock washers appear in the gallery with
+    /// their name, standard and sizes, are found by size and by standard, and have a picture.
+    #[test]
+    fn inch_socket_screws_and_their_nuts_and_washers_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, search) in [
+            ("socket_head_cap_screw_inch", "Socket head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF socket"),
+            ("button_head_cap_screw_inch", "Button head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 5/8-18 UNF", "#10-32 UNF button"),
+            ("countersunk_socket_screw_inch", "Countersunk socket screw, 82° (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF 82"),
+            ("set_screw_cup_inch", "Hex socket set screw, cup point (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF cup"),
+            ("machine_screw_nut_inch", "Machine screw nut, hex (inch)", "ASME B18.2.2", "#0-80 UNF – #10-32 UNF", "#10-32 UNF B18.2.2"),
+            ("lock_washer_inch", "Spring lock washer, regular (inch)", "ASME B18.21.1", "#2 – 1", "#10 lock washer"),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && !in_system(f, 1) && in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            let size = if id == "lock_washer_inch" { "#10" } else { "#10-32 UNF" };
+            assert_eq!(match_family(f, search), Some(Some(size.into())), "{id}: {search}");
+            assert!(f.materials.is_empty(), "{id}: the metric classes are not an inch part's");
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
     }
 
     /// The large and extra large washers and the coupling nut appear in the gallery with their name,
