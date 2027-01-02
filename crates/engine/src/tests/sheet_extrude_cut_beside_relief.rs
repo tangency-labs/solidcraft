@@ -3,6 +3,7 @@
 //! rule of `sheet_cut_into_relief.rs` as well. All volumes are worked out by hand.
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::PI;
 
@@ -270,7 +271,7 @@ fn relief_by_hand(width: f64, depth: f64) -> (f64, f64) {
         (48.0 - 32.0 * (1.0 - PI / 4.0), 8.0 - 2.0 * 3.0_f64.sqrt() - 4.0 * PI / 3.0)
     } else {
         assert_eq!((width, depth), (12.0, 1.0), "worked out by hand for these two only");
-        let (segment, cap) = (36.0 * (1.0_f64 / 6.0).acos() - 35.0_f64.sqrt(), 36.0 * (5.0_f64 / 6.0).acos() - 5.0 * 11.0_f64.sqrt());
+        let (segment, cap) = (36.0 * (1.0_f64 / 6.0).det_acos() - 35.0_f64.sqrt(), 36.0 * (5.0_f64 / 6.0).det_acos() - 5.0 * 11.0_f64.sqrt());
         (segment, (48.0 - segment + cap) / 2.0)
     }
 }
@@ -311,17 +312,42 @@ fn low_plate(width: f64, depth: f64, lean: Option<f64>) -> (Session, f64) {
 }
 
 /// The box from (-5, -5, -5) to (`x`, `y`, 20), cut from the part: with a box, which is read off the
-/// cut body, or with an Extrude of its rectangle, which is read from the sketch.
-fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) {
-    if by_box {
-        run(s, "solid.box", json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}));
-        return;
+/// cut body, or with an Extrude of its rectangle, which is read from the sketch. What the cut said
+/// where it was refused.
+fn corner_cut(s: &mut Session, x: f64, y: f64, by_box: bool) -> Result<(), String> {
+    let cut = if by_box {
+        s.execute("solid.box", &json!({"corner": [-5, -5, -5], "length": x + 5.0, "width": y + 5.0, "height": 25, "operation": "cut"}))
+    } else {
+        let name = format!("Cut to {y}");
+        run(s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": name}));
+        run(s, "sketch.line", json!({"points": [[-5, -5], [x, -5], [x, y], [-5, y]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        s.execute("solid.extrude", &json!({"sketch": name, "distance": 25, "operation": "cut"}))
+    };
+    cut.map(|_| ()).map_err(|e| format!("refused: {e}"))
+}
+
+/// What is wrong with the part's volume, if it is not `want`.
+fn off(s: &mut Session, want: f64, what: &str) -> Option<String> {
+    let got = volume(s);
+    ((got - want).abs() >= 1e-3).then(|| format!("{what}: {got}, not {want}"))
+}
+
+/// The cuts `steps` in turn, each a box to (x, y) and what the part weighs after it: every one that
+/// is refused or leaves another weight, up to the first that is refused.
+fn cuts_off(s: &mut Session, by_box: bool, steps: &[(f64, f64, f64)], what: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for &(x, y, want) in steps {
+        let what = format!("{what}, cut to ({x}, {y})");
+        match corner_cut(s, x, y, by_box) {
+            Ok(()) => wrong.extend(off(s, want, &what)),
+            Err(e) => {
+                wrong.push(format!("{what}: {e}"));
+                break;
+            }
+        }
     }
-    let name = format!("Cut to {y}");
-    run(s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": name}));
-    run(s, "sketch.line", json!({"points": [[-5, -5], [x, -5], [x, y], [-5, y]], "closed": true}));
-    run(s, "sketch.finish", json!({}));
-    run(s, "solid.extrude", json!({"sketch": name, "distance": 25, "operation": "cut"}));
+    wrong
 }
 
 /// What the box to (`x`, `y`) takes of the plate with reliefs 8 wide and 2 deep, `y` at least 6:
@@ -335,18 +361,21 @@ fn corner_took(x: f64, y: f64) -> f64 {
 /// of a box that ends at x = 6 or 10 (the side is no nearer than x = 11). The cut takes what the box
 /// holds of the plate and nothing else: the slivers beside the relief's half round stay, as beside a
 /// flange whose end is square (drawn as a profile too, leaning by nothing). They went with the cut,
-/// two of them at x = 6 and the one beside the bend at x = 10.
+/// two of them at x = 6 and the one beside the bend at x = 10. Nor does anything of the relief come
+/// back under the leaning bend (#43134): in the flat the bend's end runs from (14, 4) out to
+/// x = 14 - 4 lean/15 where the flange starts, over the relief.
 #[test]
 fn a_cut_beside_a_wide_relief_keeps_its_slivers_where_the_flange_leans_out() {
+    let mut wrong = Vec::new();
     for lean in [0.0, 1.0, 3.0] {
         for (x, by_box) in [(6.0, true), (6.0, false), (10.0, true), (10.0, false)] {
-            let what = format!("leaning {lean}, cut to x = {x}, by a box: {by_box}");
+            let what = format!("leaning {lean}, by a box: {by_box}");
             let (mut s, folded) = low_plate(8.0, 2.0, Some(lean));
-            near(&mut s, folded, &format!("{what}, before the cut"));
-            corner_cut(&mut s, x, 9.0, by_box);
-            near(&mut s, folded - corner_took(x, 9.0), &what);
+            wrong.extend(off(&mut s, folded, &format!("{what}, before the cut")));
+            wrong.extend(cuts_off(&mut s, by_box, &[(x, 9.0, folded - corner_took(x, 9.0))], &what));
         }
     }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// #46825: a first box that ends on the bend's line, y = 4, then one that goes on to y = 9. The
@@ -359,29 +388,28 @@ fn a_second_cut_beside_a_wide_relief_keeps_the_slivers_the_first_left() {
     // What the first box takes up to the relief's middle: 10 x 4, less the relief's half below
     // y = 4, which is the band's 4 x 4 there less one sliver.
     let first_middle = 2.0 * (10.0 * 4.0 - (16.0 - relief_by_hand(8.0, 2.0).1));
-    for lean in [None, Some(3.0)] {
+    let mut wrong = Vec::new();
+    for lean in [None, Some(1.0), Some(3.0)] {
         for (x, first, by_box) in [(6.0, 48.0, true), (6.0, 48.0, false), (10.0, first_middle, true), (10.0, first_middle, false)] {
-            let what = format!("leaning {lean:?}, cut to x = {x}, by a box: {by_box}");
+            let what = format!("leaning {lean:?}, by a box: {by_box}");
             let (mut s, folded) = low_plate(8.0, 2.0, lean);
-            corner_cut(&mut s, x, 4.0, by_box);
-            near(&mut s, folded - first, &format!("{what}, the first cut"));
-            corner_cut(&mut s, x, 9.0, by_box);
-            near(&mut s, folded - corner_took(x, 9.0), &format!("{what}, both cuts"));
-            if lean.is_none() {
+            let both = folded - corner_took(x, 9.0);
+            let said = cuts_off(&mut s, by_box, &[(x, 4.0, folded - first), (x, 9.0, both)], &what);
+            if said.is_empty() && lean.is_none() {
                 run(&mut s, "sheet.unfold", json!({}));
-                let flat = folded - 32.0 * FLANGE_MM + 32.0 * FLAT_FLANGE_MM;
-                near(&mut s, flat - corner_took(x, 9.0), &format!("{what}, both cuts, unfolded"));
+                let flat = both - 32.0 * FLANGE_MM + 32.0 * FLAT_FLANGE_MM;
+                wrong.extend(off(&mut s, flat, &format!("{what}, cut to x = {x} twice, unfolded")));
             }
+            wrong.extend(said);
         }
     }
     // First cuts that stop short of the bend's line or go past it were right, and stay so.
     for y in [3.0, 5.0] {
         let (mut s, folded) = low_plate(8.0, 2.0, None);
-        corner_cut(&mut s, 6.0, y, true);
-        near(&mut s, folded - 2.0 * 6.0 * y, &format!("the first cut to y = {y}"));
-        corner_cut(&mut s, 6.0, 9.0, true);
-        near(&mut s, folded - corner_took(6.0, 9.0), &format!("the first cut to y = {y}, then the second"));
+        let steps = [(6.0, y, folded - 2.0 * 6.0 * y), (6.0, 9.0, folded - corner_took(6.0, 9.0))];
+        wrong.extend(cuts_off(&mut s, true, &steps, "a straight flange"));
     }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// #46825: reliefs 12 wide and 1 deep, from x = 2 to 14. Their round is a segment of a circle whose
@@ -395,14 +423,13 @@ fn a_second_cut_beside_a_relief_wider_than_deep_keeps_what_the_round_leaves() {
     // The box to the middle takes 8 wide up to `y`, less the ear-side half of the relief: below
     // y = 4 that is the band's 6 x 4 less one sliver.
     let middle = |y: f64| 2.0 * (8.0 * y - if y > 4.5 { relief / 2.0 } else { 24.0 - sliver });
+    let mut wrong = Vec::new();
     for (x, first, both) in [(2.0, 2.0 * 2.0 * 4.0, 2.0 * 2.0 * 9.0), (8.0, middle(4.0), middle(9.0))] {
         let (mut s, folded) = low_plate(12.0, 1.0, None);
-        near(&mut s, folded, "before the cuts");
-        corner_cut(&mut s, x, 4.0, true);
-        near(&mut s, folded - first, &format!("cut to x = {x}, the first cut"));
-        corner_cut(&mut s, x, 9.0, true);
-        near(&mut s, folded - both, &format!("cut to x = {x}, both cuts"));
+        wrong.extend(off(&mut s, folded, "before the cuts"));
+        wrong.extend(cuts_off(&mut s, true, &[(x, 4.0, folded - first), (x, 9.0, folded - both)], "12 wide and 1 deep"));
     }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// `two-cuts-beside-a-wide-bend-relief-0.80.0.sc` is the plate with reliefs 8 wide and 2 deep and a
