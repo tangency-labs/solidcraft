@@ -6165,7 +6165,7 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
                 };
                 Some(turned.map_or(far, |turned| inside(&turned)))
             } else {
-                Some(Err(if hollow_foot(&joints, parts) { INSIDE_NOT_BUILT } else { WeldBuildRefusal::Picks(NO_INSIDE) }))
+                Some(Err(if hollow_foot(&joints, parts) { INSIDE_NOT_BUILT } else { WeldBuildRefusal::Picks(none_behind(&joints, parts)) }))
             };
             let done = match (built, far) {
                 (Some(built), None) => built,
@@ -6426,6 +6426,12 @@ fn bends_for_face(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSetti
 
 /// Why a fillet all around has no other side: its standing part has no inside.
 const NO_INSIDE: &str = "this part has no inside to weld (a solid bar or a single wall): pick the arrow side";
+
+/// Why a fillet all around along `joints` has no other side: its part has no inside, or it lies in there, and it is the outside that has
+/// no corner (a tube flush with its plate, W242).
+fn none_behind(joints: &[FilletPick], parts: &[(&str, &Body)]) -> &'static str {
+    if enclosed(joints, parts) { NO_FAR_CORNER } else { NO_INSIDE }
+}
 
 /// Why tacks have none in a hollow section closed at its ends ([`tacks::behind_around`]).
 const NO_WAY_IN: &str = "this hollow section is closed, so its inside cannot be reached to tack it: pick the arrow side";
@@ -7199,7 +7205,7 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
                 // (an inside not built yet is still a side: it stays offered, and the bead tells it, W476)
                 let joints = around.unwrap_or(picks);
                 let sides = has_inside(&joints, parts) || walls::make_a_box(s, parts) || hollow_foot(&joints, parts);
-                return (!sides).then_some(NO_INSIDE);
+                return (!sides).then(|| none_behind(&joints, parts));
             }
             // (the kernel's own other side: the second corner at a T of sheets' edge)
             let part = named(&[&line]).first().map(|&i| parts[i].1);
