@@ -4493,6 +4493,81 @@ fn convert_to_nurbs_takes_no_other_face_for_a_saved_one_that_is_gone() {
     assert_eq!(app.session.doc.feature(id).unwrap().kind, saved);
 }
 
+/// A click near the cap of a cylinder lies on a display triangle of the wall, inside the exact wall by
+/// more than the cap is away: sent as it is it would convert the cap. The window sends a point of the
+/// wall instead, the wall is converted, and Edit Feature then keeps the point saved.
+#[test]
+fn convert_to_nurbs_takes_the_wall_clicked_near_a_cap() {
+    use solidcraft_engine::doc::appearance::one_face_at;
+    let mut app = app_with(json!([{"command": "solid.cylinder", "params": {"base": [0, 0, 0], "diameter": 20, "height": 20, "body_name": "Rod"}}]));
+    let st = app.session.world_state().unwrap();
+    let rod = st.body("Rod").unwrap();
+    let wall = one_face_at(rod, Vec3::new(6.0, 8.0, 10.0)).unwrap();
+    let cap = one_face_at(rod, Vec3::new(0.0, 0.0, 20.0)).unwrap();
+    // Just under the middle of a wall triangle's top edge, where the triangle is furthest inside the wall.
+    let mesh = rod.mesh();
+    let clicked = mesh
+        .triangles
+        .iter()
+        .zip(&mesh.tri_face)
+        .filter(|(_, face)| **face as usize == wall)
+        .find_map(|(t, _)| {
+            let [a, b, c] = mesh.tri(t)?;
+            let (a, b) = [(a, b), (b, c), (c, a)].into_iter().find(|(a, b)| (a.z - 20.0).abs() < 1e-6 && (b.z - 20.0).abs() < 1e-6)?;
+            let (x, y) = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+            let inside = 10.0 - (x * x + y * y).sqrt();
+            Some(Vec3::new(x, y, 20.0 - inside / 4.0))
+        })
+        .unwrap();
+    assert_eq!(one_face_at(rod, clicked), Ok(cap), "the click alone picks the cap: {clicked:?}");
+
+    let d = start(&mut app, vec![Sel::Face { body: "Rod".into(), index: wall, point: clicked }], "surface.convert_to_nurbs");
+    let (command, sent) = apply_commands(&app, &d).unwrap().remove(0);
+    let at: Vec<f64> = sent["faces"][0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    let at = Vec3::new(at[0], at[1], at[2]);
+    assert_eq!(one_face_at(rod, at), Ok(wall), "{at:?}");
+    assert!(at.dist(clicked) < 0.5, "{at:?} is near the click {clicked:?}");
+    let made = app.session.execute(&command, &sent).unwrap();
+    assert_eq!((&made["faces"][0]["face"], &made["faces"][0]["was"]), (&json!(wall), &json!("cylinder")), "{made}");
+
+    let id = made["feature"].as_u64().unwrap();
+    let saved = app.session.doc.feature(id).unwrap().kind.clone();
+    app.edit_feature(id);
+    let d = app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, saved, "an unchanged OK");
+}
+
+/// A face saved without a name, just below the rim of a hole: the display mesh of the top reaches over
+/// the round wall there and is nearer. Edit Feature shows the wall, as the command reads the point, and
+/// an unchanged OK keeps the point.
+#[test]
+fn convert_to_nurbs_reopens_an_unnamed_wall_beside_a_rim() {
+    use solidcraft_engine::doc::appearance::one_face_at;
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "body_name": "Block"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Hole"}},
+        {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 10}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}},
+    ]));
+    let at = Vec3::new(6.0, 8.0, 19.9991);
+    let wall = one_face_at(app.session.world_state().unwrap().body("Block").unwrap(), at).unwrap();
+    let on_the_mesh = crate::dialogs::face_sel(&app.session, at).unwrap();
+    assert!(!matches!(on_the_mesh, Sel::Face { index, .. } if index == wall), "the top's triangles are nearer: {on_the_mesh:?}");
+    let made = app.session.execute("surface.convert_to_nurbs", &json!({"body": "Block", "faces": [[at.x, at.y, at.z]]})).unwrap();
+    assert_eq!((&made["faces"][0]["face"], &made["faces"][0]["was"]), (&json!(wall), &json!("cylinder")), "{made}");
+    let id = made["feature"].as_u64().unwrap();
+    app.session.doc_mut().feature_mut(id).unwrap().face_names.clear();
+    let saved = app.session.doc.feature(id).unwrap().kind.clone();
+
+    app.edit_feature(id);
+    let d = app.dialog.take().unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Face { index, .. }] if *index == wall), "{:?}", d.inputs[0].items);
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, saved, "an unchanged OK");
+}
+
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
 #[test]
 fn fair_surface_tolerance_is_a_length_in_the_design_unit() {

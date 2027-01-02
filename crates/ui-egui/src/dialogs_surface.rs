@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FacePick, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
     SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
@@ -1595,6 +1595,53 @@ fn saved_single_face(s: &solidcraft_engine::Session, body: &str, name: Option<&S
     }
 }
 
+thread_local! {
+    /// The model [`sole_face_points`] last read (held weakly: a closed design's is freed) and where
+    /// each pick on it goes, by body, face and point: a window asks for its command at every frame,
+    /// and a pick is decided on the exact faces once.
+    static SOLE_POINTS: std::cell::RefCell<(std::sync::Weak<solidcraft_engine::doc::ModelState>, std::collections::HashMap<(String, usize, [u64; 3]), Vec3>)> =
+        std::cell::RefCell::default();
+}
+
+/// The picks for a command that finds each face alone by its point: a click lies on a display
+/// triangle, a little inside a round wall, so near the wall's edge the face beside it can be the
+/// nearer one. Such a point moves onto the face picked (`FaceHit::sole_pick`); one that picks its
+/// face alone stays as it is, and so does one the face has no such point for.
+fn sole_face_points(s: &solidcraft_engine::Session, picks: &[Sel]) -> Vec<Sel> {
+    let st = crate::open_meshing::session_world(s);
+    SOLE_POINTS.with_borrow_mut(|(model, known)| {
+        if !std::ptr::eq(model.as_ptr(), std::sync::Arc::as_ptr(&st)) {
+            *model = std::sync::Arc::downgrade(&st);
+            known.clear();
+        }
+        let sole = |name: &str, face: usize, p: Vec3| {
+            let body = st.bodies.iter().position(|b| b.name == name)?;
+            solidcraft_engine::doc::naming::FaceHit { body, face, point: p, verified: false, on_point: false }.sole_pick(&st, p)
+        };
+        let mut placed = picks.to_vec();
+        for pick in &mut placed {
+            if let Sel::Face { body, index, point } = pick {
+                let p = *point;
+                let key = (body.clone(), *index, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+                *point = *known.entry(key).or_insert_with(|| sole(body, *index, p).unwrap_or(p));
+            }
+        }
+        placed
+    })
+}
+
+/// A face saved without a name as the command reads its point: [`saved_single_face`] finds it on the
+/// display mesh, which near an edge can give the face beside it.
+fn read_exactly(s: &solidcraft_engine::Session, mut saved: Sel) -> Sel {
+    if let Sel::Face { body, index, point } = &mut saved
+        && let Some(b) = crate::open_meshing::session_world(s).body(body)
+        && let Ok(face) = solidcraft_engine::doc::appearance::one_face_at(b, *point)
+    {
+        *index = face;
+    }
+    saved
+}
+
 /// The body of picked edges (all of one body) and a point on each edge.
 fn body_and_edges(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     let body_of = |x: &Sel| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None };
@@ -2253,7 +2300,7 @@ pub(crate) fn commands_in(
         }
         Surf::Convert {} => {
             need(0, "the faces to convert")?;
-            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            let (body, faces) = body_and_faces(&sole_face_points(&app.session, items(inputs, 0)))?;
             ("surface.convert_to_nurbs", json!({"body": body, "faces": faces}))
         }
         Surf::Morph { scale, tolerance, .. } => {
@@ -3115,8 +3162,12 @@ pub fn for_feature(
         }
         FeatureKind::SurfaceConvertToNurbs { body, faces } => {
             // Every saved face must come back: a partial set would redefine the feature.
-            let faces =
-                faces.iter().enumerate().map(|(i, p)| saved_single_face(s, body.as_ref(), face_names.get(i), p.0)).collect::<Option<Vec<_>>>()?;
+            let saved = |(i, p): (usize, &FacePick)| {
+                let name = face_names.get(i);
+                let face = saved_single_face(s, body.as_ref(), name, p.0)?;
+                Some(if name.is_none_or(|n| n.is_empty()) { read_exactly(s, face) } else { face })
+            };
+            let faces = faces.iter().enumerate().map(saved).collect::<Option<Vec<_>>>()?;
             (Surf::simple_restore(kind)?, vec![faces])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {
