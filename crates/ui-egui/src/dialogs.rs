@@ -881,6 +881,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// Insert Part from the standard parts library (`dialogs_parts`).
             Part(crate::dialogs_parts::Pt),
             PartSize(crate::dialogs_part_size::Resize),
+            /// Check Body (`dialogs_check_body`).
+            CheckBody(crate::dialogs_check_body::CheckBody),
             /// Insert Pulley: a timing-belt pulley (`dialogs_pulley`).
             Pulley(crate::dialogs_pulley::Pulley),
             /// T-spline Surface: a flat grid of control points on a plane (`dialogs_tspline`).
@@ -1117,8 +1119,9 @@ pub struct Dialog {
     pub error: Option<String>,
     /// Editing an existing feature (its id, and the timeline marker to restore afterwards).
     pub editing: Option<(u64, Option<usize>)>,
-    /// Hidden face-profile sources shown only for this editor's lifetime. Visibility itself is
-    /// unchanged, so OK, Cancel, failed apply and replacing the dialog cannot leak an override.
+    /// Hidden bodies shown only for this editor's lifetime: a face profile's sources, and the body
+    /// of the row picked in Check Body. Visibility itself is unchanged, so OK, Cancel, failed apply
+    /// and replacing the dialog cannot leak an override.
     pub(crate) edit_source_bodies: Vec<String>,
     /// Values at the start of a face manipulator gesture, discarded when the drag ends.
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
@@ -2401,6 +2404,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_motion::start(app, id))
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
+                    .or_else(|| crate::dialogs_check_body::start(app, id))
                     .or_else(|| crate::dialogs_gear::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_tspline::start(app, id))
@@ -6370,6 +6374,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Motion(k) => k.title(),
         Kind::Part(_) => "INSERT PART",
         Kind::PartSize(_) => "Change Part Size",
+        Kind::CheckBody(_) => "cmd.inspect.check_body",
         Kind::Pulley(_) => "ui.pulley.title",
         Kind::Tspline(_) => "ui.tspline.title",
         Kind::TsplineEdit(_) => "ui.tspline.edit_title",
@@ -9826,7 +9831,7 @@ pub(crate) fn card_width(d: &Dialog) -> f32 {
 /// says what it does.
 pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     match kind {
-        Kind::Measure { .. } => ("", "ui.close"),
+        Kind::Measure { .. } | Kind::CheckBody(_) => ("", "ui.close"),
         Kind::ConfirmDelete { .. } => ("Delete", "Cancel"),
         Kind::SaveMesh(k) => (crate::dialogs_save_mesh::button(k), "Cancel"),
         Kind::UrdfExport(_) => ("Export URDF…", "Cancel"),
@@ -10125,7 +10130,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let heading = if d.editing.is_some() { tr!("dialog.edit_title", title = translated_title) } else { translated_title.to_string() };
     let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     // OK is offered once the inputs make a feature.
-    let has_ok = !matches!(d.kind, Kind::Measure { .. }) && (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some());
+    let has_ok = !matches!(d.kind, Kind::Measure { .. } | Kind::CheckBody(_)) && (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some());
     let valid = match &d.kind {
         Kind::Sketch => d.attachment.is_some() && apply_commands(app, &d).is_ok(),
         _ if missing_primary_pick(&d).is_some() => false,
@@ -11356,7 +11361,7 @@ fn make_new_body(d: &mut Dialog) {
 
 fn enter_applies(d: &Dialog) -> bool {
     (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some())
-        && !matches!(d.kind, Kind::Measure { .. } | Kind::ConfirmDelete { .. })
+        && !matches!(d.kind, Kind::Measure { .. } | Kind::CheckBody(_) | Kind::ConfirmDelete { .. })
         && !matches!(&d.kind, Kind::Motion(k) if k.wide())
         && !matches!(&d.kind, Kind::Material { editor, .. } if editor.editing())
 }
@@ -15896,7 +15901,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "a plane")?;
             return Ok(vec![("sketch.create".into(), sketch_params(app, sels(d, 0).first().ok_or("select a plane")?)?)]);
         }
-        Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
+        Kind::Sketch | Kind::Measure { .. } | Kind::CheckBody(_) => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => {
