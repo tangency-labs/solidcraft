@@ -7146,7 +7146,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
-        kept_measurements::tick(self);
+        kept_measurements::tick(self, ctx);
         drawing_check_job::tick(self, ctx);
         step_pmi_preview::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);

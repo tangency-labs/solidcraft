@@ -27,6 +27,12 @@ pub struct KeptMeasurement {
     /// The one or two things measured, in the order they were picked.
     #[serde(default)]
     pub items: Vec<MeasuredItem>,
+    /// Show the current reading in the model view even after closing Measure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_callout: bool,
+    /// Top left as fractions of the available travel in the view. None until dragged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callout_position: Option<[f32; 2]>,
 }
 
 /// A face, an edge or a body a kept measurement measures.

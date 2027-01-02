@@ -54,6 +54,13 @@ pub(crate) fn covered_rects(app: &SolveApp) -> Vec<Rect> {
     occluding_rects(app, false, false, true)
 }
 
+/// The part of this view clear of the ribbon and persistent panels. Use the
+/// fitting obstacles so opening a menu or floating dialog won't move labels.
+pub(crate) fn free_workspace_rect(app: &SolveApp, view: Rect) -> Rect {
+    let content = workspace_content(app, content_rect(app, view));
+    crate::viewport_layout::free_rect(content, &occluding_rects(app, true, false, false))
+}
+
 /// Actual persistent workspace footprints for the shared host. Transient menus
 /// remain input shields, without becoming targets for framing or control placement.
 pub(crate) fn host_usable(app: &SolveApp) -> solidcraft_engine::panels::PanelResult<crate::panel_runtime::HostUsableRegion> {

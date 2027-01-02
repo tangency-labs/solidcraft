@@ -96,6 +96,27 @@ pub struct MeasurementEditParams {
     pub items: Option<Vec<MeasurementPick>>,
 }
 
+/// Show, hide or place a kept measurement without resolving its references.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementCalloutParams {
+    pub measurement: u64,
+    pub visible: bool,
+    /// Left to right, top to bottom (0 to 1). Omit to keep the current placement.
+    #[serde(default)]
+    pub position: Option<[f32; 2]>,
+}
+
+/// The presentation of one kept measurement after the change.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementCallout {
+    #[schemars(with = "u64")]
+    pub measurement: ObjectId,
+    pub visible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<[f32; 2]>,
+}
+
 /// Delete a kept measurement.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -154,6 +175,10 @@ pub struct MeasurementRow {
     /// What it measures, as `measurement.add` takes it.
     pub value: String,
     pub state: MeasurementState,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_callout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callout_position: Option<[f32; 2]>,
     /// A distance, diameter, radius or length.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mm: Option<f64>,
