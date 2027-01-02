@@ -1,0 +1,1 @@
+boolean: the repair of an edge with a tiny hook or bend is proved over every knot span, so some edges are repaired that kept their error, and a curve too far from the old one is no longer taken (#46144)
