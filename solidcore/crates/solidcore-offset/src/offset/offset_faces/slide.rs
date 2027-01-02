@@ -326,21 +326,18 @@ fn is_inward_hole_face(k: &Kernel, b: &mut Brep, f: FaceId, tol: f64) -> Result<
     }
 }
 
-/// Whether a hole touches the flat face `picked` or any of its followed fillet faces `taken`:
-/// either an inner loop pierces one of those faces, or an inward-facing cylindrical or conical
-/// bore face meets one of them across a non-tangent edge (tangency-labs/solidcraft#45345 review).
+/// Whether a hole touches any of the followed fillet faces `taken`: either an inner loop pierces
+/// one of those faces, or an inward-facing cylindrical or conical bore face meets one of them
+/// across a non-tangent edge. Holes solely in the turned face itself (away from the fillets) are
+/// allowed; the post-move topology check still refuses any move that fills or closes a hole
+/// (tangency-labs/solidcraft#45345 review).
 ///
 /// # Errors
 ///
 /// A cancellation; those of the topology and surface queries.
-pub fn hole_touches_faces(
-    k: &Kernel,
-    b: &mut Brep,
-    picked: FaceId,
-    taken: &[FaceId],
-) -> Result<bool> {
+pub fn hole_touches_faces(k: &Kernel, b: &mut Brep, taken: &[FaceId]) -> Result<bool> {
     let tol = b.tolerance();
-    for f in core::iter::once(picked).chain(taken.iter().copied()) {
+    for &f in taken {
         k.check_cancelled(OP)?;
         if let Some(fu) = outer_faceuse(b, f)? {
             if b.faceuse(fu)?.loopuses.len() > 1 {
@@ -351,7 +348,7 @@ pub fn hole_touches_faces(
             let Some(g) = face_across(b, e, f)? else {
                 continue;
             };
-            if g == picked || taken.contains(&g) {
+            if taken.contains(&g) {
                 continue;
             }
             if edge::is_manifold(b, e)? && edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?

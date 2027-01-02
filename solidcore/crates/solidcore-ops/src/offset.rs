@@ -1836,13 +1836,12 @@ fn moved_with_fillets(
                         }));
                     }
                 }
-                // Refuse if a hole touches the turned face or any of its followed fillets, or if
-                // the turned face sweeps through another face of the body.
-                if hole_touches_faces(k, b, picked, &taken)? {
+                // Refuse if a hole touches any of the followed fillets, or if the turned face
+                // sweeps through another face of the body.
+                if hole_touches_faces(k, b, &taken)? {
                     return Ok(Err(Error::BlendsNotFollowed {
                         exact: false,
-                        why: "a hole touching the turned face or its fillet cannot follow the turn"
-                            .into(),
+                        why: "a hole touching a followed fillet cannot follow the turn".into(),
                     }));
                 }
                 if drafted_through(k, b, &[picked], &[surface.copy(k)?])?.is_some() {

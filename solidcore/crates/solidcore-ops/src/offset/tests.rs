@@ -36970,4 +36970,149 @@ fn a_flat_face_turned_takes_the_fillet_in_its_corner_along() {
             "body changed on slot-cut-free refusal"
         );
     }
+
+    // 9. Holes in the turned face away from its followed fillets (#45345 review):
+    // Part 1: wall x -10..0, y 0..20, z 10..30 on plate x -40..40, y 0..20, z 0..10 with R2 foot
+    // fillet at (0, 10, 10) and r=3 through-hole along x at y=10, z=22. Turning the wall at x=0
+    // about Y matches turning-first-then-filleting-and-drilling for all 3 table rows.
+    for (deg, pivot, want_delta) in [
+        (1.0_f64, [2.0, 0.0, 12.0], 51.518_f64),
+        (5.0, [0.0, 0.0, 10.0], 324.084),
+        (-5.0, [0.0, 0.0, 10.0], -323.473),
+    ] {
+        let make_part1 = || {
+            let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+            let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+            crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let make_hole = || {
+            let cyl = make_cylinder([0.0, 10.0, 2.0], 3.0, 40.0).unwrap();
+            cyl.transform(
+                &crate::affine::rotation(
+                    [0.0, 10.0, 22.0],
+                    [0.0, 1.0, 0.0],
+                    std::f64::consts::FRAC_PI_2,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            cyl
+        };
+        let b = make_part1();
+        let e = edge_at(&b, [0.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        let b = crate::boolean::boolean(b, make_hole(), crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 4.0, 20.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [0.0; 3],
+                pivot,
+                [0.0, 1.0, 0.0],
+                deg.to_radians()
+            )
+            .unwrap(),
+            "part 1 ({deg}° about {pivot:?}) must build"
+        );
+        let ref_b = make_part1();
+        let ro = order(&ref_b);
+        let rf = through(&ref_b, &ro, [0.0, 4.0, 20.0]);
+        assert!(transform_face(
+            &ref_b,
+            &ro,
+            rf,
+            [0.0; 3],
+            pivot,
+            [0.0, 1.0, 0.0],
+            deg.to_radians()
+        )
+        .unwrap());
+        let theta = deg.to_radians();
+        let re_x = pivot[0] + (-pivot[0] + (10.0 - pivot[2]) * theta.sin()) / theta.cos();
+        let re = edge_at(&ref_b, [re_x, 10.0, 10.0]);
+        blend(&ref_b, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let ref_b = crate::boolean::boolean(ref_b, make_hole(), crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let delta = volume(&b) - before;
+        let oracle_delta = volume(&ref_b) - before;
+        assert!(
+            (delta - oracle_delta).abs() < 1e-3 && (delta - want_delta).abs() < 1e-2,
+            "part 1 ({deg}° about {pivot:?}): delta={delta:.4}, oracle={oracle_delta:.4}, table={want_delta:.3}"
+        );
+    }
+
+    // Part 2: plate x -40..40, y -20..20, z 0..10, block x -40..-20, y -5..5, z 10..25 with R2
+    // foot fillet at (-20, 0, 10) and four r=3 through-holes along z at (-10, ±12) and (25, ±12).
+    // Turning the plate's top about Y through (5, 0, 10) matches both table rows.
+    for (deg, want_delta) in [(1.0_f64, 161.688_f64), (-1.0, -161.676)] {
+        let make_part2 = || {
+            let plate = make_box([-40.0, -20.0, 0.0], [80.0, 40.0, 10.0]).unwrap();
+            let block = make_box([-40.0, -5.0, 10.0], [20.0, 10.0, 15.0]).unwrap();
+            crate::boolean::boolean(plate, block, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let cut_holes = |mut body: Body| {
+            for (hx, hy) in [(-10.0, -12.0), (-10.0, 12.0), (25.0, -12.0), (25.0, 12.0)] {
+                let hole = make_cylinder([hx, hy, -5.0], 3.0, 30.0).unwrap();
+                body = crate::boolean::boolean(body, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            body
+        };
+        let b = make_part2();
+        let e = edge_at(&b, [-20.0, 0.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        let b = cut_holes(b);
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [10.0, 0.0, 10.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [0.0; 3],
+                [5.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0],
+                deg.to_radians()
+            )
+            .unwrap(),
+            "part 2 ({deg}°) must build"
+        );
+        let ref_b = make_part2();
+        let ro = order(&ref_b);
+        let rf = through(&ref_b, &ro, [10.0, 0.0, 10.0]);
+        assert!(transform_face(
+            &ref_b,
+            &ro,
+            rf,
+            [0.0; 3],
+            [5.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            deg.to_radians()
+        )
+        .unwrap());
+        let theta = deg.to_radians();
+        let re_z = 10.0 + 25.0 * theta.tan();
+        let re = edge_at(&ref_b, [-20.0, 0.0, re_z]);
+        blend(&ref_b, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let ref_b = cut_holes(ref_b);
+        let delta = volume(&b) - before;
+        let oracle_delta = volume(&ref_b) - before;
+        assert!(
+            (delta - oracle_delta).abs() < 1e-3 && (delta - want_delta).abs() < 1e-2,
+            "part 2 ({deg}°): delta={delta:.4}, oracle={oracle_delta:.4}, table={want_delta:.3}"
+        );
+    }
 }
