@@ -84,16 +84,22 @@ pub(super) fn read_with_scale(parsed: ParsedDxf, input_bytes: usize, unit_overri
     let mut file = DxfFile::for_sketch_import()?;
     if let Some(bs) = p.iter().position(|(c, v)| *c == 2 && v == "BLOCKS") {
         let mut current: Option<(String, Vec2, Vec<Ent>)> = None;
+        let mut external = false;
         for entity in section(&p, bs)? {
             match entity.kind.as_str() {
                 "BLOCK" => {
+                    // An external reference's block (flags 4 and 8) is empty here.
+                    external = entity.get(70).is_some_and(|v| (v as i64) & 12 != 0);
                     let base = Vec2::new(entity.get(10).unwrap_or(0.0) * k, entity.get(20).unwrap_or(0.0) * k);
                     let name = entity.text(2).unwrap_or("");
                     budget.charge(name.len(), 1)?;
                     current = Some((owned_source(name)?, base, Vec::new()));
                 }
                 "ENDBLK" => {
-                    if let Some((name, base, list)) = current.take() {
+                    // Left out, so that placing it counts as placing a missing block.
+                    if let Some((name, base, list)) = current.take()
+                        && !(external && list.is_empty())
+                    {
                         let entities = records(list, k, &mut file, &mut budget)?;
                         file.insert_source_block(name, base, entities)?;
                     }
@@ -162,7 +168,7 @@ fn omitted(kind: &str) -> Result<DxfShape> {
 /// Whether the entity's own X axis runs along -X. A circle's and an arc's centre and a
 /// lightweight polyline's vertices are in the entity's OCS. For a -Z normal, the DXF
 /// arbitrary axis algorithm gives -X and +Y as its in-plane axes.
-fn reversed_x(entity: &Ent) -> bool {
+pub(super) fn reversed_x(entity: &Ent) -> bool {
     matches!(
         (layered_number(entity, 210), layered_number(entity, 220), layered_number(entity, 230)),
         (Ok(None | Some(0.0)), Ok(None | Some(0.0)), Ok(Some(-1.0)))
@@ -324,12 +330,11 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text {
-                            at: pt(x, y),
-                            height: height * k,
-                            angle_deg: text_angle_deg(&entity),
-                            text: sketch_text(text, entity.kind == "TEXT")?,
-                        }
+                        // TEXT is placed in its OCS; MTEXT in world coordinates. With the OCS X
+                        // axis reversed, the text starts at -x and runs the other way round.
+                        let angle = text_angle_deg(&entity);
+                        let (x, angle) = if entity.kind == "TEXT" && reversed_x(&entity) { (-x, 180.0 - angle) } else { (x, angle) };
+                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: angle, text: sketch_text(text, entity.kind == "TEXT")? }
                     }
                     _ => omitted(&entity.kind)?,
                 },
@@ -694,16 +699,17 @@ pub(super) fn copy_text(text: &str, work: &mut usize) -> Result<String> {
     Ok(copied)
 }
 /// MTEXT's formatting codes (`{\fArial;Hi}`) are read as the text they format, not put into
-/// the sketch text literally.
+/// the sketch text literally. TEXT's character codes (`%%d`, `\U+00F6`) are read as the characters.
 fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     visit(work, text.len())?;
-    if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
-        return Ok(decoded);
+    let decoded = if mtext { super::text_value::mtext_or_raw(text) } else { super::text_value::text_or_raw(text) };
+    match decoded {
+        Some(decoded) => Ok(decoded),
+        None => sketch_text(text, !mtext),
     }
-    sketch_text(text, !mtext)
 }
 
-// Sketch TEXT preserves other formatting codes. Consume a literal percent escape in full so its
+// A TEXT that can't be decoded preserves its other codes. Consume a literal percent escape in full so its
 // tail cannot start %%c. A malformed MTEXT keeps its previous paragraph-only fallback.
 fn sketch_text(text: &str, diameter_codes: bool) -> Result<String> {
     let mut out = String::new();

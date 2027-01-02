@@ -89,6 +89,7 @@ pub mod nets;
 pub mod op_values;
 pub mod picks;
 pub mod pipe;
+pub mod place;
 pub mod planar;
 pub mod points;
 pub mod probe;
@@ -134,18 +135,22 @@ pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
     ImportedBody, IssueKind, LeftOut, PartShape, StepImport, StepMetadata, StepNode,
 };
-pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
+pub use import_records::{
+    FormMeasures, ImportRecords, KernelForm, Measured, MeasuredBox, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords,
+    StepReadMode,
+};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
     Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace, FurtherSide, Modelling,
-    OffsetCorners, OffsetKeptApart, OffsetsCross, OneCurve, OtherThere, Primitive, RevolveSides, ShortSides, SpaceSeg, SplitTool, SweptCurve, Taper,
-    ThickWall, TrimKeep, UntrimHoles,
+    OffsetCorners, OffsetKeptApart, OffsetsCross, OneCurve, OtherThere, Primitive, RevolveSides, SharpInside, ShellNotes, ShortSides, SpaceSeg,
+    SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
+pub use place::{Note, Place, PlaceOn};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
@@ -161,7 +166,7 @@ pub use refusals::{
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation, SweepStation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
@@ -416,7 +421,8 @@ pub enum BackendError {
         /// The largest size that builds, where the kernel names one.
         largest: Option<f64>,
     },
-    /// No room: an inward offset leaves none, walls touch, a wall folds.
+    /// No room: an inward offset leaves none, walls touch, a wall folds. A round or chamfer too
+    /// large for its faces is [`BackendError::TooLarge`], whose size the user is offered.
     #[error("{why}")]
     NoRoom {
         /// Where there was no room, in words.
@@ -445,6 +451,51 @@ pub enum BackendError {
     /// A record the kernel's own form can't hold, or a form that doesn't export as a record.
     #[error("{0}")]
     Exchange(String),
+    /// Another of these errors, in the same words, with where it happened. Code that asks for an
+    /// error's kind asks [`BackendError::kind`], or it misses the one in here.
+    #[error("{error}")]
+    Located {
+        /// The error itself.
+        error: Box<BackendError>,
+        /// Where: empty where the kernel doesn't know. A cancel or a caught panic has no place.
+        at: Vec<Place>,
+    },
+}
+
+impl BackendError {
+    /// The error itself, without its place ([`BackendError::Located`]): what to match a kind on.
+    #[must_use]
+    pub fn kind(&self) -> &BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = error;
+        }
+        kind
+    }
+
+    /// [`BackendError::kind`] by value.
+    #[must_use]
+    pub fn into_kind(self) -> BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = *error;
+        }
+        kind
+    }
+
+    /// Where it happened, the first place the one to show first; empty where the kernel doesn't
+    /// know.
+    #[must_use]
+    pub fn places(&self) -> &[Place] {
+        let mut error = self;
+        while let BackendError::Located { error: inner, at } = error {
+            if !at.is_empty() {
+                return at;
+            }
+            error = inner;
+        }
+        &[]
+    }
 }
 
 /// One kernel, as SolidCraft uses it, implemented by its adapter.

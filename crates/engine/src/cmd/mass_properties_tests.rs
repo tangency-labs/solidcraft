@@ -311,6 +311,37 @@ fn a_rigid_group_is_one_body_and_other_joints_keep_bodies_apart() {
     diag(&tensor(&mass["inertia_world_kg_mm2"]), [own + shift, own + shift, own], 1e-9);
 }
 
+/// An exploded view is display only: with one shown that lifts the cap of a rigid group 100 mm, the
+/// masses, centres and inertias are the ones without it. A move not captured yet still counts.
+#[test]
+fn an_exploded_view_shown_moves_no_mass() {
+    let mut s = Session::default();
+    let (_, a, _) = part(&mut s, "Base", [10.0, 10.0, 10.0], "Steel");
+    let (_, b, _) = part(&mut s, "Cap", [10.0, 10.0, 10.0], "Steel");
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 40]}));
+    let (_, c, _) = part(&mut s, "Loose", [10.0, 10.0, 10.0], "Steel");
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": [a, b]}));
+    let without = run(&mut s, "assembly.mass_properties", json!({}));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": b, "translate": [0, 0, 100]}]}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert!(s.shown_apart(), "the view shows the cap apart");
+
+    let shown = run(&mut s, "assembly.mass_properties", json!({}));
+    assert_eq!(shown, without);
+    let group = occurrence(&shown, b)["group"].as_u64().unwrap_or(0) as usize;
+    // Centres at z = 5 and z = 45: the common one is halfway, not at 75 with the cap shown at 145.
+    near(num(&shown["groups"][group]["mass"]["center_of_mass_mm"][2]), 25.0, 1e-9);
+
+    // The loose part moved 5 mm, not captured: its centre goes from 105 to 110, the cap stays.
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [5, 0, 0], "capture": false}));
+    assert!(s.shown_apart(), "the view is still shown");
+    let moved = run(&mut s, "assembly.mass_properties", json!({}));
+    near(num(&occurrence(&moved, c)["mass"]["center_of_mass_mm"][0]), 110.0, 1e-9);
+    near(num(&moved["groups"][group]["mass"]["center_of_mass_mm"][2]), 25.0, 1e-9);
+}
+
 #[test]
 fn a_nested_occurrence_no_joint_places_moves_with_its_parent() {
     let mut s = Session::default();
@@ -484,6 +515,58 @@ fn measuring_a_body_named_twice_measures_it_once() {
     let e =
         s.execute("inspect.measure", &json!({"items": [{"type": "body", "name": "A"}, {"type": "body", "name": "Nope"}]})).unwrap_err().to_string();
     assert!(e.contains("no body named 'Nope'"), "{e}");
+}
+
+#[test]
+fn mass_frames_follow_the_joint_multiplication_order_with_pending_moves_and_poses() {
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    let top = doc.add_component(None, 0).unwrap();
+    let middle = doc.add_component(None, top).unwrap();
+    doc.add_component(None, middle).unwrap();
+    let [outer, parent, inner] = std::array::from_fn(|i| doc.occurrences[i].id);
+    doc.occurrences[0].transform[3][0] = 0.1;
+    doc.occurrences[2].transform[3][0] = 0.3;
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 0.2;
+    s.pending_moves.insert(parent, moved);
+    let origin = |s: &Session| {
+        let result = s.mass_properties().unwrap();
+        let row = result.occurrences.iter().find(|row| row.occurrence == inner).unwrap();
+        assert_eq!(row.path, [outer, parent, inner]);
+        row.frame.origin[0]
+    };
+    // Even translations give different low bits when composed in the opposite order.
+    assert_eq!(origin(&s).to_bits(), (0.1_f64 + (0.2 + 0.3)).to_bits());
+    let mut pose = solidcraft_doc::IDENTITY;
+    pose[3][0] = 0.3;
+    s.doc_mut().assembly.poses.push(solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform: pose });
+    assert_eq!(origin(&s).to_bits(), ((0.1_f64 + 0.2) + 0.3).to_bits());
+}
+
+#[test]
+fn mass_frames_keep_the_full_path_when_the_posed_chain_stops_at_its_depth_limit() {
+    use solidcraft_doc::{Document, IDENTITY, MAX_PLACEMENT_DEPTH, ModelState, joints};
+
+    let mut doc = Document::default();
+    let mut parent = 0;
+    for _ in 0..MAX_PLACEMENT_DEPTH + 2 {
+        parent = doc.add_component(None, parent).unwrap();
+        doc.occurrences.last_mut().unwrap().transform[3][0] = 1.0;
+    }
+    // The parent component identifies the correct occurrence even if an id was repeated.
+    let outer = doc.occurrences[1].id;
+    doc.occurrences[2].id = outer;
+    doc.occurrences[2].transform[3][1] = 7.0;
+    let inner = doc.occurrences.last().unwrap().id;
+    let mut pose = IDENTITY;
+    pose[3][2] = 11.0;
+    doc.assembly.poses.push(joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform: pose });
+    let result = super::assembly(&doc, &ModelState::default(), false).unwrap();
+    let row = result.occurrences.iter().find(|row| row.occurrence == inner).unwrap();
+    assert_eq!(row.path, doc.occurrences.iter().map(|o| o.id).collect::<Vec<_>>());
+    assert_eq!(row.frame.origin, [MAX_PLACEMENT_DEPTH as f64, 7.0, 11.0]);
+    assert_eq!(row.frame, super::frame_of(&joints::occurrence_world(&doc, inner)));
 }
 
 #[test]

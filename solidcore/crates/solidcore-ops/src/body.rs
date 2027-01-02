@@ -16,14 +16,16 @@ use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
-use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::api_queries::{brep_is_closed_touching_solids, curve_length_and_midpoint};
 use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
+use solidcore::topology::brep::validation::{
+    check_brep, edge_of_report_key, BrepCheck, CheckLevel,
+};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::edgeuse::p1 as edgeuse_p1;
@@ -74,6 +76,20 @@ pub(crate) struct Held {
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+    /// The B-rep's write stamps when the body had just been made from its record
+    /// ([`Body::from_record_unchecked`]); `None` for a body made another way, a copy among them.
+    /// While the B-rep still has them, it is what the record gave ([`Body::copy_as_made`]).
+    /// Boxed, as few bodies have them.
+    as_made: Option<Box<solidcore::topology::WriteStamps>>,
+}
+
+impl Held {
+    /// Whether the B-rep is as the body's record gave it: nothing wrote to it since.
+    fn is_as_made(&self) -> bool {
+        self.as_made
+            .as_ref()
+            .is_some_and(|made| **made == self.brep.write_stamps())
+    }
 }
 
 /// The B-rep cache (`SM_OC_BREP`, the trees a ray's solve walks) of a body's B-rep, with the
@@ -573,6 +589,11 @@ impl BodyGuard<'_> {
         self.0.trusted_record = true;
     }
 
+    /// Notes the B-rep as it is now as the one the body's record gave ([`Held::as_made`]).
+    fn set_as_made(&mut self) {
+        self.0.as_made = Some(Box::new(self.0.brep.write_stamps()));
+    }
+
     /// Replaces any attribute with `id` on each target entity with the supplied application
     /// attribute, leaving geometry, topology and tolerances untouched so the body's proof,
     /// primitive template and ray cache stay valid (solidcore#3714). Increments `edits` once
@@ -662,6 +683,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -677,6 +699,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            as_made: None,
         }))
     }
 
@@ -727,6 +750,7 @@ impl Body {
     pub(crate) fn take_from(&self, other: &Body) {
         let (brep, proof) = other.take_held();
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        expected_change_kept(self);
         held.brep = brep;
         held.outward = proof.outward;
         held.primitive = proof.primitive;
@@ -839,6 +863,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
+            as_made: None,
         }));
         Ok((copy, edits))
     }
@@ -875,7 +900,33 @@ impl Body {
     /// # Errors
     /// Those of [`Body::copy_with_order`].
     pub(crate) fn copy_counted_with_order(&self, order: &Order) -> Result<(Body, Order, u64)> {
-        let (copy, order, trusted_record, edits) = read_held("SmApiBrepCopy", self, |k, held| {
+        self.copy_with_order_where(order, |_| true)?
+            .ok_or(Error::Exception)
+    }
+
+    /// [`Body::copy_with_order`] of a body made from a record, as the record gave it: `None`
+    /// when something was written to its B-rep since (a question that made missing trims and
+    /// raised edge tolerances with them, solidcraft#45447), or when it was not made by
+    /// [`Body::from_record_unchecked`]. Looked at and copied under one lock.
+    ///
+    /// # Errors
+    /// Those of [`Body::copy_with_order`].
+    pub fn copy_as_made(&self, order: &Order) -> Result<Option<(Body, Order)>> {
+        let copied = self.copy_with_order_where(order, Held::is_as_made)?;
+        Ok(copied.map(|(copy, order, _)| (copy, order)))
+    }
+
+    /// [`Body::copy_counted_with_order`] where `wanted` says so of the body, asked under the lock
+    /// the copy is made under; else `None`.
+    fn copy_with_order_where(
+        &self,
+        order: &Order,
+        wanted: impl FnOnce(&Held) -> bool,
+    ) -> Result<Option<(Body, Order, u64)>> {
+        let copied = read_held("SmApiBrepCopy", self, |k, held| {
+            if !wanted(&held.0) {
+                return Ok(Ok(None));
+            }
             let b: &Brep = held;
             let (copy, map) = brep_copy_mapped(k, b)?;
             let Some(faces) = copies_of(&map, &order.faces, EntityRef::Face, |e| match e {
@@ -902,7 +953,7 @@ impl Body {
                     "copy record order names a vertex without a copy".to_owned(),
                 )));
             };
-            Ok(Ok((
+            Ok(Ok(Some((
                 copy,
                 Order {
                     split_edges: 0,
@@ -912,13 +963,16 @@ impl Body {
                 },
                 held.0.trusted_record,
                 held.0.edits,
-            )))
+            ))))
         })??;
+        let Some((copy, order, trusted_record, edits)) = copied else {
+            return Ok(None);
+        };
         let out = Body::new(copy);
         if trusted_record {
             out.lock().set_trusted_record();
         }
-        Ok((out, order, edits))
+        Ok(Some((out, order, edits)))
     }
 
     /// Moves this body by the affine `matrix` (`SmBrep::Transform(matrix, TRUE)`): rows 0-2 the
@@ -1176,6 +1230,8 @@ impl Body {
                 if trusted {
                     body.lock().set_trusted_record();
                 }
+                // last: a write after it would make the body look written to
+                body.lock().set_as_made();
                 Ok((body, order))
             }
             _ => Err(Error::Exception),
@@ -1605,8 +1661,8 @@ fn finish_proved_or_keep(
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
-        if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err((Error::NotSolidBecause(test), b)));
+        if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+            return Ok(Err((Error::NotSolidBecause(test, at), b)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1619,21 +1675,24 @@ fn finish_proved_or_keep(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test, None), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
         return Ok(Err((
-            Error::NotSolidBecause(if expect.touching {
-                SolidTest::NotClosedSolids
-            } else {
-                SolidTest::NotManifold
-            }),
+            Error::NotSolidBecause(
+                if expect.touching {
+                    SolidTest::NotClosedSolids
+                } else {
+                    SolidTest::NotManifold
+                },
+                None,
+            ),
             b,
         )));
     };
-    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err((Error::NotSolidBecause(test), b)));
+    if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test, at), b)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1701,8 +1760,8 @@ impl std::fmt::Debug for FinishJudge {
 }
 
 /// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
-/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry"
-/// ([`judged_apart`]). `None` where it cannot say or its thread panicked.
+/// run as `k`'s call runs: its stop token and fuel, its fixes, its "Certify geometry" and the memos
+/// of its own it may be on ([`judged_apart`]). `None` where it cannot say or its thread panicked.
 ///
 /// # Errors
 /// The kernel's, from the copy; the blend's stop or its fuel running out
@@ -1737,7 +1796,9 @@ pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Opt
 }
 
 /// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
-/// `fixes` and "Certify geometry" `certify`. `None` where it cannot say or its thread panicked.
+/// `fixes` and "Certify geometry" `certify`, and on this thread's memos where it has its own
+/// ([`crate::session::with_memos_of_its_own`]): `stop` counts the judge's polls too. `None` where
+/// it cannot say or its thread panicked.
 fn judged_apart(
     copy: Body,
     judge: FinishJudge,
@@ -1746,6 +1807,7 @@ fn judged_apart(
     certify: bool,
 ) -> Option<bool> {
     let fuel = crate::fuel::current();
+    let own_memos = crate::session::memos_of_its_own();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
@@ -1754,7 +1816,9 @@ fn judged_apart(
                 let run = || {
                     crate::session::with_thread_fixes(Some(fixes), || {
                         crate::session::certifying(certify, || {
-                            crate::fuel::within(fuel, || (judge.0)(copy))
+                            crate::session::with_own_memos(own_memos, || {
+                                crate::fuel::within(fuel, || (judge.0)(copy))
+                            })
                         })
                     })
                 };
@@ -1782,7 +1846,7 @@ fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
     expect: Expect,
-) -> solidcore::Result<Option<SolidTest>> {
+) -> solidcore::Result<Option<(SolidTest, Option<[f64; 3]>)>> {
     if !expect.valid {
         return Ok(None);
     }
@@ -1795,16 +1859,31 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
-    if !c.is_valid() {
-        crate::session::keep_findings(&c.lines());
+    if c.is_valid() {
+        return Ok(None);
     }
-    Ok(if c.is_valid() {
-        None
-    } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
-        Some(SolidTest::PointersInvalid)
+    crate::session::keep_findings(&c.lines());
+    let test = if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        SolidTest::PointersInvalid
     } else {
-        Some(SolidTest::Invalid)
-    })
+        SolidTest::Invalid
+    };
+    Ok(Some((test, failing_edge_point(k, b, &c))))
+}
+
+/// The middle of the first edge that `c`, the check of `b`, names in a failure (the edge, one
+/// of its uses, or its curve on a face). `None` where no failure names an edge, or its curve has
+/// no point there.
+fn failing_edge_point(k: &Kernel, b: &Brep, c: &BrepCheck) -> Option<[f64; 3]> {
+    let e = c.failures().find_map(|r| {
+        [r.owner, r.reporter]
+            .into_iter()
+            .flatten()
+            .find_map(|key| edge_of_report_key(b, key))
+    })?;
+    let edge = b.edge(e).ok()?;
+    let (_, p) = curve_length_and_midpoint(k, edge.curve.as_ref()?, &edge.interval).ok()??;
+    Some([p.x, p.y, p.z])
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
@@ -1846,8 +1925,8 @@ pub(crate) fn finish_under_or_keep(
     {
         return Ok(Err((Error::NotSolid, b)));
     }
-    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err((Error::NotSolidBecause(test), b)));
+    if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test, at), b)));
     }
     Ok(Ok((b, None)))
 }
@@ -2212,6 +2291,47 @@ mod tests {
             with_body("second", &body, |_, _| Ok(()))
         });
         assert_eq!(r, Ok(()));
+    }
+
+    /// A question about a body ([`crate::session::ask_body`]) leaves its count of changes, its
+    /// write stamps and an expectation of it as they were; a round or chamfer that is refused
+    /// leaves the count too. A body another call changed meanwhile is answered
+    /// [`Error::ChangedMeanwhile`].
+    #[test]
+    fn a_question_and_a_refused_blend_leave_the_count_of_changes() {
+        use crate::session::ask_body;
+        use crate::{blend, Blend, Corners};
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let (now, stamps) = (body.edits_now(), body.lock().write_stamps());
+        let faces = ask_body("asked", &body, |_, b| Ok(b.face_list().len()));
+        assert_eq!((faces, body.edits_now()), (Ok(6), now));
+        assert_eq!(
+            body.lock().write_stamps(),
+            stamps,
+            "a check of it still holds"
+        );
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let r = blend(&body, kind, &[0], &[50.0], &[], Corners::Filled);
+            assert!(r.is_err(), "{kind:?}: {r:?}");
+            assert_eq!(body.edits_now(), now, "{kind:?}: refused");
+        }
+        // the question does not use the expectation up: the edit after it is still held to it
+        let r: Result<()> = expecting_unchanged(&body, now.wrapping_add(1), || {
+            let asked = ask_body("asked", &body, |_, _| Ok(()));
+            assert_eq!(asked, Err(Error::ChangedMeanwhile));
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!((r, body.edits_now()), (Err(Error::ChangedMeanwhile), now));
+        // as expected: asked, then built
+        let r = expecting_unchanged(&body, now, || {
+            ask_body("asked", &body, |_, _| Ok(()))?;
+            blend(&body, Blend::Round, &[0], &[1.0], &[], Corners::Filled)
+        });
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(body.lock().face_list().len(), 7);
     }
 
     /// The faces of `b` without their UV trims.
@@ -3329,10 +3449,11 @@ mod tests {
 
     /// A non-uniform scale is no similarity, so it covers the trims of a trusted body as it
     /// does any body's: its edges end at the tolerances the same body, not trusted, ends at.
-    /// The edges state far less than the rounding of the points moved 8e8 away, so the cover
-    /// raises them: a B-rep that only validates, which takes no cover, ends at others.
+    /// The edges lie 3e-5 off their trims and state far less, so the cover raises them: a B-rep
+    /// that only validates, which takes no cover, ends at others.
     #[test]
     fn a_trusted_body_keeps_its_trim_covers_under_a_non_uniform_scale() {
+        use solidcore::geom::axis2_placement::Axis2Placement;
         let mut k = Kernel::default();
         let src =
             Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
@@ -3343,11 +3464,19 @@ mod tests {
             [0.0, 0.0, 0.5, 0.0],
             [-4.23e8, -6.05e8, 4.46e8, 1.0],
         ];
+        #[allow(clippy::disallowed_methods)] // sets the test's edges aside, not ops geometry
+        let aside = Axis2Placement::new(Vec3::new(3.0e-5, 0.0, 0.0), Vec3::X, Vec3::Y);
         let moved = |trusted: bool, validate_only: bool| -> Vec<f64> {
             let (body, _) = Body::from_record(&rec, true).unwrap();
             let mut guard = body.lock();
             for e in guard.edge_list().to_vec() {
-                guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+                let edge = guard.edge_mut(e).unwrap();
+                edge.tolerance = 1.0e-9;
+                edge.curve
+                    .as_mut()
+                    .unwrap()
+                    .transform(&k, &aside, None)
+                    .unwrap();
             }
             guard.0.trusted_record = trusted;
             guard.set_validate_only(validate_only);
@@ -3365,6 +3494,32 @@ mod tests {
         let covered = moved(false, false);
         assert_ne!(covered, moved(false, true), "the scale raised no edge");
         assert_eq!(moved(true, false), covered);
+    }
+
+    /// #43919: a non-uniform scale raises no edge of a cylinder whose edges lie within 1e-9 of
+    /// their trims. A bisection that asks whether a trim 9e-10 off lies within 5e-10 runs out of
+    /// pieces, and the bound of the pieces it leaves open, 5.5e-5, raised the edge that far.
+    #[test]
+    fn a_non_uniform_scale_leaves_edges_on_their_trims_at_the_body_tolerance() {
+        let mut k = Kernel::default();
+        let body =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let mut guard = body.lock();
+        for e in guard.edge_list().to_vec() {
+            guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+        }
+        drop(guard);
+        let stretch = [
+            [1.2, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        body.transform(&stretch).unwrap();
+        let guard = body.lock();
+        for &e in guard.edge_list() {
+            assert_eq!(guard.edge(e).unwrap().tolerance, guard.tolerance());
+        }
     }
 
     #[test]
@@ -3423,6 +3578,33 @@ mod tests {
                 "expected 2x scaled tol: {a:e} -> {b:e}"
             );
         }
+    }
+
+    /// A copy as made is the body its record gave, at the same tolerances. There is none once
+    /// something raised an edge tolerance of the B-rep, and none of a copy, which no record gave
+    /// (solidcraft#45447).
+    #[test]
+    fn a_copy_as_made_is_given_only_until_the_brep_is_written_to() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let (made, order) = Body::from_record(&rec, true).unwrap();
+        let tolerances = |body: &Body, order: &Order| -> Vec<u64> {
+            let guard = body.lock();
+            let edges = order.edges.iter().map(|&e| guard.edge(e).unwrap());
+            edges.map(|e| e.tolerance.to_bits()).collect()
+        };
+
+        let (copy, copy_order) = made.copy_as_made(&order).unwrap().expect("as made");
+        assert!(!order.edges.is_empty());
+        assert_eq!(tolerances(&copy, &copy_order), tolerances(&made, &order));
+        assert!(copy.copy_as_made(&copy_order).unwrap().is_none());
+        let again = made.copy_as_made(&order).unwrap();
+        assert!(again.is_some(), "copying writes nothing");
+
+        made.lock().edge_mut(order.edges[0]).unwrap().tolerance *= 2.0;
+        assert!(made.copy_as_made(&order).unwrap().is_none());
     }
 
     #[test]

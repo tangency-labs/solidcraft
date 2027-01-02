@@ -49,6 +49,7 @@ pub struct SnapshotParams {
     pub reference_hides_model: bool,
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100 (0 when not given).
+    #[schemars(range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: f64,
     pub tangent_edges: TangentEdgesParam,
     pub sheet: SheetParam,
@@ -84,7 +85,7 @@ pub struct SnapshotParams {
     pub units: Option<String>,
     /// The decimals of the labels, 0 to 6 (2 when not given).
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "u8")]
+    #[schemars(with = "u8", range(min = 0, max = 6))]
     pub decimals: Option<u8>,
 }
 
@@ -681,6 +682,10 @@ pub struct ViewSet {
     /// Which bodies it draws: every one, or only those the design shows.
     #[serde(deserialize_with = "super::present")]
     pub shows: Option<Option<ShowsParam>>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides
+    /// (`body.edge_lines`).
+    #[serde(deserialize_with = "super::present")]
+    pub follow_edge_lines: Option<Option<bool>>,
     /// The state of the assembly it draws.
     #[serde(deserialize_with = "super::present")]
     pub exploded: Option<Option<ExplodedParam>>,
@@ -699,7 +704,7 @@ pub struct ViewSet {
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100.
     #[serde(deserialize_with = "super::present")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: Option<f64>,
     /// How far it is turned on its sheet about its centre, in degrees anticlockwise (#13044): any angle,
     /// kept as 0 up to 360 to 0.01°; 0 turns it back. Its lines, dimensions, notes and balloons turn with
@@ -758,6 +763,10 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub border: Option<bool>,
+    /// The sheet metal body whose flat a flat pattern view shows, by name (#37216).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
     /// What it is called wherever the app names it (#24734): one line, printed as its label's name
     /// line when the label has none of its own; "" for the name the app gives it.
     #[serde(deserialize_with = "super::present")]
@@ -875,6 +884,8 @@ pub struct SettingsResult {
     pub hide_bodies: SettingResult<Option<Vec<HiddenBodyParam>>>,
     /// Which bodies it draws: `all`, or `design` for only those the design shows.
     pub shows: SettingResult<String>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides.
+    pub follow_edge_lines: SettingResult<bool>,
     /// The state of the assembly it draws: `"assembled"`, or `{"view": id}` for an exploded view.
     pub exploded: SettingResult<Value>,
     /// The position of its assembly it draws: `"designed"`, `{"joints": [...]}` as saved (radians
@@ -1103,7 +1114,7 @@ pub struct StandardParams {
     /// thirds of the scale at which they fit 20 mm apart; else 20 mm between the views and none to the border); the
     /// views keep twice it between them.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 1000.0))]
     pub gap_mm: Option<f64>,
     /// Whether an isometric view goes in the fourth corner (true when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -1241,7 +1252,7 @@ pub struct BaseParams {
     /// How far the view's boundary grows from the model's box towards the box that also holds its
     /// reference parts, each side on its own: 0 to 100 (0 when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 0.0, max = 100.0))]
     pub reference_shown_percent: Option<f64>,
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TangentEdgesParam")]
@@ -1262,6 +1273,11 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShowsParam")]
     pub shows: Option<ShowsParam>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides, as
+    /// `body.edge_lines` does (false when not given): they still hide what is behind them.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub follow_edge_lines: Option<bool>,
     /// The state of the assembly it draws (assembled when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExplodedParam")]

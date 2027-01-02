@@ -1063,6 +1063,50 @@ fn a_sphere_faces_trim_integrals_cost_few_evaluations() {
     assert!(evaluations <= 8_000, "{evaluations} iso evaluations");
 }
 
+/// #3058: half a ball from pole to pole, as STEP files write a solder ball's two faces. The
+/// integral along its pole line, half a turn round the sphere, is as smooth as the ones up
+/// its meridians, and takes the 15-point rule where the 7-point rule falls short. The area
+/// is `2 π r²` and the volume component `∫ x nₓ dA` a sixth of the ball's `4 π r³`
+/// ([`a_sphere_faces_trim_integrals_cost_few_evaluations`]' formula over half a turn).
+#[test]
+fn half_a_ball_costs_few_evaluations_round_its_pole() {
+    let k = Kernel::default();
+    let r = 0.18;
+    let (surface, trims, domain) = sphere_rectangle(&k, r, (0.0, 180.0), (-90.0, 90.0));
+    let area = 2.0 * PI * r * r;
+    let volume = area * r / 3.0;
+    let face_box = Extent3d::from_points(Point3::new(-r, 0.0, -r), Point3::new(r, r, r));
+    k.work_counters.reset();
+    let p = boundary_properties(
+        &k,
+        &surface,
+        &trims,
+        &domain,
+        &face_box,
+        OrientType::Same,
+        1e-8,
+        Point3::new(0.0, 0.0, 0.0),
+        // (the estimate a ball's measure makes from its box)
+        4.0 * r * r / 100.0,
+        0.0,
+        PPF_ALL,
+    )
+    .unwrap();
+    let evaluations = k.work_counters.mass_iso_evaluations();
+    eprintln!(
+        "area {} vs {area}, volume {} vs {volume}, {evaluations} iso evaluations",
+        p.area, p.volume
+    );
+    assert!((p.area.abs() - area).abs() <= 1e-12 * area, "{}", p.area);
+    assert!(
+        (p.volume.abs() - volume).abs() <= 1e-12 * volume,
+        "{}",
+        p.volume
+    );
+    // 14 160 (the 7-point rule alone took 119 220)
+    assert!(evaluations <= 20_000, "{evaluations} iso evaluations");
+}
+
 /// A tetrahedron stitched from the four planar triangles of `v`.
 fn tetrahedron(k: &mut Kernel, v: &[Point3; 4]) -> Brep {
     let mut combined: Option<Brep> = None;

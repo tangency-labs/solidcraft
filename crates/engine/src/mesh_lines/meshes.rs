@@ -51,6 +51,14 @@ pub(crate) fn heaviest_first(weights: impl Iterator<Item = usize>) -> Vec<usize>
 }
 const MESH_MIB: usize = 512;
 const MESH_BYTES: usize = MESH_MIB * 1024 * 1024;
+
+/// The mesh buffers a scene may hold: half the memory this computer has free now, and never less
+/// than [`MESH_BYTES`] (all of it where the free memory can't be read). A large model's view takes
+/// what the computer can give it, not a fixed amount (#33179).
+pub(crate) fn mesh_budget() -> usize {
+    let free = solidcraft_kernel::available_memory_bytes().map_or(0, |bytes| usize::try_from(bytes / 2).unwrap_or(usize::MAX));
+    free.max(MESH_BYTES)
+}
 const MAX_BODIES: usize = 100_000;
 
 /// An edge's drawable heights along a jog, measured along `axis` from `origin`.
@@ -91,6 +99,9 @@ pub(crate) struct Placement {
     pub joins: Vec<[u32; 2]>,
     /// A reference part: its lines merge apart from the model's, as both are drawn.
     pub reference: bool,
+    /// Its own lines are left out: it hides what is behind it, and a line under one of its own is
+    /// drawn in that one's place.
+    pub edgeless: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Scene {
@@ -187,23 +198,56 @@ fn cell_of(body: &ModelBody) -> usize {
     Arc::as_ptr(&body.display_identity()) as *const () as usize
 }
 
+/// A short-lived index for one batch. The display cell narrows the search; the full
+/// check still distinguishes bodies, placements and tolerances that share an address.
+/// Keep the meshes themselves in arrival order for eviction.
+struct MeshesByCell<'a>(Vec<(usize, &'a KeptMesh)>);
+
+impl<'a> MeshesByCell<'a> {
+    fn new(meshes: &'a [KeptMesh]) -> Self {
+        let mut entries: Vec<_> = meshes.iter().enumerate().collect();
+        entries.sort_unstable_by_key(|(index, mesh)| (mesh.cell, *index));
+        Self(entries)
+    }
+
+    fn at(&self, cell: usize) -> impl DoubleEndedIterator<Item = (usize, &'a KeptMesh)> + '_ {
+        let first = self.0.partition_point(|(_, mesh)| mesh.cell < cell);
+        let end = self.0.partition_point(|(_, mesh)| mesh.cell <= cell);
+        self.0.iter().take(end).skip(first).copied()
+    }
+
+    /// A later matching mesh wins, including within a single batch.
+    fn replaces(&self, old: &KeptMesh, from: usize) -> bool {
+        self.at(old.cell).rev().take_while(|(i, _)| *i >= from).any(|(_, new)| old.of(new.cell, &new.body, new.shown_at, &new.tolerance))
+    }
+}
+
 impl KeptMeshes {
-    /// The mesh kept for `body` at `tolerance`.
-    fn find(&self, body: &ModelBody, tolerance: &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> {
-        let (cell, shown) = (cell_of(body), shown_at(body));
-        self.kept.iter().find(|k| k.of(cell, &body.body, shown, tolerance)).map(|k| k.mesh.clone())
+    /// For a small view a few direct searches cost less than sorting a whole assembly.
+    fn lookup(&self, requests: usize) -> impl Fn(&ModelBody, &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> + '_ {
+        let sorted = (requests > 32).then(|| MeshesByCell::new(&self.kept));
+        move |body, tolerance| {
+            let (cell, shown) = (cell_of(body), shown_at(body));
+            let matches = |k: &&KeptMesh| k.of(cell, &body.body, shown, tolerance);
+            let kept = match &sorted {
+                Some(index) => index.at(cell).map(|(_, mesh)| mesh).find(matches),
+                None => self.kept.iter().find(matches),
+            };
+            kept.map(|k| k.mesh.clone())
+        }
     }
 
     /// Keeps `made`, each in place of what was kept for the same body and tolerance, within
     /// [`KEPT_MESH_BYTES`]: the oldest go first, and a mesh larger than that is not kept.
-    fn keep(&mut self, made: Vec<KeptMesh>) {
-        for mesh in made {
-            if mesh.bytes > KEPT_MESH_BYTES {
-                continue;
-            }
-            self.kept.retain(|k| !k.of(mesh.cell, &mesh.body, mesh.shown_at, &mesh.tolerance));
-            self.kept.push(mesh);
+    fn keep(&mut self, mut made: Vec<KeptMesh>) {
+        made.retain(|mesh| mesh.bytes <= KEPT_MESH_BYTES);
+        if made.is_empty() {
+            return;
         }
+        let incoming = MeshesByCell::new(&made);
+        self.kept.retain(|old| !incoming.replaces(old, 0));
+        let keep: Vec<_> = made.iter().enumerate().map(|(i, mesh)| !incoming.replaces(mesh, i + 1)).collect();
+        self.kept.extend(made.into_iter().zip(keep).filter_map(|(mesh, keep)| keep.then_some(mesh)));
         self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
         let mut first = 0;
         while self.bytes > KEPT_MESH_BYTES
@@ -378,7 +422,7 @@ pub(crate) fn prepare(
 
 /// The export meshes of already placed bodies, including a drawing view's cut geometry.
 pub(crate) fn prepare_placed(items: &[Placed<'_>], cmd: &str, tolerance: f64, ask: Ask, says: fn(Refused) -> String) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, None, tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, mesh_budget(), None, tessellate)
 }
 
 /// [`prepare_placed`], meshing only the bodies `kept` holds no mesh of, and keeping what it meshes there.
@@ -390,7 +434,7 @@ pub(crate) fn prepare_placed_kept(
     says: fn(Refused) -> String,
     kept: &mut KeptMeshes,
 ) -> Result<Scene> {
-    prepare_limited(items, cmd, tolerance, ask, says, MESH_BYTES, Some(kept), tessellate)
+    prepare_limited(items, cmd, tolerance, ask, says, mesh_budget(), Some(kept), tessellate)
 }
 
 fn prepare_limited(
@@ -408,9 +452,9 @@ fn prepare_limited(
     // assembly before enforcing the cache budget. One-shot exports stage nothing.
     let made = Mutex::new(Vec::new());
     let staged = AtomicUsize::new(0);
-    let found = kept.as_deref();
+    let found = kept.as_deref().map(|cache| cache.lookup(items.len()));
     let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Arc<Mesh>> {
-        if let Some(mesh) = found.and_then(|cache| cache.find(item.body, tolerance)) {
+        if let Some(mesh) = found.as_ref().and_then(|lookup| lookup(item.body, tolerance)) {
             return Ok(mesh);
         }
         let mesh = Arc::new(make(item, tolerance)?);
@@ -476,7 +520,7 @@ fn prepare_limited(
                 claim(&bytes, geometry, limit)
             };
             if !retained {
-                return Ok(Err(Refused::MeshBuffers(MESH_MIB)));
+                return Ok(Err(Refused::MeshBuffers(limit >> 20)));
             }
             Some(mesh)
         } else {
@@ -556,9 +600,11 @@ fn prepare_limited(
             tangent: p.tangent,
             joins: p.joins,
             reference: false,
+            edgeless: false,
         });
     }
     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);
+    drop(found);
     if let Some(kept) = kept {
         kept.keep(made.into_inner().unwrap_or_default());
     }
@@ -762,8 +808,21 @@ mod tests {
         // Both the atomic reservation and the shared budget report the geometry limit.
         for placements in [&items[..1], items.as_slice()] {
             let Err(error) = run_at_limit(placements, reuse.bytes - 1) else { panic!("expected the mesh to exceed its buffer budget") };
-            assert!(error.to_string().ends_with("the mesh buffers exceed the 512 MiB limit"), "{error}");
+            // The refusal names the limit in force, here the test's own, in whole MiB.
+            let most = format!("the mesh buffers exceed the {} MiB limit", (reuse.bytes - 1) >> 20);
+            assert!(error.to_string().ends_with(&most), "{error}");
         }
+    }
+
+    /// A scene's mesh buffers may take half the memory the computer has free, never less than
+    /// 512 MiB, and 512 MiB where the free memory can't be read (#33179).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_mesh_budget_follows_the_free_memory() {
+        let budget = |free: Option<u64>| solidcraft_kernel::with_available_memory_for_test(free, mesh_budget);
+        assert_eq!(budget(Some(16 << 30)), 8 << 30);
+        assert_eq!(budget(Some(100 << 20)), 512 << 20);
+        assert_eq!(budget(None), 512 << 20);
     }
 
     /// Two placements of one part share its first placement's geometry, the second at the move
@@ -874,5 +933,53 @@ mod tests {
         assert_eq!(scene(&s, 0.02, &mut kept), (1, true), "only the box the change made anew");
         assert_eq!(kept.len(), 2, "the old box's mesh went with it");
         assert_eq!(scene(&s, 0.05, &mut kept), (2, true));
+    }
+
+    /// A display address alone is not an identity. Exercise both kinds of replacement
+    /// (old cache and current batch) before evicting in arrival order.
+    #[test]
+    fn kept_meshes_replace_only_matching_entries_in_arrival_order() {
+        let make = |name: &str| ModelBody::new(name.to_owned(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let a = make("a");
+        let b = make("b");
+        let fine = solidcraft_kernel::MeshTolerance { chord: 0.01, angle: None };
+        let coarse = solidcraft_kernel::MeshTolerance { chord: 0.1, angle: None };
+        let entry = |body: &ModelBody, tolerance, bytes| KeptMesh {
+            cell: cell_of(body),
+            body: body.body.clone(),
+            shown_at: shown_at(body),
+            tolerance,
+            mesh: Arc::new(Mesh::default()),
+            bytes,
+        };
+        let mut kept = KeptMeshes::default();
+        let mut collision = entry(&b, fine, 1);
+        collision.cell = cell_of(&a);
+        let mut placed = entry(&a, fine, 2);
+        placed.shown_at = Some(IDENTITY);
+        let old = entry(&a, coarse, 3);
+        let coarse_mesh = old.mesh.clone();
+        kept.keep(vec![collision, placed, old, entry(&a, fine, 4)]);
+        let last = entry(&a, fine, 6);
+        let winner = last.mesh.clone();
+        kept.keep(vec![entry(&a, fine, 5), entry(&b, fine, 7), last, entry(&a, fine, KEPT_MESH_BYTES + 1)]);
+        assert_eq!(kept.kept.iter().map(|k| k.bytes).collect::<Vec<_>>(), [1, 2, 3, 7, 6]);
+        assert_eq!(kept.bytes(), 19);
+        for requests in [1, 128] {
+            let find = kept.lookup(requests);
+            assert!(Arc::ptr_eq(&find(&a, &fine).unwrap(), &winner));
+            assert!(Arc::ptr_eq(&find(&a, &coarse).unwrap(), &coarse_mesh));
+            assert!(find(&b, &coarse).is_none());
+        }
+        kept.trim(13);
+        assert_eq!(kept.bytes(), 13);
+        assert_eq!(kept.len(), 2);
+        kept.keep(vec![entry(&b, coarse, KEPT_MESH_BYTES - 6)]);
+        assert_eq!(kept.bytes(), KEPT_MESH_BYTES);
+        assert!(Arc::ptr_eq(&kept.kept[0].mesh, &winner));
+        let mut state = ModelState::default();
+        state.bodies.push(a);
+        kept.only_of(&state);
+        assert_eq!((kept.len(), kept.bytes()), (1, 6));
     }
 }

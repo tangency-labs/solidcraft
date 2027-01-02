@@ -811,27 +811,39 @@ const API_TEST: &str = r#"(async () => {
             opened();
             return allowWrite.then(() => createWritable.apply(this, args));
         };
-        await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
         const saving = app.execute('file.save_as', {path: sharedPath});
         try {
             await Promise.race([opening, saving.then(() => { throw new Error('save completed before storage opened'); })]);
-            await app.execute('parameters.export', {path: sharedPath, format: 'json'});
+            // Only a design is still exported onto a design's name (#43643): this one, changed since.
+            await app.execute('parameters.add', {name: 'newer_value', expression: '5 mm'});
+            await app.execute('file.export', {path: sharedPath});
             finish();
             await saving;
         } finally {
             finish();
             handle.createWritable = createWritable;
         }
+        // Closed first: opening the file of an open design shows that design, not the file.
+        await app.execute('document.close', {discard: true});
+        await app.execute('doc.open', {path: sharedPath});
+        // With no design left the start page came up.
+        await app.request('ui.home', {open: false});
+        await waitForUi(ui => !ui.file_busy && !ui.home, 'the design saved twice opens again');
+        const shown = (await app.execute('document.list')).documents.find(d => d.active);
+        check(shown?.path === sharedPath && (await app.inspect()).bodies.length === 1, 'the design saved twice is open');
+        const {parameters} = await app.execute('parameters.list');
+        check(parameters.some(p => p.name === 'newer_value'), 'save completion preserves the newer virtual file');
         await app.execute('parameters.delete', {name: 'newer_value'});
-        const imported = await app.execute('parameters.import', {path: sharedPath});
-        check(imported.imported.includes('newer_value'), 'save completion preserves the newer virtual file');
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
     // No command writes over the files the app keeps for itself in browser storage (#35267).
-    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
-        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    // An export in another format is refused onto any design's name before that (#43643), so the
+    // two designs are asked for as a design.
+    for (const [command, name] of [['file.export', 'recovery.sc'], ['parameters.export', 'recovery.json'], ['file.export', 'keep-p1-a1.sc']]) {
+        await rejects(() => app.execute(command, {path: '/opfs/' + name}), 'keeps for its own files');
     }
+    await rejects(() => app.execute('parameters.export', {path: '/opfs/recovery.sc'}), 'which this export would replace');
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
@@ -977,6 +989,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     let server = Server::start(v2.clone())?;
     let browser = Chrome::launch(&chrome, &work.0.join("profile"))?;
+    println!("web-offline-test: {} ({})", browser.version()?, chrome.display());
     let mut cdp = browser.connect()?;
     // Every file any build keeps, by name (the state counts a cache's entries among them).
     let mut files = std::collections::BTreeSet::new();
@@ -1538,7 +1551,7 @@ fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String>
             let answer;
             await navigator.locks.request(name, async () => {{
                 await cache.delete(last);
-                answer = fetch(at).then(async (r) => r.ok && (await r.arrayBuffer()).byteLength, () => false);
+                answer = fetch(at).then(async (r) => (r.ok ? (await r.arrayBuffer()).byteLength : `HTTP ${{r.status}}`)).catch(String);
                 await Promise.race([answer, new Promise((done) => setTimeout(done, 500))]);
                 await cache.put(last, kept);
             }});
@@ -1547,7 +1560,7 @@ fn check_parts_read_under_lock(cdp: &mut Cdp, build: &str) -> Result<(), String>
     ))?;
     let expected = json!(large_wasm(build).len());
     if result != expected {
-        return Err(format!("app-{build}.wasm while its build's lock was held: {result} bytes, not {expected}"));
+        return Err(format!("app-{build}.wasm while its build's lock was held: {result}, not {expected} bytes"));
     }
     Ok(())
 }
@@ -1917,7 +1930,10 @@ impl Chrome {
         let mut c = Command::new(exe);
         c.arg("--headless=new")
             .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"])
+            // Extensions installed for every profile of the machine (by policy, or by another program) would
+            // arrive in this new profile while the test runs, and Chrome can stop the page's service worker
+            // as one starts: the request it was answering then fails (#45642).
+            .args(["--disable-extensions", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // Linux CI runners don't allow Chrome's sandbox; the browser only opens this test's pages.
@@ -1934,6 +1950,12 @@ impl Chrome {
         let list: Value = serde_json::from_slice(&http(port, "GET", "/json/list")?).map_err(|e| format!("/json/list: {e}"))?;
         let page = list.as_array().and_then(|l| l.iter().find(|t| t["type"] == "page")).ok_or("Chrome has no page to drive")?;
         Cdp::to_target(port, page)
+    }
+
+    /// Which browser this is, as `Chrome/159.0.8154.112`.
+    fn version(&self) -> Result<String, String> {
+        let about: Value = serde_json::from_slice(&http(self.port()?, "GET", "/json/version")?).map_err(|e| format!("/json/version: {e}"))?;
+        Ok(about["Browser"].as_str().unwrap_or("unknown browser").to_string())
     }
 
     /// The DevTools connection to a new tab.

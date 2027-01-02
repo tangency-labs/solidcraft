@@ -85,8 +85,8 @@ use std::path::PathBuf;
 
 use solidcraft_engine::io::vfs::{self, PathScope};
 
-/// The folders `solidcraft-cli mcp` lets its agent read, write and delete in by default: the
-/// app's own recovery folder, this server's private scratch folder (screenshots), and each
+/// The folders `solidcraft-cli mcp` limits its agent to when it is started with `--allow-path`
+/// (without it there is no limit): the app's own recovery folder, this server's private scratch folder (screenshots), and each
 /// `allowed` folder (`--allow-path`). The open design's folder joins on every call when it is a
 /// safe one (`vfs::design_folder_refusal`; the server adds it), and stays for the rest of the run
 /// like the folder of every design a call opens or saves (#7181). The working folder, the home
@@ -99,7 +99,7 @@ pub fn agent_scope(allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
 /// [`agent_scope`] with the recovery folder given (tests).
 pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<Item = PathBuf>) -> PathScope {
     let allowed: Vec<PathBuf> = allowed.into_iter().collect();
-    // Only a server started without any explicit `--allow-path` follows whichever design is open
+    // Only a scope without any explicit `--allow-path` follows whichever design is open
     // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
     let follow_open_design = allowed.is_empty();
     let (work, named) = solidcraft_engine::recovery::own_and_named(allowed);

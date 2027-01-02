@@ -188,6 +188,7 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
             rotation: 0.0,
             branches: Vec::new(),
             hardware: None,
+            joint: None,
             format: true,
         }));
     }

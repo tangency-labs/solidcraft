@@ -1180,7 +1180,7 @@ fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
         let item = context_menu::items(&h.app, target).into_iter().find(|i| i.id == "ui.showAllBodies").expect("something is hidden there");
         let undo = h.app.session.undo.len();
         context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
-        assert!(h.app.session.undo.len() <= undo + 1, "one step");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
         item
     };
     let offered = |h: &Harness, target: &Target| context_menu::items(&h.app, target).iter().any(|i| i.id == "ui.showAllBodies");
@@ -1198,6 +1198,19 @@ fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
     h.app.session.selection = vec![Sel::Occurrence { path: vec![a_at] }, Sel::Occurrence { path: vec![b_at] }];
     click(&mut h, &on_b);
     assert_eq!(counts(&h), (4, 2, 0), "both components, not the design's own body");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(counts(&h), (1, 0, 0), "one Undo hides again what was hidden, and nothing else");
+
+    // Both picked as components, asked on the one with nothing hidden in it: both.
+    h.app.session.selection.clear();
+    click(&mut h, &on_a);
+    let of = |at: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == at).unwrap().component;
+    let (a, b) = (of(a_at), of(b_at));
+    assert!(!offered(&h, &Target::Component { id: a }), "alone it has nothing to bring back");
+    h.app.tree.picked_components = vec![a, b];
+    click(&mut h, &Target::Component { id: a });
+    assert_eq!(counts(&h), (4, 2, 0), "both picked components");
+    h.app.tree.picked_components.clear();
 
     // The design's own row: everything.
     h.app.session.selection.clear();
@@ -1340,6 +1353,62 @@ fn dragging_an_occurrence_row_onto_the_top_of_a_sibling_reorders_them() {
     assert_eq!(*saved, [c, a, b].map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())));
     assert!(row(c).y < row(a).y && row(a).y < row(b).y, "the rows follow the saved order");
     assert!(h.app.session.doc.occurrences.iter().all(|o| o.parent == 0), "none moved into another");
+}
+
+/// #44529: the bottom of the last sibling's row puts a placement after it, so it can be the last
+/// one: whether that row is folded or open, in the design and inside a component. The bottom of a
+/// row that isn't the last still moves the placement into it.
+#[test]
+fn dragging_an_occurrence_row_onto_the_bottom_of_the_last_sibling_puts_it_last() {
+    let mut h = Harness::new();
+    let holder = h.app.run("component.create", json!({"name": "Holder"})).unwrap();
+    let (holder, holder_at) = (holder["component"].as_u64().unwrap(), holder["occurrence"].as_u64().unwrap());
+    let add = |h: &mut Harness, parent: u64, name: &str| {
+        let made = h.app.run("component.create", json!({"parent": parent, "name": name, "activate": false})).unwrap();
+        made["occurrence"].as_u64().unwrap()
+    };
+    let inner = ["D", "E", "F"].map(|name| add(&mut h, holder, name));
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let outer = ["A", "B"].map(|name| add(&mut h, 0, name));
+    h.app.run("browser.collapse_all", json!({})).unwrap();
+    h.settle();
+    let row = |path: &str| crate::scenario::handle_at(&format!("row:occurrence:{path}")).unwrap();
+    let drag = |h: &mut Harness, from: &str, to: &str| {
+        let (from, to) = (row(from), row(to));
+        assert_eq!(h.call("ui.drag", json!({"x0":from.x,"y0":from.y,"x1":to.x,"y1":to.y + 10.0,"steps":12}))["ok"], true);
+        h.frames(3);
+    };
+    let entries = |ids: &[u64]| ids.iter().map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).collect::<Vec<_>>();
+    let [a, b] = outer;
+    // A folded last row.
+    drag(&mut h, &a.to_string(), &b.to_string());
+    assert_eq!(h.app.session.doc.browser_order["0/components"], entries(&[holder_at, b, a]));
+    // An open last row, here of a component without parts: after it and all it holds.
+    click(&mut h, &[a], "fold");
+    h.settle();
+    drag(&mut h, &b.to_string(), &a.to_string());
+    assert_eq!(h.app.session.doc.browser_order["0/components"], entries(&[holder_at, a, b]));
+    click(&mut h, &[a], "fold");
+    h.settle();
+    // Inside a component.
+    click(&mut h, &[holder_at], "fold");
+    h.settle();
+    let [d, e, f] = inner;
+    drag(&mut h, &format!("{holder_at}/{d}"), &format!("{holder_at}/{f}"));
+    assert_eq!(h.app.session.doc.browser_order[&format!("{holder}/components")], entries(&[e, f, d]));
+    assert!(row(&format!("{holder_at}/{f}")).y < row(&format!("{holder_at}/{d}")).y, "the rows follow the saved order");
+    let parent = |h: &Harness, id: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == id).unwrap().parent;
+    assert!([d, e, f].iter().all(|id| parent(&h, *id) == holder) && [a, b].iter().all(|id| parent(&h, *id) == 0), "none moved into another");
+    // With the last row among the dragged ones, the last row that stays takes them after it.
+    let c = add(&mut h, 0, "C");
+    h.app.run("select.set", json!({"items": [Sel::Occurrence { path: vec![a] }, Sel::Occurrence { path: vec![c] }]})).unwrap();
+    h.settle();
+    drag(&mut h, &a.to_string(), &b.to_string());
+    assert_eq!(h.app.session.doc.browser_order["0/components"], entries(&[holder_at, b, a, c]));
+    assert!([a, b, c].iter().all(|id| parent(&h, *id) == 0), "none moved into another");
+    // Not the last one: its bottom still takes the placement in.
+    drag(&mut h, &holder_at.to_string(), &b.to_string());
+    assert_ne!(parent(&h, holder_at), 0);
 }
 
 #[test]

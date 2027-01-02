@@ -412,7 +412,13 @@ fn block_saved_taller_with(dir: &std::path::Path, edit: impl Fn(&mut Vec<Value>)
 fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Session, edit: impl Fn(&mut Vec<Value>)) -> std::path::PathBuf {
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
-    // A build that makes other bodies of the same features numbers its results otherwise.
+    number_results_otherwise(&mut saved);
+    edit(saved.records["features"].as_array_mut().unwrap());
+    with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
+}
+
+/// A build that makes other bodies of the same features numbers its results otherwise.
+fn number_results_otherwise(saved: &mut solidcraft_doc::SavedModel) {
     for feature in saved.records["features"].as_array_mut().unwrap() {
         if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
             for number in tag.values_mut() {
@@ -420,8 +426,78 @@ fn saved_with_bodies_of(dir: &std::path::Path, this_build: &Session, older: &Ses
             }
         }
     }
-    edit(saved.records["features"].as_array_mut().unwrap());
-    with_stale_model(dir, "taller.sc", &this_build.doc, &saved)
+}
+
+/// A body the rebuild makes in two pieces is told with both: the piece that has its name alone would
+/// read as if half of the part were gone.
+#[test]
+fn a_body_rebuilt_in_two_pieces_is_told_with_both() {
+    // A block of 10 x 20 x 30 with a slot of 2 mm along it, 20 mm deep or through.
+    let design = |depth: u32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30, "corner": [0, 0, 0]})).unwrap();
+        s.execute(
+            "solid.box",
+            &json!({"length": 10, "width": 2, "height": depth, "corner": [0, 9, 30 - depth], "operation": "cut", "targets": ["Block"]}),
+        )
+        .unwrap();
+        s
+    };
+    let (whole, halves) = (design(20), design(30));
+    assert_eq!((whole.model.state().bodies.len(), halves.model.state().bodies.len()), (1, 2));
+    // The U has 8 sides and 2 ends, so 24 edges and 16 corners, as many as two boxes with 12 faces.
+    // 10 x 20 x 30 - 10 x 2 x 20 = 5600, and 2 x 10 x 9 x 30 = 5400.
+    let said = "Block came out differently when this version of SolidCraft rebuilt the design \
+                (1 body saved, 2 rebuilt, 10 faces saved, 12 rebuilt; volume 5600.000 mm³ saved, 5400.000 mm³ rebuilt)";
+    let saved = saved_by_another_build(&halves, &whole);
+    let dir = tempfile::tempdir().unwrap();
+    let path = with_stale_model(dir.path(), "slot.sc", &halves.doc, &saved);
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(warnings(&reply).contains(&format!("{said}. The body as it was saved is kept")), "{reply}");
+    assert!((volume(&s, "Block") - 5600.0).abs() < 1e-6, "{:?}", volumes(&s));
+    // The command line's `--in`, which goes on with the rebuild, tells the same.
+    let lines = halves.rebuilt_differently(&saved);
+    assert!(lines.contains(&format!("{said}: the rebuilt body is used")), "{lines:?}");
+}
+
+/// A new body of a step that made several is no piece of one of them: two pins of 10 x 10 x 30 that
+/// come out 20 high, with a third beside them, are each told with their own volumes.
+#[test]
+fn a_new_body_beside_two_of_one_step_is_no_piece_of_the_first() {
+    let design = |pins: u32, height: u32| {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        for x in (0..pins).map(|i| 50 * i) {
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [x, 0], "p1": [x + 10, 10]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": height, "operation": "new", "body_name": "Pin"})).unwrap();
+        s
+    };
+    let (two, three) = (design(2, 30), design(3, 20));
+    let names: Vec<String> = two.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let state = three.model.state();
+    assert_eq!((names.len(), state.bodies.len()), (2, 3));
+    assert!(state.bodies.iter().all(|b| b.feature == state.bodies[0].feature) && names.iter().all(|name| state.body(name).is_some()));
+    let lines = three.rebuilt_differently(&saved_by_another_build(&three, &two));
+    for name in &names {
+        let line = lines.iter().find(|line| line.starts_with(&format!("{name} came out differently"))).unwrap_or_else(|| panic!("{name}: {lines:?}"));
+        assert!(line.contains("volume 3000.000 mm³ saved, 2000.000 mm³ rebuilt") && !line.contains("1 body saved"), "{line}");
+    }
+}
+
+/// The model another build saved for the design of `this_build`, where it made what `older` has:
+/// as many steps, with the results of `older`.
+fn saved_by_another_build(this_build: &Session, older: &Session) -> solidcraft_doc::SavedModel {
+    let mut saved = older.model.saved(&older.doc).unwrap();
+    let own = this_build.model.saved(&this_build.doc).unwrap();
+    let own = own.records["features"].as_array().unwrap();
+    for (feature, own) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(own) {
+        feature["fingerprint"] = own["fingerprint"].clone();
+    }
+    number_results_otherwise(&mut saved);
+    saved
 }
 
 fn volume(s: &Session, body: &str) -> f64 {
@@ -556,8 +632,9 @@ fn an_edit_a_kept_body_ignores_says_so() {
     crate::wait_for_kept_designs();
 }
 
-/// The same after a save and an open, with nothing to undo. What the user put on the kept body
-/// (a new name, a material, a hole drilled in it) stays with the rebuilt one.
+/// The same after a save and an open, with nothing to undo: the open says the body is still kept
+/// (#44924). What the user put on the kept body (a new name, a material, a hole drilled in it) stays
+/// with the rebuilt one.
 #[test]
 fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched() {
     let dir = tempfile::tempdir().unwrap();
@@ -576,7 +653,8 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
 
     let mut s = Session::default();
     let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(warnings(&reply).is_empty(), "this build's own model: {reply}");
+    let said = warnings(&reply);
+    assert!(!said.contains("came out differently") && said.contains("Plate is shown as it was saved"), "this build's own model: {reply}");
     assert!(s.undo.is_empty());
     let kept = s.kept_as_saved();
     assert_eq!((kept.len(), kept[0].base, kept[0].body.as_str(), kept[0].rebuilt.as_str()), (1, base, "Plate", "Block"));
@@ -594,6 +672,81 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     assert!((volume(&s, "Plate") - (12.0 * 20.0 * 30.0 - hole)).abs() < 1e-3, "{:?}", volumes(&s));
     assert_eq!(s.doc.materials.get("Plate").map(String::as_str), Some("Steel"));
     assert!(s.kept_as_saved().is_empty());
+    crate::wait_for_kept_designs();
+}
+
+/// `s` saved as `file` in `dir` and opened again, and what that open says.
+fn saved_and_opened(s: &mut Session, dir: &std::path::Path, file: &str) -> (Session, String) {
+    let path = dir.join(file);
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    let said = warnings(&again.execute("doc.open", &json!({"path": path})).unwrap());
+    (again, said)
+}
+
+/// A kept body a later step removes is not shown: opened again, the design says nothing of it.
+#[test]
+fn the_open_says_nothing_of_a_kept_body_a_later_step_removes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    s.execute("solid.remove", &json!({"bodies": ["Block"]})).unwrap();
+    let (again, said) = saved_and_opened(&mut s, dir.path(), "removed.sc");
+    assert_eq!(again.kept_as_saved().len(), 1, "still kept before the Remove");
+    assert!(volumes(&again).iter().all(|(name, _)| name != "Block") && !said.contains("shown as it was saved"), "{said}");
+    crate::wait_for_kept_designs();
+}
+
+/// With the box that makes it suppressed, the features before a kept body build no rebuilt one: the
+/// body shown is the saved one, 10 x 20 x 40, and the open offers no rebuilt body. Use Rebuilt Body
+/// shows none either.
+#[test]
+fn the_open_offers_no_rebuilt_body_where_the_steps_before_build_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+    let block = s.doc.features.iter().find(|f| f.name == "Box1").unwrap().id;
+    s.execute("timeline.suppress", &json!({"feature": block, "suppressed": true})).unwrap();
+    let (mut again, said) = saved_and_opened(&mut s, dir.path(), "unbuilt.sc");
+    assert!((volume(&again, "Block") - 8000.0).abs() < 1e-6 && !said.contains("Use Rebuilt Body"), "{said}");
+    let used = again.execute("timeline.use_rebuilt", &json!({}));
+    assert!(used.as_ref().ok().is_none_or(|reply| reply["bodies"] == json!([])), "{used:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// A body kept twice (as in `a_body_kept_twice_switches_with_what_is_on_it`), saved with the history
+/// rolled back to the first saved body: that one is shown, 10 x 20 x 40, and the open says so, naming
+/// its own base feature. The second pair is behind the marker and hides nothing.
+#[test]
+fn the_open_says_a_body_kept_twice_and_rolled_back_is_shown_as_first_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let design = |r: u32| {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": block_saved_taller(dir.path())})).unwrap();
+        let min = s.model.state().body("Block").unwrap().measure().unwrap().bbox.min;
+        s.execute("solid.hole", &json!({"position": [min.x + 5.0, min.y + 5.0, min.z], "diameter": r, "through": true})).unwrap();
+        s
+    };
+    let (this_build, older) = (design(2), design(4));
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    let path = with_stale_model(dir.path(), "twice.sc", &this_build.doc, &saved);
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let kept = s.kept_as_saved();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    s.execute("timeline.roll_to", &json!({"feature": kept[0].base})).unwrap();
+    let first = s.doc.feature(kept[0].base).unwrap().name.clone();
+    let (again, said) = saved_and_opened(&mut s, dir.path(), "rolled.sc");
+    assert!((volume(&again, "Block") - 8000.0).abs() < 1e-6, "{:?}", volumes(&again));
+    assert!(said.contains(&format!("Block is shown as it was saved. The body as it was saved is kept, as the base feature {first},")), "{said}");
     crate::wait_for_kept_designs();
 }
 
@@ -1333,6 +1486,66 @@ fn a_piece_beside_a_kept_body_comes_back_with_its_cut() {
     crate::wait_for_kept_designs();
 }
 
+/// What a kept body holds already stays hidden behind it when it comes back, whether it is a body
+/// a join took in or a piece a later join and Move no longer mark as split off: every feature of
+/// these designs saved by 0.70.0 is suppressed and brought back, twice, and once more with the
+/// design saved and opened in between.
+#[test]
+fn what_a_kept_body_holds_does_not_come_back_beside_it() {
+    for (name, bytes) in [
+        ("joined pin", &include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc")[..]),
+        ("merged targets", &include_bytes!("../tests/fixtures/join-targets-merged-0.70.0.sc")[..]),
+        ("joined piece", &include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-0.70.0.sc")[..]),
+        ("moved piece", &include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc")[..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("design.sc");
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(s.design().kept_pieces.is_empty(), "{name}: everything is built, so there is nothing to write down");
+        let kept = s.kept_as_saved();
+        let first = kept.iter().map(|k| s.doc.feature_index(k.remove.unwrap_or(k.base)).unwrap()).min().expect("a body kept as saved");
+        let opened = volumes(&s);
+        let steps: Vec<u64> = s.doc.features[..first].iter().map(|f| f.id).collect();
+        for step in steps {
+            let same = |s: &Session, when: &str| {
+                let now = volumes(s);
+                let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
+                assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{name}, step {step}, {when}: {now:?}, opened {opened:?}");
+            };
+            for round in ["once", "twice"] {
+                for suppressed in [true, false] {
+                    s.execute("timeline.suppress", &json!({"feature": step, "suppressed": suppressed})).unwrap();
+                }
+                same(&s, round);
+            }
+            s.execute("timeline.suppress", &json!({"feature": step, "suppressed": true})).unwrap();
+            let off = dir.path().join(format!("without-{step}.sc"));
+            s.execute("file.save_as", &json!({"path": off})).unwrap();
+            let mut again = Session::default();
+            again.execute("doc.open", &json!({"path": off})).unwrap();
+            for s in [&mut s, &mut again] {
+                s.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+                same(s, "saved without it");
+            }
+            // Saved by a version that wrote nothing down: what lies in the kept body is hidden. The
+            // Moves left the piece of the last design outside it.
+            if name == "moved piece" {
+                continue;
+            }
+            let mut older = Session::default();
+            older.execute("doc.open", &json!({"path": off})).unwrap();
+            older.doc_mut().kept_pieces.clear();
+            older.kept_watch = Default::default();
+            older.watch_kept_bodies(true);
+            older.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+            same(&older, "saved without it by an older version");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// Two bodies are kept as saved, and a piece is hidden behind the second. A size changed and set
 /// back takes it away and brings it back: it is not taken for one that stood alone beside the first.
 #[test]
@@ -1352,6 +1565,210 @@ fn a_piece_hidden_behind_one_kept_body_does_not_stand_beside_another() {
     let now = volumes(&s);
     let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
     assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{now:?}, opened {opened:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// A body hidden behind a kept one is hidden again when the feature that makes it is suppressed and
+/// brought back, or has a size changed and set back: the kept body contains it, so it would be in the
+/// design twice (#44254). Also after Undo and Redo, and in a design saved with the feature suppressed
+/// or the size changed, except where a Move of the kept body alone left the other one outside it. The
+/// volumes are those the designs were saved with.
+#[test]
+fn a_body_in_a_kept_one_stays_hidden_when_its_feature_comes_back() {
+    let suppress = |feature: &str| [true, false].map(|off| ("timeline.suppress", json!({"feature": feature, "suppressed": off})));
+    let length = ["11", "10"].map(|length| ("timeline.edit", json!({"feature": "Box1", "set": {"length": length}})));
+    let hex = include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc").as_slice();
+    let tilted = include_bytes!("../tests/fixtures/tilted-pin-through-sleeve-0.70.0.sc").as_slice();
+    let merged = include_bytes!("../tests/fixtures/join-targets-merged-0.70.0.sc").as_slice();
+    let joined = include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-0.70.0.sc").as_slice();
+    let moved = include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc").as_slice();
+    let beside = include_bytes!("../tests/fixtures/notch-tip-parted-beside-another-0.70.0.sc").as_slice();
+    let one = |name: &'static str, volume: f64| vec![(name, volume)];
+    let cases = [
+        (hex, suppress("Cylinder2"), one("A", 8302.475)),
+        (tilted, suppress("Cylinder1"), one("A", 8696.52)),
+        (tilted, suppress("Cylinder2"), one("A", 8696.52)),
+        (merged, suppress("Cylinder1"), one("A", 37819.47)),
+        (joined, suppress("N1"), one("Block", 55.59)),
+        (joined, suppress("Extrude1"), one("Block", 55.59)),
+        (joined, suppress("Box2"), one("Block", 55.59)),
+        (moved, suppress("ST2"), one("Block", 50.88)),
+        (moved, suppress("E2"), one("Block", 50.88)),
+        (beside, length, vec![("Block", 36.25), ("Block (1)", 7.56)]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (file, [away, back], want) in &cases {
+        let as_opened = |s: &Session, when: &str| {
+            let mut now = volumes(s);
+            now.sort_by(|a, b| a.0.cmp(&b.0));
+            let same = now.len() == want.len() && now.iter().zip(want).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-2);
+            assert!(same, "{when}, {}: {now:?}, not {want:?}", away.1);
+        };
+        let run = |s: &mut Session, step: &(&str, Value)| {
+            s.execute(step.0, &step.1).unwrap();
+        };
+        let path = dir.path().join("design.sc");
+        std::fs::write(&path, file).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        as_opened(&s, "opened");
+        for round in 0..2 {
+            run(&mut s, away);
+            run(&mut s, back);
+            as_opened(&s, &format!("round {round}"));
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        as_opened(&s, "redone");
+        s.execute("edit.undo", &json!({})).unwrap();
+        run(&mut s, back);
+        as_opened(&s, "back after an undo");
+
+        if std::ptr::eq(*file, moved) {
+            continue;
+        }
+        run(&mut s, away);
+        let saved = dir.path().join("away.sc");
+        s.execute("file.save_as", &json!({"path": saved})).unwrap();
+        let mut again = Session::default();
+        again.execute("doc.open", &json!({"path": saved})).unwrap();
+        run(&mut again, back);
+        as_opened(&again, "opened again");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// Of two pieces that come back beside a kept body, the one that stood on its own stands again
+/// (#44174) and the one cut off the hidden body is hidden again, also where another cut makes it. A
+/// 30 x 10 x 10 block cut in two by a slit from x = 18 to 20: `A` with a notch, and `A (1)`, 1000 mm³.
+/// The design was saved by a build that cut the notch, 5 long, 3 deep instead of 2: `A` is kept with
+/// 1800 - 150 = 1650 mm³.
+#[test]
+fn a_piece_comes_back_as_it_was_beside_a_kept_body() {
+    let design = |depth: i32| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 30, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        for (name, x, length, z) in [("Slit", 18, 2, -1), ("Notch", 0, 5, 10 - depth)] {
+            let cut = json!({"name": name, "corner": [x, -1, z], "length": length, "width": 12, "height": 20, "operation": "cut", "targets": ["A"]});
+            s.execute("solid.box", &cut).unwrap();
+        }
+        s
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (now, older) = (design(2), design(3));
+    let path = with_stale_model(dir.path(), "notched.sc", &now.doc, &older.model.saved(&older.doc).unwrap());
+    let both = |s: &Session, when: &str| {
+        assert!(
+            volumes(s).len() == 2 && (volume(s, "A") - 1650.0).abs() < 1e-6 && (volume(s, "A (1)") - 1000.0).abs() < 1e-6,
+            "{when}: {:?}",
+            volumes(s)
+        );
+    };
+    let suppress = |s: &mut Session, feature: &str, suppressed: bool| {
+        s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": suppressed})).unwrap();
+    };
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    both(&s, "opened");
+    for _ in 0..2 {
+        suppress(&mut s, "Slit", true);
+        assert_eq!(volumes(&s).len(), 1, "{:?}", volumes(&s));
+        suppress(&mut s, "Slit", false);
+        both(&s, "the slit is back");
+    }
+    suppress(&mut s, "Slit", true);
+    let saved = dir.path().join("whole.sc");
+    s.execute("file.save_as", &json!({"path": saved})).unwrap();
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": saved})).unwrap();
+    suppress(&mut again, "Slit", false);
+    both(&again, "the slit is back in the design opened again");
+    suppress(&mut s, "Slit", false);
+
+    // The notch right through at x = 5 to 10 cuts the hidden body in two.
+    s.execute("timeline.edit", &json!({"feature": "Notch", "set": {"corner": [5, -1, -1]}})).unwrap();
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    for _ in 0..2 {
+        assert_eq!(s.model.state_before(remove).bodies.len(), 3);
+        both(&s, "the notch cut through");
+        suppress(&mut s, "Notch", true);
+        suppress(&mut s, "Notch", false);
+    }
+    both(&s, "the notch is back");
+
+    // The same cut by a new feature, in place of the notch.
+    s.execute("timeline.rollback", &json!({"position": s.doc.feature_index(remove).unwrap()})).unwrap();
+    s.execute("timeline.delete", &json!({"features": ["Notch"]})).unwrap();
+    let groove = json!({"name": "Groove", "corner": [5, -1, -1], "length": 5, "width": 12, "height": 20, "operation": "cut", "targets": ["A"]});
+    s.execute("solid.box", &groove).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    assert_eq!(s.model.state_before(remove).bodies.len(), 3);
+    both(&s, "another cut in its place");
+    crate::wait_for_kept_designs();
+}
+
+/// The hidden pin `B` stays known while the Remove feature that hides it is suppressed, and where
+/// another feature makes it in between: a size changed with the last cut of the pin off.
+#[test]
+fn a_hidden_body_stays_known_while_its_remove_feature_is_suppressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.sc");
+    let open = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let opened = volumes(&s);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        (s, opened)
+    };
+    let suppress = |s: &mut Session, feature: Value, suppressed: bool| {
+        s.execute("timeline.suppress", &json!({"feature": feature, "suppressed": suppressed})).unwrap();
+    };
+    let same = |s: &Session, opened: &[(String, f64)], when: &str| {
+        let now = volumes(s);
+        // Beside the rebuilt body, with its Remove feature suppressed, the kept one takes another name.
+        assert!(now.len() == 1 && (now[0].1 - opened[0].1).abs() < 1e-3, "{when}: {now:?}, opened {opened:?}");
+    };
+
+    let (mut s, opened) = open(include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc"));
+    let remove = s.kept_as_saved()[0].remove.unwrap();
+    suppress(&mut s, json!(remove), true);
+    for suppressed in [true, false] {
+        suppress(&mut s, json!("Cylinder2"), suppressed);
+    }
+    suppress(&mut s, json!(remove), false);
+    same(&s, &opened, "the Remove feature is back");
+    for suppressed in [true, false] {
+        suppress(&mut s, json!("Cylinder2"), suppressed);
+    }
+    same(&s, &opened, "the pin is back");
+
+    let (mut s, opened) = open(include_bytes!("../tests/fixtures/tilted-pin-through-sleeve-0.70.0.sc"));
+    let radius = |s: &mut Session, radius: &str| {
+        s.execute("timeline.edit", &json!({"feature": "Cylinder3", "set": {"radius": radius}})).unwrap();
+    };
+    radius(&mut s, "5.5");
+    suppress(&mut s, json!("Box1"), true);
+    radius(&mut s, "5");
+    suppress(&mut s, json!("Box1"), false);
+    same(&s, &opened, "a size changed in between");
+    crate::wait_for_kept_designs();
+}
+
+/// Another cut takes the name of the piece while its own cut is suppressed. The piece still comes
+/// back once that one is suppressed too.
+#[test]
+fn a_piece_comes_back_after_another_cut_had_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = bars_cut_in_two(dir.path());
+    s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": true})).unwrap();
+    s.execute("timeline.rollback", &json!({"position": 4})).unwrap();
+    let slit = json!({"corner": [-3.4, -6, -1], "length": 0.4, "width": 12, "height": 12, "operation": "cut", "targets": ["P"], "name": "Slit"});
+    s.execute("solid.box", &slit).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": "Slit", "suppressed": true})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": false})).unwrap();
+    both_pieces(&s, "after another cut");
     crate::wait_for_kept_designs();
 }
 
@@ -3706,6 +4123,8 @@ fn open_saved_model_keeps_a_new_linked_piece_and_the_box_that_had_its_name() {
             "{said}"
         );
         assert!(said.contains("B (2)") && said.contains(name) && !said.contains("Parting failed"), "{said}");
+        // The box is one body of 1000 mm³, saved and now.
+        assert!(!said.contains("1 body saved, 2 rebuilt") && !said.contains("2000.000 mm³"), "{said}");
         assert!(s.undo.is_empty(), "{said}");
     }
 }
@@ -4276,6 +4695,372 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
             opened.execute("solid.box", &json!({"corner": [50, 0, 0], "length": 1, "width": 1, "height": 1})).unwrap();
         }
     }
+}
+
+/// #40742: when a rebuild makes an extra body in a feature and shifts later bodies on by one name,
+/// the matching bodies keep their saved names on their parametric feature instead of being frozen
+/// as static `Saved Model` copies, so edits to earlier features still update them, the new piece is
+/// left out so the design opens as saved, and Undo right after opening restores the raw rebuild.
+#[test]
+fn a_rebuilt_body_that_only_shifted_by_name_stays_parametric() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Extrude of two plates (40x40x1 = 1600 mm³, 30x40x1 = 1200 mm³) where the rebuild inserts
+    //    a 5x5x1 = 25 mm³ middle piece, shifting `A (2)` to `A (3)`.
+    let mut old = Session::default();
+    old.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    old.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    old.execute("sketch.finish", &json!({})).unwrap();
+    old.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let saved = old.model.saved(&old.doc).unwrap();
+    assert_eq!(volumes(&old), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1200.0)]);
+
+    let mut rebuilt_doc_s = Session::default();
+    rebuilt_doc_s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    rebuilt_doc_s.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    rebuilt_doc_s.execute("sketch.finish", &json!({})).unwrap();
+    rebuilt_doc_s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc = (*rebuilt_doc_s.doc).clone();
+    doc.features[1].body_names = old.doc.features[1].body_names.clone();
+    let path = with_stale_model(dir.path(), "shifted.sc", &doc, &saved);
+
+    for (mut s, said) in opened_both_ways(&path) {
+        assert!(!said.contains("Saved Model"), "A (2) must not be frozen as a fixed copy: {said}");
+        assert!(said.contains("This version also builds A (3)") && said.contains("The design opens as saved"), "{said}");
+        assert!(s.kept_as_saved().is_empty(), "no body kept as fixed copy: {:?}", s.kept_as_saved());
+        assert_eq!(volumes(&s).len(), 2, "opens with saved bodies only: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+
+        // Editing the Extrude from 1 mm to 2 mm must update BOTH A and A (2).
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "new piece stays left out after edit: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 3200.0).abs() < 1e-6, "A after edit: {}", volume(&s, "A"));
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6, "A (2) after edit: {}", volume(&s, "A (2)"));
+
+        // Save and reopen: still parametric, no warnings, same volumes.
+        let again = dir.path().join("shifted_again.sc");
+        s.execute("file.save", &json!({"path": again})).unwrap();
+        for (reopened, resaid) in opened_both_ways(&again) {
+            assert!(resaid.is_empty(), "no warnings on reopen: {resaid}");
+            assert!((volume(&reopened, "A") - 3200.0).abs() < 1e-6);
+            assert!((volume(&reopened, "A (2)") - 2400.0).abs() < 1e-6);
+        }
+
+        // Undo the edit, then Undo the open adjustment -> raw rebuilt design (A (2) = 25, A (3) = 1200).
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 3, "raw rebuild after undo: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 25.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1200.0).abs() < 1e-6);
+    }
+
+    // 2. Three plates where the extra piece shifts two saved plates (`A (2)` -> `A (3)`, `A (3)` -> `A (4)`).
+    let mut old3 = Session::default();
+    old3.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    old3.execute("sketch.rectangle.two_point", &json!({"p0": [100, 0], "p1": [120, 40]})).unwrap();
+    old3.execute("sketch.finish", &json!({})).unwrap();
+    old3.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let saved3 = old3.model.saved(&old3.doc).unwrap();
+    assert_eq!(volumes(&old3), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1200.0), ("A (3)".to_string(), 800.0)]);
+
+    let mut new3 = Session::default();
+    new3.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    new3.execute("sketch.rectangle.two_point", &json!({"p0": [100, 0], "p1": [120, 40]})).unwrap();
+    new3.execute("sketch.finish", &json!({})).unwrap();
+    new3.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc3 = (*new3.doc).clone();
+    doc3.features[1].body_names = old3.doc.features[1].body_names.clone();
+    let path3 = with_stale_model(dir.path(), "shifted_three.sc", &doc3, &saved3);
+
+    for (mut s, said) in opened_both_ways(&path3) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert!(said.contains("This version also builds A (4)") && said.contains("The design opens as saved"), "{said}");
+        assert_eq!(volumes(&s).len(), 3, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 800.0).abs() < 1e-6);
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        assert!((volume(&s, "A") - 3200.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1600.0).abs() < 1e-6);
+    }
+
+    // 3. Mirrored, patterned, and moved copies whose saved name (`A (2)`) was taken by an extra
+    //    piece from Extrude, with a downstream in-place Move on `A (2)`.
+    let copy_cases: [(&str, &str, serde_json::Value); 3] = [
+        ("shifted_mirror.sc", "solid.mirror", json!({"bodies": ["A"], "plane": "YZ"})),
+        ("shifted_pattern.sc", "solid.pattern.rectangular", json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80})),
+        ("shifted_move.sc", "solid.move", json!({"bodies": ["A"], "translate": [80, 0, 0], "copy": true})),
+    ];
+    for (file, cmd, params) in copy_cases {
+        let mut old_c = Session::default();
+        old_c.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        old_c.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+        old_c.execute("sketch.finish", &json!({})).unwrap();
+        old_c.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+        old_c.execute(cmd, &params).unwrap();
+        old_c.execute("solid.move", &json!({"bodies": ["A (2)"], "translate": [0, 0, 5]})).unwrap();
+        let saved_c = old_c.model.saved(&old_c.doc).unwrap();
+        assert_eq!(volumes(&old_c), [("A".to_string(), 1600.0), ("A (2)".to_string(), 1600.0)], "{file}");
+
+        let mut new_c = Session::default();
+        new_c.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        new_c.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+        new_c.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [65, 5]})).unwrap();
+        new_c.execute("sketch.finish", &json!({})).unwrap();
+        new_c.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+        new_c.execute(cmd, &params).unwrap();
+        new_c.execute("solid.move", &json!({"bodies": ["A (2)"], "translate": [0, 0, 5]})).unwrap();
+        let mut doc_c = (*new_c.doc).clone();
+        doc_c.features[1].body_names = old_c.doc.features[1].body_names.clone();
+        doc_c.features[2].body_names = old_c.doc.features[2].body_names.clone();
+        let path_c = with_stale_model(dir.path(), file, &doc_c, &saved_c);
+
+        for (mut s, said) in opened_both_ways(&path_c) {
+            assert!(!said.contains("Saved Model"), "{file}: copy must not be frozen: {said}");
+            assert!(said.contains("This version also builds A (3)") && said.contains("The design opens as saved"), "{file}: {said}");
+            assert_eq!(volumes(&s).len(), 2, "{file}: {:?}", volumes(&s));
+            assert!((volume(&s, "A") - 1600.0).abs() < 1e-6, "{file}");
+            assert!((volume(&s, "A (2)") - 1600.0).abs() < 1e-6, "{file}");
+            let extrude = s.doc.features[1].name.clone();
+            s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+            assert!((volume(&s, "A") - 3200.0).abs() < 1e-6, "{file}");
+            assert!((volume(&s, "A (2)") - 3200.0).abs() < 1e-6, "{file}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(volumes(&s).len(), 3, "{file}: raw rebuild after undo: {:?}", volumes(&s));
+        }
+    }
+
+    // 4. Mixed case: `A` genuinely changed shape (1600 -> 1520 mm³) while `A (2)` (1200 mm³) only
+    //    shifted because of a 25 mm³ extra piece. `A` is kept as saved, `A (2)` stays parametric,
+    //    and the new 25 mm³ `A (3)` is left out.
+    let mut mixed_new = Session::default();
+    mixed_new.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [38, 40]})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [45, 0], "p1": [50, 5]})).unwrap();
+    mixed_new.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    mixed_new.execute("sketch.finish", &json!({})).unwrap();
+    mixed_new.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc_mixed = (*mixed_new.doc).clone();
+    doc_mixed.features[1].body_names = old.doc.features[1].body_names.clone();
+    let path_mixed = with_stale_model(dir.path(), "shifted_mixed.sc", &doc_mixed, &saved);
+
+    for (mut s, said) in opened_both_ways(&path_mixed) {
+        assert!(said.contains("A Saved Model") && !said.contains("A (2) Saved Model"), "{said}");
+        assert!(said.contains("This version also builds A (3)") && said.contains("left out with A"), "{said}");
+        assert_eq!(volumes(&s).len(), 2, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        let extrude = s.doc.features[1].name.clone();
+        s.execute("timeline.edit", &json!({"feature": extrude, "set": {"extent.distance": 2}})).unwrap();
+        // `A` stays frozen at 1600 mm³, while `A (2)` updates parametrically to 2400 mm³.
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 2400.0).abs() < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 3, "raw rebuild after undo: {:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1520.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 25.0).abs() < 1e-6);
+        assert!((volume(&s, "A (3)") - 1200.0).abs() < 1e-6);
+    }
+
+    // 5. Non-conflicting extra output (`A (3)`) keeps its own free name when a displaced sibling
+    //    (`A (2)` that stole a mirrored copy's name) gets a fresh name (`A (4)`), both new pieces
+    //    are left out so the design opens as saved (#37589), and reordered outputs move
+    //    `requested_body_names` without duplicating requests across slots.
+    let mut old_m2 = Session::default();
+    old_m2.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    old_m2.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+    old_m2.execute("sketch.finish", &json!({})).unwrap();
+    old_m2.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    old_m2.execute("solid.mirror", &json!({"bodies": ["A"], "plane": "YZ"})).unwrap();
+    let saved_m2 = old_m2.model.saved(&old_m2.doc).unwrap();
+
+    let mut new_m2 = Session::default();
+    new_m2.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [10, 0], "p1": [50, 40]})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [65, 5]})).unwrap();
+    new_m2.execute("sketch.rectangle.two_point", &json!({"p0": [70, 0], "p1": [76, 6]})).unwrap();
+    new_m2.execute("sketch.finish", &json!({})).unwrap();
+    new_m2.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    new_m2.execute("solid.mirror", &json!({"bodies": ["A"], "plane": "YZ"})).unwrap();
+    let mut doc_m2 = (*new_m2.doc).clone();
+    doc_m2.features[1].body_names = old_m2.doc.features[1].body_names.clone();
+    doc_m2.features[2].body_names = old_m2.doc.features[2].body_names.clone();
+    let path_m2 = with_stale_model(dir.path(), "shifted_two_extra.sc", &doc_m2, &saved_m2);
+    for (mut s, said) in opened_both_ways(&path_m2) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert_eq!(s.doc.features[1].body_names, vec!["A", "A (4)", "A (3)"]);
+        assert!(said.contains("This version also builds A (4)") && said.contains("This version also builds A (3)"), "{said}");
+        assert_eq!(volumes(&s).len(), 2, "{:?}", volumes(&s));
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1600.0).abs() < 1e-6);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(volumes(&s).len(), 4, "raw rebuild after undo: {:?}", volumes(&s));
+    }
+
+    let mut swapped = Session::default();
+    swapped.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+    swapped.execute("sketch.rectangle.two_point", &json!({"p0": [60, 0], "p1": [90, 40]})).unwrap();
+    swapped.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [40, 40]})).unwrap();
+    swapped.execute("sketch.finish", &json!({})).unwrap();
+    swapped.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1, "operation": "new", "body_name": "A"})).unwrap();
+    let mut doc_swapped = (*swapped.doc).clone();
+    doc_swapped.features[1].body_names = vec!["A".into(), "A (2)".into()];
+    doc_swapped.features[1].requested_body_names = vec!["A".into()];
+    let path_swapped = with_stale_model(dir.path(), "swapped_requests.sc", &doc_swapped, &saved);
+    for (s, said) in opened_both_ways(&path_swapped) {
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert!((volume(&s, "A") - 1600.0).abs() < 1e-6);
+        assert!((volume(&s, "A (2)") - 1200.0).abs() < 1e-6);
+        assert_eq!(s.doc.features[1].requested_body_names, vec!["", "A"]);
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// #41547: a design holds a linked block A (40 mm cube, 64,000 mm³) and a body B (20 mm cube,
+/// 8,000 mm³, overlapping A by 10 × 20 × 20 = 4,000 mm³). Saved with C1 (A cut by B) failing and
+/// a later C2 (B joined with or cut by a 10 mm cube D/K, 1,000 mm³) building, opening in a build
+/// where C1 succeeds cuts A to 60,000 mm³ and leaves C2 failing: B is kept as saved (9,000 or
+/// 7,000 mm³) and D/K must be left out even though linked A is shown as rebuilt. Conversely, if
+/// the failing Join targeted linked A itself, its tool stays so nothing is lost.
+#[test]
+fn a_body_used_up_by_a_later_combine_is_left_out_beside_a_linked_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let linked_part = {
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 40, "width": 40, "height": 40, "corner": [0, 0, 0]})).unwrap();
+        let path = dir.path().join("linked_a.sc");
+        part.execute("file.save", &json!({"path": path})).unwrap();
+        path
+    };
+
+    // Cases 1 & 2: C1 (A cut by B) failed when saved and succeeds now; C2 (Join D or Cut K on B)
+    // built when saved and fails now. Linked A is shown as rebuilt (60,000), B is kept as saved
+    // (9,000 or 7,000), and D/K is left out.
+    for (op, tool_name, corner, want_b) in [("join", "D", [50, 15, 15], 9_000.0), ("cut", "K", [40, 15, 15], 7_000.0)] {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": 20, "width": 20, "height": 20, "corner": [30, 10, 10], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let c1 = s.doc.features.last().unwrap().id;
+        // Make C1 fail while saving so B survives for C2.
+        let mut failing_c1 = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = failing_c1.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("Missing".into()));
+        }
+        s.set_doc(failing_c1);
+        s.refresh();
+        assert_eq!(volumes(&s).len(), 2, "{op}: C1 failed as saved: {:?}", volumes(&s));
+        s.execute("solid.box", &json!({"body_name": tool_name, "length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "B", "tools": [tool_name], "operation": op})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "{op}: C2 built as saved: {:?}", volumes(&s));
+        assert!((volume(&s, "B") - want_b).abs() < 1e-6, "{op}: {:?}", volumes(&s));
+        let saved = s.model.saved(&s.doc).unwrap();
+        // Now let C1 build on rebuild (remove the missing tool), so C1 consumes B and C2 fails.
+        let mut working_c1 = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = working_c1.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.retain(|t| t.0 != "Missing");
+        }
+        let path = with_stale_model(dir.path(), &format!("linked_{op}.sc"), &working_c1, &saved);
+        for (mut opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "{op}: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "{op}: {now:?}\n{said}");
+            assert!((volume(&opened, "B") - want_b).abs() < 1e-6, "{op}: {now:?}\n{said}");
+            assert!(opened.model.state().body(tool_name).is_none(), "{op}: {tool_name} should be left out: {now:?}\n{said}");
+            assert!(said.contains(&format!("{tool_name} is left out")), "{op}: {said}");
+            // Undo restores the rebuilt state: A cut (60,000), B consumed, D/K back (1,000).
+            opened.execute("edit.undo", &json!({})).unwrap();
+            let undone = volumes(&opened);
+            assert_eq!(undone.len(), 2, "{op} undo: {undone:?}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "{op} undo: {undone:?}");
+            assert!((volume(&opened, tool_name) - 1_000.0).abs() < 1e-6, "{op} undo: {undone:?}");
+        }
+    }
+
+    // Case 3: a failing Join whose own target IS linked A (which is shown as rebuilt, not kept
+    // as saved) must keep its tool D so D is not lost from the design.
+    {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "D", "length": 10, "width": 10, "height": 10, "corner": [40, 15, 15], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["D"], "operation": "join"})).unwrap();
+        assert!((volume(&s, "A") - 65_000.0).abs() < 1e-6, "{:?}", volumes(&s));
+        let saved = s.model.saved(&s.doc).unwrap();
+        let join = s.doc.features.last().unwrap().id;
+        let mut failing_join = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = failing_join.feature_mut(join).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        let path = with_stale_model(dir.path(), "linked_target_fails.sc", &failing_join, &saved);
+        for (opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "linked target: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 64_000.0).abs() < 1e-6, "linked target: {now:?}\n{said}");
+            assert!((volume(&opened, "D") - 1_000.0).abs() < 1e-6, "linked target: {now:?}\n{said}");
+            assert!(!said.contains("D is left out"), "linked target: {said}");
+        }
+    }
+
+    // Case 4: linked A differs (not kept, so no kept candidates at all), while an unrelated
+    // failing Intersect(X, Y) leaves X matching saved: Y must still be left out.
+    {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": 20, "width": 20, "height": 20, "corner": [30, 10, 10], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let c1 = s.doc.features.last().unwrap().id;
+        // Make C1 fail when saved, and remove B so only A differs on rebuild.
+        let mut doc = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("Missing".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        s.execute("solid.remove", &json!({"bodies": ["B"]})).unwrap();
+        // Unrelated X (10 mm cube) inside Y (20 mm cube): Intersect(X, Y) leaves X unchanged at 1,000.
+        s.execute("solid.box", &json!({"body_name": "X", "length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"body_name": "Y", "length": 20, "width": 20, "height": 20, "corner": [95, -5, -5], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "X", "tools": ["Y"], "operation": "intersect"})).unwrap();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let intersect = s.doc.features.last().unwrap().id;
+        let mut rebuilt_doc = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = rebuilt_doc.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.retain(|t| t.0 != "Missing");
+        }
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = rebuilt_doc.feature_mut(intersect).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("X".into()));
+        }
+        let path = with_stale_model(dir.path(), "linked_plus_unchanged_target.sc", &rebuilt_doc, &saved);
+        for (opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "unchanged target: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "unchanged target: {now:?}\n{said}");
+            assert!((volume(&opened, "X") - 1_000.0).abs() < 1e-6, "unchanged target: {now:?}\n{said}");
+            assert!(opened.model.state().body("Y").is_none(), "Y should be left out: {now:?}\n{said}");
+            assert!(said.contains("Y is left out"), "unchanged target: {said}");
+        }
+    }
+    crate::wait_for_kept_designs();
 }
 
 /// What the features of `s` say on their timeline rows, beside warnings: each feature's name with it.
