@@ -113,7 +113,8 @@ fn copied_among(doc: &Document, frames: &[Placed], copies: &[(Vec<u64>, Vec<u64>
 /// What a command did to the copies of component patterns, `before` it and now: the welds between
 /// the parts patterned are made again between the parts of each new copy, and those wholly on
 /// copies that are gone go with them. A copy that stays keeps its welds as they are, so one the
-/// user deleted or changed there is not made again.
+/// user deleted or changed there is not made again. A copy at rest past its pattern's count
+/// ([`solidcraft_doc::config::ConfigTable::resting_copies`]) counts as gone, and as new when it is back.
 pub(crate) fn follow_patterns(s: &mut Session, before: &Document) -> WeldsAlong {
     let mut out = WeldsAlong::default();
     if s.doc.welds.is_empty() {
@@ -123,7 +124,9 @@ pub(crate) fn follow_patterns(s: &mut Session, before: &Document) -> WeldsAlong 
         let kinds = doc.features.iter().map(|f| &f.kind);
         kinds.filter_map(|k| if let FeatureKind::Pattern { occurrences, .. } = k { Some(occurrences.clone()) } else { None }).collect()
     };
-    let is: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let there =
+        |doc: &Document| -> BTreeSet<u64> { doc.occurrences.iter().map(|o| o.id).filter(|id| !doc.configs.resting_copies.contains(id)).collect() };
+    let is = there(&s.doc);
     let gone: BTreeSet<u64> = copies_of(before).into_iter().flatten().filter(|id| !is.contains(id)).collect();
     if !gone.is_empty() {
         let frames = before.body_frames_with_source(&s.model.state());
@@ -131,7 +134,7 @@ pub(crate) fn follow_patterns(s: &mut Session, before: &Document) -> WeldsAlong 
             frames.iter().filter(|(_, _, _, path, _)| path.iter().any(|id| gone.contains(id))).map(|(name, ..)| name.as_str()).collect();
         take_away(s, before, &parts);
     }
-    let was: BTreeSet<u64> = before.occurrences.iter().map(|o| o.id).collect();
+    let was = there(before);
     if is.is_subset(&was) {
         return out;
     }

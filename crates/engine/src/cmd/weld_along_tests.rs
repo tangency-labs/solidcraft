@@ -94,6 +94,23 @@ fn a_pattern_of_components_takes_the_weld_along() {
     assert_eq!(s.doc.welds.len(), 1);
 }
 
+/// #46573: a row with fewer copies takes the weld on the copies it leaves out away, as a lower count does, though
+/// the copies stay in the design; the row with all of them has it at 400 again.
+#[test]
+fn a_row_with_fewer_copies_takes_their_weld_away_and_brings_it_back() {
+    let mut s = welded(0);
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Plate", "Stem"], "dir1": [0, 1, 0], "count1": "n", "spacing1": 200}));
+    run(&mut s, "config.configure", json!({"params": ["n"]}));
+    run(&mut s, "config.row", json!({"name": "Two", "values": {"param:n": "2"}}));
+    run(&mut s, "config.activate", json!({"row": "Two"}));
+    assert_eq!(s.doc.welds.len(), 2);
+    assert!(weld_at(&s, 200.0) && !weld_at(&s, 400.0));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    assert_eq!(s.doc.welds.len(), 3);
+    assert!(weld_at(&s, 200.0) && weld_at(&s, 400.0));
+}
+
 /// Both parts in one component, pasted as new 200 along y: the copy has bodies of its own names,
 /// and its weld lies on those.
 #[test]

@@ -1202,7 +1202,10 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id);
+    let at_rest = source.resting_copies_without(|id| feats.iter().any(|f| f.id == id));
+    let comes = |o: &&Occurrence| {
+        selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id) && !at_rest.contains(&o.id)
+    };
     for old in source.occurrences.iter().filter(comes) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;
@@ -2162,6 +2165,13 @@ fn build_to(
         inside.remove(&0);
         scratch.doc_mut().clone_suppression_configs(&features, &inside, &joint_map)?;
     } else {
+        // Where the configuration table comes along afterwards, so does what its active row did: a
+        // copy it left out is not taken for one past a count the user lowered.
+        if origin.with_configs {
+            let configs = &mut scratch.doc_mut().configs;
+            configs.resting_copies.extend(source.configs.resting_copies.iter().filter_map(|id| occurrences.get(id)));
+            configs.patterns_to_place.extend(source.configs.patterns_to_place.iter().filter_map(|id| features.get(id)));
+        }
         // A motion link's offset expression names the other design's parameters, so the copy
         // keeps the offset as a number, as a linked design's carried links do (#34095).
         for link in scratch.doc_mut().assembly.links.iter_mut().skip(links_before) {

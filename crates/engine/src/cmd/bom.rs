@@ -537,7 +537,8 @@ struct LinkedWelds {
     csv: String,
 }
 
-/// How many times component `component` is placed in component `source` (0: the design).
+/// How many times component `component` is placed in component `source` (0: the design), without the copies at
+/// rest past a pattern's count.
 fn placed(doc: &solidcraft_doc::Document, source: u64, component: u64, deep: usize) -> u64 {
     if component == source {
         return 1;
@@ -546,7 +547,8 @@ fn placed(doc: &solidcraft_doc::Document, source: u64, component: u64, deep: usi
     if deep > doc.components.len() {
         return 0;
     }
-    doc.occurrences.iter().filter(|o| o.component == component).map(|o| placed(doc, source, o.parent, deep + 1)).sum()
+    let there = |o: &&solidcraft_doc::Occurrence| o.component == component && !doc.configs.resting_copies.contains(&o.id);
+    doc.occurrences.iter().filter(there).map(|o| placed(doc, source, o.parent, deep + 1)).sum()
 }
 
 /// Adds to `found` the welds of the designs linked in component `source` of `s`, and of those linked in them; to `unread` the

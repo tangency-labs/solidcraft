@@ -470,15 +470,20 @@ pub(crate) fn refit(s: &mut Session, mut was: Vec<Welded>) -> Result<()> {
     if points.is_empty() { Ok(()) } else { place_sketch::take_out(s, points) }
 }
 
+/// How many placements component `comp` has in `doc`: those of a suppressed or rolled back pattern too, but not a
+/// copy at rest past the count of its pattern ([`solidcraft_doc::config::ConfigTable::resting_copies`]).
+fn kept_count(doc: &Document, comp: u64) -> usize {
+    doc.occurrences.iter().filter(|o| o.component == comp && !doc.configs.resting_copies.contains(&o.id)).count()
+}
+
 /// [`refit`] for the copies of a pattern that went since `before`, however it came to make fewer (edited, or a parameter
 /// it reads). A copy that a suppressed or rolled back pattern only does not show is not gone, and its foot stays.
 ///
 /// # Errors
 /// The model cannot be placed.
 pub(crate) fn trim(s: &mut Session, before: &Document) -> Result<()> {
-    let count = |doc: &Document, comp: u64| doc.occurrences.iter().filter(|o| o.component == comp).count();
     let held = s.doc.weld_parts.iter().filter_map(|(comp, record)| Some((*comp, record.weld?)));
-    let fewer = held.filter(|(comp, _)| count(&s.doc, *comp) < count(before, *comp));
+    let fewer = held.filter(|(comp, _)| kept_count(&s.doc, *comp) < kept_count(before, *comp));
     // (what was deleted by hand is out of the weld by now)
     let lost = fewer.filter(|(comp, weld)| {
         let there: BTreeSet<String> = frames(s, *comp).into_iter().map(|(name, _)| name).collect();
@@ -666,12 +671,11 @@ fn drawn_elsewhere(s: &Session, was: &ModelState, world: &ModelState) -> bool {
 /// ([`lay_again`]), and of studs that were moved over those of another weld, by their placement or
 /// by their own features, which no weld command looked at.
 pub(crate) fn told_since(s: &Session, before: &Document, was: Option<&ModelState>) -> Vec<String> {
-    let count = |doc: &Document, comp: u64| doc.occurrences.iter().filter(|o| o.component == comp).count();
     let there = |id: u64| s.doc.welds.iter().any(|w| w.id == id);
     let mut told = Vec::new();
     for (comp, record) in &s.doc.weld_parts {
         if before.weld_parts.contains_key(comp)
-            && count(&s.doc, *comp) < count(before, *comp)
+            && kept_count(&s.doc, *comp) < kept_count(before, *comp)
             && let Some(weld) = s.doc.welds.iter().find(|w| Some(w.id) == record.weld && !w.suppressed)
             && let Ok(world) = s.world_state()
         {
@@ -681,7 +685,7 @@ pub(crate) fn told_since(s: &Session, before: &Document, was: Option<&ModelState
                 told.push(format!("{} is kept without beads there, as {} is not in the design now.", weld.name(), gone.join(", ")));
             }
         }
-        let more = before.weld_parts.contains_key(comp) && count(&s.doc, *comp) > count(before, *comp);
+        let more = before.weld_parts.contains_key(comp) && kept_count(&s.doc, *comp) > kept_count(before, *comp);
         if !(more && record.weld.is_some_and(there)) {
             continue;
         }

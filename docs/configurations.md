@@ -79,6 +79,14 @@ coordinates is that point where this occurrence shows the component. When a row 
 occurrence of the active component, world coordinates are taken at its first occurrence as the
 design has it, and what is made shows there once a row places it again.
 
+## Change how many copies a pattern of components has
+
+A parameter column can drive the count of a pattern of components. A row with a lower count leaves
+the copies past it out of the model, the mass properties and the bill of materials, with the
+joints on them. They stay in the design, as a suppressed occurrence does, so a row with the higher
+count brings back the same copies with their joints, contact sets, exploded moves and motion keys.
+Lowering the count by hand removes the copies it placed and what refers to them.
+
 ## Suppress a weld
 
 **Add Column** lists the design's welds as **Suppress Weld: …**, each by its name and number with

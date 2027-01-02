@@ -7179,15 +7179,20 @@ fn stays_with_the_names(left: &[String]) -> String {
 /// placement, with its ids and joints, or for a placement the pattern did not copy before the block
 /// `placed` for it, the copies the edit's own constructor placed. `None` when the edit both adds a
 /// placement and changes how many copies each has, so that the blocks differ in length: every copy
-/// is then the constructor's, as when the pattern's components change.
+/// is then the constructor's, as when the pattern's components change. Copies at rest past the
+/// count ([`solidcraft_doc::config::ConfigTable::resting_copies`]) are no such difference: a new
+/// block gets ids of no placement in their stead, which the pattern fills as it is placed.
 fn edited_pattern_copies(
-    doc: &solidcraft_doc::Document,
+    doc: &mut solidcraft_doc::Document,
     (before, was_seeded, copies): (&[u64], &[u64], &[u64]),
     (after, seeds, placed): (&[u64], &[u64], &[u64]),
 ) -> Option<Vec<u64>> {
     let per = copies.len().checked_div(before.len())?;
     let placed_per = placed.len().checked_div(after.len())?;
-    let source = |components: &[u64], seeds: &[u64], listing: usize| doc.pattern_seed_at(components, seeds, listing).map(|o| o.id);
+    let at_rest = copies.iter().take(per).filter(|id| doc.configs.resting_copies.contains(*id)).count();
+    let source = |doc: &solidcraft_doc::Document, components: &[u64], seeds: &[u64], listing: usize| {
+        doc.pattern_seed_at(components, seeds, listing).map(|o| o.id)
+    };
     let block = |of: &[u64], listing: usize, per: usize| {
         let start = listing.saturating_mul(per);
         of.get(start..start.saturating_add(per)).map(<[u64]>::to_vec)
@@ -7195,9 +7200,10 @@ fn edited_pattern_copies(
     let mut used = vec![false; before.len()];
     let mut edited = Vec::with_capacity(after.len().saturating_mul(per));
     for (listing, component) in after.iter().enumerate() {
-        let old = source(after, seeds, listing).and_then(|seed| {
-            (0..before.len())
-                .find(|old| used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(before, was_seeded, *old) == Some(seed))
+        let old = source(doc, after, seeds, listing).and_then(|seed| {
+            (0..before.len()).find(|old| {
+                used.get(*old) == Some(&false) && before.get(*old) == Some(component) && source(doc, before, was_seeded, *old) == Some(seed)
+            })
         });
         match old {
             Some(old) => {
@@ -7206,7 +7212,12 @@ fn edited_pattern_copies(
                 }
                 edited.extend(block(copies, old, per)?);
             }
-            None if placed_per == per => edited.extend(block(placed, listing, per)?),
+            None if placed_per == per || placed_per.saturating_add(at_rest) == per => {
+                edited.extend(block(placed, listing, placed_per)?);
+                for _ in placed_per..per {
+                    edited.push(doc.allocate_model_id().ok()?);
+                }
+            }
             None => return None,
         }
     }
@@ -8228,7 +8239,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
                 // loses its own (#34928).
                 let edited = if picked_placements {
                     edited_pattern_copies(
-                        &trial.doc,
+                        trial.doc_mut(),
                         (components.as_slice(), was_seeded.as_slice(), occurrences.as_slice()),
                         (after.as_slice(), seeds.as_slice(), copies.as_slice()),
                     )

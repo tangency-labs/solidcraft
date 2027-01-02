@@ -820,7 +820,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         let (_, copy_joints) = s.doc_mut().remove_pattern_seeds(&placement)?;
         s.visibility.hidden_joints.retain(|h| !copy_joints.contains(h));
         joints.extend(copy_joints);
-        if s.doc.occurrences.iter().filter(|x| x.component == component).count() > 1 {
+        // A copy at rest past its pattern's count is no placement the component could stay for. One
+        // chosen itself, by its id, goes alone.
+        let resting = &s.doc.configs.resting_copies;
+        let others = s.doc.occurrences.iter().filter(|x| x.id != id && x.component == component && !resting.contains(&x.id)).count();
+        if others > 0 || resting.contains(&id) {
             // The joints on it and the other assembly records naming it go with it: left behind,
             // a joint stays in the Browser joined to nothing (#7749).
             let gone = s.doc_mut().remove_occurrences(&placement);

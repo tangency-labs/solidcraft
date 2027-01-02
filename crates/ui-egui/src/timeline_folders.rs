@@ -350,7 +350,9 @@ pub(crate) fn folder_chip(
         || (!folder.open && history.folders.joints.get(&folder.id).is_some_and(|j| j.iter().any(|j| app.tree.picked_joints.contains(j))));
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
     // (a weld-on part is one step to the user: its icon, and how many of it there are)
-    let placed = weld_part.map(|part| app.session.doc.occurrences.iter().filter(|o| o.component == part).count());
+    let doc = &app.session.doc;
+    let there = |o: &&solidcraft_engine::doc::Occurrence, part: u64| o.component == part && !doc.configs.resting_copies.contains(&o.id);
+    let placed = weld_part.map(|part| doc.occurrences.iter().filter(|o| there(o, part)).count());
     let chip = HistoryGroupChip {
         icon,
         name: if weld_part.is_some() { "" } else { &name },

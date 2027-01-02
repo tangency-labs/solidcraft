@@ -1396,7 +1396,8 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
-    /// The occurrences that place nothing now: the copies of inactive component patterns, the
+    /// The occurrences that place nothing now: the copies of inactive component patterns, the copies
+    /// past the count a configuration lowered ([`crate::config::ConfigTable::resting_copies`]), the
     /// placements the active configuration suppresses ([`crate::config::Column::SuppressOccurrence`]),
     /// and what only those placements reach. They remain in the design so their identity and
     /// assembly references survive suppression and history rollback.
@@ -1405,13 +1406,16 @@ impl Document {
             return std::collections::BTreeSet::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
+        // Only a copy that is still in a pattern's list rests: the pattern is what brings it back.
+        let resting = &self.configs.resting_copies;
         let mut inactive: std::collections::BTreeSet<_> = self
             .features
             .iter()
             .enumerate()
-            .filter(|(index, feature)| *index >= marker || feature.suppressed)
-            .filter_map(|(_, feature)| match &feature.kind {
-                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
+            .map(|(index, feature)| (index >= marker || feature.suppressed, feature))
+            .filter(|(off, _)| *off || !resting.is_empty())
+            .filter_map(|(off, feature)| match &feature.kind {
+                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().filter(move |id| off || resting.contains(*id))),
                 _ => None,
             })
             .flatten()
@@ -1430,6 +1434,24 @@ impl Document {
             }
         }
         self.with_unreached(inactive)
+    }
+
+    /// The copies at rest ([`crate::config::ConfigTable::resting_copies`]) of the patterns that are not
+    /// among `features`, the ones taken into another design or a copy: without its pattern nothing
+    /// holds such a copy back, so it would show there.
+    pub fn resting_copies_without(&self, features: impl Fn(u64) -> bool) -> std::collections::BTreeSet<u64> {
+        let mut resting = self.configs.resting_copies.clone();
+        for f in &self.features {
+            if resting.is_empty() {
+                break;
+            }
+            if let crate::FeatureKind::Pattern { occurrences, .. } = &f.kind
+                && features(f.id)
+            {
+                resting.retain(|id| !occurrences.contains(id));
+            }
+        }
+        resting
     }
 
     /// [`Self::inactive_pattern_occurrences`] with what only those placements hold, also while no
@@ -1572,6 +1594,7 @@ impl Document {
     }
 
     /// Active component-pattern copies mapped to their seed occurrence id.
+    /// A copy at rest ([`crate::config::ConfigTable::resting_copies`]) is not active.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
@@ -1596,6 +1619,7 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
+        let resting = &self.configs.resting_copies;
         // The patterns that lost a seed, and the ones that copy them.
         let mut stopped = std::collections::HashSet::new();
         let mut out = std::collections::BTreeMap::new();
@@ -1631,6 +1655,8 @@ impl Document {
                         }
                     }
                 }
+                // The copies at rest are after the placed ones, which alone line up with the sources.
+                let occurrences: Vec<u64> = occurrences.iter().copied().filter(|id| by_id.contains_key(id) && !resting.contains(id)).collect();
                 let each = occurrences.len().checked_div(sources.len()).unwrap_or(0);
                 let lines_up = each > 0
                     && each.saturating_mul(sources.len()) == occurrences.len()
@@ -1667,7 +1693,7 @@ impl Document {
                     let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { continue };
                     let start = listing.saturating_mul(per);
                     let block = occurrences.get(start..start.saturating_add(per)).unwrap_or(&[]);
-                    for &id in std::iter::once(&seed.id).chain(block) {
+                    for &id in std::iter::once(&seed.id).chain(block.iter().filter(|id| !resting.contains(*id))) {
                         if seen.insert(id) {
                             placed.push(id);
                         }
@@ -1682,7 +1708,7 @@ impl Document {
                     (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
                 for (i, &copy_id) in occurrences.iter().enumerate() {
                     let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
-                    if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                    if resting.contains(&copy_id) || i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
                         continue;
                     }
                     if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
@@ -1694,7 +1720,7 @@ impl Document {
             // A chained pattern's lineage is walked once per component, not once per copy.
             let mut chained = std::collections::HashMap::new();
             for (i, &copy_id) in occurrences.iter().enumerate() {
-                if i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
+                if resting.contains(&copy_id) || i.checked_div(per).and_then(|listing| lost.get(listing)) == Some(&true) {
                     continue;
                 }
                 let Some(&comp) = by_id.get(&copy_id) else { continue };

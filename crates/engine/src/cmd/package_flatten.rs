@@ -223,6 +223,10 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     for body in bodies {
         flat.keep_material_in_force(body);
     }
+    // The copies a configuration left out, which the pattern and the table held back: both go.
+    if !flat.configs.resting_copies.is_empty() {
+        flat.remove_occurrences(&doc.configs.resting_copies);
+    }
     flat.features.clear();
     flat.marker = None;
     flat.params.clear();
