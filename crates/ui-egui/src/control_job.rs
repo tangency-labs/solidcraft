@@ -285,6 +285,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // runs ahead with the changes ([`AHEAD_AREAS`]), and the window's run finds its report kept
     // (`Session::mesh_checks`).
     "mesh.check",
+    // Builds the design again for each other configuration that a drawing's view draws.
+    "document.standards",
     // Builds the design up to the pick as a checkpoint has it.
     INSPECT_PICK,
     // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The

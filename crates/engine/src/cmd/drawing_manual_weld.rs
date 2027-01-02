@@ -61,7 +61,7 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
 }
 
 /// A drawn convention's name, as a weld's `symbol_standard` names it.
-fn standard_word(convention: Convention) -> &'static str {
+pub(super) fn standard_word(convention: Convention) -> &'static str {
     match convention {
         Convention::Iso2553_2019A { .. } => "iso2553_2019_a",
         Convention::Iso2553_2019B => "iso2553_2019_b",
