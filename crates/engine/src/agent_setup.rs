@@ -558,8 +558,13 @@ fn remove_member(text: &mut String, obj: &Obj, i: usize) {
     } else {
         // The only member. Comments around it stay.
         let before = text.get(obj.open + 1..m.key_at).unwrap_or_default().trim_end();
-        let after = text.get(m.val.1..obj.close).unwrap_or_default().trim_start();
-        let after = after.strip_prefix(',').unwrap_or(after).trim_start();
+        // A comma after the entry goes with it, also behind a comment.
+        let mut after = text.get(m.val.1..obj.close).unwrap_or_default().to_string();
+        let comma = skip_ws(text.as_bytes(), m.val.1).ok().filter(|&i| text.as_bytes().get(i) == Some(&b','));
+        if let Some(i) = comma {
+            after.remove(i - m.val.1);
+        }
+        let after = after.trim();
         let rest = if after.is_empty() && before.is_empty() {
             String::new()
         } else {
@@ -1114,6 +1119,14 @@ mod tests {
         assert!(t.contains("/* keep */"), "{t}");
         assert_eq!(edit_json(&mut t, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
         assert!(t.contains("/* keep */") && !t.contains("solidcraft"), "{t}");
+
+        // A comment between the only entry and a comma after it: the comma goes with the entry.
+        for gap in [" /* mine */", " // mine\n    "] {
+            let mut src = v2(&format!(r#""solidcraft": {{"type": "local", "command": ["{EXE}", "mcp"]}}{gap},"#));
+            assert_eq!(edit_json(&mut src, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+            assert!(src.contains(gap.trim()), "{src}");
+            assert_eq!(parse(&src.replace("/* mine */", "")), json!({"mcp": {"servers": {}}}), "{src}");
+        }
 
         // A V1 server called `servers` with an escaped `type`, or only switched off, is no list.
         for old in [r#"{"type": "\u006cocal", "command": ["o"]}"#, r#"{"enabled": false}"#] {
