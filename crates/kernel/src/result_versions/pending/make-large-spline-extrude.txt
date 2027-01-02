@@ -1,0 +1,1 @@
+make: straight extrusions keep each spline flank of a large gear on one face (#41981)

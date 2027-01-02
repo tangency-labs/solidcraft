@@ -412,16 +412,103 @@ pub(crate) fn flat_source_matches(certificate: &FaceCertificate, source: &solidc
 
 /// Match a generated segment to one exact analytic sketch curve. Coincident
 /// candidates are ambiguous and never resolved by distance or candidate order.
+#[derive(Default)]
 pub(crate) struct ExactSketchCurves<'a> {
     /// Each analytic curve's id, whether it is projected (linked) reference geometry, and its
     /// segments.
     segments: Vec<(&'a str, bool, Vec<Seg2>)>,
     /// Each free-form curve's id (ellipses, conics, splines) and its exact segments.
     free_form: Vec<(&'a str, Vec<Seg2>)>,
+    /// Only straight extrusion above the certificate limit uses this index.
+    splines: Option<SplineSpans<'a>>,
     /// Whether a line merged into a segment that lies a hair off it is one of the segment's curves
     /// ([`with_merged_lines`](Self::with_merged_lines)).
     chords: bool,
+    /// The sketch they are the curves of.
+    pub(crate) sketch: Option<&'a SolvedSketch>,
 }
+
+/// The control hulls of individual cubic spans, including control splines that could make
+/// a fit spline ambiguous. A single long spline must not cost a scan of all its spans per pick.
+struct SplineSpans<'a> {
+    sketch: &'a solidcraft_sketch::Sketch,
+    spans: Vec<(usize, Seg2)>,
+    tree: solidcraft_geom::Bvh,
+    /// The curves that end where they begin. They keep a wall per span: a round on the rim of one
+    /// wall that closes on itself is refused where the separate walls' rim takes it (#43061 review).
+    closed: std::collections::BTreeSet<usize>,
+}
+
+impl<'a> SplineSpans<'a> {
+    fn new(sketch: &'a solidcraft_sketch::Sketch) -> Option<Self> {
+        use solidcraft_sketch::CurveKind::Spline;
+        if !sketch.curves.iter().any(|c| !c.construction && matches!(c.kind, Spline { control: false, .. })) {
+            return None;
+        }
+        let mut spans = Vec::new();
+        let mut boxes = Vec::new();
+        let mut closed = std::collections::BTreeSet::new();
+        let mut remaining = solidcraft_sketch::CEILING_POINTS;
+        for (i, curve) in sketch.curves.iter().enumerate() {
+            let Spline { pts, .. } = &curve.kind else { continue };
+            if curve.construction {
+                continue;
+            }
+            // Count shared points on each use, before expanding the spline. Never index a
+            // partial set: an omitted curve could make a match ambiguous.
+            remaining = remaining.checked_sub(pts.len())?;
+            let Some(originals) = sketch.exact_segs(i) else { continue };
+            if let (Some(Seg2::Cubic { p0, .. }), Some(Seg2::Cubic { p3, .. })) = (originals.first(), originals.last())
+                && p0.dist(*p3) <= 1e-6
+            {
+                closed.insert(i);
+            }
+            for span in originals {
+                let Seg2::Cubic { p0, p1, p2, p3 } = span else { continue };
+                let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+                for p in [p0, p1, p2, p3] {
+                    if !p.is_finite() {
+                        return None;
+                    }
+                    bounds.add(Vec3::new(p.x, p.y, 0.0));
+                }
+                // cubic_contains allows at most 1e-9 mm of control-point roundoff.
+                boxes.push(bounds.inflated(1e-9));
+                spans.push((i, span));
+            }
+        }
+        Some(Self { sketch, spans, tree: solidcraft_geom::Bvh::try_new(&boxes).ok()?, closed })
+    }
+
+    fn owner(&self, generated: &Seg2, matches: impl Fn(&Seg2) -> bool) -> Option<&str> {
+        let Seg2::Cubic { p0, p3, .. } = *generated else { return None };
+        let (a, b) = (Vec3::new(p0.x, p0.y, 0.0), Vec3::new(p3.x, p3.y, 0.0));
+        let mut found = None;
+        let mut shared = false;
+        // The balanced tree over at most 200000 spans is under 20 levels deep. Allow
+        // several neighbouring paths, but leave a dense overlap unjoined on exhaustion.
+        self.tree.visit_bounded(
+            256,
+            |bounds| bounds.contains(a) && bounds.contains(b),
+            |i| {
+                if !shared
+                    && let Some((curve, span)) = self.spans.get(i as usize)
+                    && found != Some(*curve)
+                    && matches(span)
+                {
+                    shared = found.is_some();
+                    found = Some(*curve);
+                }
+            },
+        )?;
+        let found = found?;
+        let curve = self.sketch.curves.get(found)?;
+        (!shared && !self.closed.contains(&found) && matches!(curve.kind, solidcraft_sketch::CurveKind::Spline { control: false, .. }))
+            .then_some(curve.id.as_str())
+    }
+}
+
+const CERTIFICATE_CURVES: usize = 2000;
 
 impl<'a> ExactSketchCurves<'a> {
     /// [`new`](Self::new), with the lines that lie a hair off a segment they are merged into, for
@@ -436,8 +523,8 @@ impl<'a> ExactSketchCurves<'a> {
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
-        if sketch.sketch.curves.len() > 2000 {
-            return Self { segments, free_form, chords: false };
+        if sketch.sketch.curves.len() > CERTIFICATE_CURVES {
+            return Self { sketch: Some(sketch), ..Self::default() };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {
             if !curve.construction
@@ -467,12 +554,24 @@ impl<'a> ExactSketchCurves<'a> {
             };
             segments.push((curve.id.as_str(), curve.link.is_some(), originals));
         }
-        Self { segments, free_form, chords: false }
+        Self { segments, free_form, sketch: Some(sketch), ..Self::default() }
+    }
+
+    /// The curves for the sides of a straight extrusion; a thin one's sides lie off its lines, so it
+    /// takes no `merged_lines`.
+    /// A gear has four sketch curves per tooth. Above 500 teeth only the certificate
+    /// budget runs out: its fit splines can still each produce one named wall (#41981).
+    pub(crate) fn for_extrude(sketch: &'a SolvedSketch, whole_fit_splines: bool, merged_lines: bool) -> Self {
+        let curves = if merged_lines { Self::with_merged_lines(sketch) } else { Self::new(sketch) };
+        if !whole_fit_splines || sketch.sketch.curves.len() <= CERTIFICATE_CURVES {
+            return curves;
+        }
+        Self { splines: SplineSpans::new(&sketch.sketch), ..curves }
     }
 
     /// Whether [`Self::find_free_form`] can find any curve.
     pub(crate) fn has_free_form(&self) -> bool {
-        !self.free_form.is_empty()
+        !self.free_form.is_empty() || self.splines.is_some()
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -480,16 +579,14 @@ impl<'a> ExactSketchCurves<'a> {
     /// two curves share stays ambiguous.
     pub(crate) fn find_free_form(&self, generated: &Seg2) -> Option<String> {
         let reversed = generated.reversed();
-        let mut found: Option<Option<&str>> = None;
-        for (id, originals) in &self.free_form {
-            if originals
-                .iter()
-                .any(|original| *original == *generated || *original == reversed || solidcraft_kernel::affine::cubic_contains(original, generated))
-            {
-                found = Some(if found.is_some() { None } else { Some(*id) });
-            }
+        let matches =
+            |original: &Seg2| *original == *generated || *original == reversed || solidcraft_kernel::affine::cubic_contains(original, generated);
+        if let Some(splines) = &self.splines {
+            return splines.owner(generated, matches).map(str::to_owned);
         }
-        found.flatten().map(str::to_owned)
+        let mut found = self.free_form.iter().filter(|(_, originals)| originals.iter().any(matches));
+        let (id, _) = found.next()?;
+        found.next().is_none().then(|| (*id).to_owned())
     }
 
     /// The one sketch curve a generated segment lies on. A curve drawn over projected
@@ -568,9 +665,10 @@ impl ExactSketchCurves<'_> {
             .collect()
     }
 
-    /// Whether there is no curve to match at all: a sketch of more than 2,000 curves has none here.
+    /// Whether there is no curve to match at all: a sketch of more than 2,000 curves has none here, unless its
+    /// fit splines are looked for ([`Self::for_extrude`]).
     pub(crate) fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.free_form.is_empty()
+        self.segments.is_empty() && !self.has_free_form()
     }
 
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
@@ -1212,7 +1310,7 @@ mod tests {
         use Vec2;
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
         let trimmed = span.part(0.125, 0.875);
-        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], ..Default::default() };
         assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"));
         let Seg2::Cubic { p0, p1, p2, p3 } = trimmed else { panic!("a trimmed cubic remains cubic") };
@@ -1228,9 +1326,84 @@ mod tests {
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
         let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
-        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], chords: false };
+        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], ..Default::default() };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn large_extrusion_keeps_one_owner_per_spline_without_certifying_the_sketch() {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let pts = [(0., 5.), (2., 8.), (6., 9.), (10., 5.)].into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let spline = solidcraft_sketch::CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let i = sk.add_curve(spline.clone(), Some("arch")).unwrap();
+        let mut ss = solved(sk);
+        let spans = ss.sketch.exact_segs(i).unwrap();
+        assert_eq!(spans.len(), 3);
+        for n in 0..2000 {
+            let x = f64::from(n) + 20.;
+            let line = ss.sketch.add_line(Vec2::new(x, 0.), Vec2::new(x, 1.), None, None, None).unwrap();
+            ss.sketch.curves[line].construction = true;
+        }
+        assert_eq!(ExactSketchCurves::new(&ss).find_free_form(&spans[0]), None);
+        assert_eq!(ExactSketchCurves::for_extrude(&ss, false, true).find_free_form(&spans[0]), None);
+        let sources = ExactSketchCurves::for_extrude(&ss, true, true);
+        for span in &spans {
+            assert_eq!(sources.find_free_form(span).as_deref(), Some("arch"));
+            assert_eq!(sources.find_free_form(&span.part(0.25, 0.75).reversed()).as_deref(), Some("arch"));
+        }
+        // A control spline with a triple interior knot shares the first span. It can
+        // veto ownership, but never gains a joined wall from the fit-spline lookup.
+        let Seg2::Cubic { p0, p1, p2, p3 } = spans[0] else { panic!("fit spline") };
+        let pts = [p0, p1, p2, p3, Vec2::new(3., 9.), Vec2::new(4., 10.), Vec2::new(5., 11.)]
+            .into_iter()
+            .map(|p| ss.sketch.add_point(p, None).unwrap())
+            .collect();
+        let knots = vec![0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.];
+        let nurbs = Some(solidcraft_sketch::Nurbs { knots, weights: Vec::new() });
+        let control = solidcraft_sketch::CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() };
+        let k = ss.sketch.add_curve(control, Some("knotted")).unwrap();
+        let pieces = ss.sketch.exact_segs(k).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let sources = ExactSketchCurves::for_extrude(&ss, true, true);
+        assert_eq!(sources.find_free_form(&spans[0]), None);
+        assert_eq!(sources.find_free_form(&pieces[1]), None);
+        assert_eq!(sources.find_free_form(&spans[1]).as_deref(), Some("arch"));
+        ss.sketch.curves[k].construction = true;
+        assert_eq!(ExactSketchCurves::for_extrude(&ss, true, true).find_free_form(&spans[0]).as_deref(), Some("arch"));
+        // One that closes on itself keeps a wall for each span.
+        let ring: Vec<usize> =
+            [(0., 25.), (4., 28.), (8., 25.), (4., 22.)].into_iter().map(|(x, y)| ss.sketch.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let pts = ring.iter().chain(ring.first()).copied().collect();
+        let ring = solidcraft_sketch::CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let ring = ss.sketch.add_curve(ring, Some("ring")).unwrap();
+        let around = ss.sketch.exact_segs(ring).unwrap();
+        assert_eq!(around.len(), 4);
+        let sources = ExactSketchCurves::for_extrude(&ss, true, true);
+        assert!(around.iter().all(|span| sources.find_free_form(span).is_none()));
+        assert_eq!(sources.find_free_form(&spans[1]).as_deref(), Some("arch"));
+        ss.sketch.add_curve(spline, Some("copy")).unwrap();
+        assert_eq!(ExactSketchCurves::for_extrude(&ss, true, true).find_free_form(&spans[0]), None);
+    }
+
+    #[test]
+    fn a_partial_search_never_certifies_the_first_matching_span() {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let points: Vec<_> =
+            [(0., 0.), (5., 5.), (5., 0.), (0., 5.)].into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let diagonal =
+            |pts| solidcraft_sketch::CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let i = sk.add_curve(diagonal(points[..2].to_vec()), Some("first")).unwrap();
+        let span = sk.exact_segs(i).unwrap()[0];
+        // Same bounds, opposite diagonal. The one match comes first in the single leaf.
+        let other = diagonal(points[2..].to_vec());
+        let mut ss = solved(sk);
+        for _ in 0..2000 {
+            ss.sketch.add_curve(other.clone(), None).unwrap();
+        }
+        let sources = ExactSketchCurves::for_extrude(&ss, true, true);
+        assert!(sources.splines.is_some());
+        assert_eq!(sources.find_free_form(&span), None);
     }
 
     #[test]

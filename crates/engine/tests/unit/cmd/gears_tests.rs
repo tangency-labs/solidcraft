@@ -50,6 +50,20 @@ fn hostile_gear_parameters_are_refused_and_leave_the_design_alone() {
 }
 
 #[test]
+fn a_gear_above_five_hundred_teeth_has_one_face_per_flank() {
+    let mut s = crate::session();
+    let teeth = 501;
+    run(&mut s, "gear.insert", json!({"module": 1, "teeth": teeth}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["closed"], true);
+    // Two spline flanks, one tip and one root per tooth. Each side has two rim edges,
+    // one upright edge and two vertices of its own. The ends add two caps (#41981).
+    assert_eq!(bodies[0]["kernel"], json!({"shells":1, "faces":4*teeth+2, "edges":12*teeth, "vertices":8*teeth}));
+}
+
+#[test]
 fn a_gear_with_many_teeth_builds_with_the_right_size() {
     // Four edges a tooth keep the extrude cheap (#6796): a 120-tooth gear is still solid at its pitch circle.
     let mut s = crate::session();
@@ -239,6 +253,32 @@ fn edit_gear_keeps_a_drilled_hole_and_its_references() {
     assert_eq!(s.doc.gears[&comp].teeth, 30);
     assert_eq!(s.doc.feature(hole.id), Some(&hole));
     assert!((volume(&mut s) - drilled).abs() < 1e-6 * drilled);
+}
+
+#[test]
+fn edit_gear_accepts_a_drilled_gear_saved_before_whole_fit_spline_walls() {
+    use solidcraft_doc::FeatureKind;
+
+    let mut s = crate::session();
+    let gear = run(&mut s, "gear.insert", json!({"module":2, "teeth":20, "face_width":10}));
+    let comp = gear["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":comp}));
+    run(&mut s, "solid.hole", json!({"position":[0,0,10], "diameter":4, "name":"Axle"}));
+    let hole = s.doc.features.last().unwrap().clone();
+    let f = s.doc_mut().features.iter_mut().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap();
+    let solid = f.id;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("extruded gear") };
+    assert!(extent.whole_fit_splines);
+    extent.whole_fit_splines = false;
+    let mut back = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut back, "gear.edit", json!({"component":comp, "teeth":22}));
+    assert_eq!(back.doc.feature(hole.id), Some(&hole));
+    // The same extrusion id still has to resolve a colour on one span of a large gear.
+    let FeatureKind::Extrude { extent, .. } = &back.doc.feature(solid).unwrap().kind else { panic!("extruded gear") };
+    assert!(!extent.whole_fit_splines);
+    let drilled = volume(&mut back);
+    run(&mut back, "timeline.suppress", json!({"feature":hole.id, "suppressed":true}));
+    assert!((volume(&mut back) - drilled - PI * 4.0 * 10.0).abs() < 0.01);
 }
 
 #[test]
@@ -657,6 +697,35 @@ fn joints_on_a_gear_stay_on_it_when_its_values_change() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(run(&mut s, "joint.list", json!({}))["errors"], json!([]));
+}
+
+/// An interior strip of an old flank has its own edge. Rebuilding under new feature ids must
+/// keep that edge for a joint, even though a newly inserted gear has a single face per flank.
+#[test]
+fn a_joint_on_an_older_gear_flank_strip_survives_a_width_edit() {
+    let mut s = crate::session();
+    // Five points give two numbered interior strips. 501 teeth exceed 2,000 curves.
+    let gear = run(&mut s, "gear.insert", json!({"module": 1, "teeth": 501, "flank_points": 5}));
+    let mut saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+    let extent = saved["features"][1]["extent"].as_object_mut().unwrap();
+    assert_eq!(extent.remove("whole_fit_splines"), Some(json!(true)));
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    // Midpoint of the second strip's lower edge on the first flank, from model.edges.
+    let mid = [250.09218940278316, -0.9308180840080336, 0.0];
+    let base = run(&mut s, "component.create", json!({"name": "Base", "grounded": true}))["occurrence"].clone();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = json!({"occurrence": base, "point": mid, "z": [0, 0, 1]});
+    let b = json!({"occurrence": gear["occurrence"], "edge": mid});
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": a, "b": b}));
+    let strip = |s: &Session| {
+        let names = s.doc.assembly.joints[0].b.snap.face_names();
+        names.into_iter().find(|name| name.contains(":side:s1#1|") && name.ends_with(":start")).unwrap().clone()
+    };
+    assert_eq!(run(&mut s, "joint.list", json!({}))["errors"], json!([]));
+    let old = strip(&s);
+    run(&mut s, "gear.edit", json!({"component": gear["component"], "face_width": 12}));
+    assert_eq!(run(&mut s, "joint.list", json!({}))["errors"], json!([]));
+    assert_ne!(strip(&s), old);
 }
 
 /// The sides of the teeth are numbered in the order they are drawn: with another number of teeth

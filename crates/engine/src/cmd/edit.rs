@@ -8458,6 +8458,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     // Through All, so the window's preview and arrow show the material that was there (#13198).
     if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind) {
         after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
+        // A later feature can still refer to just one span of an older spline wall.
+        after.whole_fit_splines = before.whole_fit_splines;
     }
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => {

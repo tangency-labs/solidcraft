@@ -837,11 +837,12 @@ impl<'a> ProfileRoles<'a> {
     /// a projected curve that took the place of others has theirs as earlier roles
     /// ([`EarlierRoles`]). Unknown (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
-        self.on(self.sketch.map(crate::config::ExactSketchCurves::new), history)
+        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
+        self.on(curves.as_ref(), history)
     }
 
     /// [`of`](Self::of), a segment's curves found among `curves` of the sketch.
-    fn on(&self, curves: Option<crate::config::ExactSketchCurves<'_>>, history: &History) -> Option<Vec<Vec<String>>> {
+    fn on(&self, curves: Option<&crate::config::ExactSketchCurves<'_>>, history: &History) -> Option<Vec<Vec<String>>> {
         if history.operands != 0 {
             return None;
         }
@@ -849,7 +850,7 @@ impl<'a> ProfileRoles<'a> {
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
-            let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
+            let (Some(curves), Some(segment)) = (curves, segments.get(segment)) else { return Vec::new() };
             let mut drawn: Vec<String> = Vec::new();
             // With no curve to match, what a side was moved from is not looked for.
             let pieces = if curves.is_empty() { Vec::new() } else { ThinWallRoles::drawn_of(self.thin, segment) };
@@ -922,14 +923,19 @@ impl<'a> ProfileRoles<'a> {
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named
     /// by their roles where its history gives them.
     pub fn tool(&self, body: Body, built: Option<&Body>) -> Traced {
-        self.tool_on(self.sketch.map(crate::config::ExactSketchCurves::new), body, built)
+        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
+        self.tool_on(curves.as_ref(), body, built)
     }
 
     /// [`tool`](Self::tool) for an extrusion: where it is not thin, a side made from lines that meet
-    /// a hair off straight is named by them (#35622).
-    pub fn extruded(&self, body: Body, built: Option<&Body>) -> Traced {
-        let merged = self.sketch.filter(|_| self.thin.is_none()).map(crate::config::ExactSketchCurves::with_merged_lines);
-        let mut tool = self.tool_on(merged.or_else(|| self.sketch.map(crate::config::ExactSketchCurves::new)), body, built);
+    /// a hair off straight is named by them (#35622). `curves`: the sketch owners that joined its spans,
+    /// when they are at hand ([`crate::config::ExactSketchCurves::for_extrude`]).
+    pub fn extruded(&self, body: Body, built: Option<&Body>, curves: Option<&crate::config::ExactSketchCurves<'_>>) -> Traced {
+        let own = self.sketch.filter(|_| curves.is_none()).map(|sketch| match self.thin {
+            Some(_) => crate::config::ExactSketchCurves::new(sketch),
+            None => crate::config::ExactSketchCurves::with_merged_lines(sketch),
+        });
+        let mut tool = self.tool_on(curves.or(own.as_ref()), body, built);
         if let Some(lineage) = &mut tool.lineage
             && let [operand] = lineage.operands.as_slice()
             && let Operand::Made(roles) = &**operand
@@ -957,7 +963,7 @@ impl<'a> ProfileRoles<'a> {
         Some(DrawnLines { plane: ss.plane, lines })
     }
 
-    fn tool_on(&self, curves: Option<crate::config::ExactSketchCurves<'_>>, body: Body, built: Option<&Body>) -> Traced {
+    fn tool_on(&self, curves: Option<&crate::config::ExactSketchCurves<'_>>, body: Body, built: Option<&Body>) -> Traced {
         let history = match built {
             Some(built) => built_history(&body, built),
             None => body.history().cloned(),
