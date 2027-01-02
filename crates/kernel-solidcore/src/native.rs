@@ -655,6 +655,27 @@ pub(crate) fn within_tolerance_limit(mut record: solidcore_record::brep::Brep) -
     (record, note)
 }
 
+/// `body` as it reads back once stored: itself, unless one of its tolerances is over the most a
+/// body may have. Nothing takes such a body, but its stored form is read back within the limit
+/// ([`within_tolerance_limit`]), so a part used as it was made and the same part taken from a file
+/// or a kept import would differ.
+pub(crate) fn as_stored_within_tolerance_limit(body: Body) -> Result<Body> {
+    let most = solidcraft_smlib::flat::MAX_TOLERANCE;
+    let record = body.record();
+    if record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).all(|t| t <= most) {
+        return Ok(body);
+    }
+    let stored = decode_native_body(&encode_native_body(&body)?)?.with_unchecked_faces(body.unchecked_faces());
+    // The stored form leaves the import's note to the file around it; what the limit says of the
+    // geometry comes first.
+    if stored.import_note.is_none()
+        && let Some(note) = body.import_note.as_deref()
+    {
+        return Ok(stored.with_import_note(note.to_owned()));
+    }
+    Ok(stored)
+}
+
 /// How many values `v` is (a collection and each of its items): [`file::MAX_VALUES`] at most.
 #[cfg(test)]
 fn value_nodes(v: &serde_json::Value) -> usize {
