@@ -17,6 +17,7 @@
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
 use cad_geom::det::DetMath;
+use cad_geom::edge_line::{Beside, EdgeLine};
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
@@ -963,16 +964,15 @@ impl SurfaceSheet {
             }
             for s in std::iter::once(&panel.region.outer).chain(&panel.region.holes).flat_map(|l| &l.segs) {
                 let Seg2::Line { a, b } = *s else { continue };
-                let Some(d) = (b - a).normalized() else { continue };
-                let taken: Vec<_> = self.bends_along(i, a, b, d).collect();
+                let Some(line) = EdgeLine::between(a, b) else { continue };
+                let taken: Vec<_> = self.bends_along(i, line).collect();
                 if !taken.iter().any(|(_, (start, end))| *start || *end) {
                     continue;
                 }
-                let len = a.dist(b);
-                let free = solidcraft_feature_sheet_metal::flat::free_stretches(len, &taken, self.reliefs.width.max(AT_CORNER));
+                let free = solidcraft_feature_sheet_metal::flat::free_stretches(line.length(), &taken, self.reliefs.width.max(AT_CORNER));
                 for (lo, hi) in free {
-                    let edge =
-                        FreeEdge { panel: i, a: if lo > 0.0 { a + d * lo } else { a }, b: if hi < len { a + d * hi } else { b }, far_face: false };
+                    let [a, b] = line.stretch(lo, hi);
+                    let edge = FreeEdge { panel: i, a, b, far_face: false };
                     out.get_or_insert_with(|| self.clone()).part_edge(&edge)?;
                 }
             }
@@ -980,46 +980,42 @@ impl SurfaceSheet {
         out
     }
 
-    /// The stretches, along the edge `a`–`b` (way `d`) of panel `i`, of the bends that run along it
-    /// (see [`SurfaceSheet::joint_along`]), each with whether its end nearer `a` and its end nearer
-    /// `b` are set back (`kept_ends`).
-    fn bends_along(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = ((f64, f64), (bool, bool))> + '_ {
+    /// The stretches, along the edge `edge` of panel `i`, of the bends that run along it
+    /// (see [`SurfaceSheet::joint_along`]), each with whether its end nearer the edge's start and the
+    /// one nearer its end are set back (`kept_ends`).
+    fn bends_along(&self, i: usize, edge: EdgeLine) -> impl Iterator<Item = ((f64, f64), (bool, bool))> + '_ {
         let t = self.sheet.thickness;
-        self.bends_beside(i, a, b, d).filter(move |(off, ..)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, ..)| bend)
+        self.bends_beside(i, edge).filter(move |(off, ..)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, ..)| bend)
     }
 
-    /// The bends of panel `i` parallel to its edge `a`–`b` (way `d`) that leave the panel on the same
-    /// side as that edge (so not one on the edge across it), on or off the edge's line: how far off
+    /// The bends of panel `i` parallel to its edge `edge` that leave the panel on the same
+    /// side as that edge (so not one on the edge across it), on or off the edge's line: how far inside
     /// it each is, its stretch as [`SurfaceSheet::bends_along`] has it, how far its panels' sharp
     /// lies from its start, and whether the panel on its other side runs past its two ends.
-    fn bends_beside(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = BendBeside> + '_ {
+    fn bends_beside(&self, i: usize, edge: EdgeLine) -> impl Iterator<Item = BendBeside> + '_ {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
             let bend = match &joint.kind {
                 JointKind::Bend(bend) => Some((bend.length, (bend.radius + t) * (0.5 * bend.angle).det_tan())),
                 _ => None,
             };
-            let sides = [(&joint.a, &joint.b, 1.0), (&joint.b, &joint.a, -1.0)];
-            sides.into_iter().filter(move |(an, ..)| an.panel == i).filter_map(move |(an, other, side)| {
+            // The `a` anchor's material lies on its left, as an edge's does, the `b` anchor's on its
+            // right.
+            let sides = [(&joint.a, &joint.b, true), (&joint.b, &joint.a, false)];
+            sides.into_iter().filter(move |(an, ..)| an.panel == i).filter_map(move |(an, other, left)| {
                 let (length, sharp) = bend?;
-                let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
-                let (oa, ob) = (off(a), off(b));
-                // The `a` anchor's material lies on its left, as an edge's does, the `b` anchor's on
-                // its right: on the edge across the panel each runs the other way.
-                if (oa - ob).abs() > 1e-6 || side * an.dir.dot(d) < 0.0 {
-                    return None;
-                }
+                let Beside { inside: off, along } = EdgeLine::from_start(an.origin, an.dir, length).beside(&edge, left, ON_EDGE)?;
+                let across = EdgeLine::from_start(other.origin, other.dir, length);
                 let (mut before, mut after) = (false, false);
                 for s in self.sheet.panels.get(other.panel).into_iter().flat_map(|p| &p.region.outer.segs) {
-                    let along = (s.start() - other.origin).dot(other.dir);
+                    let along = across.along(s.start());
                     before |= along < -ON_EDGE;
                     after |= along > length + ON_EDGE;
                 }
-                let at = |along: f64| (an.origin + an.dir * along - a).dot(d);
                 let kept = |end: bool| self.kept_ends.contains(&(j, end));
-                let (near, far) = ((at(0.0), kept(false), before), (at(length), kept(true), after));
+                let (near, far) = ((along[0], kept(false), before), (along[1], kept(true), after));
                 let (lo, hi) = if near.0 <= far.0 { (near, far) } else { (far, near) };
-                Some((oa, ((lo.0, hi.0), (lo.1, hi.1)), sharp, (lo.2, hi.2)))
+                Some((off, ((lo.0, hi.0), (lo.1, hi.1)), sharp, (lo.2, hi.2)))
             })
         })
     }
@@ -1067,15 +1063,8 @@ impl SurfaceSheet {
             let tags = if k == 0 { Some(&mut origins.outer) } else { origins.holes.get_mut(k - 1) };
             let mut tags = tags.filter(|tags| tags.len() == l.segs.len());
             for p in points {
-                let n = l.segs.len();
-                let found = (0..n).find_map(|at| {
-                    let next = (at + 1) % n;
-                    let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*l.segs.get(at)?, *l.segs.get(next)?) else { return None };
-                    let (way, on) = ((b - a).normalized()?, (d - c).normalized()?);
-                    let straight = way.cross(on).abs() <= AT_CORNER && way.dot(on) > 0.0;
-                    (at != next && straight && b.dist(*p) <= AT_CORNER && c.dist(*p) <= AT_CORNER).then_some((at, next, Seg2::Line { a, b: d }))
-                });
-                let Some((at, next, whole)) = found else { continue };
+                let Some((at, whole)) = cad_geom::edge_line::runs_on_at(&l.segs, *p, AT_CORNER) else { continue };
+                let next = (at + 1) % l.segs.len();
                 if let Some(s) = l.segs.get_mut(at) {
                     *s = whole;
                 }
@@ -1096,24 +1085,16 @@ impl SurfaceSheet {
     /// the end of its bend (an extension) is taken for a corner: on a stepped outline the next
     /// edge begins there.
     pub(crate) fn inside_whole_edge(&self, edge: &FreeEdge) -> (f64, f64) {
-        let (a, b) = (edge.a, edge.b);
-        let (Some(d), Some(panel)) = ((b - a).normalized(), self.sheet.panels.get(edge.panel)) else { return (0.0, 0.0) };
-        let len = a.dist(b);
+        let (Some(part), Some(panel)) = (EdgeLine::between(edge.a, edge.b), self.sheet.panels.get(edge.panel)) else { return (0.0, 0.0) };
         // What runs on along the edge's line, each with whether it does so from its low and its
         // high end: the outline's own lines, and the bends from their set-back ends.
         let mut on: Vec<((f64, f64), (bool, bool), bool)> = std::iter::once(&panel.region.outer)
             .chain(&panel.region.holes)
             .flat_map(|l| &l.segs)
-            .filter_map(|s| match *s {
-                Seg2::Line { a: x, b: y } if d.cross(x - a).abs() <= ON_EDGE && d.cross(y - a).abs() <= ON_EDGE => {
-                    let (x, y) = ((x - a).dot(d), (y - a).dot(d));
-                    Some(((x.min(y), x.max(y)), (true, true), true))
-                }
-                _ => None,
-            })
+            .filter_map(|s| part.in_line(s, ON_EDGE).map(|at| (at, (true, true), true)))
             .collect();
         on.extend(
-            self.bends_beside(edge.panel, a, b, d)
+            self.bends_beside(edge.panel, part)
                 .filter(|(off, _, sharp, _)| off.abs() <= sharp + ON_EDGE)
                 .map(|(_, (at, kept), _, past)| (at, (kept.0 && !past.0, kept.1 && !past.1), false)),
         );
@@ -1129,7 +1110,7 @@ impl SurfaceSheet {
             }
             at - from
         };
-        (end(len, true), end(0.0, false))
+        (end(part.length(), true), end(0.0, false))
     }
 
     /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
