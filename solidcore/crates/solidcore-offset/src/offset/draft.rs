@@ -357,8 +357,8 @@ fn build_extrusion_wall(
         };
         rows.push(vec![a, on_weight_of(a, b)]);
     }
-    // the rows made tangent continuous at their joints, each point moved no more than
-    // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
+    // the rows made tangent continuous at the joints whose kink is within a row's own bound, and
+    // kept where the wall still certifies; otherwise the rows as built
     let mut smooth = rows.clone();
     let mut candidates = Vec::new();
     if smooth_joints(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
