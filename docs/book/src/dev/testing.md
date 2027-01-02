@@ -67,7 +67,8 @@ Two limits of that selection:
 
 | Harness | Where | What it catches |
 |---|---|---|
-| Unit and engine tests | next to the code, `*_tests.rs` | measured results: volume, area, topology counts against derived values |
+| Unit tests, and engine tests that use the engine's internals | next to the code, `*_tests.rs` | measured results: volume, area, topology counts against derived values |
+| Other engine tests | `crates/engine/tests/unit/` | the same |
 | Hostile input | `hostile_params_never_panic`, `crates/engine/src/tests.rs` | every command × every documented parameter × junk values: errors, never panics |
 | Sketch fuzz | `crates/engine/tests/unit/cmd/sketch_fuzz_tests.rs` | random sketches through the solver and profile finder |
 | UI scenarios | `crates/ui-egui/tests/scenarios/*.json` | the real app, headless: clicks, keys, drags, assertions |
