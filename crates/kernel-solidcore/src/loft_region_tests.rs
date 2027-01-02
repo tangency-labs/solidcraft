@@ -86,6 +86,32 @@ fn loft_regions_refuse_missing_holes_and_hostile_sections() {
 }
 
 #[test]
+fn loft_regions_name_the_sections_whose_holes_differ() {
+    let refused = |counts: &[usize], step: f64| {
+        let secs: Vec<_> = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (Plane::XY.offset(step * i as f64), Region2 { outer: square(20.0), holes: vec![square(10.0); n] }))
+            .collect();
+        loft_regions(&secs).unwrap_err().to_string()
+    };
+    let cases: [(&[usize], &str); 6] = [
+        (&[1, 0], "section 1 has 1, but section 2 has 0"),
+        (&[0, 1], "section 1 has 0, but section 2 has 1"),
+        (&[1, 0, 1], "section 1 has 1, but section 2 has 0"),
+        (&[0, 0, 1, 0, 0], "section 1 has 0, but section 3 has 1"),
+        (&[1, 0, 0], "section 2 has 0, but section 1 has 1"),
+        (&[0, 0, 1, 0, 2], "section 1 has 0, but section 3 has 1, section 5 has 2"),
+    ];
+    for (counts, named) in cases {
+        // The numbers are the sections' places as given, whichever way they are stacked.
+        for step in [20.0, -20.0] {
+            assert_eq!(refused(counts, step), format!("invalid input: every loft section must have the same number of holes: {named}"));
+        }
+    }
+}
+
+#[test]
 fn loft_end_refusals_keep_the_given_end_and_strength_and_pass_on_stops() {
     use solidcore_ops::sweep::LoftEnd;
 

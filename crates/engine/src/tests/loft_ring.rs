@@ -58,6 +58,28 @@ fn a_ring_section_keeps_its_hole_and_rejects_a_disc() {
 }
 
 #[test]
+fn a_loft_names_the_section_with_another_number_of_holes() {
+    let mut s = Session::default();
+    let names = ["A", "B", "C", "D", "E"];
+    for (i, name) in names.iter().enumerate() {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20 * i, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -8], "p1": [10, 8]}));
+        if *name == "C" {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let mut sections: Vec<Value> = names.iter().map(|n| json!({"sketch": n, "profiles": [{"point": [8, 6]}]})).collect();
+    refused(&mut s, json!(sections), "section 1 has 0, but section 3 has 1");
+    // With the third section's circle picked too, its hole is filled and the loft is built.
+    sections[2] = json!({"sketch": "C", "profiles": [{"point": [8, 6]}, {"point": [0, 0]}]});
+    run(&mut s, "solid.loft", json!({"sections": sections, "operation": "new"}));
+    let want = 20.0 * 16.0 * 80.0;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-3, "{got} vs {want}");
+}
+
+#[test]
 fn a_ring_lofted_to_a_point_is_refused() {
     let mut s = Session::default();
     // Square, since lofting curved sections to a point is not supported at all yet.
