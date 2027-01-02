@@ -265,7 +265,7 @@ One of SMLib's own trims is laid again. SMLib makes a face's loop close in
 the flat face, its trim is therefore carried on to that edge's trim, past the new
 edge's own end, and no longer lifts onto its edge at the same parameter. In a
 body made by an operation such a trim is drawn from its edge's line
-(`line_trims` in `solidcraft-kernel-solidcore`) where it is off the edge by more
+(`solidcore_ops::line_trims`) where it is off the edge by more
 than the edge's tolerance and the vertex there covers both ends. The loop is then
 open in (u, v) at that vertex, by no more than the vertex covers, as it is where
 SMLib draws the trim afresh from a record.
