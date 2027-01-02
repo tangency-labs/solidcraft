@@ -115,7 +115,7 @@ fn launch(app: &mut SolveApp, mut check: Checking) {
         let progress = Arc::new(Progress::default());
         let watching = progress.clone();
         let language = app.preferences.language.clone();
-        let spawned = std::thread::Builder::new().name("drawing check".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("drawing check").spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
             let reply = solidcraft_engine::doc::progress::watch(watching, || copy.execute(CHECK, &json!({})).map_err(|e| e.to_string()));
             let _ = tx.send((copy, reply));

@@ -339,6 +339,16 @@ impl FacesBody {
     }
 }
 
+/// What an extrude says of its `key` point on faces of the bodies `held`, one of which, `taken`,
+/// it went by.
+pub(super) fn shared_point_note(key: &str, point: Vec3, held: &[String], taken: &str) -> String {
+    let at = [point.x, point.y, point.z].map(short_number).join(", ");
+    format!(
+        "the `{key}` point [{at}] is on {}, and the extrude took the face of {taken}; to choose, pick a point that only one of them holds",
+        and_list(held)
+    )
+}
+
 /// A coordinate for a message: at most three decimals, without trailing zeros.
 fn short_number(v: f64) -> String {
     let s = format!("{v:.3}");
