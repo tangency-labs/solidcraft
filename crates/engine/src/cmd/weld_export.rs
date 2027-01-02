@@ -54,6 +54,10 @@ const BEAD_AND_SYMBOL_COLUMNS: &[&str] = &[
 /// The weld's treatment, given its columns after all others; the weld's own values, repeated on the row of each side.
 const TREATMENT_COLUMNS: [&str; 3] = ["preheat", "pwht", "low_hydrogen"];
 
+/// A butt weld's groove preparation and root settings, given their columns after all others:
+/// `groove` and `penetration` are each side's own; the root fields are the weld's, repeated on each side's row.
+const GROOVE_AND_ROOT_COLUMNS: [&str; 6] = ["groove", "penetration", "root", "back_run_after", "root_gap_mm", "root_height_mm"];
+
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
 /// the records later gets its column after the last one of the row, never among these.
@@ -84,7 +88,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
         "id, number, label, weld_type, process, position, wps, execution_class, quality, ndt, filler, tail_text, root_insert, joint_length_mm, ",
         "deposited_length_mm, passes, layer_count, pass_total, status, status_reason, density_kg_m3, mass_kg, spots_or_studs, symbol_standard, field_weld, ",
         "all_around, symbol_look, three_sides, bead_colour, finishing, review (the user's mark: draft|checked|approved), ",
-        "symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), treatment, and for each side its weld_type, size and spans, as built where the weld could not be laid as asked ",
+        "symbol_text (what gost_2_312_72 writes, but for its signs on the knee and behind the text), treatment, root, back_run_after, root_gap_mm, root_height_mm (for butt welds), and for each side its weld_type, groove, penetration (for butt sides), size and spans, as built where the weld could not be laid as asked ",
         "(a side that is not built is not listed; the other side has its own weld_type). ",
         "JSON nests the sides in the weld; CSV has one row a side with the weld's values repeated. A value the record does not hold ",
         "is null in JSON and empty in CSV (execution_class where the design has none; status and status_reason ",
@@ -173,6 +177,19 @@ struct Entry {
     review: Option<&'static str>,
     /// Pre-heat, post-weld heat treatment and low hydrogen, as the user gave them.
     treatment: Option<Treatment>,
+    /// A butt weld's root finish (`as_welded`, `melt_through`, `backing_run`, `backing_permanent`,
+    /// `backing_removable`); none for any other type. One-sided lowered or omitted root beads keep the
+    /// asked root, while welds laid from both sides (including double grooves on a sketch path) and
+    /// stripped mitre/bore roots become `as_welded`.
+    root: Option<String>,
+    /// With a `backing_run` root on a butt weld: whether the run is welded after the groove (`true`)
+    /// or before it (`false`); none otherwise.
+    back_run_after: Option<bool>,
+    /// A butt weld's asked-for root gap in mm; none for any other type or where no explicit gap was set.
+    root_gap_mm: Option<f64>,
+    /// With a `melt_through` root on a butt weld: the asked-for root reinforcement height in mm (not
+    /// lowered where a narrow seam scales the drawn bead); none otherwise.
+    root_height_mm: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -195,6 +212,10 @@ struct Ndt {
 struct Side {
     side: &'static str,
     weld_type: String,
+    /// A butt weld's groove shape on this side, as built; none for any other type.
+    groove: Option<String>,
+    /// A butt weld's penetration on this side (`full` or `partial`), as built; none for any other type.
+    penetration: Option<String>,
     size: BTreeMap<String, f64>,
     spans: Option<WeldSpans>,
     /// An intermittent weld's elements together, as they are laid; a From/To's stretch of the joint;
@@ -287,6 +308,9 @@ fn entry(
         let own = is.other_side.as_ref().filter(|_| is.both_sides && side == "other");
         // (the weld's type is the arrow side's: the other side alone, where that one is not built, tells its own)
         let weld_type = own.map_or(&is.weld_type, |own| &own.weld_type).clone();
+        let butt_side = weld_type == "butt";
+        let groove = butt_side.then(|| own.map_or(&is.groove, |own| &own.groove).clone());
+        let penetration = butt_side.then(|| own.map_or(&is.penetration, |own| &own.penetration).clone());
         let mut size = own.map_or(&is.size, |own| &own.size).clone();
         // (the symbol gives the tacks of both sides together where they are not alike)
         if let Some([_, there]) = s.tacks_there(notices, is.both_sides && side == "other") {
@@ -295,6 +319,8 @@ fn entry(
         Side {
             side,
             weld_type,
+            groove,
+            penetration,
             size,
             spans: spans(side == "other"),
             deposited_length_mm: deposited,
@@ -319,6 +345,16 @@ fn entry(
         let added = if volume - melted > 1e-6 * volume { volume - melted } else { 0.0 };
         Some(added * 1e-9 * density)
     });
+    let butt = s.weld_type == "butt";
+    // When welded from both sides (including a double groove on a sketch path, or even where the
+    // other side could not build), the other side's weld takes the place of a backing run or
+    // melt-through root bead (matching `WeldSettings::sides_apart`, `cmd/weld.rs` and the symbol).
+    let both = s.both_sides || (s.path.is_some() && matches!(s.groove.as_str(), "x" | "k" | "uu" | "jj"));
+    let effective_root = if both && matches!(is.root.as_str(), "backing_run" | "melt_through") { "as_welded" } else { is.root.as_str() };
+    let root = butt.then(|| effective_root.to_owned());
+    let back_run_after = (butt && effective_root == "backing_run").then_some(is.back_run_after);
+    let root_gap_mm = is.root_gap.filter(|_| butt);
+    let root_height_mm = is.root_height.filter(|_| butt && effective_root == "melt_through");
     Entry {
         id: record.id,
         number: record.number,
@@ -354,6 +390,10 @@ fn entry(
         symbol_text: None,
         three_sides: s.three_sides,
         review: record.review.map(solidcraft_doc::weld::WeldReview::name),
+        root,
+        back_run_after,
+        root_gap_mm,
+        root_height_mm,
     }
 }
 
@@ -441,6 +481,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(["spots_or_studs", "symbol_text", "run_sizes_mm", "review"].map(String::from));
     header.push("root_insert".into());
     header.extend(TREATMENT_COLUMNS.map(String::from));
+    header.extend(GROOVE_AND_ROOT_COLUMNS.map(String::from));
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
     let mut rows = 0;
@@ -481,6 +522,14 @@ fn csv(entries: &[Entry]) -> (String, usize) {
                 treatment.and_then(|t| t.preheat.clone()).unwrap_or_default(),
                 treatment.and_then(|t| t.pwht.clone()).unwrap_or_default(),
                 treatment.map(|t| t.low_hydrogen.to_string()).unwrap_or_default(),
+            ]);
+            row.extend([
+                text(&side.groove),
+                text(&side.penetration),
+                text(&weld.root),
+                weld.back_run_after.map(|after| after.to_string()).unwrap_or_default(),
+                number(weld.root_gap_mm),
+                number(weld.root_height_mm),
             ]);
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));
             out.push('\n');
