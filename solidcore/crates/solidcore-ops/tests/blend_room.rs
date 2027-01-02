@@ -7837,6 +7837,65 @@ fn a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it() 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A small boss on the wall just under that end, its foot partly within the blend, which goes round
+/// it (#46616): what is cut off up to the rising face leaves the boss and its foot whole. Where the
+/// boss stands beside the end itself nothing is cut off there. The blend is held to the same one
+/// made before the top is sloped, and the first boss's foot to the closed form.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+#[test]
+fn a_blend_cut_on_up_a_rising_face_leaves_a_boss_beside_its_end_whole() {
+    all_fixes();
+    let (low, high, off, leg) = ([1.0, 0.0], [0.5, 0.0], 0.3, 3.0);
+    let phi = std::f64::consts::FRAC_PI_2;
+    let mut wrong = Vec::new();
+    // the blend ends level at z = 40.6; the boss reaches up to `top`
+    for (kind, top, below) in [
+        (Blend::Chamfer, 40.2, true),
+        (Blend::Round, 40.2, true),
+        (Blend::Chamfer, 40.9, false),
+        (Blend::Round, 40.9, false),
+    ] {
+        let case = format!("{kind:?}, boss up to {top}");
+        let with_boss = |b: Body| {
+            let boss = make_box([2.0, -1.0, top - 1.2], [1.2, 1.5, 1.2]).unwrap();
+            with_tool(b, boss, BooleanOp::Union)
+        };
+        let first = with_boss(post(phi));
+        let e = edge_at(&first, [0.0, 0.0, 20.0]);
+        blend(&first, kind, &[e], &[leg], &[], Corners::Filled).unwrap();
+        let first = sloped(first, low, high, off).volume(1e-11).unwrap();
+        let b = sloped(with_boss(post(phi)), low, high, off);
+        let before = b.volume(1e-11).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, 20.0]);
+        if let Err(e) = blend(&b, kind, &[e], &[leg], &[], Corners::Filled) {
+            wrong.push(format!("{case}: refused, {e:?}"));
+            continue;
+        }
+        let valid = b.check(CheckLevel::All).unwrap().is_valid();
+        let after = b.volume(1e-11).unwrap();
+        // under the boss, from x = 2 to the contact at x = 3, the blend is this deep in the wall
+        let foot = if kind == Blend::Chamfer {
+            0.5
+        } else {
+            3.0 - 2.0_f64.sqrt() - 4.5 * det::atan2(1.0, 8.0_f64.sqrt())
+        };
+        let want = taken_off(phi, leg, kind == Blend::Chamfer, low, high, off) - 1.2 * foot;
+        let right = if below {
+            (after - first).abs() < 1e-6 && (before - after - want).abs() < 1e-6
+        } else {
+            after > first - 1e-6
+        };
+        if !valid || !right {
+            wrong.push(format!(
+                "{case}: took {}, made first {}, closed form {want}, valid {valid}",
+                before - after,
+                before - first,
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// As [`a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it`], of the inside
 /// corner between two walls at the angle `phi`, whose top rises beside one of them: the chamfer or
 /// round fills on up to that face too. What it adds is what the same blend adds before the top is

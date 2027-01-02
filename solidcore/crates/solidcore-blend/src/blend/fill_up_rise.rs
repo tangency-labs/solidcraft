@@ -104,7 +104,8 @@ pub struct FillUpRise {
     pub wedge: [Point3; 3],
     /// For a piece that is cut off, the sections of two prisms in place of the wedge's, which hold
     /// all of the blend's section below the rising face's plane and below the end face's, down into
-    /// what the blend has taken off already; `None` where the edge blended is too short for it.
+    /// what the blend has taken off already; `None` where the edge blended is too short for it or
+    /// something else of the part stands there.
     pub below: Option<[[Point3; 3]; 2]>,
     /// The unit direction of that edge.
     pub crease: Vec3,
@@ -580,7 +581,23 @@ fn past_end(
             .flatten()
             .fold(0.0_f64, |low, &p| low.min((p - at).dot(along)));
         let edge = (w.end - w.start).length();
-        let start = floor - section.leg.min(0.25 * edge);
+        // as deep as nothing stands in the way, such as the foot of a boss the blend went round
+        let mut free = None;
+        for share in [1.0, 0.25, 0.05, 0.01] {
+            let start = floor - (section.leg * share).min(0.25 * edge);
+            let ground = [at, contact, past].map(|p| p + along * start);
+            let tops = [
+                (at, 0.0, corner_rising),
+                (contact, on_end, on_rising),
+                (past, past_end, past_rising),
+            ];
+            let cap = tops.map(|(p, low, high)| p + along * low.max(high).max(start));
+            if prism_stands_clear(k, b, ground, cap, [wall, other, end, rising], tol)? {
+                free = Some(start);
+                break;
+            }
+        }
+        let start = free.unwrap_or(floor);
         // all of it lies within this of the bend: a triangle four times as wide and as deep, square
         // to the edge between the faces, its top in one of their planes, holds what is below that
         let all = reach - start;
@@ -592,7 +609,9 @@ fn past_end(
             (lean > OPENS).then(|| [bend + up * far, bend - up * far, bend + down * far])
         };
         let below = match (under(rise), under(back)) {
-            (Some(rising), Some(end)) if start > -0.75 * edge => Some([rising, end]),
+            (Some(rising), Some(end)) if free.is_some() && start > -0.75 * edge => {
+                Some([rising, end])
+            }
             _ => None,
         };
         (to - start + reach, below, start, 2.0 * all)
@@ -735,6 +754,27 @@ fn apart(
 /// before [`stands_clear`] leaves the piece out.
 const HALVINGS: usize = 24;
 const PARTS: usize = 2048;
+
+/// [`stands_clear`] of the prism between the triangles `ground` and `cap`, in three tetrahedra.
+///
+/// # Errors
+/// Those of [`stands_clear`].
+fn prism_stands_clear(
+    k: &mut Kernel,
+    b: &mut Brep,
+    ground: [Point3; 3],
+    cap: [Point3; 3],
+    own: [FaceId; 4],
+    tol: f64,
+) -> Result<bool> {
+    let ([p, q, r], [u, v, w]) = (ground, cap);
+    for corners in [[p, q, r, w], [p, q, v, w], [p, u, v, w]] {
+        if !stands_clear(k, b, corners, own, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Whether no face of the body but `own` reaches the tetrahedron `corners`, so nothing stands in
 /// it and no opening of the four lies beside it. A face is clear of a part of it when it is
