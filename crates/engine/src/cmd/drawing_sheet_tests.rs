@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use solidcraft_derive::json;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
@@ -617,6 +619,35 @@ fn a_title_blocks_cells_read_the_model() {
     assert!(overrides(&s).is_empty());
     let reply = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block()}));
     assert!(reply.get("lost").is_none(), "nothing typed, nothing lost: {reply}");
+}
+
+/// A new sheet states the general tolerances and document type of the sheet it follows, as its template
+/// gave them or as typed since, and nothing else typed there (#46689).
+#[test]
+fn a_new_sheet_takes_the_general_tolerances_of_the_sheet_it_follows() {
+    let mut s = drawing_session();
+    let over = |s: &Session, at: usize| sheets(s)[at].title_block_overrides.clone();
+    let cells = |s: &Session, at: usize| over(s, at).into_keys().collect::<Vec<_>>();
+    let first = over(&s, 0);
+    assert_eq!(cells(&s, 0), ["document_type", "general_tolerances"]);
+    run(&mut s, "drawing.sheet.add", json!({}));
+    assert_eq!(over(&s, 1), first);
+    // Typed since: the new sheet says the same. The title is the first sheet's own.
+    let typed = json!({"general_tolerances": "ISO 2768-mK", "title": "Bracket, left"});
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": typed}));
+    run(&mut s, "drawing.sheet.add", json!({"after": "Sheet 1", "name": "Typed"}));
+    assert_eq!(over(&s, 1)["general_tolerances"], PaperText::typed("ISO 2768-mK"));
+    assert_eq!(cells(&s, 1), ["document_type", "general_tolerances"]);
+    // What the command gives goes over them: a text, none, or another title block.
+    run(&mut s, "drawing.sheet.add", json!({"after": "Sheet 1", "name": "Own", "title_block_overrides": {"general_tolerances": "See note 1"}}));
+    assert_eq!(over(&s, 1)["general_tolerances"], PaperText::typed("See note 1"));
+    run(&mut s, "drawing.sheet.add", json!({"after": "Sheet 1", "name": "Empty", "title_block_overrides": null}));
+    assert!(over(&s, 1).is_empty());
+    run(&mut s, "drawing.sheet.add", json!({"after": "Sheet 1", "name": "Bare", "title_block": null}));
+    assert!(over(&s, 1).is_empty());
+    // After a sheet that states none, none.
+    run(&mut s, "drawing.sheet.add", json!({"after": "Bare", "name": "Next"}));
+    assert!(over(&s, 2).is_empty());
 }
 
 /// What `drawing.inspect` gives as a sheet's overrides `drawing.sheet.set` takes back (#22084): a built-in
