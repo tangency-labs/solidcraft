@@ -435,6 +435,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         pattern_names_in_order: false,
         pattern_names_by_place: false,
         names_by_pick: false,
+        pieces_by_face: Vec::new(),
         copy_places: Vec::new(),
         inactive_pattern_pieces: None,
         made_component: None,
