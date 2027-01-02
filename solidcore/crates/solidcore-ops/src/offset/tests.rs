@@ -27110,6 +27110,72 @@ fn a_closed_shell_names_a_round_the_offset_drops() {
     }
 }
 
+/// solidcraft#37994: two more ways a round stays on the cavity's source. One between a plane and a
+/// cylinder along it is never taken off: half a cylinder of radius 10, 20 high, one upright rounded
+/// `1 + d`, shelled 1, open at its top or closed. And the cavity of a plate with a neck thinner than
+/// two walls is made anew with the neck cut out: [`dumbbell_plate`], the corner of a head rounded
+/// `1.5 + d`, shelled 1.5, open at its top.
+///
+/// Sharp inside, the half cylinder has 8 faces (2 sides, the round, the bottom, the rim, 2 sides and
+/// a bottom inside), 15 edges and 10 vertices, and closed it has a lid outside and in where the open
+/// one has its rim. The plate has 15 outside with its rim, and 5 in each head's pocket; it weighs 6
+/// high over its 208 less the round's corner, less two pockets of 7 x 7 x 4.5.
+#[test]
+fn a_shell_names_a_round_dropped_beside_a_cylinder_or_past_a_neck() {
+    crate::test_corpus::rig_fixes();
+    let d = 1e-5;
+    let named = |notes: &super::ShellNotes, near: [f64; 2], r: f64, case: &str| {
+        let [c] = notes.sharp_inside[..] else {
+            panic!("{case}: {notes:?}");
+        };
+        assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
+        let [x, y, _] = c.at.unwrap();
+        let off = [(x - near[0]).abs(), (y - near[1]).abs()];
+        assert!(off[0] < r && off[1] < r, "{case}: {c:?}");
+    };
+
+    let half = || {
+        let rod = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+        let below = make_box([-20.0, -20.0, -10.0], [40.0, 20.0, 40.0]).unwrap();
+        let half = crate::boolean::boolean(rod, below, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let upright = edge_at(&half, [10.0, 0.0, 10.0]);
+        let r = 1.0 + d;
+        blend(&half, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+        half
+    };
+    let (shelled, notes) = noted_shell(&half(), [0.0, 5.0, 20.0], 1.0, "half, open");
+    assert_eq!(shelled.counts().unwrap(), [8, 15, 10], "half, open");
+    named(&notes, [10.0, 0.0], 1.1, "half, open");
+    let half = half();
+    let (shelled, o) = half.copy_with_order(&order(&half)).unwrap();
+    let notes =
+        super::shell_noted(&shelled, &o, &[], -1.0, Contract::Closed, ShellRules::Usual).unwrap();
+    assert!(shelled.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(shelled.counts().unwrap(), [9, 15, 10], "half, closed");
+    named(&notes, [10.0, 0.0], 1.1, "half, closed");
+
+    for (d, kept) in [(1e-5, 0), (5e-5, 1)] {
+        let case = format!("neck, {d} over the wall");
+        let (plate, r) = (dumbbell_plate(), 1.5 + d);
+        let corner = edge_at(&plate, [0.0, 0.0, 3.0]);
+        blend(&plate, Blend::Round, &[corner], &[r], &[], Corners::Filled).unwrap();
+        let (shelled, notes) = noted_shell(&plate, [5.0, 5.0, 6.0], 1.5, &case);
+        let want = [25 + kept, 63 + 3 * kept, 42 + 2 * kept];
+        assert_eq!(shelled.counts().unwrap(), want, "{case}");
+        let cut = |r: f64| (1.0 - PI / 4.0) * r * r;
+        let inner = if kept == 1 { d } else { 0.0 };
+        let want = 6.0 * (208.0 - cut(r)) - 4.5 * (2.0 * 49.0 - cut(inner));
+        assert!(rel(volume(&shelled), want) < 1e-12, "{case}");
+        if kept == 1 {
+            assert!(notes.sharp_inside.is_empty(), "{case}: {notes:?}");
+        } else {
+            named(&notes, [0.0, 0.0], r, &case);
+        }
+    }
+}
+
 /// A boss of [`footed_boss`]: its outline, counter-clockwise, and which of its corners are
 /// rounded.
 struct Boss {
