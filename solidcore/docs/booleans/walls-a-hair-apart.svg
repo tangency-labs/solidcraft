@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="860" height="420" viewBox="0 0 860 420">
+  <title>walls-a-hair-apart</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="860" height="420" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 430 32)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000" text-anchor="middle"><tspan x="0" y="0">A rod in a ring of its own radius, axes a hair apart</tspan></text>
+    <circle cx="200" cy="220" r="150" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <path d="M208 140.4 C238.344 137.354 267.78 151.825 283.9 177.712 C300.02 203.6 300.02 236.4 283.9 262.288 C267.78 288.175 238.344 302.646 208 299.6 C248.883 295.496 280.01 261.089 280.01 220 C280.01 178.911 248.883 144.504 208 140.4 Z" fill="#dce9f5"/>
+    <path d="M208 140.4 C177.656 137.354 148.22 151.825 132.1 177.712 C115.98 203.6 115.98 236.4 132.1 262.288 C148.22 288.175 177.656 302.646 208 299.6 C167.117 295.496 135.99 261.089 135.99 220 C135.99 178.911 167.117 144.504 208 140.4 Z" fill="#ffffff"/>
+    <circle cx="200" cy="220" r="80" fill="none" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <circle cx="216" cy="220" r="80" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <circle cx="208" cy="140.4" r="4" fill="#000000"/>
+    <circle cx="208" cy="299.6" r="4" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 208 126)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">the walls cross here</tspan></text>
+    <text transform="matrix(1 0 0 1 208 326)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">and here</tspan></text>
+    <text transform="matrix(1 0 0 1 216 224)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#1f6fb2" text-anchor="middle"><tspan x="0" y="0">rod</tspan></text>
+    <text transform="matrix(1 0 0 1 76 176)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">ring</tspan></text>
+    <line x1="288" y1="220" x2="384" y2="190" fill="none" stroke="#999999" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 388 186)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">crescent of the rod</tspan></text>
+    <text transform="matrix(1 0 0 1 388 202)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">in the ring, d thick</tspan></text>
+    <line x1="128" y1="228" x2="44" y2="384" fill="none" stroke="#999999" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 30 402)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">gap, d wide (drawn far too large)</tspan></text>
+    <text transform="matrix(1 0 0 1 540 82)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#000000"><tspan x="0" y="0">Is that one wall or two?</tspan></text>
+    <text transform="matrix(1 0 0 1 540 112)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Before</tspan></text>
+    <rect x="540" y="120" width="90" height="44" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <rect x="630" y="120" width="90" height="44" fill="#dce9f5" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <rect x="720" y="120" width="110" height="44" fill="#ffffff" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 585 146)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">one</tspan></text>
+    <text transform="matrix(1 0 0 1 675 138)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="11" fill="#000000" text-anchor="middle"><tspan x="0" y="0">some steps one,</tspan></text>
+    <text transform="matrix(1 0 0 1 675 153)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="11" fill="#000000" text-anchor="middle"><tspan x="0" y="0">others two</tspan></text>
+    <text transform="matrix(1 0 0 1 775 146)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">two</tspan></text>
+    <text transform="matrix(1 0 0 1 630 182)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">0.00001</tspan></text>
+    <text transform="matrix(1 0 0 1 720 182)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">0.00002</tspan></text>
+    <text transform="matrix(1 0 0 1 830 182)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="end"><tspan x="0" y="0">d in mm</tspan></text>
+    <text transform="matrix(1 0 0 1 540 232)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Now</tspan></text>
+    <rect x="540" y="240" width="90" height="44" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <rect x="630" y="240" width="200" height="44" fill="#ffffff" stroke="#555555" stroke-width="1.5" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 585 266)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">one</tspan></text>
+    <text transform="matrix(1 0 0 1 730 266)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">two</tspan></text>
+    <text transform="matrix(1 0 0 1 630 302)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000" text-anchor="middle"><tspan x="0" y="0">0.00001</tspan></text>
+    <text transform="matrix(1 0 0 1 540 340)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Past 0.00001 both parts are read at an eighth</tspan></text>
+    <text transform="matrix(1 0 0 1 540 358)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">of d, so every step sees two walls.</tspan></text>
+  </g>
+</svg>

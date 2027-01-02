@@ -4058,3 +4058,317 @@ fn a_hole_made_after_a_change_follows_a_round_wall_and_what_it_is_drilled_to() {
         run(&mut s, "edit.undo", json!({}));
     }
 }
+
+/// A 60 × 40 × 20 mm block with a 10 mm hole at `(x, y)` on its top, with the options `extra`.
+fn drilled_block(x: f64, y: f64, extra: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    let mut hole = json!({"position": [x, y, 20], "diameter": 10, "name": "H"});
+    hole.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    run(&mut s, "solid.hole", hole);
+    s
+}
+
+/// #12378: a hole asked to leave a least wall says what is left where it is less, by the exact
+/// distance. Every number is read off the block: the hole's radius is 5 mm, its axis `x` from the
+/// face x = 0. A wall of the very size asked for is enough, and the cut is the same with and
+/// without the check.
+#[test]
+fn a_hole_says_what_wall_is_left_when_it_is_less_than_asked() {
+    let beside = |mm: &str, asked: &str| format!("the wall beside the hole is {mm} mm, and {asked} mm was asked for");
+    for (x, extra, want) in [
+        (8.0, json!({"min_wall": 4}), beside("3", "4")),
+        (8.0, json!({"min_wall": 3}), String::new()),
+        (30.0, json!({"min_wall": 4}), String::new()),
+        // a counterbore of radius 7 stands 1 mm from the face
+        (8.0, json!({"min_wall": 3, "type": "counterbore", "cb_diameter": 14, "cb_depth": 6}), beside("1", "3")),
+        (3.0, json!({"min_wall": 3}), "the hole breaks out through its side, and 3 mm was asked for".into()),
+        // blind and flat, 5 mm short of the bottom
+        (30.0, json!({"min_wall": 6, "depth": 15}), "the floor under the hole is 5 mm, and 6 mm was asked for".into()),
+        (30.0, json!({"min_wall": 5, "depth": 15}), String::new()),
+        // both at once
+        (
+            8.0,
+            json!({"min_wall": 6, "depth": 15}),
+            "the wall beside the hole is 3 mm, the floor under the hole is 5 mm, and 6 mm was asked for".into(),
+        ),
+    ] {
+        let mut s = drilled_block(x, 20.0, extra.clone());
+        assert_eq!(said(&s, "H"), want, "x {x}, {extra}");
+        let checked = volume(&mut s);
+        let mut plain = extra.clone();
+        plain.as_object_mut().unwrap().remove("min_wall");
+        assert_eq!(volume(&mut drilled_block(x, 20.0, plain)), checked, "x {x}, {extra}: the cut");
+    }
+}
+
+/// #12378 with #36051: the wall is measured from the hole as it is cut, its print allowance included,
+/// also in a counterbore that a screw's head sizes. The hole of 10 mm drilled at 11 leaves 2.5 mm to
+/// the face 8 mm from its axis; the head of an ISO 4762 M3 takes 6.5 mm, cut at 6.7, so 4.35 mm from
+/// the face it leaves 1 mm, near and far. A recess with a size of its own stays as given.
+#[test]
+fn the_least_wall_counts_the_print_allowance() {
+    let beside = |mm: &str| format!("the wall beside the hole is {mm} mm, and 3 mm was asked for");
+    let wide = drilled_block(8.0, 20.0, json!({"min_wall": 3, "allowance": "1 mm"}));
+    assert_eq!(said(&wide, "H"), beside("2.5"));
+    let screw = json!({"position": [4.35, 20, 20], "clearance": "M3", "head": "ISO 4762", "allowance": "0.2 mm", "min_wall": 3, "name": "H"});
+    for (more, want) in [(json!({}), "1"), (json!({"far": "same"}), "1"), (json!({"cb_diameter": 7.7, "cb_depth": 3}), "0.5")] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        let mut hole = screw.clone();
+        hole.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert_eq!(said(&s, "H"), beside(want), "{more}");
+    }
+}
+
+/// The wall follows the design: a parameter moves the hole, and the least wall itself may be one.
+/// A slot cut beside it is a wall too, a pilot hole on its own axis is not.
+#[test]
+fn the_least_wall_follows_parameters_and_other_cuts() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "from_edge", "expression": "8 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "wall", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": ["from_edge", 20, 20], "diameter": 10, "min_wall": "wall", "name": "H"}));
+    assert!(said(&s, "H").contains("the wall beside the hole is 3 mm, and 4 mm was asked for"), "{}", said(&s, "H"));
+    change(&mut s, "from_edge", "9 mm");
+    assert_eq!(said(&s, "H"), "");
+    change(&mut s, "wall", "4.5 mm");
+    assert!(said(&s, "H").contains("is 4 mm, and 4.5 mm"), "{}", said(&s, "H"));
+
+    // the slot's near side is at x = 37, the hole's wall at x = 35
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [37, 5, 0], "length": 6, "width": 30, "height": 20, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 3, "name": "H"}));
+    assert!(said(&s, "H").contains("the wall beside the hole is 2 mm"), "{}", said(&s, "H"));
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 4, "name": "Pilot"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 3, "name": "H"}));
+    assert_eq!(said(&s, "H"), "", "the pilot hole is bored away");
+}
+
+/// The floor is measured from the drill point, and a shaft bored across the block is a wall beside the
+/// hole. Under a hole 15 mm deep with a point of 118°, 5 / tan 59° = 3.0043 mm high, 1.9957 mm of the
+/// 20 are left; the bore of radius 3 across the block at x = 40, half way down, comes to x = 37, 2 mm
+/// from the hole's wall. At x = 42 it leaves 4.
+#[test]
+fn the_least_wall_counts_the_drill_point_and_a_shaft_across_the_hole() {
+    let beside = "the wall beside the hole is 2 mm";
+    let floor = "the floor under the hole is 1.995 mm";
+    let asked = "and 4 mm was asked for";
+    for (shaft, extra, want) in [
+        (None, json!({"depth": 15, "tip_angle": 118}), format!("{floor}, {asked}")),
+        (Some(40.0), json!({}), format!("{beside}, {asked}")),
+        (Some(42.0), json!({}), String::new()),
+        (Some(40.0), json!({"depth": 15, "tip_angle": 118}), format!("{beside}, {floor}, {asked}")),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        if let Some(x) = shaft {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 0, 10], "axis": [0, 1, 0], "radius": 3, "height": 40, "operation": "cut"}));
+        }
+        let mut hole = json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 4, "name": "H"});
+        hole.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert_eq!(said(&s, "H"), want, "shaft {shaft:?}, {extra}");
+    }
+}
+
+/// Two holes of one feature, 12 mm apart: 2 mm stand between them, and both are counted. A third
+/// one far off leaves enough. Holes that meet say so.
+#[test]
+fn the_least_wall_is_kept_between_the_holes_of_one_feature() {
+    for (second, want) in [
+        (32.0, "2 of 3 holes: the wall between two of the holes is 2 mm, and 3 mm was asked for"),
+        (28.0, "2 of 3 holes: two of the holes run into each other, and 3 mm was asked for"),
+        (33.0, ""),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        let ids = points_sketch(&mut s, 20.0, &[[20.0, 10.0], [second, 10.0], [50.0, 30.0]]);
+        drill(&mut s, &ids, json!({"min_wall": 3}));
+        assert_eq!(said(&s, "H"), want, "second hole at x = {second}");
+    }
+}
+
+/// The cases of the review of #42435, on the block of 60 x 40 x 20 mm.
+/// - Two plates of 9 mm with 2 mm of air between them, joined at one end: each has the 2 mm wall between holes 12 mm
+///   apart, though half way down the holes there is air.
+/// - A countersink 12 mm wide 4 mm from the face x = 0 comes out through that face, while its
+///   hole of 5 mm leaves 1.5 mm; 7 mm from it the countersink leaves 1 mm.
+/// - A modelled M6 thread is bored wider than its 5 mm drill, and the drill point stays where the
+///   drill's is: 2.5 / tan 59 deg = 1.50215 mm past 18 mm, so 0.4978 mm of the 20 are left.
+/// - A slot across the block, 7.5 mm from the axis and its top 6.9 mm down, is 1.03 mm from the edge
+///   of a counterbore of 14 x 6 mm (0.5 across, 0.9 down). A bridge layer of 0.6 mm comes nearer than
+///   the 1 mm asked for (0.5 and 0.3), one of 0.02 mm does not (0.5 and 0.88).
+#[test]
+fn the_least_wall_sees_plates_countersinks_drill_points_and_bridges() {
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        s
+    };
+    let slot = |s: &mut Session, corner: Value, size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    let mut s = block();
+    slot(&mut s, json!([-1, -1, 9]), [56.0, 42.0, 2.0]);
+    let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0], [32.0, 20.0]]);
+    drill(&mut s, &ids, json!({"min_wall": 3}));
+    assert_eq!(said(&s, "H"), "2 of 2 holes: the wall between two of the holes is 2 mm, and 3 mm was asked for");
+
+    let sink = |x: f64| json!({"position": [x, 20, 20], "diameter": 5, "type": "countersink", "cs_diameter": 12, "cs_angle": "90 deg", "min_wall": 1.2, "name": "H"});
+    for (x, want) in
+        [(4.0, "the hole breaks out through its side, and 1.2 mm was asked for"), (7.0, "the wall beside the hole is 1 mm, and 1.2 mm was asked for")]
+    {
+        let mut s = block();
+        run(&mut s, "solid.hole", sink(x));
+        assert_eq!(said(&s, "H"), want, "countersink at x = {x}");
+    }
+
+    let thread = json!({"position": [30, 20, 20], "diameter": 5, "depth": 18, "type": "drilled", "tip_angle": "118 deg", "thread": "M6", "modeled": true, "min_wall": 0.51, "name": "H"});
+    let mut s = block();
+    run(&mut s, "solid.hole", thread);
+    let floor = said(&s, "H");
+    assert!(floor.contains("the floor under the hole is 0.497 mm, and 0.51 mm was asked for"), "{floor}");
+
+    let bridged = |bridge: Option<f64>| {
+        let mut s = block();
+        slot(&mut s, json!([37.5, -1, 9.1]), [4.0, 42.0, 4.0]);
+        let mut hole =
+            json!({"position": [30, 20, 20], "diameter": 8, "type": "counterbore", "cb_diameter": 14, "cb_depth": 6, "min_wall": 1, "name": "H"});
+        if let Some(layer) = bridge {
+            hole["bridge"] = json!(layer);
+        }
+        run(&mut s, "solid.hole", hole);
+        said(&s, "H")
+    };
+    assert_eq!(bridged(None), "");
+    assert_eq!(bridged(Some(0.02)), "", "a thin layer");
+    assert_eq!(bridged(Some(0.6)), "something may be nearer to the bridge layers under the counterbore, and 1 mm was asked for");
+}
+
+/// More places where a wall is told from a gap, each read off the part:
+/// - Holes of 10 mm at x = 20 and 32 have 2 mm between them, but a slit from 25.4 to 25.6 parts the
+///   block there: no wall is shared, and the first hole's own is 0.4 mm.
+/// - A countersink of 12 mm on the far side of a block, 4 mm from its side, breaks out through that
+///   side as one on the near side does; 7 mm from it, it leaves 1 mm.
+/// - The block is a stair: the second hole starts 10 mm lower, 9 mm beside the first. The far
+///   counterbore of the first starts 14 mm down, the near one of the second ends 13 mm down, both
+///   with 4 mm of radius: 1 mm across and 1 mm down, so 1.414 mm.
+#[test]
+fn the_least_wall_sees_slits_far_countersinks_and_slanted_gaps() {
+    let block = |size: [f64; 3]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2]}));
+        s
+    };
+    let cut = |s: &mut Session, corner: Value, size: [f64; 3]| {
+        run(s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut"}));
+    };
+    let mut s = block([60.0, 40.0, 20.0]);
+    cut(&mut s, json!([25.4, -1, -1]), [0.2, 42.0, 22.0]);
+    let ids = points_sketch(&mut s, 20.0, &[[20.0, 20.0], [32.0, 20.0]]);
+    drill(&mut s, &ids, json!({"min_wall": 3}));
+    assert_eq!(said(&s, "H"), "2 of 2 holes: the wall beside the hole is 0.4 mm, and 3 mm was asked for");
+
+    for (x, want) in
+        [(4.0, "the hole breaks out through its side, and 1.2 mm was asked for"), (7.0, "the wall beside the hole is 1 mm, and 1.2 mm was asked for")]
+    {
+        let mut s = block([60.0, 40.0, 20.0]);
+        let far = json!({"type": "countersink", "cs_diameter": 12, "cs_angle": "90 deg"});
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 20], "diameter": 5, "far": far, "min_wall": 1.2, "name": "H"}));
+        assert_eq!(said(&s, "H"), want, "far countersink at x = {x}");
+    }
+
+    let mut s = block([49.0, 40.0, 28.0]);
+    cut(&mut s, json!([24.5, -1, 18]), [30.0, 42.0, 11.0]);
+    cut(&mut s, json!([-1, -1, -1]), [25.5, 42.0, 9.0]);
+    let ids = points_sketch(&mut s, 28.0, &[[20.0, 20.0], [29.0, 20.0]]);
+    let far = json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 6});
+    drill(&mut s, &ids, json!({"diameter": 4, "type": "counterbore", "cb_diameter": 8, "cb_depth": 3, "far": far, "min_wall": 2}));
+    let stair = said(&s, "H");
+    assert!(stair.contains("the wall between two of the holes is 1.414 mm"), "{stair}");
+}
+
+/// A hole drilled To a point of the curved face it comes out through has no floor, also in a
+/// component that was moved: the check looks for that face where the cut does. The point is at
+/// z = 10, the hole comes out at z = 6: taken for the hole's end, it would leave a floor of 2.4 mm.
+#[test]
+fn a_hole_to_a_curved_face_of_a_moved_component_leaves_no_floor() {
+    for (moved, inside) in [(false, false), (true, false), (true, true)] {
+        let mut s = crate::session();
+        if moved {
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        }
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 42, "base": [30, -1, -10], "axis": [0, 1, 0], "operation": "cut"}));
+        if moved {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+        }
+        if moved && !inside {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let x = if moved { 100.0 } else { 0.0 };
+        run(&mut s, "solid.hole", json!({"position": [42.0 + x, 20, 20], "to": [30.0 + x, 20, 10], "diameter": 4, "min_wall": 5, "name": "H"}));
+        assert_eq!(said(&s, "H"), "", "moved={moved}, in the component={inside}");
+    }
+}
+
+/// A least wall that is no length over 0 is refused, and the design stays as it was.
+#[test]
+fn a_least_wall_has_to_be_a_length_over_zero() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    let before = s.doc.to_json();
+    for wall in [json!(0), json!(-1), json!("-2 mm"), json!(true), json!("30 deg"), json!("nothing")] {
+        let refused = s.execute("solid.hole", &json!({"position": [30, 20, 20], "diameter": 10, "min_wall": wall}));
+        let refused = refused.expect_err(&format!("min_wall {wall}")).to_string();
+        assert!(refused.contains("min_wall"), "{wall}: {refused}");
+        assert_eq!(s.doc.to_json(), before, "{wall}");
+    }
+}
+
+/// #12378: what the hole meets away from its axis and past its bore is found too: a hole whose
+/// axis runs beside the block and cuts into its side, a drill point that comes out under a bore
+/// that does not, a bore of 0.4 mm that crosses the hole's wall between the lines it is looked at
+/// along, and the wall at a tapped hole's drill of today when its thread is a text parameter.
+#[test]
+fn the_least_wall_sees_past_the_axis_and_the_bore() {
+    let mut s =
+        drilled_block(-1.0, 20.0, json!({"position": [-1, 20, 20.1], "from_position": true, "direction": [0, 0, -1], "depth": 15, "min_wall": 2}));
+    assert_eq!(said(&s, "H"), "the hole breaks out through its side, and 2 mm was asked for");
+    // It did cut: a segment of the circle, over the depth in the block.
+    assert!(volume(&mut s) < 48_000.0 - 100.0);
+
+    // The drill point is 3 / tan 59 deg = 1.8026 mm high.
+    let pointed = |depth: f64| json!({"diameter": 6, "type": "drilled", "tip_angle": "118 deg", "depth": depth, "min_wall": 2});
+    assert_eq!(said(&drilled_block(30.0, 20.0, pointed(19.0)), "H"), "the hole breaks out through its floor, and 2 mm was asked for");
+    let left = said(&drilled_block(30.0, 20.0, pointed(17.0)), "H");
+    assert!(left.starts_with("the floor under the hole is 1.197 mm"), "{left}");
+    // A pocket's floor passed on the way is not the hole's: 9 mm are left under its point.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [20, -1, 14], "length": 20, "width": 42, "height": 3, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 6, "depth": 11, "min_wall": 2, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.cylinder", json!({"base": [31, 20.975, 12], "axis": "X", "radius": 0.2, "height": 29, "operation": "cut"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 20], "diameter": 10, "min_wall": 1, "name": "H"}));
+    assert_eq!(said(&s, "H"), "the hole breaks out through its side, and 1 mm was asked for");
+
+    // Tap drills: 5 mm for M6, 6.8 mm for M8, so 2.5 and 1.6 mm to the face at x = 0.
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [5, 20, 20], "thread": "bolt", "min_wall": 2, "name": "H"}));
+    assert_eq!(said(&s, "H"), "");
+    change(&mut s, "bolt", "M8");
+    assert!(said(&s, "H").contains("the wall beside the hole is 1.6 mm, and 2 mm was asked for"), "{}", said(&s, "H"));
+}

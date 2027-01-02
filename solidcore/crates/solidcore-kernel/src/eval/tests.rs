@@ -1125,6 +1125,183 @@ fn bilinear_nurbs_patch_and_derivatives() {
     assert!(close(dv, Vec3::new(0.0, 1.0, 0.5), 1e-12), "{dv:?}");
 }
 
+fn check_positive_z_normals(points: Vec<Vec<[f64; 3]>>, uv: [f64; 2]) {
+    let surface = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points,
+    };
+    let eval = SurfaceEval::new(&surface).unwrap();
+    let SurfaceEval::Eval(spline, _) = &eval else {
+        unreachable!()
+    };
+    let domain = [[0., 1.]; 2];
+    let query = query::Query::new(query::Record {
+        edges: vec![],
+        faces: vec![query::Face {
+            parameters: Some(surface),
+            surface: None,
+            deviation: Some(0.),
+            domain,
+            forward: Some(true),
+            loops: vec![],
+        }],
+    });
+    let (_, n) = spline.eval(uv[0], uv[1]).unwrap();
+    assert!(close(n, Vec3::Z, 1e-12), "{n:?}");
+    assert!(close(query.face_normal(0, uv).unwrap(), Vec3::Z, 1e-12));
+    assert_eq!(eval.opposed_to(domain, &eval, domain), Some(false));
+}
+
+#[test]
+fn translated_sheet_keeps_its_normal_just_inside_the_upper_pole() {
+    // S_u × S_v = 28(1-v) Z, positive all the way to the tip.
+    let z = 268_435_456.;
+    check_positive_z_normals(
+        vec![
+            vec![[0., 0., z], [0., 7., z]],
+            vec![[4., 0., z], [0., 7., z]],
+        ],
+        [0.5, 1. - det::powi(2., -20)],
+    );
+}
+
+#[test]
+fn sheared_sheet_keeps_its_regular_normal() {
+    for rise in [1e-5, 5e-5] {
+        // S_u × S_v = 1e6 * rise * Z even though the angle is tiny.
+        check_positive_z_normals(
+            vec![
+                vec![[0., 0., 0.], [1e6, rise, 0.]],
+                vec![[1e6, 0., 0.], [2e6, rise, 0.]],
+            ],
+            [0.5, 0.5],
+        );
+    }
+}
+
+#[test]
+fn projection_resolves_the_short_axis_of_an_anisotropic_sheet() {
+    let (u, v) = (1e5, 0.001);
+    let s = EvalSurface::nurbs(
+        [1, 1],
+        [vec![0., 0., u, u], vec![0., 0., v, v]],
+        [2, 2],
+        vec![
+            [0., 0., 0., 1.],
+            [u, 0., 0., 1.],
+            [0., v, 0., 1.],
+            [u, v, 0., 1.],
+        ],
+    );
+    let p = Vec3::new(50_000., 0.0001, 0.);
+    let [a, b] = uv::project(&s, &uv::domain(&s), p, None, 1e-6).unwrap();
+    assert!(Vec3::new(a, b, 0.).dist(p) <= 1e-6);
+}
+
+#[test]
+fn a_short_span_amplifies_rounding_in_a_collapsed_row() {
+    // The middle apex control differs by one ulp. On this short interval
+    // its apparent u speed at the corner is 2 * ulp(z) / h = 2^-11.
+    let z = 1_048_576_f64;
+    let h = det::powi(2., -20);
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [vec![0., 0., 0., h, h, h], vec![0., 0., 1., 1.]],
+        [3, 2],
+        vec![
+            [0., 0., z, 1.],
+            [2., 0., z, 1.],
+            [4., 0., z, 1.],
+            [0., 7., z, 1.],
+            [0., 7., z.next_up(), 1.],
+            [0., 7., z, 1.],
+        ],
+    );
+    let (_, n) = s.eval(0., 1.).unwrap();
+    assert!(close(n, Vec3::Z, 1e-9), "{n:?}");
+}
+
+#[test]
+fn spline_surface_normal_on_long_intervals_including_a_pole() {
+    // S = (0, 4s, 7t(1-s)) with s = u/U, t = v/V. The +X normal
+    // extends to the collapsed edge at s = 1.
+    let long = 67_108_864.0;
+    for (u, v) in [(1.0, 1.0), (long, 1.0), (1.0, long), (long, long)] {
+        let s = EvalSurface::nurbs(
+            [1, 1],
+            [vec![0.0, 0.0, u, u], vec![0.0, 0.0, v, v]],
+            [2, 2],
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 4.0, 0.0, 1.0],
+                [0.0, 0.0, 7.0, 1.0],
+                [0.0, 4.0, 0.0, 1.0],
+            ],
+        );
+        for at in [0.5 * u, u] {
+            let (_, normal) = s.eval(at, 0.5 * v).unwrap();
+            assert!(close(normal, Vec3::X, 1e-12));
+        }
+    }
+}
+
+/// A rational circle of radius 40 joined to its apex 40 above the centre.
+/// Each generator has limiting outward normal (radial + Z) / sqrt(2).
+#[test]
+fn cone_pole_normals_survive_translation_and_knot_scaling() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (1., 0.),
+        (1., 1.),
+        (0., 1.),
+        (-1., 1.),
+        (-1., 0.),
+        (-1., -1.),
+        (0., -1.),
+        (1., -1.),
+        (1., 0.),
+    ];
+    for [x, y, z] in [[0.; 3], [120_000., 0., 0.], [80_000., 80_000., 40_000.]] {
+        for (u, v) in [
+            (1., 1.),
+            (100., 50.),
+            (1000., 50.),
+            (6283., 1000.),
+            (67_108_864., 1.),
+        ] {
+            let mut ctrl = Vec::new();
+            for (r, level) in [(40., z), (0., z + 40.)] {
+                for (i, (a, b)) in ring.into_iter().enumerate() {
+                    let w = if i % 2 == 0 { 1. } else { h };
+                    ctrl.push([(x + r * a) * w, (y + r * b) * w, level * w, w]);
+                }
+            }
+            let knots = [0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.].map(|t| t * u / 4.);
+            let s = EvalSurface::nurbs([2, 1], [knots.to_vec(), vec![0., 0., v, v]], [9, 2], ctrl);
+            for i in 0..24 {
+                let t = (i % 6) as f64 / 6.;
+                let (a, b) = (1. - t, t);
+                let c = 2. * h * a * b;
+                let den = a * a + c + b * b;
+                let (rx, ry) = ((a * a + c) / den, (b * b + c) / den);
+                let (nx, ny) = match i / 6 {
+                    0 => (rx, ry),
+                    1 => (-ry, rx),
+                    2 => (-rx, -ry),
+                    _ => (ry, -rx),
+                };
+                let expected = Vec3::new(nx, ny, 1.) * h;
+                let (_, normal) = s.eval(u * i as f64 / 24., v).unwrap();
+                assert!(
+                    close(normal, expected, 1e-10),
+                    "{x} {u} {v} {i}: {normal:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A weighted bicubic-by-quadratic patch against the rational de Boor of its homogeneous net
 /// (a test oracle), and its derivatives against central differences.
 #[test]

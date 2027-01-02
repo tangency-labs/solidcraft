@@ -1,2 +1,0 @@
-| crates/engine/src/tests/fixtures/touching-blocks.step | SolidCraft contributors | Original synthetic file of two blocks that touch, written by our own generator; no user part, no third-party geometry; import test fixture | MIT OR Apache-2.0 |
-| crates/engine/src/tests/fixtures/shell-outward-wall-missing-0.74.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.74.0 release: our own generated STEP file of two blocks that touch, and a Shell; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

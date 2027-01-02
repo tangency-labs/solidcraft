@@ -3661,7 +3661,6 @@ impl<'target> FilletSession<'target> {
         let set_back_vertices = &*set_back_vertices;
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
-        let split_ends_at_notches = self.executive.split_ends_at_notches;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3875,8 +3874,6 @@ impl<'target> FilletSession<'target> {
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
                 corner.roll_over = roll_over_ends.contains(&vertex);
-                // (#34108) the End split along a notch's line, as the session's caller asked
-                corner.split_at_notch = split_ends_at_notches;
                 // (tangency-labs/solidcraft#40916) an End on a face that leans away from the edge
                 // and that carried on takes the round's whole edge: square to the edge instead
                 if let &[edgeuse] = edgeuses.as_slice() {
@@ -4905,16 +4902,6 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn rolled_past_a_rim(&self) -> bool {
         self.executive.rolled_past_a_rim
-    }
-
-    /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
-    /// lie on two faces meeting at the vertex along a straight notch edge is built split along
-    /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps
-    /// its cap on one face, as every round that builds so is built. A caller turns it on to
-    /// build again a round whose first construction left no valid body (the ops blend, after
-    /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
-    pub fn set_split_ends_at_notches(&mut self, split: bool) {
-        self.executive.split_ends_at_notches = split;
     }
 
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
