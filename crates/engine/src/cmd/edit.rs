@@ -34,7 +34,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("assistant.markup", "Draw on the View", crate::checked!("assistant.markup", assistant_markup))
+    CommandSpec::new("ui.assistant_markup", "Draw on the View", crate::checked!("ui.assistant_markup", assistant_markup))
         .any_part()
         .icon("sketch")
         .noundo()
@@ -545,10 +545,10 @@ fn assistant(_s: &mut Session, _p: &Value) -> Result<Value> {
 
 const ASSISTANT_MARKUP_CONTRACT: crate::schema::TypedContract<crate::schema::edit::MarkupParams> = crate::schema::TypedContract::new();
 
-/// `assistant.markup`: the app draws the picture (`agent_chat::markup` in `ui-egui`).
+/// `ui.assistant_markup`: the app draws the picture (`agent_chat::markup` in `ui-egui`).
 fn assistant_markup(_s: &mut Session, p: &Value) -> Result<Value> {
-    crate::schema::edit::markup_params(p).map_err(|e| bad("assistant.markup", e))?;
-    Err(EngineError::Other("assistant.markup draws on the view in the app; no view or Assistant exists in a headless session".into()))
+    crate::schema::edit::markup_params(p).map_err(|e| bad("ui.assistant_markup", e))?;
+    Err(EngineError::Other("ui.assistant_markup draws on the view in the app; no view or Assistant exists in a headless session".into()))
 }
 
 const APP_BAR_RESET_CONTRACT: crate::schema::TypedContract<crate::schema::edit::AppBarResetParams> = crate::schema::TypedContract::new();

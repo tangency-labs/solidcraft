@@ -1,6 +1,6 @@
 {
   "en": {
-    "cmd.assistant.markup": "Draw on the View",
+    "cmd.ui.assistant_markup": "Draw on the View",
     "ui.markup.arrow": "Arrow",
     "ui.markup.button": "Draw on view",
     "ui.markup.button_tip": "Draw on a picture of the view to point at what you mean; it goes with the message",
@@ -15,7 +15,7 @@
     "ui.markup.title": "DRAW ON THE VIEW"
   },
   "ar": {
-    "cmd.assistant.markup": "الرسم على العرض",
+    "cmd.ui.assistant_markup": "الرسم على العرض",
     "ui.markup.arrow": "سهم",
     "ui.markup.button": "الرسم على العرض",
     "ui.markup.button_tip": "ارسم على صورة للعرض للإشارة إلى ما تقصده؛ وتُرفق الصورة بالرسالة",
@@ -30,7 +30,7 @@
     "ui.markup.title": "الرسم على العرض"
   },
   "de": {
-    "cmd.assistant.markup": "Auf die Ansicht zeichnen",
+    "cmd.ui.assistant_markup": "Auf die Ansicht zeichnen",
     "ui.markup.arrow": "Pfeil",
     "ui.markup.button": "Auf Ansicht zeichnen",
     "ui.markup.button_tip": "Auf einem Bild der Ansicht einzeichnen, was gemeint ist; es geht mit der Nachricht mit",
@@ -45,7 +45,7 @@
     "ui.markup.title": "AUF DIE ANSICHT ZEICHNEN"
   },
   "fr": {
-    "cmd.assistant.markup": "Dessiner sur la vue",
+    "cmd.ui.assistant_markup": "Dessiner sur la vue",
     "ui.markup.arrow": "Flèche",
     "ui.markup.button": "Dessiner sur la vue",
     "ui.markup.button_tip": "Dessinez sur une image de la vue pour montrer ce dont vous parlez ; elle accompagne le message",
@@ -60,7 +60,7 @@
     "ui.markup.title": "DESSINER SUR LA VUE"
   },
   "he": {
-    "cmd.assistant.markup": "ציור על התצוגה",
+    "cmd.ui.assistant_markup": "ציור על התצוגה",
     "ui.markup.arrow": "חץ",
     "ui.markup.button": "ציור על התצוגה",
     "ui.markup.button_tip": "ציירו על תמונה של התצוגה כדי להראות למה הכוונה; היא מצורפת להודעה",
@@ -75,7 +75,7 @@
     "ui.markup.title": "ציור על התצוגה"
   },
   "ja": {
-    "cmd.assistant.markup": "ビューに描き込む",
+    "cmd.ui.assistant_markup": "ビューに描き込む",
     "ui.markup.arrow": "矢印",
     "ui.markup.button": "ビューに描き込む",
     "ui.markup.button_tip": "ビューの画像に描き込んで、伝えたい場所を示します。画像はメッセージに付きます",
@@ -90,7 +90,7 @@
     "ui.markup.title": "ビューに描き込む"
   },
   "ko": {
-    "cmd.assistant.markup": "뷰에 그리기",
+    "cmd.ui.assistant_markup": "뷰에 그리기",
     "ui.markup.arrow": "화살표",
     "ui.markup.button": "뷰에 그리기",
     "ui.markup.button_tip": "뷰 그림에 그려서 무엇을 말하는지 가리키세요. 그림은 메시지에 첨부됩니다",
@@ -105,7 +105,7 @@
     "ui.markup.title": "뷰에 그리기"
   },
   "vi": {
-    "cmd.assistant.markup": "Vẽ lên khung nhìn",
+    "cmd.ui.assistant_markup": "Vẽ lên khung nhìn",
     "ui.markup.arrow": "Mũi tên",
     "ui.markup.button": "Vẽ lên khung nhìn",
     "ui.markup.button_tip": "Vẽ lên ảnh khung nhìn để chỉ ra điều bạn muốn nói; ảnh sẽ đi cùng tin nhắn",
@@ -120,7 +120,7 @@
     "ui.markup.title": "VẼ LÊN KHUNG NHÌN"
   },
   "zh": {
-    "cmd.assistant.markup": "在视图上绘制",
+    "cmd.ui.assistant_markup": "在视图上绘制",
     "ui.markup.arrow": "箭头",
     "ui.markup.button": "在视图上绘制",
     "ui.markup.button_tip": "在视图图片上画出你所指的位置；图片会随消息一起发送",

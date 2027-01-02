@@ -1,6 +1,6 @@
 //! Marks drawn over the 3D view: a pen, lines, arrows, rectangles, ellipses and words, to point at
 //! what is meant. In-View Annotation (`view.annotate`, Annotate tab) copies the picture or puts it on
-//! the Assistant's next message; Draw on view beside the message (`assistant.markup`, #16585) opens
+//! the Assistant's next message; Draw on view beside the message (`ui.assistant_markup`, #16585) opens
 //! the same tool. `view_annotate` has the still picture, the panel and where the result goes.
 //!
 //! The marks belong to the screen, not to the design: nothing enters the timeline or the file, and
@@ -20,7 +20,7 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::view_annotate::{Frame, To};
 
-pub(crate) const COMMAND: &str = "assistant.markup";
+pub(crate) const COMMAND: &str = "ui.assistant_markup";
 
 /// Width of a mark's line, and of the edge that keeps it readable on any colour, in points.
 const WIDTH: f64 = 3.0;
@@ -294,7 +294,7 @@ pub(crate) fn dialog(to: To, style: Style) -> Dialog {
     Dialog::new(Kind::Markup(Markup::new(to, style)), Vec::new())
 }
 
-/// `assistant.markup` called by a program: the same picture, with the marks as they are given and
+/// `ui.assistant_markup` called by a program: the same picture, with the marks as they are given and
 /// no tool opened.
 pub(crate) fn run(app: &mut SolveApp, params: &Value) -> Result<Value, String> {
     // The engine's own check of the parameters, so both say the same.

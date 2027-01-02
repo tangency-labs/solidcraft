@@ -100,7 +100,7 @@ pub struct MarkupResult {
     pub marks: usize,
 }
 
-/// The marks `assistant.markup` is given, or what is wrong with them. The app reads them with this
+/// The marks `ui.assistant_markup` is given, or what is wrong with them. The app reads them with this
 /// too, so a call says the same with a window and without one.
 pub fn markup_params(params: &Value) -> Result<MarkupParams, String> {
     let given = super::path_de::deserialize_value::<MarkupParams>(params).map_err(|e| format!("{}: {}", e.path(), e.inner()))?;

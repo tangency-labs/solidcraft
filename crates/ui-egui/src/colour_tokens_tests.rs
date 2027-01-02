@@ -198,6 +198,12 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("ui_kit/icons/svg.rs", 1, "an icon colour role's value: the installed set's own palette data"),
     ("ui_kit/menu.rs", 1, "a menu entry's swatch: the colour is document data"),
     ("model_notes.rs", 1, "a note's fill in the colour its author chose: the colour is document data"),
+    (
+        "agent_chat/markup.rs",
+        4,
+        "a mark on a picture: the colour its author chose, its black or white edge, which shows on any picture, and the white its letters are laid out in before they get that colour",
+    ),
+    ("view_annotate.rs", 1, "the white tint that shows the picture of the view as it is"),
     ("weld_check_view.rs", 1, "the colour a weld's grade has, made from the analysis tokens"),
     ("weld_part_pictures.rs", 1, "the white tint that shows a weld-on part's picture as it is"),
     // Hidden below a mid-file test helper until #13497.
