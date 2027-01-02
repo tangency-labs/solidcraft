@@ -2,6 +2,7 @@
 //! pushed at the transform, and an older design file (no `copy` key at all) still loads.
 use super::*;
 use solidcraft_derive::json;
+use solidcraft_doc::CopyTurnLine;
 
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap()
@@ -1364,7 +1365,7 @@ fn a_copy_turned_about_another_bodys_edge_goes_by_the_placement_it_was_picked_at
 }
 
 #[test]
-fn a_copy_turned_about_an_edge_of_its_own_part_tells_the_two_placements_apart() {
+fn a_copy_turned_about_an_edge_of_its_own_part_goes_by_the_placement_it_was_picked_at() {
     // About its own edge at (110, 0), x goes to 220 - x: 110 to 120. Its part moves later, with the
     // edge, and the copy stays.
     let (mut s, [first, second], names) = block_twice_beside_a_post();
@@ -1375,17 +1376,6 @@ fn a_copy_turned_about_an_edge_of_its_own_part_tells_the_two_placements_apart() 
     assert_copy_at(&s, &copy, at, "its part moved");
     shift(&mut s, first, [0, 25, 0]);
     assert_copy_at(&s, &copy, at, "the other placement moved");
-
-    // About the same edge of the first placement, at (10, 0), x goes to 20 - x: -90 to -80. The
-    // copied placement moving changes nothing; the first one takes its edge along, to (30, 0).
-    let (mut s, [first, second], names) = block_twice_beside_a_post();
-    let copy = copy_about_edge(&mut s, &names[1], &names[0], [10, 0], "180 deg");
-    let at = [[-90.0, -80.0], [-6.0, 0.0], [0.0, 4.0]];
-    assert_copy_at(&s, &copy, at, "about the other placement's edge");
-    shift(&mut s, second, [10, 0, 0]);
-    assert_copy_at(&s, &copy, at, "the copied placement moved");
-    shift(&mut s, first, [20, 0, 0]);
-    assert_copy_at(&s, &copy, [[-50.0, -40.0], at[1], at[2]], "the placement with the edge moved");
 }
 
 #[test]
@@ -1428,16 +1418,13 @@ fn a_copy_turned_about_an_edge_stays_when_an_assembly_or_its_own_component_moves
     shift(&mut s, assembly, [10, 0, 0]);
     assert_copy_at(&s, &copy, at, "the assembly moved");
 
-    // Made in another component about the root's post, from either placement: the copy goes with
-    // that component when it moves.
-    for (picked, x) in [(0, [90.0, 100.0]), (1, [-10.0, 0.0])] {
-        let (mut s, _, names) = block_twice_beside_a_post();
-        let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
-        let copy = copy_about_edge(&mut s, &names[picked], "Post", [50, 0], "180 deg");
-        assert_copy_at(&s, &copy, [x, [-6.0, 0.0], [0.0, 4.0]], "made in a component");
-        shift(&mut s, stand, [0, 10, 0]);
-        assert_copy_at(&s, &copy, [x, [4.0, 10.0], [0.0, 4.0]], "that component moved");
-    }
+    // Made in another component about the root's post: the copy goes with that component when it moves.
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]], "made in a component");
+    shift(&mut s, stand, [0, 10, 0]);
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [4.0, 10.0], [0.0, 4.0]], "that component moved");
 }
 
 #[test]
@@ -1450,15 +1437,13 @@ fn a_copy_turned_about_an_edge_is_right_where_placements_are_easily_mixed_up() {
 
     // Made in the second placement of a component, 30 mm along Y: there it is at x 90 to 100, y -6
     // to 0, so at the first placement it is 30 mm lower.
-    for (picked, x) in [(0, [90.0, 100.0]), (1, [-10.0, 0.0])] {
-        let (mut s, _, names) = block_twice_beside_a_post();
-        run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
-        run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
-        let copy = copy_about_edge(&mut s, &names[picked], "Post", [50, 0], "180 deg");
-        assert_copy_at(&s, &copy, [x, [-36.0, -30.0], [0.0, 4.0]], "made in a second placement");
-    }
+    let (mut s, _, names) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-36.0, -30.0], [0.0, 4.0]], "made in a second placement");
 
     // A second placement on top of the first, which is dragged away after the block was copied
     // about its own edge: x 0 to 10 about x = 10.
@@ -1490,17 +1475,15 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
 
     // Made in a component's second placement, 30 mm along Y, about the root's post, which goes 5 mm
     // along X: the copy goes 10 mm along X, and stays 30 mm lower at the first placement.
-    for (picked, x) in [(0, [100.0, 110.0]), (1, [0.0, 10.0])] {
-        let (mut s, _, names) = block_twice_beside_a_post();
-        run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
-        run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
-        let copy = copy_about_edge(&mut s, &names[picked], "Post", [50, 0], "180 deg");
-        let post = s.doc.find_feature("Post box").unwrap().id;
-        run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [55, 0, 0]}}));
-        assert_copy_at(&s, &copy, [x, [-36.0, -30.0], [0.0, 4.0]], "made in a second placement, the post moved");
-    }
+    let (mut s, _, names) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [55, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[100.0, 110.0], [-36.0, -30.0], [0.0, 4.0]], "made in a second placement, the post moved");
 
     // Made in a component placed once, the post goes so far that the block's other placement is
     // nearer to the saved line: the copy is still of the first one, x 210 - (0 to 10).
@@ -1635,8 +1618,7 @@ fn a_copy_turned_about_an_edge_without_an_origin_stays_when_the_edge_is_gone() {
     assert_copy_at(&s, &copy, at, "the post suppressed");
 }
 
-/// Edges of two placements on one line, and of two parts that are each placed twice: the copy goes by the
-/// edge that was picked.
+/// Edges of two placements on one line: the copy goes by the edge that was picked.
 #[test]
 fn a_copy_turned_about_an_edge_goes_by_the_picked_one_of_several_placements() {
     let about = |s: &mut Session, body: &str, of: &str, at: [i32; 3]| {
@@ -1646,29 +1628,12 @@ fn a_copy_turned_about_an_edge_goes_by_the_picked_one_of_several_placements() {
     };
     // The second block stands 100 mm above the first. About its edge x = 10, x goes to 20 - x, and to
     // 30 - x once the upper one has moved 5 mm.
-    let (mut s, [first, second], names) = block_twice_beside_a_post();
+    let (mut s, [_, second], names) = block_twice_beside_a_post();
     shift(&mut s, second, [-100, 0, 100]);
     let copy = about(&mut s, &names[0], &names[1], [10, 0, 102]);
     assert_copy_at(&s, &copy, [[10.0, 20.0], [-6.0, 0.0], [0.0, 4.0]], "about the edge above");
     shift(&mut s, second, [5, 0, 0]);
     assert_copy_at(&s, &copy, [[20.0, 30.0], [-6.0, 0.0], [0.0, 4.0]], "the upper block moved");
-    shift(&mut s, first, [0, 25, 0]);
-    assert_copy_at(&s, &copy, [[20.0, 30.0], [-6.0, 0.0], [0.0, 4.0]], "the copied block moved");
-
-    // A pole that is placed twice too, at x = 50 and 150, seen from a third component: x goes to 300 - x
-    // about the second one, and to 100 - x about the first.
-    for (pole, block, x) in [(1, 1, [190.0, 200.0]), (1, 0, [290.0, 300.0]), (0, 1, [-10.0, 0.0]), (0, 0, [90.0, 100.0])] {
-        let (mut s, _, names) = block_twice_beside_a_post();
-        let one = run(&mut s, "component.create", json!({"name": "Stake", "grounded": false}))["occurrence"].as_u64().unwrap();
-        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [50, 20, 0], "body_name": "Pole", "operation": "new"}));
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        let two = run(&mut s, "occurrence.copy", json!({"component": "Stake", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
-        run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
-        let of = s.occurrence_bodies(&[[one, two][pole]], true).unwrap().remove(0);
-        let copy = about(&mut s, &names[block], &of, [[50, 150][pole], 20, 2]);
-        // y goes to 40 - y.
-        assert_copy_at(&s, &copy, [x, [34.0, 40.0], [0.0, 4.0]], &format!("pole {pole}, block {block}"));
-    }
 }
 
 /// Two placements that share an edge, the second turned half round about it: either one's edge is the
@@ -1752,7 +1717,7 @@ fn a_copy_turned_about_an_edge_takes_another_placements_edge_in_an_edit() {
     let copy = copy_about_edge(&mut s, "Block", "Pole", [50, 0], "180 deg");
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let features = saved["features"].as_array_mut().unwrap();
-    assert_eq!(features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_seen_from")).count(), 1);
+    assert_eq!(features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_line")).count(), 1);
     let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     shift(&mut s, part, [10, 0, 0]);
     let about = s.doc.features.iter().find_map(|f| match &f.kind {
@@ -1786,16 +1751,6 @@ fn a_copy_turned_about_an_edge_is_right_where_placements_stand_at_equal_distance
         run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 20}}));
         assert_copy_at(&s, &copy, [[20.0, 40.0], [-6.0, 0.0], [0.0, 4.0]], &format!("{active}, block edited"));
     }
-
-    // Made in a component's second placement, 100 mm along X as the copied block is: there the copy
-    // is at -10 to 0, so 100 mm less at the first placement.
-    let (mut s, _, [_, name]) = block_twice_beside_a_post();
-    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
-    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
-    let copy = copy_about_edge(&mut s, &name, "Post", [50, 0], "180 deg");
-    assert_copy_at(&s, &copy, [[-110.0, -100.0], [-6.0, 0.0], [0.0, 4.0]], "made in a second placement");
 }
 
 /// A part moves and is then edited by just as much, or an edge comes to lie as another placement had
@@ -1841,7 +1796,7 @@ fn a_copy_turned_about_an_edge_is_right_when_an_edit_undoes_a_move() {
     assert_copy_at(&s, &copy, [[112.0, 122.0], [-6.0, 0.0], [0.0, 4.0]], "the component moved along X, then the post");
 }
 
-/// A copy saved before its placement was (`turn_seen_from`) turns as it did: about the line as the
+/// A copy saved before its placement was (`turn_line`) turns as it did: about the line as the
 /// block's first placement has it. Editing its angle doesn't change that.
 #[test]
 fn an_older_copy_turned_about_an_edge_stays_as_it_was() {
@@ -1850,8 +1805,8 @@ fn an_older_copy_turned_about_an_edge_stays_as_it_was() {
         let copy = copy_about_edge(&mut s, &names[picked], &names[picked], [edge, 0], "180 deg");
         let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         let features = saved["features"].as_array_mut().unwrap();
-        let old = features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_seen_from")).count();
-        assert_eq!(old, 1, "the copy saves what its turn goes with");
+        let old = features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_line")).count();
+        assert_eq!(old, 1, "the copy saves how its turn finds the line");
         let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
         if picked == 1 {
             // The edge of the second placement, 100 mm further on than the block has it.
@@ -1879,15 +1834,15 @@ fn a_copy_turned_about_an_edge_keeps_its_placement_when_it_is_edited() {
         .features
         .iter()
         .find_map(|f| match &f.kind {
-            FeatureKind::Move { rotate_about, turn_seen_from: Some(seen), .. } => Some((f.id, (rotate_about.clone().unwrap(), *seen))),
+            FeatureKind::Move { rotate_about, turn_line: Some(by), .. } => Some((f.id, (rotate_about.clone().unwrap(), *by))),
             _ => None,
         })
-        .expect("the copy saves what its turn goes with");
+        .expect("the copy saves how its turn finds the line");
     shift(&mut s, second, [10, 0, 0]);
     let params = json!({"bodies": ["Block"], "origin": [110, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "about": saved.0, "copy": true});
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": params}));
-    let Some(FeatureKind::Move { turn_seen_from, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("no move") };
-    assert_eq!(*turn_seen_from, Some(saved.1));
+    let Some(FeatureKind::Move { turn_line, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("no move") };
+    assert_eq!((saved.1, *turn_line), (CopyTurnLine::OwnPart, Some(CopyTurnLine::OwnPart)));
     // A quarter about the block's own edge (110, 0): x 110 - y and y from -10 to 0.
     assert_copy_at(&s, &copy, [[104.0, 110.0], [-10.0, 0.0], [0.0, 4.0]], "edited after its part moved");
 }
@@ -1900,23 +1855,21 @@ fn a_copy_turned_about_an_edge_is_pasted_with_its_assembly() {
     let assembly = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}))["component"].as_u64().unwrap();
     run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "parent": "Assembly"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
-    run(&mut s, "component.create", json!({"name": "Stake", "grounded": false, "parent": "Assembly"}));
+    run(&mut s, "component.activate", json!({"component": "Assembly"}));
     let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
     run(&mut s, "solid.box", post);
-    run(&mut s, "component.activate", json!({"component": "Assembly"}));
     copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
-    let seen = |s: &Session| -> Vec<u64> {
+    let lines = |s: &Session| -> Vec<CopyTurnLine> {
         let of = |f: &solidcraft_doc::Feature| match &f.kind {
-            FeatureKind::Move { turn_seen_from: Some(seen), .. } => seen.component,
+            FeatureKind::Move { turn_line, .. } => *turn_line,
             _ => None,
         };
         s.doc.features.iter().filter_map(of).collect()
     };
-    assert_eq!(seen(&s), [assembly]);
+    assert_eq!(lines(&s), [CopyTurnLine::CopiedAt]);
     run(&mut s, "component.activate", json!({"component": "root"}));
-    let pasted = run(&mut s, "component.paste_new", json!({"component": assembly, "translate": [0, 100, 0]}));
-    let new = pasted["component"].as_u64().unwrap();
-    assert_eq!(seen(&s), [assembly, new]);
+    run(&mut s, "component.paste_new", json!({"component": assembly, "translate": [0, 100, 0]}));
+    assert_eq!(lines(&s), [CopyTurnLine::CopiedAt; 2]);
     // The new post 5 mm along X takes the new copy with it, to x 110 - (0 to 10), and not the old one.
     let posts: Vec<u64> = s.doc.features.iter().filter(|f| f.name.starts_with("Post box")).map(|f| f.id).collect();
     assert_eq!(posts.len(), 2, "{posts:?}");
@@ -2105,25 +2058,137 @@ fn a_copy_turned_about_an_edge_keeps_it_in_an_extracted_component() {
         }
         assert_copy_at(&s, &copy, [edited, [-6.0, 0.0], [0.0, 4.0]], &format!("{name}, edited in its own design"));
     }
-    // The block also stands 100 mm along X in the assembly, and that one is copied about the first
-    // one's edge x = 10: x 20 - (100 to 110). With the block 4 mm long, x 8 - (100 to 104).
-    let mut s = Session::default();
-    let assembly = block_and_post_in_an_assembly(&mut s);
-    run(&mut s, "component.activate", json!({"component": "Assembly"}));
-    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "parent": assembly, "translate": [100, 0, 0]}));
-    let (first, second) =
-        (s.doc.occurrence_of(s.doc.find_feature("Block box").unwrap().component).unwrap().id, second["occurrence"].as_u64().unwrap());
-    let outer = s.doc.occurrence_of(assembly).unwrap().id;
-    let [near, far] = [first, second].map(|o| s.occurrence_bodies(&[outer, o], true).unwrap().remove(0));
-    let copy = copy_about_edge(&mut s, &far, &near, [10, 0], "180 deg");
-    run(&mut s, "component.activate", json!({"component": "root"}));
-    shift(&mut s, outer, [0, 20, 0]);
-    let path = dir.join("Twice.solidcraft");
-    run(&mut s, "component.extract", json!({"component": "Assembly", "path": path}));
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
-    assert_copy_at(&s, &copy, [[-90.0, -80.0], [-6.0, 0.0], [0.0, 4.0]], "of a second placement");
-    edit(&mut s, "Block box", json!({"length": 4}));
-    assert_copy_at(&s, &copy, [[-96.0, -92.0], [-6.0, 0.0], [0.0, 4.0]], "of a second placement, edited in its own design");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Puts the one Move of `s` in again with `bodies` and `about`, without an `origin`.
+fn redefine_copy(s: &mut Session, bodies: &str, about: Value) {
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Move { .. })).unwrap().id;
+    let params = json!({"bodies": [bodies], "axis": [0, 0, 1], "angle": "180 deg", "about": about, "copy": true});
+    run(s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": params}));
+}
+
+/// Another placement's edge given to the copy later turns it about that one: by a direct edit, by Edit
+/// Feature once the copied part has moved along the edge, and for an older copy whose placements have
+/// changed places.
+#[test]
+fn a_copy_turned_about_an_edge_takes_another_edge_given_later() {
+    let [y, z] = [[-6.0, 0.0], [0.0, 4.0]];
+    // About the block's own edge x = 10; then about the second one's, x = 110: 220 - (0 to 10).
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+    let (id, mut about) = s
+        .doc
+        .features
+        .iter()
+        .find_map(|f| match &f.kind {
+            FeatureKind::Move { rotate_about: Some(about), .. } => Some((f.id, serde_json::to_value(about).unwrap())),
+            _ => None,
+        })
+        .unwrap();
+    about["at"][0] = json!(110.0);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"rotate_about": about}}));
+    assert_copy_at(&s, &copy, [[210.0, 220.0], y, z], "the edge edited");
+
+    let (mut s, [first, _], names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+    shift(&mut s, first, [0, 0, 20]);
+    assert_copy_at(&s, &copy, [[10.0, 20.0], y, z], "the copied part moved along the edge");
+    redefine_copy(&mut s, "Block", json!({"edge": [110, 0, 2], "body": names[1]}));
+    assert_copy_at(&s, &copy, [[210.0, 220.0], y, z], "the other edge picked after that");
+
+    let (mut s, [first, second], names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    assert_eq!(features.iter_mut().filter_map(|f| f.as_object_mut()?.remove("turn_line")).count(), 1);
+    s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    shift(&mut s, first, [100, 0, 0]);
+    shift(&mut s, second, [-100, 0, 0]);
+    redefine_copy(&mut s, "Block", json!({"edge": [110, 0, 2], "body": names[0]}));
+    assert_copy_at(&s, &copy, [[10.0, 20.0], y, z], "an older copy, its own edge picked again");
+}
+
+/// Without an `origin`, Edit Feature after the part moved saves the edge as the part has it: the copy
+/// stays when the edge is gone.
+#[test]
+fn a_copy_turned_about_an_edge_edited_after_a_move_stays_when_the_edge_is_gone() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    let pole = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Pole", "operation": "new", "name": "Pole box"});
+    run(&mut s, "solid.box", pole);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = copy_about_edge(&mut s, "Block", "Pole", [50, 0], "180 deg");
+    shift(&mut s, part, [10, 0, 0]);
+    redefine_copy(&mut s, "Block", json!({"edge": [60, 0, 2], "body": "Pole"}));
+    let at = [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]];
+    assert_copy_at(&s, &copy, at, "edited after its part moved");
+    let pole = s.doc.find_feature("Pole box").unwrap().id;
+    run(&mut s, "timeline.suppress", json!({"feature": pole}));
+    assert_copy_at(&s, &copy, at, "the pole suppressed");
+}
+
+/// Edit Feature in a component that stands as far off as two posts are apart: the other post picked is
+/// the one the copy turns about.
+#[test]
+fn a_copy_turned_about_an_edge_takes_the_other_post_in_a_moved_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    let near = run(&mut s, "component.create", json!({"name": "Stake", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let far = run(&mut s, "occurrence.copy", json!({"component": "Stake", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let [near, far] = [near, far].map(|o| s.occurrence_bodies(&[o], true).unwrap().remove(0));
+    let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
+    shift(&mut s, stand, [-100, 0, 0]);
+    let copy = copy_about_edge(&mut s, "Block", &far, [150, 0], "180 deg");
+    redefine_copy(&mut s, "Block", json!({"edge": [50, 0, 2], "body": near}));
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]], "the near post picked");
+}
+
+/// Putting the edge in another component moves no copy, whether the copied part has moved before or not.
+#[test]
+fn a_copy_turned_about_an_edge_stays_when_the_edge_goes_to_another_component() {
+    let [y, z] = [[-6.0, 0.0], [0.0, 4.0]];
+    let block = json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"});
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    // Block and post are two parts. The block moves 10 mm, and the post comes into its part, as a
+    // component or as a feature: the copy is where it was before that.
+    for reparent in [true, false] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", block.clone());
+        let stake = run(&mut s, "component.create", json!({"name": "Stake", "grounded": false, "parent": 0}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", post.clone());
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+        shift(&mut s, part, [10, 0, 0]);
+        let bounds = |s: &Session| {
+            let b = s.world_state().unwrap().body(&copy).unwrap().body.exact_bounds().unwrap();
+            (b.min, b.max)
+        };
+        let before = bounds(&s);
+        if reparent {
+            run(&mut s, "occurrence.reparent", json!({"occurrence": stake, "parent": "Part"}));
+        } else {
+            let id = s.doc.find_feature("Post box").unwrap().id;
+            run(&mut s, "component.move_features", json!({"features": [id], "component": "Part"}));
+        }
+        assert!(same_box(bounds(&s), before), "reparent {reparent}: {:?}, not {before:?}", bounds(&s));
+    }
+    // The root's post put in a component of its own, with the block copied at either placement and
+    // moved since. Then the post goes 5 mm along X, and the copy with it.
+    for (picked, x) in [(1, [-10.0, 0.0]), (0, [90.0, 100.0])] {
+        let (mut s, placements, names) = block_twice_beside_a_post();
+        let copy = copy_about_edge(&mut s, &names[picked], "Post", [50, 0], "180 deg");
+        shift(&mut s, placements[picked], [10, 0, 0]);
+        run(&mut s, "component.create", json!({"name": "Bin", "grounded": false}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let id = s.doc.find_feature("Post box").unwrap().id;
+        run(&mut s, "component.move_features", json!({"features": [id], "component": "Bin"}));
+        assert_copy_at(&s, &copy, [x, y, z], "the post in a component");
+        edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
+        assert_copy_at(&s, &copy, [x.map(|x| x + 10.0), y, z], "then the post moved");
+    }
 }

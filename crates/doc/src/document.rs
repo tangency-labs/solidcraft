@@ -1294,20 +1294,17 @@ impl PartingMethod {
     }
 }
 
-/// What the line of a turned copy goes with ([`FeatureKind::Move`]'s `turn_seen_from`): the
-/// component in which the copied body and the edge its turn was picked on were seen together. When that
-/// moves, both have moved, and the copy turns about the same line of its body (#45276).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TurnSeenFrom {
-    /// None for the component the copied body is in, whichever that is by now; 0 for the root.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component: Option<u64>,
-    /// The closest component that held both, when `component` is named. Once another one does, the body
-    /// or the edge was put elsewhere, and the turn goes as a move's does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closest: Option<u64>,
-    /// That component's frame as the copied body saw it when it was copied.
-    pub frame: crate::Mat,
+/// How a copy turned about an edge or round face finds the turn's line in the frame of the body it
+/// copies ([`FeatureKind::Move`]'s `turn_line`, #45276).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyTurnLine {
+    /// The edge was the copied body's own part's, at the placement copied: the line is where the part
+    /// has it, whichever placement the edge is found at.
+    OwnPart,
+    /// The edge was in the component the copy is made in: the line is the edge's as seen from where the
+    /// body was copied (`copy_frames`).
+    CopiedAt,
 }
 
 /// Where a thin wall lies against its curves. A closed loop's inside is the area it encloses;
@@ -5446,11 +5443,11 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
-        /// For a copy turned about an edge or round face (`rotate_about`), what the turn's line goes
-        /// with ([`TurnSeenFrom`]). Older copies have none and take the line into the frame of the
-        /// body's first placement, as a move does (`format/pending/copy-turn-seen-from.rs`).
+        /// For a copy turned about an edge or round face (`rotate_about`), how the turn's line is found
+        /// ([`CopyTurnLine`]). None, as in older designs, takes it into the frame of the body's first
+        /// placement, as a move does (`format/pending/copy-turn-line.rs`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn_seen_from: Option<TurnSeenFrom>,
+        turn_line: Option<CopyTurnLine>,
         /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
         /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
         /// then goes about that centre, where the earlier steps leave the bodies, plus this.

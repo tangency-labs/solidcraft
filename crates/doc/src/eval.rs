@@ -13312,9 +13312,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         _ => {}
     }
-    // A copy's turn is found through the placements of the body and the edge ([`seen_line`]), beside
+    // A copy's turn is found through the placements of the body and the edge (`turn_line`), beside
     // what an arm above reads of the bodies a Move carries or finds through their features.
-    if let FeatureKind::Move { rotate_about: Some(about), turn_seen_from: Some(_), .. } = &f.kind {
+    if let FeatureKind::Move { rotate_about: Some(about), turn_line: Some(_), .. } = &f.kind {
         reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
         reads.all = true;
         reads.unlisted = true;
@@ -17554,7 +17554,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, turn_seen_from, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, copy_frames, turn_line, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -17567,7 +17567,7 @@ pub(crate) fn move_motion(
     let (origin, axis) = match rotate_about {
         Some(about) => {
             let turned = move_turn_bodies(doc, st, bodies, body_features);
-            move_turn_line(doc, st, f.component, &turned, turn_seen_from.as_ref(), about, origin, axis, warning)?
+            move_turn_line(doc, st, f.component, &turned, turn_line.zip(copy_frames.first()), about, origin, axis, warning)?
         }
         // A turn about the bodies' own centre goes where the earlier steps leave them.
         None if angle != 0.0 => (followed_turn_point(doc, st, &f.kind)?.map_or(origin, |(at, _)| at), axis),
@@ -47401,7 +47401,7 @@ fn eval_feature_kind(
             st.bodies.push(envelope);
             Ok(())
         }
-        FeatureKind::Move { bodies, body_features, copy, copy_frames, turn_seen_from, carry, leave, .. } => {
+        FeatureKind::Move { bodies, body_features, copy, copy_frames, carry, leave, .. } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "moved")?;
@@ -47409,7 +47409,6 @@ fn eval_feature_kind(
             let expected_frames = if body_features.is_empty() { resolved_bodies.len() } else { bodies.len() };
             if !copy_frames.is_empty()
                 && (!*copy || copy_frames.len() != expected_frames || copy_frames.iter().any(|m| !crate::valid_transfer_matrix(m)))
-                || turn_seen_from.as_ref().is_some_and(|seen| !*copy || !crate::valid_transfer_matrix(&seen.frame))
             {
                 return Err(DocError::Invalid("invalid Move copy placements".into()));
             }
@@ -48654,35 +48653,33 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
 /// (`construction_state`), while the Move turns its bodies in their own frame. The two differ for
 /// a Move made with the design or another component active on the bodies of a moved component:
 /// the line is taken from the one frame into the other, or the bodies would turn about the edge's
-/// place in the wrong frame. A copy has saved how its body saw the line (`seen`, [`seen_line`]):
-/// it can be made of another placement of the body than the first.
+/// place in the wrong frame. A copy can be made of another placement of the body than the first: how
+/// it finds the line then is saved with it (`by`, with the frame it was copied at).
 #[allow(clippy::too_many_arguments)]
 fn move_turn_line(
     doc: &Document,
     st: &ModelState,
     comp: u64,
     bodies: &[crate::BodyName],
-    seen: Option<&crate::document::TurnSeenFrom>,
+    by: Option<(crate::document::CopyTurnLine, &Mat)>,
     about: &crate::construct::GeoRef,
     origin: Vec3,
     axis: Vec3,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3)> {
     let cs = construction_state(doc, st, comp);
-    let on = match (&cs, seen) {
-        (Ok(cs), Some(_)) => placement_of_axis(doc, st, cs, about, comp),
-        _ => Vec::new(),
+    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
+    let own_line = match (&cs, source, by) {
+        (Ok(cs), Some(source), Some((crate::document::CopyTurnLine::OwnPart, _))) => own_part_frame(doc, st, cs, source, about, comp),
+        _ => None,
     };
     let found = cs.and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
     let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
-    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
-    let bodies_frame = source.map(|b| body_world(doc, b));
-    let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
-    // With the edge no longer in the component both were in, or another component the closest around
-    // both since, a copy goes as a move does.
-    let own = source.map_or(0, |b| doc.model_body_component(b));
-    let seen_by_body = seen.and_then(|seen| seen_line_still(doc, seen, own, &on));
-    let into_bodies = seen_by_body.map(|into| crate::mat_mul(&into, &found_frame)).or(into_bodies);
+    let bodies_frame = own_line.or_else(|| source.map(|b| body_world(doc, b)));
+    let into_bodies = match by {
+        Some((crate::document::CopyTurnLine::CopiedAt, copied_at)) => crate::mat_inverse(copied_at),
+        _ => bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame)),
+    };
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
         Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
         None => (o, d),
@@ -48698,32 +48695,22 @@ fn move_turn_line(
 
 /// The occurrence path of the placement whose edge or round face `about` is, as a Move of the
 /// component `comp` finds it in `cs` ([`construction_state`]). Empty for one on the root's own body,
-/// and for a reference that is on no body.
-fn placement_of_axis(doc: &Document, st: &ModelState, cs: &ModelState, about: &crate::construct::GeoRef, comp: u64) -> Vec<u64> {
+/// `None` for a reference that is on no body.
+fn placement_of_axis(doc: &Document, st: &ModelState, cs: &ModelState, about: &crate::construct::GeoRef, comp: u64) -> Option<Vec<u64>> {
     if let crate::construct::GeoRef::PlacedEdge { path, .. } = about {
-        return path.clone();
+        return Some(path.clone());
     }
-    let Some(body) = crate::construct::model_axis_body(cs, about) else { return Vec::new() };
+    let body = crate::construct::model_axis_body(cs, about)?;
     if comp == 0 && !doc.occurrences.is_empty() {
         // The placed model has a body once for each placement, by the name it has there.
-        return doc.body_frames(st).into_iter().find(|(name, ..)| *name == body.name).map_or_else(Vec::new, |(_, _, path, _)| path);
+        return doc.body_frames(st).into_iter().find(|(name, ..)| *name == body.name).map(|(_, _, path, _)| path);
     }
-    doc.first_path(doc.model_body_component(body))
+    Some(doc.first_path(doc.model_body_component(body)))
 }
 
 /// The component a placement `path` leads to, the root for an empty one.
 fn component_at(doc: &Document, path: &[u64]) -> Option<u64> {
     path.last().map_or(Some(0), |id| doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component))
-}
-
-/// The placement of `component` on the way to the placement `path`, which can be `path` itself.
-fn placement_around<'a>(doc: &Document, path: &'a [u64], component: u64) -> Option<&'a [u64]> {
-    (0..=path.len()).filter_map(|n| path.get(..n)).find(|p| component_at(doc, p) == Some(component))
-}
-
-/// The closest component around both the placement `path` and the component `own`.
-fn component_around(doc: &Document, path: &[u64], own: u64) -> Option<u64> {
-    component_at(doc, path).map(|component| doc.common_ancestor(component, own))
 }
 
 /// The world frame of the placement `path`, where the design has it: as a turn's edge is found
@@ -48732,163 +48719,67 @@ fn designed_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
     path.iter().try_fold(crate::IDENTITY, |m, id| doc.occurrences.iter().find(|o| o.id == *id).map(|o| crate::mat_mul(&m, &o.transform)))
 }
 
-/// What takes a turn's line from the world into the frame of the body it was copied from, as that
-/// body saw it (`seen`) from `component`. `on` is the placement the line's edge is on. `None` when
-/// that is no longer inside the component.
-fn seen_line(doc: &Document, seen: &crate::document::TurnSeenFrom, component: u64, on: &[u64]) -> Option<Mat> {
-    let around = designed_frame(doc, placement_around(doc, on, component)?)?;
-    Some(crate::mat_mul(&seen.frame, &crate::mat_inverse(&around)?))
+/// The world frame `source` has at the placement where the edge `about` is found, when that edge is its
+/// own part's; `None` when it is another component's.
+fn own_part_frame(doc: &Document, st: &ModelState, cs: &ModelState, source: &ModelBody, about: &crate::construct::GeoRef, comp: u64) -> Option<Mat> {
+    let on = placement_of_axis(doc, st, cs, about, comp)?;
+    (component_at(doc, &on)? == doc.model_body_component(source)).then(|| designed_frame(doc, &on))?.map(|m| doc.placed_body_frame(source, &m))
 }
 
-/// [`seen_line`] for a body of the component `own`; `None` also once another component is the closest
-/// around the body and the edge.
-fn seen_line_still(doc: &Document, seen: &crate::document::TurnSeenFrom, own: u64, on: &[u64]) -> Option<Mat> {
-    let as_then = seen.closest.is_none_or(|closest| component_around(doc, on, own) == Some(closest));
-    seen_line(doc, seen, seen.component.unwrap_or(own), on).filter(|_| as_then)
-}
-
-/// What the turn of the copy `f` goes with, `None` once it goes as a move's does. A command that puts
-/// features or components elsewhere saves this: what was seen before would count again when the body
-/// and the edge come together as they were. An edge or body that is not found now changes nothing.
-/// `st` is the model before `f`.
-pub fn turn_seen_still(doc: &Document, st: &ModelState, f: &Feature) -> Option<crate::document::TurnSeenFrom> {
-    let FeatureKind::Move { bodies, body_features, rotate_about: Some(about), turn_seen_from: Some(seen), .. } = &f.kind else { return None };
-    let turned = move_turn_bodies(doc, st, bodies, body_features);
-    let source = turned.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
-    let (Ok(cs), Some(source)) = (construction_state(doc, st, f.component), source) else { return Some(*seen) };
-    if crate::construct::model_axis_in(Some(doc), &cs, about, f.component).is_err() {
-        return Some(*seen);
-    }
-    let on = placement_of_axis(doc, st, &cs, about, f.component);
-    seen_line_still(doc, seen, doc.model_body_component(source), &on).map(|_| *seen)
-}
-
-/// What the turn of the copy `f` goes with, told by the component `within` instead: one around the
-/// component it names now, or inside that and around the edge. The line stays where it is in the
-/// copied body. `st` is the model before `f`. `None` for a turn that goes with the body's own
-/// component, and when the edge is not in both components.
-pub fn turn_seen_within(doc: &Document, st: &ModelState, f: &Feature, within: u64) -> Option<crate::document::TurnSeenFrom> {
-    let FeatureKind::Move { rotate_about: Some(about), turn_seen_from: Some(seen), .. } = &f.kind else { return None };
-    let component = seen.component?;
-    let cs = construction_state(doc, st, f.component).ok()?;
-    let on = placement_of_axis(doc, st, &cs, about, f.component);
-    let into_body = seen_line(doc, seen, component, &on)?;
-    let around = designed_frame(doc, placement_around(doc, &on, within)?)?;
-    Some(crate::document::TurnSeenFrom { component: Some(within), frame: crate::mat_mul(&into_body, &around), ..*seen })
-}
-
-/// What the turn of a copy made now goes with ([`crate::document::TurnSeenFrom`]).
+/// How a copy made now finds its turn's line ([`crate::document::CopyTurnLine`]); `None` when it goes as
+/// a move's does.
 ///
-/// The Move is made in the component `comp`, at its placement `edited`. `copied_at` is where the
-/// first of `bodies` stands in the world at the placement it is copied from, and `line` the line of
-/// `about` there. `shown` is the design with the positions it is shown in, which those are from.
-///
-/// The edge is found again from the component's first placement, and a body can be placed in several
-/// places, so a component around both counts only where the line picked is the line found, as that
-/// component has them. Where the edge found is the very one picked, they must also start at one point
-/// there: edges of two placements can be on one line. The root is around everything.
-#[allow(clippy::too_many_arguments)]
-pub fn turn_seen_from(
+/// The Move is made in the component `comp`, which stands at `active` in the world. `copied_at` is where
+/// the first of `bodies` stands in the world at the placement it is copied from, and `line` the line of
+/// `about` there. The edge is found again by its name and point, so what counts is that the one found is
+/// the one picked: the same line from the same start, as the part or the component has it.
+pub fn copy_turn_line(
     doc: &Document,
-    shown: &Document,
     st: &ModelState,
-    (comp, edited): (u64, &[u64]),
+    (comp, active): (u64, &Mat),
     bodies: &[crate::BodyName],
     copied_at: &Mat,
     about: &crate::construct::GeoRef,
     line: (Vec3, Vec3),
-) -> Option<crate::document::TurnSeenFrom> {
-    let into_body = crate::mat_inverse(copied_at)?;
-    let cs = construction_state(doc, st, comp).ok()?;
-    let on = placement_of_axis(doc, st, &cs, about, comp);
-    let found = crate::construct::model_axis_in(Some(doc), &cs, about, comp).ok()?;
-    let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
-    let found = (crate::apply_point(&found_frame, found.0), crate::apply_vector(&found_frame, found.1));
-    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n))?;
-    let own = doc.model_body_component(source);
-    // The placements the body can have been copied from, and the one the copy is made in.
-    let mut holders = placements_standing_at(shown, source, own, copied_at);
-    if comp != 0 {
-        holders.push(edited.to_vec());
+) -> Option<crate::document::CopyTurnLine> {
+    use crate::document::CopyTurnLine;
+    if doc.occurrences.is_empty() {
+        return None;
     }
+    let cs = construction_state(doc, st, comp).ok()?;
+    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n))?;
+    let found = crate::construct::model_axis_in(Some(doc), &cs, about, comp).ok()?;
     let as_seen_in = |frame: &Mat, (at, along): (Vec3, Vec3)| {
         let inverse = crate::mat_inverse(frame)?;
         Some((crate::apply_point(&inverse, at), crate::apply_vector(&inverse, along)))
     };
     // To the six decimals a picked point has.
-    let one_line = |a: (Vec3, Vec3), b: (Vec3, Vec3)| {
+    let same = |a: (Vec3, Vec3), b: (Vec3, Vec3)| {
         let off = |p: Vec3| kernel::distance_to_line(b.0.into(), b.1.into(), p.into());
-        off(a.0).max(off(a.0 + a.1 * 100.0)) <= 1e-5
+        (a.0 - b.0).len() <= 1e-5 && off(a.0 + a.1 * 100.0) <= 1e-5
     };
-    // Edges of two placements can be on one line, as of parts in a stack, but don't start at one point.
-    let one_start = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0 - b.0).len() <= 1e-5;
-    let found_where_picked = one_line(line, found) && one_start(line, found);
-    // The body's own component is not named: the body can be put in another one.
-    let closest = component_around(doc, &on, own);
-    let goes_with = |component: u64, frame: Mat| crate::document::TurnSeenFrom {
-        component: (component != own).then_some(component),
-        closest: closest.filter(|_| component != own),
-        frame,
-    };
-    for n in (1..=on.len()).rev() {
-        let Some(around) = on.get(..n) else { continue };
-        let (Some(component), Some(here)) = (component_at(doc, around), designed_frame(doc, around)) else { continue };
-        for path in &holders {
-            let Some((_, picked)) = placement_around(shown, path, component).and_then(|p| shown.path_placement(p)) else { continue };
-            if let (Some(a), Some(b)) = (as_seen_in(&picked, line), as_seen_in(&here, found))
-                && one_line(a, b)
-                && (!found_where_picked || one_start(a, b))
-            {
-                return Some(goes_with(component, crate::mat_mul(&into_body, &picked)));
-            }
-        }
+    if let Some(own) = own_part_frame(doc, st, &cs, source, about, comp) {
+        let found_frame = if comp == 0 { crate::IDENTITY } else { doc.component_transform(comp) };
+        let found = (crate::apply_point(&found_frame, found.0), crate::apply_vector(&found_frame, found.1));
+        return same(as_seen_in(copied_at, line)?, as_seen_in(&own, found)?).then_some(CopyTurnLine::OwnPart);
     }
-    if on.is_empty() || one_line(line, found) {
-        return Some(goes_with(0, into_body));
-    }
-    // The edge picked is the one found, at another placement of its part: as far from it as the two
-    // placements are. With none of them there, or that one not shown where the design has it, which can
-    // change without the edge, the turn goes as a move's does.
-    let (of, here) = (component_at(doc, &on)?, designed_frame(doc, &on)?);
-    let seen_here = as_seen_in(&here, found)?;
-    let (_, path, picked) =
-        shown.placements().into_iter().find(|(c, _, m)| *c == of && as_seen_in(m, line).is_some_and(|seen| one_line(seen, seen_here)))?;
-    if path == on {
-        return Some(goes_with(0, into_body));
-    }
-    if !same_frame(&picked, &designed_frame(doc, &path)?) {
+    let on = placement_of_axis(doc, st, &cs, about, comp)?;
+    (component_at(doc, &on)? == comp && same(as_seen_in(active, line)?, found)).then_some(CopyTurnLine::CopiedAt)
+}
+
+/// The body whose edge or round face the turn of the Move `f` is about, by its own name, when it is in
+/// the Move's component. `st` is the model before `f`.
+pub fn turn_edge_body(doc: &Document, st: &ModelState, f: &Feature) -> Option<crate::BodyName> {
+    let FeatureKind::Move { rotate_about: Some(about), .. } = &f.kind else { return None };
+    let cs = construction_state(doc, st, f.component).ok()?;
+    let on = placement_of_axis(doc, st, &cs, about, f.component)?;
+    if component_at(doc, &on)? != f.component {
         return None;
     }
-    Some(goes_with(0, crate::mat_mul(&into_body, &crate::mat_mul(&picked, &crate::mat_inverse(&here)?))))
-}
-
-fn same_frame(a: &Mat, b: &Mat) -> bool {
-    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())))
-}
-
-/// The placements of the component `own` at which its body `source` stands at `copied_at` in the world.
-fn placements_standing_at(shown: &Document, source: &ModelBody, own: u64, copied_at: &Mat) -> Vec<Vec<u64>> {
-    let stands = |(c, _, m): &(u64, Vec<u64>, Mat)| *c == own && same_frame(&shown.placed_body_frame(source, m), copied_at);
-    shown.placements().into_iter().filter(stands).map(|(_, path, _)| path).collect()
-}
-
-/// Whether the first of `bodies` still stands, at one of its placements, where a copy was made of it
-/// (`copied_at`, in the world): what the copy's turn goes with can then be found anew.
-pub fn stands_where_copied(doc: &Document, shown: &Document, st: &ModelState, bodies: &[crate::BodyName], copied_at: &Mat) -> bool {
-    let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
-    source.is_some_and(|source| !placements_standing_at(shown, source, doc.model_body_component(source), copied_at).is_empty())
-}
-
-/// Whether the edges or round faces `a` and `b`, of one name, are at the same placement of their part,
-/// as a feature of the component `comp` finds them in `st`. `None` once `a`, the one saved before, was
-/// moved or changed: its point is on no edge then, and the nearest can be another placement's.
-pub fn at_same_placement(doc: &Document, st: &ModelState, comp: u64, a: &crate::construct::GeoRef, b: &crate::construct::GeoRef) -> Option<bool> {
-    let Ok(cs) = construction_state(doc, st, comp) else { return Some(true) };
-    let found = |about| crate::construct::model_axis_in(Some(doc), &cs, about, comp).is_ok();
-    if !found(a) || !found(b) {
-        return Some(true);
+    if let crate::construct::GeoRef::PlacedEdge { body, .. } = about {
+        return Some(body.clone());
     }
-    crate::construct::lies_on_model_axis(&cs, a).then(|| placement_of_axis(doc, st, &cs, a, comp) == placement_of_axis(doc, st, &cs, b, comp))
+    crate::construct::model_axis_body(&cs, about).map(|body| body.name.clone())
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
@@ -48899,11 +48790,12 @@ pub fn move_turn_point(
     st: &ModelState,
     comp: u64,
     bodies: &[crate::BodyName],
+    by: Option<(crate::document::CopyTurnLine, &Mat)>,
     about: &crate::construct::GeoRef,
     axis: Vec3,
 ) -> Option<Vec3> {
     let mut lost = None;
-    let found = move_turn_line(doc, st, comp, bodies, None, about, Vec3::ZERO, axis, &mut lost).ok();
+    let found = move_turn_line(doc, st, comp, bodies, by, about, Vec3::ZERO, axis, &mut lost).ok();
     found.filter(|_| lost.is_none()).map(|(at, _)| at)
 }
 
@@ -50701,7 +50593,7 @@ mod world_placement_cache_tests {
                             angle: Some(text.into()),
                             copy: false,
                             copy_frames: vec![],
-                            turn_seen_from: None,
+                            turn_line: None,
                             carry: vec![],
                             leave: vec![],
                             follows_bodies: None,

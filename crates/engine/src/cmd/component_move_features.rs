@@ -226,18 +226,24 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    // The line of a copy's turn goes with a component around the copied body, in that body's frame:
-    // for a body that moves, one around the component it moves to.
+    // A copy turned about an edge of its own component reads it from where the body was copied. Where
+    // only one of the two goes to another component they no longer move together: a turn that is as a
+    // move's so far goes as one from now on, and any other keeps its line.
     for f in &mut doc.features {
-        let FeatureKind::Move { bodies, turn_seen_from: turned @ Some(_), .. } = &mut f.kind else { continue };
-        *turned = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_still(&s.doc, &s.model.state_before(f.id), old));
-        let Some(seen) = turned else { continue };
-        let (Some(component), Some(delta)) = (seen.component, bodies.first().and_then(|body| body_delta(body.as_ref()))) else { continue };
-        let around = s.doc.common_ancestor(component, dest);
-        let told = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(&s.doc, &s.model.state_before(f.id), old, around));
-        if let Some(told) = told {
-            let closest = told.closest.map(|closest| s.doc.common_ancestor(closest, dest));
-            *seen = solidcraft_doc::TurnSeenFrom { closest, frame: mat_mul(&delta, &told.frame), ..told };
+        let FeatureKind::Move { turn_line: by @ Some(solidcraft_doc::CopyTurnLine::CopiedAt), .. } = &mut f.kind else { continue };
+        let Some(old) = s.doc.feature(f.id) else { continue };
+        let st = s.model.state_before(f.id);
+        let edge_goes = solidcraft_doc::turn_edge_body(&s.doc, &st, old).is_some_and(|body| body_delta(body.as_ref()).is_some());
+        if edge_goes == moving.contains(&f.id) {
+            continue;
+        }
+        let FeatureKind::Move { bodies, rotate_about: Some(about), rotate_axis, copy_frames, .. } = &old.kind else { continue };
+        let axis = rotate_axis.map_or(Vec3::Z, Vec3::from);
+        let line = |by| solidcraft_doc::move_turn_point(&s.doc, &st, old.component, bodies, by, about, axis);
+        if let (Some(a), Some(b)) = (line(by.zip(copy_frames.first())), line(None))
+            && (a - b).len() <= 1e-6
+        {
+            *by = None;
         }
     }
     pin_split_mirrors(s, doc, &moved_bodies, dest);

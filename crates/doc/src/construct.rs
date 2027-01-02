@@ -1322,25 +1322,6 @@ pub(crate) fn model_axis_body<'a>(st: &'a ModelState, g: &GeoRef) -> Option<&'a 
     model_line_on(st, g).ok().map(|(body, _)| body)
 }
 
-/// Whether the point of the edge or face `g` lies on the one that [`model_axis`] finds for it in `st`.
-pub(crate) fn lies_on_model_axis(st: &ModelState, g: &GeoRef) -> bool {
-    let (body, distance) = match g {
-        GeoRef::Edge { at, name } => match supporting_edge(st, *at, name) {
-            Ok((body, edge)) => (body, kernel::edge_distance(&body.body, edge, *at).ok().flatten()),
-            Err(_) => return false,
-        },
-        GeoRef::Face { at, name: Some(name), body } => {
-            let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), name, *at);
-            match hit.and_then(|hit| st.bodies.get(hit.body).map(|body| (body, hit.face))) {
-                Some((body, face)) => (body, crate::name_lookup::face_distance(body, face, *at)),
-                None => return false,
-            }
-        }
-        _ => return false,
-    };
-    distance.is_some_and(|distance| distance <= crate::name_lookup::pick_reach(body))
-}
-
 /// The axis of the round face `face` of `body`.
 fn line_of_face(body: &ModelBody, face: usize) -> Result<(Vec3, Vec3)> {
     // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.

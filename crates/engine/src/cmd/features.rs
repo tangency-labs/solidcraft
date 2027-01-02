@@ -6632,35 +6632,32 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<(solidcra
     Ok(Some((geo, (at, along))))
 }
 
-/// What the turn of a copy goes with (`turn_seen_from`, #45276). An edit that keeps the bodies and
-/// the edge keeps what was saved, or that none was: the copied part can have moved since. Where the
-/// edge saved is no longer where it was picked, it is found anew while the part is where it was copied.
-fn copy_turn_seen_from(
+/// How the turn of a copy finds its line (`turn_line`, #45276). An edit that gives the bodies and the
+/// edge back as saved keeps what was saved, and a copy that had none, as an older one, gets none for the
+/// same edge.
+fn copy_turn_line(
     s: &Session,
     bodies: &[BodyName],
     copy_frames: &[solidcraft_doc::Mat],
     about: &solidcraft_doc::construct::GeoRef,
     line: (Vec3, Vec3),
-) -> Option<solidcraft_doc::TurnSeenFrom> {
+) -> Option<solidcraft_doc::CopyTurnLine> {
     use solidcraft_doc::construct::GeoRef;
     let same_edge = |was: &GeoRef| match (was, about) {
         (GeoRef::Edge { name: Some(a), .. }, GeoRef::Edge { name: Some(b), .. }) => a == b,
         (GeoRef::Face { name: Some(a), body: of, .. }, GeoRef::Face { name: Some(b), body: on, .. }) => a == b && of == on,
+        (GeoRef::PlacedEdge { name: a, body: of, .. }, GeoRef::PlacedEdge { name: b, body: on, .. }) => a == b && of == on,
         _ => was == about,
     };
-    let copied_at = solidcraft_doc::mat_mul(&s.active_component_frame(), copy_frames.first()?);
-    if let Some(FeatureKind::Move { rotate_about: Some(was), copy_frames: frames, turn_seen_from, .. }) = redefined(s)
+    if let Some(FeatureKind::Move { rotate_about: Some(was), copy_frames: frames, turn_line, .. }) = redefined(s)
         && frames.as_slice() == copy_frames
-        && same_edge(was)
-        && (was == about
-            || solidcraft_doc::at_same_placement(&s.doc, &s.model.state(), s.active_component, was, about).unwrap_or_else(|| {
-                turn_seen_from.is_none() || !solidcraft_doc::stands_where_copied(&s.doc, &s.placed_document(), &s.model.state(), bodies, &copied_at)
-            }))
+        && (was == about || turn_line.is_none() && same_edge(was))
     {
-        return *turn_seen_from;
+        return *turn_line;
     }
-    let made_in = (s.active_component, s.active_path());
-    solidcraft_doc::turn_seen_from(&s.doc, &s.placed_document(), &s.model.state(), (made_in.0, &made_in.1), bodies, &copied_at, about, line)
+    let active = s.active_component_frame();
+    let copied_at = solidcraft_doc::mat_mul(&active, copy_frames.first()?);
+    solidcraft_doc::copy_turn_line(&s.doc, &s.model.state(), (s.active_component, &active), bodies, &copied_at, about, line)
 }
 
 /// What a turn about the bodies' own centre saves (`follow_bodies`): `origin` less the centre of
@@ -6708,7 +6705,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let mut origin = point_param(s, p, "origin", cmd)?;
-    let (rotate_about, turn_line) = move_turn_about(s, p, cmd)?.unzip();
+    let (rotate_about, picked_line) = move_turn_about(s, p, cmd)?.unzip();
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
@@ -6730,11 +6727,11 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "invalid copy placements"));
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
-    let turn_seen_from = match (&rotate_about, turn_line) {
+    let turn_line = match (&rotate_about, picked_line) {
         (Some(about), Some(line)) if !copy_frames.is_empty() => {
             s.flush_deferred_edits();
             let names: Vec<BodyName> = bodies.iter().cloned().map(BodyName).collect();
-            copy_turn_seen_from(s, &names, &copy_frames, about, line)
+            copy_turn_line(s, &names, &copy_frames, about, line)
         }
         _ => None,
     };
@@ -6743,16 +6740,8 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
         s.flush_deferred_edits();
         let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
-        origin = match (copy_frames.first(), turn_line) {
-            // A copy keeps it as seen from the placement it is made of, which can be a second one. One
-            // that turns as a move does, as an older copy, keeps it as a move does.
-            (Some(copied_at), Some((at, _))) if turn_seen_from.is_some() => {
-                let placed = solidcraft_doc::mat_mul(&s.active_component_frame(), copied_at);
-                solidcraft_doc::mat_inverse(&placed).map(|inverse| solidcraft_doc::apply_point(&inverse, at))
-            }
-            _ => solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis),
-        }
-        .map(point_expr);
+        let by = turn_line.zip(copy_frames.first());
+        origin = solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, by, about, axis).map(point_expr);
     }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.
@@ -6775,7 +6764,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
             angle: expr(p, "angle"),
             copy,
             copy_frames,
-            turn_seen_from,
+            turn_line,
             carry: construction_ids(s, cmd, p, "carry")?,
             leave: construction_ids(s, cmd, p, "leave")?,
             follows_bodies,

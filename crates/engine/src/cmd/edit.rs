@@ -3363,6 +3363,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *follows_bodies = None;
     }
+    // How a copy finds its turn's line was told from the edge as it was picked: another one goes as a
+    // move's does.
+    if let FeatureKind::Move { turn_line, .. } = &mut nf.kind
+        && sets_path(set, "rotate_about")
+        && !sets_path(set, "turn_line")
+    {
+        *turn_line = None;
+    }
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
