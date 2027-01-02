@@ -1817,7 +1817,8 @@ one that shows the next way places the dome:
 
 In the second and third ways, a try at the pieces joined before the seams are turned is refused where a
 seam turned then cuts off the rim that the join kept: the ball's poles can have been moved
-(`open_splits::keep_to_splits`).
+(`open_splits::keep_to_splits`). No such try is made where the join kept none and the joined dome ends
+at no split, as the shell would be built only to be dropped.
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to

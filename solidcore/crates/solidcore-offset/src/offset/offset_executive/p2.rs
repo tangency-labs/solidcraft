@@ -6942,13 +6942,21 @@ fn shell_joined_or_apart(
     // (solidcraft#46125) what the join itself keeps, and no try before it, goes for each try after
     kernel.split_rims.next_try();
     if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
-        let of_whole = OpenSplits::Of(original, faces);
-        kernel.split_rims.joined_first(true);
-        let made = shell_trying_clearances(kernel, &whole, options, &open, of_whole);
-        kernel.split_rims.joined_first(false);
-        match made {
-            Err(e) if !e.is_cancelled() => {}
-            r => return r,
+        // a shell made to keep a rim is dropped once it is built without (`shell_of_cleared`): it is
+        // not begun where the join kept none and left no split for one to end at
+        let none = kernel.split_rims.given_up() && {
+            let on = super::open_splits::any_goes_on(kernel, &whole, &open);
+            crate::error::ignored(on)? == Some(false)
+        };
+        if !none {
+            let of_whole = OpenSplits::Of(original, faces);
+            kernel.split_rims.joined_first(true);
+            let made = shell_trying_clearances(kernel, &whole, options, &open, of_whole);
+            kernel.split_rims.joined_first(false);
+            match made {
+                Err(e) if !e.is_cancelled() => {}
+                r => return r,
+            }
         }
         if places_a_dome_next(kernel) {
             return Err(refused);

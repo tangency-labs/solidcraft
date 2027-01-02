@@ -306,6 +306,21 @@ pub(super) fn keep_to_splits(
     Err(not_kept())
 }
 
+/// Whether the surface of any of `faces` goes on past one of the face's edges, in another face.
+/// Where that of no open face does, no rim ends at a split of its dome ([`Held::BySplits`]).
+///
+/// # Errors
+///
+/// Those of listing `b`'s edges and of the surfaces' comparison.
+pub(super) fn any_goes_on(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &face in faces {
+        if pieces_of(k, b, face)?.len() > 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether any of `faces` is on a sphere that goes on past one of its edges, in another face.
 ///
 /// # Errors
@@ -887,6 +902,8 @@ mod tests {
             .into_iter()
             .partition(|&f| is_sphere(&b, f).unwrap());
         assert_eq!((dome.len(), flat.len()), (2, 6));
+        assert!(any_goes_on(&k, &b, &dome[..1]).unwrap());
+        assert!(!any_goes_on(&k, &b, &flat).unwrap());
 
         let answers = |open: FaceId, held: &[(FaceId, Held)]| {
             k.split_rims.next_try();
