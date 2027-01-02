@@ -317,6 +317,35 @@ impl Document {
         out
     }
 
+    /// Forget the link of the component `component`, whose contents stay in this design as they are
+    /// (Break Link, Package). A route anchor or rounded guide that was good until now stays so: its
+    /// point is on the same part, which only has one linked source less. One whose source had
+    /// changed already is left as it is, so it still asks to be attached again.
+    pub fn forget_link(&mut self, component: u64) {
+        let stands = |doc: &Self, path: &[u64], sources: &[RouteSource]| {
+            sources.iter().any(|source| source.link == component)
+                && sources.iter().all(RouteSource::is_known)
+                && doc.route_sources(path).as_slice() == sources
+        };
+        let good: Vec<(Vec<bool>, bool)> = self
+            .cable_routes
+            .iter()
+            .map(|route| {
+                let anchors = route.anchors.iter().map(|a| stands(self, &a.occurrence, &a.sources)).collect();
+                (anchors, route.support.as_ref().is_some_and(|support| stands(self, &support.occurrence, &support.sources)))
+            })
+            .collect();
+        self.links.remove(&component);
+        for (route, (anchors, support)) in self.cable_routes.iter_mut().zip(good) {
+            for (anchor, _) in route.anchors.iter_mut().zip(anchors).filter(|(_, good)| *good) {
+                anchor.sources.retain(|source| source.link != component);
+            }
+            if let Some(guide) = route.support.as_mut().filter(|_| support) {
+                guide.sources.retain(|source| source.link != component);
+            }
+        }
+    }
+
     /// The saved route with id `id`, if present.
     pub fn cable_route(&self, id: u64) -> Option<&CableRoute> {
         self.cable_routes.iter().find(|r| r.id == id)
