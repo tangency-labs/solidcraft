@@ -133,12 +133,7 @@ pub fn valid_files(paths: &[String]) -> Vec<String> {
 /// The Workshop links of a request that could be links at all; anything else is dropped. The
 /// window parses each one strictly before it does anything with it.
 pub fn valid_links(links: &[String]) -> Vec<String> {
-    links
-        .iter()
-        .take(MAX_FILES)
-        .filter(|l| solidcraft_ui_egui::workshop::link::looks_like_link(l) && !l.chars().any(char::is_control))
-        .cloned()
-        .collect()
+    links.iter().take(MAX_FILES).filter(|l| solidcraft_ui_egui::workshop::looks_like_link(l) && !l.chars().any(char::is_control)).cloned().collect()
 }
 
 /// A request line: the token and the files, and whether they open read-only (`read_only_files` in
@@ -762,6 +757,16 @@ mod tests {
         assert_eq!(parse_request(r#"{"token":"t","links":["a"],"files":["/a.sc"]}"#, "t"), Err("files and links together"));
         assert_eq!(valid_links(&[link.clone(), "https://workshop.solidcraft.io/model/a/b".into()]), vec![link]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The link form that carries a design's address is handed on like a Workshop link, longer
+    /// than one may be, and nothing else with it.
+    #[test]
+    fn a_link_to_a_design_on_another_site_is_handed_on() {
+        let link = format!("solidcraft://open?url=https%3A%2F%2Ffiles.example%2F{}%2Fbracket.sc", "a".repeat(600));
+        let other = ["solidcraft://open?url=https%3A%2F%2Ffiles.example%2Fa.sc\n".to_string(), "https://files.example/a.sc".into()];
+        assert_eq!(valid_links(&[link.clone(), other[0].clone(), other[1].clone()]), vec![link.clone()]);
+        assert_eq!(parse_request(&request_line("t", &Handed::Links(vec![link.clone()])), "t"), Ok(Handed::Links(vec![link])));
     }
 
     #[test]

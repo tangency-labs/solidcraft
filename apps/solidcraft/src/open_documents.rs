@@ -110,7 +110,7 @@ fn queue(urls: &NSArray<NSURL>) {
         .filter(|u| !u.isFileURL())
         .filter_map(|u| u.absoluteString())
         .map(|s| s.to_string())
-        .filter(|s| solidcraft_ui_egui::workshop::link::looks_like_link(s))
+        .filter(|s| solidcraft_ui_egui::workshop::looks_like_link(s))
         .collect();
     if paths.is_empty() && links.is_empty() {
         return;

@@ -967,6 +967,10 @@ pub struct Services {
     /// HTTPS GET to workshop.solidcraft.io with the signature headers, for Workshop links
     /// (`workshop`); None: links are not opened (browser, tests).
     pub workshop_get: Option<workshop::HttpGet>,
+    /// HTTPS download of a design from any site, one request without redirects, for
+    /// `solidcraft://open` links and File › Open from Link… (`workshop::web`); None: neither is
+    /// offered (browser, tests).
+    pub web_fetch: Option<workshop::web::Fetch>,
 }
 
 impl Services {
@@ -1182,6 +1186,8 @@ pub struct SolveApp {
     pub(crate) plugin_updates: plugin_updates::State,
     /// A Workshop link being looked up, downloaded or asked about (`workshop`).
     pub(crate) workshop: workshop::State,
+    /// A design from a web address: the address typed, the question, the download.
+    pub(crate) web_open: workshop::web::State,
     /// What an importer plugin could not carry over from the file it just opened.
     pub(crate) import_report: Option<import_report::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
@@ -1873,6 +1879,7 @@ impl SolveApp {
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
             workshop: Default::default(),
+            web_open: Default::default(),
             import_report: None,
             saving: None,
             batch_save_caller: None,
@@ -6592,7 +6599,7 @@ impl SolveApp {
     /// A question is waiting whose answer opens, reloads or imports a file, and so could change
     /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
     /// plugin's form or refusal, a plugin install review, a network access question, save changes,
-    /// revert, a design opened elsewhere, a workshop link, an existing drawing, linked files in
+    /// revert, a design opened elsewhere, a workshop link, a design from the web, an existing drawing, linked files in
     /// other folders, or designs to recover.
     fn file_question_open(&self) -> bool {
         self.mesh_units.is_some()
@@ -6606,6 +6613,7 @@ impl SolveApp {
             || self.docs.reverting
             || !self.lock_prompts.is_empty()
             || self.workshop.ask.is_some()
+            || self.web_open.asking()
             || self.existing_drawing.is_some()
             || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
             || !recovery_ui::offered(self).is_empty()
@@ -7282,6 +7290,7 @@ impl SolveApp {
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
         workshop::tick(self, ctx);
+        workshop::web::tick(self, ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             // Files dropped on the theme Import tile are themes (#8226).
             prefs::take_theme_drops(self, ctx);
@@ -7787,6 +7796,10 @@ impl SolveApp {
             }
             insert_design_options::show(self, ui.ctx());
             network_prompt::show(self, ui.ctx());
+            // A link from a web page can arrive in clean view too; the main window asks.
+            if !self.view_windows.is_child() {
+                workshop::web::show(self, ui.ctx());
+            }
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
@@ -7853,6 +7866,7 @@ impl SolveApp {
                 plugin_install::show(self, ui.ctx());
                 // A Workshop link can arrive while Home shows: its question shows there too.
                 workshop::show(self, ui.ctx());
+                workshop::web::show(self, ui.ctx());
                 // The recovery banner's Discard all asks here (File view lists the designs inline).
                 recovery_ui::show(self, ui.ctx());
                 // Entry dialogs from every plugin slot are available on Home too.
@@ -7911,6 +7925,7 @@ impl SolveApp {
         easyprint_ui::show(self, ui.ctx());
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
+        workshop::web::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
         timeline_pick::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
