@@ -50,7 +50,8 @@ every second turn is drawn on all threads alike, then every third, and so on. On
 at most 4,096 turns (two metres at a pitch of half a millimetre). The count includes hidden
 thread metadata and nothing of the view, so hiding a part, moving the camera or dragging a part
 moves no stroke. A last limit of 2,097,152 segments a scene guards the memory; at the turns
-above no ordinary mesh comes near it.
+above no ordinary mesh comes near it. The grooves have a limit of their own, 524,288 triangles a
+scene, for about as much memory: a thread past it has only its strokes.
 
 The limits come from measurements (2026-12-21, #36120). At Normal display quality a turn is
 about 32 segments, one a facet. 512,000 segments add 1.6 ms to a frame on a GTX 1650, about

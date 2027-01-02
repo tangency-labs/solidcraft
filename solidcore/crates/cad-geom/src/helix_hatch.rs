@@ -381,20 +381,23 @@ pub fn hatch_mesh(
 }
 
 /// The marked walls of `mesh` as triangles that say their corners' phases ([`HelixHatch::cover`]),
-/// each with the place of its hatch in `hatches`. `cylinder` as for [`hatch_mesh`].
+/// at most `most` of them, each with the place of its hatch in `hatches`. `cylinder` as for
+/// [`hatch_mesh`].
 #[must_use]
 pub fn cover_mesh(
     mesh: &Mesh,
     hatches: &mut [HelixHatch],
     cylinder: impl FnMut(u32) -> Option<Wall>,
+    most: usize,
 ) -> Vec<(usize, [Phased; 3])> {
     let mut out = Vec::new();
     let mut of = Vec::new();
     each_on_a_wall(mesh, hatches, cylinder, |i, hatch, triangle| {
         hatch.cover(triangle, &mut out);
         of.resize(out.len(), i);
-        true
+        out.len() < most
     });
+    out.truncate(most);
     of.into_iter().zip(out).collect()
 }
 
@@ -809,5 +812,13 @@ mod tests {
             assert!((length(&own) - near(0.0)).abs() < 1e-9, "hatch {hatch}");
             assert!(own.iter().flatten().all(|p| (p[0] - x).abs() < 3.0));
         }
+        let cover = |most: usize| {
+            let on = |face: u32| (face < 2).then(|| wall(f64::from(face) * 10.0, 0.0, 2.0));
+            cover_mesh(&mesh, &mut hatches(), on, most)
+        };
+        let all = cover(usize::MAX);
+        assert!(all.len() > 7);
+        assert_eq!(cover(7), all[..7]);
+        assert!(cover(0).is_empty());
     }
 }

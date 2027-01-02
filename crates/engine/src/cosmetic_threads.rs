@@ -24,6 +24,10 @@ const THREAD_TURNS: f64 = 4_096.0;
 /// several times what [`SCENE_TURNS`] comes to.
 pub const MAX_SCENE_SEGMENTS: usize = 1 << 21;
 
+/// The most groove triangles a scene gets, as [`MAX_SCENE_SEGMENTS`] is for the strokes: some 75 MB
+/// with their vertices on the GPU, about what that many segments take.
+const MAX_SCENE_GROOVES: usize = 1 << 19;
+
 /// The cosmetic threads of one scene: which body each is on, and how densely they are drawn.
 ///
 /// The density comes from all the threads of the design, shown or not, and from nothing else:
@@ -34,6 +38,8 @@ pub struct Markings<'a> {
     /// Every how many turns a stroke is drawn.
     every: f64,
     left: usize,
+    /// What is left of [`MAX_SCENE_GROOVES`].
+    grooves_left: usize,
 }
 
 impl<'a> Markings<'a> {
@@ -44,7 +50,7 @@ impl<'a> Markings<'a> {
             by_body.entry(t.body.as_str()).or_default().push(t);
             turns += (t.end - t.start) / spacing(t, 1.0) * hands(t.hand).len() as f64;
         }
-        Self { by_body, every: (turns / SCENE_TURNS).ceil().max(1.0), left: MAX_SCENE_SEGMENTS }
+        Self { by_body, every: (turns / SCENE_TURNS).ceil().max(1.0), left: MAX_SCENE_SEGMENTS, grooves_left: MAX_SCENE_GROOVES }
     }
 
     /// Whether the body called `name` has a thread to mark. Ask before asking for its mesh.
@@ -70,10 +76,11 @@ impl<'a> Markings<'a> {
     }
 
     /// `body`'s threaded walls, for the picture of a groove that repeats from stroke to stroke.
-    pub fn grooves(&self, body: &ModelBody, mesh: &Mesh) -> Vec<Groove> {
+    pub fn grooves(&mut self, body: &ModelBody, mesh: &Mesh) -> Vec<Groove> {
         let Some(threads) = self.by_body.get(body.name.as_str()).filter(|_| !body.body.is_mesh()) else { return Vec::new() };
         let (mut hatches, ups): (Vec<HelixHatch>, Vec<f64>) = threads.iter().flat_map(|t| hatches(t, self.every).map(|hatch| (hatch, up(t)))).unzip();
-        let out = cover_mesh(mesh, &mut hatches, |face| face_wall(body, face));
+        let out = cover_mesh(mesh, &mut hatches, |face| face_wall(body, face), self.grooves_left);
+        self.grooves_left -= out.len();
         let corner = |([x, y, z], phase): ([f64; 3], f64), up: f64| [x, y, z, phase * up, 0.5].map(|v| v as f32);
         out.into_iter().filter_map(|(i, corners)| ups.get(i).map(|up| corners.map(|c| corner(c, *up)))).collect()
     }
@@ -123,16 +130,19 @@ impl Strokes {
             && kept.every == markings.every
             && kept.threads.iter().eq(threads.iter().copied())
             && kept.marks.strokes.len() < markings.left
+            && kept.marks.grooves.len() < markings.grooves_left
         {
             kept.used = true;
             markings.left -= kept.marks.strokes.len();
+            markings.grooves_left -= kept.marks.grooves.len();
             return kept.marks.clone();
         }
         let threads = threads.iter().map(|t| (*t).clone()).collect();
         let strokes = markings.sized(body, mesh).into_iter().map(|(ends, sizes)| (ends.map(|p| p.map(|x| x as f32)), sizes.map(|x| x as f32)));
         let marks = Arc::new(Marks { strokes: strokes.collect(), grooves: markings.grooves(body, mesh) });
-        // Strokes the scene's limit cut short are not this body's in another scene.
+        // Marks the scene's limits cut short are not this body's in another scene.
         if markings.left > 0
+            && markings.grooves_left > 0
             && let Ok(mut map) = self.0.lock()
         {
             map.insert(key, Kept { mesh: mesh.clone(), threads, every: markings.every, marks: marks.clone(), used: true });
@@ -630,6 +640,40 @@ mod tests {
         full.left = 10;
         assert_eq!(kept.of(&mut full, body, &mesh).strokes.len(), 10);
         assert!(held().is_empty() && !full.marks(&body.name));
+    }
+
+    /// The grooves' limit holds over all the bodies of a scene, made anew or kept, and grooves it cut
+    /// short are not kept.
+    #[test]
+    fn a_scenes_grooves_stop_at_its_limit() {
+        let mut s = Session::default();
+        let c = s.execute("component.create", &json!({"name":"Pegs"})).unwrap();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":20}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,10],"designation":"M6"}));
+        for i in 1..4 {
+            run(&mut s, "occurrence.copy", json!({"component":c["component"],"translate":[i*8,0,0]}));
+        }
+        let st = s.world_state().unwrap();
+        let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
+        let counts = |kept: &Strokes, limit: usize| -> Vec<usize> {
+            let mut markings = Markings::new(&st.threads);
+            markings.grooves_left = limit;
+            let counts: Vec<usize> = st.bodies.iter().zip(&meshes).map(|(b, mesh)| kept.of(&mut markings, b, mesh).grooves.len()).collect();
+            assert_eq!(markings.grooves_left, limit - counts.iter().sum::<usize>());
+            counts
+        };
+        let whole = counts(&Strokes::default(), MAX_SCENE_GROOVES);
+        assert!(whole.len() == 4 && whole.iter().all(|n| *n > 10), "{whole:?}");
+        // room for two bodies and a part of the third
+        let limit = whole[0] + whole[1] + 5;
+        let kept = Strokes::default();
+        for _ in 0..2 {
+            assert_eq!(counts(&kept, limit), [whole[0], whole[1], 5, 0]);
+            assert_eq!(kept.0.lock().unwrap().len(), 2, "only whole grooves are kept");
+        }
+        assert_eq!(counts(&kept, MAX_SCENE_GROOVES), whole);
+        // all four are kept now: they count, and the limit still holds
+        assert_eq!(counts(&kept, limit), [whole[0], whole[1], 5, 0]);
     }
 
     /// Placed copies of a threaded part are all marked, each from its own thread's record, and a
