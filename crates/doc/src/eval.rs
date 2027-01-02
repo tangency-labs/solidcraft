@@ -39168,6 +39168,15 @@ fn replay_planned(
                 _ if st.bodies.iter().any(|b| !in_hole_scope(&cut, b)) && source_from_another_body() => &[],
                 _ => &cut,
             };
+            // The same bodies in the model before the hole, with those the hole cut that are gone
+            // since: one a Combine joined into a body the copies cut had the face they start on.
+            let starts_on_before = |before: &ModelState| -> Vec<String> {
+                let mut names = starts_on.to_vec();
+                if !names.is_empty() {
+                    names.extend(hole_start_scope(before, src).into_iter().filter(|name| st.body(name).is_none()));
+                }
+                names
+            };
             let far = hole_far_seat(vals, src, far.as_ref())?;
             let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
             // Copies start where the original does (#11538).
@@ -39338,7 +39347,7 @@ fn replay_planned(
                                 .before(sources, src)
                                 .ok()
                                 .and_then(|before| {
-                                    let (first, on_face) = hole_on_surface_hit(before, spot, back_dir, &hole_start_scope(before, src), from_inside);
+                                    let (first, on_face) = hole_on_surface_hit(before, spot, back_dir, &starts_on_before(before), from_inside);
                                     let first = moved_since.as_ref().map_or(first, |(forward, _)| crate::apply_point(forward, first));
                                     // A bore this feature has just drilled has no name yet: it is
                                     // known by where that copy started, and by the hole's own depth

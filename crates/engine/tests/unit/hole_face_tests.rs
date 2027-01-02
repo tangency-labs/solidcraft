@@ -3090,6 +3090,39 @@ fn copies_of_a_hole_on_another_components_face_start_on_that_face() {
     block_is(&mut s, 16_000.0 - 3.0 * std::f64::consts::PI * 1.5 * 1.5 * 2.0, "from the Plate's top");
 }
 
+/// A hole mirrored twice onto the same place drills one bore there, 4 deep, not 8 (#6307): onto
+/// the body of another component, which the hole itself doesn't cut, and where the hole's own
+/// body has been joined into another one since (#46521).
+#[test]
+fn a_hole_mirrored_twice_onto_another_or_a_joined_body_keeps_its_depth() {
+    let bore = std::f64::consts::PI * 1.5 * 1.5 * 4.0;
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Base", "activate": true}));
+    run(&mut s, "solid.box", json!({"corner": [-40, 0, 0], "length": 39, "width": 30, "height": 10, "body_name": "Left"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Cover", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [1, 0, 0], "length": 39, "width": 30, "height": 10, "operation": "new", "body_name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 3, "depth": 4, "name": "Hole"}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    for times in 1..=2 {
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": "YZ"}));
+        for body in ["Left", "Right"] {
+            let got = 11_700.0 - body_volume(&mut s, body);
+            assert!((got - bore).abs() < 1e-3, "{body}, mirrored {times} times: {got} removed, not {bore}");
+        }
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 3, "depth": 4, "targets": ["Right"], "name": "Hole"}));
+    run(&mut s, "solid.combine", json!({"target": "Left", "tools": ["Right"], "operation": "join"}));
+    for times in 1..=2 {
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}));
+        let got = 24_000.0 - volume(&mut s);
+        assert!((got - 2.0 * bore).abs() < 1e-3, "joined, mirrored {times} times: {got} removed, not {}", 2.0 * bore);
+    }
+}
+
 /// A drilled hole whose direction points out of a revolved tube's outer face is mirrored into
 /// that face, for every angle of the plane the tube was turned from. The tube is bore radius 8,
 /// outer radius 17, z from 0 to -10. The hole is diameter 3, depth 12, tip 118 deg, at
