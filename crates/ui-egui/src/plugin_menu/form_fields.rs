@@ -2,7 +2,7 @@
 use super::{Field, Input, Kind, Listed, stored_input};
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, desktop_fields};
-use crate::tool_form::{Accessory, Field as Row, Numeric, register_choice_image};
+use crate::tool_form::{Accessory, Control, Field as Row, Numeric, register_choice_image};
 
 /// Register decoded package artwork on the desktop before presenting its semantic resource IDs.
 fn images(ui: &egui::Ui, plugin: &Listed, field: &Field) -> Vec<Option<String>> {
@@ -42,6 +42,9 @@ fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Ro
 }
 
 pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool, Option<String>) {
+    if !field.visible {
+        return (false, false, None);
+    }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
 }
@@ -71,6 +74,61 @@ pub(super) fn describe_field(
             *input = parsed;
         }
         return (false, changed, None);
+    }
+    if let Some((lo, hi)) = field.slider {
+        let mut changed = false;
+        let snap = |value: f64| match &field.kind {
+            Kind::Number { step: Some(step), .. } if *step > 0.0 => ((value / step).round() * step).clamp(lo, hi),
+            _ => value.clamp(lo, hi),
+        };
+        match input {
+            Input::Number(value) => {
+                show(
+                    host,
+                    &target,
+                    field,
+                    Row::control(
+                        &id,
+                        Control::Slider {
+                            label: &label,
+                            value,
+                            range: lo..=hi,
+                            logarithmic: false,
+                            format: |value| value.to_string(),
+                            changed: &mut changed,
+                        },
+                    ),
+                );
+                if changed {
+                    *value = snap(*value);
+                }
+                return (false, changed, None);
+            }
+            Input::Typed(text) if text.trim().is_empty() => {
+                let mut value = lo;
+                show(
+                    host,
+                    &target,
+                    field,
+                    Row::control(
+                        &id,
+                        Control::Slider {
+                            label: &label,
+                            value: &mut value,
+                            range: lo..=hi,
+                            logarithmic: false,
+                            format: |value| value.to_string(),
+                            changed: &mut changed,
+                        },
+                    ),
+                );
+                if changed {
+                    *input = Input::Number(snap(value));
+                }
+                return (false, changed, None);
+            }
+            _ => {}
+        }
     }
     let mut browse = false;
     let mut highlighted = None;
