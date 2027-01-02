@@ -11,4 +11,8 @@
     #solidcraft_progress { width: min(70vw, 320px); height: 6px; border-radius: 3px; background: var(--load-track); overflow: hidden; }
     #solidcraft_progress > div { width: 0; height: 100%; border-radius: 3px; background: var(--load-fill); }
     #solidcraft_progress.unknown > div { visibility: hidden; }
-    #solidcraft_progress[hidden] { display: none; }
+    #solidcraft_progress[hidden], #solidcraft_retry[hidden] { display: none; }
+    #solidcraft_retry { padding: 8px 20px; border: 1px solid var(--load-fill); border-radius: 6px; background: transparent; color: inherit;
+      font: inherit; cursor: pointer; }
+    #solidcraft_retry:hover { background: var(--load-track); }
+    #solidcraft_retry:focus-visible { outline: 2px solid var(--load-fill); outline-offset: 2px; }

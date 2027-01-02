@@ -1,0 +1,85 @@
+<m:Uos xmlns:m="https://standards.iso.org/iso/ts/10303/-4442/ed-5/tech/xml-schema/domain_model" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+ <Header><Name>Two placements, one specification</Name></Header>
+ <DataContainer xsi:type="m:AP242DataContainer">
+  <LifeCycleStage uid="life"><SameAs><Proxy uid="design"><Individual><ProxyString>design</ProxyString></Individual></Proxy></SameAs></LifeCycleStage>
+  <ViewContext uid="view">
+   <ApplicationDomain><PredefinedApplicationDomainEnum>complete_design</PredefinedApplicationDomainEnum></ApplicationDomain>
+   <LifeCycleStage><LifeCycleStage uidRef="life"/></LifeCycleStage>
+  </ViewContext>
+  <Unit uid="mm"><Name><ClassString>metre</ClassString></Name><Prefix><ClassString>milli</ClassString></Prefix></Unit>
+  <File uid="file" xsi:type="m:DigitalFile"><Id id="plate.stp"/></File>
+  <RepresentationContext uid="ctx">
+   <Id id="context"/><Units><Unit uidRef="mm"/></Units>
+   <Representations><Representation uid="brep" xsi:type="m:ExternalAdvancedBrepShapeRepresentation">
+    <Id id="model"/><Items><RepresentationItem uidRef="wall"/><RepresentationItem uidRef="planeA"/><RepresentationItem uidRef="planeB"/><RepresentationItem uidRef="planeC"/></Items><ExternalFile uidRef="file"/>
+   </Representation></Representations>
+  </RepresentationContext>
+  <ExternalRefBaseObject uid="wall" typeRef="AdvancedFace" URL="./plate.stp"><extIdRef><UUID>c6c3e3ed-5280-4bd0-96ef-ee6c7d812110</UUID></extIdRef></ExternalRefBaseObject>
+  <ExternalRefBaseObject uid="planeA" typeRef="AdvancedFace" URL="./plate.stp"><extIdRef><UUID>c6c3e3ed-5280-4bd0-96ef-ee6c7d812111</UUID></extIdRef></ExternalRefBaseObject>
+  <ExternalRefBaseObject uid="planeB" typeRef="AdvancedFace" URL="./plate.stp"><extIdRef><UUID>c6c3e3ed-5280-4bd0-96ef-ee6c7d812112</UUID></extIdRef></ExternalRefBaseObject>
+  <ExternalRefBaseObject uid="planeC" typeRef="AdvancedFace" URL="./plate.stp"><extIdRef><UUID>c6c3e3ed-5280-4bd0-96ef-ee6c7d812113</UUID></extIdRef></ExternalRefBaseObject>
+  <Part uid="p"><Id id="pl"/><Name><Descriptor uid="np"><Text><CharacterString>Plate</CharacterString></Text></Descriptor></Name>
+   <PartTypes><PartCategoryEnum>detail</PartCategoryEnum></PartTypes>
+   <Versions><PartVersion uid="pv"><Id id="B"/><Views><PartView uid="child">
+    <DefiningGeometry uidRef="brep"/><InitialContext uidRef="view"/>
+    <Occurrence xsi:type="m:SingleOccurrence" uid="i"><Id id="left"/></Occurrence>
+    <Occurrence xsi:type="m:SingleOccurrence" uid="j"><Id id="right"/></Occurrence>
+    <ShapeElement uid="hole"><Id id="bore"/><ProductDefinitional>true</ProductDefinitional><RepresentedGeometry uidRef="wall"/></ShapeElement>
+    <ShapeElement uid="axis" xsi:type="m:CentreOfSymmetry"><Id id="axis"/><ProductDefinitional>false</ProductDefinitional><DerivedFrom><ShapeElement uidRef="hole"/></DerivedFrom></ShapeElement>
+    <ShapeElement uid="dA" xsi:type="m:Datum"><Id id="dA"/><Identification><IdentifierString>A</IdentifierString></Identification></ShapeElement>
+    <ShapeElement uid="dB" xsi:type="m:Datum"><Id id="dB"/><Identification><IdentifierString>B</IdentifierString></Identification></ShapeElement>
+    <ShapeElement uid="dC" xsi:type="m:Datum"><Id id="dC"/><Identification><IdentifierString>C</IdentifierString></Identification></ShapeElement>
+    <ShapeElement uid="fA" xsi:type="m:DatumFeature"><Id id="face-A"/><ProductDefinitional>true</ProductDefinitional><RepresentedGeometry uidRef="planeA"/><OfDatum uidRef="dA"/></ShapeElement>
+    <ShapeElement uid="fB" xsi:type="m:DatumFeature"><Id id="face-B"/><ProductDefinitional>true</ProductDefinitional><RepresentedGeometry uidRef="planeB"/><OfDatum uidRef="dB"/></ShapeElement>
+    <ShapeElement uid="fC" xsi:type="m:DatumFeature"><Id id="face-C"/><ProductDefinitional>true</ProductDefinitional><RepresentedGeometry uidRef="planeC"/><OfDatum uidRef="dC"/></ShapeElement>
+    <ShapeElement uid="abc" xsi:type="m:DatumSystem"><Id id="ABC"/><ProductDefinitional>false</ProductDefinitional>
+     <Constituents>
+      <DatumReferenceCompartment uid="rA"><Base uidRef="dA"/></DatumReferenceCompartment>
+      <DatumReferenceCompartment uid="rB"><Base uidRef="dB"/></DatumReferenceCompartment>
+      <DatumReferenceCompartment uid="rC"><Base uidRef="dC"/></DatumReferenceCompartment>
+     </Constituents>
+    </ShapeElement>
+    <ShapeElement uid="zone" xsi:type="m:ToleranceZone"><Id id="zone"/><FormType>within_a_cylinder</FormType>
+     <ZoneFor><GeometricTolerance uidRef="pos"/></ZoneFor>
+    </ShapeElement>
+   </PartView></Views></PartVersion></Versions>
+  </Part>
+  <Part uid="a"><Id id="as"/><Name><Descriptor uid="na"><Text><CharacterString>Pair</CharacterString></Text></Descriptor></Name>
+   <PartTypes><PartCategoryEnum>assembly</PartCategoryEnum></PartTypes>
+   <Versions><PartVersion uid="av"><Id id="C"/><Views><PartView uid="assy" xsi:type="m:AssemblyDefinition">
+    <InitialContext uidRef="view"/>
+    <ViewOccurrenceRelationship uid="ui" xsi:type="m:NextAssemblyOccurrenceUsage">
+     <Id id="use-i"/><Related uidRef="i"/><RelationType><ClassString>next assembly occurrence</ClassString></RelationType>
+     <Placement><CartesianTransformation uid="ti"><RotationMatrix>1 0 0 0 1 0 0 0 1</RotationMatrix><TranslationVector>0 0 0</TranslationVector></CartesianTransformation></Placement>
+    </ViewOccurrenceRelationship>
+    <ViewOccurrenceRelationship uid="uj" xsi:type="m:NextAssemblyOccurrenceUsage">
+     <Id id="use-j"/><Related uidRef="j"/><RelationType><ClassString>next assembly occurrence</ClassString></RelationType>
+     <Placement><CartesianTransformation uid="tj"><RotationMatrix>1 0 0 0 1 0 0 0 1</RotationMatrix><TranslationVector>80 0 0</TranslationVector></CartesianTransformation></Placement>
+    </ViewOccurrenceRelationship>
+   </PartView></Views></PartVersion></Versions>
+  </Part>
+  <GeometricDimension uid="size" xsi:type="m:DiameterSize">
+   <Auxiliary>false</Auxiliary>
+   <DimensionValue xsi:type="m:NumericalValue" uid="nom"><Unit uidRef="mm"/><ValueComponent>10</ValueComponent></DimensionValue>
+   <Id id="D"/><TheoreticalExact>false</TheoreticalExact><TolerancePrinciple>default</TolerancePrinciple>
+   <IsAppliedTo uidRef="hole"/><GeometryType>circular_or_cylindrical_diameter</GeometryType>
+  </GeometricDimension>
+  <GeometricDimension uid="locB" xsi:type="m:LinearDistance">
+   <Auxiliary>false</Auxiliary>
+   <DimensionValue xsi:type="m:NumericalValue" uid="vB"><Unit uidRef="mm"/><ValueComponent>20</ValueComponent></DimensionValue>
+   <Id id="from-B"/><TheoreticalExact>true</TheoreticalExact><TolerancePrinciple>default</TolerancePrinciple>
+   <Origin uidRef="fB"/><Target uidRef="axis"/>
+  </GeometricDimension>
+  <GeometricDimension uid="locC" xsi:type="m:LinearDistance">
+   <Auxiliary>false</Auxiliary>
+   <DimensionValue xsi:type="m:NumericalValue" uid="vC"><Unit uidRef="mm"/><ValueComponent>15</ValueComponent></DimensionValue>
+   <Id id="from-C"/><TheoreticalExact>true</TheoreticalExact><TolerancePrinciple>default</TolerancePrinciple>
+   <Origin uidRef="fC"/><Target uidRef="axis"/>
+  </GeometricDimension>
+  <GeometricTolerance uid="pos" xsi:type="m:PositionTolerance">
+   <AppliedTo uidRef="axis"/><Id id="T"/>
+   <ToleranceValue xsi:type="m:NumericalValue" uid="mag"><Unit uidRef="mm"/><ValueComponent>0.20</ValueComponent></ToleranceValue>
+   <DatumSystem uidRef="abc"/>
+  </GeometricTolerance>
+ </DataContainer>
+</m:Uos>

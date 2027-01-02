@@ -258,7 +258,7 @@ fn beyond(b: &Brep, open_use: EdgeuseId) -> Result<Option<FaceId>> {
 
 /// Whether faces `f` and `g` lie on one cone, cylinder or plane within the kernel's zone
 /// tolerance: a wall its surface's seam splits, or a plane split by an imprint.
-fn one_surface(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
+pub(super) fn one_surface(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
     let (Some(one), Some(other)) = (b.face(f)?.surface.as_ref(), b.face(g)?.surface.as_ref())
     else {
         return Ok(false);

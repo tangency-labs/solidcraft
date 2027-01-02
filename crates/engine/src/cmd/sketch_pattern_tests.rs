@@ -1116,6 +1116,61 @@ fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted(
     assert_ne!(crate::own_values(after), before);
 }
 
+/// #44117: in an inch design a spacing typed as `gap = 0.25 in`, with nothing for the second direction,
+/// was refused: "`gap` is defined twice with different values". It defines `gap` once, as long as the
+/// pattern reads it, and the pattern follows it. A bare number is in mm, as in a spacing without a name.
+#[test]
+fn a_pattern_length_that_defines_a_parameter_does_so_once_in_an_inch_design() {
+    let seed = |units: &str| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":units}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+        s
+    };
+    let gap = |s: &Session| s.doc.eval("gap", solidcraft_doc::expr::Kind::Length).unwrap();
+    let at = |s: &Session, expected: [f64; 2]| assert_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch, &[expected]);
+    for units in ["in", "mm"] {
+        for (text, mm) in [("gap = 0.25 in", 6.35), ("gap = 5", 5.0), ("gap = 21/4", 5.25), ("gap = 5 mm", 5.0)] {
+            for lengths in [
+                json!({"spacing":text}),
+                json!({"spacing":text,"count2":1,"spacing2":text}),
+                json!({"distance1":"count_extent","extent1":text}),
+                json!({"distance1":"count_list","spacing_list1":[text]}),
+            ] {
+                let what = format!("{lengths} in {units}");
+                let mut s = seed(units);
+                let undo = s.undo.len();
+                let mut p = json!({"entities":["seed"],"count":2});
+                p.as_object_mut().unwrap().extend(lengths.as_object().unwrap().clone());
+                let out = run(&mut s, "sketch.pattern.rectangular", p);
+                assert_eq!((&out["defined"], s.undo.len()), (&json!("gap"), undo + 1), "{what}: {out}");
+                assert!(close(gap(&s), mm), "{what}: {}", gap(&s));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                at(&s, [mm, 0.0]);
+                run(&mut s, "parameters.change", json!({"name":"gap","expression":"0.5 in"}));
+                at(&s, [12.7, 0.0]);
+            }
+        }
+    }
+    // The second direction takes the first one's spacing, also when it gets its copies later.
+    let mut s = seed("in");
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":"gap = 0.25 in"}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"count":1,"count2":2,"dir2":[0,1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"gap","expression":"1 in"}));
+    at(&s, [0.0, 25.4]);
+    // On an edit. Two values for one name are still refused.
+    let mut s = seed("in");
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":"9 mm"}));
+    let two = json!({"pattern":out["pattern"],"spacing":"gap = 0.25 in","count2":2,"spacing2":"gap = 0.5 in","dir2":[0,1]});
+    let e = s.execute("sketch.pattern.rectangular", &two).unwrap_err().to_string();
+    assert!(e.contains("defined twice with different values"), "{e}");
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"spacing":"gap = 0.25 in"}));
+    assert!(close(gap(&s), 6.35));
+}
+
 /// A fixed circle of radius 2 round (0, `y`) patterned 4 times along x, `spacing` apart, and a
 /// construction line from its centre to the first copy's; the pattern's spacing dimension.
 fn row_of_circles(s: &mut Session, y: f64, spacing: f64) -> String {
@@ -1466,5 +1521,709 @@ fn circular_count_of_one_keeps_the_original_alone_and_an_expression_needs_two() 
     ] {
         let e = s.execute("sketch.pattern.circular", &json!({"entities":["seed"],"center":[0,0],"count":count})).unwrap_err().to_string();
         assert!(e.contains(message), "{count}: {e}");
+    }
+}
+
+/// #38115: patterning a closed sketch group handles count edits (reporting constraints lost on
+/// removed copy axes and removing copy axes cleanly), keeps the seed at `count = 1`, recreates
+/// copies without redundancy, and retires copy groups and their axes when seed entities change.
+#[test]
+fn patterning_a_closed_group_handles_count_edits_count_one_and_axis_cleanup() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 13]}));
+    let made_group = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed"}));
+    let group_id = made_group["group"].as_str().unwrap().to_string();
+    let seed_axis = made_group["axis"].as_str().unwrap().to_string();
+
+    let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group_id], "count": 4, "spacing": 30}));
+    let pat_id = made["pattern"].as_str().unwrap().to_string();
+    let copy_groups = ids(&made["groups"]);
+    assert_eq!(copy_groups.len(), 3, "{made}");
+    assert_eq!(made["sketch"]["solved"], true, "{made}");
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 4);
+    assert_eq!(sk.curves.len(), 20);
+    let copy_axes: Vec<String> = copy_groups.iter().map(|gid| sk.groups.iter().find(|g| g.id == *gid).unwrap().axis.clone()).collect();
+    assert_eq!(copy_axes.len(), 3);
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // Constrain the 4th (last) copy group's axis horizontal, then reduce count from 4 to 2:
+    // the constraint on the retired copy axis is reported in `lost_with_copies` and both removed
+    // copy groups along with their axis lines are removed without leaks.
+    let last_axis = copy_axes[2].clone();
+    let horiz = run(&mut s, "sketch.constraint.horizontal", json!({"line": last_axis}));
+    let horiz_id = horiz["constraint"].as_str().unwrap().to_string();
+    assert_eq!(horiz["sketch"]["solved"], true, "{horiz}");
+
+    let fewer = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pat_id, "count": 2}));
+    assert_eq!(fewer["sketch"]["solved"], true, "{fewer}");
+    assert_eq!(ids(&fewer["groups"]), [copy_groups[0].as_str()], "{fewer}");
+    let lost = fewer["lost_with_copies"].as_array().cloned().unwrap_or_default();
+    assert_eq!(lost.len(), 1, "{fewer}");
+    assert_eq!(lost[0]["constraint"], json!(horiz_id), "{fewer}");
+    assert_eq!(lost[0]["type"], json!("Horizontal"), "{fewer}");
+
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 2);
+    assert!(sk.groups.iter().any(|g| g.id == group_id));
+    assert!(sk.groups.iter().any(|g| g.id == copy_groups[0]));
+    assert!(!sk.groups.iter().any(|g| g.id == copy_groups[1] || g.id == copy_groups[2]));
+    assert!(sk.curve_index(&seed_axis).is_some());
+    assert!(sk.curve_index(&copy_axes[0]).is_some());
+    assert!(sk.curve_index(&copy_axes[1]).is_none(), "removed copy group axis leaked into sketch curves");
+    assert!(sk.curve_index(&copy_axes[2]).is_none(), "removed copy group axis leaked into sketch curves");
+    assert_eq!(sk.curves.len(), 10, "only seed and surviving copy group curves/axes should remain");
+    assert!(sk.constraints.iter().all(|c| c.id != horiz_id));
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // Editing to count = 1 removes the last copy group and its axis while retaining the pattern's
+    // seed group reference.
+    let one = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pat_id, "count": 1}));
+    assert_eq!(one["sketch"]["solved"], true, "{one}");
+    assert!(one.get("groups").is_none(), "count=1 should omit copy groups: {one}");
+    assert!(ids(&one["groups"]).is_empty(), "{one}");
+    assert!(ids(&one["curves"]).is_empty(), "{one}");
+    let sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 1);
+    assert_eq!(sk.groups[0].id, group_id);
+    assert_eq!(sk.patterns.len(), 1);
+    assert_eq!(sk.patterns[0].groups, [group_id.as_str()]);
+    assert!(sk.patterns[0].instances.is_empty());
+    assert!(sk.curve_index(&copy_axes[0]).is_none(), "count=1 must remove remaining copy axis");
+    assert_eq!(sk.curves.len(), 5, "only seed group curves and axis should remain");
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // Editing back to count = 3 recreates 2 copy groups cleanly with zero solver redundancy.
+    let rebuilt = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pat_id, "count": 3}));
+    assert_eq!(rebuilt["sketch"]["solved"], true, "{rebuilt}");
+    let rebuilt_groups = ids(&rebuilt["groups"]);
+    assert_eq!(rebuilt_groups.len(), 2, "{rebuilt}");
+    let mut sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.curves.len(), 15);
+    let rebuilt_axes: Vec<String> = rebuilt_groups.iter().map(|gid| sk.groups.iter().find(|g| g.id == *gid).unwrap().axis.clone()).collect();
+    assert_eq!(rebuilt_axes.len(), 2);
+    let rep = solidcraft_sketch::solve(&mut sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "expected zero redundancy after count edit: {rep:?}");
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // Replacing the pattern's entities with a plain circle cleanly retires both copy groups and
+    // their axis lines.
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 40], "radius": 4, "id": "plain"}));
+    let replaced = run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pat_id, "entities": ["plain"]}));
+    assert_eq!(replaced["sketch"]["solved"], true, "{replaced}");
+    assert!(replaced.get("groups").is_none(), "plain circle pattern should produce no copy groups: {replaced}");
+    assert_eq!(ids(&replaced["curves"]).len(), 2, "{replaced}");
+    let mut sk = sketch(&s);
+    assert_eq!(sk.groups.len(), 1);
+    assert_eq!(sk.groups[0].id, group_id);
+    assert_eq!(sk.patterns.len(), 1);
+    assert!(sk.patterns[0].groups.is_empty());
+    assert_eq!(sk.patterns[0].entities, ["plain"]);
+    for gid in &rebuilt_groups {
+        assert!(!sk.groups.iter().any(|g| g.id == *gid), "retired copy group {gid} still present");
+    }
+    for axis in &rebuilt_axes {
+        assert!(sk.curve_index(axis).is_none(), "retired copy axis {axis} leaked into sketch curves");
+    }
+    assert!(sk.curve_index(&seed_axis).is_some(), "seed group axis must stay");
+    assert_eq!(sk.curves.len(), 8, "expected seed group (5) + plain circle + 2 copy circles");
+    let rep = solidcraft_sketch::solve(&mut sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "expected zero redundancy after entity replacement: {rep:?}");
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+}
+
+/// #38115: patterning a closed sketch group together with plain curves, retiring the pattern by
+/// ungrouping a copy group while leaving remaining groups independent, and enforcing open-group
+/// and carried-pattern refusals.
+#[test]
+fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, -5], "p1": [25, 5]}));
+    let made_group = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed"}));
+    let group_id = made_group["group"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.circle.center", json!({"center": [35, 0], "radius": 3, "id": "plain"}));
+
+    let out = run(&mut s, "sketch.pattern.circular", json!({"entities": [group_id, "plain"], "center": [0, 0], "count": 3}));
+    assert_eq!(out["sketch"]["solved"], true, "{out}");
+    let copy_groups = ids(&out["groups"]);
+    assert_eq!(copy_groups.len(), 2, "{out}");
+    let copy_curves = ids(&out["curves"]);
+    let mut sk = sketch(&s);
+    let copy_circles: Vec<String> =
+        copy_curves.iter().filter(|id| matches!(sk.curves[sk.curve_index(id.as_str()).unwrap()].kind, CurveKind::Circle { .. })).cloned().collect();
+    assert_eq!(copy_circles.len(), 2, "expected 2 copy circles in {out}");
+    for (cid, expected) in copy_circles.iter().zip([Vec2::new(-17.5, 30.31088913245535), Vec2::new(-17.5, -30.31088913245535)]) {
+        let pos = point(&sk, &format!("{cid}.center"));
+        assert!((pos.x - expected.x).abs() < 1e-6 && (pos.y - expected.y).abs() < 1e-6, "{cid}: {pos:?} vs {expected:?}");
+    }
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.patterns.len(), 1);
+    assert_eq!(sk.patterns[0].groups, [group_id.as_str()]);
+    assert!(sk.patterns[0].entities.iter().any(|e| e == "plain"));
+    let rep = solidcraft_sketch::solve(&mut sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "expected zero redundancy on mixed circular pattern: {rep:?}");
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // Ungrouping one copy group releases the pattern association while leaving the remaining
+    // groups valid and independent.
+    let ungrouped = run(&mut s, "sketch.group.ungroup", json!({"group": copy_groups[0]}));
+    assert_eq!(ungrouped["sketch"]["solved"], true, "{ungrouped}");
+    let mut sk = sketch(&s);
+    assert!(sk.patterns.is_empty(), "ungrouping a copy group must release the pattern");
+    assert!(sk.constraints.iter().all(|c| !matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. })));
+    assert_eq!(sk.groups.len(), 2);
+    assert!(sk.groups.iter().any(|g| g.id == group_id));
+    assert!(sk.groups.iter().any(|g| g.id == copy_groups[1]));
+    assert!(!sk.groups.iter().any(|g| g.id == copy_groups[0]));
+    assert!(sk.pattern_copy_group(&copy_groups[1]).is_none());
+    let rep = solidcraft_sketch::solve(&mut sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "expected zero redundancy after ungrouping copy group: {rep:?}");
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    check_relations(&s);
+
+    // While a group is open, patterning that open group by ID or patterning an outside curve
+    // are both refused without mutating the design.
+    run(&mut s, "sketch.group.open", json!({"group": group_id}));
+    let before = s.doc.to_json();
+    let err = s.execute("sketch.pattern.rectangular", &json!({"entities": [group_id], "count": 2, "spacing": 20})).unwrap_err().to_string();
+    assert!(err.contains("open"), "expected open-group refusal: {err}");
+    assert_eq!(s.doc.to_json(), before);
+
+    let err = s.execute("sketch.pattern.rectangular", &json!({"entities": ["plain"], "count": 2, "spacing": 20})).unwrap_err().to_string();
+    assert!(err.contains("outside group"), "expected outside-curve refusal while group is open: {err}");
+    assert_eq!(s.doc.to_json(), before);
+
+    // Editing a pattern carried inside a closed group via `sketch.pattern.rectangular` is refused.
+    let mut carried_session = new_sketch();
+    run(&mut carried_session, "sketch.circle.center", json!({"center": [5, 5], "radius": 2, "id": "hole"}));
+    let inner = run(&mut carried_session, "sketch.pattern.rectangular", json!({"entities": ["hole"], "count": 3, "spacing": 10}));
+    let inner_pat = inner["pattern"].as_str().unwrap().to_string();
+    let carried = run(&mut carried_session, "sketch.group.make", json!({"curves": ["hole"]}));
+    let carried_id = carried["group"].as_str().unwrap().to_string();
+    let sk = sketch(&carried_session);
+    assert!(sk.is_closed_group_pattern(&inner_pat));
+    assert_eq!(sk.group_carrying_pattern(&inner_pat).map(|g| g.id.as_str()), Some(carried_id.as_str()));
+    sk.validate_groups().unwrap();
+    sk.validate_patterns().unwrap();
+    let before_carried = carried_session.doc.to_json();
+    let err = carried_session.execute("sketch.pattern.rectangular", &json!({"pattern": inner_pat, "count": 4})).unwrap_err().to_string();
+    assert!(err.contains("Edit Group Contents"), "expected carried-pattern edit refusal: {err}");
+    assert_eq!(carried_session.doc.to_json(), before_carried);
+
+    // Multi-group pattern created in reverse group order `[B, A]`: a count-only edit must keep
+    // surviving copy group IDs and constraints on their axes intact.
+    let mut multi = new_sketch();
+    run(&mut multi, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut multi, "sketch.circle.center", json!({"center": [0, 0], "radius": 3, "id": "ca"}));
+    run(&mut multi, "sketch.circle.center", json!({"center": [0, 20], "radius": 3, "id": "cb"}));
+    let ga = run(&mut multi, "sketch.group.make", json!({"curves": ["ca"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let gb = run(&mut multi, "sketch.group.make", json!({"curves": ["cb"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let mp = run(&mut multi, "sketch.pattern.rectangular", json!({"entities": [&gb, &ga], "count": "n", "spacing": 25}));
+    let mp_id = mp["pattern"].as_str().unwrap().to_string();
+    let copy_ids_before: Vec<String> = ids(&mp["groups"]);
+    assert_eq!(copy_ids_before.len(), 4);
+    let first_copy_axis = sketch(&multi).groups.iter().find(|b| b.id == copy_ids_before[0]).unwrap().axis.clone();
+    let pin_id = run(&mut multi, "sketch.constraint.horizontal", json!({"line": &first_copy_axis}))["constraint"].as_str().unwrap().to_string();
+    // Changing parameter `n` from 3 -> 5 on a patterned closed group creates 4 copy instances (8 copy groups).
+    run(&mut multi, "parameters.change", json!({"name": "n", "expression": "5"}));
+    assert_eq!(sketch(&multi).patterns[0].instances.len(), 4, "parameter-driven count 3 -> 5 must create 4 instances");
+    // Count-only edit back to 4 preserves surviving copy group IDs and their axis constraint.
+    let edited = run(&mut multi, "sketch.pattern.rectangular", json!({"pattern": &mp_id, "count": 4}));
+    let copy_ids_after: Vec<String> = ids(&edited["groups"]);
+    for old_id in &copy_ids_before {
+        assert!(copy_ids_after.contains(old_id), "surviving copy group {old_id} must keep its ID: {copy_ids_after:?}");
+    }
+    assert!(sketch(&multi).constraints.iter().any(|c| c.id == pin_id), "axis constraint on surviving copy group must remain");
+    check_relations(&multi);
+
+    // Mixed pattern `[l1, l2, l3]` where the group owns `[l1, l3]` and `l2` is plain: renaming the
+    // group keeps canonical entity order so a later count-only edit preserves surviving copy IDs.
+    let mut mixed = new_sketch();
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["l2"]}));
+    run(&mut mixed, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l3"]}));
+    let mg = run(&mut mixed, "sketch.group.make", json!({"curves": ["l1", "l3"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let mpat = run(&mut mixed, "sketch.pattern.rectangular", json!({"entities": [&mg, "l2"], "count": 2, "spacing": 25}));
+    let mpat_id = mpat["pattern"].as_str().unwrap().to_string();
+    let mcopy_before = ids(&mpat["groups"]);
+    assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
+    run(&mut mixed, "sketch.group.properties", json!({"group": &mg, "name": "Renamed"}));
+    assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
+    let mpat_after = run(&mut mixed, "sketch.pattern.rectangular", json!({"pattern": &mpat_id, "count": 3}));
+    let mcopy_after = ids(&mpat_after["groups"]);
+    assert!(mcopy_after.contains(&mcopy_before[0]), "count-only edit after rename must keep surviving copy group: {mcopy_after:?}");
+    check_relations(&mixed);
+
+    // Shared-endpoint mixed pattern: group owns `[s1, s2]` and plain sibling `s3` shares `s2`'s
+    // end point. Removing `s2` from the seed group retains the shared endpoint mapping and adds a
+    // `PatternPoint` relation so the copied plain sibling stays constrained to the seed.
+    let mut shared = new_sketch();
+    run(&mut shared, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["s1"]}));
+    run(&mut shared, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["s2"]}));
+    run(&mut shared, "sketch.line", json!({"points": [[10, 10], [20, 10]], "ids": ["s3"]}));
+    let sg = run(&mut shared, "sketch.group.make", json!({"curves": ["s1", "s2"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let spat = run(&mut shared, "sketch.pattern.rectangular", json!({"entities": [&sg, "s3"], "count": 2, "spacing": 30}));
+    let copy_s3_id = ids(&spat["curves"]).last().unwrap().clone();
+    run(&mut shared, "sketch.group.properties", json!({"group": &sg, "remove": ["s2"]}));
+    check_relations(&shared);
+    let shared_sk = sketch(&shared);
+    let seed_s3_a = shared_sk.curves[shared_sk.curve_index("s3").unwrap()].kind.ends().unwrap().0;
+    let copy_s3_a = shared_sk.curves[shared_sk.curve_index(&copy_s3_id).unwrap()].kind.ends().unwrap().0;
+    let seed_s3_a_id = shared_sk.points[seed_s3_a].id.clone();
+    let copy_s3_a_id = shared_sk.points[copy_s3_a].id.clone();
+    assert!(
+        shared_sk.patterns[0].instances[0].points.iter().any(|(s, q)| *s == seed_s3_a_id && *q == copy_s3_a_id),
+        "shared endpoint mapping must survive when `s2` leaves the group"
+    );
+    assert!(
+        shared_sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PatternPoint { p, q, .. } if p == seed_s3_a && q == copy_s3_a)),
+        "shared endpoint must gain a PatternPoint relation after leaving the copy group"
+    );
+    run(&mut shared, "sketch.drag", json!({"entity": "s3.start", "from": [10, 10], "to": [12, 14]}));
+    check_relations(&shared);
+    let moved_sk = sketch(&shared);
+    let seed_pos = moved_sk.points[moved_sk.point_index(&seed_s3_a_id).unwrap()].pos;
+    let copy_pos = moved_sk.points[moved_sk.point_index(&copy_s3_a_id).unwrap()].pos;
+    assert!(
+        (copy_pos.x - (seed_pos.x + 30.0)).abs() < 1e-5 && (copy_pos.y - seed_pos.y).abs() < 1e-5,
+        "plain sibling copy must keep following seed: seed={seed_pos:?} copy={copy_pos:?}"
+    );
+
+    // Explicit standalone point patterned alongside a group: adding a curve through that point to
+    // the group absorbs the copied point, and removing that curve restores the point mapping and
+    // its `PatternPoint` relation instead of deleting the copied point.
+    let mut pt_pat = new_sketch();
+    run(&mut pt_pat, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["g1"]}));
+    let pt_res = run(&mut pt_pat, "sketch.point", json!({"point": [15, 10], "id": "solo"}));
+    let standalone_pt = pt_res["point"].as_str().unwrap().to_string();
+    let pg = run(&mut pt_pat, "sketch.group.make", json!({"curves": ["g1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut pt_pat, "sketch.pattern.rectangular", json!({"entities": [&pg, &standalone_pt], "count": 2, "spacing": 30}));
+    let copy_pt_id = sketch(&pt_pat).patterns[0].instances[0]
+        .points
+        .iter()
+        .find(|(s, _)| s == &standalone_pt)
+        .map(|(_, q)| q.clone())
+        .expect("standalone point must have a copy");
+    run(&mut pt_pat, "sketch.line", json!({"points": [[10, 0], [15, 10]], "ids": ["bridge"]}));
+    run(&mut pt_pat, "sketch.group.properties", json!({"group": &pg, "add": ["bridge"]}));
+    run(&mut pt_pat, "sketch.group.properties", json!({"group": &pg, "remove": ["bridge"]}));
+    check_relations(&pt_pat);
+    let after_pt = sketch(&pt_pat);
+    let sp_idx = after_pt.point_index(&standalone_pt).expect("seed point survives");
+    let qp_idx = after_pt.point_index(&copy_pt_id).expect("explicit standalone copy point must survive");
+    assert!(
+        after_pt.patterns[0].instances[0].points.iter().any(|(s, q)| s == &standalone_pt && q == &copy_pt_id),
+        "explicit standalone point mapping must be retained"
+    );
+    assert!(
+        after_pt.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PatternPoint { p, q, .. } if p == sp_idx && q == qp_idx)),
+        "explicit standalone point must regain its PatternPoint relation"
+    );
+
+    // Finish Sketch while an open patterned seed group is edited closes the seed group and syncs
+    // the edit to its copies cleanly.
+    run(&mut pt_pat, "sketch.group.open", json!({"group": &pg}));
+    run(&mut pt_pat, "sketch.circle.center", json!({"center": [5, 5], "radius": 2, "id": "pin_on_finish"}));
+    run(&mut pt_pat, "sketch.finish", json!({}));
+    let finished_sk = pt_pat.doc.sketch(1).unwrap();
+    assert!(finished_sk.open_group_now().is_none(), "Finish Sketch must close the open patterned seed group");
+    assert_eq!(finished_sk.groups.len(), 2);
+    assert_eq!(finished_sk.groups[0].curves.len(), 2);
+    assert_eq!(finished_sk.groups[1].curves.len(), 2, "Finish Sketch must propagate new seed curves to copy groups");
+
+    // Older-build recovery: if an older build ungrouped a copy group while preserving the opaque
+    // `patterns[*].groups` / `instances[*].groups` fields on save, reopening retires the stale
+    // pattern with a load warning while keeping surviving groups and geometry valid.
+    let mut downgraded: Value = serde_json::from_str(&pt_pat.doc.to_json()).unwrap();
+    downgraded["features"][0]["sketch"]["groups"].as_array_mut().unwrap().remove(1);
+    let reopened = solidcraft_doc::format::read(&downgraded.to_string()).expect("older-build ungrouped copy must recover cleanly");
+    assert!(
+        reopened.load_warnings.iter().any(|w| w.contains("retired sketch pattern")),
+        "expected load warning for retired stale pattern: {:?}",
+        reopened.load_warnings
+    );
+    let mut rec_sk = reopened.sketch(1).unwrap().clone();
+    assert!(rec_sk.patterns.is_empty(), "stale pattern association must be retired");
+    assert_eq!(rec_sk.groups.len(), 1, "surviving seed group must stay intact");
+    rec_sk.validate_groups().unwrap();
+    rec_sk.validate_patterns().unwrap();
+    let rep = solidcraft_sketch::solve(&mut rec_sk);
+    assert_eq!(rep.status, solidcraft_sketch::SolveStatus::Solved, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "recovered sketch must solve with zero redundancy: {rep:?}");
+
+    // Tampered stale pattern naming an unrelated constraint in `instances[0].constraints` must
+    // be rejected instead of deleting the unrelated constraint during load repair.
+    let mut tampered_stale = downgraded.clone();
+    let unrelated_cid = tampered_stale["features"][0]["sketch"]["constraints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| !matches!(c["type"].as_str(), Some("pattern_point" | "pattern_radius")))
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .expect("expected an unrelated constraint in sketch");
+    tampered_stale["features"][0]["sketch"]["patterns"][0]["instances"][0]["constraints"].as_array_mut().unwrap().push(json!(unrelated_cid));
+    assert!(
+        solidcraft_doc::format::read(&tampered_stale.to_string()).is_err(),
+        "stale pattern naming an unrelated or missing instance constraint must be rejected"
+    );
+
+    let mut unnamed = downgraded.clone();
+    unnamed["features"][0]["sketch"]["patterns"][0]["id"] = json!("");
+    assert!(solidcraft_doc::format::read(&unnamed.to_string()).is_err());
+
+    // Incomplete stale pattern (`count = 2, count2 = 1`, empty `instances`, missing group) must
+    // be left untouched by repair so `validate_patterns` rejects it as incomplete.
+    let mut incomplete_stale = downgraded;
+    incomplete_stale["features"][0]["sketch"]["patterns"][0]["instances"] = json!([]);
+    assert!(
+        solidcraft_doc::format::read(&incomplete_stale.to_string()).is_err(),
+        "incomplete stale pattern must be rejected rather than silently retired"
+    );
+
+    // Older-build recovery: if an older build opened a group carrying a pattern and saved before
+    // closing it (restoring the opaque `patterns` field on the open group), reopening clears the
+    // stale carried records with a load warning and re-closes the group cleanly; malformed carried
+    // metadata on an open group is still rejected.
+    let mut carry_s = new_sketch();
+    run(&mut carry_s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["cl1"]}));
+    run(&mut carry_s, "sketch.pattern.rectangular", json!({"entities": ["cl1"], "count": 2, "spacing": 20}));
+    run(&mut carry_s, "sketch.group.make", json!({"curves": ["cl1"], "scale": "fixed"}));
+    let mut open_carry: Value = serde_json::from_str(&carry_s.doc.to_json()).unwrap();
+    open_carry["features"][0]["sketch"]["groups"][0]["open"] = json!({"driving": [], "outside": [], "points": [], "own": []});
+    let reopened_open = solidcraft_doc::format::read(&open_carry.to_string()).expect("older-build open carrying group must recover cleanly");
+    assert!(
+        reopened_open.load_warnings.iter().any(|w| w.contains("cleared stale carried patterns from open group")),
+        "expected load warning for open group with carried patterns: {:?}",
+        reopened_open.load_warnings
+    );
+    let rec_open_sk = reopened_open.sketch(1).unwrap();
+    assert!(!rec_open_sk.groups[0].is_open(), "reopened group closes on load");
+    assert_eq!(rec_open_sk.groups[0].patterns.len(), 1, "intact carried pattern is recaptured on close");
+    rec_open_sk.validate_groups().unwrap();
+    rec_open_sk.validate_patterns().unwrap();
+    let mut hostile_open = open_carry;
+    hostile_open["features"][0]["sketch"]["groups"][0]["patterns"][0]["offsets"] = json!([5.0]);
+    assert!(solidcraft_doc::format::read(&hostile_open.to_string()).is_err(), "malformed carried pattern on open group must still be rejected");
+
+    // Parameter-driven PatternSpacing updates are consistently deferred while a pattern's seed
+    // group is open (matching expression-driven pattern inputs) and apply once the seed closes.
+    let mut open_sp = new_sketch();
+    run(&mut open_sp, "parameters.add", json!({"name": "gap", "expression": "30 mm"}));
+    run(&mut open_sp, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["sp1"]}));
+    let sp_gid = run(&mut open_sp, "sketch.group.make", json!({"curves": ["sp1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let sp_pat = run(&mut open_sp, "sketch.pattern.rectangular", json!({"entities": [&sp_gid], "count": 2, "spacing": "gap"}));
+    let sp_copy = ids(&sp_pat["groups"])[0].clone();
+    run(&mut open_sp, "sketch.group.open", json!({"group": &sp_gid}));
+    run(&mut open_sp, "parameters.change", json!({"name": "gap", "expression": "45 mm"}));
+    assert!(sketch(&open_sp).open_group_now().is_some(), "seed group remains open while spacing change is deferred");
+    run(&mut open_sp, "sketch.group.close", json!({}));
+    {
+        let sk = sketch(&open_sp);
+        let so = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == sp_gid).unwrap().axis)).unwrap()).unwrap();
+        let co = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == sp_copy).unwrap().axis)).unwrap()).unwrap();
+        assert!((co.x - so.x - 45.0).abs() < 1e-4, "deferred spacing applies on close: seed={so:?} copy={co:?}");
+    }
+
+    // Reducing pattern B's count when earlier pattern A (lower index in `sk.patterns`) uses a
+    // retired copy group of B prunes A and shifts B's index down: the command must resolve B by id.
+    let mut chain = new_sketch();
+    run(&mut chain, "sketch.line", json!({"points": [[0, 50], [10, 50]], "ids": ["tmp"]}));
+    let pat_a = run(&mut chain, "sketch.pattern.rectangular", json!({"entities": ["tmp"], "count": 2, "spacing": 20}))["pattern"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut chain, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed_b"]}));
+    let gb = run(&mut chain, "sketch.group.make", json!({"curves": ["seed_b"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let pat_b_res = run(&mut chain, "sketch.pattern.rectangular", json!({"entities": [&gb], "count": 3, "spacing": 30}));
+    let pat_b = pat_b_res["pattern"].as_str().unwrap().to_string();
+    let copy_b2 = ids(&pat_b_res["groups"])[1].clone();
+    // Re-seed earlier pattern A (index 0) onto B's second copy group (B is at index 1).
+    run(&mut chain, "sketch.pattern.rectangular", json!({"pattern": &pat_a, "entities": [&copy_b2], "count": 2, "spacing": 20, "dir": [0, 1]}));
+    assert_eq!(sketch(&chain).patterns[0].id, pat_a);
+    assert_eq!(sketch(&chain).patterns[1].id, pat_b);
+    let shrunk = run(&mut chain, "sketch.pattern.rectangular", json!({"pattern": &pat_b, "count": 2}));
+    assert_eq!(shrunk["pattern"].as_str(), Some(pat_b.as_str()));
+    assert_eq!(sketch(&chain).patterns.len(), 1, "earlier dependent pattern A pruned cleanly");
+    assert_eq!(sketch(&chain).patterns[0].id, pat_b);
+    check_relations(&chain);
+
+    // `sketch.finish_auto_constrain` on an open patterned seed whose edit cannot propagate to
+    // copies must fail atomically and leave the sketch & seed group open for retry rather than
+    // dropping the seed group and stranding old copies.
+    let mut auto_fail = new_sketch();
+    run(&mut auto_fail, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["af1"]}));
+    let af_g = run(&mut auto_fail, "sketch.group.make", json!({"curves": ["af1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut auto_fail, "sketch.pattern.rectangular", json!({"entities": [&af_g], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut auto_fail, "sketch.group.open", json!({"group": &af_g}));
+    run(&mut auto_fail, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["af_far"]}));
+    let before_auto_fail = serde_json::to_value(&*auto_fail.doc).unwrap();
+    for result in [solidcraft_io::write_design(&auto_fail.doc), solidcraft_io::write_design_container(&auto_fail.doc)] {
+        assert!(result.unwrap_err().to_string().contains("cannot close group"));
+    }
+    assert!(solidcraft_io::write_design_container_as_is(&auto_fail.doc).is_ok());
+    assert_eq!(serde_json::to_value(&*auto_fail.doc).unwrap(), before_auto_fail);
+    let err_msg = auto_fail.execute("sketch.finish_auto_constrain", &json!({})).unwrap_err().to_string();
+    assert!(err_msg.contains("cannot close group"), "expected checked close failure: {err_msg}");
+    assert_eq!(
+        serde_json::to_value(&*auto_fail.doc).unwrap(),
+        before_auto_fail,
+        "failed Finish with AutoConstrain must roll back any added auto-constraints and parameters"
+    );
+    assert!(auto_fail.active_sketch.is_some(), "sketch stays open for retry after failed Finish with AutoConstrain");
+    let af_sk = sketch(&auto_fail);
+    assert!(af_sk.open_group_now().is_some(), "open patterned seed group stays intact for retry");
+    assert_eq!(af_sk.groups.len(), 2, "seed and copy group both survive failed Finish with AutoConstrain");
+    assert_eq!(af_sk.patterns.len(), 1, "pattern relationship stays intact for retry");
+    run(&mut auto_fail, "sketch.delete", json!({"entities": ["af_far"]}));
+    run(&mut auto_fail, "sketch.finish_auto_constrain", json!({}));
+    assert!(auto_fail.active_sketch.is_none(), "retry succeeds after removing out-of-range curve");
+    let done_sk = auto_fail.doc.sketch(1).unwrap();
+    assert!(done_sk.open_group_now().is_none());
+    assert_eq!(done_sk.groups.len(), 2);
+    assert_eq!(done_sk.patterns.len(), 1);
+
+    // Undo an unpropagatable edit inside an open patterned seed and then Finish Sketch: Finish
+    // must drop the unclosable redo step rather than rewriting it into a detached pattern copy.
+    let mut redo_guard = new_sketch();
+    run(&mut redo_guard, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["rg1"]}));
+    let rg = run(&mut redo_guard, "sketch.group.make", json!({"curves": ["rg1"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut redo_guard, "sketch.pattern.rectangular", json!({"entities": [&rg], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut redo_guard, "sketch.group.open", json!({"group": &rg}));
+    run(&mut redo_guard, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["rg_far"]}));
+    run(&mut redo_guard, "edit.undo", json!({}));
+    run(&mut redo_guard, "sketch.finish", json!({}));
+    assert!(
+        redo_guard.execute("edit.redo", &json!({})).is_err() || {
+            let sk = redo_guard.doc.sketch(1).unwrap();
+            sk.groups.len() == 2 && sk.patterns.len() == 1
+        },
+        "Redo after Finish must never land on a detached patterned seed group"
+    );
+}
+
+// Removing an endpoint removes the original curve while leaving Edit Group Contents open.
+// Deleting the entire group by its curve id would close it first and remove the new curves too.
+fn remove_original_line(s: &mut Session) {
+    let sk = s.doc.sketch(1).unwrap();
+    let end = sk.points[sk.resolve_point("original.end").unwrap()].id.clone();
+    run(s, "sketch.delete", json!({"entities": [end]}));
+    let sk = s.doc.sketch(1).unwrap();
+    assert!(sk.open_group_now().unwrap().curves.is_empty());
+    assert_eq!(sk.patterns.len(), 1);
+}
+
+#[test]
+fn saving_a_replaced_pattern_seed_closes_only_the_saved_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["original"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["original"]}))["group"].clone();
+    let pattern = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group], "count": 2, "spacing": 30}));
+    run(&mut s, "sketch.group.open", json!({"group": group}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2, "id": "replacement"}));
+    remove_original_line(&mut s);
+    let before = serde_json::to_value(&*s.doc).unwrap();
+    for bytes in [
+        solidcraft_io::write_design(&s.doc).unwrap(),
+        solidcraft_io::write_design_container(&s.doc).unwrap(),
+        solidcraft_io::write_recovery_container(&s.doc, None).unwrap(),
+    ] {
+        let reopened = solidcraft_io::read_design(&bytes).unwrap();
+        let sk = reopened.sketch(1).unwrap();
+        assert!(sk.open_group_now().is_none());
+        assert_eq!(sk.patterns.len(), 1);
+        assert_eq!(sk.patterns[0].id, pattern["pattern"]);
+        assert_eq!(sk.groups.len(), 2);
+        assert_eq!(sk.groups[0].curves, ["replacement"]);
+        assert_eq!(sk.groups[1].id, pattern["groups"][0]);
+        let center = point(sk, &format!("{}.center", sk.groups[1].curves[0]));
+        assert!((center.x - 35.0).abs() < 1e-6 && (center.y - 5.0).abs() < 1e-6, "{center:?}");
+    }
+    assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+}
+
+#[test]
+fn stale_group_repair_rejects_two_patterns_claiming_the_same_copy() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["seed"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["seed"]}))["group"].clone();
+    for dir in [[1, 0], [0, 1]] {
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities": [group], "count": 2, "spacing": 30, "dir": dir}));
+    }
+    let mut file = serde_json::to_value(&*s.doc).unwrap();
+    let sk = &mut file["features"][0]["sketch"];
+    let missing = sk["groups"][1]["id"].clone();
+    sk["groups"].as_array_mut().unwrap().remove(1);
+    assert!(solidcraft_doc::format::read(&file.to_string()).is_ok());
+    file["features"][0]["sketch"]["patterns"][1]["instances"][0]["groups"][0][1] = missing;
+    assert!(solidcraft_doc::format::read(&file.to_string()).is_err(), "both patterns claimed the missing copy");
+}
+
+#[test]
+fn undo_after_another_tool_finishes_a_patterned_seed_keeps_the_copies() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["original"]}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["original"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": [&group], "count": 2, "spacing": 950_000_000.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"width": 10, "length": 10, "height": 10}));
+    let before_edit = s.undo.len();
+    run(&mut s, "sketch.edit", json!({"sketch": 1}));
+    run(&mut s, "sketch.group.open", json!({"group": &group}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["replacement"]}));
+    remove_original_line(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[100_000_000.0, 0], [100_000_010.0, 0]], "ids": ["far"]}));
+    run(&mut s, "sketch.delete", json!({"entities": ["far"]}));
+    // Starting another tool keeps individual changes from the edit in the history.
+    run(&mut s, "solid.box", json!({"width": 5, "length": 5, "height": 5}));
+    assert!(s.active_sketch.is_none());
+    assert!(s.undo.len() > before_edit + 1);
+    while s.undo.len() > before_edit {
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.active_sketch.is_none());
+        let sk = s.doc.sketch(1).unwrap();
+        assert!(sk.open_group_now().is_none());
+        assert_eq!(sk.patterns.len(), 1);
+        assert_eq!(sk.groups.len(), 2);
+    }
+    assert_eq!(s.doc.sketch(1).unwrap().groups[0].curves, ["original"]);
+}
+
+/// What the last feature built: the volumes of the bodies, its error and its warning.
+fn last_built(s: &Session) -> (Vec<f64>, Option<String>, Option<String>) {
+    let built = s.model.result(s.doc.features.last().unwrap().id).unwrap();
+    let volumes = s.model.state().bodies.iter().map(|body| body.body.volume_at(1e-9).unwrap()).collect();
+    (volumes, built.error.clone(), built.warning.clone())
+}
+
+/// A feature keeps the region it was picked on when a parameter changes the number of copies in a
+/// sketch pattern along its outline or in its holes (#29098). More copies need no warning. Fewer
+/// give one that names the curves that are gone, since the pick cannot tell a copy from a curve
+/// somebody deleted. Back at 10 the copies are new curves, so holes keep that warning (an outline is
+/// not found then). Before, a disc with notches picked with 10 of them kept 10 at a count of 13 (the
+/// new ones were filled in), and failed at 3.
+///
+/// The notches are circles of radius 2 centred on the disc's rim (radius 20). Each takes off the
+/// lens of the two circles, whose centres are 20 apart:
+/// 4 acos(1/20) + 400 acos(199/200) - sqrt(2 * 2 * 38 * 42) / 2. The holes, of radius 1.5, take off
+/// 2.25 π each, from the disc and from an ellipse with half axes 30 and 20.
+#[test]
+fn an_extrude_keeps_its_region_when_a_sketch_pattern_gets_more_or_fewer_copies() {
+    use std::f64::consts::PI;
+    let lens = 4.0 * 0.05f64.det_acos() + 400.0 * 0.995f64.det_acos() - 0.5 * (2.0f64 * 2.0 * 38.0 * 42.0).sqrt();
+    let hole = 2.25 * PI;
+    let disc = |s: &mut Session| {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    };
+    let ellipse = |s: &mut Session| {
+        run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 20}));
+    };
+    type Outline<'a> = &'a dyn Fn(&mut Session);
+    let notch = json!({"center": [20, 0], "radius": 2, "id": "seed"});
+    let cases: [(&str, Outline, f64, serde_json::Value, f64); 4] = [
+        ("notched disc", &disc, 400.0 * PI, notch.clone(), lens),
+        ("disc with grouped notches", &disc, 400.0 * PI, notch, lens),
+        ("disc with holes", &disc, 400.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+        ("ellipse with holes", &ellipse, 600.0 * PI, json!({"center": [14, 0], "radius": 1.5, "id": "seed"}), hole),
+    ];
+    for (name, outline, whole, seed, each) in cases {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "Teeth", "expression": "10", "unit": ""}));
+        outline(&mut s);
+        run(&mut s, "sketch.circle.center", seed);
+        let grouped = name.contains("grouped").then(|| run(&mut s, "sketch.group.make", json!({"curves": ["seed"], "scale": "fixed"})));
+        let entity = grouped.map_or_else(|| json!("seed"), |made| made["group"].clone());
+        run(&mut s, "sketch.pattern.circular", json!({"entities": [entity], "center": [0, 0], "count": "Teeth"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": [{"point": [0, 0]}], "distance": 5}));
+        let back = name.contains("with holes").then_some((10, true));
+        for (count, said) in [(10, false), (13, false), (24, false), (10, false), (7, true), (3, true)].into_iter().chain(back) {
+            run(&mut s, "parameters.change", json!({"name": "Teeth", "expression": count.to_string()}));
+            let (volumes, error, warning) = last_built(&s);
+            assert_eq!((error, volumes.len()), (None, 1), "{name}, {count} copies");
+            // A pick of the disc with holes is saved by its rim alone, which has not changed.
+            let said = said && name != "disc with holes";
+            assert_eq!(warning.is_some_and(|text| text.contains("`c9` no longer on it")), said, "{name}, {count} copies");
+            let want = 5.0 * (whole - f64::from(count) * each);
+            assert!((volumes[0] - want).abs() < 1e-6 * want, "{name}, {count} copies: {volumes:?} mm³, {want} by hand");
+        }
+    }
+}
+
+/// A line across a notched disc, deleted: the notches of the other half would come in, and the whole
+/// disc is not the half that was picked, so the extrude fails and builds nothing (#29098). The lower
+/// part, 1 mm thick, is the disc of radius 20 below y = 5 less six lenses: 789.32 mm³.
+#[test]
+fn a_line_deleted_between_two_halves_of_a_notched_disc_does_not_build_the_whole_disc() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 0], "radius": 2, "id": "seed"}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 5], [30, 5]], "ids": ["across"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [0, -5]}], "distance": 1}));
+    let (volumes, error, warning) = last_built(&s);
+    assert_eq!((volumes.len(), error, warning), (1, None, None));
+    assert!((volumes[0] - 789.32).abs() < 0.01, "{volumes:?}");
+
+    run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["across"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (volumes, error, _) = last_built(&s);
+    assert!(volumes.is_empty(), "{volumes:?}");
+    assert!(error.is_some_and(|text| text.contains("is bounded by exactly the curves")));
+}
+
+/// A deleted curve that is no copy, where no copy comes in: the extrude takes the region that is
+/// left and names the curve, for it may not be what was wanted (#29098). First the middle hole of an
+/// ellipse (half axes 30 and 20, the hole of radius 3) beside a patterned circle that is not on it:
+/// 600 π - 9 π, then 600 π. Then the line across a disc of radius 20 with all four notches on the
+/// picked side: the whole disc less four lenses, 1256.64 - 4 * 6.15 = 1232.04 mm³.
+#[test]
+fn a_deleted_curve_beside_a_sketch_pattern_is_named_when_an_extrude_goes_on_without_it() {
+    use std::f64::consts::PI;
+    let mut plate = new_sketch();
+    run(&mut plate, "sketch.ellipse", json!({"center": [0, 0], "major": [30, 0], "minor_radius": 20}));
+    run(&mut plate, "sketch.circle.center", json!({"center": [0, 0], "radius": 3, "id": "gone"}));
+    run(&mut plate, "sketch.circle.center", json!({"center": [60, 0], "radius": 1.5, "id": "seed"}));
+    run(&mut plate, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 10}));
+
+    let mut disc = new_sketch();
+    run(&mut disc, "sketch.circle.center", json!({"center": [0, 0], "radius": 20, "id": "rim"}));
+    run(&mut disc, "sketch.circle.center", json!({"center": [20, 0], "radius": 2, "id": "seed"}));
+    run(&mut disc, "sketch.line", json!({"points": [[-30, -5], [30, -5]], "ids": ["gone"]}));
+    run(&mut disc, "sketch.pattern.circular", json!({"entities": ["seed"], "center": [0, 0], "count": 4, "angle": 180}));
+
+    for (name, mut s, before, after) in [("ellipse", plate, Some(591.0 * PI), 600.0 * PI), ("disc", disc, None, 1232.04)] {
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, 0]}], "distance": 1}));
+        let (volumes, error, warning) = last_built(&s);
+        assert_eq!((volumes.len(), error, warning), (1, None, None), "{name}");
+        assert!(before.is_none_or(|want| (volumes[0] - want).abs() < 1e-6 * want), "{name}: {volumes:?}");
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+        run(&mut s, "sketch.delete", json!({"entities": ["gone"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (volumes, error, warning) = last_built(&s);
+        assert_eq!((volumes.len(), error), (1, None), "{name}");
+        assert!((volumes[0] - after).abs() < 0.01, "{name}: {volumes:?}, {after} by hand");
+        assert!(warning.as_ref().is_some_and(|text| text.contains("(`gone` no longer on it)")), "{name}: {warning:?}");
     }
 }

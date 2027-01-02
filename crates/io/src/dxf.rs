@@ -218,6 +218,13 @@ pub fn read_dxf_file_with_profile(text: &str, profile: DxfReadProfile) -> Result
     }
 }
 
+/// Read a DXF under the `SketchImport` profile with an optional unit scale override (mm per DXF
+/// unit), returning the parsed file and its detected `$INSUNITS` millimetre scale.
+pub fn read_dxf_sketch_file(text: &str, unit_override_mm: Option<f64>) -> Result<(DxfFile<DxfShape>, f64)> {
+    let parsed = ParsedDxf::read(text)?;
+    source_import::read_with_scale(parsed, text.len(), unit_override_mm)
+}
+
 fn read_layered(parsed: ParsedDxf) -> Result<DxfFile<DxfShape>> {
     if parsed.malformed_groups {
         return Err(IoError::Invalid("invalid layered DXF group-code/value pair".into()));
@@ -290,7 +297,9 @@ fn layered_source_text(entity: Ent, k: f64, bytes: &mut usize) -> Result<Option<
         "MTEXT" => crate::DxfTextRecordKind::MText,
         _ => return Ok(None),
     };
-    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(x, y), k));
+    // As the shape's own anchor: a TEXT's point is in its OCS.
+    let side = if matches!(kind, crate::DxfTextRecordKind::Text) && source_import::reversed_x(&entity) { -1.0 } else { 1.0 };
+    let first_anchor_mm = entity.get(10).zip(entity.get(20)).map(|(x, y)| scale_point(Vec2::new(side * x, y), k));
     // Decoder work already charged these bytes; retained payload charges them
     // separately before adopting the record into the returned file.
     let raw_group1 = raw_text_value(&entity)?;
@@ -1518,14 +1527,46 @@ pub fn read_dxf_thinned(text: &str) -> Result<(Vec<Geom2>, Vec<(String, usize)>)
     Ok((file.sketch_geometry_thinned()?, left_out(&file)))
 }
 
+/// A TEXT or MTEXT of a drawing, with the layer it is on (`0` when the file names none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DxfLabel {
+    pub kind: crate::DxfTextRecordKind,
+    pub layer: String,
+    /// The [`Geom2::Text`] that [`read_dxf`] gives for the same record.
+    pub text: Geom2,
+}
+
+/// The TEXT and MTEXT at the top of a drawing, and nothing else of it: no other entity is
+/// projected and no block is expanded, so a drawing too complex for [`read_dxf`] still gives its
+/// labels. Text in paper space, or without the fields it needs, is left out.
+pub fn read_dxf_labels(text: &str) -> Result<Vec<DxfLabel>> {
+    let pairs = ParsedDxf::read(text)?.pairs;
+    let Some(start) = pairs.iter().position(|(c, v)| *c == 2 && v == "ENTITIES") else {
+        return Ok(Vec::new());
+    };
+    // The same token stream with only the text records in it, for the reader `read_dxf` uses.
+    let mut kept = vec![(2, "ENTITIES".to_string())];
+    for (kind, fields) in RecordSlices::new(&pairs, start, "ENDSEC") {
+        if matches!(kind, "TEXT" | "MTEXT") {
+            kept.push((0, kind.to_string()));
+            kept.extend_from_slice(fields);
+        }
+    }
+    source_import::labels(&kept, units_scale(&pairs), text.len())
+}
+
 /// The entities at the top of `file` that a sketch does not take, by DXF type name, with how many
-/// of each.
+/// of each: an INSERT of a block the file does not hold (not defined, or an external reference)
+/// among them.
 fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
     let mut left_out: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for entity in file.entities() {
-        if let DxfShape::SourceOmitted { kind } = entity.geometry() {
-            *left_out.entry(kind.clone()).or_insert(0) += 1;
-        }
+        let kind = match entity.geometry() {
+            DxfShape::SourceOmitted { kind } => kind,
+            DxfShape::Insert { block, .. } if file.source_block(block).is_none() => "INSERT (missing block)",
+            _ => continue,
+        };
+        *left_out.entry(kind.to_string()).or_insert(0) += 1;
     }
     left_out.into_iter().collect()
 }
@@ -1868,6 +1909,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// The labels come with their layer and kind, as `read_dxf` reads them and in the file's
+    /// units, past a block array that `read_dxf` refuses; paper space text is left out.
+    #[test]
+    fn labels_are_read_without_the_rest_of_the_drawing() {
+        let head = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n5\n0\nENDSEC\n";
+        let block = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n",
+            "0\nLINE\n10\n0\n20\n0\n11\n1\n21\n1\n".repeat(4)
+        );
+        let texts = "0\nTEXT\n8\nWalls\n10\n1\n20\n2\n40\n3\n50\n90\n1\nP1\n0\nMTEXT\n10\n4\n20\n5\n40\n1\n1\nP2\n\
+                     0\nTEXT\n67\n1\n10\n0\n20\n0\n40\n1\n1\npaper\n";
+        let insert = "0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n10000\n71\n10000\n44\n2\n45\n2\n";
+        let file = |entities: &str| format!("{head}{block}0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n");
+        assert!(read_dxf(&file(&format!("{insert}{texts}"))).is_err(), "the flat reader refuses the array");
+        let labels = read_dxf_labels(&file(&format!("{insert}{texts}"))).unwrap();
+        let what: Vec<_> = labels.iter().map(|l| (l.kind, l.layer.as_str())).collect();
+        assert_eq!(what, [(crate::DxfTextRecordKind::Text, "Walls"), (crate::DxfTextRecordKind::MText, "0")]);
+        // Centimetres: the first label lies at (10, 20) mm and is 30 mm high.
+        assert!(matches!(&labels[0].text, Geom2::Text { at, height, .. } if at.dist(Vec2::new(10.0, 20.0)) < 1e-9 && (height - 30.0).abs() < 1e-9));
+        assert_eq!(labels.into_iter().map(|l| l.text).collect::<Vec<_>>(), read_dxf(&file(texts)).unwrap(), "as the flat reader has them");
+        for bad in ["", "0\nSECTION\n2\nENTITIES", "0\nSECTION\n2\nENTITIES\n0\nTEXT\n10\nnan\n20\n1e999\n40\n-1\n1\nx\n"] {
+            let _ = read_dxf_labels(bad);
+        }
+    }
 
     /// A DXF is group codes and values the user did not write, and blocks recurse. None of these
     /// may panic (solidcraft#469).
@@ -2880,6 +2946,19 @@ mod tests {
         );
     }
 
+    /// An INSERT of a block that is not in the file draws nothing, so it is counted as left out: a
+    /// block never defined, or an external reference, whose geometry is in another file.
+    #[test]
+    fn an_insert_of_a_missing_block_is_counted_as_left_out() {
+        let text = "0~SECTION~2~BLOCKS~0~BLOCK~2~X~70~4~10~0~20~0~1~other.dwg~0~ENDBLK~0~BLOCK~2~E~70~0~10~0~20~0~0~ENDBLK~0~ENDSEC~\
+                    0~SECTION~2~ENTITIES~0~LINE~10~0~20~0~11~1~21~0~0~INSERT~2~X~10~0~20~0~0~INSERT~2~Gone~10~0~20~0~\
+                    0~INSERT~2~E~10~0~20~0~0~ENDSEC~0~EOF~";
+        let (geometry, left_out) = read_dxf_counting(&text.replace('~', "\n")).unwrap();
+        assert_eq!(geometry.len(), 1);
+        // The empty block E is in the file: nothing of it is lost.
+        assert_eq!(left_out, [("INSERT (missing block)".to_string(), 2)]);
+    }
+
     /// An entity whose group 60 is 1 is hidden: it is not drawn, in the drawing or in a block, and
     /// not counted as left out. A hidden polyline takes its vertices with it.
     #[test]
@@ -2895,6 +2974,23 @@ mod tests {
         let block = format!("0~SECTION~2~BLOCKS~0~BLOCK~2~B~10~0~20~0~{}{}0~ENDBLK~0~ENDSEC~", line(0, 0), line(1, 3));
         assert_eq!(read(&block, "0~INSERT~2~B~10~0~20~0~"), shown);
         assert_eq!(read(&block, "0~INSERT~2~B~60~1~10~0~20~0~").0, []);
+    }
+
+    /// A TEXT's point and angle are in its own coordinate system too, an MTEXT's in the world's.
+    #[test]
+    fn sketch_import_places_reversed_ocs_text_in_world_xy() {
+        let read = |entities: &str| read_dxf(&format!("0~SECTION~2~ENTITIES~{entities}0~ENDSEC~0~EOF~").replace('~', "\n")).unwrap();
+        let placed = |entities: &str| match read(entities).as_slice() {
+            [Geom2::Text { at, angle, .. }] => (at.x, at.y, angle.to_degrees().rem_euclid(360.0)),
+            other => panic!("{other:?}"),
+        };
+        let close = |got: (f64, f64, f64), want: (f64, f64, f64)| {
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9 && (got.2 - want.2).abs() < 1e-9, "{got:?}, not {want:?}");
+        };
+        let reversed = "210~0~220~0~230~-1~";
+        close(placed(&format!("0~TEXT~10~-4~20~2~40~1~1~A~50~30~{reversed}")), (4.0, 2.0, 150.0));
+        close(placed("0~TEXT~10~-4~20~2~40~1~1~A~50~30~230~1~"), (-4.0, 2.0, 30.0));
+        close(placed(&format!("0~MTEXT~10~-4~20~2~40~1~1~A~{reversed}")), (-4.0, 2.0, 0.0));
     }
 
     /// The same reversed Z axis on the other entities that have one. An old-style polyline's

@@ -420,6 +420,15 @@ impl RoleParam {
             RoleParam::Exact => solidcraft_sketch::DimensionRole::Exact,
         }
     }
+
+    /// `role` as a reply names it.
+    pub fn of(role: solidcraft_sketch::DimensionRole) -> RoleParam {
+        match role {
+            solidcraft_sketch::DimensionRole::Normal => RoleParam::Normal,
+            solidcraft_sketch::DimensionRole::Auxiliary => RoleParam::Auxiliary,
+            solidcraft_sketch::DimensionRole::Exact => RoleParam::Exact,
+        }
+    }
 }
 
 /// What `sketch.dimension_tolerance` returns.

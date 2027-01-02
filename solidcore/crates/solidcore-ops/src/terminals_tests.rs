@@ -15,7 +15,8 @@ use crate::terminals::{terminals, Terminal, TerminalKind};
 use crate::{make_box, make_cylinder, session, Body, BooleanOp, Error};
 
 fn fixes() {
-    session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
 }
 
 fn union(a: Body, b: Body) -> Body {
@@ -111,6 +112,41 @@ fn a_board_has_its_pad_pin_ends_and_pocket_floor() {
     assert!(centred(square, [10.32, 10.32, 6.0]), "{square:?}");
     assert!(centred(round, [5.0, 15.0, 5.0]), "{round:?}");
     assert!(centred(floor, [15.5, 4.5, 1.0]), "{floor:?}");
+}
+
+/// The faces of a comb of `n` pins 1 x 1 x 2 are asked about together (#41984): the body is
+/// opened to change, which copies it whole, as often with 12 pins as with 3. Each pin's end is a
+/// tip of area 1 with its centre over the pin's.
+#[test]
+fn more_pins_do_not_open_the_body_more_often() {
+    fixes();
+    let opened = [3_u32, 12].map(|n| {
+        let mut b = make_box([0.0; 3], [2.0 * f64::from(n), 10.0, 2.0]).unwrap();
+        for i in 0..n {
+            let x = 2.0 * f64::from(i) + 0.5;
+            b = union(b, make_box([x, 4.0, 1.0], [1.0, 1.0, 3.0]).unwrap());
+        }
+        let (record, order) = b.to_record().unwrap();
+        // the first look makes the trims the kernel still lacks, face by face
+        let first = terminals(&b, &record, &order, 2.0).unwrap();
+        let before = b.edits_now();
+        let found = terminals(&b, &record, &order, 2.0).unwrap();
+        assert_eq!(found, first);
+        assert_eq!(found.len(), n as usize, "{found:?}");
+        for i in 0..n {
+            let x = 2.0 * f64::from(i);
+            let t = at(&found, [x + 0.5, x + 1.5], [4.0, 5.0], 4.0);
+            assert_eq!(t.kind, TerminalKind::Tip);
+            assert!(near(t.area, 1.0, 1e-6), "{t:?}");
+            assert!(
+                near(t.centroid[0], x + 1.0, 1e-6) && near(t.centroid[1], 4.5, 1e-6),
+                "{t:?}"
+            );
+            assert!(near(t.normal[2], 1.0, 1e-9), "{t:?}");
+        }
+        b.edits_now() - before
+    });
+    assert_eq!(opened[0], opened[1]);
 }
 
 /// An L-shaped pad of two bars, 4 x 1 (centre 2, 0.5) and 1 x 3 (centre 0.5, 2.5), at (5, 5): its

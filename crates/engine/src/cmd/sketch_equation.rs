@@ -3,11 +3,12 @@
 //! is a fit point spline through points worked out from the formulas, as many as keep it within
 //! a tolerance of them; it keeps its formulas, so it follows the parameters and can be edited.
 //! A `z(t)` formula (#12662) makes it a 3D curve instead, drawn as a 3D sketch curve (a wire) of
-//! x(t), y(t) and z(t) in a 3D sketch, usable as a sweep or pipe path.
+//! x(t), y(t) and z(t) in a 3D sketch, usable as a sweep or pipe path. In cylindrical or
+//! spherical coordinates (#35574) the same three formulas give distances and angles.
 
 use serde_json::{Value, json};
 use solidcraft_doc::sketch_equation::{self, DEFAULT_TOLERANCE, EquationFit, EquationFit3};
-use solidcraft_sketch::{EquationCurve, Sketch, VariableUnit};
+use solidcraft_sketch::{Coordinates, EquationCurve, Sketch, VariableUnit};
 
 use super::sketch::{edit, mark_construction};
 use super::{CommandSpec, in_sketch};
@@ -33,6 +34,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "x: x(t), y: y(t): formulas of t in the design's expression language and parameters (\"r * (cos(t rad) + t * sin(t rad))\"); or explicit: true and y: f(x) alone (no x); \
              z?: z(t): a formula of t too, lifting the curve off the sketch plane into a 3D curve through x(t), y(t) and z(t) in the sketch's own coordinates (as a 3D spline's points), which needs 3D Sketch on (sketch.options sketch_3d: true); the explicit form takes no z; \
+             coordinates?: what the three formulas give: \"cartesian\" (default): x, y, z; \"cylindrical\": x is rho, the distance from the z axis, y is phi, the angle about it from x, and z the height (without z a plane curve in polar coordinates); \
+             \"spherical\": x is r, the distance from the origin, y is theta, the angle from the z axis, and z is phi, the angle about it from x (z needed); a plain angle is in degrees, as in sin(); not with explicit; \
              start, end: the range of t (or of x): a number or an expression. An angle result gives its number of radians (\"360 deg\" gives 2 * pi); a length gives its number in the design's unit; \
              tolerance?: mm (default 0.01): how far the curve may stray from the formulas (0.0001 to 10); construction?: bool (a plane curve only); \
              variable_unit?: \"number\" (default) or \"range\". \
@@ -49,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EquationEditResult>)
         .params(concat!(
-            "curve: an equation curve's id; x?, y?, z?, explicit?, start?, end?, tolerance?, variable_unit?: as in sketch.equation_curve, each kept when left out (explicit: true drops x and z; false needs x). \
+            "curve: an equation curve's id; x?, y?, z?, coordinates?, explicit?, start?, end?, tolerance?, variable_unit?: as in sketch.equation_curve, each kept when left out (explicit: true drops x, z and coordinates; false needs x). \
              Giving z makes a 3D curve; z: null (or \"\") drops z and makes the curve a plane one, and explicit: true turns a 3D curve back into a plane curve; such a change makes a new curve, whose id the reply names. \
              Older curves keep their radians convention. The points are chosen again for the new formulas; the curve's start point (and the end point of an open curve) keeps its id, so geometry joined there stays joined. Returns curve, points, closed, deviation",
             sketch_target_doc!(),
@@ -101,6 +104,17 @@ fn variable_unit(p: &Value, cmd: &str) -> Result<Option<VariableUnit>> {
     }
 }
 
+fn coordinates(p: &Value, cmd: &str) -> Result<Option<Coordinates>> {
+    match p.get("coordinates") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(Coordinates::parse)
+            .map(Some)
+            .ok_or_else(|| bad(cmd, "`coordinates` must be \"cartesian\", \"cylindrical\" or \"spherical\"")),
+    }
+}
+
 /// The equation a command's parameters give, over `old` (each left out kept).
 fn equation(p: &Value, cmd: &str, old: Option<&EquationCurve>) -> Result<EquationCurve> {
     let x = text(p, cmd, "x")?;
@@ -148,6 +162,12 @@ fn equation(p: &Value, cmd: &str, old: Option<&EquationCurve>) -> Result<Equatio
         radians_trig: old.is_some_and(|o| o.radians_trig),
         // And one brought from a design in another unit keeps reading its numbers in that unit.
         units: old.and_then(|o| o.units.clone()),
+        // The explicit form is y = f(x), so an edit to it leaves the other coordinates behind.
+        coordinates: match (coordinates(p, cmd)?, explicit) {
+            (Some(given), _) => given,
+            (None, Some(true)) => Coordinates::Cartesian,
+            (None, _) => old.map(|o| o.coordinates).unwrap_or_default(),
+        },
     };
     sketch_equation::check(&eq).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(eq)
@@ -257,5 +277,7 @@ fn edit_curve(s: &mut Session, p: &Value) -> Result<Value> {
         let eq = equation(p, cmd, Some(&old))?;
         place(sk, doc, p, cmd, &eq, Some(&old))
     })?;
+    // A dimension on one of the points made again went with it, and its parameter goes too.
+    s.doc_mut().prune_model_params();
     Ok(made.reply(info))
 }

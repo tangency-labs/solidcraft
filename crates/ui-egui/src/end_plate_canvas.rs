@@ -544,13 +544,19 @@ fn commit(k: &mut EndPlate, params: Value, face: bool) {
     c.last = Some((k.params.clone(), k.face));
 }
 
+/// Whether [`step`] has a sketch edit to take back (`back`) or to do again.
+pub(crate) fn offers(k: &EndPlate, back: bool) -> bool {
+    let c = &k.canvas;
+    c.big.drag.is_none() && c.last.as_ref().is_some_and(|(p, f)| *p == k.params && *f == k.face) && !if back { &c.undo } else { &c.redo }.is_empty()
+}
+
 /// Undo (`back`) or Redo of the last sketch edit while the editor is open: false when there is
 /// none to take back or again (or a drag is under way), and the key then works as before.
 pub(crate) fn step(k: &mut EndPlate, back: bool) -> bool {
-    let c = &mut k.canvas;
-    if c.big.drag.is_some() || c.last.as_ref().is_none_or(|(p, f)| *p != k.params || *f != k.face) {
+    if !offers(k, back) {
         return false;
     }
+    let c = &mut k.canvas;
     let Some((params, face)) = (if back { c.undo.pop() } else { c.redo.pop() }) else { return false };
     let now = (std::mem::replace(&mut k.params, params), std::mem::replace(&mut k.face, face));
     if back { &mut c.redo } else { &mut c.undo }.push(now);
@@ -708,6 +714,11 @@ fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::
 
 fn fmt(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0 + 0.0)
+}
+
+/// The text dimension `d`'s value box opens with: its size in the sketch's millimetres, rounded.
+fn box_text(d: Option<&Dim>) -> String {
+    fmt(d.map_or(0.0, |d| d.value.abs()))
 }
 
 /// `pts` with its first point again at the end: the outline drawn round.
@@ -985,7 +996,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         match hit(&k.params, k.face, &view, &before, at, &vals) {
             Some(Hit::Dim(key)) => {
                 let d = before.iter().find(|d| d.key == key);
-                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), fmt(d.map_or(0.0, |d| d.value.abs())), false));
+                k.canvas.big.edit = Some((key, d.and_then(|d| d.hole), box_text(d), false));
             }
             Some(Hit::Hole(i)) => k.canvas.sel = Some(i),
             _ if k.canvas.hole_tool => {
@@ -1062,7 +1073,8 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
             k.canvas.big.edit = Some((key, hole, text, had_focus || field.has_focus()));
         } else {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
-            if !escape {
+            // The box shows the value rounded, so its own text back would change the value.
+            if !escape && text.trim() != box_text(Some(d)) {
                 let mut p = k.params.clone();
                 let applied =
                     app.session.doc.eval(&text, expr::Kind::Length).map_err(|e| e.to_string()).and_then(|v| apply_dim(&mut p, k.face, d, v, &vals));
@@ -1310,7 +1322,8 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
     bounds.max.x = (dialog.left() - gap).max(bounds.left());
     // Room on the window's left for the axis view, which goes there (`Layout::axis_left_of`),
     // unless the window would no longer fit: then the axis view takes its general place.
-    let reserve = crate::viewport::axis_view_size(crate::view_gizmo::style(app)) + 2.0 * t.space_4;
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    let reserve = crate::viewport::navigator(app, ctx, view).extent() + 2.0 * t.space_4;
     if crate::navigation_bar_view::canvas_caps(app).orbit && bounds.width() - reserve >= MIN {
         bounds.min.x += reserve;
     }

@@ -1,1 +1,0 @@
-offset: a cut's tool grown with its edges rounded is rounded by the fillet's code, so a round in an inside corner between two chamfers ends on both of them there too (#41234)

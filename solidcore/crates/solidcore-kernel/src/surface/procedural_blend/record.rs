@@ -898,21 +898,24 @@ pub enum CornerRecord {
 
 /// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
 /// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
-/// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch
-/// derived from the four actual support faces (`base`, `cylinder`, `walls`).
+/// walls square to the base plane. The walls are two planes, or a plane and a
+/// circular cylinder; their existing support records identify the construction.
+/// Two planes retain the exact `3 x 3` rational biquadratic patch. A cylindrical
+/// wall uses its exact offsets to define a rational patch with the same record
+/// fields. Both are derived from the four actual support faces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TightCornerRecord {
     /// The base plane face (floor / top plane `F`).
     pub base: SupportRecord,
     /// The vertical corner cylinder face `Cr` of radius `r`.
     pub cylinder: SupportRecord,
-    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    /// The two flanking wall faces `[W1, W2]` in `u = 0, u = 1` order.
     pub walls: [SupportRecord; 2],
     /// Point `O_r` on the cylinder's axis, lying in the base plane.
     pub axis_origin: [f64; 3],
     /// Unit ball-side normal of the base plane.
     pub base_normal: [f64; 3],
-    /// Unit ball-side normals `[n_1, n_2]` of the two flanking walls.
+    /// Unit ball-side normals `[n_1, n_2]` at the original wall tangencies.
     pub wall_normals: [[f64; 3]; 2],
     /// Radius `r > 0` of the vertical corner cylinder.
     pub corner_radius: f64,
@@ -920,7 +923,7 @@ pub struct TightCornerRecord {
     pub round_radius: f64,
     /// The construction tolerance.
     pub tol: f64,
-    /// The net, the exact `3 x 3` rational biquadratic patch.
+    /// The net, the exact rational patch derived from the support surfaces.
     pub net: NurbsSurfaceRecord,
 }
 
@@ -1542,6 +1545,10 @@ pub struct SectionBlendRecord {
     pub crown: [f64; 2],
     /// The motions, in order.
     pub motions: Vec<MotionRecord>,
+    /// Whether the cross-sections close smoothly on themselves, the net running over that seam
+    /// (`closed_section_blend`). Left out when they do not, as records made before it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The net.
     pub net: NurbsSurfaceRecord,
 }

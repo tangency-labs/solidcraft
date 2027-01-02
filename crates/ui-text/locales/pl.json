@@ -16,7 +16,7 @@
   "nav.creo.help": "Przeciąganie środkowym obraca widok, Shift+środkowy przesuwa, Ctrl+przeciąganie środkowym w pionie powiększa (w dół przybliża); kółko powiększa",
   "nav.drag_keeps_mode.help": "Przeciąganie środkowym lub prawym przyciskiem kontynuuje obracanie, przesuwanie lub powiększanie, tak jak się zaczęło, aż do puszczenia przycisku, niezależnie od naciskanych lub puszczanych w tym czasie klawiszy. Wyłączone: przytrzymane klawisze decydują w każdej chwili przeciągania.",
   "nav.drag_keeps_mode.label": "Przeciąganie zachowuje rozpoczęty tryb nawigacji",
-  "nav.free_orbit.snap_help": "Mysz i mysz 3D obracają widok przez oba bieguny i zachowują przechylenie. Przytrzymaj Shift podczas obracania, aby przyciągnąć kierunek widoku i przechylenie.",
+  "nav.free_orbit.snap_help": "Mysz obraca widok przez oba bieguny i zachowuje przechylenie. Mysz 3D stosuje to ustawienie, chyba że na jej stronie wybierzesz inny styl obracania. Przytrzymaj Shift podczas obracania, aby przyciągnąć kierunek widoku i przechylenie.",
   "nav.free_orbit_key.help": "Przytrzymaj ten klawisz na początku obracania przeciąganiem, a to przeciągnięcie będzie swobodnym obracaniem albo obracaniem jak na obrotnicy, jeśli powyżej wybrano Swobodne. Przeciągnięcie zachowuje ten styl do puszczenia przycisku, gdy włączone jest „Przeciąganie zachowuje rozpoczęty tryb nawigacji”; gdy wyłączone, decyduje klawisz trzymany w danej chwili. Klawisz, którego przypisanie myszy już wymaga do obracania, nic nie robi.",
   "nav.free_orbit_key.label": "Swobodne obracanie z przytrzymanym",
   "nav.free_orbit_upright.help": "Przeciąganie myszą w bok obraca model wokół pionowej osi świata; przeciąganie w górę i w dół przechyla go nad wierzchołkiem bez ograniczeń.",

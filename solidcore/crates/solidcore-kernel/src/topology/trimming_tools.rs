@@ -3913,15 +3913,26 @@ mod tests {
             for l in loops {
                 let eus = loop_edgeuses(&b, l).unwrap();
                 assert!(!eus.is_empty());
-                assert!(eus
-                    .iter()
-                    .all(|&eu| eu1::uv_trim_curve(&b, eu).unwrap().0.is_none()));
                 let surface = b
                     .face(b.loop_(l).unwrap().face)
                     .unwrap()
                     .surface
                     .clone()
                     .unwrap();
+                // The sweep keeps the natural sides of its face as the loop's UV trims
+                // (WR-722), and the loop closes on them as built.
+                assert!(eus
+                    .iter()
+                    .all(|&eu| eu1::uv_trim_curve(&b, eu).unwrap().0.is_some()));
+                assert_eq!(
+                    check_loop(&k, &mut b, &surface, l, 1e-5, None).unwrap(),
+                    0,
+                    "kept trims, profile {start:?} -> {end:?}"
+                );
+                // The rest is about ends found by projection: the loop without its trims.
+                for &eu in &eus {
+                    eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+                }
                 assert_eq!(
                     check_loop(&k, &mut b, &surface, l, 1e-5, None).unwrap(),
                     0,
@@ -4011,6 +4022,12 @@ mod tests {
             Vec3::Z,
         )
         .unwrap();
+        // The sweep keeps the natural sides of its face as UV trims (WR-722). Here one seam
+        // keeps an exact trim beside neighbours whose ends are projected, so the kept
+        // trims go first.
+        for eu in b.edgeuses().iter().map(|(id, _)| id).collect::<Vec<_>>() {
+            eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+        }
         let own_tolerances: Vec<f64> = (0..b.vertices().len())
             .map(|i| b.vertex(VertexId::from_index(i as u32)).unwrap().tolerance)
             .collect();

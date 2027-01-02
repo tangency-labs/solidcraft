@@ -157,6 +157,32 @@ impl Brep {
         self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
     }
 
+    /// A sheet of one flat face continued `distance` past its edges nearest `points` (each within
+    /// `tolerance`) all at once, so edges that run smoothly into each other still do, whatever the
+    /// order of the points. `None` for any other sheet and for fewer than two edges: extended one
+    /// after another by [`Brep::extend_sheet`], whose refusals these are.
+    pub fn extend_flat_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Option<Brep>> {
+        let edges = core::trim::flat_sheet_edges(self.core(), points, tolerance);
+        let made = match &edges {
+            Ok(edges) => core::trim::extend_flat_sheet(self.core(), edges, distance),
+            Err(e) => Err(e.clone()),
+        };
+        let r = match made {
+            Ok(None) => return Ok(None),
+            Ok(Some(b)) => Ok(Brep::made_core(b)),
+            Err(e) => Err(e),
+        };
+        trace::made("extend_flat_sheet", &[self], &r, || {
+            // The edges moved, as the extension itself picked them.
+            let picked = match &edges {
+                Ok(edges) => trace::resolved_edges(points, tolerance, edges),
+                Err(_) => trace::picks(self, trace::PickKind::NearestEdge, points, tolerance),
+            };
+            json!({"edges": picked, "distance": distance})
+        });
+        r.map(Some)
+    }
+
     fn extend_sheet_impl(
         &self,
         point: [f64; 3],
@@ -186,9 +212,35 @@ impl Brep {
             match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+                Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
             }
         });
         r.map(|b| (b, note))
+    }
+
+    /// The one-face sheet `self` pulled back `distance` from each edge nearest one of `points`
+    /// (within `tolerance`), one after another in the order of the points: each edge moved into
+    /// the face across its surface by `distance` (the measure [`Brep::extend_sheet`] grows by,
+    /// turned inward), the face trimmed along it, its neighbouring edges cut where they meet it,
+    /// the face and its edges carrying the tags of those they are. A point near no edge is
+    /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or at which the
+    /// moved edge folds or crosses itself, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
+    /// of several faces, an edge that ends at an inner corner of the face, and one piece of a curve
+    /// kept in several edges (an ellipse's quarter), are [`crate::Error::Unported`].
+    pub fn shrink_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
+        let r = core::trim::shrink_sheet(self.core(), points, tolerance, distance).map(Brep::made_core);
+        trace::made("shrink_sheet", &[self], &r, || {
+            let edges = trace::picks(self, trace::PickKind::NearestEdge, points, tolerance);
+            json!({"edges": edges, "distance": distance})
+        });
+        r
+    }
+
+    /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one
+    /// nearest it within `tolerance`, on a sheet of one face the first of equal ones in the face's
+    /// loop order. `None` where it is near none.
+    pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
+        core::trim::extend_pick(self.core(), point, tolerance)
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
@@ -221,6 +273,12 @@ impl Brep {
     /// (`SmFace::CalculateAnInternalPoint`).
     pub fn face_points(&self) -> Result<Vec<[f64; 3]>> {
         core::trim::face_points(self.core())
+    }
+
+    /// A point inside face `face` in SMLib's face order: the one [`Self::face_points`] gives it,
+    /// with no other face looked at. `None` for a body with no such face.
+    pub fn face_point(&self, face: usize) -> Result<Option<[f64; 3]>> {
+        core::trim::face_point(self.core(), face)
     }
 
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its

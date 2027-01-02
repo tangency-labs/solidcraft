@@ -386,3 +386,205 @@ fn a_driven_point_on_curve_is_not_a_touch_point() {
     let rep = solve(&mut sk);
     assert!(!rep.ok(), "{rep:?}");
 }
+
+#[test]
+fn line_on_two_equal_circles_vertical_horizontal_and_angled_is_fully_constrained() {
+    for (angle, label) in [(0.0_f64, "vertical"), (std::f64::consts::FRAC_PI_2, "horizontal"), (30.0_f64.to_radians(), "30deg")] {
+        let rot = |p: Vec2| -> Vec2 {
+            let (s, c) = angle.det_sin_cos();
+            Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c)
+        };
+        for (start, end, case_name) in [(v(-4.0, -3.0), v(-4.0, -23.0), "away"), (v(-5.0, 0.0), v(-5.0, -20.0), "at_tangent")] {
+            let mut sk = Sketch::new();
+            let c1 = sk.add_circle(rot(v(0.0, 0.0)), 5.0, None, Some("c1")).unwrap();
+            let c2 = sk.add_circle(rot(v(0.0, -20.0)), 5.0, None, Some("c2")).unwrap();
+            sk.curves[c1].fixed = true;
+            sk.curves[c2].fixed = true;
+            if let CurveKind::Circle { c, .. } = sk.curves[c1].kind {
+                sk.points[c].fixed = true;
+            }
+            if let CurveKind::Circle { c, .. } = sk.curves[c2].kind {
+                sk.points[c].fixed = true;
+            }
+            let l1 = sk.add_line(rot(start), rot(end), None, None, Some("l1")).unwrap();
+            let CurveKind::Line { a, b } = sk.curves[l1].kind else { panic!("line") };
+            match label {
+                "vertical" => sk.add_constraint(ConstraintKind::Vertical { l: l1 }, None).unwrap(),
+                "horizontal" => sk.add_constraint(ConstraintKind::Horizontal { l: l1 }, None).unwrap(),
+                _ => sk.add_constraint(ConstraintKind::LineAngle { l: l1, value: -std::f64::consts::FRAC_PI_2 + angle }, None).unwrap(),
+            };
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: c1 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: c2 }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
+            let rep = solve(&mut sk);
+            assert!(rep.ok(), "{label} {case_name}: {rep:?}");
+            assert_eq!(rep.dof, 0, "{label} {case_name}: {rep:?}");
+            assert!(rep.redundant.is_empty(), "{label} {case_name}: {rep:?}");
+            assert!(rep.point_determined[a], "{label} {case_name}: start determined");
+            assert!(rep.point_determined[b], "{label} {case_name}: end determined");
+            assert!(rep.curve_determined[l1], "{label} {case_name}: line determined");
+            for ci in 0..sk.constraints.len() {
+                assert!(determined_by(&sk, ci).is_empty(), "{label} {case_name}: constraint {ci} should not be redundant");
+            }
+            let tol = if case_name == "away" { 2e-4 } else { 1e-7 };
+            assert!(sk.points[a].pos.dist(rot(v(-5.0, 0.0))) < tol, "{label} {case_name}: {:?}", sk.points[a].pos);
+            assert!(sk.points[b].pos.dist(rot(v(-5.0, -20.0))) < tol, "{label} {case_name}: {:?}", sk.points[b].pos);
+        }
+    }
+}
+
+#[test]
+fn line_on_two_equal_circles_with_free_equal_radii_has_one_dof() {
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+    let c2 = sk.add_circle(v(0.0, -20.0), 5.0, None, Some("c2")).unwrap();
+    if let CurveKind::Circle { c, .. } = sk.curves[c1].kind {
+        sk.points[c].fixed = true;
+    }
+    if let CurveKind::Circle { c, .. } = sk.curves[c2].kind {
+        sk.points[c].fixed = true;
+    }
+    sk.add_constraint(ConstraintKind::Equal { a: c1, b: c2 }, None).unwrap();
+    let l1 = sk.add_line(v(-5.0, 0.0), v(-5.0, -20.0), None, None, Some("l1")).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l1].kind else { panic!("line") };
+    sk.add_constraint(ConstraintKind::Vertical { l: l1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: c1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: c2 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 1, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+}
+
+#[test]
+fn point_on_circle_with_tangent_distance_x_is_fully_constrained() {
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+    sk.curves[c1].fixed = true;
+    let origin = if let CurveKind::Circle { c, .. } = sk.curves[c1].kind {
+        sk.points[c].fixed = true;
+        c
+    } else {
+        panic!("circle");
+    };
+    let p = sk.add_point(v(5.0, 0.0), Some("p")).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: c1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::DistanceX { p: origin, q: p, value: 5.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 0, "{rep:?}");
+    // #43692: held by the touch alone, and firmly once its height is given too.
+    assert_eq!(rep.touching, 1, "{rep:?}");
+    assert!(rep.point_determined[p], "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+    for ci in 0..sk.constraints.len() {
+        assert!(determined_by(&sk, ci).is_empty(), "constraint {ci} should not be redundant");
+    }
+    sk.add_constraint(ConstraintKind::DistanceY { p: origin, q: p, value: 0.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.touching == 0, "{rep:?}");
+}
+
+#[test]
+fn point_on_two_tangent_circles_is_fully_constrained_but_identical_circles_stay_redundant() {
+    // Externally tangent circles at (5, 0) and internally tangent circles at (5, 0).
+    for (c2_center, c2_radius, label) in [(v(10.0, 0.0), 5.0, "external"), (v(2.0, 0.0), 3.0, "internal")] {
+        let mut sk = Sketch::new();
+        let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+        let c2 = sk.add_circle(c2_center, c2_radius, None, Some("c2")).unwrap();
+        for c in [c1, c2] {
+            sk.curves[c].fixed = true;
+            if let CurveKind::Circle { c: center, .. } = sk.curves[c].kind {
+                sk.points[center].fixed = true;
+            }
+        }
+        let p = sk.add_point(v(5.0, 0.0), Some("p")).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: c1 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: c2 }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{label}: {rep:?}");
+        assert_eq!(rep.dof, 0, "{label}: {rep:?}");
+        assert!(rep.point_determined[p], "{label}: {rep:?}");
+        assert!(rep.redundant.is_empty(), "{label}: {rep:?}");
+    }
+
+    // Identical circles: still 1 DOF and 1 redundant constraint.
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+    let c2 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c2")).unwrap();
+    for c in [c1, c2] {
+        sk.curves[c].fixed = true;
+        if let CurveKind::Circle { c: center, .. } = sk.curves[c].kind {
+            sk.points[center].fixed = true;
+        }
+    }
+    let p = sk.add_point(v(5.0, 0.0), Some("p")).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: c1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: c2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 1, "{rep:?}");
+    assert_eq!(rep.redundant.len(), 1, "{rep:?}");
+}
+
+#[test]
+fn duplicate_constraint_beside_second_order_lock_stays_redundant() {
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+    let c2 = sk.add_circle(v(0.0, -20.0), 5.0, None, Some("c2")).unwrap();
+    for c in [c1, c2] {
+        sk.curves[c].fixed = true;
+        if let CurveKind::Circle { c: center, .. } = sk.curves[c].kind {
+            sk.points[center].fixed = true;
+        }
+    }
+    let l1 = sk.add_line(v(-5.0, 0.0), v(-5.0, -20.0), None, None, Some("l1")).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l1].kind else { panic!("line") };
+    sk.add_constraint(ConstraintKind::Vertical { l: l1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: c1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: c2 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
+    let dup = sk.add_constraint(ConstraintKind::VerticalPoints { p: a, q: b }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 0, "{rep:?}");
+    assert_eq!(rep.redundant, vec![dup], "{rep:?}");
+}
+
+#[test]
+fn line_on_two_equal_circles_with_extra_free_circles_keeps_free_dofs() {
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 5.0, None, Some("c1")).unwrap();
+    let c2 = sk.add_circle(v(0.0, -20.0), 5.0, None, Some("c2")).unwrap();
+    for c in [c1, c2] {
+        sk.curves[c].fixed = true;
+        if let CurveKind::Circle { c: center, .. } = sk.curves[c].kind {
+            sk.points[center].fixed = true;
+        }
+    }
+    let l1 = sk.add_line(v(-5.0, 0.0), v(-5.0, -20.0), None, None, Some("l1")).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l1].kind else { panic!("line") };
+    sk.add_constraint(ConstraintKind::Vertical { l: l1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: c1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: b, c: c2 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: l1, b: c1 }, None).unwrap();
+
+    // Two free-radius circles constrained through `a` add 2*(3 - 1) = 4 free DOFs directly
+    // inside the same connected residual-block component as `l1` and the tangent constraint.
+    let fc1 = sk.add_circle(v(-15.0, 0.0), 10.0, None, Some("fc1")).unwrap();
+    let fc2 = sk.add_circle(v(-5.0, 12.0), 12.0, None, Some("fc2")).unwrap();
+    let CurveKind::Circle { c: p1, .. } = sk.curves[fc1].kind else { panic!("circle") };
+    let CurveKind::Circle { c: p2, .. } = sk.curves[fc2].kind else { panic!("circle") };
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: fc1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p: a, c: fc2 }, None).unwrap();
+
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert_eq!(rep.dof, 4, "{rep:?}");
+    assert!(rep.redundant.is_empty(), "{rep:?}");
+    assert!(rep.point_determined[a], "l1.start determined");
+    assert!(rep.point_determined[b], "l1.end determined");
+    assert!(!rep.point_determined[p1], "free circle center 1 not determined");
+    assert!(!rep.point_determined[p2], "free circle center 2 not determined");
+}

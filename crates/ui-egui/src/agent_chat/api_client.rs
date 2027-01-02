@@ -61,6 +61,18 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a call stopped by the user says when nothing better is known.
 const CANCELLED: &str = "cancelled by the user";
+
+/// The longest `timeout_ms` a tool takes: `run_script`'s ten minutes.
+const MAX_ASKED_MS: u64 = 600_000;
+
+/// How long to wait for the reply to a request with these `params`: the time the call itself asks
+/// for (`run_script`'s `timeout_ms`), and [`TOOL_TIMEOUT`] on top. A call given up on is
+/// cancelled and its steps undone, so a shorter wait would throw away a script still within its time.
+fn tool_wait(params: &Value) -> Duration {
+    let asked = params["arguments"]["timeout_ms"].as_u64().unwrap_or(0).min(MAX_ASKED_MS);
+    TOOL_TIMEOUT + Duration::from_millis(asked)
+}
+
 /// How often a waiting request or tool call looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 /// The Anthropic Messages API requires `max_tokens`; it caps one answer, which is plenty for a
@@ -1237,7 +1249,8 @@ impl Worker {
 
     /// One MCP request to the server; its `result`.
     fn mcp_call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.mcp_call_within(method, params, TOOL_TIMEOUT, STOP_TIMEOUT)
+        let limit = tool_wait(&params);
+        self.mcp_call_within(method, params, limit, STOP_TIMEOUT)
     }
 
     /// [`Worker::mcp_call`] answered within `limit`. A tool call given up on, by Stop or by the
@@ -3441,6 +3454,16 @@ mod tests {
         assert_eq!(t[1]["function"]["parameters"]["type"], "object");
     }
 
+    /// A script that asks for ten minutes gets its answer read: the wait outlasts the script.
+    #[test]
+    fn a_tool_call_that_sets_its_own_time_limit_is_waited_for_longer() {
+        let call = |arguments: Value| tool_wait(&json!({"name": "run_script", "arguments": arguments}));
+        assert_eq!(call(json!({"source": "1"})), TOOL_TIMEOUT);
+        assert_eq!(call(json!({"timeout_ms": 600_000})), TOOL_TIMEOUT + Duration::from_secs(600));
+        assert_eq!(call(json!({"timeout_ms": u64::MAX})), TOOL_TIMEOUT + Duration::from_secs(600));
+        assert_eq!(tool_wait(&json!({})), TOOL_TIMEOUT);
+    }
+
     #[test]
     fn pictures_go_as_data_urls_and_text_alone_as_a_string() {
         assert_eq!(user_message(Protocol::OpenAi, &[PromptPart::Text("hi".into())])["content"], "hi");
@@ -3573,6 +3596,48 @@ mod tests {
         let e = http_error(413, &json!({"error": {"message": "Request body is too large."}}));
         assert!(e.starts_with("HTTP 413: "), "{e}");
         assert!(e.ends_with("(Request body is too large.)"), "{e}");
+    }
+
+    /// The model's MCP server is really started with the folders of the chat: without any it would
+    /// have no limit.
+    #[cfg(unix)]
+    #[test]
+    fn the_tools_server_is_started_with_its_folders() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-api-server-folders-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("arguments");
+        let script = r#"printf '%s\n' "$@" > "$0.part" && mv "$0.part" "$0""#;
+        let bridge = crate::agent_chat::acp::McpBridge {
+            cli: "/bin/sh".into(),
+            cli_args: vec!["-c".into(), script.into(), log.to_string_lossy().into_owned()],
+            port: 41234,
+            allow_paths: vec!["/work/chat".into(), " ".into(), "/work/shared".into()],
+        };
+        let cfg = ApiConfig {
+            name: "Test".into(),
+            protocol: Protocol::OpenAi,
+            base_url: "http://localhost:1/v1".into(),
+            model: "m".into(),
+            allow_insecure_http: false,
+            key: None,
+            http: Arc::new(|_: &HttpRequest| Ok((200, b"{\"data\":[]}".to_vec()))),
+            http_stream: None,
+            request_timeout_s: 300,
+            reasoning_effort: String::new(),
+            openai_responses: false,
+        };
+        let ctx = StartContext { cwd: dir.clone(), bridge: Some(bridge), tools: None, wake: Box::new(|| {}) };
+        let mut b = ApiBackend::start(cfg, ctx).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !log.exists() {
+            assert!(std::time::Instant::now() < deadline, "the server was not started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let given = std::fs::read_to_string(&log).unwrap();
+        let expected = ["mcp", "--connect", "127.0.0.1:41234", "--allow-path", "/work/chat", "--allow-path", "/work/shared"];
+        assert_eq!(given.lines().collect::<Vec<_>>(), expected);
+        b.shutdown(true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A scripted endpoint: one answer with a tool call, then a plain answer. The loop runs the
