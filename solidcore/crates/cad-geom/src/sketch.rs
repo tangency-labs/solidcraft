@@ -686,6 +686,13 @@ pub fn along(v: Vec2, d: Vec2) -> f64 {
     crate::vec_geom::Vec2Geom::dot(v, d)
 }
 
+/// How far a line runs on past `cut`, where a chamfer of its sharp `corner` meets it, to its other
+/// end `far`. Negative where `far` lies back towards the corner, so that the line runs backwards;
+/// `None` where the cut is at the corner.
+pub fn room_past_cut(corner: Vec2, cut: Vec2, far: Vec2) -> Option<f64> {
+    Some(along(far - cut, line_direction(corner, cut)?))
+}
+
 /// The sine of the angle at which a line along the unit direction `d` through `p` meets the segment
 /// `length` long from `origin` along the unit direction `dir`, whichever way either runs. `None`
 /// where `p` is farther than `tol` from the segment, or where the sine is `tol` or less.
@@ -1670,6 +1677,22 @@ mod tests {
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
+    /// A 10 mm side from (20, 0) up to (20, 10), cut 3, 10 and 12 mm from its corner.
+    #[test]
+    fn the_room_past_a_cut_is_signed() {
+        let room = |cut: f64| {
+            room_past_cut(
+                Vec2::new(20.0, 0.0),
+                Vec2::new(20.0, cut),
+                Vec2::new(20.0, 10.0),
+            )
+        };
+        assert_eq!(
+            [room(3.0), room(10.0), room(12.0), room(0.0)],
+            [Some(7.0), Some(0.0), Some(-2.0), None]
+        );
+    }
+
     #[test]
     fn corner_round_places_touch_both_lines() {
         use crate::vec_geom::Vec2Geom;
