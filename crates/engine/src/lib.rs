@@ -2187,6 +2187,9 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// The rebuilds a copy took, in order, for the session it is a copy of to take as well
+    /// ([`Session::take_rebuilds_of`]).
+    pub(crate) rebuilds_taken: Vec<Arc<cmd::open_saved_model::Recheck>>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -3804,6 +3807,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            rebuilds_taken: Vec::new(),
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -9151,6 +9155,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            rebuilds_taken: Vec::new(),
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -9480,6 +9485,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            rebuilds_taken: Vec::new(),
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
