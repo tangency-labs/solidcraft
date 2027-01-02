@@ -1587,13 +1587,15 @@ pub(crate) fn display_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality)
 /// to the same point are one, as a reader sees them. `None` when every side is used twice.
 #[cfg(test)]
 pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
-    mesh_topology_note(positions, triangles, as_f32, true)
+    mesh_topology_note(positions, triangles, as_f32, true).0
 }
 
 /// Count edges used once (`once`), edges used more than twice (`over`), edges shared by two
 /// triangles whose boundary runs go the same way (`flipped`), and the lowest invalid edge at file
 /// precision (`as_f32` merges vertices that round to the same `f32` coordinates).
 fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (usize, usize, usize, Option<(u32, u32)>) {
+    #[cfg(test)]
+    topology_scope::bump_count_calls();
     use std::collections::HashMap;
     // The vertex each index is in the file: itself, or the first with the same f32 point.
     let canon: Vec<u32> = if as_f32 {
@@ -1628,13 +1630,16 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
     let (mut over, mut once, mut flipped, mut first) = (0usize, 0usize, 0usize, None::<(u32, u32)>);
     for (&side, &(fwd, bwd)) in &uses {
         let n = fwd + bwd;
-        if (fwd == 1 && bwd == 1) || (n == 1 && !require_closed) {
+        if fwd == 1 && bwd == 1 {
             continue;
         }
         if n > 2 {
             over += 1;
         } else if n == 1 {
             once += 1;
+            if !require_closed {
+                continue;
+            }
         } else {
             flipped += 1;
         }
@@ -1646,15 +1651,20 @@ fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool
     (once, over, flipped, first)
 }
 
-/// Check incidence at the file's precision. A sheet can have edges used once along its boundary.
-fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> Option<String> {
+/// Check incidence at the file's precision, returning both the human-readable defect note (if any)
+/// and the raw edge counts so callers can reuse them without a second triangle pass. A sheet can
+/// have edges used once along its boundary.
+fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (Option<String>, MeshTopologyCounts) {
     let (once, over, flipped, first) = mesh_topology_counts(positions, triangles, as_f32, require_closed);
-    let p = positions.get(first?.0 as usize)?;
+    let counts = MeshTopologyCounts { has_tris: true, open_edges: once, non_manifold_edges: over, inverted_edges: flipped };
+    let Some(p) = first.and_then(|f| positions.get(f.0 as usize)) else {
+        return (None, counts);
+    };
     // (to the micrometre, a hair below zero reading 0)
     let um = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
     let sides = |n: usize| if n == 1 { "1 side".to_string() } else { format!("{n} sides") };
     let mut what = Vec::new();
-    if once > 0 {
+    if require_closed && once > 0 {
         what.push(format!("{} used by one triangle only (a hole)", sides(once)));
     }
     if over > 0 {
@@ -1664,13 +1674,234 @@ fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, 
         what.push(format!("{} shared by two triangles facing opposite ways (inverted winding)", sides(flipped)));
     }
     let problem = if require_closed { "is not a clean closed surface" } else { "has non-manifold edges" };
-    Some(format!(
+    let note = Some(format!(
         "the mesh written {problem}: {}; a vertex of the first is at ({}, {}, {}). Slicers will report or repair it",
         what.join("; "),
         um(p.x),
         um(p.y),
         um(p.z)
-    ))
+    ));
+    (note, counts)
+}
+
+/// Per-body mesh closure counts at an export format's coordinate precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyMeshTopology {
+    /// Name of the exported body.
+    pub body: String,
+    /// True when the welded mesh has at least one surviving triangle and zero open, non-manifold,
+    /// or inverted-winding edges.
+    pub watertight: bool,
+    /// Edges used by a single triangle (holes or unsealed sheet boundaries).
+    pub open_edges: usize,
+    /// Edges shared by more than two triangles (non-manifold).
+    pub non_manifold_edges: usize,
+    /// Edges shared by two triangles facing opposite ways (inverted winding).
+    pub inverted_edges: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MeshTopologyCounts {
+    has_tris: bool,
+    open_edges: usize,
+    non_manifold_edges: usize,
+    inverted_edges: usize,
+}
+
+/// Scoped per-body mesh topology collector populated directly by the mesh writers (`STL`, `OBJ`,
+/// `3MF`, grouped exports) so `require_watertight` never tessellates or welds a body twice.
+mod topology_scope {
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, Mutex};
+
+    use super::{BodyMeshTopology, IoError, MeshTopologyCounts, Result, format_non_watertight_error};
+
+    #[derive(Clone)]
+    pub(crate) struct Scope {
+        pub(crate) strict: bool,
+        reports: Arc<Mutex<Vec<BodyMeshTopology>>>,
+        #[cfg(test)]
+        count_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    thread_local! {
+        static CURRENT: RefCell<Option<Scope>> = const { RefCell::new(None) };
+        static LAST_COUNTS: Cell<Option<MeshTopologyCounts>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Guard(Option<Scope>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LAST_COUNTS.with(|c| c.set(None));
+            CURRENT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    pub(crate) fn new(strict: bool) -> Scope {
+        Scope {
+            strict,
+            reports: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(test)]
+            count_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_count_calls() {
+        CURRENT.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref() {
+                scope.count_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_calls() -> usize {
+        CURRENT.with(|slot| slot.borrow().as_ref().map_or(0, |s| s.count_calls.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    pub(crate) fn current() -> Option<Scope> {
+        CURRENT.with(|slot| slot.borrow().clone())
+    }
+
+    pub(crate) fn enter(scope: Option<Scope>) -> Guard {
+        LAST_COUNTS.with(|c| c.set(None));
+        Guard(CURRENT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope)))
+    }
+
+    pub(crate) fn active() -> bool {
+        CURRENT.with(|slot| slot.borrow().is_some())
+    }
+
+    pub(crate) fn is_strict() -> bool {
+        CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(|s| s.strict))
+    }
+
+    pub(crate) fn set_last_counts(counts: Option<MeshTopologyCounts>) {
+        LAST_COUNTS.with(|c| c.set(counts));
+    }
+
+    pub(crate) fn take_last_counts() -> Option<MeshTopologyCounts> {
+        LAST_COUNTS.with(|c| c.replace(None))
+    }
+
+    pub(crate) fn push(report: BodyMeshTopology) {
+        CURRENT.with(|slot| {
+            if let Some(scope) = slot.borrow().as_ref()
+                && let Ok(mut guard) = scope.reports.lock()
+            {
+                guard.push(report);
+            }
+        });
+    }
+
+    pub(crate) fn enforce_strict() -> Result<()> {
+        let err = CURRENT.with(|slot| {
+            let borrowed = slot.borrow();
+            let scope = borrowed.as_ref()?;
+            if !scope.strict {
+                return None;
+            }
+            let guard = scope.reports.lock().ok()?;
+            format_non_watertight_error(&guard)
+        });
+        if let Some(msg) = err {
+            return Err(IoError::Invalid(msg));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take(scope: &Scope) -> Vec<BodyMeshTopology> {
+        scope.reports.lock().map(|mut guard| std::mem::take(&mut *guard)).unwrap_or_default()
+    }
+}
+
+/// Run a mesh export closure `f`, collecting per-body [`BodyMeshTopology`] directly from the
+/// writer's welded meshes without re-tessellating or re-welding. When `strict` is `true`, each
+/// writer also refuses non-watertight meshes before returning its encoded bytes.
+pub fn collect_mesh_topology<T, E>(
+    strict: bool,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<(T, Vec<BodyMeshTopology>), E> {
+    let scope = topology_scope::new(strict);
+    let _guard = topology_scope::enter(Some(scope.clone()));
+    let value = f()?;
+    Ok((value, topology_scope::take(&scope)))
+}
+
+/// Build a [`BodyMeshTopology`] report for a welded mesh when a [`collect_mesh_topology`] scope is
+/// active. When `reuse_weld_counts` is `true` and the weld pass already ran `mesh_topology_counts`
+/// at the exact written precision, its counts are reused directly without a second triangle pass.
+pub(crate) fn body_topology_report(
+    name: &str,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    as_f32: bool,
+    reuse_weld_counts: bool,
+) -> Option<BodyMeshTopology> {
+    let cached = topology_scope::take_last_counts();
+    if !topology_scope::active() {
+        return None;
+    }
+    let counts = if reuse_weld_counts && let Some(c) = cached {
+        c
+    } else {
+        let has_tris = has_surviving_facets(positions, triangles, as_f32);
+        let (open_edges, non_manifold_edges, inverted_edges, _) = mesh_topology_counts(positions, triangles, as_f32, true);
+        MeshTopologyCounts { has_tris, open_edges, non_manifold_edges, inverted_edges }
+    };
+    let watertight = counts.has_tris && counts.open_edges == 0 && counts.non_manifold_edges == 0 && counts.inverted_edges == 0;
+    Some(BodyMeshTopology {
+        body: name.to_string(),
+        watertight,
+        open_edges: counts.open_edges,
+        non_manifold_edges: counts.non_manifold_edges,
+        inverted_edges: counts.inverted_edges,
+    })
+}
+
+/// Record a body's [`BodyMeshTopology`] into the active [`collect_mesh_topology`] scope (if any).
+pub(crate) fn record_mesh_topology(report: Option<BodyMeshTopology>) {
+    if let Some(report) = report {
+        topology_scope::push(report);
+    }
+}
+
+/// Enforce the active [`collect_mesh_topology`] scope's `strict` guard before returning encoded
+/// mesh bytes to the caller.
+pub(crate) fn finish_mesh_topology() -> Result<()> {
+    topology_scope::enforce_strict()
+}
+
+/// Format a refusal message when one or more exported bodies in `reports` are not watertight.
+#[must_use]
+pub fn format_non_watertight_error(reports: &[BodyMeshTopology]) -> Option<String> {
+    let mut bad = Vec::new();
+    for r in reports {
+        if r.watertight {
+            continue;
+        }
+        let mut parts = Vec::new();
+        if r.open_edges > 0 {
+            parts.push(if r.open_edges == 1 { "1 open edge".to_string() } else { format!("{} open edges", r.open_edges) });
+        }
+        if r.non_manifold_edges > 0 {
+            parts.push(if r.non_manifold_edges == 1 {
+                "1 non-manifold edge".to_string()
+            } else {
+                format!("{} non-manifold edges", r.non_manifold_edges)
+            });
+        }
+        if r.inverted_edges > 0 {
+            parts.push(if r.inverted_edges == 1 { "1 inverted edge".to_string() } else { format!("{} inverted edges", r.inverted_edges) });
+        }
+        if parts.is_empty() {
+            parts.push("no surviving triangles".to_string());
+        }
+        bad.push(format!("{} ({})", r.body, parts.join(", ")));
+    }
+    if bad.is_empty() { None } else { Some(format!("mesh is not watertight: {}", bad.join("; "))) }
 }
 
 /// Result of [`weld_closed_lines`]: welded vertices, triangles, preserved triangle tags, tracked
@@ -1718,7 +1949,7 @@ pub(crate) fn prepare_metres_stl(b: &solidcraft_kernel::Body, positions: &[Vec3]
     let in_metres: Vec<Vec3> = positions.iter().map(|p| *p * 1e-3).collect();
     let (pos, tris, _, _, _, _) = weld_closed_lines(&in_metres, triangles, &[], &[], 0.0, topology_check(b), true);
     let has_facets = has_surviving_facets(&pos, &tris, true);
-    let closed_in_f32 = has_facets && mesh_topology_note(&pos, &tris, true, true).is_none();
+    let closed_in_f32 = has_facets && mesh_topology_note(&pos, &tris, true, true).0.is_none();
     (Mesh { positions: pos, triangles: tris, ..Mesh::default() }, has_facets, closed_in_f32)
 }
 
@@ -1736,22 +1967,26 @@ fn retry_smaller_welds(
     as_f32: bool,
 ) -> WeldedMesh {
     if triangles.is_empty() {
+        topology_scope::set_last_counts(Some(MeshTopologyCounts { has_tris: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 }));
         return (original.0, original.1, original.2, original.3, eps, None);
     }
-    let defect = |pos: &[Vec3], tris: &[[u32; 3]], f32_prec: bool| -> Option<String> {
+    let defect = |pos: &[Vec3], tris: &[[u32; 3]], f32_prec: bool| -> (Option<String>, MeshTopologyCounts) {
         if !has_surviving_facets(pos, tris, f32_prec) {
-            return Some(if f32_prec {
+            let msg = if f32_prec {
                 "the mesh written lost every triangle at 32-bit float precision".to_string()
             } else {
                 "welding collapsed every triangle".to_string()
-            });
+            };
+            return (Some(msg), MeshTopologyCounts { has_tris: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 });
         }
         mesh_topology_note(pos, tris, f32_prec, require_closed)
     };
-    let Some(note) = defect(&original.0, &original.1, as_f32) else {
+    let (orig_note, orig_counts) = defect(&original.0, &original.1, as_f32);
+    let Some(note) = orig_note else {
+        topology_scope::set_last_counts(Some(orig_counts));
         return (original.0, original.1, original.2, original.3, eps, None);
     };
-    let mut f64_clean = (as_f32 && defect(&original.0, &original.1, false).is_none())
+    let mut f64_clean = (as_f32 && defect(&original.0, &original.1, false).0.is_none())
         .then(|| (original.0.clone(), original.1.clone(), original.2.clone(), original.3.clone(), eps));
     for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
         let distance = eps * factor;
@@ -1759,10 +1994,12 @@ fn retry_smaller_welds(
         if candidate.1.is_empty() {
             continue;
         }
-        if defect(&candidate.0, &candidate.1, as_f32).is_none() {
+        let (cand_note, cand_counts) = defect(&candidate.0, &candidate.1, as_f32);
+        if cand_note.is_none() {
+            topology_scope::set_last_counts(Some(cand_counts));
             return (candidate.0, candidate.1, candidate.2, candidate.3, distance, None);
         }
-        if f64_clean.is_none() && as_f32 && defect(&candidate.0, &candidate.1, false).is_none() {
+        if f64_clean.is_none() && as_f32 && defect(&candidate.0, &candidate.1, false).0.is_none() {
             f64_clean = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
         }
     }
@@ -1776,10 +2013,13 @@ fn retry_smaller_welds(
         let qpos: Vec<Vec3> = clean_pos.iter().copied().map(snap_f32).collect();
         let qlines: Vec<Vec<Vec3>> = clean_paths.iter().map(|path| path.iter().filter_map(|&v| qpos.get(v as usize).copied()).collect()).collect();
         let snapped = threemf::weld_tagged_lines(&qpos, &clean_tris, &clean_tags, 0.0, &qlines);
-        if defect(&snapped.0, &snapped.1, true).is_none() {
+        let (snap_note, snap_counts) = defect(&snapped.0, &snapped.1, true);
+        if snap_note.is_none() {
+            topology_scope::set_last_counts(Some(snap_counts));
             return (snapped.0, snapped.1, snapped.2, snapped.3, distance, None);
         }
     }
+    topology_scope::set_last_counts(Some(orig_counts));
     (original.0, original.1, original.2, original.3, eps, Some(note))
 }
 
@@ -1794,6 +2034,7 @@ fn weld_closed_lines(
     require_closed: Option<bool>,
     as_f32: bool,
 ) -> WeldedMesh {
+    topology_scope::set_last_counts(None);
     let original = threemf::weld_tagged_lines(positions, triangles, tags, eps, lines);
     match require_closed {
         Some(closed) => retry_smaller_welds(positions, triangles, tags, lines, eps, original, closed, as_f32),
@@ -2269,6 +2510,7 @@ fn prepare_grouped_mesh(
         let tracked_lines: &[Vec<Vec3>] = if feature_edges && !m.display_only_edges { &m.edges } else { &[] };
         let (positions, triangles, origin, paths, _, note) =
             weld_closed_lines(&m.positions, raw_tris, &source, tracked_lines, weld_eps(&b.body), topology_check(&b.body), false);
+        let report = body_topology_report(&b.name, &positions, &triangles, false, true);
         n.extend(welded_note(&b.name, note, &positions, &triangles, false));
         let edge_meta = if feature_edges {
             BodyEdgeMeta {
@@ -2289,8 +2531,12 @@ fn prepare_grouped_mesh(
                 paths: Vec::new(),
             }
         };
-        Ok(((positions, triangles, origin, raw_tri_faces, edge_meta), n))
+        Ok(((positions, triangles, origin, raw_tri_faces, edge_meta, report), n))
     })?;
+    for (_, (_, _, _, _, _, report)) in &items {
+        record_mesh_topology(report.clone());
+    }
+    finish_mesh_topology()?;
 
     let mut body_positions = Vec::with_capacity(items.len());
     let mut body_feature_edges = Vec::with_capacity(items.len());
@@ -2306,7 +2552,7 @@ fn prepare_grouped_mesh(
             })
             .collect();
 
-        for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta))) in items.iter().enumerate() {
+        for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta, _))) in items.iter().enumerate() {
             body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
             let Some(&orig_sel_idx) = sel_index.get(b.name.as_str()) else {
                 body_feature_edges.push(Vec::new());
@@ -2380,7 +2626,7 @@ fn prepare_grouped_mesh(
     let several = items.len() > 1;
     let mut used = std::collections::HashSet::new();
     let mut groups = Vec::new();
-    for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta))) in items.iter().enumerate() {
+    for (out_body_idx, (b, (positions, triangles, origin, raw_tri_faces, edge_meta, _))) in items.iter().enumerate() {
         body_positions.push(cad_geom::export_mesh::scaled_positions(positions, mm_per_unit));
         let segments = if feature_edges {
             collect_feature_edge_segments(
@@ -2651,7 +2897,7 @@ pub(crate) fn obj_files_checked_in_with_edges(
         } else if colored {
             obj += &format!("usemtl {OBJ_NO_COLOR}\n");
         }
-        let (text, vb, nb, edge_count, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase, mm_per_unit, feature_edges);
+        let (text, vb, nb, edge_count, note) = mesh_text(b.name, b.mesh, checks.get(i).copied(), vbase, nbase, mm_per_unit, feature_edges);
         if let Some(note) = note {
             warnings.push(format!("{}: {note}", b.name));
         }
@@ -2707,6 +2953,7 @@ fn weld_obj_mesh(
 /// the bases the next body carries on from, the count of feature-edge `l` segments written, and
 /// any topology defect warning.
 fn mesh_text(
+    body_name: &str,
     mesh: &Mesh,
     check: Option<Option<bool>>,
     vbase: usize,
@@ -2732,6 +2979,7 @@ fn mesh_text(
             (positions, triangles, from, paths, used_eps, None)
         }
     };
+    record_mesh_topology(body_topology_report(body_name, &positions, &triangles, false, check.is_some()));
     let mut s = String::new();
     for p in &positions {
         let sp = cad_geom::export_mesh::scale_point(*p, mm_per_unit);
@@ -3262,6 +3510,7 @@ fn obj_export(
     let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: b.body.color() }).collect();
     let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| topology_check(&b.body)).collect();
     let (mut files, edge_count) = obj_files_checked_in_with_edges(&bodies, &checks, mtl_name, mm_per_unit, feature_edges);
+    finish_mesh_topology()?;
     warnings.append(&mut files.warnings);
     warnings.extend(obj_look_note(items.iter().map(|(b, _)| *b)));
     files.warnings = warnings;
@@ -3663,15 +3912,18 @@ fn mesh_bodies<R: Send>(
     failures: MeshFailures,
     f: impl Fn(&solidcraft_doc::ModelBody, &Placed) -> Result<(R, Vec<String>)> + Sync,
 ) -> Result<MeshedBodies<R>> {
+    let failures = if topology_scope::is_strict() { MeshFailures::RequireAllSelected } else { failures };
     let watch = solidcraft_kernel::watch::current();
     let cancelled = || watch.as_ref().is_some_and(|watch| watch.cancelled());
     let completed = std::sync::Mutex::new(0);
     if let Some(watch) = &watch {
         watch.progress("mesh_export", 0, pairs.len());
     }
+    let topo_scope = topology_scope::current();
     #[cfg(test)]
     let counter_scope = export_mesh_counter::current();
     let thread_results = solidcraft_kernel::map_on_threads(pairs, EXPORT_THREADS, |(b, body)| {
+        let _topo_guard = topology_scope::enter(topo_scope.clone());
         #[cfg(test)]
         let _counter_guard = export_mesh_counter::enter(counter_scope.clone());
         if cancelled() {
@@ -3793,19 +4045,22 @@ fn threemf_objects(
     use std::collections::{BTreeMap, HashMap};
     let meshed = shared_placements(sel);
     let mut copies = if share { mesh_copies(sel, &meshed) } else { BTreeMap::new() };
-    // The bodies with a mesh of their own: each object with its notes, and whether it is clean.
-    let mesh = |which: &[usize]| -> Result<MeshedBodies<(MeshObject, bool, Vec<String>)>> {
+    // The bodies with a mesh of their own: each object with its notes, topology report, and whether it is clean.
+    let mesh = |which: &[usize]| -> Result<MeshedBodies<(MeshObject, bool, Vec<String>, Option<BodyMeshTopology>)>> {
         let pairs: Vec<_> = which.iter().filter_map(|i| Some((*sel.get(*i)?, meshed.get(*i)?))).collect();
         let (done, notes, err) = mesh_bodies(&pairs, failures, |b, body| {
-            let (object, clean, notes) = mesh_object(b, body, tagged, quality)?;
-            Ok(((object, clean, notes.clone()), notes))
+            let (object, clean, notes, report) = mesh_object(b, body, tagged, quality)?;
+            Ok(((object, clean, notes.clone(), report), notes))
         })?;
         Ok((done.into_iter().filter_map(|(k, r)| Some((*which.get(k)?, r))).collect(), notes, err))
     };
     let own: Vec<usize> = (0..sel.len()).filter(|i| !copies.contains_key(i)).collect();
     let (mut made, mut notes, mut err) = mesh(&own)?;
-    let clean: HashMap<usize, (String, Vec<String>)> =
-        made.iter().filter(|(_, (_, clean, _))| *clean).map(|(i, (o, _, notes))| (*i, (format!("{}: ", o.name), notes.clone()))).collect();
+    let clean: HashMap<usize, (String, Vec<String>, Option<BodyMeshTopology>)> = made
+        .iter()
+        .filter(|(_, (_, clean, _, _))| *clean)
+        .map(|(i, (o, _, notes, report))| (*i, (format!("{}: ", o.name), notes.clone(), report.clone())))
+        .collect();
     let alone: Vec<usize> = copies.iter().filter(|(_, c)| !clean.contains_key(&c.of)).map(|(i, _)| *i).collect();
     if !alone.is_empty() {
         copies.retain(|_, c| clean.contains_key(&c.of));
@@ -3815,20 +4070,25 @@ fn threemf_objects(
         err = err.or(more_err);
     }
     for (i, copy) in &copies {
-        let (Some(b), Some((name, of_notes))) = (sel.get(*i), clean.get(&copy.of)) else { continue };
+        let (Some(b), Some((name, of_notes, of_report))) = (sel.get(*i), clean.get(&copy.of)) else { continue };
         // What meshing the part reported is true of each placement of it.
         notes.extend(of_notes.iter().filter_map(|n| Some(format!("{}: {}", b.name, n.strip_prefix(name.as_str())?))));
-        made.push((*i, (MeshObject { name: b.name.clone(), ..MeshObject::default() }, true, Vec::new())));
+        let copy_report = of_report.as_ref().map(|r| BodyMeshTopology { body: b.name.clone(), ..r.clone() });
+        made.push((*i, (MeshObject { name: b.name.clone(), ..MeshObject::default() }, true, Vec::new(), copy_report)));
     }
     if made.is_empty() {
         return Err(err.unwrap_or(IoError::Empty));
     }
     made.sort_by_key(|(i, _)| *i);
+    for (_, (_, _, _, report)) in &made {
+        record_mesh_topology(report.clone());
+    }
+    finish_mesh_topology()?;
     // A body that failed is left out, so the objects are numbered again.
     let at: HashMap<usize, usize> = made.iter().enumerate().map(|(k, (i, _))| (*i, k)).collect();
     let copies =
         copies.into_iter().filter_map(|(i, c)| Some((*at.get(&i)?, threemf::MeshCopy { of: *at.get(&c.of)?, transform: c.transform }))).collect();
-    Ok((made.into_iter().map(|(_, (object, _, _))| object).collect(), copies, notes))
+    Ok((made.into_iter().map(|(_, (object, _, _, _))| object).collect(), copies, notes))
 }
 
 #[allow(dead_code)]
@@ -4061,8 +4321,13 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
 /// each triangle keeps the B-rep face it came from. Also whether welding left no defect to report,
-/// and the notes.
-fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshOptions) -> Result<(MeshObject, bool, Vec<String>)> {
+/// the notes, and the optional topology report.
+fn mesh_object(
+    b: &solidcraft_doc::ModelBody,
+    body: &Placed,
+    tagged: bool,
+    quality: MeshOptions,
+) -> Result<(MeshObject, bool, Vec<String>, Option<BodyMeshTopology>)> {
     let (m, mut notes) = body_mesh(b, body, quality)?;
     // Faces with colours of their own tag their triangles.
     let paint = b.body.paint();
@@ -4075,6 +4340,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     let meshing = notes.len();
     let (positions, triangles, origin) = weld_for_3mf(b, &m, tagged, &mut notes)?;
     let clean = notes.len() == meshing;
+    let report = body_topology_report(&b.name, &positions, &triangles, !tagged, true);
     let face_of = |t: &u32| m.tri_face.get(*t as usize).copied().unwrap_or(0);
     let tri_looks =
         if looks.is_empty() { Vec::new() } else { origin.iter().map(|t| by_face.get(&(face_of(t) as usize)).copied().unwrap_or(0)).collect() };
@@ -4101,7 +4367,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
         fan_diagonals: Vec::new(),
     };
-    Ok((object, clean, notes))
+    Ok((object, clean, notes, report))
 }
 
 /// Which product heads the STEP assembly.
@@ -8777,6 +9043,89 @@ ENDSEC;END-ISO",
             f32::from_le_bytes(written[92..96].try_into().unwrap()),
         ];
         assert_eq!(written_normal, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn collect_mesh_topology_reuses_writer_pass_and_refuses_open_sheet() {
+        let mut doc = Document::new("watertight_check");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+
+        // Single-pass check: collecting topology during STL export tessellates the body only once
+        // and reuses the weld pass's topology counts without a second triangle pass.
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _counter = export_mesh_counter::enter(Some(hits.clone()));
+        let ((bytes, count_calls), closed) = collect_mesh_topology(true, || {
+            let bytes = export(&state, &[], Format::STL_BINARY, "box")?;
+            Ok::<_, IoError>((bytes, topology_scope::count_calls()))
+        })
+        .unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1, "must not tessellate a second time");
+        assert_eq!(count_calls, 1, "must not run a second topology-count pass");
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].watertight);
+        assert_eq!((closed[0].open_edges, closed[0].non_manifold_edges, closed[0].inverted_edges), (0, 0, 0));
+        assert!(format_non_watertight_error(&closed).is_none());
+
+        // Defective solid also reuses the counts computed by `retry_smaller_welds` without recounting.
+        let open_pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let open_tris = vec![[0, 1, 2]];
+        let ((), defective_reports) = collect_mesh_topology(false, || -> Result<()> {
+            let (p, t, _, _, _, note) = weld_closed_lines(&open_pos, &open_tris, &[], &[], 1e-4, Some(true), false);
+            assert!(note.is_some());
+            let before = topology_scope::count_calls();
+            let report = body_topology_report("DefectiveSolid", &p, &t, false, true);
+            assert_eq!(topology_scope::count_calls(), before, "body_topology_report must reuse weld counts for defective solids");
+            record_mesh_topology(report);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(defective_reports.len(), 1);
+        assert!(!defective_reports[0].watertight);
+        assert_eq!(defective_reports[0].open_edges, 3);
+
+        // Single open triangle mesh body has 3 open edges: report-only returns counts, strict refuses.
+        let open_mesh = solidcraft_kernel::Body::from_packed_mesh_with_fan_diagonals(
+            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+            &[[0, 1, 2]],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut open_state = ModelState::default();
+        open_state.bodies.push(solidcraft_doc::ModelBody::new("OpenTri".into(), open_mesh, 1));
+        let (_, open) = collect_mesh_topology(false, || export(&open_state, &[], Format::STL_BINARY, "open")).unwrap();
+        assert_eq!(open.len(), 1);
+        assert!(!open[0].watertight);
+        assert_eq!(open[0].open_edges, 3);
+        let err = collect_mesh_topology(true, || export(&open_state, &[], Format::STL_BINARY, "open")).unwrap_err().to_string();
+        assert!(err.contains("OpenTri") && err.contains("3 open edges"), "{err}");
+
+        // Inverted-winding shared edge and zero-triangle formatting are also reported accurately.
+        let mixed = vec![
+            BodyMeshTopology { body: "Flipped".into(), watertight: false, open_edges: 1, non_manifold_edges: 2, inverted_edges: 1 },
+            BodyMeshTopology { body: "Collapsed".into(), watertight: false, open_edges: 0, non_manifold_edges: 0, inverted_edges: 0 },
+        ];
+        let mixed_err = format_non_watertight_error(&mixed).unwrap();
+        assert_eq!(
+            mixed_err,
+            "mesh is not watertight: Flipped (1 open edge, 2 non-manifold edges, 1 inverted edge); Collapsed (no surviving triangles)"
+        );
     }
 }
 

@@ -87,3 +87,15 @@ vertex table:
   (`features ( { file "part.obj"; level 2; } );`, reading `v` and `l` and ignoring `f`/`g`),
   avoiding heuristic `surfaceFeatureExtract` passes and separate `.eMesh` files. The reply reports
   `feature_edges` (the count of `l` segments written).
+
+## Watertightness check (`require_watertight`)
+
+- **Strict guard (`require_watertight: true`):** Supported on `STL` (binary and ASCII), `OBJ`, and
+  `3MF` (`3mf` and `3mf-tagged`) across `file.export`, `file.export_stl`, `file.export_obj`,
+  `file.export_3mf`, and `file.save_mesh`. Refuses the export before writing any file if any
+  exported body has open, non-manifold, or inverted-winding edges at the file's precision (including
+  open surface bodies), and returns per-body counts in `mesh_topology` (`body`, `watertight`,
+  `open_edges`, `non_manifold_edges`, `inverted_edges`) on success.
+- **Report only (`require_watertight: false`):** Writes the file as usual and includes
+  `mesh_topology` in the reply so callers can inspect edge-defect counts without failing. Omitting
+  `require_watertight` leaves existing replies and defaults unchanged.

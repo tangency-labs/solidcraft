@@ -118,6 +118,11 @@ pub struct SaveMeshKeys {
     /// distinct exported face groups) as Wavefront OBJ `l` line segments. Default: false.
     #[serde(default)]
     pub feature_edges: Option<bool>,
+    /// True refuses the save before writing if any saved body has open, non-manifold, or
+    /// inverted-winding edges at the file's precision, and returns per-body `mesh_topology` counts.
+    /// False returns `mesh_topology` without refusing. Default: omitted.
+    #[serde(default)]
+    pub require_watertight: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,
@@ -413,6 +418,9 @@ pub struct SaveMeshResult {
     /// OBJ with `feature_edges: true`: count of Wavefront OBJ `l` feature-edge segments written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_edges: Option<usize>,
+    /// STL, OBJ and 3MF when `require_watertight` is given: per-body watertightness and edge-defect counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_topology: Vec<super::file::MeshTopologyReport>,
     /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: the bodies that were saved laid on
     /// their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -40,6 +40,7 @@ pub(super) static KIND: WriteKind = WriteKind {
         "flat_faces",
         "named_selections",
         "require_named_faces",
+        "require_watertight",
         "solids",
         "stamp",
         "units",
@@ -71,6 +72,7 @@ impl FormatWriter for Writer {
         let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: None }).collect();
         let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| crate::topology_check(&b.body)).collect();
         let files = crate::obj_files_checked_in(&bodies, &checks, "", what.mm_per_unit);
+        crate::finish_mesh_topology()?;
         notes.extend(files.warnings);
         Ok((files.obj.into_bytes(), notes))
     }

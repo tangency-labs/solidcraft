@@ -36,7 +36,7 @@ pub(super) static BINARY: WriteKind = WriteKind {
     reply: "StlBinary",
     label: "STL",
     extension: "stl",
-    takes: &["flat_faces", "lay_on_print_faces", "side_by_side", "units", "visible_only"],
+    takes: &["flat_faces", "lay_on_print_faces", "require_watertight", "side_by_side", "units", "visible_only"],
     thumbnail: false,
     writer: &Stl { binary: true },
     cadmpeg: None,
@@ -52,6 +52,7 @@ pub(super) static ASCII: WriteKind = WriteKind {
         "lay_on_print_faces",
         "named_selections",
         "require_named_faces",
+        "require_watertight",
         "side_by_side",
         "solids",
         "units",
@@ -101,10 +102,16 @@ impl FormatWriter for Stl {
                 scaled = cad_geom::export_mesh::scaled_positions(&positions, what.mm_per_unit);
                 &scaled
             };
+            let reuse_weld_counts = !self.binary || what.mm_per_unit == 1.0;
+            let report = crate::body_topology_report(&b.name, written, &triangles, self.binary, reuse_weld_counts);
             n.extend(crate::welded_note(&b.name, note, written, &triangles, self.binary));
-            Ok((Mesh { positions, triangles, ..Mesh::default() }, n))
+            Ok(((Mesh { positions, triangles, ..Mesh::default() }, report), n))
         })?;
-        let meshes: Vec<Mesh> = items.into_iter().map(|(_, m)| m).collect();
+        for (_, (_, report)) in &items {
+            crate::record_mesh_topology(report.clone());
+        }
+        crate::finish_mesh_topology()?;
+        let meshes: Vec<Mesh> = items.into_iter().map(|(_, (m, _))| m).collect();
         if !self.binary {
             return Ok((crate::stl_ascii_in(&meshes, what.name, what.mm_per_unit).into_bytes(), notes));
         }
