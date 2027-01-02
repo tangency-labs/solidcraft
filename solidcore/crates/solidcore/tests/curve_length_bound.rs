@@ -412,6 +412,29 @@ fn places_along_an_edge_whose_middle_is_a_hair_past_a_knot_are_enclosed() {
     }
 }
 
+/// Weights so small that the squares of a hodograph's coefficients underflow: no bracket that
+/// misses the length. `x = 2t(1 - t)` goes to 0.5 and back, length 1, whatever its one weight is.
+#[test]
+fn weights_whose_squares_underflow_give_no_bracket_beside_the_length() {
+    let k = Kernel::default();
+    let mut wrong = Vec::new();
+    for w in [1.0, 1e-60, 1e-75, 1e-80, 1e-81, 1e-90, 1e-100, 1e-140] {
+        let cpts = [0.0, 1.0, 0.0].map(|x| CPoint::new(x * w, 0.0, 0.0, w));
+        let nurb = Nurb::new(cpts.to_vec(), 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let c = Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let b = c.length_bound(&k, &c.natural_interval(), 1e-7);
+        println!("LEN w={w:e}: {b:?}");
+        let holds = b.as_ref().map(|b| b.lower <= 1.0 && 1.0 <= b.upper);
+        if !holds.unwrap_or(w < 1e-60) {
+            wrong.push((w, b));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // (and a span whose points all coincide adds no more than that)
+    let still = spline(&[[3.0, 4.0, 5.0]; 3], 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    assert_holds("one point", &still, &k, 0.0, 1e-7);
+}
+
 /// The cone frustum's top arc (`issue_2343`'s `cone_frustum_corner_is_a_setback_beside_the_cone`,
 /// as its corner meets it mid-session): a rational quadratic quarter circle of radius
 /// `10 - 6 tan 30` at z = 6 over `[1, 1.25]`, the knots `0.75, 1, 1.25` (a span of 0.25 whose

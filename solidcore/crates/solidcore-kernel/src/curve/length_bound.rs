@@ -1108,7 +1108,8 @@ impl Span {
                 v -= h.x * (mu * dwj);
                 terms += mu * h.x.length() * dwj.abs();
             }
-            let err = input + gamma(4 * p + 8) * terms;
+            // (1e-160: what `v.length()` can lose where its squares underflow)
+            let err = input + gamma(4 * p + 8) * terms + 1e-160;
             let len = v.length();
             let bound = round_up(len * (1.0 + gamma(4)) + err);
             if !bound.is_finite() {
