@@ -2645,7 +2645,7 @@ mod tests {
         for b in &bodies {
             let before = surfaces(b);
             for vu in b.vertexuses().ids() {
-                let mut copy = b.clone_sharing_surface_caches();
+                let mut copy = b.clone_for_query();
                 let on_copy = compute_uv_sector(&k, &mut copy, vu, false);
                 match compute_uv_sector_read_only(&k, b, vu) {
                     Ok(Some(read)) => {
