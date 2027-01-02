@@ -1077,7 +1077,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. Beside a foot that closes into a
+  beside a run of planes, too large beside a cylinder's foot. A round post that stands half in
+  front of a step, level with its top, has its axis along the step's side and divides the step's
+  top edge in two. Without the post those are one edge, so the blend of a picked half runs on along
+  the other. Where that one is not picked, all past the post's axis is given back with the post's
+  cylinder (`round_into_wall::beyond_a_post`), and the blend ends on the post. A blend that goes
+  deeper into the step than the post's widest point is not ended by it, and is refused. So is one
+  where the blend of another picked edge reaches into what is given back.
+  Beside a foot that closes into a
   loop (a post's), the part given back reaches three sizes into the face's material, through a
   thinner plate, so it would take back the round of an edge on the plate's far side under the
   post. Such edges, with those they meet in corners, are rounded after the wall is given back;

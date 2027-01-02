@@ -1467,6 +1467,196 @@ fn wide_outline(
 /// The angle, in degrees, within which a curved face runs on smoothly from a wall.
 const SMOOTH_DEG: f64 = 0.1;
 
+/// Not the fork's (SolidCraft #46490): the part beyond a round post that divides an edge in two,
+/// where only one of the two is picked ([`beyond_a_post`]).
+struct KeptBeyond {
+    /// For each such edge, where what is beyond its post begins.
+    from: Vec<BeyondFrom>,
+    /// The edges beyond the posts, which nobody picked, by their ends.
+    edges: Vec<[Point3; 2]>,
+}
+
+/// The part past a post's axis: `at` a point of the axis moved into the face, `axis` its direction,
+/// `along` the picked edge's direction towards the post, `length` how far along it goes (`None`: as
+/// far as what was cut away), and `depth` how far into the face the blend reaches, with room to spare.
+struct BeyondFrom {
+    at: Point3,
+    axis: Vec3,
+    along: Vec3,
+    length: Option<f64>,
+    depth: f64,
+}
+
+/// What [`beyond_a_post`] finds.
+enum Beyond {
+    /// No picked edge goes on past a post as an edge that is not picked.
+    Nothing,
+    /// The blend ends on the posts, and this stays as it is.
+    Kept(KeptBeyond),
+    /// A blend reaches further into the face than its post does, or another picked edge lies in what
+    /// would have to stay: the post does not end it.
+    NotEnded,
+}
+
+/// Not the fork's (SolidCraft #46490): what has to stay beyond the round `posts` of face `f` (outward
+/// normal `up`), each its axis's origin and direction and its radius. A post that stands half in
+/// front of a step, level with its top, divides the step's top edge in two. Taken away with the rest
+/// in front of the step, it leaves one edge, and the blend of the picked half runs on along the
+/// other. The post's own cylinder gives back only what lies inside it. So where the edge goes on past
+/// the post as one that is not picked, all past the post's axis is given back too. The two together
+/// bound the blend by the post's wall as deep as its widest point, so a blend that reaches further
+/// into the face is not ended by it.
+///
+/// # Errors
+/// The kernel's errors reading the edges, their faces and vertices.
+fn beyond_a_post(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    up: Vec3,
+    posts: &[(Point3, Vec3, f64)],
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Beyond> {
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
+    let on = |(origin, axis, radius): (Point3, Vec3, f64), p: Point3| {
+        ((p - origin).cross(axis).length() - radius).abs() <= tolerance
+    };
+    let mut kept = KeptBeyond {
+        from: Vec::new(),
+        edges: Vec::new(),
+    };
+    for &post in posts {
+        let (origin, axis, radius) = post;
+        for &q in picked {
+            if !edge::faces(b, q, None)?.contains(&f) || !straight(k, b, q)? {
+                continue;
+            }
+            let ends = [edge_point(k, b, q, 0.0)?, edge_point(k, b, q, 1.0)?];
+            for [far, v] in [ends, [ends[1], ends[0]]] {
+                let Ok(along) = (v - far).unitize() else {
+                    continue;
+                };
+                // square to the post, and ending on the near half of its wall
+                if !on(post, v) || along.dot(axis).abs() > LEANS || (v - origin).dot(along) >= 0.0 {
+                    continue;
+                }
+                let past = past_the_post(k, b, picked, (v, along), &|p| {
+                    on(post, p) && (p - origin).dot(along) > 0.0
+                })?;
+                if past.is_empty() {
+                    continue;
+                }
+                // how deep the blend reaches, and how deep the post's widest point lies
+                let reach = size * reaches_into(k, b, f, up, q)?;
+                let widest = (v - origin).dot(up);
+                if reach > widest + radius - tolerance {
+                    return Ok(Beyond::NotEnded);
+                }
+                let depth = reach + 0.5 * size;
+                // the edge past the post ends at another post: that one's cylinder bounds the rest
+                let ahead = |p: Point3| (p - origin).dot(along);
+                let end = past.iter().flatten().map(|&p| ahead(p));
+                let end = end.fold(radius, f64::max);
+                let length = posts
+                    .iter()
+                    .filter(|&&next| next != post && past.iter().flatten().any(|&p| on(next, p)))
+                    .map(|&(next, ..)| ahead(next))
+                    .find(|&next| next > end);
+                // what is given back must not hold a part of another picked edge's blend, which
+                // goes at most `DEEPEST` sizes square to its edge
+                let until = length.unwrap_or(end + size);
+                for &other in picked {
+                    let ends = [edge_point(k, b, other, 0.0)?, edge_point(k, b, other, 1.0)?];
+                    let run = ends[1] - ends[0];
+                    let beside = straight(k, b, other)?
+                        && run.cross(along).length() <= LEANS * run.length().max(tolerance);
+                    let sideways = if beside { 0.0 } else { DEEPEST * size };
+                    if other == q {
+                        continue;
+                    }
+                    // the edge lies in the hull of its control points: clear where they all lie
+                    // past one same side of what is given back
+                    let clear = match nurbs_of(k, b, other, false)? {
+                        Some(WallPiece::Nurbs { points, .. }) => {
+                            let all = |past: &dyn Fn(f64, f64) -> bool| {
+                                points.iter().all(|&[x, y, z, w]| {
+                                    let p = Point3::new(x, y, z);
+                                    w > 0.0 && past(ahead(p), (v - p).dot(up))
+                                })
+                            };
+                            all(&|on, _| on + sideways <= tolerance)
+                                || all(&|on, _| on - sideways >= until - tolerance)
+                                || all(&|_, into| into <= -tolerance)
+                                || all(&|_, into| into - DEEPEST * size >= depth)
+                        }
+                        _ => false,
+                    };
+                    if !clear {
+                        return Ok(Beyond::NotEnded);
+                    }
+                }
+                kept.from.push(BeyondFrom {
+                    at: origin + up * widest,
+                    axis,
+                    along,
+                    length,
+                    depth,
+                });
+                kept.edges.extend(past);
+            }
+        }
+    }
+    Ok(if kept.from.is_empty() {
+        Beyond::Nothing
+    } else {
+        Beyond::Kept(kept)
+    })
+}
+
+/// The ends of the straight edges, none of them in `picked`, that go on along the line through `v`
+/// along `along` from a point where the post ends (`at_post`): the edge beyond the post.
+fn past_the_post(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    (v, along): (Point3, Vec3),
+    at_post: &dyn Fn(Point3) -> bool,
+) -> Result<Vec<[Point3; 2]>> {
+    let mut past = Vec::new();
+    for &e in b.edge_list() {
+        if picked.contains(&e) {
+            continue;
+        }
+        let Some([s, t]) = ends(b, e)? else {
+            continue;
+        };
+        let (s, t) = (vertex::point(b, s)?, vertex::point(b, t)?);
+        let line = |p: Point3| (p - v).cross(along).length() <= b.tolerance();
+        if line(s) && line(t) && (at_post(s) || at_post(t)) && straight(k, b, e)? {
+            past.push([s, t]);
+        }
+    }
+    Ok(past)
+}
+
+/// The deepest a blend of size 1 goes into the part, square to a face beside its edge
+/// ([`reaches_into`]).
+const DEEPEST: f64 = 2.0;
+
+/// How deep into the part, square to face `f` (outward normal `up`), a blend of size 1 on `f`'s edge
+/// `q` goes. It is deepest where it touches the other face. With `t` the angle of the material
+/// between the two, a round touches that face `cot(t / 2)` from the edge, `1 + cos t` deep, and a
+/// chamfer 1 from it, `sin t` deep: the deeper of the two. [`DEEPEST`] where the other face is no
+/// plane.
+fn reaches_into(k: &Kernel, b: &Brep, f: FaceId, up: Vec3, q: EdgeId) -> Result<f64> {
+    let other = edge::faces(b, q, None)?.into_iter().find(|&g| g != f);
+    let Some(Ok((_, out))) = other.map(|g| outward_plane(k, b, g)) else {
+        return Ok(DEEPEST);
+    };
+    Ok((1.0 - up.dot(out)).max(up.cross(out).length()))
+}
+
 /// Not the fork's (T-7242): the column of an open run of walls standing on face `f` (outward
 /// normal `up`), planes at any slope and cylinders about an axis along `f`, each carried on
 /// through `f` as itself: a [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above
@@ -1623,7 +1813,23 @@ fn half_space_column(
     if inside && outside {
         return Ok(None);
     }
-    let convex = !outside;
+    let mut convex = !outside;
+    // (SolidCraft #46490) what the part has beyond a round wall that a picked edge ends on
+    let mut posts = Vec::new();
+    for &i in &kept {
+        if let Some((origin, axis, radius)) = walls.get(i).and_then(|w| w.6) {
+            posts.push((origin, axis, radius));
+        }
+    }
+    let beyond = match beyond_a_post(k, b, f, up, &posts, picked, size)? {
+        Beyond::Nothing => None,
+        Beyond::Kept(_) if convex && kept.len() > 1 => return Ok(None),
+        Beyond::Kept(kept) => Some(kept),
+        Beyond::NotEnded => return Ok(None),
+    };
+    if beyond.is_some() {
+        convex = false;
+    }
     let round_walls = kept
         .iter()
         .filter(|&&i| walls.get(i).is_some_and(|w| w.6.is_some()))
@@ -1645,6 +1851,11 @@ fn half_space_column(
             }
         } else {
             beside(into * width);
+        }
+    }
+    if let Some(beyond) = &beyond {
+        for &[a, b] in &beyond.edges {
+            outline.push(WallPiece::Line { a, b });
         }
     }
     let Some(&(at, ..)) = walls.first() else {
@@ -1741,6 +1952,27 @@ fn half_space_column(
             slope: s,
             length,
         });
+    }
+    if let Some(KeptBeyond { from, .. }) = &beyond {
+        for from in from {
+            // from above the face by one size to as deep as the blend reaches, and half a size more
+            let a = from.at + from.axis * -wide + up * size;
+            let z = from.at + from.axis * wide + up * size;
+            let ahead = from.along * from.length.unwrap_or(wide);
+            half_spaces.push(HalfSpace {
+                pieces: vec![
+                    WallPiece::Line { a, b: z },
+                    WallPiece::Line { a: z, b: z + ahead },
+                    WallPiece::Line {
+                        a: z + ahead,
+                        b: a + ahead,
+                    },
+                    WallPiece::Line { a: a + ahead, b: a },
+                ],
+                slope: -up,
+                length: size + from.depth,
+            });
+        }
     }
     let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
     let mut into_walls = Vec::new();
