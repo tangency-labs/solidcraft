@@ -9,6 +9,7 @@ use crate::varying_places::{END_POINT, START_POINT, places};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 const SWITCH: &str = "ui.varies_across_sheet";
 
