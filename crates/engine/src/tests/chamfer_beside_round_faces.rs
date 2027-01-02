@@ -159,10 +159,9 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
 fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
     let hole = json!({"base": [4.94, -0.631, -1], "axis": [0, 0, 1], "radius": 0.295, "height": 12, "operation": "cut"});
-    // the size named: beside the pin the kernel's own, beside the hole one found by building it
-    for (r, c, first, second, flip, in_the_way, named) in
-        [(4.176f64, 0.867f64, 6.516, 0.796, false, pin, "the largest that fits is "), (6.406, -3.301, 6.836, 8.101, true, hole, "it builds at ")]
-    {
+    // the size named is one found by building it: beside the pin the kernel's own, 0.641693 times,
+    // is refused in its turn (#45859)
+    for (r, c, first, second, flip, in_the_way) in [(4.176f64, 0.867f64, 6.516, 0.796, false, pin), (6.406, -3.301, 6.836, 8.101, true, hole)] {
         let x = (r * r - c * c).sqrt();
         for blocked in [false, true] {
             let mut s = Session::default();
@@ -172,16 +171,39 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
                 run(&mut s, "solid.cylinder", in_the_way.clone());
             }
             let before = volume(&mut s);
-            let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
+            let chamfer = |k: f64| json!({"edges": [[x, 0, 2.5]], "distance": first * k, "distance2": second * k, "flip": flip});
+            let made = s.execute("solid.chamfer", &chamfer(1.0));
             if blocked {
                 let refused = made.unwrap_err().to_string();
-                assert!(refused.contains(named) && refused.ends_with(" times the distances given"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+                let scale = refused.split_once("it builds at ").and_then(|(_, named)| named.strip_suffix(" times the distances given"));
+                let scale: f64 = scale.and_then(|k| k.parse().ok()).unwrap_or_else(|| panic!("{refused}"));
+                run(&mut s, "solid.chamfer", chamfer(scale));
+                assert!(volume(&mut s) < before, "{refused}");
             } else {
                 made.unwrap();
                 assert!(volume(&mut s) < before - 1.0);
             }
         }
+    }
+}
+
+/// #45859: two distances too large for a post's rim, where the second is longer than the post is
+/// high. The kernel names a scale for the round face alone, which is refused in its turn: the scale
+/// the refusal names must build. Where the kernel's own scale builds (a tall post) it is kept.
+#[test]
+fn the_scale_named_for_two_distances_on_a_posts_rim_builds() {
+    for (height, first, second, words) in [(5.0, 8.0, 13.0, "it builds at "), (40.0, 8.0, 13.0, "the largest that fits is ")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -14, -12], "length": 30, "width": 28, "height": 12, "body_name": "P"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": height, "operation": "join", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let chamfer = |k: f64| json!({"edges": [[6, 0, height]], "distance": first * k, "distance2": second * k});
+        let refused = s.execute("solid.chamfer", &chamfer(1.0)).unwrap_err().to_string();
+        let (_, named) = refused.split_once(words).unwrap_or_else(|| panic!("{refused}"));
+        let (scale, _) = named.split_once(" times the distances given").unwrap();
+        run(&mut s, "solid.chamfer", chamfer(scale.parse().unwrap()));
+        assert!(volume(&mut s) < before - 1.0, "{refused}");
     }
 }
 

@@ -44708,14 +44708,10 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit, or only the size at which the chamfer stays on
             // its faces (#36093): as for an equal chamfer, it names the largest scale of its sizes that
-            // builds, or says that none tried builds (#19691). So too where it names a distance by an
-            // angle that does not build: the kernel names its estimate there, not a size it built.
-            Err(kernel::KernelError::TooLarge(refused))
-                if refusal_names_fit()
-                    && (!kernel::names_largest_fit(&refused)
-                        || kernel::stays_on_its_faces_at(&refused).is_some()
-                        || matches!(s, kernel::ChamferSide::Angle(_))) =>
-            {
+            // builds, or says that none tried builds (#19691). So too where it names a size that does
+            // not build: the kernel names its estimate there, not a size it built (by two distances it
+            // can look at the round face alone, and not at the height of the post below it, #45859).
+            Err(kernel::KernelError::TooLarge(refused)) if refusal_names_fit() => {
                 let builds = |fits: Option<f64>| {
                     as_the_design_builds(|| match (fits, s) {
                         (Some(fits), kernel::ChamferSide::Angle(a)) => kernel::chamfer_angle_builds(b, edges, fits, a, first),
@@ -44725,7 +44721,11 @@ fn chamfer_with(
                         (None, _) => false,
                     })
                 };
-                if built_or_cancel(builds(kernel::leading_fit(&refused)))? {
+                let named = match kernel::named_blend_fit(&refused) {
+                    Some(kernel::BlendFit::Scale(scale)) => Some(d * scale),
+                    _ => kernel::leading_fit(&refused),
+                };
+                if built_or_cancel(builds(named))? {
                     return Err(kernel::KernelError::TooLarge(refused).into());
                 }
                 let why = kernel::without_fit_note(&refused);

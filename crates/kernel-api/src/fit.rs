@@ -36,7 +36,7 @@ pub fn chamfer_distance_note(why: &str, distance: f64) -> String {
 /// The note naming the largest scale of a two-sided chamfer's distances that fits: "the largest
 /// that fits is 0.6 times the distances given".
 pub fn scale_fit_note(scale: f64) -> String {
-    format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
+    format!("{LARGEST_SCALE}{}{TIMES_THE_DISTANCES}", trimmed_mm(scale))
 }
 
 /// The note naming a scale of a two-sided chamfer's distances that was built, with no word on larger
@@ -57,6 +57,8 @@ pub fn built_fit_note(size: &str, built: f64) -> String {
 const BUILDS_AT: &str = "it builds at a ";
 /// The words before and after the scale [`built_scale_note`] names as one that was built.
 const BUILDS_AT_SCALE: &str = "it builds at ";
+/// The words before the scale [`scale_fit_note`] names as the largest.
+const LARGEST_SCALE: &str = "the largest that fits is ";
 const TIMES_THE_DISTANCES: &str = " times the distances given";
 
 /// The scale of a two-sided chamfer's distances `why` says it builds at ([`built_scale_note`]).
@@ -147,13 +149,16 @@ pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
 
 /// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
 /// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
-/// it. `why` itself where it names none.
+/// it, or the same of a scale ([`scale_fit_note`], [`built_scale_note`]). `why` itself where it
+/// names none.
 pub fn without_fit_note(why: &str) -> String {
-    if built_scale(why).is_some()
-        && let Some((head, after)) = why.split_once(BUILDS_AT_SCALE)
-        && let Some((_, tail)) = after.split_once(TIMES_THE_DISTANCES)
-    {
-        return format!("{}{tail}", head.strip_suffix("; ").unwrap_or(head));
+    for words in [BUILDS_AT_SCALE, LARGEST_SCALE] {
+        if let Some((head, after)) = why.split_once(words)
+            && let Some((number, tail)) = after.split_once(TIMES_THE_DISTANCES)
+            && number.parse::<f64>().is_ok()
+        {
+            return format!("{}{tail}", head.strip_suffix("; ").unwrap_or(head));
+        }
     }
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
     let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
@@ -303,6 +308,7 @@ mod tests {
         assert_eq!(named_blend_fit(&largest_fit_note("distance", 1.5)), Some(BlendFit::Distance(1.5)));
         assert_eq!(named_blend_fit(&scale_fit_note(0.6)), Some(BlendFit::Scale(0.6)));
         assert_eq!(named_fit(&scale_fit_note(0.6)), None);
+        assert_eq!(without_fit_note(&format!("too large; {}", scale_fit_note(0.6))), "too large");
         assert_eq!(named_fit("the operation failed"), None);
         assert_eq!(BlendFit::Scale(0.6).length_mm(), None);
         assert_eq!(BlendFit::Chord(2.0).length_mm(), Some(2.0));
