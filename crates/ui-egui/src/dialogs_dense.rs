@@ -117,6 +117,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         }),
         Kind::Part(_) => Some("parts.insert"),
         Kind::PartSize(_) => Some("parts.resize"),
+        Kind::CheckBody(_) => Some("inspect.check_body"),
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export_urdf_options"),
         Kind::SdfExport(_) => Some("file.export_sdf"),
@@ -977,7 +978,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         Kind::Material { .. } => {
@@ -985,7 +986,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
             if let Kind::Material { index, editor } = &mut d.kind {
                 crate::material_editor::rows(app, ui, index, editor);
             }
-            error_rows(app, ctx, d, ui);
+            note_rows(app, d, ui);
             return false;
         }
         _ => {}
@@ -1005,7 +1006,15 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     if let Kind::Sheet(sheet) = &mut d.kind {
         crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
-    error_rows(app, ctx, d, ui);
+    note_rows(app, d, ui);
+    // The least wall to leave round a hole, checked on every rebuild; empty for none. Below the
+    // notes too: the Hole window scrolls to a new one, and a row more above it would push the sizes
+    // and the presets out of view.
+    if let Kind::Hole { opts, .. } = &mut d.kind {
+        let mut host =
+            super::tool_body::DesktopToolBody::new(ui, app.preferences.origin_plane_names.facing(&app.cam), app.issue_report.draft.is_none());
+        enter |= render(&mut host, [Field::expr("min_wall", "ui.hole_min_wall", &mut opts.min_wall, tr!("None"))]) | host.enter;
+    }
     enter
 }
 
@@ -1188,6 +1197,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::Appearance(k) => enter |= crate::dialogs_appearance::rows(app, host, k, &d.inputs),
         Kind::Motion(k) => enter |= crate::dialogs_motion::rows(app, host, k, &mut d.inputs),
         Kind::PartSize(k) => enter |= crate::dialogs_part_size::rows(app, host, k),
+        Kind::CheckBody(k) => {
+            enter |= crate::dialogs_check_body::rows(app, host, k, &d.inputs);
+            d.edit_source_bodies = crate::dialogs_check_body::shown_for_its_row(app, k);
+        }
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
@@ -1825,7 +1838,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
-            // finished hole.
+            // finished hole. A wall thinner than the least one asked for is said here too, before OK.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
                 render(host, [Field::hint("hole_past_body", note)]);
             }
@@ -3222,30 +3235,32 @@ fn saved_section_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBo
         });
     }
     if let Some((cmd, params)) = act {
-        let deleted = (cmd == "inspect.section.delete").then(|| params.get("section").and_then(Value::as_str).map(str::to_string)).flatten();
+        let deleted = cmd == "inspect.section.delete";
+        // A section of an older design has no id to find it by under its new name.
+        let no_id = d.extra.get("saved_id").and_then(Value::as_u64) == Some(0);
+        let opened = no_id
+            && cmd == "inspect.section.rename"
+            && crate::dialogs::section::saved_now(&app.session, d)
+                .is_some_and(|x| params.get("section").and_then(Value::as_str) == Some(x.name.as_str()));
+        let renamed = params.get("name").filter(|_| opened).and_then(Value::as_str).map(|name| name.trim().to_string());
+        let picked = params.get("section").filter(|_| cmd == "inspect.section.show").and_then(Value::as_str).map(str::to_string);
         match app.run(cmd, params) {
             Ok(_) => {
                 draft.error.clear();
                 if cmd == "inspect.section.show" {
                     // The dialog's preview and OK now stand for the section just shown.
-                    crate::dialogs::load_shown_section(app, d);
+                    if let Some(name) = &picked {
+                        crate::dialogs::load_shown_section(app, d, name);
+                    }
                 } else {
                     draft.name.clear();
                     draft.renaming = None;
                 }
-                // The deleted section's planes left the section with it (#32599). A dialog that
-                // was editing one of them, or the section itself, goes on as a new plane: Done
-                // would otherwise replace a plane that is gone, and save the deleted name back.
-                if let Some(name) = deleted {
-                    if d.extra.get("saved").and_then(Value::as_str) == Some(name.as_str()) {
-                        d.extra.remove("saved");
-                    }
-                    let here = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-                    if let crate::dialogs::Kind::Section { edit, .. } = &mut d.kind
-                        && edit.is_some_and(|id| !here(id))
-                    {
-                        *edit = None;
-                    }
+                if let Some(name) = renamed {
+                    crate::dialogs::section::renamed_without_id(&app.session, d, &name);
+                }
+                if deleted {
+                    crate::dialogs::section::saved_deleted(app, d);
                 }
             }
             Err(e) => draft.error = e,
@@ -5519,6 +5534,31 @@ mod tests {
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
     }
 
+    /// The Setback field says that its value is too small, and the message under the form does not say it
+    /// again. In a low window the form scrolls to the field and what it says (#39149).
+    #[test]
+    fn a_low_window_shows_the_setback_warning() {
+        let mut h = fillet_harness();
+        set_edges(&mut h, 3);
+        choose(&mut h, "ui.corners", "Curvature (G2)");
+        if let Some(Dialog { kind: Kind::Fillet { radius, setback, .. }, .. }) = h.app.dialog.as_mut() {
+            *radius = "2 mm".into();
+            *setback = Some("1.5 mm".into());
+        }
+        h.call("ui.resize", json!({"width":1280,"height":480}));
+        h.frames(4);
+        let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+        let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
+        h.app.dialog.as_mut().unwrap().error = Some(refused);
+        h.frames(30);
+        let rect = |name: &str| scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        let (body, notice) = (rect("dialog:body:viewport"), rect("dialog:notice"));
+        assert!(body.bottom() <= notice.top() + 0.5, "{notice:?} under {body:?}");
+        for name in ["dialog:widget:ui.fillet_setback", "dialog:caption:ui.fillet_setback"] {
+            assert!(body.expand(0.5).contains_rect(rect(name)), "{name} at {:?} in {body:?}", rect(name));
+        }
+    }
+
     /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and
     /// the Corners rows name each level by its word and then its code ("Curvature (G2)", owner's
     /// decision of 2026-12-06), and the Type row lists the section types only. Every section open,
@@ -5679,6 +5719,44 @@ mod tests {
         }
         let st = crate::open_meshing::session_world(&h.app.session);
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "applying the offered fit size builds a valid body");
+    }
+
+    /// #36093 review: a size at which the round stays on its faces that the kernel worked out and did
+    /// not build, as for edges of different radii, is not offered: the dialog says only that the
+    /// round is too large. It offered it as a size that builds.
+    #[test]
+    fn a_size_on_its_faces_that_was_not_built_is_not_offered() {
+        crate::i18n::install();
+        let unbuilt = "not supported yet: the fillet is larger than the faces beside its edges allow; \
+                       the largest radius that fits is 0.475 mm, where it stays on its faces; a larger one may build too";
+        let plain = crate::dialogs::FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string());
+        assert_eq!(crate::dialogs::fillet_plain_error(unbuilt, false), Some(plain));
+    }
+
+    /// #36093: a size at which the round only stays on its faces is offered as one that builds, not
+    /// as the largest that fits: beside a drum 0.475 mm is named so while 5.1 mm and more build.
+    #[test]
+    fn a_size_that_only_stays_on_its_faces_is_not_called_the_largest() {
+        crate::i18n::install();
+        let refused = "not supported yet: the fillet is larger than the faces beside its edges allow; it builds at a radius of 0.475 mm";
+        let on_faces = format!("{refused}, where it stays on its faces; a larger one may build too");
+        let read = |why: &str| crate::dialogs::fillet_plain_error(why, false);
+        assert_eq!(read(refused), Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 0.475 }));
+        assert_eq!(read(&on_faces), Some(crate::dialogs::FilletRefusal::BuildsAt { size_mm: 0.475 }));
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 14, "width": 6, "height": 10, "corner": [14, 0, 0], "body_name": "Bar"})).unwrap();
+        h.app.session.selection = vec![edge_sel(&h.app.session, Vec3::new(14.0, 0.0, 5.0)).unwrap()];
+        h.step(&json!({"start": "solid.fillet"})).unwrap();
+        h.frames(3);
+        let mut dialog = h.app.dialog.take().unwrap();
+        dialog.refuse(&h.app, on_faces);
+        h.app.dialog = Some(dialog);
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:use_fit_size"}})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(&d.kind, Kind::Fillet { radius, .. } if radius == "0.475 mm"), "{:?}", d.kind);
     }
 
     #[test]

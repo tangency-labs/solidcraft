@@ -5833,6 +5833,38 @@ mod native {
         assert!(problems[0]["problem"].as_str().unwrap().contains("more than 64 images"), "{crowded}");
     }
 
+    /// What a plugin changed stays within its folders, whoever ran it, until the person's own next change.
+    #[test]
+    fn what_a_plugin_changed_stays_within_its_folders() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        assert!(s.changed_within.is_none(), "a person's design has no limit");
+        f.run(&mut s).unwrap();
+        let within = s.changed_within.clone().expect("the plugin's folders");
+        assert!(within.check(&std::env::current_exe().unwrap().to_string_lossy()).is_err(), "no other folder");
+        s.execute("solid.box", &json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(s.changed_within.is_none(), "the person's own change has no limit");
+        // A round that doesn't fit is taken back after the design was changed for it.
+        let refused = |s: &mut Session| {
+            let generation = s.doc_generation;
+            assert!(s.execute("solid.fillet", &json!({"edges": [[105, 2.5, 5]], "radius": 50})).is_err());
+            assert_ne!(s.doc_generation, generation, "it was changed and put back");
+        };
+        solidcraft_io::vfs::scoped(Some(within), || refused(&mut s));
+        assert!(s.changed_within.is_none(), "a refused command sets no limit");
+        f.run(&mut s).unwrap();
+        refused(&mut s);
+        assert!(s.changed_within.is_some(), "nor does it lift one");
+        // Run by an agent with folders of its own.
+        let exe = std::env::current_exe().unwrap();
+        let agent = solidcraft_io::vfs::PathScope::new([f.0.clone(), exe.parent().unwrap().to_path_buf()]);
+        assert!(agent.check(&exe.to_string_lossy()).is_ok());
+        let mut s = Session::default();
+        solidcraft_io::vfs::scoped(Some(agent), || f.run(&mut s)).unwrap();
+        let within = s.changed_within.clone().expect("the plugin's folders");
+        assert!(within.check(&exe.to_string_lossy()).is_err(), "not all of the agent's");
+    }
+
     #[test]
     fn installed_plugins_run_with_only_the_approved_folders() {
         let f = Fixture::new("call $box");

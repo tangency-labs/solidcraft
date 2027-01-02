@@ -485,16 +485,23 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
-/// they were: its client puts back only the design.
+/// can send the steps one by one instead. A dry run (`discard` or `dry_run`) leaves the user's
+/// library picks and places as they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
-    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
-    let outcome = batch_beside(app, q);
+    let dry = q.discard || q.dry_run;
+    holding_picks(app, dry, |app| batch_beside(app, q))
+}
+
+/// What `run` answers, with the user's library picks and places as they were before it when it is `dry`.
+fn holding_picks<T>(app: &mut SolveApp, dry: bool, run: impl FnOnce(&mut SolveApp) -> T) -> T {
+    let held = dry.then(|| crate::library_picks::Held::of(&app.preferences));
+    let answer = run(app);
     if let Some(held) = held {
         held.put_back(&mut app.preferences);
         crate::library_picks::sync(&mut app.session, &app.preferences);
+        crate::library_places::sync_rows(&mut app.session, &app.preferences, &mut app.library_places);
     }
-    outcome
+    answer
 }
 
 /// The command of the first of `steps` when it would put another design in place of unsaved work in
@@ -645,7 +652,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // that its steps take pushes it out.
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    if let Some(id) = checkpoint.filter(|_| q.discard) {
+    if let Some(id) = checkpoint.filter(|_| q.discard || q.dry_run) {
         app.session.dry_checkpoint(id);
     }
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
@@ -1301,7 +1308,9 @@ pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, 
 
 /// The save command an agent's request runs, when the desktop writes it on the `save` worker:
 /// only where [`SolveApp::run`] would go straight to writing it, so every refusal and wait it has
-/// (a file operation under way, a design still rebuilding, a Form being edited) stays as it was.
+/// (a file operation under way, a tab showing its saved model view-only, a Form being edited) stays
+/// as it was. A design rebuilt beside the window ([`solidcraft_engine::Session::rechecking`]) is
+/// written there too: the save waits for that rebuild, which the window must not (#45861).
 /// The agents' off-thread preference and a headless app (`apply_off_thread` unset) keep it here.
 fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str> {
     if !agent_saves_off_thread(app) || !matches!(req.method.as_str(), "engine.execute" | "command") {
@@ -1325,7 +1334,6 @@ fn save_waits(app: &SolveApp) -> bool {
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional
-        || session.rechecking()
 }
 
 /// Whether an agent's `engine.batch` may write the save it ends with on the `save` worker
@@ -1658,12 +1666,12 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
             Err(e) => err(e),
         },
         "engine.execute" | "command" => with(p, |q: params::Execute| {
-            let id = q.command.clone();
+            let (id, dry) = (q.command.clone(), q.dry_run);
             let params = q.params();
-            wrap(match crate::documents::replaces_unsaved(app, &id, Some(&params)) {
+            wrap(holding_picks(app, dry, |app| match crate::documents::replaces_unsaved(app, &id, Some(&params)) {
                 Some(id) => crate::documents::run_beside(app, id, params),
                 None => execute(app, &id, params),
-            })
+            }))
         }),
         "engine.batch" => with(p, |q| batch(app, q)),
         "ui.agent_cursor" => ui_agent_cursor(app, p),
@@ -2104,6 +2112,7 @@ fn ui_inspect(app: &SolveApp) -> Outcome {
         "file_dialog_open": app.file_picker_busy(),
         "build_ms": app.viewport.build_ms,
         "display_lod": app.viewport.lod.lock().map(|l| serde_json::to_value(&l.stats).unwrap_or_default()).unwrap_or_default(),
+        "view_work": crate::view_work::inspect(app),
         "preview": {"active": app.preview.active, "busy": app.preview.busy, "error": app.preview.error, "ms": app.preview.ms, "replaced": app.preview.replaced},
         "home": app.home.open,
         "recent_thumbnails_ready": app.home.ready_recents(),
@@ -3003,10 +3012,12 @@ pub(crate) struct BackgroundSavedEvent {
 
 /// Window-wide configuration and shared collectors passed to background-tab tool execution
 /// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
-/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
+/// is only read, except the user's libraries, their places and the library picks
+/// ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
     pub(crate) preferences: &'a mut crate::prefs::Prefs,
-    /// The user's libraries, which each command reads and a library write updates.
+    /// The user's libraries, which each command reads; a library write or `library.places.*` updates
+    /// them.
     pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
@@ -3223,7 +3234,13 @@ fn dispatch_background(
         "ui.view" => with(p, |q: params::View| ui_view_background(session, cam, bg, q)),
         "engine.execute" | "command" => with(p, |q: params::Execute| {
             let id = q.command.clone();
-            wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params()))
+            let held = q.dry_run.then(|| crate::library_picks::Held::of(bg.preferences));
+            let result = execute_background(session, cam, big_operation, sketch_last_views, bg, &id, q.params());
+            if let Some(held) = held {
+                held.put_back(bg.preferences);
+                crate::library_places::sync_rows(session, bg.preferences, bg.library_places);
+            }
+            wrap(result)
         }),
         "engine.batch" => with(p, |q: params::Batch| batch_background(session, cam, big_operation, sketch_last_views, bg, q)),
         "engine.script" => script_background(session, cam, big_operation, sketch_last_views, bg, p),
@@ -3372,6 +3389,8 @@ fn execute_background(
     crate::plugins::apply_policy(session, bg.preferences);
     session.set_validation(bg.preferences.validation);
     session.view_up_axis = cam.up;
+    // However the tab's camera came to where it is, `view.camera` reads it from here.
+    session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
     crate::library_picks::sync(session, bg.preferences);
@@ -3391,8 +3410,9 @@ fn execute_background(
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
-    // The user's libraries and library picks, as the window's own commands keep them.
+    // The user's libraries, their places and the library picks, as the window's own commands keep them.
     let result = match result {
+        Ok(v) if id.starts_with("library.places.") => crate::library_places::command(session, bg.preferences, bg.library_places, id, &v),
         Ok(v) if crate::library_places::writes(id) => {
             crate::library_places::adopt(session, bg.library_places);
             Ok(v)
@@ -3454,7 +3474,7 @@ fn execute_background(
             to.up = cam.up;
             *cam = to;
         }
-        session.plugin_state.view_camera = Some(*cam);
+        session.plugin_state.view_camera = Some(Camera { fov: bg.view_fov, ..*cam });
     }
     result
 }
@@ -3517,12 +3537,13 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
+    let held = (q.discard || q.dry_run).then(|| crate::library_picks::Held::of(bg.preferences));
     let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
     });
     if let Some(held) = held {
         held.put_back(bg.preferences);
+        crate::library_places::sync_rows(session, bg.preferences, bg.library_places);
     }
     ok(reply)
 }
@@ -3549,7 +3570,7 @@ pub(crate) fn batch_on(
     // Held, as the window's (`batch_steps`).
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    if let Some(id) = checkpoint.filter(|_| q.discard) {
+    if let Some(id) = checkpoint.filter(|_| q.discard || q.dry_run) {
         session.dry_checkpoint(id);
     }
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
@@ -3766,6 +3787,33 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    /// `view.camera` answers with the camera of this moment: a script that turns the view and asks
+    /// before the window has drawn again is not told where the view was.
+    #[test]
+    fn a_camera_query_follows_a_turn_made_since_the_last_frame() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        // `Harness::call` draws frames before it returns, and a frame notes the camera again.
+        let ask = |h: &mut crate::scenario::Harness, method: &str, params: Value| {
+            let (request, _reply) = ControlRequest::new(method, params);
+            let Outcome::Done(answer) = handle(&mut h.app, &h.ctx, &request) else { panic!("{method} answers at once") };
+            answer
+        };
+        for (method, params) in [
+            ("engine.execute", json!({"command":"view.front","params":{}})),
+            ("ui.camera", json!({"target":[1,2,3],"distance":120,"yaw":0.3,"pitch":0.7})),
+        ] {
+            let before = h.app.cam;
+            let turned = ask(&mut h, method, params);
+            assert_eq!(turned["ok"], true, "{turned}");
+            assert_ne!(h.app.cam, before, "{method} turned the view");
+            let query = ask(&mut h, "engine.execute", json!({"command":"view.camera","params":{}}));
+            assert_eq!(query["ok"], true, "{query}");
+            assert_eq!(query["result"]["camera"], json!(super::drawn(&h.app).captured()), "after {method}");
+        }
     }
 
     #[test]
@@ -4872,7 +4920,9 @@ pub(crate) mod tests {
         let step = |command: &str, params: Value| json!({"command": command, "params": params});
         let mut wrong = Vec::new();
         for saved in [false, true] {
-            for (how, stands) in [("a failing step", false), ("a dry run", false), ("recovered second", false), ("stands", true)] {
+            for (how, stands) in
+                [("a failing step", false), ("a dry run", false), ("a dry run read first", false), ("recovered second", false), ("stands", true)]
+            {
                 let recovery = dir.join(format!("{saved}-{how}"));
                 let mut lost = solidcraft_engine_app::session();
                 lost.execute("solid.box", &boxed).unwrap();
@@ -4886,6 +4936,7 @@ pub(crate) mod tests {
                 let params = match how {
                     "a failing step" => json!({"commands": [recover, bad]}),
                     "a dry run" => json!({"commands": [recover], "discard": true}),
+                    "a dry run read first" => json!({"commands": [recover], "dry_run": true}),
                     "recovered second" => json!({"commands": [step("doc.info", json!({})), recover, bad]}),
                     _ => json!({"commands": [recover, step("solid.box", boxed.clone())]}),
                 };
@@ -4898,7 +4949,7 @@ pub(crate) mod tests {
                 let reply = h.call_queued("engine.batch", params).0;
                 let features = h.app.session.doc.features.len();
                 // A dry run's client puts the design back itself: the recovered one is still shown here.
-                let back = if how == "a dry run" { 1 } else { usize::from(saved) };
+                let back = if how.starts_with("a dry run") { 1 } else { usize::from(saved) };
                 if (entries().len(), features) != if stands { (0, 2) } else { (1, back) } {
                     wrong.push(format!("saved {saved}, {how}: {} copies, {features} features, {reply}", entries().len()));
                 }
@@ -7124,8 +7175,8 @@ pub(crate) mod tests {
             let (mesh, values) = (&m.mesh, &m.values);
             let _ = writeln!(
                 s,
-                "mesh {mesh:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
-                m.color, m.face_colors, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
+                "mesh {mesh:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {values:?} {}",
+                m.color, m.face_colors, m.face_opacity, m.finish, m.opacity, m.shown, m.closed, m.hatch, m.motion_slot
             );
         }
         for (kind, lines) in [("line", &scene.lines), ("grid", &scene.grid)] {

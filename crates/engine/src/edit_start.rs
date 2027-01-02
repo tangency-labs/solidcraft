@@ -319,8 +319,11 @@ impl Session {
                 domain: SketchDomain::Model,
             };
             let before = self.doc.clone();
+            let rolled_back = self.sketch_entry.as_ref().filter(|entry| entry.sketch == sketch && entry.restore_marker.is_some());
+            let failed = rolled_back.map(|entry| entry.failed_features.clone()).unwrap_or_default();
             crate::cmd::finish_model_edit(self, true, false)?;
             self.sketch_finish_pending |= !Arc::ptr_eq(&before, &self.doc) || self.model.is_stale();
+            self.sketch_finish_failed = failed;
             self.publish_sketch_finish(event.clone());
             event.sequence = self.sketch_finish_sequence;
             first = Some(event);
@@ -435,6 +438,7 @@ impl Session {
             return false;
         }
         self.model = prepared.model;
+        self.note_body_origins();
         if let Ok(mut cache) = self.world_cache.lock() {
             *cache = prepared.world_cache;
         }

@@ -245,13 +245,77 @@ pub struct RecordBody {
 }
 
 /// A body as its kernel writes it to be kept in a design ([`crate::HeldBody::write_form`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KernelForm {
     /// The kernel's name.
     pub kernel: String,
     /// The version of the kernel that wrote it.
     pub version: String,
     pub text: String,
+    /// What that kernel measured of the body when it was written. Whoever keeps the form asks
+    /// [`crate::HeldBody::measures`] for it; the kernel itself leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<FormMeasures>,
+}
+
+/// A body's volume, area and box as its kernel measures them, each with how far off it can be. A
+/// later version of the kernel that computes a surface otherwise shows by them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FormMeasures {
+    /// mm³.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<Measured>,
+    /// mm².
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<Measured>,
+    /// mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<MeasuredBox>,
+}
+
+/// A value, and how far the true one can be from it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Measured {
+    pub value: f64,
+    pub error: f64,
+}
+
+/// A box, and how far each of its sides can be from the true one's.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredBox {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub error: f64,
+}
+
+impl FormMeasures {
+    /// These without what says nothing: a value or an error that is not finite, which the file could not
+    /// hold either, or an error below zero.
+    #[must_use]
+    pub fn sound(self) -> FormMeasures {
+        let bound = |error: f64| error.is_finite() && error >= 0.0;
+        let value = |m: Option<Measured>| m.filter(|m| m.value.is_finite() && bound(m.error));
+        let bounds = self.bounds.filter(|b| b.min.iter().chain(&b.max).all(|x| x.is_finite()) && bound(b.error));
+        FormMeasures { volume: value(self.volume), area: value(self.area), bounds }
+    }
+
+    /// What `now` says otherwise than these, by more than both can be off: `None` where nothing does.
+    /// What one of the two lacks is not compared.
+    pub fn otherwise_than(&self, now: &FormMeasures) -> Option<String> {
+        let apart = |was: f64, now: f64, error: f64| (was - now).abs() > error;
+        let value = |what: &str, unit: &str, was: Option<Measured>, now: Option<Measured>| {
+            let (was, now) = (was?, now?);
+            apart(was.value, now.value, was.error + now.error).then(|| format!("{what} {} {unit}, saved with {} {unit}", now.value, was.value))
+        };
+        let bounds = || {
+            let (was, now) = (self.bounds?, now.bounds?);
+            let mut sides = was.min.iter().chain(&was.max).zip(now.min.iter().chain(&now.max));
+            sides.any(|(a, b)| apart(*a, *b, was.error + now.error)).then(|| "another extent than it was saved with".to_owned())
+        };
+        let found = [value("volume", "mm³", self.volume, now.volume), value("area", "mm²", self.area, now.area), bounds()];
+        let found: Vec<String> = found.into_iter().flatten().collect();
+        (!found.is_empty()).then(|| found.join("; "))
+    }
 }
 
 impl RecordBody {

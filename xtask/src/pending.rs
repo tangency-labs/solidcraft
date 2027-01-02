@@ -137,7 +137,7 @@ fn plan_locales(root: &Path) -> Result<Plan, String> {
                 if let Some(other) = added_by.get(&(locale.clone(), id.clone())) {
                     problems.push(format!("{name}: `{id}` ({locale}) is also added by {other}"));
                 } else if catalogs[locale].contains_key(id) || shared.contains_key(id) {
-                    problems.push(format!("{name}: `{id}` is already in {locale}.json (rename the new id, or edit the catalog)"));
+                    problems.push(format!("{name}: `{id}` is already in {locale}.json: if main has this text now, delete it here, else rename the new id or edit the catalog"));
                 } else {
                     added_by.insert((locale.clone(), id.clone()), name.clone());
                     if let Some(catalog) = catalogs.get_mut(locale) {
@@ -217,7 +217,7 @@ fn merged_attribution(root: &Path) -> Result<Option<String>, String> {
     for (name, row) in &rows {
         let Some(file) = row_file(row) else { continue };
         if let Some(other) = seen.get(file) {
-            problems.push(format!("{name}: `{file}` already has a row in {other}"));
+            problems.push(format!("{name}: `{file}` already has a row in {other}: delete this one, or edit that row"));
         } else {
             seen.insert(file.to_string(), name.clone());
         }
@@ -294,6 +294,13 @@ mod tests {
         assert!(!root.join("assets/locales/pending/one.json").exists() && !root.join("assets/locales/pending/two.json").exists());
         assert!(root.join("assets/locales/pending/README.md").exists());
         assert!(locale_messages(&root, "en").unwrap().is_empty());
+        // A change made before the fold brings a folded text again, as it was or with other words.
+        for text in ["A", "Another"] {
+            put(&root, "assets/locales/pending/late.json", &format!(r#"{{"en": {{"a": "{text}"}}}}"#));
+            assert!(check_locales(&root).unwrap_err().contains("late.json: `a` is already in en.json"));
+            assert!(fold_locales(&root).is_err());
+            assert_eq!(std::fs::read_to_string(root.join("assets/locales/en.json")).unwrap(), en);
+        }
     }
 
     #[test]
@@ -301,7 +308,7 @@ mod tests {
         let root = tree(&[("en", "{\n  \"b\": \"B\"\n}\n")]);
         put(&root, "assets/locales/pending/one.json", r#"{"en": {"b": "again"}}"#);
         let err = fold_locales(&root).unwrap_err();
-        assert!(err.contains("`b` is already in en.json"), "{err}");
+        assert!(err.contains("`b` is already in en.json: if main has this text now, delete it here"), "{err}");
         assert!(root.join("assets/locales/pending/one.json").exists());
         assert_eq!(std::fs::read_to_string(root.join("assets/locales/en.json")).unwrap(), "{\n  \"b\": \"B\"\n}\n");
 
@@ -326,7 +333,7 @@ mod tests {
         assert!(!root.join("attribution/pending/x.md").exists());
 
         put(&root, "attribution/pending/z.md", "| a.png | you | own | MIT |\n");
-        assert!(check_attribution(&root).unwrap_err().contains("already has a row"));
+        assert!(check_attribution(&root).unwrap_err().contains("already has a row in ATTRIBUTION.md: delete this one"));
         put(&root, "attribution/pending/z.md", "a stray note\n");
         assert!(check_attribution(&root).is_err());
     }

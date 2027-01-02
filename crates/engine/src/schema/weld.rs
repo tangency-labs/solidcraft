@@ -1961,6 +1961,285 @@ mod tests {
         }
     }
 
+    /// A groove depth given with a weld's symbol is in the command's published schema, saved, read
+    /// back and written left of the weld size under AWS, and stays with the weld when its other data
+    /// is edited, or when it is replaced with no symbol given. A symbol built from the settings
+    /// never has one of its own. One with no weld size beside it is refused.
+    #[test]
+    fn weld_symbol_given_with_a_groove_depth_keeps_it() {
+        use solidcraft_feature_weld::symbol_drawing::{Convention, Style};
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let mut weld =
+            json!({"weld_type":"butt","groove":"v","penetration":"partial","size":{"s":16},"path":{"sketch":sketch,"curves":line["curves"]}});
+        let written = |s: &Session, n: usize| {
+            let number = |v: f64| Ok((format!("{v}"), v));
+            let symbol = s.doc.welds[n].symbol.clone().unwrap();
+            let drawn = symbol.draw(Convention::AwsA2_4_2020, Style::default(), number, |t, h| t.len() as f64 * h * 0.6).unwrap();
+            drawn.text.into_iter().map(|t| t.text).collect::<Vec<_>>()
+        };
+        s.execute("weld.create", &weld).unwrap();
+        assert!(written(&s, 0).contains(&"(16)".to_owned()), "{:?}", written(&s, 0));
+        let mut symbol = serde_json::to_value(&s.doc.welds[0].symbol).unwrap();
+        assert!(symbol["arrow_side"].get("groove_depth_mm").is_none(), "never worked out: {symbol}");
+        symbol["arrow_side"]["groove_depth_mm"] = json!(10);
+        weld["symbol"] = symbol;
+        let schema = serde_json::to_value(input_schema_for::<WeldCreateParams>()).unwrap();
+        assert!(conforms(&schema, &schema, &json!({"weld_type":"butt","symbol":weld["symbol"]})), "{}", weld["symbol"]);
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        assert!(written(&s, 1).contains(&"10(16)".to_owned()), "{:?}", written(&s, 1));
+        s.execute("weld.edit", &json!({"ids":[id],"set":{"position":"PA"}})).unwrap();
+        assert!(written(&s, 1).contains(&"10(16)".to_owned()), "{:?}", written(&s, 1));
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.welds, s.doc.welds, "saved and read back");
+        // replaced as Edit Weld does with a size it cannot work out itself, then with a symbol given
+        let mut again = weld.clone();
+        (again["replace"], again["size"], again["symbol"]) = (json!(id), json!({"s":"7 mm + 7 mm"}), json!(null));
+        s.execute("weld.create", &again).unwrap();
+        assert!(written(&s, 1).contains(&"10(14)".to_owned()), "{:?}", written(&s, 1));
+        again["symbol"] = serde_json::to_value(&s.doc.welds[0].symbol).unwrap();
+        s.execute("weld.create", &again).unwrap();
+        assert!(written(&s, 1).contains(&"(16)".to_owned()), "as given: {:?}", written(&s, 1));
+        weld["symbol"]["arrow_side"]["size"] = json!(null);
+        let before = s.doc.clone();
+        let refused = s.execute("weld.create", &weld);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("groove depth")), "{refused:?}");
+        assert_eq!(s.doc, before);
+    }
+
+    /// A groove depth does not stop its symbol following the weld: the size it stands beside is built
+    /// again when a named parameter changes, and the tail when the position does.
+    #[test]
+    fn weld_symbol_with_a_groove_depth_follows_its_weld() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [40, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("parameters.add", &json!({"name":"reach","expression":"14 mm"})).unwrap();
+        let mut weld =
+            json!({"weld_type":"butt","groove":"v","penetration":"partial","size":{"s":"reach"},"path":{"sketch":sketch,"curves":line["curves"]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        weld["symbol"] = serde_json::to_value(&s.doc.welds[0].symbol).unwrap();
+        weld["symbol"]["arrow_side"]["groove_depth_mm"] = json!(10);
+        weld["replace"] = json!(id);
+        s.execute("weld.create", &weld).unwrap();
+        s.execute("parameters.change", &json!({"name":"reach","expression":"12 mm"})).unwrap();
+        s.execute("weld.edit", &json!({"ids":[id],"set":{"position":"PA"}})).unwrap();
+        let record = &s.doc.welds[0];
+        let mut built = record.settings.symbol().unwrap();
+        assert!(built.text().unwrap().contains("butt penetration=12 mm"), "{}", built.text().unwrap());
+        built.arrow_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+        assert_eq!(record.symbol, Some(built));
+        assert_eq!(record.settings.position.as_deref(), Some("PA"));
+        let tail = |s: &Session| s.doc.welds[0].symbol.as_ref().unwrap().tail.clone().unwrap_or_default();
+        assert!(tail(&s).split('/').any(|part| part == "PA"), "{}", tail(&s));
+
+        // a gap changed by less than a weld is told apart by is saved as it was, and the symbol is
+        // built on that: it still follows the weld
+        for gap in [2.04998, 2.05002] {
+            weld["root_gap"] = json!(gap);
+            s.execute("weld.create", &weld).unwrap();
+            weld.as_object_mut().unwrap().remove("symbol");
+        }
+        assert_eq!(s.doc.welds[0].settings.root_gap, Some(2.04998));
+        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().groove_depth_mm, Some(10.0));
+        s.execute("weld.edit", &json!({"ids":[id],"set":{"position":"PC"}})).unwrap();
+        assert!(tail(&s).split('/').any(|part| part == "PC"), "{}", tail(&s));
+    }
+
+    /// A fillet of throat 5 with a partial V of its own on the other side, a groove depth given on the V:
+    /// made in an AWS design, or in an ISO one switched to AWS, the fillet's callout is its leg, 5√2,
+    /// and the V keeps its depth. A throat of 80 m has a leg past the largest size, 100 m, so that
+    /// switch is refused and changes nothing.
+    #[test]
+    fn weld_symbol_with_a_groove_depth_takes_the_other_sides_leg_under_aws() {
+        const AWS: &str = "aws_a2_4_2020";
+        const ISO: &str = "iso2553_2019_a";
+        // (`alone`: the symbol given is the V's only, so not the one the settings make)
+        for (first, throat, alone) in [(AWS, 5.0, false), (ISO, 5.0, false), (ISO, 80_000.0, false), (ISO, 80_000.0, true)] {
+            let mut s = Session::default();
+            s.execute("weld.standard", &json!({"standard":first})).unwrap();
+            let mut weld = json!({"weld_type":"fillet","face":"flat","size":{"a":throat},"symbol_standard":first,"both_sides":true,
+                "other_side":{"weld_type":"butt","groove":"v","penetration":"partial","size":{"s":16}}});
+            // (as a design with no standard makes it, by its throat)
+            let mut symbol = crate::cmd::weld::settings_of(&Session::default(), &weld).unwrap().symbol().unwrap();
+            symbol.other_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+            if alone {
+                symbol.arrow_side = None;
+            }
+            weld["symbol"] = serde_json::to_value(&symbol).unwrap();
+            let (settings, symbol) = crate::cmd::weld::settings_from(&s, "weld.create", &weld, None).unwrap();
+            let doc = s.doc_mut();
+            let id = doc.allocate_id().unwrap();
+            doc.welds.push(solidcraft_doc::weld::WeldRecord {
+                id,
+                number: 1,
+                label: None,
+                settings,
+                symbol,
+                symbol_place: None,
+                suppressed: false,
+                symbol_deleted: false,
+                review: None,
+                tests: Vec::new(),
+            });
+            let before = s.doc.clone();
+            let switched = s.execute("weld.standard", &json!({"standard":AWS}));
+            if throat > 5.0 {
+                assert!(switched.as_ref().is_err_and(|e| e.to_string().contains("cannot be sized by its leg")), "{alone}: {switched:?}");
+                assert_eq!(s.doc, before);
+                continue;
+            }
+            switched.unwrap();
+            let text = s.doc.welds[0].symbol.as_ref().unwrap().text().unwrap();
+            assert!(text.contains("leg=7.07") && text.contains("groove depth=10 mm"), "{first}: {text}");
+        }
+    }
+
+    /// A groove depth is never lost without a word. Under AWS a fillet opposite whose leg is past the
+    /// largest size is refused, and one of throat 5 is taken. Replacing the weld with no symbol
+    /// given is refused where the depth on either side has no place in the symbol built again: none
+    /// can be built, it has no such side, or the groove has no weld size. Each changes nothing.
+    /// With the symbol given too, the weld is replaced.
+    #[test]
+    fn weld_with_a_groove_depth_is_refused_where_the_depth_would_be_lost() {
+        let with = |base: &serde_json::Value, more: serde_json::Value| {
+            let mut p = base.clone();
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            p
+        };
+        // Part 1: bevelled T-joint under AWS, with a fillet on the other side
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":80,"width":60,"height":10,"corner":[-40,-30,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":12,"width":60,"height":30,"corner":[-6,-30,10],"operation":"new","body_name":"Web"})).unwrap();
+        s.execute("solid.chamfer", &json!({"body":"Web","edges":[[6, 0, 10]],"distance":6})).unwrap();
+        let web = s.world_state().unwrap().body("Web").unwrap().body.clone();
+        let bevel = web.face_hits_by_ray([20.0, 0.0, 13.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let tee = json!({
+            "weld_type":"butt",
+            "groove":"bevel",
+            "penetration":"partial",
+            "size":{"s":5},
+            "picks":{"groove":[{"body":"Web","index":bevel.face,"face":bevel.point}]}
+        });
+        for throat in [80_000.0, 5.0] {
+            let mut p = with(&tee, json!({"both_sides":true,"other_side":{"weld_type":"fillet","face":"flat","size":{"a":throat}}}));
+            let mut symbol = crate::cmd::weld::settings_of(&Session::default(), &p).unwrap().symbol().unwrap();
+            symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(5.0);
+            p["symbol"] = serde_json::to_value(&symbol).unwrap();
+            let before = s.doc.clone();
+            let made = s.execute("weld.create", &p);
+            if throat > 5.0 {
+                assert!(made.as_ref().is_err_and(|e| e.to_string().contains("sizes a fillet by its leg")), "{made:?}");
+                assert_eq!(s.doc, before);
+            } else {
+                made.unwrap();
+                assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().groove_depth_mm, Some(5.0));
+            }
+        }
+
+        // Part 2: double-sided groove on two butt plates; replacing without a symbol refuses any change that would drop a depth
+        let mut s = Session::default();
+        for (name, x) in [("A", -100), ("B", 1)] {
+            s.execute("solid.box", &json!({"length":99,"width":60,"height":40,"corner":[x,-30,0],"operation":"new","body_name":name})).unwrap();
+        }
+        let a = s.world_state().unwrap().body("A").unwrap().body.clone();
+        let (_, end) = a.nearest_face([-1.0, 0.0, 20.0].into()).unwrap();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let weld = json!({
+            "weld_type":"butt",
+            "groove":"v",
+            "penetration":"partial",
+            "size":{"s":16},
+            "picks":{"groove":[{"body":"A","index":end,"face":[-1, 0, 20]}]}
+        });
+        let two = with(&weld, json!({"both_sides":true}));
+        let id = s.execute("weld.create", &two).unwrap()["id"].as_u64().unwrap();
+        let mut symbol = s.doc.welds[0].symbol.clone().unwrap();
+        symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+        symbol.other_side.as_mut().unwrap().groove_depth_mm = Some(12.0);
+        s.execute("weld.create", &with(&two, json!({"replace":id,"symbol":symbol}))).unwrap();
+        s.execute("weld.create", &with(&two, json!({"replace":id}))).unwrap();
+        assert_eq!(s.doc.welds[0].symbol.as_ref(), Some(&symbol), "both kept");
+        let bevel_other = json!({"weld_type":"butt","groove":"bevel","penetration":"partial","size":{"s":16}});
+        for change in [
+            json!({"both_sides":false}),
+            json!({"both_sides":false,"root":"backing_run","spans":{"count":2,"length_mm":10,"pitch_mm":30}}),
+            json!({"other_side":bevel_other}),
+            json!({"penetration":"full","size":{"h":1}}),
+        ] {
+            let p = with(&with(&two, change.clone()), json!({"replace":id}));
+            let before = s.doc.clone();
+            let refused = s.execute("weld.create", &p);
+            assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("groove depth")), "{change}: {refused:?}");
+            assert_eq!(s.doc, before, "{change}");
+        }
+        let mut one_symbol = crate::cmd::weld::settings_of(&s, &weld).unwrap().symbol().unwrap();
+        one_symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+        s.execute("weld.create", &with(&weld, json!({"replace":id,"symbol":one_symbol}))).unwrap();
+        assert_eq!(s.doc.welds[0].symbol.as_ref(), Some(&one_symbol));
+    }
+
+    /// A weld replaced with neither its groove nor its symbol named takes the groove its plates are cut
+    /// to first: the depth stays on that groove. Where a groove kind was set by hand on square plates,
+    /// omitting `symbol` keeps both the by-hand sign and the depth, while resetting `symbol` to `null`
+    /// is refused because the plates' square groove cannot hold a groove depth.
+    #[test]
+    fn weld_replaced_keeps_its_groove_depth_on_the_groove_its_plates_have() {
+        use solidcraft_feature_weld::symbol_drawing::Kind;
+        for chamfer in [true, false] {
+            let mut s = Session::default();
+            for (name, x) in [("A", -100), ("B", 2)] {
+                s.execute("solid.box", &json!({"length":98,"width":60,"height":6,"corner":[x,-30,0],"operation":"new","body_name":name})).unwrap();
+            }
+            if chamfer {
+                s.execute("solid.chamfer", &json!({"body":"B","edges":[[2, 0, 6]],"distance":3})).unwrap();
+            }
+            let a = s.world_state().unwrap().body("A").unwrap().body.clone();
+            let (_, end) = a.nearest_face([-2.0, 0.0, 3.0].into()).unwrap();
+            let mut weld =
+                json!({"weld_type":"butt","penetration":"partial","size":{"s":3},"picks":{"groove":[{"body":"A","index":end,"face":[-2, 0, 3]}]}});
+            let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+            let groove = s.doc.welds[0].settings.groove.clone();
+            // 3 of 6 cut from one plate alone: a bevel with a broad root face, half a Y
+            let (named, kind) = if chamfer { ("hy", Kind::BevelBroadRootButt) } else { ("square", Kind::SquareButt) };
+            assert_eq!(groove, named);
+            // (on the square plates, a depth given with a V's symbol sets that sign by hand)
+            let mut symbol = s.doc.welds[0].settings.symbol().unwrap();
+            if !chamfer {
+                symbol.arrow_side.as_mut().unwrap().kind = Kind::SingleVButt;
+            }
+            symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(3.0);
+            weld["replace"] = json!(id);
+            let mut given = weld.clone();
+            given["symbol"] = serde_json::to_value(&symbol).unwrap();
+            s.execute("weld.create", &given).unwrap();
+            assert_eq!(s.doc.welds[0].symbol.as_ref(), Some(&symbol));
+            if !chamfer {
+                // Omitting `symbol` keeps the by-hand V sign and its groove depth.
+                s.execute("weld.create", &weld).unwrap();
+                assert_eq!(s.doc.welds[0].symbol.as_ref(), Some(&symbol));
+                // Clearing the by-hand symbol (`symbol: null`) falls back to the plates' square
+                // groove, which cannot hold a groove depth and is refused.
+                let mut reset = weld.clone();
+                reset["symbol"] = serde_json::Value::Null;
+                let refused = s.execute("weld.create", &reset);
+                assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("groove depth")), "{refused:?}");
+                assert_eq!(s.doc.welds[0].symbol.as_ref(), Some(&symbol));
+                continue;
+            }
+            s.execute("weld.create", &weld).unwrap();
+            let mut built = s.doc.welds[0].settings.symbol().unwrap();
+            built.arrow_side.as_mut().unwrap().groove_depth_mm = Some(3.0);
+            assert_eq!(built.arrow_side.as_ref().unwrap().kind, kind);
+            assert_eq!(s.doc.welds[0].symbol, Some(built), "{groove}");
+        }
+    }
+
     /// A floating fillet's angle read from a plane or a direction, at a line along x drawn on XY (its
     /// first leg along y): a plane tilted 60 degrees from the sketch, saved as 60 (legs 6: 18 sin 60 x 40
     /// mm³); XZ stands square to it, 90; (0, 1, 1) leans 45. XY (the sketch's own plane), YZ (square to

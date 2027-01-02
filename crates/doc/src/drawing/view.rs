@@ -701,6 +701,8 @@ pub struct ResolvedView {
     pub hide_bodies: Setting<Option<HiddenBodies>>,
     /// Which bodies it draws: every one, or only those the design shows (#22107).
     pub shows: Setting<Shows>,
+    /// Whether it leaves out the lines of the bodies whose edge lines the design hides (#37057).
+    pub follow_edge_lines: Setting<bool>,
     /// The line group its lines are drawn in: the chain's, else its sheet's, else the drawing's.
     pub line_group: Setting<LineGroup>,
     /// The line weights its lines are drawn with (#25625): its sheet's over the drawing's.
@@ -1436,19 +1438,33 @@ impl Drawing {
         require(chain.len() < MAX_VIEW_DEPTH, || format!("a chain of views is at most {MAX_VIEW_DEPTH} views"))?;
         let pictorial = matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Pictorial { .. }));
         require(!pictorial, || "not supported yet: a view projected from a pictorial view".into())?;
-        let flat = matches!(chain.last().map(|end| &end.kind), Some(ViewKind::Flat { .. }));
-        require(!flat, || "not supported yet: a view made from a flat pattern view".into())?;
         let detail = matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { .. }));
-        require(!detail, || "not supported yet: a view made from a detail view".into())
+        require(!detail, || "not supported yet: a view made from a detail view".into())?;
+        let flat = matches!(chain.last().map(|end| &end.kind), Some(ViewKind::Flat { .. }));
+        require(!flat, || "not supported yet: a view made from a flat pattern view".into())
     }
 
     /// Whether a detail view can be made of view `parent`: one a view can be made from
-    /// ([`Self::can_project_from`]). A detail of a section view keeps its cut ([`Self::resolve_view`]).
-    /// One of a pictorial view is refused in its own words: nothing is projected from it.
+    /// ([`Self::can_project_from`]), or a flat pattern view (#35304): a detail draws a region of its
+    /// parent on the parent's own plane, so it needs no model view to turn. A detail of a section view
+    /// keeps its cut ([`Self::resolve_view`]). One of a pictorial view is refused in its own words:
+    /// nothing is projected from it.
     pub fn can_detail(&self, parent: u64) -> Result<()> {
-        let pictorial = matches!(self.view(parent).map(|view| &view.kind), Some(ViewKind::Pictorial { .. }));
+        let kind = self.view(parent).map(|view| &view.kind);
+        // A flat pattern view ends its chain, so there is always room for one view more.
+        if matches!(kind, Some(ViewKind::Flat { .. })) {
+            return Ok(());
+        }
+        let pictorial = matches!(kind, Some(ViewKind::Pictorial { .. }));
         require(!pictorial, || "not supported yet: a detail view of a pictorial view; one of a base view that looks the same way works".into())?;
         self.can_make_from(parent)
+    }
+
+    /// The body whose flat view `id` draws: a flat pattern view's, or that of the one it is a detail of.
+    pub fn flat_body_of(&self, id: u64) -> Option<&str> {
+        let view = self.view(id)?;
+        let drawn = if let ViewKind::Detail { parent, .. } = &view.kind { self.view(*parent)? } else { view };
+        if let ViewKind::Flat { body, .. } = &drawn.kind { Some(body) } else { None }
     }
 
     /// Whether a section view can be made of view `parent`: one a view can be made from
@@ -1553,6 +1569,7 @@ impl Drawing {
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
             shows: or_default(&chain, |s| s.shows, Shows::All),
+            follow_edge_lines: or_default(&chain, |s| s.follow_edge_lines, false),
             line_group,
             line_weights: sheet.map_or(self.line_weights, |sheet| sheet.line_weights.over(self.line_weights)),
             reference_shown_percent: chain.first().map_or(0.0, |view| view.reference_shown_percent),

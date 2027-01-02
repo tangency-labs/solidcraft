@@ -807,7 +807,8 @@ fn resolve_uncaptured_on(s: &mut Session, analysis: joints::Analysis, layout: &m
     recouple_from_settled(s);
     settle_cams(s, |s| {
         let sol = solution_on(&s.doc, &s.model.state(), &BTreeMap::new(), analysis, layout);
-        apply_solution(s, &sol, false);
+        // A reach that stored values has a design of its own: it is not copied again.
+        apply_solution_in_place(s, &sol);
         sol
     })
 }
@@ -887,9 +888,9 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
         if let Some(mut next) = s.doc.with_joint_solution(sol) {
             #[cfg(test)]
             solve_counts::copied();
-            let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
+            let before = placed_by(sol, &s.doc.occurrences);
             let carried = if adjust_base { Default::default() } else { carried_along(&s.doc, sol) };
-            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, adjust_base, s);
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, &before, &carried, adjust_base, s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
             after_solution_moved(s, &moved, follow);
@@ -903,15 +904,15 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     if sol.world.is_empty() && sol.placed.is_empty() {
         return;
     }
-    let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
     let Some(doc) = std::sync::Arc::get_mut(&mut s.doc) else { return apply_solution(s, sol, false) };
+    let before = placed_by(sol, &doc.occurrences);
     if !doc.apply_joint_solution(sol) {
         return;
     }
     // Asked before the occurrences are taken out of the design.
     let carried = carried_along(doc, sol);
     let mut occurrences = std::mem::take(&mut doc.occurrences);
-    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, false, s);
+    let (moved, follow) = moved_by_solution(&mut occurrences, &before, &carried, false, s);
     // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
     // lets them go.
     s.doc_mut().occurrences = occurrences;
@@ -928,11 +929,18 @@ fn carried_along(doc: &solidcraft_doc::Document, sol: &joints::Solution) -> std:
 /// and its placement before and after.
 type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
 
-/// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
-/// an exploded view that follow them. `carried`: the parts [`carried_along`] gives.
+/// The occurrences `sol` places, by where they are in the list, and where each is now: a solution
+/// writes to no other.
+fn placed_by(sol: &joints::Solution, occurrences: &[solidcraft_doc::Occurrence]) -> Vec<(usize, solidcraft_doc::Mat)> {
+    occurrences.iter().enumerate().filter(|(_, o)| sol.world.contains_key(&o.id)).map(|(at, o)| (at, o.transform)).collect()
+}
+
+/// The occurrences a solution moved (`next`, against where those it places were `before`:
+/// [`placed_by`]), and the moves of an exploded view that follow them. `carried`: the parts
+/// [`carried_along`] gives.
 fn moved_by_solution(
     next: &mut [solidcraft_doc::Occurrence],
-    before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
+    before: &[(usize, solidcraft_doc::Mat)],
     carried: &std::collections::HashSet<u64>,
     adjust_base: bool,
     s: &Session,
@@ -943,8 +951,9 @@ fn moved_by_solution(
     // carries onto the part's new placement (#25873). Both maps move together, so the
     // entry still reads as the view's display-only one (#9736).
     let mut follow = Vec::new();
-    for (n, (id, transform)) in next.iter_mut().zip(before) {
-        if n.id == id && n.transform != transform {
+    for &(at, transform) in before {
+        let Some(n) = next.get_mut(at) else { continue };
+        if n.transform != transform {
             if adjust_base {
                 let next_transform = n.transform;
                 n.adjust_base_for_direct_move(&transform, &next_transform);
@@ -957,8 +966,6 @@ fn moved_by_solution(
             if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
                 follow.push((n.id, *m, transform, n.transform));
             }
-        } else if n.id != id {
-            moved.insert(n.id);
         }
     }
     (moved, follow)
@@ -3261,8 +3268,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     let name = j.name.clone();
     // A new joint starts shown, even if a stale visibility entry came from an older design.
     s.visibility.hidden_joints.retain(|h| *h != id);
-    // Where every part stood before the joint, for the capture of the move it makes.
+    // Where every part stood before the joint, and started the timeline, for the capture of the
+    // move it makes.
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let starts: BTreeMap<u64, solidcraft_doc::Mat> = s.doc.occurrences.iter().filter_map(|o| Some((o.id, o.base_transform?))).collect();
     s.doc_mut().assembly.joints.push(j);
     let mut sol = if let Some((origin, _)) = &fixed_face
         && match_kind == Some(JointKind::LineOnPlane)
@@ -3323,8 +3332,21 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
                 .any(|o| o.id == *occ && o.transform.iter().flatten().zip(was.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9))
         })
         .collect();
-    let marker =
-        if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
+    let marker = if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) {
+        // The solve moved each part's start along with it. The marker records that move, so a
+        // part an earlier marker placed starts where it did, or the move would count twice. A move
+        // a marker can't record stays in the start, or it would be kept nowhere.
+        for (id, was) in &moved {
+            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)
+                && crate::occurrences::captured_delta_move(*id, was, &o.transform).is_some()
+            {
+                o.base_transform = starts.get(id).copied();
+            }
+        }
+        super::component::capture_now(s, &moved, &[id], &[id])?
+    } else {
+        None
+    };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
 }
 
@@ -4108,7 +4130,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
             .collect()
     };
-    let before = super::motion::positions(s);
+    let before = s.doc.clone();
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
     } else {
@@ -4158,7 +4180,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by_contact,
         stopped_by_loop,
         stopped_by_budget,
-        moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
+        moved: !super::motion::moved_between(&before, &s.doc).is_empty(),
         requested: None,
         held: None,
         followed: Vec::new(),
@@ -4175,13 +4197,17 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.followed = followed;
     }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
-        // The solver closes an import's rigid group as a loop. The lock is what stopped the drive,
-        // and `reason` says so: no loop the user made did (#40329).
-        if !out.moved && out.stopped_by_loop.is_some() && s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some() {
+        let stuck = cannot_move(s, &sol, id);
+        // A joint that can't move whatever its values was not stopped by a loop: `reason` says why.
+        // The solver closes an import's rigid group as a loop too (#40329).
+        if !out.moved
+            && out.stopped_by_loop.is_some()
+            && (matches!(stuck, Some((_, None))) || s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some())
+        {
             out.stopped_by_loop = None;
         }
         out.requested = Some(named_value_list(j, &requested));
-        if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
+        if let Some((why, unconnected)) = stuck {
             out.reason = Some(why);
             out.unconnected = unconnected;
             if out.unconnected.is_some() {
@@ -4201,7 +4227,8 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         out.warnings.extend(links_at_limits(s));
-        let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
+        let stuck = out.reason.as_deref().filter(|_| !out.moved);
+        let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r, stuck) };
         if let Some(first) = held.first()
             && !out.moved
             && out.reason.is_none()
@@ -4332,8 +4359,9 @@ pub(crate) fn link_sets(s: &Session, j: &Joint, i: usize) -> Option<(String, (u6
 
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
-/// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
-fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value) -> Vec<HeldValue> {
+/// contact or a closed loop stopped the motion short. `stuck` is why the joint can't move at all,
+/// which is no loop's doing. Degrees and mm, as `values` (#9742).
+fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value, stuck: Option<&str>) -> Vec<HeldValue> {
     let active = s.doc.active_assembly();
     let now = joints::joint_values(&active.assembly).remove(&j.id).unwrap_or_else(|| j.values.clone());
     let names = j.kind.dofs();
@@ -4356,7 +4384,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
             format!("{name} stopped at contact")
         } else if r["stopped_by_loop"].is_object() {
             let locked = s.doc.locked_together(j.a.occurrence, j.b.occurrence);
-            locked.unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
+            locked.or_else(|| stuck.map(str::to_string)).unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
         } else if r.get("stopped_by_budget").is_some_and(Value::is_object) {
             format!("{name} stopped where the contact check ran out of budget")
         } else {
@@ -4478,7 +4506,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
         .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
         .collect();
-    let before = super::motion::positions(s);
+    let before = s.doc.clone();
     // Only the joints that start elsewhere than the design has them: a `from` that names where
     // they are already changes nothing (and so adds no undo step).
     let from: Vec<(u64, Vec<f64>)> =
@@ -4619,7 +4647,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         error_deg,
         reached: there,
         values,
-        moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
+        moved: !super::motion::moved_between(&before, &s.doc).is_empty(),
         stopped_by_limit,
         stopped_by_loop: reached.stopped_by_loop.filter(|_| !stopped_first).and_then(name).map(|j| ReachLoopStop { joint: j.name.clone() }),
         stopped_by_expression,

@@ -306,9 +306,11 @@ fn placed_canvases_filtered(app: &SolveApp, decals_only: bool) -> Vec<(&Canvas, 
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
         // edit stays in sight. So does one whose points are being picked (Calibrate and
-        // Straighten): they can lie outside the face (#30270).
+        // Straighten): they can lie outside the face (#30270). One set to show whole is not cut either
+        // (#28785), except in Render, whose finished image shows only the part on the face.
         let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
-        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        let shown =
+            if decal && !picking && (decals_only || !c.whole) { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         if decals_only && shown.as_ref().is_some_and(|region| region.is_empty()) {
             continue;
         }
@@ -859,6 +861,40 @@ mod codec_tests {
 
         h.app.tree.canvas_panel = None;
         assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face again");
+    }
+
+    /// The Canvas panel's "Show the whole picture" shows a picture past its face, and cuts it to
+    /// the face again (#28785). It stays after the panel closes, and a picture on a plane, which
+    /// always shows whole, does not offer it.
+    #[test]
+    fn a_picture_on_a_face_shows_whole_when_asked() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 100, "name": "Decal"})).unwrap();
+        h.app.run("canvas.insert", json!({"path": data, "plane": "XZ", "name": "Reference"})).unwrap();
+        let ids: Vec<_> = h.app.session.doc.canvases.iter().map(|c| c.id).collect();
+        let cut = |h: &crate::scenario::Harness| super::gpu_images(&h.app)[0].region.is_some();
+        assert!(cut(&h), "cut to the face to start with");
+        let undo = h.app.session.undo.len();
+        for (whole, steps) in [(true, 1), (false, 2)] {
+            h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, ids[0], false));
+            h.frames(3);
+            h.step(&json!({"widget": "Show the whole picture"})).unwrap();
+            h.app.tree.canvas_panel = None;
+            h.frames(2);
+            assert_eq!((h.app.session.doc.canvases[0].whole, cut(&h)), (whole, !whole));
+            assert_eq!(h.app.session.undo.len(), undo + steps, "one undo step each");
+        }
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, ids[1], false));
+        h.frames(3);
+        assert!(h.widget("Flip").is_some() && h.widget("Show the whole picture").is_none(), "a picture on a plane has no such row");
     }
 
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,

@@ -2887,6 +2887,31 @@ mod tests {
         }
     }
 
+    /// A TEXT comes in as the characters its codes stand for (#46151), inside a block too. One with
+    /// a code the decoder does not take keeps its raw text, apart from the diameter sign.
+    #[test]
+    fn sketch_import_reads_the_character_codes_of_a_text() {
+        let texts = |value: &str| -> Vec<String> {
+            let text = format!("0\nTEXT\n10\n1\n20\n2\n40\n3\n1\n{value}\n");
+            let dxf = format!(
+                "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{text}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{text}0\nINSERT\n2\nB\n10\n5\n20\n5\n0\nENDSEC\n0\nEOF\n"
+            );
+            read_dxf(&dxf).unwrap().into_iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text) } else { None }).collect()
+        };
+        for (value, shown) in [
+            ("90%%d", "90°"),
+            (r"Gr\U+00F6\U+00DFe", "Größe"),
+            (r"Ma\U+00DF 7%%p0.2", "Maß 7±0.2"),
+            ("50%%% %%c8", "50% ⌀8"),
+            // An underline code, half a surrogate pair and a code cut short are not decoded.
+            ("%%uA%%u 90%%d %%c8", "%%uA%%u 90%%d ⌀8"),
+            (r"\U+D83D 90%%d", r"\U+D83D 90%%d"),
+            (r"90%%d \U+00", r"90%%d \U+00"),
+        ] {
+            assert_eq!(texts(value), [shown, shown], "{value}");
+        }
+    }
+
     /// A sketch takes MTEXT's text, not its formatting codes; TEXT keeps its backslashes.
     #[test]
     fn sketch_import_reads_formatted_mtext_as_its_text() {
@@ -2900,10 +2925,10 @@ mod tests {
         };
         assert_eq!(
             texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
-            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
+            vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50\u{b0}".to_string()]
         );
         assert_eq!(texts(r"%%c6 %%C8 \U+2300 Ø ∅"), ["⌀6 ⌀8 ⌀ Ø ∅", "⌀6 ⌀8 ⌀ Ø ∅"]);
-        assert_eq!(texts(r"%%%c %%d\P%%c6")[1], "%%%c %%d\n⌀6");
+        assert_eq!(texts(r"%%%c %%d\P%%c6")[1], "%c °\n⌀6");
         // A code the decoder does not take is left as it was read before.
         assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
         // The layered reader reads the same text.
@@ -4201,7 +4226,7 @@ mod tests {
         assert_eq!(source.first_anchor_mm(), Some(Vec2::new(1.0, 2.0)));
         assert_eq!(source.raw_group1(), Some("  C%%d  "));
         let old = read_dxf(source_anchor_text_fixture()).unwrap();
-        assert!(matches!(&old[..], [Geom2::Text { text,at,.. }] if text=="C%%d" && *at==Vec2::new(1.0,2.0)));
+        assert!(matches!(&old[..], [Geom2::Text { text,at,.. }] if text=="C°" && *at==Vec2::new(1.0,2.0)));
     }
 
     #[test]

@@ -2447,6 +2447,80 @@ fn in_bounds_curve_picks_keep_main_points_exactly() {
     assert!(out.is_ok(), "{out:?}");
 }
 
+/// #36093: a refusal that has to search for a size that builds makes the round several times over.
+/// The first pass of a live preview, which runs at every step of a drag, leaves that to the pass once
+/// the inputs stand still, with "Certify geometry" on and off: its refusal names no size. One that is
+/// final but for the size says so; one the proofs may still build (5.5 mm with "Certify geometry"
+/// off) is unretried, as any other. The pass the preview then runs at rest and OK name the size. The
+/// slab ends in a wider drum, whose front top edge has a strip 3 mm wide to round on.
+#[test]
+fn a_drag_leaves_the_search_for_a_size_to_the_pass_after_it() {
+    for (certify, radius, is_final) in [(true, "5.5 mm", true), (true, "6 mm", true), (false, "5.5 mm", false), (false, "6 mm", true)] {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let case = format!("certify {certify}, {radius}");
+            let mut s = Session::default();
+            s.doc_mut().certify_geometry = certify;
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 3, "height": 10, "operation": "new", "body_name": "Slab"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [40, 1.5, 0], "radius": 4, "height": 10, "axis": [0, 0, 1], "operation": "join", "targets": ["Slab"]}),
+            );
+            let fillet = json!({"edges": [[10, 0, 10]], "radius": radius});
+            let cmds = [("solid.fillet".to_string(), fillet.clone())];
+            let Err(first) = s.preview_world_evaluated(&cmds) else { panic!("{case}: past the strip") };
+            assert_eq!((first.is_size_unsearched(), first.is_unretried()), (is_final, !is_final), "{case}: {first}");
+            assert!(!first.to_string().contains("builds at"), "{case}: {first}");
+            let mut rested = s.scratch();
+            if is_final {
+                rested.model.set_preview_at_rest(true);
+            } else {
+                rested.model.set_preview_certified(true);
+            }
+            let Err(shown) = rested.preview_world_evaluated(&cmds) else { panic!("{case}: past the strip") };
+            let said = s.execute("solid.fillet", &fillet).unwrap_err().to_string();
+            assert!(said.contains("it builds at a radius of 2.9"), "{case}: {said}");
+            assert_eq!(shown.to_string(), said, "{case}");
+            assert!(!shown.is_size_unsearched() && !shown.is_unretried(), "{case}: the pass at rest is the last");
+        });
+    }
+}
+
+/// As [`a_drag_leaves_the_search_for_a_size_to_the_pass_after_it`], for one fillet over two bodies,
+/// each rounded on its own thread: the block takes 6 mm, the slab beside it has a strip 3 mm wide.
+#[test]
+fn a_drag_over_two_bodies_leaves_the_search_for_a_size_to_the_pass_after_it() {
+    for certify in [true, false] {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.doc_mut().certify_geometry = certify;
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 20, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Block"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 3, "height": 10, "operation": "new", "body_name": "Slab"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [40, 1.5, 0], "radius": 4, "height": 10, "axis": [0, 0, 1], "operation": "join", "targets": ["Slab"]}),
+            );
+            let fillet = json!({"edges": [[10, 20, 10], [10, 0, 10]], "radius": "6 mm"});
+            let cmds = [("solid.fillet".to_string(), fillet.clone())];
+            let Err(first) = s.preview_world_evaluated(&cmds) else { panic!("certify {certify}: past the strip") };
+            assert!(first.is_size_unsearched(), "certify {certify}: {first}");
+            assert!(!first.to_string().contains("builds at"), "certify {certify}: {first}");
+            let mut rested = s.scratch();
+            rested.model.set_preview_at_rest(true);
+            let Err(shown) = rested.preview_world_evaluated(&cmds) else { panic!("certify {certify}: past the strip") };
+            let said = s.execute("solid.fillet", &fillet).unwrap_err().to_string();
+            assert!(said.contains("it builds at a radius of 2.9"), "certify {certify}: {said}");
+            assert_eq!(shown.to_string(), said, "certify {certify}");
+            assert!(!shown.is_size_unsearched() && !shown.is_unretried(), "certify {certify}: the pass at rest is the last");
+        });
+    }
+}
+
 /// #29568: with "Certify geometry" off, a fillet whose fast preview fails in a way the certified
 /// run builds reports an unretried refusal (`EngineError::is_unretried`), while a settled refusal
 /// (too large) does not. The certified preview pass builds the same round OK builds (adding about
@@ -2486,9 +2560,15 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         }
 
         // A settled refusal (radius far too large for the 2 mm wall) is not marked unretried.
-        let huge = vec![("solid.fillet".to_string(), json!({"body": "Body1", "edges": [edge], "radius": "50 mm"}))];
+        let huge_params = json!({"body": "Body1", "edges": [edge], "radius": "50 mm"});
+        let huge = vec![("solid.fillet".to_string(), huge_params.clone())];
         let Err(huge_err) = s.preview_world_evaluated(&huge) else { panic!("50 mm fillet must fail") };
         assert!(!huge_err.is_unretried(), "a settled TooLarge refusal must not trigger certified retry: {huge_err}");
+        // The pass at rest, which searches for a size it can name, says what OK says.
+        let mut rested = s.scratch();
+        rested.model.set_preview_at_rest(true);
+        let Err(shown) = rested.preview_world_evaluated(&huge) else { panic!("50 mm fillet must fail") };
+        assert_eq!(shown.to_string(), s.execute("solid.fillet", &huge_params).unwrap_err().to_string());
 
         // Certified preview builds the exact round and records an unchecked build for OK.
         let mut scratch = s.scratch();

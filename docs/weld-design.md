@@ -49,7 +49,7 @@ differ, the app has not caught up yet; ask on #24180 before building the other w
   drift) from the standards (ISO 9692-1, ISO 5817, ISO 13920, AWS D1.1,
   resistance-welding fit-up). Every value cites its clause and is user-editable.
 - Fillet angle notices never stop the build. Every fillet gets a strength
-  notice outside 60–120° (EN 1993-1-8 4.3.2.1). A T joint welded from one side
+  notice outside 60–120° (EN 1993-1-8:2005 4.3.2.1, EN 1993-1-8:2024 6.3.2.1). A T joint welded from one side
   also gets a preparation notice outside 70–100° (ISO 9692-1); corner joints stay
   at 60–120°. A web whose foot ends inside the base face is a T; at the base's
   edge, a corner.

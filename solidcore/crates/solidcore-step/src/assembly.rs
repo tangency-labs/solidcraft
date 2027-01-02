@@ -1739,8 +1739,8 @@ impl<'t> Assembly<'t> {
     /// Notes in `reading` the faces that could be read either way, in shells of a solid whose
     /// volume has the certified sign its place rules out: positive for a void, negative for any
     /// other. A sign that is not certified (a volume near zero) says nothing. The estimate
-    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it leaves out the sides of a
-    /// completed face at its poles.
+    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it has no bound, and only a proved
+    /// sign may say that a face was read the wrong way.
     fn note_inside_out(&self, brep: &Brep, shells: &[Vec<(u32, bool)>], kind: Kind, reading: &mut Reading) {
         for (k, shell) in shells.iter().enumerate() {
             let held: Vec<u64> = shell
@@ -3985,6 +3985,15 @@ fn seam_only(uses: &[(u32, bool)]) -> bool {
         }
     }
     !uses.is_empty() && ways.values().all(|n| *n == [1, 1])
+}
+
+/// `loops` is one loop going round two circular seams, `a b a⁻¹ b⁻¹`, each closed on the one
+/// vertex they share: on a surface closed both ways it leaves out nothing but those two circles.
+pub(crate) fn is_circle_seams(loops: &[Bound], asm: &Assembly) -> bool {
+    let [Bound::Edges(uses)] = loops else { return false };
+    let [(a, _), (b, _), (c, _), (d, _)] = uses.as_slice() else { return false };
+    let seam = |e: &u32| asm.edges.get(*e as usize).filter(|x| matches!(x.curve, BCurve::Circle { .. })).map(|x| x.vertices);
+    a == c && b == d && a != b && seam_only(uses) && seam(a).is_some_and(|[s, t]| s == t && seam(b) == Some([s, t]))
 }
 
 /// The loop run the other way.

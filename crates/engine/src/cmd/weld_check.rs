@@ -1,7 +1,7 @@
 //! `inspect.weld_check` (#24180 W69): the welds checked in the model, their beads coloured by their grade in the view.
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::weld_check::{WeldCheckParams, WeldChecked, WeldGrade};
+use crate::schema::weld_check::{WeldCheckParams, WeldChecked, WeldGrade, WeldVents};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::Value;
@@ -39,16 +39,25 @@ fn weld_check(s: &mut Session, p: &Value) -> Result<Value> {
         None if enabled => {}
         _ => s.stop_weld_vents(),
     }
+    // How far the holes are read is looked at before and after the findings are taken, as both can change meanwhile. A
+    // reading that ends then is told as still going on, and beads built anew then leave the holes unread: never told as
+    // read without their findings.
+    let looked = s.weld_vents();
     let grades = s.weld_grades();
     let count = |grade: WeldGrade| grades.values().filter(|g| **g == grade).count();
+    let findings = s.weld_findings().to_vec();
+    let vents = match s.weld_vents() {
+        Some(WeldVents::Read) => looked,
+        now => now,
+    };
     let checked = WeldChecked {
         enabled,
         ok: count(WeldGrade::Ok),
         notice: count(WeldGrade::Notice),
         fault: count(WeldGrade::Fault),
-        findings: s.weld_findings().to_vec(),
+        findings,
         building: s.weld_beads_building(),
-        vents: s.weld_vents(),
+        vents,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(checked).map_err(|e| bad(CMD, e.to_string()))
