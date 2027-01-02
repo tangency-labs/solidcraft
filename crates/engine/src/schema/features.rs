@@ -187,6 +187,10 @@ pub struct ExtrudeParams {
     /// meets a solid body's material, or, where it starts inside it, until it leaves it.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// With `to_next`: the names of the bodies that stop it. Every other body is passed, so each
+    /// region of the profile ends where it first meets one of these. Default: any solid body.
+    #[serde(default)]
+    pub next_bodies: Option<StringList>,
     /// Profile offset: every side of the profile moved by this in the sketch plane before it is
     /// extruded, per side (positive: outward, so a cut of a 10 mm circle with 0.2 mm makes a
     /// 10.4 mm hole; negative: into the material). The sketch stays as drawn. Default: 0. Not for

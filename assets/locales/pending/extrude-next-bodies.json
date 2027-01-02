@@ -1,0 +1,170 @@
+{
+  "en": {
+    "ui.extrude_next_bodies": "Stop at",
+    "ui.extrude_next_bodies_tip": "The bodies that end the extrusion: each profile ends where it first meets one of them, and other bodies are passed.\nNone picked: the first body in the way ends it."
+  },
+  "ar": {
+    "ui.extrude_next_bodies": "التوقف عند",
+    "ui.extrude_next_bodies_tip": "الأجسام التي تنهي البثق: ينتهي كل مقطع حيث يلتقي أولًا بأحدها، ويمر عبر الأجسام الأخرى.\nإذا لم يُحدد أي جسم: ينهيه أول جسم في الطريق."
+  },
+  "bg": {
+    "ui.extrude_next_bodies": "Спиране до",
+    "ui.extrude_next_bodies_tip": "Телата, които завършват изтеглянето: всеки профил свършва там, където първо срещне някое от тях, а другите тела се преминават.\nБез избор: завършва го първото тяло по пътя."
+  },
+  "bs": {
+    "ui.extrude_next_bodies": "Zaustavi na",
+    "ui.extrude_next_bodies_tip": "Tijela koja završavaju istiskivanje: svaki profil završava tamo gdje prvi put naiđe na jedno od njih, a ostala tijela se prolaze.\nNijedno odabrano: završava ga prvo tijelo na putu."
+  },
+  "ca": {
+    "ui.extrude_next_bodies": "Atura a",
+    "ui.extrude_next_bodies_tip": "Els cossos que acaben l'extrusió: cada perfil acaba on troba primer un d'ells i els altres cossos es travessen.\nCap de triat: l'acaba el primer cos del camí."
+  },
+  "cs": {
+    "ui.extrude_next_bodies": "Zastavit na",
+    "ui.extrude_next_bodies_tip": "Tělesa, která vysunutí ukončí: každý profil končí tam, kde poprvé narazí na některé z nich, ostatní tělesa se přejdou.\nNic nevybráno: ukončí je první těleso v cestě."
+  },
+  "da": {
+    "ui.extrude_next_bodies": "Stop ved",
+    "ui.extrude_next_bodies_tip": "De legemer, der afslutter ekstruderingen: hver profil ender, hvor den først møder et af dem, og andre legemer passeres.\nIngen valgt: det første legeme på vejen afslutter den."
+  },
+  "de": {
+    "ui.extrude_next_bodies": "Stoppen an",
+    "ui.extrude_next_bodies_tip": "Die Körper, an denen die Extrusion endet: Jedes Profil endet dort, wo es zuerst auf einen davon trifft, andere Körper werden übergangen.\nKeiner gewählt: Der erste Körper im Weg beendet sie."
+  },
+  "el": {
+    "ui.extrude_next_bodies": "Διακοπή σε",
+    "ui.extrude_next_bodies_tip": "Τα σώματα που τερματίζουν την εξώθηση: κάθε προφίλ τελειώνει εκεί που συναντά πρώτα ένα από αυτά, ενώ τα άλλα σώματα προσπερνώνται.\nΚανένα επιλεγμένο: την τερματίζει το πρώτο σώμα στη διαδρομή."
+  },
+  "es": {
+    "ui.extrude_next_bodies": "Detener en",
+    "ui.extrude_next_bodies_tip": "Los cuerpos que terminan la extrusión: cada perfil termina donde encuentra primero uno de ellos y los demás cuerpos se atraviesan.\nNinguno elegido: la termina el primer cuerpo en el camino."
+  },
+  "eu": {
+    "ui.extrude_next_bodies": "Gelditu hemen",
+    "ui.extrude_next_bodies_tip": "Estrusioa amaitzen duten gorputzak: profil bakoitza haietako bat lehen aldiz topatzen duen lekuan amaitzen da, eta beste gorputzak zeharkatu egiten dira.\nBat ere aukeratu gabe: bideko lehen gorputzak amaitzen du."
+  },
+  "fa": {
+    "ui.extrude_next_bodies": "توقف در",
+    "ui.extrude_next_bodies_tip": "بدنه‌هایی که اکستروژن را پایان می‌دهند: هر پروفیل جایی پایان می‌یابد که نخستین بار به یکی از آن‌ها برسد و از بدنه‌های دیگر می‌گذرد.\nبدون انتخاب: نخستین بدنه در مسیر آن را پایان می‌دهد."
+  },
+  "fi": {
+    "ui.extrude_next_bodies": "Pysäytä kohtaan",
+    "ui.extrude_next_bodies_tip": "Kappaleet, joihin pursotus päättyy: kukin profiili päättyy siihen, missä se ensin kohtaa jonkin niistä, ja muut kappaleet ohitetaan.\nEi valintaa: ensimmäinen tiellä oleva kappale päättää sen."
+  },
+  "fr": {
+    "ui.extrude_next_bodies": "Arrêter à",
+    "ui.extrude_next_bodies_tip": "Les corps qui terminent l'extrusion : chaque profil s'arrête là où il rencontre d'abord l'un d'eux, les autres corps sont traversés.\nAucun choisi : le premier corps rencontré la termine."
+  },
+  "gl": {
+    "ui.extrude_next_bodies": "Deter en",
+    "ui.extrude_next_bodies_tip": "Os corpos que rematan a extrusión: cada perfil remata onde atopa primeiro un deles e os demais corpos atravésanse.\nNingún escollido: remátaa o primeiro corpo no camiño."
+  },
+  "he": {
+    "ui.extrude_next_bodies": "עצירה ב",
+    "ui.extrude_next_bodies_tip": "הגופים שמסיימים את השיחול: כל פרופיל מסתיים במקום שבו הוא פוגש לראשונה אחד מהם, ועובר דרך גופים אחרים.\nללא בחירה: הגוף הראשון בדרך מסיים אותו."
+  },
+  "hi": {
+    "ui.extrude_next_bodies": "यहाँ रोकें",
+    "ui.extrude_next_bodies_tip": "वे बॉडी जो एक्सट्रूज़न को समाप्त करती हैं: हर प्रोफ़ाइल वहाँ समाप्त होती है जहाँ वह पहली बार इनमें से किसी एक से मिलती है, और बाकी बॉडी को पार कर जाती है।\nकुछ न चुनने पर: रास्ते की पहली बॉडी इसे समाप्त करती है।"
+  },
+  "hr": {
+    "ui.extrude_next_bodies": "Zaustavi na",
+    "ui.extrude_next_bodies_tip": "Tijela koja završavaju istiskivanje: svaki profil završava ondje gdje prvi put naiđe na jedno od njih, a ostala se tijela prolaze.\nNijedno odabrano: završava ga prvo tijelo na putu."
+  },
+  "hu": {
+    "ui.extrude_next_bodies": "Megállás itt",
+    "ui.extrude_next_bodies_tip": "A testek, amelyek a kihúzást lezárják: minden profil ott ér véget, ahol először találkozik valamelyikkel, a többi testen áthalad.\nHa nincs kiválasztva: az útba eső első test zárja le."
+  },
+  "id": {
+    "ui.extrude_next_bodies": "Berhenti di",
+    "ui.extrude_next_bodies_tip": "Bodi yang mengakhiri ekstrusi: setiap profil berakhir di tempat pertama kali bertemu salah satunya, dan bodi lain dilewati.\nTidak ada yang dipilih: bodi pertama di jalurnya yang mengakhirinya."
+  },
+  "it": {
+    "ui.extrude_next_bodies": "Ferma a",
+    "ui.extrude_next_bodies_tip": "I corpi che terminano l'estrusione: ogni profilo termina dove incontra per primo uno di essi, gli altri corpi vengono attraversati.\nNessuno scelto: la termina il primo corpo incontrato."
+  },
+  "ja": {
+    "ui.extrude_next_bodies": "停止先",
+    "ui.extrude_next_bodies_tip": "押し出しを終わらせるボディです。各プロファイルは、このうちのどれかに最初に当たった所で終わり、ほかのボディは通り抜けます。\n未選択の場合は、最初に当たったボディで終わります。"
+  },
+  "ka": {
+    "ui.extrude_next_bodies": "შეჩერება აქ",
+    "ui.extrude_next_bodies_tip": "სხეულები, რომლებიც ასრულებს ექსტრუზიას: თითოეული პროფილი მთავრდება იქ, სადაც პირველად ხვდება ერთ-ერთ მათგანს, სხვა სხეულებში კი გადის.\nარჩევის გარეშე: მას გზაზე პირველი სხეული ასრულებს."
+  },
+  "ko": {
+    "ui.extrude_next_bodies": "정지 위치",
+    "ui.extrude_next_bodies_tip": "돌출을 끝내는 바디입니다. 각 프로파일은 이 중 하나와 처음 만나는 곳에서 끝나고 다른 바디는 통과합니다.\n선택하지 않으면 경로상의 첫 번째 바디에서 끝납니다."
+  },
+  "lo": {
+    "ui.extrude_next_bodies": "ຢຸດຢູ່",
+    "ui.extrude_next_bodies_tip": "ຕົວວັດຖຸທີ່ສິ້ນສຸດການອັດອອກ: ແຕ່ລະໂປຣໄຟລ໌ສິ້ນສຸດບ່ອນທີ່ມັນພົບໜຶ່ງໃນນັ້ນກ່ອນ ແລະ ຜ່ານຕົວວັດຖຸອື່ນ.\nບໍ່ໄດ້ເລືອກ: ຕົວວັດຖຸທຳອິດໃນທາງຈະສິ້ນສຸດມັນ."
+  },
+  "lv": {
+    "ui.extrude_next_bodies": "Apturēt pie",
+    "ui.extrude_next_bodies_tip": "Ķermeņi, kas beidz izspiešanu: katrs profils beidzas tur, kur tas pirmoreiz sastop kādu no tiem, un pārējiem ķermeņiem iet cauri.\nNekas nav izvēlēts: to beidz pirmais ķermenis ceļā."
+  },
+  "ms": {
+    "ui.extrude_next_bodies": "Berhenti di",
+    "ui.extrude_next_bodies_tip": "Jasad yang menamatkan penyemperitan: setiap profil tamat di tempat ia mula-mula bertemu salah satu daripadanya, dan jasad lain dilalui.\nTiada dipilih: jasad pertama di laluannya menamatkannya."
+  },
+  "nb": {
+    "ui.extrude_next_bodies": "Stopp ved",
+    "ui.extrude_next_bodies_tip": "Kroppene som avslutter ekstruderingen: hver profil slutter der den først møter en av dem, og andre kropper passeres.\nIngen valgt: den første kroppen i veien avslutter den."
+  },
+  "nl": {
+    "ui.extrude_next_bodies": "Stoppen bij",
+    "ui.extrude_next_bodies_tip": "De lichamen waar de extrusie eindigt: elk profiel eindigt waar het als eerste een daarvan raakt, andere lichamen worden overgeslagen.\nGeen gekozen: het eerste lichaam op de weg beëindigt haar."
+  },
+  "pl": {
+    "ui.extrude_next_bodies": "Zatrzymaj na",
+    "ui.extrude_next_bodies_tip": "Bryły kończące wyciągnięcie: każdy profil kończy się tam, gdzie najpierw napotka jedną z nich, a pozostałe bryły są pomijane.\nNic nie wybrano: kończy je pierwsza bryła na drodze."
+  },
+  "pt-BR": {
+    "ui.extrude_next_bodies": "Parar em",
+    "ui.extrude_next_bodies_tip": "Os corpos que terminam a extrusão: cada perfil termina onde encontra primeiro um deles, e os outros corpos são atravessados.\nNenhum escolhido: o primeiro corpo no caminho a termina."
+  },
+  "pt-PT": {
+    "ui.extrude_next_bodies": "Parar em",
+    "ui.extrude_next_bodies_tip": "Os corpos que terminam a extrusão: cada perfil termina onde encontra primeiro um deles e os outros corpos são atravessados.\nNenhum escolhido: o primeiro corpo no caminho termina-a."
+  },
+  "ro": {
+    "ui.extrude_next_bodies": "Oprire la",
+    "ui.extrude_next_bodies_tip": "Corpurile care încheie extrudarea: fiecare profil se termină unde întâlnește prima dată unul dintre ele, iar celelalte corpuri sunt traversate.\nNiciunul ales: o încheie primul corp din cale."
+  },
+  "ru": {
+    "ui.extrude_next_bodies": "Остановить на",
+    "ui.extrude_next_bodies_tip": "Тела, на которых заканчивается выдавливание: каждый профиль заканчивается там, где впервые встречает одно из них, остальные тела проходятся насквозь.\nНичего не выбрано: его завершает первое тело на пути."
+  },
+  "sk": {
+    "ui.extrude_next_bodies": "Zastaviť na",
+    "ui.extrude_next_bodies_tip": "Telesá, ktoré vysunutie ukončia: každý profil sa končí tam, kde prvýkrát narazí na niektoré z nich, ostatné telesá sa prejdú.\nNič nevybraté: ukončí ho prvé teleso v ceste."
+  },
+  "sr": {
+    "ui.extrude_next_bodies": "Заустави на",
+    "ui.extrude_next_bodies_tip": "Тела која завршавају истискивање: сваки профил се завршава тамо где први пут наиђе на једно од њих, а остала тела се пролазе.\nНиједно изабрано: завршава га прво тело на путу."
+  },
+  "sv": {
+    "ui.extrude_next_bodies": "Stoppa vid",
+    "ui.extrude_next_bodies_tip": "Kropparna som avslutar extruderingen: varje profil slutar där den först möter någon av dem och andra kroppar passeras.\nIngen vald: den första kroppen i vägen avslutar den."
+  },
+  "tr": {
+    "ui.extrude_next_bodies": "Şurada dur",
+    "ui.extrude_next_bodies_tip": "Ekstrüzyonu bitiren gövdeler: her profil bunlardan birine ilk rastladığı yerde biter, diğer gövdelerin içinden geçilir.\nHiçbiri seçilmezse: yoldaki ilk gövde bitirir."
+  },
+  "uk": {
+    "ui.extrude_next_bodies": "Зупинити на",
+    "ui.extrude_next_bodies_tip": "Тіла, на яких закінчується видавлювання: кожен профіль закінчується там, де вперше зустрічає одне з них, інші тіла проходяться наскрізь.\nНічого не вибрано: його завершує перше тіло на шляху."
+  },
+  "vi": {
+    "ui.extrude_next_bodies": "Dừng tại",
+    "ui.extrude_next_bodies_tip": "Các khối kết thúc phép đùn: mỗi biên dạng kết thúc tại nơi nó gặp một trong các khối đó trước tiên, các khối khác được đi xuyên qua.\nKhông chọn: khối đầu tiên trên đường đi sẽ kết thúc nó."
+  },
+  "zh": {
+    "ui.extrude_next_bodies": "停止于",
+    "ui.extrude_next_bodies_tip": "终止拉伸的实体：每个轮廓在首次遇到其中之一的位置结束，其他实体会被穿过。\n未选择时：由路径上的第一个实体终止。"
+  },
+  "zh-TW": {
+    "ui.extrude_next_bodies": "停止於",
+    "ui.extrude_next_bodies_tip": "終止擠出的實體：每個輪廓在首次遇到其中之一的位置結束，其他實體會被穿過。\n未選擇時：由路徑上的第一個實體終止。"
+  }
+}

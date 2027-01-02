@@ -3,7 +3,7 @@
 use crate::Session;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_doc::{Document, ExtrudeConvention, FeatureKind};
+use solidcraft_doc::{BodyName, Document, ExtrudeConvention, FeatureKind};
 use solidcraft_geom::MeshGeom;
 
 fn run(s: &mut Session, cmd: &str, params: Value) {
@@ -717,6 +717,49 @@ fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     assert!(e.contains("does not go with `to_next`"), "{e}");
     let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"extent":"through_all","operation":"new"}));
     assert!(e.contains("does not go with `to_next`"), "{e}");
+}
+
+/// #24404: To Next told which body stops it. Two regions run up to a stepped target, whose faces are
+/// at z = 20 and 30, past a sheet in between: 6 x 6 x 20 = 720 and 6 x 6 x 30 = 1080 mm3. Without
+/// the names both end on the sheet at z = 10.
+#[test]
+fn extrude_to_next_can_stop_at_chosen_bodies_only() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":20,"corner":[0,0,20],"body_name":"Target"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[10,0,30],"operation":"join","targets":["Target"]}));
+    run(&mut s, "solid.box", json!({"length":20,"width":10,"height":2,"corner":[0,0,10],"body_name":"Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[2,2],"p1":[8,8]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[12,2],"p1":[18,8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ask =
+        |bodies: Value| json!({"sketch":"Profile","to_next":true,"next_bodies":bodies,"operation":"new","name":"Up","body_names":["Low","High"]});
+    run(&mut s, "solid.extrude", ask(json!(["Target"])));
+    let near = |s: &Session, name: &str, volume: f64| assert!((volume_of(s, name) - volume).abs() < 1e-6, "{name}: {}", volume_of(s, name));
+    near(&s, "Low", 720.0);
+    near(&s, "High", 1080.0);
+    near(&s, "Sheet", 400.0);
+    // It is saved, read back, and follows the body's new name.
+    let read: Document = serde_json::from_value(serde_json::to_value(&*s.doc).unwrap()).unwrap();
+    assert_eq!(read, *s.doc);
+    run(&mut s, "body.rename", json!({"body":"Target","name":"Step"}));
+    let FeatureKind::Extrude { extent, .. } = &s.doc.find_feature("Up").unwrap().kind else { panic!("extrude") };
+    assert_eq!(extent.next_bodies, [BodyName("Step".into())]);
+    // Without names, the sheet is in the way: 6 x 6 x 10 each.
+    let id = s.doc.find_feature("Up").unwrap().id;
+    let edit = |params: Value| json!({"feature":id,"command":"solid.extrude","params":params});
+    run(&mut s, "timeline.redefine", edit(json!({"sketch":"Profile","to_next":true,"operation":"new"})));
+    near(&s, "Low", 360.0);
+    near(&s, "High", 360.0);
+    // Refused: a body the profile never meets, one that isn't there, and names without To Next.
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[50,0,0],"body_name":"Aside"}));
+    let refused = |s: &mut Session, p: Value| s.execute("solid.extrude", &p).unwrap_err().to_string();
+    let e = refused(&mut s, ask(json!(["Aside"])));
+    assert!(e.contains("does not meet `Aside`"), "{e}");
+    let e = refused(&mut s, ask(json!(["Nobody"])));
+    assert!(e.contains("`Nobody`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Profile","distance":5,"next_bodies":["Step"],"operation":"new"}));
+    assert!(e.contains("needs `to_next: true`"), "{e}");
 }
 
 /// A Cut To Next whose profile runs past the edge of the body cuts the part that starts inside it

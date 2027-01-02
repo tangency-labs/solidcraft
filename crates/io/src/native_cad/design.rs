@@ -634,6 +634,7 @@ impl Builder {
                 to_snapped_face: false,
                 to_guessed_end: false,
                 to_next: false,
+                next_bodies: Vec::new(),
                 profile_offset: None,
             },
             operation,
