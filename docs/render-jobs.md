@@ -22,6 +22,12 @@ the gesture or use the explicit `render.scene` boundary first. Capture uses R3's
 authoritative visible meshes, placements and appearances, without selection, edges,
 axes, grids, sections or analysis overlays. A cold capture can prepare world geometry
 and meshes synchronously; it is not a promise of bounded CAD evaluation latency.
+Before a job is admitted, the captured bodies whose facets would show in the picture are meshed
+finer for its camera and size, to about half a pixel, within 1,000,000 triangles for the scene or
+the executor's own limit where that is lower. Flat bodies, mesh bodies, bodies out of the picture,
+glass bodies and the live preview keep the meshes they have, and so does the whole scene when the
+finer one would not be admitted, would leave no room for the plan of a shot queue it starts, or
+would pass a ray tracing job's work budget.
 Preflight validates capabilities and estimates admission, but does not reserve a queue
 slot or the host memory pool. Start checks those resources again.
 
