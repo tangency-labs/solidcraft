@@ -15131,17 +15131,23 @@ Shape { geometry Box { size 2 2 2 } }",
             let mut opened = Session::default();
             let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
             let said = reply["warnings"].to_string();
-            assert!(said.contains("came out differently") && !said.contains("could not be kept"), "{reply}");
+            assert!(!said.contains("could not be kept"), "{reply}");
             (opened, said)
         };
         let (a, b, c) = ((0.0, 10.0, 10.0), (20.0, 5.0, 6.0), (30.0, 4.0, 5.0));
         let now = plates(&[a, b, c]);
         assert_eq!(rounded(&now), [100.0, 30.0, 20.0]);
 
-        // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
+        // Saved without the first: Body1 and Body2 are what is now Body2 and Body3. They keep
+        // their saved names parametrically (#40742) and only the new 100 mm³ body is left out.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
+        assert!(
+            said.contains("This version also builds Body3") && said.contains("The design opens as saved") && !said.contains("Saved Model"),
+            "{said}"
+        );
+        assert!(opened.kept_as_saved().is_empty(), "{:?}", opened.kept_as_saved());
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
@@ -15152,6 +15158,7 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the last, the first wider: the last is no saved body, and is left out. It is
         // named, and Undo brings it in.
         let (mut opened, said) = open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b]));
+        assert!(said.contains("came out differently"), "{said}");
         let mut kept = rounded(&opened);
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
