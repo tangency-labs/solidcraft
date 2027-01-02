@@ -30,13 +30,13 @@
     "ui.drawing_print.opened_other_configuration": "已在 PDF 查看器中打开。请以 100%（实际大小）打印。标题栏或零件明细表中有质量、材料或数量不属于该图纸页所示的配置。运行 drawing.check 查看列表。"
   },
   "de": {
-    "drawing_export.status_other_configuration": "{status} Ein Schriftfeld oder eine Stückliste enthält eine Masse, ein Material oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
-    "ui.drawing_export.saved_other_configuration": "Gespeichert: {path}. Ein Schriftfeld oder eine Stückliste enthält eine Masse, ein Material oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
-    "ui.drawing_print.opened_other_configuration": "In Ihrem PDF-Betrachter geöffnet. Mit 100 % (Originalgröße) drucken. Ein Schriftfeld oder eine Stückliste enthält eine Masse, ein Material oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus."
+    "drawing_export.status_other_configuration": "{status} Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
+    "ui.drawing_export.saved_other_configuration": "Gespeichert: {path}. Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus.",
+    "ui.drawing_print.opened_other_configuration": "In Ihrem PDF-Betrachter geöffnet. Mit 100 % (Originalgröße) drucken. Ein Schriftfeld oder eine Stückliste enthält eine Masse, einen Werkstoff oder eine Menge, die nicht zur Konfiguration auf dem Blatt gehört. Führen Sie drawing.check für die Liste aus."
   },
   "ko": {
-    "drawing_export.status_other_configuration": "{status} 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재료 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
-    "ui.drawing_export.saved_other_configuration": "저장됨: {path}. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재료 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
-    "ui.drawing_print.opened_other_configuration": "PDF 뷰어에서 열었습니다. 100%(실제 크기)로 인쇄하세요. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재료 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요."
+    "drawing_export.status_other_configuration": "{status} 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
+    "ui.drawing_export.saved_other_configuration": "저장됨: {path}. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요.",
+    "ui.drawing_print.opened_other_configuration": "PDF 뷰어에서 열었습니다. 100%(실제 크기)로 인쇄하세요. 표제란이나 부품 목록에 시트가 표시하는 구성의 값이 아닌 질량, 재질 또는 수량이 있습니다. 목록은 drawing.check를 실행하세요."
   }
 }
