@@ -8730,7 +8730,20 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if project.is_none() {
         let written = Written { bodies: &bodies, only_curves: false, curves: None };
-        return export_to_stamped(s, cmd, path, format, &written, &parts, quality, GlbTree { hierarchy: true, face_ids: false }, false, true, unit, false);
+        return export_to_stamped(
+            s,
+            cmd,
+            path,
+            format,
+            &written,
+            &parts,
+            quality,
+            GlbTree { hierarchy: true, face_ids: false },
+            false,
+            true,
+            unit,
+            false,
+        );
     }
     let (bytes, warnings) = mesh_file(s, &export_name(s, path), format, &bodies, &parts, quality, layout, 1.0)?;
     keep_preset_whole(path, preset)?;
