@@ -1,0 +1,1 @@
+offset: a cut whose clearance is rounded at an inside and an outside edge meeting at a corner is built where the inside round needs its flat face carried on (#43867)

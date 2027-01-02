@@ -105,6 +105,9 @@ pub trait RailClassificationContext {
     fn trims_end_rims(&self) -> bool {
         false
     }
+    /// Told as soon as a rail is seen to pass such a rim with [`Self::trims_end_rims`] off, so
+    /// that it is known also where judging the rails fails after it.
+    fn note_end_rim_passed(&self) {}
     /// Not the fork's (#16948): whether a concave round whose rail leaves its face partway
     /// across a sharp convex edge rides that edge ([`RailsFit::rides_edge`]) instead of being
     /// judged as running off its face. The live session's says what its caller set

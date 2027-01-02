@@ -40,6 +40,13 @@ pub fn round_loses_a_feature(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::OPS && code.operation == "BandFeatureLost"
 }
 
+/// What the kernel says it does not build, whatever the size
+/// ([`solidcore_ops::FailureCode::UNSUPPORTED`]), told by its kind, never its words.
+#[must_use]
+pub fn not_supported(code: &ErrorCode) -> bool {
+    code.kind == solidcore_ops::FailureCode::UNSUPPORTED
+}
+
 /// A result refused because it is not a closed solid ([`solidcore_ops::Error::NotSolid`]), told by
 /// the refusal's name, never its words.
 #[must_use]

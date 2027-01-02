@@ -8,7 +8,7 @@
 //! into a face across an edge, an edge's tangent at its ends.
 
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::{fillet_reach, opposite_rounds};
 use solidcore_ops::PastTurn;
@@ -389,8 +389,9 @@ pub(crate) fn fillet_turning_removing(body: &Body, edges: &[Vec3], radius: f64, 
 /// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
-/// others ([`lone_blends_in_turn`]). Last, where the rounds of the edges meeting a picked edge at a
-/// corner take that edge up exactly, that edge is rounded first and the others after it
+/// others ([`lone_blends_in_turn`]), and one that meets an outside edge at a corner before it
+/// ([`inside_blends_first`]). Last, where the rounds of the edges meeting a picked edge at a corner
+/// take that edge up exactly, that edge is rounded first and the others after it
 /// ([`corners_used_up_in_turn`]). Where none of that applies, SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
@@ -400,7 +401,8 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let tried = |b: &Body, radius: f64| {
-        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
+        let kept = KeptSteps::default();
+        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn, &kept));
         or_corners_used_up(out, b, edges, &vec![radius; edges.len()], turn)
     };
     let sized = |radius: f64| crate::blend_smlib::fillet_removing(body, edges, radius, turn).map(drop);
@@ -410,9 +412,36 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     out
 }
 
+/// What the first steps of rounds made in turns gave on the first pass of [`then_at_end_rims`],
+/// up to the first step with a rail that passed a rim beside an end wall
+/// ([`solidcore_ops::end_rims_passed`]). The end-rim trim changes nothing in the steps before
+/// that one, so the second pass takes what they gave and does not make them again: `None` for one
+/// that was refused.
+#[derive(Default)]
+struct KeptSteps(std::cell::RefCell<Vec<Option<(Body, Vec<Vec3>)>>>);
+
+impl KeptSteps {
+    /// The step at `place`: as kept, or what `make` gives, which is kept where every step before
+    /// it is and it passed no rim. A step that was stopped is not kept.
+    fn step(&self, place: usize, make: impl FnOnce() -> Result<(Body, Vec<Vec3>)>) -> Result<(Body, Vec<Vec3>)> {
+        let kept = self.0.borrow().get(place).cloned();
+        if let Some(gave) = kept {
+            return gave.ok_or_else(|| KernelError::Failed("the round was refused on the first pass".into()));
+        }
+        let passed = solidcore_ops::end_rims_passed();
+        let made = make();
+        let stopped = cancelled() || matches!(made, Err(KernelError::Stopped(_)));
+        if !stopped && solidcore_ops::end_rims_passed() == passed && place == self.0.borrow().len() {
+            self.0.borrow_mut().push(made.as_ref().ok().cloned());
+        }
+        made
+    }
+}
+
 /// [`fillet_removing`] as it is without the end-rim trim ([`then_at_end_rims`]): in one go, the
-/// picks whose round carries a face on in turn, or last the rounds cut off by square walls.
-fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+/// picks whose round carries a face on in turn, or last the rounds cut off by square walls. `kept`
+/// has the steps of the first pass for the second.
+fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, kept: &KeptSteps) -> Result<(Body, Vec<Vec3>)> {
     let counted = solidcore_ops::square_wall_refusals();
     let out = match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
@@ -425,6 +454,23 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
             or_refused(e, || match attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_blends_in_turn(body, edges, radius, step))? {
                 Some(built) => Ok(Some(built)),
                 None => attempts::run_opt("app.fillet.filling_rounds_first", || filling_blends_first(wall, body, edges, step)),
+            })
+        }
+        // an inside and an outside edge opposite each other at a corner, which the kernel builds in
+        // turns only where it can build the inside round alone (#43494)
+        Err(e) if edges.len() > 1 && crate::failure::code_for(&e).as_ref().is_some_and(crate::failure::not_supported) => {
+            if crate::watch::cancelled() {
+                return Err(crate::watch::cancelled_error("fillet"));
+            }
+            or_refused(e, || {
+                attempts::run_opt("app.fillet.inside_rounds_first", || {
+                    let place = std::cell::Cell::new(0);
+                    inside_blends_first(body, edges, radius, |out, at, _| {
+                        kept.step(place.replace(place.get() + 1), || {
+                            attempts::run("app.fillet.inside_rounds_step", || fillet_carrying(out, at, radius, turn))
+                        })
+                    })
+                })
             })
         }
         out => out,
@@ -626,15 +672,7 @@ fn lone_blends_in_turn(
     reach: f64,
     step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
 ) -> Result<Option<(Body, Vec<Vec3>)>> {
-    if cancelled() {
-        return Err(crate::watch::cancelled_error("blend"));
-    }
-    let (picked, middles) = match crate::blend_smlib::picked_middles(body, edges) {
-        Ok(picked) => picked,
-        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
-        Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("blend")),
-        Err(_) => return Ok(None),
-    };
+    let Some((picked, middles)) = whole_picks(body, edges)? else { return Ok(None) };
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
     let rec = Faces::of(body)?;
@@ -727,10 +765,111 @@ fn breaks_through_a_wall(e: &KernelError) -> bool {
     matches!(e, KernelError::TooLarge(why) if why.contains(solidcraft_smlib::RoomReason::BreaksThrough.words()))
 }
 
-/// The blends of `edges` in `steps`, each on the body the one before made: the points it picks,
-/// and the places in `edges` of the picks they stand for ([`lone_blends_in_turn`], whose result
-/// this is). A step after the first picks its edges by their middles, which the steps before it
-/// must have left on them, else `Ok(None)`, as where a step fails.
+/// The edges picked at `edges` and their middles ([`crate::blend_smlib::picked_middles`]), `None`
+/// where they do not resolve; a cancellation is passed on.
+fn whole_picks(body: &Body, edges: &[Vec3]) -> Result<Option<(Vec<usize>, Vec<Vec3>)>> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("blend"));
+    }
+    match crate::blend_smlib::picked_middles(body, edges) {
+        Ok(picked) => Ok(Some(picked)),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(_) if crate::watch::cancelled() => Err(crate::watch::cancelled_error("blend")),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Several picks SMLib refuses to blend together because an inside and an outside one end opposite
+/// each other at a corner, where the inside one's blend can carry a flat face of it on
+/// ([`solidcore_ops::carried_faces_ordered`], `reach` its radius): each such inside pick blended on
+/// its own first, so that it can be carried on past its face, then the other picks together on what
+/// that left. An inside pick goes first only where every pick it meets at a vertex has no face in
+/// common with it and is an outside edge there. `step`, the result and `Ok(None)` as for
+/// [`lone_blends_in_turn`].
+fn inside_blends_first(
+    body: &Body,
+    edges: &[Vec3],
+    reach: f64,
+    step: impl Fn(&Body, &[Vec3], &[usize]) -> Result<(Body, Vec<Vec3>)>,
+) -> Result<Option<(Body, Vec<Vec3>)>> {
+    let Some((picked, middles)) = whole_picks(body, edges)? else { return Ok(None) };
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let rec = Faces::of(body)?;
+    let meet = |e: usize, f: usize| match (rec.rec.edges.get(e), rec.rec.edges.get(f)) {
+        (Some(a), Some(b)) => e != f && a.vertices.iter().any(|v| b.vertices.contains(v)),
+        _ => false,
+    };
+    let mut carries: BTreeMap<usize, bool> = BTreeMap::new();
+    for &e in &picked {
+        // only a pick that meets another one at a corner is asked about
+        if carries.contains_key(&e) || !picked.iter().any(|&f| meet(e, f)) {
+            continue;
+        }
+        if cancelled() {
+            return Err(crate::watch::cancelled_error("blend"));
+        }
+        carries.insert(e, carries_a_face(crate::watch::under_stop(|| solidcore_ops::carried_faces_ordered(ops, order, e, reach)))?);
+    }
+    let carrying = |e: usize| carries.get(&e).copied().unwrap_or(false);
+    // whether `f` is an outside edge where it meets `e`, with no face in common with it
+    let opposite = |e: usize, f: usize| {
+        let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices).into_iter().flatten().collect::<Vec<_>>();
+        rec.faces_of(e).is_disjoint(&rec.faces_of(f))
+            && ends(f).into_iter().filter(|v| ends(e).contains(v)).all(|v| convex_at(&rec, f, v) == Some(true))
+    };
+    // in the body's own order, so that the order of the picks does not matter, each edge once
+    let first: BTreeSet<usize> = picked.iter().copied().filter(|&e| carrying(e) && picked.iter().all(|&f| !meet(e, f) || opposite(e, f))).collect();
+    let places = |of: &dyn Fn(usize) -> bool| -> Vec<usize> { picked.iter().enumerate().filter(|&(_, &e)| of(e)).map(|(i, _)| i).collect() };
+    let rest = places(&|e| !first.contains(&e));
+    if first.is_empty() || rest.is_empty() {
+        return Ok(None);
+    }
+    let steps: Vec<(Vec<Vec3>, Vec<usize>)> = first
+        .iter()
+        .map(|&e| {
+            // one point, also for an edge picked twice: a round is carried on only of a single pick
+            let own = places(&|f| f == e);
+            (own.first().and_then(|&i| middles.get(i).copied()).into_iter().collect(), own)
+        })
+        .chain(std::iter::once((rest.iter().filter_map(|&i| middles.get(i).copied()).collect(), rest)))
+        .collect();
+    blends_in_steps(body, edges, &steps, |out, at, stands_for| {
+        if stands_for.iter().filter_map(|i| picked.get(*i)).any(|e| !first.contains(e)) && !whole_after(&rec, &picked, &middles, &first, out)? {
+            return Err(KernelError::Failed("a round cut another picked edge in two".into()));
+        }
+        step(out, at, stands_for)
+    })
+}
+
+/// Whether the rounds of the edges `first` of `rec` left each other edge of `picked` in one piece
+/// on `out`, the one its middle picks: each end of it that no `first` edge has is still that
+/// piece's end, and a closed edge is still closed. A round may only trim an edge from a corner
+/// they share: one that crosses it further on would leave a piece that nothing picks.
+fn whole_after(rec: &Faces, picked: &[usize], middles: &[Vec3], first: &BTreeSet<usize>, out: &Body) -> Result<bool> {
+    let now = Faces::of(out)?;
+    let tol = (out.size() * 1e-6).max(1e-6);
+    let vertices = |r: &Faces, e: usize| r.rec.edges.get(e).map(|x| x.vertices);
+    for (&e, &mid) in picked.iter().zip(middles).filter(|(e, _)| !first.contains(e)) {
+        let (found, _) = crate::blend_smlib::picked_middles(out, &[mid])?;
+        let (Some(was), Some(is)) = (vertices(rec, e), found.first().and_then(|&n| vertices(&now, n))) else { return Ok(false) };
+        if was[0] == was[1] && is[0] != is[1] {
+            return Ok(false);
+        }
+        let kept = was
+            .iter()
+            .filter(|v| !first.iter().any(|&f| vertices(rec, f).is_some_and(|ends| ends.contains(v))))
+            .all(|&v| rec.point(v).is_some_and(|p| is.iter().any(|&w| now.point(w).is_some_and(|q| (p - q).length() <= tol))));
+        if !kept {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `steps` one after the other, each on the body the one before made: the points it picks its edges
+/// at, and the places in `edges` of the picks they stand for. After the first step the points are
+/// the edges' middles. `step`, the result and `Ok(None)` as for [`lone_blends_in_turn`].
 fn blends_in_steps(
     body: &Body,
     edges: &[Vec3],
@@ -744,7 +883,8 @@ fn blends_in_steps(
         if cancelled() {
             return Err(crate::watch::cancelled_error("blend"));
         }
-        if k > 0 && !at.iter().all(|mid| crate::blend_smlib::edge_still_at(&out, *mid)) {
+        // these are picked by their middles, which an earlier blend must have left on them
+        if k > 0 && !at.iter().all(|&mid| crate::blend_smlib::edge_still_at(&out, mid)) {
             return Ok(None);
         }
         let (next, step_gone) = match step(&out, at, stands_for) {
@@ -753,6 +893,8 @@ fn blends_in_steps(
                 return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("blend") });
             }
             Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("blend")),
+            // out of its budget: not an answer about the blend
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(_) => return Ok(None),
         };
         if cancelled() {
@@ -11595,6 +11737,30 @@ mod tests {
 #[cfg(test)]
 #[path = "curvecorner_tests.rs"]
 mod corner_tests;
+
+#[cfg(test)]
+mod kept_steps_tests {
+    use super::{Body, KeptSteps, KernelError, Vec3};
+
+    /// #43494: on the second pass the first steps are taken as they were, a built one and a
+    /// refused one, and only a step after them is made.
+    #[test]
+    fn the_second_pass_makes_no_kept_step_again() {
+        let kept = KeptSteps::default();
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let built = || -> crate::Result<(Body, Vec<Vec3>)> { Ok((body.clone(), vec![Vec3::X])) };
+        assert!(kept.step(0, built).is_ok());
+        assert!(kept.step(1, || Err(KernelError::Failed("refused".into()))).is_err());
+        let (again, gone) = kept.step(0, || panic!("the first step is kept")).unwrap();
+        assert_eq!(gone, [Vec3::X]);
+        assert!((crate::measure(&again).unwrap().volume - 6.0).abs() < 1e-9);
+        assert!(kept.step(1, || panic!("the refused step is kept")).is_err());
+        assert!(kept.step(2, built).is_ok());
+        // a step past the ones kept is made, and not kept, since one before it is missing
+        assert!(kept.step(4, built).is_ok());
+        assert!(kept.step(4, || Err(KernelError::Failed("made again".into()))).is_err());
+    }
+}
 
 #[cfg(test)]
 mod closing_group_tests {
