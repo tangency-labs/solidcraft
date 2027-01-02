@@ -140,18 +140,23 @@ sheets meet each of them:
 2. **Pieces nothing around them tells apart are numbered by place on the display mesh**, or by
    origin face index for older features. A hole's two halves can swap `#1` and `#2` when the part
    is mirrored. Pieces told apart by what bounds them need no number.
-3. **A split pick resolves to the nearest piece, or is refused.** A sketch on a flange's top that a
-   later slot cuts in two attaches to one piece by its stored point, which is banned above; #7990
-   change 5 resolves to all pieces.
+3. **A split pick is mostly refused.** A feature on a face or edge that a slot cuts in two asks for
+   it to be picked again; #7990 change 5 resolves to all pieces. Some go on already. On a flange's top
+   cut in two, both pieces are an attached sketch's face while they share a plane
+   (`lineage_face_indices` in `crates/doc/src/config_certificates.rs`). Offset Faces follows every
+   piece if it picked every piece, and a hole measured from a split straight edge still uses its line.
 4. **Body identity follows the least face name.** A cut that parts a sheet into two bodies gives
    the first body's name to whichever piece's least face name sorts first.
 5. **A face with no history falls back to geometry on the display mesh** (`F<k>:face:<i>`), which
    changes with sizes. That is a mesh read where exact history belongs.
 6. **Names are text, re-parsed, and grow.** A return flange on a return flange embeds the whole
-   chain and can pass the 512-byte limit on names that commands accept; a reorder can change which
-   name a piece qualifier belongs to. #7990 change 3 (structured, one level deep) fixes both.
+   chain and can pass the 512-byte limit on names that commands accept; in a name saved in the older
+   form (`F5:blend:A|B`), a reorder can change which name a piece qualifier belongs to. #7990 change 3
+   (structured, one level deep) fixes both.
 7. **A reference to an alias finds nothing.** After a join merges a tab into a panel's cap, a
-   sketch on the tab is lost rather than following the merged face.
+   feature on the tab's face asks for it to be picked again, but for Delete Face, which goes on with
+   the one face under its saved point. An attached sketch follows the merged face, which it also looks
+   up by the names merged into it (`lineage_face_indices`).
 8. **Some faces are still told apart by a number or a place.** A made face can carry an `ordinal`
    (`lineage.rs`), and tied pieces are sorted by it (`history_names.rs`). `end0`, `end1`,
    `bend.end0`, `bend.end1`, `past0` and `past1` go by where the joint's anchor starts. Both break
