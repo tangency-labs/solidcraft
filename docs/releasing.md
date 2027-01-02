@@ -91,7 +91,12 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    format changes of designs (`crates/doc/src/format/pending/*.rs`) and of drawings
    (`crates/doc/src/drawing/format/pending/*.rs`) into each one's next `v<N>/` folder, so the
    release writes and reads those numbers for good, and does nothing for a family with nothing
-   pending. It then folds the kernel's pending result changes
+   pending. If a test would break because it leaves one of these changes out of a file's pending
+   list without giving the file an older format, it prints file and line and moves nothing: correct
+   the test on `main` first (`python3 -I scripts/format-names-in-tests.py` lists them at any time).
+   If a listed test is right as it is, `--tests-read` goes on with the fold: name that test and the
+   reason in the release pull request.
+   It then folds the kernel's pending result changes
    (`crates/kernel/src/result_versions/pending/*.txt`) into the `BASE` table of
    `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Commit both with
    the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel

@@ -469,6 +469,7 @@ mod rule_editor;
 mod rule_editor_tests;
 pub mod safe_graphics;
 pub mod save_job;
+mod save_typed;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
@@ -1339,6 +1340,8 @@ pub struct SolveApp {
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
     /// outcome ([`dim_view::Waiting`], #29138).
     pub(crate) dim_waiting: Vec<dim_view::Waiting>,
+    /// A save asked for from inside a text box, until the box's value is in ([`save_typed`]).
+    pub(crate) save_typed: Option<save_typed::SaveTyped>,
     /// Links being broken off the window thread, or waiting their turn ([`break_links`], #37964).
     pub(crate) breaking_links: Vec<break_links::BreakLinks>,
     /// Pastes whose copies compute off the window thread, or wait their turn ([`paste_job`], #35940).
@@ -1967,6 +1970,7 @@ impl SolveApp {
             deferred_queue: Vec::new(),
             landed_with: Vec::new(),
             dim_waiting: Vec::new(),
+            save_typed: None,
             breaking_links: Vec::new(),
             pastes: Vec::new(),
             released: None,
@@ -3635,7 +3639,9 @@ impl SolveApp {
         let r = match r {
             Ok(v) if id.starts_with("settings.profile.") => settings_profiles::command(self, id, &v),
             // So do the library places.
-            Ok(v) if id.starts_with("library.places.") => library_places::command(self, id, &v),
+            Ok(v) if id.starts_with("library.places.") => {
+                library_places::command(&mut self.session, &mut self.preferences, &mut self.library_places, id, &v)
+            }
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(&self.session, &mut self.library_places);
@@ -4104,6 +4110,13 @@ impl SolveApp {
         }
         // Form mode's header buttons start the Form panel's own tools.
         if forms_prototype::start_from_header(self, id) {
+            return;
+        }
+        // Undo and Redo from a menu, as from their keys: an open dialog's last pick or drag, or a
+        // spline's last point, goes back before the design does.
+        if matches!(id, "edit.undo" | "edit.redo")
+            && (dialog_drag_undo::button(self, id == "edit.undo") || (id == "edit.undo" && tools::undo_spline_point(self)))
+        {
             return;
         }
         self.viewport.edit_dimensions = None;
@@ -5274,7 +5287,7 @@ impl SolveApp {
     pub(crate) fn interactive(&self, id: &str) -> bool {
         matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
             || tools::Tool::for_command(id).is_some()
-            || dialogs::Dialog::for_command(self, id).is_some()
+            || dialogs::Dialog::opens_for(self, id)
     }
 
     /// Does `start` do something of its own with `id`, rather than run it with no values: open a
@@ -7852,7 +7865,7 @@ impl SolveApp {
                 if settings_open {
                     self.prepare_workspace_panels(ui, workspace, false);
                 }
-                prefs::show(self, ui.ctx());
+                ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
                 if matches!(self.menu.target, context_menu::Target::AppBar { .. }) {
                     context_menu::show(self, ui.ctx());
                 }
@@ -7930,7 +7943,7 @@ impl SolveApp {
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
-        prefs::show(self, ui.ctx());
+        ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
         radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());
@@ -8773,7 +8786,7 @@ pub fn now_ms() -> f64 {
     use web_time::{SystemTime, UNIX_EPOCH};
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
     #[cfg(test)]
-    let ms = ms + test_support::wall_clock_skipped_ms();
+    let ms = test_support::wall_clock_stopped_at().unwrap_or(ms) + test_support::wall_clock_skipped_ms();
     ms
 }
 

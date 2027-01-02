@@ -934,8 +934,7 @@ impl WordField {
     }
 }
 
-/// The languages of the paper words' pending catalog (`assets/locales/pending/drawing-paper-text.json`),
-/// as a drawing's `language` names them.
+/// Languages whose catalogs (`assets/locales/`) have the paper words, as a drawing's `language` names them.
 const PAPER_LANGUAGES: [&str; 11] = ["en", "ar", "de", "fr", "he", "ja", "ko", "ru", "vi", "zh", "zh-TW"];
 
 /// Every word of `d`'s first sheet, its tables and its views, as saved.

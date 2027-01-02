@@ -817,6 +817,9 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
                 }
                 if response.lost_focus() {
                     d.error = app.run("parameters.comment", json!({"name":r.name,"comment":comment})).err();
+                    if let Some(error) = &d.error {
+                        ui_kit::refuse_typed(ui.ctx(), error);
+                    }
                 }
             }
         });

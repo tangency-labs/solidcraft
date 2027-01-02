@@ -266,6 +266,9 @@ struct DocView {
     drawing: crate::drawing_workspace::State,
     /// What its last value edit could not pass to linked designs (`SolveApp::link_warnings`).
     link_warnings: Vec<String>,
+    /// The sketch and feature Edit Dimensions shows in the view, by ids every design reuses.
+    edit_dimensions: Option<u64>,
+    edit_feature: Option<u64>,
 }
 
 impl DocSlot {
@@ -740,6 +743,8 @@ fn take_view(app: &mut SolveApp) -> DocView {
         own_clipboard_stamp: app.own_clipboard_stamp,
         drawing: std::mem::take(&mut app.drawing_workspace),
         link_warnings: std::mem::take(&mut app.link_warnings),
+        edit_dimensions: app.viewport.edit_dimensions.take(),
+        edit_feature: app.viewport.edit_feature.take(),
     }
 }
 
@@ -757,6 +762,8 @@ fn put_view(app: &mut SolveApp, v: DocView) {
     app.own_clipboard_stamp = v.own_clipboard_stamp;
     app.drawing_workspace = v.drawing;
     app.link_warnings = v.link_warnings;
+    app.viewport.edit_dimensions = v.edit_dimensions;
+    app.viewport.edit_feature = v.edit_feature;
     crate::edit_clipboard::drop_stale(app);
 }
 
@@ -812,6 +819,8 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         crate::timeline::stop_playback(app);
         crate::sketch_text_move::cancel_drag(app);
         crate::dim_view::cancel();
+        // Nor does a drag of a feature value.
+        crate::feature_dims::cancel();
         crate::viewport::leave_drags(app);
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
@@ -11483,10 +11492,10 @@ mod tests {
         let gone = std::sync::Arc::downgrade(&window_holds);
         open_tab(&mut a, closing).unwrap();
         open_tab(&mut a, solidcraft_engine_app::session()).unwrap();
-        let before = std::sync::Arc::strong_count(&window_holds);
         close(&mut a, 1, true);
         freeing.done.recv_timeout(std::time::Duration::from_secs(10)).expect("the design is freed");
-        assert_eq!(std::sync::Arc::strong_count(&window_holds), before, "the session's hold went, the thread's came");
+        // The session holds it in more than one place: its model, and what its next evaluation resumes from (#27041).
+        assert_eq!(std::sync::Arc::strong_count(&window_holds), 2, "the session's holds went, the thread's came");
         // The window lets go: it only decrements, and the thread frees the state.
         drop(window_holds);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

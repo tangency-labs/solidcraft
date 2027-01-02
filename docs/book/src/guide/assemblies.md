@@ -686,7 +686,9 @@ contact sets don't stop it, and parts are tested at the samples only: a part tha
 through another between two samples is missed. By default it takes one sample per step, at most 1000 (`samples` sets another count); when that is fewer than
 the study's steps + 1, the reply's `note` says how many poses it was to check. Parts are told apart by occurrence, as contact
 sets tell them apart: an occurrence inside a sub-assembly placed twice is one part, so its two
-copies are not checked against each other. A check takes at most 256 bodies; on a large design,
+copies are not checked against each other. A check takes at most 32,640 pairs of bodies whose boxes
+meet where the parts stand (as many as 256 bodies all close together make), and 2048 bodies: parts
+far from each other cost next to nothing. Past that,
 list the `occurrences` to check (an arm, with `against` the parts it must miss). When the work
 runs out it says `truncated` and the step it `checked_to`, and it is not `clear`, even when nothing
 collided in the steps it checked. A mechanism with detailed parts, such as a gear train, can need
@@ -865,7 +867,9 @@ parameter names to expressions (`component.insert_design {path, configuration, p
 **Update Links** builds the part with them, so `component.set_link_parameters {component,
 parameters}` changes a rail's `length` and the part is rebuilt, within the limits the part's own
 configuration rules declare (a `parameter_range` or allowed-values rule on a parameter refuses a
-value outside it, naming the rule). The part's own file is never changed. Ordering-code
+value outside it, naming the rule). If the part's file changed since the assembly last read it,
+new values are refused until **Update Links** has taken those changes, so they never come in
+unnoticed. The part's own file is never changed. Ordering-code
 generators (`generator.insert`) use exactly this.
 
 To send a design with everything it links, use **File → Package…** (`file.package`, `path`). It
