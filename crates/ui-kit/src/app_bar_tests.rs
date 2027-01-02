@@ -828,7 +828,7 @@ const HANDLES: Handles<'static> = Handles {
 };
 
 fn button(id: &'static str, enabled: bool, wide_only: bool) -> BarButton<'static> {
-    BarButton { id, icon: "save", tip: id, enabled, narrow: true, wide_only }
+    BarButton { id, icon: "save", tip: id, enabled, narrow: true, wide_only, menu: false }
 }
 
 /// A bar `width` wide: Save, a disabled Undo (left out of a compact bar), Help, Settings.
@@ -873,13 +873,13 @@ impl BarRig {
             mark: &|_, _| {},
             name: self.name,
             leading: None,
-            home: BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false },
+            home: BarButton { id: "home", icon: "home", tip: "Home", enabled: true, narrow: false, wide_only: false, menu: false },
             file: "File",
             file_open: false,
             actions: vec![button("save", true, false), button("undo", false, true)],
             quick: 2,
-            help: BarButton { id: "help", icon: "help", tip: "Help", enabled: true, narrow: false, wide_only: false },
-            settings: BarButton { id: "settings", icon: "settings", tip: "Settings", enabled: true, narrow: false, wide_only: false },
+            help: BarButton { id: "help", icon: "help", tip: "Help", enabled: true, narrow: false, wide_only: false, menu: false },
+            settings: BarButton { id: "settings", icon: "settings", tip: "Settings", enabled: true, narrow: false, wide_only: false, menu: false },
             report: Report { label: "Report", tip: "Report a problem", icon_only: false },
             pills: vec![],
             search: false,
@@ -2911,7 +2911,11 @@ fn measured_bar() -> crate::app_bar_layout::application::Measurements {
         name: 50.0,
         file: 40.0,
         leading: Some(24.0),
-        actions: vec![false, true, true],
+        actions: vec![
+            crate::app_bar_layout::application::ActionMeasure { wide_only: false, menu: false },
+            crate::app_bar_layout::application::ActionMeasure { wide_only: true, menu: false },
+            crate::app_bar_layout::application::ActionMeasure { wide_only: true, menu: false },
+        ],
         quick: 5,
         report: 60.0,
         report_icon_only: false,
@@ -2936,7 +2940,10 @@ fn app_bar_measured_groups_project_their_controls() {
     assert_eq!(g.leading, Some(Span { left: 84.0, right: 110.0 }));
     assert_eq!(g.home, Span { left: 114.0, right: 140.0 });
     assert_eq!(g.file, Span { left: 149.0, right: 189.0 });
-    assert_eq!(g.actions, [Some(206.0), Some(236.0), Some(266.0)]);
+    assert_eq!(
+        g.actions,
+        [Some(Span { left: 206.0, right: 232.0 }), Some(Span { left: 236.0, right: 262.0 }), Some(Span { left: 266.0, right: 292.0 }),]
+    );
     assert_eq!(g.quick, Some((296.0, 30.0)));
     assert_eq!(g.tabs_start, 438.0);
     // The same gap as between items now also precedes the caption buttons.
@@ -2996,7 +3003,7 @@ fn app_bar_hostile_measurements_are_finite_and_bounded() {
             m.name = v;
             m.file = v;
             m.leading = Some(v);
-            m.actions = vec![false; 10_000];
+            m.actions = vec![crate::app_bar_layout::application::ActionMeasure::default(); 10_000];
             m.quick = usize::MAX;
             m.report = v;
             m.pills = vec![v; 10_000];
@@ -3273,7 +3280,7 @@ fn app_bar_saved_items_move_hide_and_overflow_independently() {
     let placed = layout(&wide);
     let g = placed.application.as_ref().unwrap();
     assert!(g.actions[1].is_none());
-    assert!(g.actions[0].unwrap() > g.tabs_end);
+    assert!(g.actions[0].unwrap().centre() > g.tabs_end);
     assert_eq!(g.quick_slots.len(), 5);
     assert!(g.quick_slots.iter().find(|(i, _)| *i == 0).unwrap().1 > g.tabs_end);
     assert!(g.quick_slots.iter().find(|(i, _)| *i == 4).unwrap().1 < g.quick_slots.iter().find(|(i, _)| *i == 3).unwrap().1);
