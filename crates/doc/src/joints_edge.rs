@@ -4,12 +4,14 @@
 //! hardware set 40 mm in from a panel's corner stays 40 mm in from that corner at any size.
 //!
 //! The frame never depends on which way an edge's polyline runs: z is the face's outward normal;
-//! at the middle y points into the face, square to the edge, and x = y × z runs along it; at a
+//! at the middle y points into the face, square to the edge, and x = y × z runs along it; a whole
+//! circle has no middle, so there the origin is its point toward the pick and y points to its centre; at a
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel as kernel;
 
 use super::{EdgeAxis, Snap, component_bodies, frame};
 use crate::{DocError, Document, IDENTITY, Mat, ModelBody, ModelState, Result, apply_point, mat_inverse, mat_mul};
@@ -85,6 +87,25 @@ pub(crate) fn middle(e: &[Vec3]) -> Option<(Vec3, Vec3)> {
     None
 }
 
+/// The exact point of edge `i` of `b` nearest `p`.
+fn on_edge(b: &ModelBody, i: usize, p: Vec3) -> Option<Vec3> {
+    b.body.closest_to_point(&[], &[i], p.into()).ok().flatten().map(|c| c.to.into())
+}
+
+/// The origin on round edge `i` of `b`, whose pick lies `toward` from its circle's centre, and the point y faces: on a
+/// whole circle its exact point that way and its centre; on an arc its exact middle and, of the centre and the point
+/// across from it, the one nearer `centroid`, its face's. `None` when the edge is no longer round.
+fn on_round(b: &ModelBody, i: usize, toward: Vec3, centroid: Vec3) -> Option<(Vec3, Vec3)> {
+    let c = kernel::edge_circle(&b.body, i)?;
+    if c.angle >= std::f64::consts::TAU - 1e-6 {
+        return Some((on_edge(b, i, c.center + toward)?, c.center));
+    }
+    let half = crate::rigid(Vec3::ZERO, c.center, c.axis.into(), c.angle / 2.0);
+    let mid = apply_point(&half, c.start);
+    let across = mid + (mid - c.center);
+    Some((mid, if centroid.dist(across) < centroid.dist(c.center) { across } else { c.center }))
+}
+
 /// An edge's end at `p` (within `tol`) and the direction it leaves the end in.
 fn leaving(e: &[Vec3], p: Vec3, tol: f64) -> Option<Vec3> {
     let (first, last) = (*e.first()?, *e.last()?);
@@ -112,7 +133,7 @@ fn meeting(e: &[Vec3], f: &[Vec3], tol: f64) -> Option<Vec3> {
 
 /// The frame of an edge snap in its component's coordinates.
 pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap) -> Result<Mat> {
-    let Snap::Edge { pick, edge, face, corner, axis } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
+    let Snap::Edge { pick, edge, face, corner, axis, round } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     let gone = |what: &str| DocError::Invalid(format!("joint origin: {what} no longer exists (edit the joint to pick again)"));
     // The bodies of one import share their edge names: the edge is the one nearest the pick, not
@@ -138,12 +159,17 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     let flat = |v: Vec3| (v - z * v.dot(z)).normalized();
     let local = match corner {
         None => {
-            let (mid, along) = middle(e).ok_or_else(bad)?;
-            // Into the face: toward its centroid, square to the edge; a face whose centroid lies on
-            // the edge's line (only a sliver) falls back to the side z × along gives.
-            let to_c = centroid - mid;
-            let y = flat(to_c - along * to_c.dot(along)).unwrap_or_else(|| z.cross(along));
-            frame(mid, z, Some(y.cross(z))).ok_or_else(bad)
+            let toward = round.map(|r| crate::apply_vector(&placement(doc, b).1, r));
+            let (at, y) = if let Some((at, facing)) = toward.and_then(|toward| on_round(b, i, toward, centroid)) {
+                (at, flat(facing - at).ok_or_else(bad)?)
+            } else {
+                let (mid, along) = middle(e).ok_or_else(bad)?;
+                // Into the face: toward its centroid, square to the edge; a face whose centroid lies on
+                // the edge's line (only a sliver) falls back to the side z × along gives.
+                let to_c = centroid - mid;
+                (mid, flat(to_c - along * to_c.dot(along)).unwrap_or_else(|| z.cross(along)))
+            };
+            frame(at, z, Some(y.cross(z))).ok_or_else(bad)
         }
         Some(other) => {
             // The pick lies on edge `i`, not on this one: a name the pick would decide finds `i`.
@@ -186,14 +212,14 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
 
 /// An edge snap for an edge picked at `pick` on component `comp` (its own coordinates): on the
 /// planar face holding `on` (default: the larger planar face beside the edge), at the edge's
-/// middle or, with `corner`, at the end nearest it. The edge, the face and the corner's other
-/// edge are kept by name.
+/// middle (on a whole circle, at the pick) or, with `corner`, at the end nearest it. The edge, the
+/// face and the corner's other edge are kept by name.
 pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Option<Vec3>, corner: Option<Vec3>) -> Result<Snap> {
-    let (b, i, inv) = component_bodies(doc, st, comp)
+    let (b, i, (placed, inv)) = component_bodies(doc, st, comp)
         .into_iter()
         .filter_map(|b| {
-            let (_, inv) = placement(doc, b);
-            nearest_edge(b, apply_point(&inv, pick)).filter(|(_, d)| *d <= tol(b)).map(|(i, _)| (b, i, inv))
+            let (placed, inv) = placement(doc, b);
+            nearest_edge(b, apply_point(&inv, pick)).filter(|(_, d)| *d <= tol(b)).map(|(i, _)| (b, i, (placed, inv)))
         })
         .next()
         .ok_or_else(|| DocError::Invalid("joint origin: no edge there".into()))?;
@@ -237,7 +263,12 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
             Some(b.picked_edge_name(other, end).ok_or_else(|| DocError::Invalid("joint origin: the corner's other edge has no name".into()))?)
         }
     };
-    Ok(Snap::Edge { pick, edge: b.picked_edge_name(i, local), face, corner, axis: None })
+    let round = match corner {
+        None => kernel::edge_circle(&b.body, i).and_then(|c| Some(on_edge(b, i, local)? - c.center)),
+        Some(_) => None,
+    };
+    let round = round.map(|r| crate::apply_vector(&placed, r));
+    Ok(Snap::Edge { pick, edge: b.picked_edge_name(i, local), face, corner, axis: None, round })
 }
 
 /// What the corner's other edge `name` of an edge snap is called in `now`, when in `old` it was
@@ -257,8 +288,8 @@ pub fn renumbered_corner(old: &ModelState, now: &ModelState, name: &str) -> Opti
 /// Edge snap `snap` of component `comp` given z `z` (component coordinates) of its own: along the
 /// edge when the edge runs that way (so a hinge on it keeps turning about it), else fixed.
 pub fn edge_axis(doc: &Document, st: &ModelState, comp: u64, snap: Snap, z: Vec3) -> Snap {
-    let Snap::Edge { pick, edge, face, corner, .. } = snap else { return snap };
-    let with = |axis| Snap::Edge { pick, edge: edge.clone(), face: face.clone(), corner: corner.clone(), axis: Some(axis) };
+    let Snap::Edge { pick, edge, face, corner, round, .. } = snap else { return snap };
+    let with = |axis| Snap::Edge { pick, edge: edge.clone(), face: face.clone(), corner: corner.clone(), axis: Some(axis), round };
     let along = with(EdgeAxis::Along(z));
     let runs =
         edge_frame(doc, st, comp, &along).is_ok_and(|m| z.normalized().is_some_and(|z| Vec3::new(m[2][0], m[2][1], m[2][2]).dot(z) > 1.0 - 1e-9));

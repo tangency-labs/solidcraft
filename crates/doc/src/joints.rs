@@ -171,6 +171,12 @@ pub enum Snap {
         /// not on a face): the point still follows the edge, found by name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         axis: Option<EdgeAxis>,
+        /// On a round edge, the way the pick lies from its circle's centre (#44455): on a whole circle
+        /// the origin is the circle's exact point that way, y toward the centre, and on an arc its exact
+        /// middle. None (a straight edge, a corner, or a joint made before): the middle of the edge's
+        /// displayed line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<Vec3>,
     },
     /// A point, z along `z` (default +Z) and x toward `x` laid square to z (default: one chosen
     /// from z alone).
@@ -614,7 +620,9 @@ impl Snap {
             Snap::Frame { origin, z, x } => origin.is_finite() && z.is_finite() && x.is_none_or(|x| x.is_finite()),
             Snap::FaceCenter { pick, x, .. } | Snap::CircleCenter { pick, x, .. } => pick.is_finite() && x_ok(x),
             Snap::Point { point, z, x, .. } => point.is_finite() && z.is_none_or(|z| z.is_finite()) && x.is_none_or(|x| x.is_finite()),
-            Snap::Edge { pick, axis, .. } => pick.is_finite() && axis.is_none_or(|a| a.dir().is_finite()),
+            Snap::Edge { pick, axis, round, .. } => {
+                pick.is_finite() && axis.is_none_or(|a| a.dir().is_finite()) && round.is_none_or(|r| r.is_finite())
+            }
             Snap::Plane { pick, x, .. } | Snap::Axis { pick, x, .. } => pick.is_none_or(|p| p.is_finite()) && x_ok(x),
             Snap::BetweenFaces { a, b, snap } => {
                 a.pick.is_finite()
@@ -5862,7 +5870,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
             | Snap::CircleCenter { pick: _, face: _, end: _, past_chamfer: _, x }
             | Snap::SketchPoint { sketch: _, point: _, x } => turn(x),
             Snap::Frame { origin: _, z: _, x: _ }
-            | Snap::Edge { pick: _, edge: _, face: _, corner: _, axis: _ }
+            | Snap::Edge { pick: _, edge: _, face: _, corner: _, axis: _, round: _ }
             | Snap::Point { slot_faces: _, point: _, z: _, x: _ } => false,
         }
     }

@@ -15,7 +15,7 @@ Each of `a` and `b` in `joint.create` is one of these:
 | Point | `{"occurrence":"Wing","point":[0,30,0],"z":[1,0,0]}` | For a place with no hole or face to pick. `z` is the joint axis (default +Z). It is fixed in the part: it does not follow a hole or a face that a parameter moves, and nothing reports it. |
 | Frame | `{"occurrence":"Wing","frame":{"origin":[0,30,0],"z":[1,0,0],"x":[0,1,0]}}` | `x` fixes where angle 0 is. |
 | Face | `{"occurrence":"Wing","face":[0,20,3]}` | The centre of the planar face through that point, axis along its normal. It follows that centre, not a hole in the face: when a plate grows 12 mm at one end, the centre moves 6 mm. |
-| Edge | `{"occurrence":"Wing","edge":[0,40,3]}` | The middle of the straight edge there. It follows the edge. On a round edge it is a point on the rim, not the centre: use `circle` for a hole. |
+| Edge | `{"occurrence":"Wing","edge":[0,40,3]}` | The middle of the edge there. It follows the edge. On a whole circle it is the point you pick on the rim, not the centre: use `circle` for a hole. |
 | Named | `"Hinge on frame"` | Made first with `joint.origin {"name":..., "occurrence":..., "point":[...], "z":[...]}`. |
 
 - `occurrence` is an occurrence name (`Wing:1`), an id, or a component name (its first occurrence). Without it, the body nearest the point is used, which can be the wrong part where two touch.

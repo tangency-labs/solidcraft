@@ -108,6 +108,93 @@ fn edge_origins_refuse_bad_picks_and_report_a_lost_edge() {
     assert!(r["errors"][0]["why"].as_str().is_some_and(|w| w.contains("no longer exists")), "{r}");
 }
 
+/// #44455: a pin of radius `r` first drawn at `x`, its rim on the rim of a hole of radius `R` in a 40 x 20 plate, both given
+/// as edges. An `angle` of 180 puts the pin inside the rim; left out, the pin keeps the turn it has, which is inside when
+/// both sides are picked in the same direction from their centres. Returns where the pin's axis stands.
+fn pin_on_a_rim(s: &mut Session, (x, r): (f64, f64), rim: [f64; 3]) -> Vec3 {
+    run(s, "parameters.add", json!({"name": "R", "expression": "4 mm"}));
+    run(s, "parameters.add", json!({"name": "X", "expression": "30 mm"}));
+    run(s, "component.create", json!({"name": "Base"}));
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 4, "body_name": "Plate"}));
+    run(s, "solid.cylinder", json!({"base": ["X", 10, -1], "axis": [0, 0, 1], "radius": "R", "height": 6, "operation": "cut", "targets": ["Plate"]}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": "Pin"}));
+    run(s, "solid.cylinder", json!({"base": [x, 10, 0], "axis": [0, 0, 1], "radius": r, "height": 8, "operation": "new", "body_name": "Pin"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    let mut joint =
+        json!({"type": "rigid", "a": {"occurrence": "Pin", "edge": [x + r, 10, 0]}, "b": {"occurrence": "Base", "edge": rim}, "name": "J"});
+    if rim != [34.0, 10.0, 4.0] {
+        joint["angle"] = json!(180);
+    }
+    run(s, "joint.create", joint);
+    place(s, "Pin", Vec3::new(x, 10.0, 0.0))
+}
+
+/// A rim given as an edge puts the part on the exact circle at the picked point, both sides facing their centres: a pin of
+/// radius 3 at a hole of radius 4 stands 1 mm off the hole's axis, toward the pick, wherever it was drawn before. It
+/// follows the hole as that grows and moves.
+#[test]
+fn a_rim_given_as_an_edge_sits_on_the_exact_circle_at_the_picked_point() {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    for (x, r) in [(100.0, 3.0), (100.5, 3.0), (100.0, 2.9)] {
+        for toward in [Vec3::X, -Vec3::X, Vec3::Y, Vec3::new(half, -half, 0.0)] {
+            let mut s = Session::default();
+            let rim = Vec3::new(30.0, 10.0, 4.0) + toward * 4.0;
+            let at = pin_on_a_rim(&mut s, (x, r), [rim.x, rim.y, rim.z]);
+            let gap = |hole: Vec3, radius: f64| hole + toward * (radius - r);
+            let level = |p: Vec3| Vec3::new(p.x, p.y, 0.0);
+            let hole = Vec3::new(30.0, 10.0, 0.0);
+            assert!(near(level(at), gap(hole, 4.0)), "{x} {r} {toward:?}: {at:?}");
+            run(&mut s, "parameters.change", json!({"name": "R", "expression": "4.2 mm"}));
+            let grown = place(&s, "Pin", Vec3::new(x, 10.0, 0.0));
+            assert!(near(level(grown), gap(hole, 4.2)), "{x} {r} {toward:?}, grown: {grown:?}");
+            run(&mut s, "parameters.change", json!({"name": "X", "expression": "33 mm"}));
+            let moved = place(&s, "Pin", Vec3::new(x, 10.0, 0.0));
+            assert!(near(level(moved), gap(Vec3::new(33.0, 10.0, 0.0), 4.2)), "{x} {r} {toward:?}, moved: {moved:?}");
+        }
+    }
+}
+
+/// #44455: a joint saved before has no `round` and stays where its design was saved with it: half way along the rims'
+/// displayed lines, so the axes aren't exactly 1 mm apart.
+#[test]
+fn a_joint_on_a_rim_saved_before_keeps_its_place() {
+    let mut s = Session::default();
+    pin_on_a_rim(&mut s, (100.0, 3.0), [34.0, 10.0, 4.0]);
+    let mut doc = (*s.doc).clone();
+    for o in doc.assembly.joints.iter_mut().flat_map(|j| [&mut j.a, &mut j.b]) {
+        let solidcraft_doc::joints::Snap::Edge { round, .. } = &mut o.snap else { panic!("{o:?}") };
+        assert!(round.take().is_some());
+    }
+    let saved = doc.to_json();
+    assert!(!saved.contains("\"round\""));
+    *s.doc_mut() = doc;
+    run(&mut s, "joint.solve", json!({}));
+    let at = place(&s, "Pin", Vec3::new(100.0, 10.0, 0.0));
+    let apart = Vec3::new(at.x, at.y, 0.0).dist(Vec3::new(30.0, 10.0, 0.0));
+    assert!((apart - 1.0).abs() > 1e-3, "{at:?}");
+}
+
+/// A plate's rounded corner: its arc's exact middle, y into the plate.
+#[test]
+fn an_arc_given_as_an_edge_sits_at_its_exact_middle() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Tile"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 5, "body_name": "Tile"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5]], "radius": 10}));
+    let st = s.model.state();
+    let comp = s.doc.components.iter().find(|c| c.name == "Tile").unwrap().id;
+    let pick = Vec3::new(4.0, 2.0, 5.0);
+    let snap = solidcraft_doc::joints::edge_snap(&s.doc, &st, comp, pick, Some(Vec3::new(12.0, 12.0, 5.0)), None).unwrap();
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == comp).map_or(0, |o| o.id);
+    let m = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &solidcraft_doc::joints::JointOrigin::new(occurrence, snap)).unwrap();
+    let axis = |k: usize| Vec3::new(m[k][0], m[k][1], m[k][2]);
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let middle = 10.0 - 10.0 * half;
+    assert!(near(axis(3), Vec3::new(middle, middle, 5.0)), "{m:?}");
+    assert!(near(axis(1), Vec3::new(half, half, 0.0)) && near(axis(2), Vec3::Z), "{m:?}");
+}
+
 #[test]
 fn an_edge_origin_on_a_body_placed_by_an_offset_lands_on_that_edge() {
     // A 40 x 30 x 5 plate made at the origin, then placed by an offset (turned a quarter about x,
@@ -165,11 +252,11 @@ fn a_corner_whose_other_edge_is_gone_asks_again() {
         Some(Vec3::new(1.0, 0.0, 5.0)),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner: Some(_), axis } = snap else { panic!("{snap:?}") };
+    let solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner: Some(_), axis, round } = snap else { panic!("{snap:?}") };
     // The top face, and a face of the boss (a feature with faces on the plate) that no face
     // answers to: the edge the pick lies on would take that name's place.
     let corner = Some(format!("{face}|F{boss}:side:l99"));
-    let stale = solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner, axis };
+    let stale = solidcraft_doc::joints::Snap::Edge { pick, edge, face: Some(face), corner, axis, round };
     let origin = solidcraft_doc::joints::JointOrigin::new(0, stale);
     assert!(solidcraft_doc::joints::resolve_origin(&s.doc, &st, &origin).is_err());
 }
