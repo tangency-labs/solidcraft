@@ -1013,6 +1013,9 @@ impl Document {
     /// The faces of `body` an exact history name finds: those named `name` or a piece of it, else
     /// (a later join merged it into another face) the face that answers to it. Every one must
     /// follow exact history and lie on one oriented plane.
+    ///
+    /// A change to what this finds or refuses updates `docs/face-attachments.md` and
+    /// `docs/book/src/dev/naming.md`, "How a reference finds its face again", in the same pull request.
     pub(crate) fn lineage_face_indices(&self, body: &ModelBody, name: &str) -> Result<Vec<usize>> {
         // Bodies are named in today's form; a design saved before format 52 holds the older one.
         let name = &*crate::persistent_name::written_now(name);
