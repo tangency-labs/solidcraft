@@ -1622,8 +1622,9 @@ pub(crate) struct Marks {
     error: Option<String>,
     /// Every mark as the window paints them, tessellated and kept ([`KeptInk`]): while only the
     /// pointer moves or the sheet pans, the sheet's lines aren't stroked and tessellated again each
-    /// frame. Only for marks with no pictures, which are painted from their textures in their place
-    /// among the marks. A new scene keeps the runs of the groups that didn't change ([`Marks::build`]).
+    /// frame. Pictures aren't kept: they are painted from their textures each frame, in their place
+    /// among the runs ([`KeptInk::pictures`]). A new scene keeps the runs of the groups that didn't
+    /// change ([`Marks::build`]).
     ink: std::sync::Mutex<Option<KeptInk>>,
     /// The sheet's ink kept before [`Marks::ink`]'s, at most [`LIT_INKS`] with it, as
     /// [`Marks::lit_before`] keeps highlights: a drag's dimensions left out of the sheet keep the ink
@@ -1631,6 +1632,8 @@ pub(crate) struct Marks {
     ink_before: std::sync::Mutex<Vec<KeptInk>>,
     /// The GPU's last picture of the whole sheet, for a zoom ([`WholePicture`]).
     whole: std::sync::Mutex<Option<WholePicture>>,
+    /// The key a sheet with pictures last had no ink kept for, and when ([`Marks::hurried`]).
+    ink_asked: std::sync::Mutex<Option<InkAsked>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1773,7 +1776,11 @@ enum KeptAs {
 struct KeptInk {
     key: InkKey,
     made_at: OnScreen,
+    /// No run reaches across one of `pictures`: its marks all lie under it or all over it.
     runs: Vec<InkRun>,
+    /// The pictures among the marks, by group and mark index, in the sheet's order ([`Marks::pictures_in`]).
+    /// Each is painted between the runs before it and the runs after it (#38674).
+    pictures: Vec<(usize, usize)>,
     /// The meshes of the runs made so far, as [`MadeRun::lines`] and [`MadeRun::fills`] index them:
     /// for a key not [`InkKey::tessellated`], the shapes as stroked, fills already meshes.
     meshes: Vec<egui::Shape>,
@@ -1793,8 +1800,19 @@ struct KeptInk {
 }
 
 /// How long the scale stays as it is before a sheet shown as a stretched picture is drawn sharp again, in
-/// seconds (#37713).
+/// seconds (#37713). A sheet with pictures, which has no picture of its ink to stretch, strokes its marks
+/// that long before it keeps them again ([`Marks::hurried`]).
 const ZOOM_REST: f64 = 0.08;
+
+/// The key a sheet with pictures last had no ink kept for, and when it was first asked for
+/// ([`Marks::hurried`]).
+struct InkAsked {
+    key: InkKey,
+    since: f64,
+    /// Whether it came less than [`ZOOM_REST`] after the key before it, the same ink at another scale or
+    /// place within a pixel.
+    hurried: bool,
+}
 
 /// The scales a picture is stretched to, as parts of its own: past them it would show as blocks, or lose thin
 /// lines, and the sheet's ink is drawn again.
@@ -1872,6 +1890,8 @@ struct InkRun {
 /// lay wholly inside it.
 #[derive(Clone)]
 struct MadeRun {
+    /// The run's first mark, by group and mark index: whether it lies under or over a picture.
+    first: (usize, usize),
     lines: std::ops::Range<usize>,
     fills: std::ops::Range<usize>,
     clip: Rect,
@@ -2058,6 +2078,8 @@ impl Marks {
             }
             _ => (None, None),
         };
+        // A zoom that goes on across a change of fineness is still the same zoom.
+        let asked = previous.as_ref().and_then(|marks| marks.ink_asked.lock().ok().and_then(|mut asked| asked.take()));
         let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
         // Which groups draw what they drew before, and the sheet's ink kept for them then.
         let same = previous.as_ref().map(|marks| unchanged(marks, scene)).unwrap_or_default();
@@ -2074,6 +2096,7 @@ impl Marks {
             error: None,
             ink: std::sync::Mutex::new(pictures.0),
             whole: std::sync::Mutex::new(pictures.1),
+            ink_asked: std::sync::Mutex::new(asked),
             ink_before: Default::default(),
             dragged: Default::default(),
             dragged_more: Default::default(),
@@ -2138,7 +2161,7 @@ impl Marks {
         except: &[u64],
         gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
-        let Some(mut kept) = (!self.pictured(None)).then(|| self.ink.lock().ok()).flatten() else {
+        let Ok(mut kept) = self.ink.lock() else {
             // Every other object's marks, `except` tested on each group: a drag's few live dimensions cost
             // a comparison or two a group, not a scan of every other owner. No objects, so no view gets a
             // box it has without them.
@@ -2161,7 +2184,46 @@ impl Marks {
                 *kept = before.iter().rev().find_map(|ink| self.ink_over(ink, &key, |_| true));
             }
         }
-        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, None, except, false, KeptAs::Meshes, gpu);
+        if self.hurried(kept.as_ref(), &key, painter) {
+            drop(kept);
+            self.paint_some_except(painter, at, visible, colours, ppp, pictures, &[], None, false, except);
+            return;
+        }
+        self.paint_kept(&mut kept, painter, at, visible, colours, ppp, pictures, None, except, false, KeptAs::Meshes, gpu);
+    }
+
+    /// Whether a sheet with pictures strokes its marks this frame, as [`Marks::paint_some`] does, rather
+    /// than make ink to keep for `key` (#38674). Ink made to be kept is tessellated here, its line ends as
+    /// polygons ([`tessellated`]), and its meshes are then copied by the window's own tessellator: more work
+    /// than stroking the marks once. A zoom, or a pan by parts of a pixel, asks for another key each frame,
+    /// so each of its frames would pay that for ink the next frame throws away. The first key after a rest
+    /// makes its ink at once; a key that follows another within [`ZOOM_REST`], for the same ink at another
+    /// scale or place within a pixel, waits until it has stayed that long. A sheet without pictures shows
+    /// its picture stretched or moved meanwhile ([`Marks::paint_stretched`]).
+    fn hurried(&self, kept: Option<&KeptInk>, key: &InkKey, painter: &egui::Painter) -> bool {
+        if kept.is_some_and(|ink| ink.key == *key) {
+            return false;
+        }
+        let Ok(mut asked) = self.ink_asked.lock() else { return false };
+        if !self.pictured(None) {
+            *asked = None;
+            return false;
+        }
+        let now = painter.ctx().input(|i| i.time);
+        let (since, hurried) = match asked.as_ref() {
+            Some(last) if last.key == *key => (last.since, last.hurried),
+            Some(last) => (now, last.key.zoomed_from(key) && now - last.since < ZOOM_REST),
+            None => (now, false),
+        };
+        // A clock set back starts the wait anew: it is never longer than the rest.
+        let since = since.min(now);
+        *asked = Some(InkAsked { key: key.clone(), since, hurried });
+        let wait = ZOOM_REST - (now - since);
+        let waits = hurried && wait > 0.0;
+        if waits {
+            painter.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        waits
     }
 
     /// While the sheet zooms, paints the GPU's last picture of its ink stretched to the scale `at` has now,
@@ -2169,7 +2231,8 @@ impl Marks {
     /// frame [`ZOOM_REST`] after the last change of scale draws the ink sharp, as [`Marks::paint_kept`] does.
     /// Where the picture doesn't reach, the picture of the whole sheet shows ([`WholePicture`]). False,
     /// painting nothing, when the sheet isn't zooming, a canvas of another size is what changed its scale, or its
-    /// pictures don't hold all the ink on screen.
+    /// pictures don't hold all the ink on screen, or when a view's picture lies among the marks, which no
+    /// picture of the ink holds ([`KeptInk::pictures`]).
     fn paint_stretched(
         &self,
         kept: &mut Option<KeptInk>,
@@ -2179,7 +2242,7 @@ impl Marks {
         ppp: f32,
         gpu: &crate::gpu::mesh_picture::MeshPictures,
     ) -> bool {
-        let Some(ink) = kept.as_mut() else { return false };
+        let Some(ink) = kept.as_mut().filter(|ink| ink.pictures.is_empty()) else { return false };
         let now = painter.ctx().input(|i| i.time);
         if ink.zoomed.0 != key.scale {
             ink.zoomed = (key.scale, now);
@@ -2265,6 +2328,7 @@ impl Marks {
     /// - A run that lost some is made again without them when it shows; a run that lost all goes.
     /// - A mark no run holds now (of a group drawn anew, or no longer left out) joins a run as
     ///   [`Marks::ink_runs`] says.
+    /// - A run with a picture between its marks now, as when a view turns shaded, is cut there.
     ///
     /// So a dimension a drag picks up, or a release that moves it, makes one or two runs again, not
     /// the whole sheet. The meshes come over, never the picture: it shows the marks `ink` was for, so
@@ -2278,23 +2342,26 @@ impl Marks {
         let picked: Vec<usize> = self.ink_groups(only, &key.except, false).map(|(g, _)| g).collect();
         let held = |&(g, _): &(usize, usize)| same(g) && picked.binary_search(&g).is_ok();
         let mark_at = |&(g, index): &(usize, usize)| self.groups.get(g).and_then(|group| group.marks.get(index));
-        let kept = ink
-            .runs
-            .iter()
-            .filter_map(|run| {
-                if run.marks.iter().all(held) {
-                    return Some(InkRun { marks: run.marks.clone(), area: run.area, made: run.made.clone() });
+        let pictures = self.pictures_in(only, &key.except, false);
+        // How many pictures lie under a mark: the same for all the marks of one run.
+        let under = |mark: &(usize, usize)| pictures.partition_point(|picture| picture < mark);
+        let mut kept = Vec::with_capacity(ink.runs.len());
+        for run in &ink.runs {
+            let marks: Vec<(usize, usize)> = run.marks.iter().copied().filter(held).collect();
+            for piece in marks.chunk_by(|a, b| under(a) == under(b)) {
+                if piece.len() == run.marks.len() {
+                    kept.push(InkRun { marks: run.marks.clone(), area: run.area, made: run.made.clone() });
+                } else if let Some(area) = piece.iter().filter_map(mark_at).filter_map(|mark| ink_area(mark, &ink.made_at, ppp)).reduce(Rect::union) {
+                    kept.push(InkRun { marks: piece.to_vec(), area, made: None });
                 }
-                let marks: Vec<(usize, usize)> = run.marks.iter().copied().filter(held).collect();
-                let area = marks.iter().filter_map(mark_at).filter_map(|mark| ink_area(mark, &ink.made_at, ppp)).reduce(Rect::union)?;
-                Some(InkRun { marks, area, made: None })
-            })
-            .collect();
+            }
+        }
         let runs = self.ink_runs(kept, &ink.made_at, ppp, only, &key.except, false);
         Some(KeptInk {
             key: key.clone(),
             made_at: ink.made_at,
             runs,
+            pictures,
             meshes: ink.meshes.clone(),
             picture: None,
             moved: ink.moved,
@@ -2304,8 +2371,17 @@ impl Marks {
         })
     }
 
-    /// Whether any group `only` picks (any group without it) holds a picture. Pictures are painted
-    /// from their textures in their place among the marks, so those marks aren't kept.
+    /// The pictures among the marks kept ink holds ([`Marks::ink_groups`]), by group and mark index,
+    /// in the sheet's order.
+    fn pictures_in(&self, only: Option<Only<'_>>, except: &[u64], skip_callouts: bool) -> Vec<(usize, usize)> {
+        let pictures = |(g, group): (usize, &GroupMarks)| -> Vec<(usize, usize)> {
+            let marks = group.marks.iter().enumerate();
+            marks.filter(|(_, mark)| matches!(mark, Mark::Picture { .. })).map(|(index, _)| (g, index)).collect()
+        };
+        self.ink_groups(only, except, skip_callouts).flat_map(pictures).collect()
+    }
+
+    /// Whether any group `only` picks (any group without it) holds a picture.
     fn pictured(&self, only: Option<Only<'_>>) -> bool {
         self.picked(only, false).flat_map(|(_, group)| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }))
     }
@@ -2314,9 +2390,12 @@ impl Marks {
     /// made anew when it was kept for other marks, another scale, colours, pixels a point or
     /// tessellation options: the runs that meet `visible`, each made the first time it shows, moved
     /// as far as the sheet has moved since.
-    /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in.
+    /// Every run's lines go before every run's fills, the order [`Marks::paint_some`] paints them in;
+    /// with pictures among the marks, so do those of the runs between one picture and the next, and each
+    /// picture is painted from `pictures` in its place between them (#38674).
     /// `kept_as` says whether the runs are kept tessellated, and painted as one picture ([`KeptAs`]);
-    /// tessellated runs are painted as one picture drawn by `gpu` too, when it is given.
+    /// tessellated runs are painted as one picture drawn by `gpu` too, when it is given. One picture
+    /// can't lie both under and over another, so runs with pictures among them are painted as meshes.
     #[allow(clippy::too_many_arguments)]
     fn paint_kept(
         &self,
@@ -2326,6 +2405,7 @@ impl Marks {
         visible: Aabb2,
         colours: [Color32; 5],
         ppp: f32,
+        pictures: &PictureTextures,
         only: Option<Only<'_>>,
         except: &[u64],
         skip_callouts: bool,
@@ -2342,22 +2422,34 @@ impl Marks {
             }
             now - ink.moved.1 >= PHASE_REST
         };
-        let moving =
-            kept_as == KeptAs::Meshes && gpu.is_some() && kept.as_mut().is_some_and(|ink| !resting(ink) && !ink.refused && ink.key.moved_from(&key));
+        let moving = kept_as == KeptAs::Meshes
+            && gpu.is_some()
+            && kept.as_mut().is_some_and(|ink| ink.pictures.is_empty() && !resting(ink) && !ink.refused && ink.key.moved_from(&key));
         if moving {
             painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
         } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
             let runs = self.ink_runs(Vec::new(), at, ppp, only, except, skip_callouts);
+            let among = self.pictures_in(only, except, skip_callouts);
             let (zoomed, canvas) = ((key.scale, now), painter.clip_rect().size());
-            *kept =
-                Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false, zoomed, canvas });
+            *kept = Some(KeptInk {
+                runs,
+                key,
+                made_at: *at,
+                pictures: among,
+                meshes: Vec::new(),
+                picture: None,
+                moved: (origin, now),
+                refused: false,
+                zoomed,
+                canvas,
+            });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
         // Whole physical pixels, so lines the tessellator put on pixels stay on them.
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
         let clip = painter.clip_rect().translate(-by);
-        if kept_as == KeptAs::Picture || (kept_as == KeptAs::Meshes && gpu.is_some()) {
+        if ink.pictures.is_empty() && (kept_as == KeptAs::Picture || (kept_as == KeptAs::Meshes && gpu.is_some())) {
             ink.refused = !self.paint_picture(ink, painter, clip, by, colours, ppp, options, gpu);
             if !ink.refused {
                 return;
@@ -2365,15 +2457,29 @@ impl Marks {
             ink.picture = None;
         }
         let shown = self.made_runs(ink, at.rect(&visible).translate(-by), clip, colours, ppp, options);
-        let painted = in_order(&ink.meshes, &shown);
-        if by == egui::Vec2::ZERO {
-            painter.extend(painted.cloned());
-        } else {
-            painter.extend(painted.cloned().map(|mut mesh| {
-                mesh.translate(by);
-                mesh
-            }));
+        let paint_runs = |runs: &[MadeRun]| {
+            let painted = in_order(&ink.meshes, runs);
+            if by == egui::Vec2::ZERO {
+                painter.extend(painted.cloned());
+            } else {
+                painter.extend(painted.cloned().map(|mut mesh| {
+                    mesh.translate(by);
+                    mesh
+                }));
+            }
+        };
+        let mut rest = shown.as_slice();
+        for place in &ink.pictures {
+            let (under, over) = rest.split_at(rest.partition_point(|made| made.first < *place));
+            paint_runs(under);
+            rest = over;
+            if let Some(group) = self.groups.get(place.0)
+                && let Some(mark) = group.marks.get(place.1)
+            {
+                paint_picture_mark(painter, mark, at, visible, group.ink_of(place.1, colours), ppp, pictures);
+            }
         }
+        paint_runs(rest);
     }
 
     /// The runs of `ink` that meet `area`, each tessellated within `clip` the first time it shows, or
@@ -2395,25 +2501,23 @@ impl Marks {
         let mut dash_budget = MAX_POINTS;
         let mut shown = Vec::new();
         for run in &mut ink.runs {
-            if !run.area.intersects(area) {
-                continue;
-            }
+            let Some(&first) = run.marks.first().filter(|_| run.area.intersects(area)) else { continue };
             let made = match &run.made {
                 Some(made) if made.clip == clip || made.clip.contains_rect(run.area) => made.clone(),
                 _ => {
                     let (shapes, mesh) = self.shapes_of(&run.marks, &ink.made_at, ALL_PAPER, colours, hair, &mut dash_budget);
-                    let first = ink.meshes.len();
+                    let start = ink.meshes.len();
                     if tessellate {
                         ink.meshes.extend(tessellated(shapes, clip, ppp, options));
                     } else {
                         ink.meshes.extend(shapes);
                     }
-                    let lines = first..ink.meshes.len();
+                    let lines = start..ink.meshes.len();
                     if !mesh.is_empty() {
                         ink.meshes.push(egui::Shape::mesh(mesh));
                     }
                     let clip = if tessellate { clip } else { Rect::EVERYTHING };
-                    let made = MadeRun { fills: lines.end..ink.meshes.len(), lines, clip };
+                    let made = MadeRun { first, fills: lines.end..ink.meshes.len(), lines, clip };
                     run.made = Some(made.clone());
                     made
                 }
@@ -2490,7 +2594,8 @@ impl Marks {
 
     /// The marks `only` picks (every mark without it), less those of `except`, pictures left out, in
     /// runs for [`KeptInk`]: marks next to each other in the sheet's order, a run ending at
-    /// [`RUN_MARKS`] marks or before it would reach past [`RUN_POINTS`] across the screen at `at`.
+    /// [`RUN_MARKS`] marks, before it would reach past [`RUN_POINTS`] across the screen at `at`, or at a
+    /// picture, which lies over the marks before it and under those after it.
     /// Each run of `kept` (of these marks, in the sheet's order) stays as it is, but a mark that lies
     /// within its reach in that order joins it, and it is then made again.
     fn ink_runs(&self, kept: Vec<InkRun>, at: &OnScreen, ppp: f32, only: Option<Only<'_>>, except: &[u64], skip_callouts: bool) -> Vec<InkRun> {
@@ -2498,17 +2603,24 @@ impl Marks {
         let mut runs: Vec<InkRun> = Vec::new();
         // Whether the last run is one of `kept`, which no mark past its own last one joins.
         let mut last_kept = false;
+        // Whether a picture came after the last run's marks. None lies within a run of `kept`.
+        let mut past_picture = false;
         for (g, group) in self.ink_groups(only, except, skip_callouts) {
             for (index, mark) in group.marks.iter().enumerate() {
-                let Some(area) = ink_area(mark, at, ppp) else { continue };
+                let Some(area) = ink_area(mark, at, ppp) else {
+                    past_picture = true;
+                    continue;
+                };
                 if let Some(run) = kept.next_if(|run| run.marks.first() == Some(&(g, index))) {
                     runs.push(run);
                     last_kept = true;
+                    past_picture = false;
                     continue;
                 }
                 let within = last_kept && runs.last().and_then(|run| run.marks.last()).is_some_and(|last| *last >= (g, index));
                 let mut split = false;
                 let joins = !last_kept
+                    && !past_picture
                     && runs.last().is_some_and(|run| {
                         let both = run.area.union(area);
                         run.marks.len() < RUN_MARKS && both.width() <= RUN_POINTS && both.height() <= RUN_POINTS
@@ -2541,6 +2653,7 @@ impl Marks {
                     _ => {
                         runs.push(InkRun { marks: vec![(g, index)], area, made: None });
                         last_kept = false;
+                        past_picture = false;
                     }
                 }
                 if split {
@@ -2634,7 +2747,7 @@ impl Marks {
         owners.sort_unstable();
         owners.dedup();
         let only = Only { owners: &owners, labels: &[] };
-        let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.lit.lock().ok()).flatten() else {
+        let Ok(mut kept) = self.lit.lock() else {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), false);
             return;
         };
@@ -2642,7 +2755,7 @@ impl Marks {
         if let Ok(mut before) = self.lit_before.lock() {
             reuse_kept(&mut kept, &mut before, &InkKey::new(painter, at, [accent; 5], ppp, Some(only), &[], KeptAs::Shapes));
         }
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], false, KeptAs::Shapes, None);
+        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, pictures, Some(only), &[], false, KeptAs::Shapes, None);
         drop(kept);
         self.paint_boxes(painter, at, objects, only, accent);
     }
@@ -2704,25 +2817,28 @@ impl Marks {
         gpu: Option<&crate::gpu::mesh_picture::MeshPictures>,
     ) {
         let only = Only { owners, labels };
+        // A group with a picture in it (a shaded view's) can't be one picture itself: it keeps its meshes.
+        let pictured = self.pictured(Some(only));
+        let (kept_as, gpu) = if pictured { (KeptAs::Meshes, None) } else { (KeptAs::Picture, gpu) };
         let paint =
-            |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), &[], true, KeptAs::Picture, gpu);
-        // Pictures are painted from their textures in their place among the marks, as the sheet's are.
-        let kept = !self.pictured(Some(only))
-            && match slot.checked_sub(1) {
-                None => self.dragged.lock().map(|mut kept| paint(&mut kept)).is_ok(),
-                Some(index) => self
-                    .dragged_more
-                    .lock()
-                    .map(|mut more| {
-                        if more.len() <= index {
-                            more.resize_with(index + 1, || None);
-                        }
-                        more.get_mut(index).map(paint)
-                    })
-                    .is_ok_and(|painted| painted.is_some()),
-            };
+            |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, pictures, Some(only), &[], true, kept_as, gpu);
+        let kept = match slot.checked_sub(1) {
+            None => self.dragged.lock().map(|mut kept| paint(&mut kept)).is_ok(),
+            Some(index) => self
+                .dragged_more
+                .lock()
+                .map(|mut more| {
+                    if more.len() <= index {
+                        more.resize_with(index + 1, || None);
+                    }
+                    more.get_mut(index).map(paint)
+                })
+                .is_ok_and(|painted| painted.is_some()),
+        };
         if !kept {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
+        } else if pictured {
+            self.paint_boxes(painter, at, objects, only, accent);
         }
     }
 
@@ -2776,44 +2892,11 @@ impl Marks {
                 Mark::Line { .. } | Mark::Dashed { .. } | Mark::Fill { .. } => {
                     ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair, &mut dash_budget)
                 }
-                Mark::Picture { source, rect, opacity, clip, within } => {
+                Mark::Picture { .. } => {
                     // The fills before it lie under it, as in the scene; those after it, on it.
                     flush(&mut shapes, &mut mesh);
                     painter.extend(shapes.drain(..));
-                    let uploaded = pictures.get(*source);
-                    match uploaded.filter(|u| !u.tiles.is_empty()) {
-                        Some(u) => {
-                            // Cut to its place, as the writers cut it; a stale picture is its last one,
-                            // shown over its own grid, where it was drawn, until the new one comes.
-                            let (x0, y0, x1, y1) = u.grid.covers();
-                            let over = if u.stale { Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) } } else { *rect };
-                            let shown = within.map_or(over, |bounds| bounds.intersection(&over));
-                            if shown.is_empty() || !shown.meets(&visible) {
-                                continue;
-                            }
-                            // A fifth of a pixel, in millimetres, for a circle clip's edge.
-                            let tol = (TOLERANCE_PX / (at.scale * f64::from(ppp))).max(1e-5);
-                            for tile in &u.tiles {
-                                if let Some(mesh) = tile_mesh(at, &u.grid, tile, shown, clip.as_ref(), *opacity, tol) {
-                                    painter.add(egui::Shape::mesh(mesh));
-                                }
-                            }
-                        }
-                        None if !rect.meets(&visible) => {}
-                        None => {
-                            let r = at.rect(rect);
-                            let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-                            let dim = ink.gamma_multiply(0.6);
-                            painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(hair, dim), 6.0, 4.0));
-                            // Can't be drawn: why, in words beside the frame (D26), not colour alone.
-                            if let Some(why) = uploaded.and_then(|u| u.why.as_deref()) {
-                                let t = Tokens::get();
-                                let text = tr!("ui.sheet_page.picture_failed", reason = why);
-                                let at = r.left_top() + vec2(t.space_4, t.space_4);
-                                painter.text(at, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), dim);
-                            }
-                        }
-                    }
+                    paint_picture_mark(painter, mark, at, visible, ink, ppp, pictures);
                 }
             }
         }
@@ -2833,6 +2916,46 @@ impl Marks {
         let bare = |o: &&SheetObject| o.kind == ObjectKind::View && only.owners.contains(&o.object) && !self.draws(o.object, o.kind);
         for object in objects.iter().filter(bare) {
             painter.rect_stroke(at.rect(&object.boundary_mm.unwrap_or(object.bounds_mm)), 0.0, stroke, egui::StrokeKind::Middle);
+        }
+    }
+}
+
+/// Paints `mark`, when it is a picture and meets `visible`: its pixels from `pictures`, or its frame in
+/// `ink` until it has them.
+fn paint_picture_mark(painter: &egui::Painter, mark: &Mark, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
+    let Mark::Picture { source, rect, opacity, clip, within } = mark else { return };
+    let uploaded = pictures.get(*source);
+    match uploaded.filter(|u| !u.tiles.is_empty()) {
+        Some(u) => {
+            // Cut to its place, as the writers cut it; a stale picture is its last one,
+            // shown over its own grid, where it was drawn, until the new one comes.
+            let (x0, y0, x1, y1) = u.grid.covers();
+            let over = if u.stale { Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) } } else { *rect };
+            let shown = within.map_or(over, |bounds| bounds.intersection(&over));
+            if shown.is_empty() || !shown.meets(&visible) {
+                return;
+            }
+            // A fifth of a pixel, in millimetres, for a circle clip's edge.
+            let tol = (TOLERANCE_PX / (at.scale * f64::from(ppp))).max(1e-5);
+            for tile in &u.tiles {
+                if let Some(mesh) = tile_mesh(at, &u.grid, tile, shown, clip.as_ref(), *opacity, tol) {
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
+        None if !rect.meets(&visible) => {}
+        None => {
+            let r = at.rect(rect);
+            let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            let dim = ink.gamma_multiply(0.6);
+            painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0 / ppp.max(0.1), dim), 6.0, 4.0));
+            // Can't be drawn: why, in words beside the frame (D26), not colour alone.
+            if let Some(why) = uploaded.and_then(|u| u.why.as_deref()) {
+                let t = Tokens::get();
+                let text = tr!("ui.sheet_page.picture_failed", reason = why);
+                let at = r.left_top() + vec2(t.space_4, t.space_4);
+                painter.text(at, egui::Align2::LEFT_TOP, text, egui::FontId::proportional(t.font_label), dim);
+            }
         }
     }
 }
