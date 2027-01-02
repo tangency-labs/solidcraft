@@ -942,9 +942,9 @@ impl Run {
         };
         let source = if sheet_plan.is_some() {
             let mut active = source.into_owned();
-            active.push_str("\n");
+            active.push('\n');
             active.push_str(include_str!("sheet_shadow_query.wgsl"));
-            active.push_str("\n");
+            active.push('\n');
             active.push_str(include_str!("sheet_shadow_entry.wgsl"));
             std::borrow::Cow::Owned(active)
         } else {
