@@ -13,7 +13,9 @@
 
 use solidcore::math::det;
 use solidcore_ops::sweep::{drop_curves, drop_path, Curve, DroppedPath};
-use solidcore_ops::{make_box, make_cylinder, make_torus, Body, Error, Order};
+use solidcore_ops::{
+    make_box, make_cone, make_cylinder, make_sphere, make_torus, Body, Error, Order,
+};
 use solidcore_record::brep::Curve as RecordCurve;
 
 /// The record face of `body` whose area's centroid is at `z` (a box's top), or its one face
@@ -567,7 +569,8 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
 }
 
 /// The way of the feet of the line from `start` to `end`, by chords ever shorter where they move
-/// fast; a jump of them, over less than 1e-8 of the line, is left out.
+/// fast; a jump of them, over less than 1e-12 of the line, is left out. (Right beside an axis they
+/// run a good way round the wall over 1e-8 of it.)
 fn way_of_feet(foot: impl Fn([f64; 3]) -> [f64; 3], start: [f64; 3], end: [f64; 3]) -> f64 {
     let on = |t: f64| foot(std::array::from_fn(|x| start[x] + t * (end[x] - start[x])));
     let mut way = 0.0;
@@ -578,7 +581,7 @@ fn way_of_feet(foot: impl Fn([f64; 3]) -> [f64; 3], start: [f64; 3], end: [f64; 
         let far = apart(on(a), on(b));
         if far < 0.02 {
             way += far;
-        } else if b - a > 1e-8 {
+        } else if b - a > 1e-12 {
             let m = 0.5 * (a + b);
             runs.extend([(a, m), (m, b)]);
         }
@@ -790,4 +793,76 @@ fn a_long_line_past_a_thin_cylinder_drops_no_further_than_its_feet() {
         }
         assert!(through, "{r}: through the axis is refused");
     }
+}
+
+/// The foot of a point on a wall.
+type FootOf<'a> = &'a dyn Fn([f64; 3]) -> [f64; 3];
+
+/// The foot of `p` on the wall of a cone up the z axis, its radius `low` at z = 0 and `top` at
+/// `height`: in the plane through `p` and the axis, square to the wall's line there.
+fn foot_on_cone(p: [f64; 3], low: f64, top: f64, height: f64) -> [f64; 3] {
+    let out = apart([p[0], p[1], 0.0], [0.0; 3]);
+    let (dr, dz) = (top - low, height);
+    let s = ((out - low) * dr + p[2] * dz) / (dr * dr + dz * dz);
+    let rho = low + s * dr;
+    [p[0] * rho / out, p[1] * rho / out, s * dz]
+}
+
+/// tangency-labs/solidcraft#40797: lines that pass close beside the axis of a round body, or the
+/// middle of a ball or a tube, by a hundred thousandth of a millimetre to a few hundredths, level
+/// and rising. Their feet run half round the wall while the line hardly moves. Each was refused
+/// over some or all of these distances; each is built, as long as the way of its feet.
+#[test]
+fn a_line_close_beside_an_axis_drops_to_its_whole_way_round_the_wall() {
+    let r = 18.0;
+    let can = make_cylinder([0.0; 3], r, 60.0).unwrap();
+    let on_can = |p: [f64; 3]| {
+        let out = r / apart([p[0], p[1], 0.0], [0.0; 3]);
+        [p[0] * out, p[1] * out, p[2]]
+    };
+    let cone = make_cone([0.0; 3], 24.0, 12.0, 60.0).unwrap();
+    let on_cone = |p: [f64; 3]| foot_on_cone(p, 24.0, 12.0, 60.0);
+    let ball = make_sphere([0.0, 0.0, 30.0], r).unwrap();
+    let on_ball = |p: [f64; 3]| {
+        let c = [0.0, 0.0, 30.0];
+        let out = r / apart(p, c);
+        std::array::from_fn(|x| c[x] + (p[x] - c[x]) * out)
+    };
+    let ring = make_torus([0.0, 0.0, 30.0], 40.0, r).unwrap();
+    let on_ring = |p: [f64; 3]| {
+        let q = foot_on_torus([p[0], p[1], p[2] - 30.0], 40.0, r);
+        [q[0], q[1], q[2] + 30.0]
+    };
+    let mut wrong = Vec::new();
+    for e in [1e-5, 1e-3, 8e-3, 0.05] {
+        for rise in [0.0, 3.0] {
+            let by = |x: f64| {
+                [
+                    [x - 16.0, e, 30.0 - 16.0 * rise / 16.0],
+                    [x + 11.0, e, 30.0 + 11.0 * rise / 16.0],
+                ]
+            };
+            // (beside the ring's tube the line runs out from the axis, `e` to its side)
+            let feet: [(&str, &Body, FootOf, f64); 4] = [
+                ("cylinder", &can, &on_can, 0.0),
+                ("cone", &cone, &on_cone, 0.0),
+                ("ball", &ball, &on_ball, 0.0),
+                ("ring", &ring, &on_ring, 40.0),
+            ];
+            for (name, body, foot, x) in feet {
+                let mut line = by(x);
+                if name == "ring" {
+                    for p in &mut line {
+                        (p[1], p[2]) = (p[2] - 30.0, 30.0 + e);
+                    }
+                }
+                let way = way_of_feet(foot, line[0], line[1]);
+                match dropped_length(body, line, foot, 5e-5) {
+                    Some(length) if (length - way).abs() < 1e-2 => {}
+                    other => wrong.push(format!("{name} {e} rise {rise}: {other:?}, not {way}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

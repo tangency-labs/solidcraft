@@ -5,6 +5,9 @@
 //! its pieces alone do not tell a curve that lies on the face from the part of one that does. Here
 //! the feet of points along the curve are found one by one and held against the pieces.
 
+use crate::blend::fillet_section::form::{
+    hermite_knots_held, hermite_points_sided, without_double,
+};
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
@@ -12,6 +15,8 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::math::CPoint;
 use crate::query::face::p1::point_on_face;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -70,6 +75,14 @@ const CLOSER: u32 = 10;
 const LOOKS: u32 = 32;
 /// The most feet looked at in one such run.
 const MOST_IN_RUN: usize = 2048;
+/// How far, in tolerances, a curve made through the feet ([`Onto::through_feet`]) may be from the one
+/// between two of them.
+const THROUGH: f64 = 0.1;
+/// The cosine of the angle the feet's way may turn by between two that such a curve goes through (25
+/// degrees).
+const BENT: f64 = 0.9;
+/// The most feet looked at for such a curve.
+const MOST_THROUGH: usize = 16384;
 
 /// What [`drop_path`] makes of a path.
 #[derive(Debug)]
@@ -86,7 +99,8 @@ pub enum DroppedPath {
 
 /// The `path`'s curves dropped onto face `face` of `b` square to its surface, each within
 /// `tolerance`, and checked against the feet of points along each of them. A curve whose drop
-/// lost a stretch is dropped again in halves.
+/// lost a stretch is dropped again in halves, and one that is lost in those too, as right beside an
+/// axis, is made through its feet.
 ///
 /// # Errors
 ///
@@ -119,7 +133,7 @@ pub fn drop_path(
             .number_control_points()
             .map_or(MOST[0], |n| u32::try_from(n).unwrap_or(MOST[0]));
         let spans = points.saturating_mul(4).max(32).min(most);
-        all.add(onto.drop(k, b, c, c.natural_interval(), Look::over(spans))?);
+        all.add(onto.drop_or_follow(k, b, c, spans)?);
         if all.on && all.off {
             return Ok(DroppedPath::RunsOff);
         }
@@ -211,6 +225,157 @@ impl Onto {
         (JUMP * self.tolerance).min(AT_ONCE)
     }
 
+    /// All of `c`, dropped and held against its feet in `spans` steps ([`Self::drop`]); where the drop
+    /// fails or loses a stretch, the curve made through the feet themselves, held against them alike.
+    /// Beside an axis the feet run round the wall thousands of times faster than the curve moves, and
+    /// the drop, which goes by steps along the curve, does not follow them however finely it is cut.
+    fn drop_or_follow(&self, k: &Kernel, b: &mut Brep, c: &Curve, spans: u32) -> Result<Dropped> {
+        let over = c.natural_interval();
+        let dropped = self.drop(k, b, c, over, Look::over(spans));
+        match &dropped {
+            Err(e) if e.is_cancelled() => return dropped,
+            Ok(made) if !made.lost || made.off => return dropped,
+            _ => {}
+        }
+        match self.follow(k, b, c, &over, spans) {
+            Err(e) if e.is_cancelled() => Err(e),
+            Ok(Some(made)) => Ok(made),
+            _ => dropped,
+        }
+    }
+
+    /// `c` over `interval` as the curve through its feet ([`Self::through_feet`]), where that holds
+    /// every foot, lies on the surface and is no longer than their way; `None` where it does not.
+    fn follow(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        spans: u32,
+    ) -> Result<Option<Dropped>> {
+        let Some(made) = self.through_feet(k, b, c, interval, spans)? else {
+            return Ok(None);
+        };
+        let (out, feet) = self.against_feet(k, b, c, interval, vec![made], &places(spans, true))?;
+        let whole = out.on
+            && !out.off
+            && !out.lost
+            && self.no_longer_than_feet(k, b, c, &feet, &out.pieces, (LONGER, 1.0))?;
+        Ok(whole.then_some(out))
+    }
+
+    /// The curve through the feet of `c` over `interval`: cubics from foot to foot, each with the
+    /// direction of the feet's way at its ends, and the feet so close that the one halfway between
+    /// two lies within [`THROUGH`] tolerances of their cubic. `None` where a foot is off the face, or
+    /// they jump, stand still or turn back.
+    fn through_feet(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        spans: u32,
+    ) -> Result<Option<Curve>> {
+        let mut runs = Vec::new();
+        let mut last: Option<(Foot, Vec3)> = None;
+        for i in 0..=spans {
+            let t = interval.evaluate(f64::from(i) / f64::from(spans));
+            let Some(next) = self.foot_and_way(k, b, c, t)? else {
+                return Ok(None);
+            };
+            if let Some(before) = last.replace(next.clone()) {
+                runs.push((before, next));
+            }
+        }
+        runs.reverse();
+        let Some((first, way)) = runs.last().map(|(first, _)| first.clone()) else {
+            return Ok(None);
+        };
+        let (mut at, mut points, mut ways) = (vec![0.0], vec![first.at], vec![way]);
+        let mut along = 0.0;
+        for _ in 0..MOST_THROUGH {
+            let Some((one, other)) = runs.pop() else {
+                return through(&at, &points, &ways);
+            };
+            let straight = (other.0.at - one.0.at).length();
+            if straight > self.tolerance && (other.0.from - one.0.from).length() <= self.at_once() {
+                return Ok(None);
+            }
+            let t = 0.5 * (one.0.t + other.0.t);
+            let Some(middle) = self.foot_and_way(k, b, c, t)? else {
+                return Ok(None);
+            };
+            let (near, far) = (
+                (middle.0.at - one.0.at).length(),
+                (other.0.at - middle.0.at).length(),
+            );
+            let both = near + far;
+            // (feet that hardly move: the next ones are joined to the last one kept)
+            let still = both <= JUMP * self.tolerance;
+            let length = both + (both - straight) / 3.0;
+            let close = near.min(far) > 0.1 * both
+                && one.1.dot(other.1) > BENT
+                && off_cubic(&one, &other, length, middle.0.at, near / both)
+                    <= THROUGH * self.tolerance;
+            if !(still || close) {
+                runs.push((middle.clone(), other));
+                runs.push((one, middle));
+                continue;
+            }
+            along += length;
+            if close && !still {
+                at.push(along);
+                points.push(other.0.at);
+                ways.push(other.1);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The foot of `c` at `t` ([`Self::foot`]) and the unit direction its feet run in there. With
+    /// `h` the height over the surface `S`, along its normal `n`, and `c'` the curve's derivative,
+    /// the foot `S(u, v)` stays square under the curve where
+    /// `(S_i . S_j - h n . S_ij) (u', v') = c' . S_i`. `None` where the foot is off the face, the
+    /// surface has no normal, or the feet stand still or run any way at all.
+    fn foot_and_way(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        t: f64,
+    ) -> Result<Option<(Foot, Vec3)>> {
+        let Some(foot) = self.foot(k, b, c, t, &[])? else {
+            return Ok(None);
+        };
+        let Some(normal) = foot.normal else {
+            return Ok(None);
+        };
+        let domain = b.face(self.face)?.uv_domain;
+        let options = DropPointOptions::default();
+        let uv = self
+            .surface
+            .drop_point::<NoObject>(k, foot.from, &domain, &options)?
+            .result_uv;
+        let [_, du, dv, duv, duu, dvv] =
+            self.surface.evaluate_2nd_derivatives(k, uv, false, false)?;
+        let mut over = [Vec3::ZERO; 2];
+        c.evaluate_into(k, t, false, false, &mut over)?;
+        let moves = over[1];
+        let away = normal * (foot.from - foot.at).dot(normal);
+        let (e, f, g) = (
+            du.dot(du) - away.dot(duu),
+            du.dot(dv) - away.dot(duv),
+            dv.dot(dv) - away.dot(dvv),
+        );
+        let (x, y) = (moves.dot(du), moves.dot(dv));
+        // (the way alone: the determinant only says which of the two it runs)
+        let turned = e * g - f * f;
+        let way = du * (x * g - y * f) + dv * (y * e - x * f);
+        let way = if turned < 0.0 { way * -1.0 } else { way };
+        Ok(way.unitize().ok().map(|way| (foot, way)))
+    }
+
     /// `c` over `interval`, dropped and held against its feet as `look` says.
     fn drop(
         &self,
@@ -246,33 +411,11 @@ impl Onto {
                 }
             }
         };
-        let mut out = Dropped {
-            pieces,
-            ..Dropped::default()
-        };
-        let mut feet: Vec<Foot> = Vec::new();
-        for at in places(spans, beside) {
-            let t = interval.evaluate(at);
-            let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
-                out.off = true;
-                feet.clear();
-                continue;
-            };
-            out.on = true;
-            out.lost |= foot.of.is_empty();
-            if let Some(before) = feet.last().filter(|_| !out.lost) {
-                match self.joined(k, b, c, before.clone(), &foot, &out.pieces)? {
-                    Joined::Yes => {}
-                    Joined::Off => out.off = true,
-                    Joined::Lost => out.lost = true,
-                }
-            }
-            if out.on && out.off {
-                return Ok(out);
-            }
-            feet.push(foot);
+        let (mut out, feet) =
+            self.against_feet(k, b, c, &interval, pieces, &places(spans, beside))?;
+        if out.on && out.off {
+            return Ok(out);
         }
-        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
         let mut long = false;
         if !out.lost {
             out.pieces = self.each_once(k, &feet, out.pieces)?;
@@ -336,6 +479,47 @@ impl Onto {
             Extent1d::from_min_max(middle, interval.max()),
         ];
         self.parts(k, b, c, parts, look)
+    }
+
+    /// `pieces` held against the feet of `c` at the `places` of `interval`, and those feet: whether each
+    /// lies on a piece, the pieces run on from one to the next, and all of them lie on the surface.
+    fn against_feet(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        c: &Curve,
+        interval: &Extent1d,
+        pieces: Vec<Curve>,
+        places: &[f64],
+    ) -> Result<(Dropped, Vec<Foot>)> {
+        let mut out = Dropped {
+            pieces,
+            ..Dropped::default()
+        };
+        let mut feet: Vec<Foot> = Vec::new();
+        for &at in places {
+            let t = interval.evaluate(at);
+            let Some(foot) = self.foot(k, b, c, t, &out.pieces)? else {
+                out.off = true;
+                feet.clear();
+                continue;
+            };
+            out.on = true;
+            out.lost |= foot.of.is_empty();
+            if let Some(before) = feet.last().filter(|_| !out.lost) {
+                match self.joined(k, b, c, before.clone(), &foot, &out.pieces)? {
+                    Joined::Yes => {}
+                    Joined::Off => out.off = true,
+                    Joined::Lost => out.lost = true,
+                }
+            }
+            if out.on && out.off {
+                return Ok((out, feet));
+            }
+            feet.push(foot);
+        }
+        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
+        Ok((out, feet))
     }
 
     /// [`Self::drop`] over each of `parts` of an interval that `look` was for.
@@ -881,6 +1065,55 @@ impl Onto {
         // a jump of the feet, or two pieces that meet
         Ok(Joined::Yes)
     }
+}
+
+/// How far `p` is from the cubic between two feet that is `length` long with their ways at its ends:
+/// from its point nearest `p`, looked for from the part `s` of it on.
+fn off_cubic(one: &(Foot, Vec3), other: &(Foot, Vec3), length: f64, p: Point3, s: f64) -> f64 {
+    let (a, d) = (one.0.at, other.0.at);
+    let (b, c) = (a + one.1 * (length / 3.0), d - other.1 * (length / 3.0));
+    let on = |s: f64| {
+        let r = 1.0 - s;
+        let at = (a - p) * (r * r * r)
+            + (b - p) * (3.0 * r * r * s)
+            + (c - p) * (3.0 * r * s * s)
+            + (d - p) * (s * s * s);
+        let along = (b - a) * (3.0 * r * r) + (c - b) * (6.0 * r * s) + (d - c) * (3.0 * s * s);
+        (at, along)
+    };
+    let mut s = s;
+    for _ in 0..3 {
+        let (at, along) = on(s);
+        let step = at.dot(along) / along.dot(along);
+        if !step.is_finite() {
+            break;
+        }
+        s = (s - step).clamp(0.0, 1.0);
+    }
+    on(s).0.length()
+}
+
+/// The cubics from point to point, `ways` their unit directions there and `at` how far along each
+/// point is, as one curve; `None` for fewer than two points.
+fn through(at: &[f64], points: &[Point3], ways: &[Vec3]) -> Result<Option<Curve>> {
+    if points.len() < 2 {
+        return Ok(None);
+    }
+    let smooth = vec![true; points.len()];
+    let rows = hermite_points_sided(at, points, ways, ways);
+    let rows: Vec<CPoint> = without_double(&rows, 1, &smooth)
+        .into_iter()
+        .map(CPoint::from_point)
+        .collect();
+    let (knots, held) = hermite_knots_held(at, &smooth);
+    let knots: Vec<f64> = knots
+        .iter()
+        .zip(held)
+        .flat_map(|(&knot, held)| std::iter::repeat_n(knot, held))
+        .collect();
+    let (n, m) = (rows.len().saturating_sub(1), knots.len().saturating_sub(1));
+    let made = BSplineCurve::from_data(3, n, m, 3, &rows, &knots)?;
+    Ok(Some(Curve::from(made)))
 }
 
 /// The places a curve is looked at, as fractions of its interval: `spans + 1` evenly, and `beside` a
