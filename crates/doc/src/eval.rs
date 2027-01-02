@@ -8961,7 +8961,8 @@ fn chain_fingerprint(
     // rebuilds once, as it can bow to its other side.
     let fp = if !rolled_back && !f.suppressed && cable_body::solved_in_part_frame(doc, f) { fp ^ cable_part_frame_salt() } else { fp };
     // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
-    // the floor (#6307), which no result number covers: a saved one rebuilds once.
+    // the floor (#6307), and every copy from where the hole's face is now, on the bodies it cuts
+    // (#46521), which no result number covers: a saved one rebuilds once.
     let fp = if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) { fp ^ copy_hole_salt() } else { fp };
     // A copy of an edge flange onto an edge that leans against the copied one shortens the set-backs
     // and segments with the flange (#43327), which no result number covers: a saved one rebuilds once.
@@ -9067,7 +9068,7 @@ fn copy_flange_ends_salt() -> u64 {
 /// salts, as the torus rule does: over-salting costs one rebuild.
 fn copy_hole_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    "copy-hole-own-bore-6307".hash(&mut h);
+    "copy-hole-start-46521".hash(&mut h);
     h.finish()
 }
 
@@ -25807,6 +25808,25 @@ fn hole_scope(f: &Feature) -> &[String] {
     }
 }
 
+/// The bodies hole `f` moves along its axis onto, in a model it has its own bodies in: those of
+/// [`hole_scope`] for a hole at sketch points, those it cuts for one placed at a position
+/// ([`hole_start`]). Empty (every body) when it cuts none.
+fn hole_start_scope(st: &ModelState, f: &Feature) -> Vec<String> {
+    match &f.kind {
+        FeatureKind::Hole { points: Some(sp), .. } if !sp.single => hole_scope(f).to_vec(),
+        _ => hole_targets(st, f).iter().map(|b| b.name.clone()).collect(),
+    }
+}
+
+/// Whether hole `f`, placed at `p`, is drilled from a face of a body it does not cut, through to its
+/// own behind it ([`hole_start`], #17358), in `st`, the model before it. Not where `p` is on or in a
+/// body it cuts as well: it starts on that one.
+fn drilled_from_another_body(st: &ModelState, f: &Feature, p: Vec3) -> bool {
+    let (own, others): (Vec<&ModelBody>, Vec<&ModelBody>) = st.bodies.iter().partition(|b| is_hole_target(st, f, b));
+    others.iter().any(|b| on_a_face_of(b, p))
+        && !own.iter().any(|b| on_a_face_of(b, p) || matches!(hole_point_class(b, p), Ok(kernel::PointClass::Inside)))
+}
+
 /// The bodies whose faces decide which way a hole placed at a position drills, where they pass
 /// through it: the bodies it cuts when it names them, so a body touching the face there can't
 /// turn it round (#12066). Empty (every body) otherwise, and for `["*"]`.
@@ -34667,7 +34687,8 @@ pub fn pattern_marker_info_within(
         if matches!(src.kind, FeatureKind::Hole { .. }) {
             let keys = pattern_members::hole_keys(st, src);
             budget(copies.len().checked_mul(keys.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
-            let (spots, dir) = hole_spots_before_moves(doc, &vals, st, src, component, copier)?;
+            let at_faces = at_recorded_faces(st, src);
+            let (spots, dir) = hole_spots_before_moves(doc, &vals, st, at_faces.as_ref().unwrap_or(src), component, copier)?;
             let side = pattern_hole_side(st, src);
             for copy in &copies {
                 let d = pattern_hole_direction(st, src, &copy.transform, &spots, dir, side)?;
@@ -34781,7 +34802,8 @@ fn pattern_seed_center(
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
                 // would take in corners no hole is at (#32379 review)
-                let (spots, _) = hole_spots_before_moves(doc, vals, st, src, component, copier)?;
+                let at_faces = at_recorded_faces(st, src);
+                let (spots, _) = hole_spots_before_moves(doc, vals, st, at_faces.as_ref().unwrap_or(src), component, copier)?;
                 for spot in spots {
                     seed.add(placed(spot.at));
                 }
@@ -38734,16 +38756,22 @@ fn pattern_source_at_faces(
     named_from: &ModelState,
     src: &Feature,
 ) -> Result<Option<Feature>> {
-    match st.named_faces.get(&src.id) {
-        Some(points) => {
-            let mut g = src.clone();
-            for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
-                *p = *q;
-            }
-            Ok(Some(g))
-        }
+    match at_recorded_faces(st, src) {
+        Some(g) => Ok(Some(g)),
         None => Ok(with_named_face_points(doc, vals, named_from, src)?.map(|(g, _)| g)),
     }
+}
+
+/// `src` with its face points where it found them when it ran ([`ModelState::named_faces`]); `None`
+/// when it follows no face by name, or did not find one. A hole is copied from there: one that
+/// failed leaves its copies where it was picked.
+fn at_recorded_faces(st: &ModelState, src: &Feature) -> Option<Feature> {
+    let points = st.named_faces.get(&src.id)?;
+    let mut g = src.clone();
+    for (p, q) in g.kind.face_points_mut().into_iter().zip(points) {
+        *p = *q;
+    }
+    Some(g)
 }
 
 type PatternToolAnchor = (Option<PatternMemberKey>, [Vec3; 2]);
@@ -40297,6 +40325,10 @@ fn replay_planned(
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, from_position: free_start, far, .. } = &src.kind {
+            // Copied from where the hole was drilled: its position and its To Object where their
+            // faces are now, as any other source's face points, not where they were picked (#46521).
+            let at_faces = at_recorded_faces(st, src);
+            let src = at_faces.as_ref().unwrap_or(src);
             let from_position = *measure_from == crate::HoleMeasure::Position;
             let diameter = hole_diameter(doc, vals, src, diameter)?;
             let hole = &hole_recess(vals, src, hole)?;
@@ -40331,6 +40363,14 @@ fn replay_planned(
                         return false;
                     };
                     hole_targets(&before, src).into_iter().any(|b| over_a_mouth_of(b, p, || hole_point_class(b, p)))
+                })
+            };
+            let source_from_another_body = || {
+                drawn.is_some_and(|p| {
+                    inputs
+                        .before(sources, src)
+                        .and_then(|before| targets_as_shown(before, src, targets))
+                        .is_ok_and(|before| drilled_from_another_body(&before, src, p))
                 })
             };
             // A body transfer between the hole and this pattern has baked its frame change into
@@ -40377,6 +40417,23 @@ fn replay_planned(
                 None => targets.to_vec(),
             };
             let cut = hole_cut_names(doc, st, f, &cut_targets);
+            // A copy of a hole placed at a position starts on the bodies it cuts, as the hole does
+            // ([`hole_start`]), not on another component's body at the same coordinates (#46521).
+            // Only the copies of a hole drilled from another body's face start on any body.
+            let starts_on: &[String] = match &src.kind {
+                FeatureKind::Hole { points: Some(sp), .. } if !sp.single => hole_scope(src),
+                _ if st.bodies.iter().any(|b| !in_hole_scope(&cut, b)) && source_from_another_body() => &[],
+                _ => &cut,
+            };
+            // The same bodies in the model before the hole, with those the hole cut that are gone
+            // since: one a Combine joined into a body the copies cut had the face they start on.
+            let starts_on_before = |before: &ModelState| -> Vec<String> {
+                let mut names = starts_on.to_vec();
+                if !names.is_empty() {
+                    names.extend(hole_start_scope(before, src).into_iter().filter(|name| st.body(name).is_none()));
+                }
+                names
+            };
             let far = hole_far_seat(vals, src, far.as_ref())?;
             let far = far.as_ref().map(|seat| FarSeat { seat, cut: &cut });
             // Copies start where the original does (#11538).
@@ -40436,11 +40493,11 @@ fn replay_planned(
             // The bores the model had before this feature's first copy, shown as `st` is.
             let uncopied = std::cell::OnceCell::new();
             let on_own_bore = |at: Vec3| {
-                starts_on_own_bore(st, src, at, hole_scope(src))
+                starts_on_own_bore(st, src, at, starts_on)
                     || uncopied
                         .get_or_init(|| inputs.uncopied.and_then(|before| targets_as_shown(before, src, targets).ok()))
                         .as_ref()
-                        .is_some_and(|before| starts_on_own_bore(before, src, at, hole_scope(src)))
+                        .is_some_and(|before| starts_on_own_bore(before, src, at, starts_on))
             };
             // How far the hole's own floor lies below its start, both probed from its first spot: the
             // start in the model `before` the hole, the floor in the model after it.
@@ -40449,8 +40506,8 @@ fn replay_planned(
                 *own_floor.get_or_init(|| {
                     let after = inputs.history.results.iter().find(|r| r.id == src.id && !r.skipped)?;
                     let spot = spots.first()?.at;
-                    let start = hole_on_surface_in(before, spot, dir, hole_scope(src), from_inside);
-                    let floor = hole_on_surface_in(after.state.as_ref(), spot, dir, hole_scope(src), from_inside);
+                    let start = hole_on_surface_in(before, spot, dir, &hole_start_scope(before, src), from_inside);
+                    let floor = hole_on_surface_in(after.state.as_ref(), spot, dir, &hole_start_scope(&after.state, src), from_inside);
                     Some(kernel::affine::distance_along(start.into(), dir.into(), floor.into()))
                 })
             };
@@ -40505,7 +40562,7 @@ fn replay_planned(
                     && placed.iter().all(|&(_, _, d, _)| d == axis)
                 {
                     for group in points.chunks(BATCH) {
-                        starts.extend(holes_on_surface(st, group, axis, hole_scope(src), from_inside));
+                        starts.extend(holes_on_surface(st, group, axis, starts_on, from_inside));
                     }
                 }
                 let mut starts = starts.into_iter();
@@ -40517,7 +40574,7 @@ fn replay_planned(
                     let mut reach_of = Vec::with_capacity(count);
                     let mut exit_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
-                        let on_surface = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
+                        let on_surface = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, starts_on, from_inside));
                         // A hole with `from_position` starts at its position, off the surface, and
                         // counts its depths from there: so does its copy. One whose spot lands on
                         // a face starts on that face, as any hole there does.
@@ -40558,7 +40615,7 @@ fn replay_planned(
                                 .before(sources, src)
                                 .ok()
                                 .and_then(|before| {
-                                    let (first, on_face) = hole_on_surface_hit(before, spot, back_dir, hole_scope(src), from_inside);
+                                    let (first, on_face) = hole_on_surface_hit(before, spot, back_dir, &starts_on_before(before), from_inside);
                                     let first = moved_since.as_ref().map_or(first, |(forward, _)| crate::apply_point(forward, first));
                                     // A bore this feature has just drilled has no name yet: it is
                                     // known by where that copy started, and by the hole's own depth

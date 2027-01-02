@@ -2953,6 +2953,176 @@ fn a_pattern_of_a_hole_measured_from_its_position_copies_its_depth() {
     assert!((removed - expected).abs() < 0.1, "{removed} against {expected}");
 }
 
+/// A 40 x 30 Block, `Height` (10 mm) high, in the component Cover, and beside it a Plate of the
+/// component Base, `plate` mm high, at the same coordinates in its own component (#46521).
+fn block_beside_a_plate(plate: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "Height", "expression": "10 mm"}));
+    run(&mut s, "component.create", json!({"name": "Base", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": plate, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Cover", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "Height", "operation": "new", "body_name": "Block"}));
+    s
+}
+
+/// A 3 mm hole in the top of the Block at (5, 5), and its copies at (15, 5) and (25, 5).
+fn drill_a_row(s: &mut Session, extra: Value) {
+    let mut hole = json!({"position": [5, 5, 10], "diameter": 3, "targets": ["Block"], "name": "Hole"});
+    hole.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    run(s, "solid.hole", hole);
+    run(s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+}
+
+/// The Block holds `want` mm³, and no feature says anything.
+fn block_is(s: &mut Session, want: f64, what: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{what}: {:?}", s.model.results);
+    let got = body_volume(s, "Block");
+    assert!((got - want).abs() < 1e-3, "{what}: the Block holds {got}, not {want}");
+}
+
+/// #46521: when the Block's height changes, the copies of its hole go to its top with the hole,
+/// whatever body another component has at the same coordinates. They were drilled from that body's
+/// top, closed inside the Block, or from where the hole was picked.
+#[test]
+fn copies_of_a_hole_follow_its_face_beside_another_components_body() {
+    let bore = std::f64::consts::PI * 1.5 * 1.5;
+    for plate in [9.0, 10.0, 12.0, 30.0] {
+        for height in [20.0, 8.0] {
+            for (depth, deep) in [(json!({"depth": 6}), 6.0), (json!({}), height)] {
+                let mut s = block_beside_a_plate(plate);
+                drill_a_row(&mut s, depth);
+                change(&mut s, "Height", &format!("{height} mm"));
+                block_is(&mut s, 1200.0 * height - 3.0 * bore * deep, &format!("Plate {plate}, Height {height}, {deep} deep"));
+                assert!((body_volume(&mut s, "Plate") - 1200.0 * plate).abs() < 1e-6, "the Plate is not drilled");
+            }
+            let mut s = block_beside_a_plate(plate);
+            run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 3, "depth": 6, "targets": ["Block"], "name": "Hole"}));
+            run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+            change(&mut s, "Height", &format!("{height} mm"));
+            block_is(&mut s, 1200.0 * height - 2.0 * bore * 6.0, &format!("mirror: Plate {plate}, Height {height}"));
+        }
+    }
+}
+
+/// #46521: the copies are of the hole where its faces are now, in a part alone as well. A slot
+/// that comes to lie where the hole was picked (z 10 to 12 of 20) doesn't take their start: from
+/// the top, 9 deep, a copy crosses 1 of the slot's 2 and takes 8 of material. A hole down to a ledge
+/// 4 under the top is 4 deep in each copy.
+#[test]
+fn copies_of_a_hole_start_and_end_where_its_faces_are_now() {
+    let bore = std::f64::consts::PI * 1.5 * 1.5;
+    let block = || {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "Height", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": "Height", "body_name": "Block"}));
+        s
+    };
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"corner": [12, -1, "Height / 2"], "length": 30, "width": 32, "height": 2, "operation": "cut"}));
+    drill_a_row(&mut s, json!({"depth": 9}));
+    change(&mut s, "Height", "20 mm");
+    block_is(&mut s, 24_000.0 - 28.0 * 30.0 * 2.0 - bore * (9.0 + 2.0 * 8.0), "over a slot");
+    assert!(!solid_at(&s, 15.0, 5.0, 19.5) && solid_at(&s, 15.0, 5.0, 9.5), "the copy starts at the top, not in the slot");
+    // The dots that turn a copy of a new pattern on and off lie at the top too (x 17 and 29, over
+    // the slot and clear of the copies made).
+    let row = json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12});
+    let dots = s.pattern_marker_info("solid.pattern.rectangular", &row).unwrap().markers;
+    assert_eq!(dots.len(), 2, "the copies have one each, the hole none: {dots:?}");
+    assert!(dots.iter().all(|dot| (dot.positions[0].z - 20.0).abs() < 1e-9), "{dots:?}");
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"corner": [32, -1, "Height - 4"], "length": 30, "width": 32, "height": 30, "operation": "cut"}));
+    drill_a_row(&mut s, json!({"to": [36, 20, 6]}));
+    change(&mut s, "Height", "20 mm");
+    block_is(&mut s, 24_000.0 - 8.0 * 30.0 * 4.0 - 3.0 * bore * 4.0, "down to the ledge");
+}
+
+/// #46521: the copy a mirror makes across the middle of a channel goes to its other wall when the
+/// channel gets wider or narrower (walls 2 thick, a hole through each).
+#[test]
+fn the_mirrored_hole_of_a_channel_stays_in_its_other_wall() {
+    for width in [50.0, 35.0] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "Width", "expression": "40 mm"}));
+        run(&mut s, "solid.box", json!({"length": "Width", "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [2, -1, 2], "length": "Width - 4", "width": 32, "height": 30, "operation": "cut"}));
+        run(&mut s, "solid.hole", json!({"position": [40, 15, 12], "direction": [-1, 0, 0], "diameter": 3, "depth": 2, "name": "Hole"}));
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": {"origin": ["Width / 2", 0, 0], "normal": [1, 0, 0]}}));
+        change(&mut s, "Width", &format!("{width} mm"));
+        let channel = width * 30.0 * 20.0 - (width - 4.0) * 30.0 * 18.0;
+        block_is(&mut s, channel - 2.0 * std::f64::consts::PI * 1.5 * 1.5 * 2.0, &format!("Width {width}"));
+        assert!(!solid_at(&s, 1.0, 15.0, 12.0) && !solid_at(&s, width - 1.0, 15.0, 12.0), "Width {width}: a hole in each wall");
+    }
+}
+
+/// #46521: a copy away from the hole's own face starts on the body it cuts: on a step 4 under that
+/// face, with the Plate's top 2 above the step or level with the hole's face, and on a boss 5 high
+/// over the spot, with the Plate's top at the spot.
+#[test]
+fn copies_of_a_hole_on_a_step_or_under_a_boss_start_on_the_part_they_cut() {
+    let bore = std::f64::consts::PI * 1.5 * 1.5;
+    for (plate, height) in [(8.0, 10.0), (10.0, 10.0), (20.0, 20.0)] {
+        let mut s = block_beside_a_plate(plate);
+        run(&mut s, "solid.box", json!({"corner": [12, -1, "Height - 4"], "length": 30, "width": 32, "height": 10, "operation": "cut"}));
+        drill_a_row(&mut s, json!({"depth": 5}));
+        change(&mut s, "Height", &format!("{height} mm"));
+        block_is(&mut s, 1200.0 * height - 28.0 * 30.0 * 4.0 - 3.0 * bore * 5.0, &format!("a step: Plate {plate}, Height {height}"));
+    }
+    let mut s = block_beside_a_plate(10.0);
+    run(&mut s, "solid.box", json!({"corner": [12, 0, 10], "length": 20, "width": 30, "height": 5, "operation": "join"}));
+    drill_a_row(&mut s, json!({"depth": 6}));
+    block_is(&mut s, 15_000.0 - 3.0 * bore * 6.0, "a boss");
+    assert!(!solid_at(&s, 15.0, 5.0, 14.5), "the copy is open at the top of the boss");
+}
+
+/// A hole placed on another component's face, to drill through the gap into its own body, counts
+/// its depth from that face (#17358), and so do its copies: 8 down from the Plate's top at z 16
+/// reaches 2 into the Block, whose top is at z 10.
+#[test]
+fn copies_of_a_hole_on_another_components_face_start_on_that_face() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Lid"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 12], "length": 40, "width": 40, "height": 4, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 16], "diameter": 3, "depth": 8, "participants": ["Block"], "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+    block_is(&mut s, 16_000.0 - 3.0 * std::f64::consts::PI * 1.5 * 1.5 * 2.0, "from the Plate's top");
+}
+
+/// A hole mirrored twice onto the same place drills one bore there, 4 deep, not 8 (#6307): onto
+/// the body of another component, which the hole itself doesn't cut, and where the hole's own
+/// body has been joined into another one since (#46521).
+#[test]
+fn a_hole_mirrored_twice_onto_another_or_a_joined_body_keeps_its_depth() {
+    let bore = std::f64::consts::PI * 1.5 * 1.5 * 4.0;
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Base", "activate": true}));
+    run(&mut s, "solid.box", json!({"corner": [-40, 0, 0], "length": 39, "width": 30, "height": 10, "body_name": "Left"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Cover", "activate": true, "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [1, 0, 0], "length": 39, "width": 30, "height": 10, "operation": "new", "body_name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 3, "depth": 4, "name": "Hole"}));
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    for times in 1..=2 {
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": "YZ"}));
+        for body in ["Left", "Right"] {
+            let got = 11_700.0 - body_volume(&mut s, body);
+            assert!((got - bore).abs() < 1e-3, "{body}, mirrored {times} times: {got} removed, not {bore}");
+        }
+    }
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-40, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Left"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 3, "depth": 4, "targets": ["Right"], "name": "Hole"}));
+    run(&mut s, "solid.combine", json!({"target": "Left", "tools": ["Right"], "operation": "join"}));
+    for times in 1..=2 {
+        run(&mut s, "solid.mirror", json!({"features": ["Hole"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}));
+        let got = 24_000.0 - volume(&mut s);
+        assert!((got - 2.0 * bore).abs() < 1e-3, "joined, mirrored {times} times: {got} removed, not {}", 2.0 * bore);
+    }
+}
+
 /// A drilled hole whose direction points out of a revolved tube's outer face is mirrored into
 /// that face, for every angle of the plane the tube was turned from. The tube is bore radius 8,
 /// outer radius 17, z from 0 to -10. The hole is diameter 3, depth 12, tip 118 deg, at
