@@ -23,6 +23,8 @@ serde = { workspace = true, features = ["derive"] }
 # det's transcendental functions (#13866): a pure-Rust libm, the same bits on every platform, where
 # std's methods call the platform's C library.
 libm = { workspace = true }
+# Adaptive exact orientation of projected retained triangles (already in both locks via spade).
+robust = { workspace = true }
 
 [dev-dependencies]
 # The expected measures' written form (`expected_measure`), as the kernel cases write it.

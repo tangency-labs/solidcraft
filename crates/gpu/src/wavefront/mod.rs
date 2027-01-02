@@ -20,6 +20,7 @@ pub use film::{FilmPlan, render_linear_scanlines, tiled_final_host};
 mod preview_capture;
 mod prism;
 mod textured;
+use cad_geom::projected_triangle_graph as authored_sheet;
 use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 #[doc(hidden)]
 pub use core::{LayoutCache, LayoutStats};
@@ -28,7 +29,7 @@ pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
 use solidcraft_geom::{MeshGeom, UnitVec3};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
-    Availability, ExecutorDescriptor, ExecutorId, ProductScene, RenderFeature, RenderFormat, RenderLimits, RenderMode, RenderOperation,
+    Availability, ExecutorDescriptor, ExecutorId, ProductMesh, ProductScene, RenderFeature, RenderFormat, RenderLimits, RenderMode, RenderOperation,
     RenderProfile, ScratchLayout,
     job::{
         Admission, CancelToken, ErrorCode, ImageExecutor, ImageHost, ImageRequest, ImageWork, ImageWorkPreview, Integrator, JobError, JobOptions,
@@ -1043,8 +1044,200 @@ const LEGACY_OPTICAL_ARRAY_CAP: usize = 32;
 const OPTICAL_VOLUME_CAP: usize = 50;
 // Each slot gets six IDs in the analytic-hit range, below the emitter and miss IDs.
 const _: () = assert!(OPTICAL_VOLUME_CAP <= 64 && 0xffff_fe00_u32 + 6 * OPTICAL_VOLUME_CAP as u32 <= 0xffff_fff0_u32);
+#[derive(Clone, Copy)]
+struct AuthoredSheet {
+    optics: [f32; 4],
+    straight_shadow: bool,
+}
+fn authored_sheet_material(body: &ProductMesh) -> Result<Option<AuthoredSheet>> {
+    let Some(t) = body.transmission else { return Ok(None) };
+    let Some(thickness) = t.thin_wall_thickness_mm() else { return Ok(None) };
+    let fail = || scene_error("Penumbra authored thin sheets require smooth nondispersive whole-body optics with matching face materials");
+    let surface = body.surface.ok_or_else(fail)?;
+    let allowed_surface =
+        |s: OpaqueSurface| s.metallic() == 0.0 && s.clear_coat().is_none() && !s.has_flakes() && s.dielectric_ior() == surface.dielectric_ior();
+    let model = t.model().unwrap_or_default();
+    if !allowed_surface(surface)
+        || model.roughness != 0.0
+        || model.dispersion.is_some()
+        || model.thin_film.is_some()
+        || t.subsurface().is_some()
+        || body.faces.iter().any(|f| f.transmission != Some(t) || f.surface.is_none_or(|s| !allowed_surface(s)))
+    {
+        return Err(fail());
+    }
+    let ior = surface.dielectric_ior();
+    let tau = vec(t.extinction() * thickness);
+    if !(1.0..=3.0).contains(&ior) || !tau.iter().all(|v| v.is_finite() && (0.0..=1_000_000.0).contains(v)) {
+        return Err(scene_error("Penumbra authored sheet optical thickness is outside its finite range"));
+    }
+    Ok(Some(AuthoredSheet { optics: [tau[0], tau[1], tau[2], -(ior as f32)], straight_shadow: t.shadow_transmission() }))
+}
+
+fn marked_sheet(scene: &ProductScene) -> bool {
+    scene.meshes.iter().any(|b| b.transmission.is_some_and(|t| t.thin_wall_thickness_mm().is_some() && t.shadow_transmission()))
+}
+
+fn validate_marked_sheet_lighting(request: &ImageRequest, o: JobOptions) -> Result<()> {
+    // Match the dedicated hard directional shader route. Inherited unmarked
+    // sheets retain their previous lighting capabilities; never erase a flag
+    // or quietly use opaque shadow visibility for a requested marked sheet.
+    if request.environment.is_some() {
+        return Err(invalid("Penumbra marked open-sheet shadows do not yet support HDRI"));
+    }
+    let valid = o.lighting.is_some_and(|light| {
+        light.sun.is_none()
+            && light.environment == [0.0; 3]
+            && light.area_lights.iter().next().is_none()
+            && light.punctual_lights.is_empty()
+            && light.directional_lights.iter().count() == 1
+            && light.directional_lights.iter().next().is_some_and(|l| l.color.into_iter().any(|c| (c * l.intensity) as f32 > 0.0))
+    });
+    if !valid {
+        return Err(invalid(
+            "Penumbra marked open-sheet shadows require one hard directional light and zero ambient, without finite emitters or a sun disk",
+        ));
+    }
+    Ok(())
+}
+
+type SheetVertexIdentity = ([u32; 3], [u64; 3]);
+
+/// Conservative total temporary payload for one sequential sheet. The
+/// retained packed triangle stream is already accounted in geometry/work.
+fn sheet_temporary_bytes(n: usize) -> Option<usize> {
+    let source_identity = n.checked_mul(3)?.checked_mul(std::mem::size_of::<SheetVertexIdentity>())?;
+    let face_ids = n.checked_mul(2)?.checked_mul(std::mem::size_of::<u32>())?;
+    let packed = n.checked_mul(std::mem::size_of::<[V3; 3]>())?;
+    let certificate = authored_sheet::scratch_bytes(n)?;
+    [source_identity, face_ids, packed, certificate].into_iter().try_fold(0usize, usize::checked_add).filter(|bytes| *bytes <= isize::MAX as usize)
+}
+
+type SheetBounds = (bool, Option<(V3, V3)>);
+
+#[derive(Default)]
+struct SheetResources {
+    peak_bytes: u64,
+    work: u64,
+}
+
+fn sheet_resources(scene: &ProductScene) -> Result<SheetResources> {
+    let mut result = SheetResources::default();
+    let overflow = || JobError::new(ErrorCode::LimitExceeded, "Penumbra authored sheet resource representation overflow");
+    for body in &scene.meshes {
+        if body.transmission.is_none_or(|t| t.thin_wall_thickness_mm().is_none()) {
+            continue;
+        }
+        let n = body.mesh.triangle_count();
+        if n == 0 {
+            return Err(scene_error("Penumbra authored sheet geometry is empty"));
+        }
+        let bytes = sheet_temporary_bytes(n).and_then(|v| u64::try_from(v).ok()).ok_or_else(overflow)?;
+        result.peak_bytes = result.peak_bytes.max(bytes);
+        result.work = result.work.checked_add(authored_sheet::work_bound(n).ok_or_else(overflow)?).ok_or_else(overflow)?;
+        // Six exact predicates and one marker write per triangle, no heap.
+        let planes = u64::try_from(n).ok().and_then(|n| n.checked_mul(7)).ok_or_else(overflow)?;
+        result.work = result.work.checked_add(planes).ok_or_else(overflow)?;
+    }
+    if result.peak_bytes != 0 {
+        let bounds = scene
+            .meshes
+            .len()
+            .checked_mul(std::mem::size_of::<SheetBounds>())
+            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(overflow)?;
+        // Separation pass scratch and later certificate scratch are disjoint,
+        // but charging their sum is deliberately conservative.
+        result.peak_bytes = result.peak_bytes.checked_add(bounds).ok_or_else(overflow)?;
+    }
+    Ok(result)
+}
+
+fn sheet_certificate_error(error: authored_sheet::CertificateError) -> JobError {
+    use authored_sheet::CertificateError;
+    let (code, message) = match error {
+        CertificateError::AllocationFailed => (ErrorCode::AllocationFailed, "Penumbra authored sheet exceeds certificate scratch budget".to_owned()),
+        CertificateError::WorkLimit => (ErrorCode::LimitExceeded, "Penumbra authored sheet exhausted certificate work budget".to_owned()),
+        CertificateError::InvalidGeometry(reason) => {
+            (ErrorCode::InvalidScene, reason.replacen("projected triangle graph", "Penumbra authored sheet", 1))
+        }
+        CertificateError::Cancelled => (ErrorCode::Cancelled, "cancelled".to_owned()),
+    };
+    JobError::new(code, message)
+}
+
+fn validate_authored_sheets(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<bool> {
+    let mut has_sheet = false;
+    for body in &scene.meshes {
+        if authored_sheet_material(body)?.is_some() {
+            has_sheet = true;
+            if body.mesh.triangle_count() == 0 {
+                return Err(scene_error("Penumbra authored sheet geometry is empty"));
+            }
+        }
+    }
+    if !has_sheet {
+        return Ok(false);
+    }
+    let _ = sheet_resources(scene)?;
+    if !matches!(workload, Workload::Standard | Workload::TiledFinal)
+        || o.max_depth < 3
+        || request.transparent_background
+        || request.camera.fov <= 0.0
+        || o.lens.is_some()
+        || request.textures.is_some()
+        || o.aging.active()
+    {
+        return Err(scene_error(
+            "Penumbra authored sheets require Standard or Tiled Final, opaque output, pinhole perspective, 3+ bounces and no maps or aging",
+        ));
+    }
+    if marked_sheet(scene) {
+        validate_marked_sheet_lighting(request, o)?;
+    }
+    // Compute each body's packed bounds once; multiple independent sheets
+    // must not rescan all retained CAD vertices once per sheet.
+    let mut bounds: Vec<SheetBounds> = Vec::new();
+    bounds.try_reserve_exact(scene.meshes.len()).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+    for body in &scene.meshes {
+        let sheet = body.transmission.is_some_and(|t| t.thin_wall_thickness_mm().is_some());
+        if (!sheet && body.transmission.is_some()) || (body.transmission.is_none() && body.faces.iter().any(|f| f.transmission.is_some())) {
+            return Err(scene_error("Penumbra authored sheets cannot mix with closed or face-only optical volumes"));
+        }
+        let bound = if body.mesh.triangle_count() == 0 {
+            None
+        } else {
+            let captured = body.mesh.bounds();
+            Some((bounded(captured.min - request.camera.target)?, bounded(captured.max - request.camera.target)?))
+        };
+        bounds.push((sheet, bound));
+    }
+    for (i, (sheet, bound)) in bounds.iter().enumerate() {
+        if !sheet {
+            continue;
+        }
+        let (lo, hi) = bound.ok_or_else(|| scene_error("Penumbra authored sheet geometry is empty"))?;
+        for (j, (_, other)) in bounds.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if let Some((a, z)) = *other
+                && !authored_sheet::packed_bounds_separated(lo, hi, a, z, 0.001)
+            {
+                return Err(scene_error("Penumbra authored sheet bounds must be separated from other bodies"));
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn optical_volumes(scene: &ProductScene, request: &ImageRequest, o: JobOptions, workload: Workload) -> Result<Vec<OpticalVolume>> {
     if !scene.has_transmission() {
+        return Ok(Vec::new());
+    }
+    if validate_authored_sheets(scene, request, o, workload)? {
+        // Explicit sheets have no volume slot and never mutate the medium stack.
         return Ok(Vec::new());
     }
     let capacity = if workload == Workload::TiledFinal {
@@ -1206,16 +1399,36 @@ fn lower_scene_profile(
     cancel: &CancelToken,
     extended_opaque_narrow_triangles: bool,
 ) -> Result<Vec<Triangle>> {
+    let mut sheet_work = sheet_resources(scene)?.work;
     let mut triangles = Vec::new();
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     for (index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
+        let sheet = authored_sheet_material(body)?;
+        if sheet.is_some() && !optical.is_empty() {
+            return Err(scene_error("Penumbra authored sheets exceed the qualified optical combination"));
+        }
+        let mut source_plane = None;
+        let mut packed_plane = None;
+        let mut replay_planar = true;
+        let mut sheet_vertices: Vec<SheetVertexIdentity> = Vec::new();
+        if sheet.is_some() {
+            let corners = body
+                .mesh
+                .triangle_count()
+                .checked_mul(3)
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra sheet identity count overflow"))?;
+            sheet_vertices.try_reserve_exact(corners).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+        }
         if body.mesh.triangle_indices().is_empty() {
+            if sheet.is_some() {
+                return Err(scene_error("Penumbra authored sheet geometry is empty"));
+            }
             continue;
         }
         let glass_slot = optical.iter().position(|entry| entry.body == index);
         let glass_here = glass_slot.map(|slot| optical[slot]);
-        let base = if glass_here.is_some() {
+        let base = if glass_here.is_some() || sheet.is_some() {
             Finish { color: [0.0; 3], ggx_alpha: 0.0, dielectric_f0: 0.0, clear_coat: [0.0; 3] }
         } else {
             appearance(&body.name, body.color, body.opacity, body.surface, body.transmission.is_some())?
@@ -1226,7 +1439,27 @@ fn lower_scene_profile(
         if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangle_count() {
             return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
         }
-        for f in body.faces.iter().filter(|_| glass_here.is_none()) {
+        // Face optical parameters must match, even though no separate
+        // opaque appearance is lowered for this sheet.
+        if sheet.is_some() && !body.faces.is_empty() {
+            let count = body.mesh.triangle_count();
+            if body.faces.len() > count {
+                return Err(scene_error("Penumbra authored sheet face identity is invalid"));
+            }
+            let mut captured_ids = Vec::new();
+            let mut overrides = Vec::new();
+            captured_ids.try_reserve_exact(count).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+            overrides.try_reserve_exact(body.faces.len()).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+            captured_ids.extend(body.mesh.tri_face.iter().copied());
+            overrides.extend(body.faces.iter().map(|f| f.face));
+            captured_ids.sort_unstable();
+            overrides.sort_unstable();
+            cancel.check()?;
+            if overrides.windows(2).any(|p| p[0] == p[1]) || overrides.iter().any(|id| captured_ids.binary_search(id).is_err()) {
+                return Err(scene_error("Penumbra authored sheet face identity is invalid"));
+            }
+        }
+        for f in body.faces.iter().filter(|_| glass_here.is_none() && sheet.is_none()) {
             let item = appearance(&body.name, f.color, f.opacity, f.surface, f.transmission.is_some())?;
             if faces.insert(f.face, item).is_some() {
                 return Err(scene_error("duplicate captured face appearance"));
@@ -1245,9 +1478,31 @@ fn lower_scene_profile(
             }
             let mut corner_indices = *t;
             let mut n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            if sheet.is_some() {
+                // Distinct captured coordinates cannot silently weld after f32 packing.
+                for (vertex, source) in p.into_iter().zip(captured) {
+                    let key = vertex.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                    let exact = [source.x, source.y, source.z].map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+                    sheet_vertices.push((key, exact));
+                }
+                let source = captured.map(|v| [v.x, v.y, v.z]);
+                if !authored_sheet::winding_matches(source, n) {
+                    return Err(scene_error("Penumbra authored sheet cannot preserve captured winding in packed geometry"));
+                }
+                sheet_work = sheet_work.checked_sub(6).ok_or_else(|| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                let packed = p.map(|v| v.map(f64::from));
+                let source_reference = *source_plane.get_or_insert(source);
+                let packed_reference = *packed_plane.get_or_insert(packed);
+                replay_planar &= p.into_iter().flatten().all(|v| v == 0.0 || v.is_normal())
+                    && authored_sheet::plane_contains(packed_reference, packed)
+                    && authored_sheet::plane_contains(source_reference, source);
+            }
             if dot(n, n) <= 1e-20 {
-                let restored =
-                    if extended_opaque_narrow_triangles && glass_here.is_none() { stable_narrow_triangle(p, captured, corner_indices) } else { None };
+                let restored = if extended_opaque_narrow_triangles && glass_here.is_none() && sheet.is_none() {
+                    stable_narrow_triangle(p, captured, corner_indices)
+                } else {
+                    None
+                };
                 let Some((q, ids, normal)) = restored else {
                     return Err(scene_error(format!("degenerate triangle in experimental Render v2 capture: {} triangle {i}", body.name)));
                 };
@@ -1255,7 +1510,7 @@ fn lower_scene_profile(
             }
             let finish = body.mesh.tri_face.get(i).and_then(|face| faces.get(face)).copied().unwrap_or(base);
             let mut shading = [[0.0; 3]; 3];
-            if finish.ggx_alpha > 0.0 {
+            if finish.ggx_alpha > 0.0 || sheet.is_some() {
                 let ng = n.map(|x| x / dot(n, n).sqrt());
                 let authored =
                     corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
@@ -1268,6 +1523,9 @@ fn lower_scene_profile(
                     }
                 }
             }
+            if sheet.is_some_and(|s| s.straight_shadow) && shading != [[0.0; 3]; 3] {
+                return Err(scene_error("Penumbra marked open-sheet shadows require geometric-normal optical shading"));
+            }
             triangles.push(Triangle {
                 capture_index: 0,
                 caustic_receiver_front: false,
@@ -1275,15 +1533,71 @@ fn lower_scene_profile(
                 ggx_alpha: finish.ggx_alpha,
                 dielectric_f0: finish.dielectric_f0,
                 passive_stage: body.name.starts_with("__render_stage__/"),
-                brush: [0.0; 4],
+                brush: [0.0, 0.0, 0.0, f32::from(u8::from(sheet.is_some_and(|s| s.straight_shadow)))],
                 multiple_scattering: compensation && finish.ggx_alpha > 0.0 && finish.dielectric_f0 == 0.0,
                 vertices: p,
                 normals: shading,
                 // The fourth word discriminates glasses from opaque layer
                 // records. Checked optical surfaces never share a coat.
-                optics_or_coat: glass_here.map_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0], |g| g.attenuation_ior),
+                optics_or_coat: glass_here.map_or_else(
+                    || sheet.map_or([finish.clear_coat[0], finish.clear_coat[1], finish.clear_coat[2], 0.0], |s| s.optics),
+                    |g| g.attenuation_ior,
+                ),
                 color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
             });
+        }
+        if sheet.is_some() {
+            sheet_vertices.sort_unstable();
+            cancel.check()?;
+            if sheet_vertices.windows(2).any(|p| p[0].0 == p[1].0 && p[0].1 != p[1].1) {
+                return Err(scene_error("Penumbra authored sheet vertices collapse in packed geometry"));
+            }
+            drop(sheet_vertices);
+            let packed = &triangles[start..];
+            let mut vertices = Vec::new();
+            vertices.try_reserve_exact(packed.len()).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
+            vertices.extend(packed.iter().map(|t| t.vertices));
+            let scratch = authored_sheet::scratch_bytes(vertices.len())
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra sheet certificate scratch overflow"))?;
+            let qualified = if sheet.is_some_and(|s| s.straight_shadow) {
+                if !replay_planar || occurrence > (1 << 24) {
+                    return Err(scene_error("Penumbra marked open-sheet shadows require one exact packed plane per body"));
+                }
+                // For marked, exactly coplanar sheets only, both triangles of a
+                // complete interior edge have the same material and facing.
+                // Reuse the metered overlap traversal before BVH permutation.
+                // brush.xyz correspond to AB, BC, CA. The lower capture index
+                // owns the crossing (+1), its peer skips it (-1). Open edges
+                // stay zero. A failed certificate discards the entire capture.
+                authored_sheet::certify_with_interior_edges(
+                    &vertices,
+                    scratch,
+                    &mut sheet_work,
+                    || cancel.is_cancelled(),
+                    |i, e, j, f| {
+                        triangles[start + i].brush[e] = 1.0;
+                        triangles[start + j].brush[f] = -1.0;
+                    },
+                )
+            } else {
+                authored_sheet::certify(&vertices, scratch, &mut sheet_work, || cancel.is_cancelled())
+            };
+            cancel.check()?;
+            qualified.map_err(sheet_certificate_error)?;
+            // na.w is unused for glass.w<0; -1 is the exact planar replay
+            // certificate, not an opaque F0. All sheet primitives agree.
+            // Prevent any alias of a packed occurrence identity.
+            if replay_planar && occurrence <= (1 << 24) {
+                let writes =
+                    u64::try_from(triangles.len() - start).map_err(|_| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                sheet_work = sheet_work.checked_sub(writes).ok_or_else(|| sheet_certificate_error(authored_sheet::CertificateError::WorkLimit))?;
+                for (i, t) in triangles[start..].iter_mut().enumerate() {
+                    if i % 1024 == 0 {
+                        cancel.check()?;
+                    }
+                    t.dielectric_f0 = -1.0;
+                }
+            }
         }
         if let Some((slot, glass)) = glass_slot.zip(glass_here) {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
@@ -1800,6 +2114,10 @@ impl ImageExecutor for Executor {
         if scene.meshes.len() > 4096 || (!self.supports_glass_models() && self.caustic.is_some() && scene.has_transmission()) {
             return Err(scene_error("experimental Render v2 requires a bounded scene; fixture caustics cannot be combined with glass"));
         }
+        let has_sheet = validate_authored_sheets(scene, request, o, self.workload)?;
+        if has_sheet && (self.caustic.is_some() || !self.brush.is_empty()) {
+            return Err(scene_error("Penumbra authored sheets do not support fixture or brushed overrides"));
+        }
         let mut triangles = 0u64;
         let mut faces = 0u64;
         let mut vertices = 0u64;
@@ -1813,6 +2131,9 @@ impl ImageExecutor for Executor {
             return Err(JobError::new(ErrorCode::LimitExceeded, "experimental Render v2 geometry is empty or over its admission bound"));
         }
         let pixels = u64::from(request.width) * u64::from(request.height);
+        if marked_sheet(scene) {
+            self.gpu.check_marked_sheet_dispatch(triangles, pixels).map_err(core_setup_error)?;
+        }
         let sample_cap = self.workload.benchmark_samples();
         if self.workload == Workload::TiledFinal && pixels > BENCHMARK_MAX_PIXELS {
             return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled final exceeded its per-tile pixel ceiling"));
@@ -2033,7 +2354,7 @@ impl ImageExecutor for Executor {
         })?;
         let geometry_bytes = geometry_admission::retained_bytes(triangles, vertices, faces)
             .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra geometry memory estimate overflow"))?;
-        let pixel_scratch_bytes = pixels * 240;
+        let pixel_scratch_bytes = pixels * 240 + if marked_sheet(scene) { core::SHEET_SHADOW_EXTRA_BYTES } else { 0 };
         let adaptive_bytes = if self.caustic.as_ref().and_then(|f| f.adaptive()).is_some() { pixels * 5 } else { 0 };
         let optical_bytes = if self.caustic.is_some() {
             2 * (16 + 128 * 128 * 4)
@@ -2041,7 +2362,9 @@ impl ImageExecutor for Executor {
             128 << 20
         } else if self.workload == Workload::ManyPolishedOptics {
             2 * closed_mesh::LARGE_PREPARATION_BYTES + (8 << 20)
-        } else if self.workload == Workload::CombinedOpticalPlacement || (self.workload == Workload::TiledFinal && scene.has_transmission()) {
+        } else if self.workload == Workload::CombinedOpticalPlacement
+            || (self.workload == Workload::TiledFinal && scene.has_transmission() && !has_sheet)
+        {
             // Topology certificate is sequential; charge the per-shell
             // bound and the retained-pair copies including Vec growth.
             (128 << 20) + triangles * 144 + (16 << 20)
@@ -2068,7 +2391,13 @@ impl ImageExecutor for Executor {
         } else {
             0
         };
-        let preparation_bytes = triangles * 488 + (1 << 20) + optical_bytes + adaptive_bytes + texture_bytes + hdr_bytes;
+        let sheet_bytes = if has_sheet { sheet_resources(scene)?.peak_bytes } else { 0 };
+        let overflow = || JobError::new(ErrorCode::LimitExceeded, "Penumbra preparation estimate overflow");
+        let preparation_bytes =
+            [triangles.checked_mul(488).ok_or_else(overflow)?, 1 << 20, optical_bytes, adaptive_bytes, texture_bytes, hdr_bytes, sheet_bytes]
+                .into_iter()
+                .try_fold(0u64, u64::checked_add)
+                .ok_or_else(overflow)?;
         let encoded_limit = pixels * 8 + 65536;
         let exr = if o.linear_exr { solidcraft_render::job::linear_exr::encoded_limit(request.width, request.height)? } else { 0 };
         let estimated_total_bytes = geometry_admission::total_bytes([geometry_bytes, pixel_scratch_bytes, preparation_bytes, encoded_limit, exr])
@@ -2251,7 +2580,7 @@ impl ImageWork for Work {
         }
         let run = self.run.as_mut().ok_or_else(|| device_error("experimental Render v2 has no work"))?;
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.pass().map_err(core_setup_error)?;
             self.cancel.check()?;
             // Triplets keep all three hero lanes balanced. Readbacks are
             // bounded to at most two non-final passes. The host prepays PNG
@@ -2343,6 +2672,167 @@ mod tests {
         assert_eq!(got[0].occurrence, 1);
         Ok(())
     }
+    #[test]
+    fn authored_sheet_admission_uses_checked_resource_sizes_not_prototype_counts() -> Result<()> {
+        // Former prototype cap and two dense representative counts. This tests
+        // arithmetic only, not a CAD model or the physical GPU envelope.
+        for n in [1, 4096, 4097, 15908, 18186] {
+            let bytes = sheet_temporary_bytes(n).expect("representable certificate storage");
+            assert!(bytes >= n * 3 * std::mem::size_of::<SheetVertexIdentity>());
+            assert!(bytes >= authored_sheet::scratch_bytes(n).unwrap());
+            assert!(authored_sheet::work_bound(n).is_some());
+        }
+        assert!(sheet_temporary_bytes(usize::MAX).is_none());
+        let mut scene = single([255, 255, 255], Vec3::ZERO);
+        scene.meshes[0].transmission =
+            Some(solidcraft_render::transmission::Transmission::new(Vec3::ZERO, Some(2.0)).unwrap().with_shadow_transmission(false));
+        // Resource planning is sequential by sheet: peak storage is the
+        // largest one, total exact certificate work is the sum of all five.
+        let body = scene.meshes[0].clone();
+        scene.meshes.extend(std::iter::repeat_n(body, 4));
+        let resources = sheet_resources(&scene)?;
+        assert_eq!(resources.peak_bytes, (sheet_temporary_bytes(1).unwrap() + 5 * std::mem::size_of::<SheetBounds>()) as u64);
+        assert_eq!(resources.work, 5 * (authored_sheet::work_bound(1).unwrap() + 7));
+        Ok(())
+    }
+
+    #[test]
+    fn authored_sheet_lowering_keeps_explicit_optical_depth_and_identity() -> Result<()> {
+        let request = ImageRequest {
+            width: 64,
+            height: 64,
+            camera: solidcraft_viewport::Camera { fov: 0.4, ..Default::default() },
+            transparent_background: false,
+            background: [0; 3],
+            studio_weights: None,
+            environment: None,
+            textures: None,
+            raytrace: None,
+            integrator: Default::default(),
+        };
+        let mut scene = single([255, 255, 255], Vec3::ZERO);
+        let body = &mut scene.meshes[0];
+        let t = solidcraft_render::transmission::Transmission::new(Vec3::new(0.1, 0.2, 0.0), Some(2.0)).unwrap().with_shadow_transmission(false);
+        body.transmission = Some(t);
+        body.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.5, 1.5).unwrap());
+        body.faces.clear();
+        let options = JobOptions { max_depth: 8, ..Default::default() };
+        for workload in [Workload::Standard, Workload::TiledFinal] {
+            let mut volumes = optical_volumes(&scene, &request, options, workload)?;
+            assert!(volumes.is_empty());
+            let packed = lower_scene(&scene, Vec3::ZERO, 1, false, &mut volumes, &CancelToken::default())?;
+            assert_eq!(packed.len(), 1);
+            assert_eq!(packed[0].occurrence, 1);
+            assert_eq!(packed[0].vertices, [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+            assert_eq!(packed[0].optics_or_coat, [0.2, 0.4, 0.0, -1.5]);
+            assert_eq!(packed[0].dielectric_f0, -1.0);
+            assert_eq!(packed[0].brush, [0.0; 4]);
+        }
+        // The vertex fan is exactly tilted, with common source/packed plane
+        // z=(x+y)/2. Bending only the center retains a certified graph but
+        // must never grant the replay veto.
+        let mut fan = scene.clone();
+        let mesh = Arc::make_mut(&mut fan.meshes[0].mesh);
+        mesh.positions = vec![Vec3::new(0., 0., 0.), Vec3::new(2., 0., 1.), Vec3::new(2., 2., 2.), Vec3::new(0., 2., 1.), Vec3::new(1., 1., 1.)];
+        mesh.triangles = vec![[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]];
+        let packed = lower_scene(&fan, Vec3::ZERO, 4, false, &mut [], &CancelToken::default())?;
+        assert!(packed.iter().all(|t| t.dielectric_f0 == -1.0));
+        Arc::make_mut(&mut fan.meshes[0].mesh).positions[4].z += 0.25;
+        let packed = lower_scene(&fan, Vec3::ZERO, 4, false, &mut [], &CancelToken::default())?;
+        assert!(packed.iter().all(|t| t.dielectric_f0 == 0.0));
+        let mut marked = scene.clone();
+        marked.meshes[0].transmission = Some(t.with_shadow_transmission(true));
+        let marker = authored_sheet_material(&marked.meshes[0])?.expect("authored marked sheet");
+        assert!(marker.straight_shadow);
+        assert_eq!(marker.optics, [0.2, 0.4, 0.0, -1.5]);
+        // The marked path is opt-in and must not silently use the old opaque
+        // shadow path when the default light rig has ambient radiance.
+        assert!(optical_volumes(&marked, &request, options, Workload::Standard).is_err());
+        let light = solidcraft_render::job::DirectionalLightOptions { direction: [0.0, 0.0, 1.0], color: [1.0; 3], intensity: 1.0 };
+        let lighting = solidcraft_render::job::StudioLighting {
+            directional_lights: solidcraft_render::job::DirectionalLights::new(&[light])?,
+            ..Default::default()
+        };
+        let marked_options = JobOptions { lighting: Some(lighting), ..options };
+        // Exact starter recipe values: Beer linear RGB at 2 mm / IOR 1.5.
+        use cad_geom::det::DetMath;
+        let sigma = [0.95f64, 0.98, 0.99].map(|t| -t.det_ln() / 2.0);
+        marked.meshes[0].transmission = Some(
+            solidcraft_render::transmission::Transmission::new(Vec3::new(sigma[0], sigma[1], sigma[2]), Some(2.0))
+                .unwrap()
+                .with_shadow_transmission(true),
+        );
+        for workload in [Workload::Standard, Workload::TiledFinal] {
+            let mut volumes = optical_volumes(&marked, &request, marked_options, workload)?;
+            assert!(volumes.is_empty());
+            let packed = lower_scene(&marked, Vec3::ZERO, 1, false, &mut volumes, &CancelToken::default())?;
+            assert_eq!(packed[0].optics_or_coat, [(sigma[0] * 2.0) as f32, (sigma[1] * 2.0) as f32, (sigma[2] * 2.0) as f32, -1.5]);
+            assert_eq!(packed[0].brush, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(packed[0].normals, [[0.0; 3]; 3]);
+            assert_eq!(packed[0].occurrence, 1);
+        }
+        assert_eq!(sheet_resources(&marked)?.work, authored_sheet::work_bound(1).unwrap() + 7);
+        let mut ambient = lighting;
+        ambient.environment = [0.1; 3];
+        let error = validate_marked_sheet_lighting(&request, JobOptions { lighting: Some(ambient), ..options }).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        let mut dormant = lighting;
+        dormant.directional_lights = Default::default();
+        assert!(validate_marked_sheet_lighting(&request, JobOptions { lighting: Some(dormant), ..options }).is_err());
+
+        // Multiple separated occurrences, including an opaque-shadow sheet;
+        // the work and crossing bound cannot be a fixed sheet/triangle cap.
+        let mut array = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
+        for j in 0..5 {
+            let mut item = marked.meshes[0].clone();
+            for point in &mut Arc::make_mut(&mut item.mesh).positions {
+                *point += Vec3::new(f64::from(j) * 10.0, 0.0, 0.0);
+            }
+            if j == 2 {
+                item.transmission = item.transmission.map(|m| m.with_shadow_transmission(false));
+            }
+            array.meshes.push(item);
+        }
+        let mut volumes = optical_volumes(&array, &request, marked_options, Workload::Standard)?;
+        let packed = lower_scene(&array, Vec3::ZERO, 5, false, &mut volumes, &CancelToken::default())?;
+        assert_eq!(packed.iter().map(|t| t.occurrence).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(packed.iter().map(|t| t.brush[3]).collect::<Vec<_>>(), vec![1.0, 1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(sheet_resources(&array)?.work, 5 * (authored_sheet::work_bound(1).unwrap() + 7));
+        let mut quad = marked.clone();
+        let mesh = Arc::make_mut(&mut quad.meshes[0].mesh);
+        mesh.positions.push(Vec3::new(1.0, 1.0, 0.0));
+        mesh.triangles.push([1, 3, 2]);
+        let packed = lower_scene(&quad, Vec3::ZERO, 2, false, &mut [], &CancelToken::default())?;
+        assert_eq!(packed[0].brush, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(packed[1].brush, [0.0, 0.0, -1.0, 1.0]);
+        let mut ambiguous = marked.clone();
+        let mesh = Arc::make_mut(&mut ambiguous.meshes[0].mesh);
+        mesh.positions.push(Vec3::new(1.0, 1.0, 0.25));
+        mesh.triangles.push([1, 3, 2]);
+        let error = lower_scene(&ambiguous, Vec3::ZERO, 2, false, &mut [], &CancelToken::default()).err().expect("marked folded sheet");
+        assert_eq!(error.code, ErrorCode::InvalidScene);
+        assert!(error.to_string().contains("one exact packed plane"));
+        // Unmarked smooth graph still uses the original camera transport.
+        ambiguous.meshes[0].transmission = ambiguous.meshes[0].transmission.map(|m| m.with_shadow_transmission(false));
+        let packed = lower_scene(&ambiguous, Vec3::ZERO, 2, false, &mut [], &CancelToken::default())?;
+        assert_eq!(packed.len(), 2);
+        assert!(packed.iter().all(|t| t.brush[3] == 0.0));
+        let mut normals = marked.clone();
+        Arc::make_mut(&mut normals.meshes[0].mesh).normals = vec![Vec3::new(0.2, 0.0, 1.0); 3];
+        let error = lower_scene(&normals, Vec3::ZERO, 1, false, &mut [], &CancelToken::default()).err().expect("marked shading normal mismatch");
+        assert_eq!(error.code, ErrorCode::InvalidScene);
+        assert!(error.to_string().contains("geometric-normal"));
+        let mut mixed = scene.clone();
+        let mut other = single([0; 3], Vec3::new(10.0, 0.0, 0.0)).meshes.remove(0);
+        other.transmission = Some(solidcraft_render::transmission::Transmission::new(Vec3::ZERO, None).unwrap());
+        mixed.meshes.push(other);
+        assert!(optical_volumes(&mixed, &request, options, Workload::Standard).is_err());
+        let mut request = request;
+        request.transparent_background = true;
+        assert!(optical_volumes(&scene, &request, options, Workload::Standard).is_err());
+        Ok(())
+    }
+
     #[test]
     fn refuses_unsupported_and_cancels_without_building_triangles() -> Result<()> {
         let mut scene = single([255, 0, 0], Vec3::ZERO);

@@ -113,7 +113,7 @@ pub fn capture_matched_matte_preview(
         .map_err(core_setup_error)?;
     for _ in 0..o.samples {
         cancel.check()?;
-        run.pass().map_err(device_error)?;
+        run.pass().map_err(core_setup_error)?;
     }
     let master = run.snapshot().map_err(device_error)?;
     cancel.check()?;

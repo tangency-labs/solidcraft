@@ -1540,6 +1540,11 @@ fn prepare_progressive(
         }
         textures
     };
+    // Describe the sheet actually carried by the captured scene. Do not advertise
+    // untested shapes or infer support from the executor ID alone.
+    let penumbra_sheet = explicit_v2
+        && resolved.executor.as_str() == v2
+        && scene.meshes.iter().any(|body| body.transmission.is_some_and(|medium| medium.thin_wall_thickness_mm().is_some()));
     let request = ImageRequest {
         studio_weights: validate_studio_weights(input.studio_weights, command)?,
         integrator: Default::default(),
@@ -1573,7 +1578,14 @@ fn prepare_progressive(
     } else {
         "sorted_alpha_approximation"
     };
-    let dielectric_boundaries = if resolved.executor.as_str() == "gpu-path" { vec!["thin_sheet", "closed_box", "closed_mesh"] } else { Vec::new() };
+    let dielectric_boundaries = if resolved.executor.as_str() == "gpu-path" {
+        vec!["thin_sheet", "closed_box", "closed_mesh"]
+    } else if penumbra_sheet {
+        // Only reached after the selected host admitted and validated the sheet.
+        vec!["thin_sheet"]
+    } else {
+        Vec::new()
+    };
     let checked = Checked {
         resolved: retyped(command, &resolved)?,
         admission: retyped(command, &admission)?,

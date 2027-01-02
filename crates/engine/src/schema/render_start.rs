@@ -459,7 +459,8 @@ pub struct Checked {
     /// Whether glass in the scene refracts.
     pub refraction: bool,
     /// The glass shapes the executor refracts through: `thin_sheet`, `closed_box` and
-    /// `closed_mesh`. Empty for an executor without glass, and for a runtime request without it.
+    /// `closed_mesh`. Penumbra reports a successfully admitted explicit thin sheet here, not
+    /// unrestricted support for all boundary geometries. Empty for an executor without glass.
     pub dielectric_boundaries: Vec<&'static str>,
     /// The setup's clear coats, as saved. Left out without any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
