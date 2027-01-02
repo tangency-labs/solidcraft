@@ -1,5 +1,6 @@
 {
   "es": {
+    "cmd.inspect.weld_check": "Comprobar soldadura",
     "ui.weld.library.wpqr": "Registro de cualificación",
     "ui.weld.notice.copy_unsure": "{feature} había fallado y vuelve a funcionar, así que no se sabe si la soldadura de sus copias se eliminó; añádela donde falte",
     "ui.weld.notice.corner_face_flush": "La soldadura rellena esta esquina a ras de las chapas: no se pudo colocar una cara convexa, cóncava o suavizada.",
@@ -32,7 +33,7 @@
     "ui.weld.notice.other_side_passes": "El otro lado se hace en {passes} pasadas: una pasada aporta como mucho {limit} ahí ({table}).",
     "ui.weld.notice.part_cut_away": "Una pieza está recortada bajo el cordón (una muesca o un vaciado) en {cut} de la junta: el filete se construye sobre el resto, {kept}.",
     "ui.weld.notice.parts_overlap": "Una pieza penetra {by} en la otra: el filete se construye sobre las caras exteriores.",
-    "ui.weld.notice.passes_by_themselves": "Una pasada aporta como mucho {limit} aquí ({table}): la soldadura se hace en {passes} pasadas. Ajusta las pasadas en Pasadas múltiples.",
+    "ui.weld.notice.passes_by_themselves": "Una pasada aporta como mucho {limit} aquí ({table}): la soldadura se hace en {passes} pasadas. Ajusta las pasadas en Multiple passes.",
     "ui.weld.notice.passes_not_shown": "Por ahora las pasadas solo se muestran en ranuras rectas y redondas, filetes rectos y anillos de filete: esta soldadura se dibuja entera.",
     "ui.weld.notice.path_doubles_back": "El recorrido vuelve sobre sí mismo: la soldadura se divide ahí en dos.",
     "ui.weld.notice.path_turns_out": "El recorrido gira {degrees} fuera del plano del croquis: la sección de la soldadura se lleva alrededor de la esquina.",
@@ -146,9 +147,11 @@
     "ui.weld.notice.said_edge_gap_close": "dos placas están separadas {gap}, más de lo que salva la tapa: cierra la separación a {fits} como máximo",
     "ui.weld.notice.said_edge_hollow": "una soldadura de borde cóncava de {depth} de profundidad es más de la mitad de su ancho: haz que tenga {fits} de profundidad como máximo",
     "ui.weld.notice.said_edge_is_corner": "no hay junta para una soldadura de borde en las caras elegidas: se encuentran en una esquina, que lleva una soldadura en ángulo; una soldadura de borde va a lo largo de dos extremos a ras",
-    "ui.weld.notice.said_edge_no_toes": "Los bordes no se suavizan aquí: el cordón cubre los extremos de las placas, sin ninguna placa al lado donde rematar. Los bordes de una soldadura de borde se suavizan en una inglete.",
+    "ui.weld.notice.said_edge_no_toes": "Los bordes no se suavizan aquí: el cordón cubre los extremos de las placas, sin ninguna placa al lado donde rematar. Los bordes de una soldadura de borde se suavizan en un inglete.",
     "ui.weld.notice.said_edge_overlap": "Las placas penetran {by} una en otra.",
     "ui.weld.notice.said_edge_reach": "una soldadura de borde de {width} de ancho no alcanza a cubrir la separación de {gap} entre las placas: hazla más ancha",
-    "ui.weld.notice.said_edge_shallow": "El espesor del metal de soldadura, {asked}, se cuenta desde la cara hacia abajo (ISO 2553): la cara tiene {height} de altura, así que no se dibuja profundidad en las placas."
+    "ui.weld.notice.said_edge_shallow": "El espesor del metal de soldadura, {asked}, se cuenta desde la cara hacia abajo (ISO 2553): la cara tiene {height} de altura, así que no se dibuja profundidad en las placas.",
+    "ui.weld.notice.said_root_weld_face": "cara de la soldadura del lado de la raíz",
+    "ui.weld.notice.said_weld_face": "cara de la soldadura"
   }
 }
