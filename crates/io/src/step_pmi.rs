@@ -565,6 +565,9 @@ pub(crate) fn step_pmi(annotations: &Annotations, sketches: &[SketchPmi], units:
                 if !f.filters.is_empty() {
                     return Err("the flatness filter cannot be written to STEP".to_owned());
                 }
+                if f.zone.value_mm <= 0.0 {
+                    return Err("a tolerance of 0 is not written yet".to_owned());
+                }
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
