@@ -14,15 +14,24 @@
 //! and within the other's `w` of the second, so where the edges are farther apart than the two
 //! together there is none.
 //!
+//! A chamfer whose two offsets are one ball's is searched with that ball, as a round is, so the
+//! proof is the same. (Two chamfers that [`super::planar_bands`] sizes are not searched.)
+//!
 //! Only what this proves is left out ([`BandReach::apart_from`]), with as much room again for the
-//! tolerances the search solves to. Any other blend (a curved or a sloped wall, a spline edge, a
-//! rail rolled onto another face, a varying radius) has no [`BandReach`] and is searched.
+//! tolerances the search solves to. An edge that is a spline is read as the line or the circle it
+//! draws. Any other blend (a curved or a sloped wall, any other edge, a rail rolled onto another
+//! face, a varying radius) has no [`BandReach`] and is searched.
 
-use super::ball_regular::{constant_radii, rolls_a_ball, section_symmetry, SectionSymmetry};
+use super::ball_regular::{
+    bspline_segment_on, constant_radii, nurb_is_coaxial_circle, rolls_a_ball, section_symmetry,
+    SectionSymmetry,
+};
 use super::SolverObject;
 use crate::curve::curve::CurveKind;
 use crate::error::Result;
-use crate::math::{Point3, Vec3};
+use crate::geom::extent1d::Extent1d;
+use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{edge, Brep};
@@ -151,6 +160,13 @@ impl BandReach {
                 width_between_planes(faces, ends, radius, slack)
                     .map(|width| (width, Hull { ends, radius: 0.0 }))
             }
+            // a straight spline runs between the farthest of its control points
+            (Some(SectionSymmetry::Translational), CurveKind::BSpline(spline)) => {
+                straight_spline_ends(spline, &ivl).and_then(|ends| {
+                    width_between_planes(faces, ends, radius, slack)
+                        .map(|width| (width, Hull { ends, radius: 0.0 }))
+                })
+            }
             (Some(SectionSymmetry::Rotational { center, axis }), CurveKind::Ellipse(circle)) => {
                 let rim = circle.canonical().radius_x;
                 rim_of_a_round_wall(faces, center, axis, rim, slack).then_some((
@@ -160,6 +176,17 @@ impl BandReach {
                         radius: rim,
                     },
                 ))
+            }
+            (_, CurveKind::BSpline(spline)) => {
+                rim_as_a_spline(faces, spline, &ivl, slack).map(|(center, rim)| {
+                    (
+                        radius,
+                        Hull {
+                            ends: [center; 2],
+                            radius: rim,
+                        },
+                    )
+                })
             }
             _ => None,
         };
@@ -178,6 +205,48 @@ impl BandReach {
         let reach = 2.0 * (self.width + other.width) + self.tolerance + other.tolerance;
         self.radius.to_bits() == other.radius.to_bits() && self.edge.gap(&other.edge) > reach
     }
+}
+
+/// The two control points of a straight `spline` over `ivl` that lie farthest apart along it: the
+/// spline's weights are positive (`section_symmetry` found it straight), so it runs between them.
+fn straight_spline_ends(spline: &BSplineCurve, ivl: &Extent1d) -> Option<[Point3; 2]> {
+    let part = bspline_segment_on(spline, ivl)?;
+    let points: Vec<Point3> = part.cpts().iter().map(|p| p.to_euclid_and_w().0).collect();
+    let (first, last) = (*points.first()?, *points.last()?);
+    let along = |p: &Point3| (*p - first).dot(last - first);
+    let by_run = |p: &&Point3, q: &&Point3| along(p).total_cmp(&along(q));
+    Some([
+        *points.iter().min_by(by_run)?,
+        *points.iter().max_by(by_run)?,
+    ])
+}
+
+/// The centre and the radius of the rim that `spline` draws over `ivl` where a flat face of `faces`
+/// meets a round wall square to it, all within `slack`. A part far from the origin is off by its
+/// coordinates' rounding, more than the exact symmetry `section_symmetry` asks for.
+fn rim_as_a_spline(
+    faces: [&Surface; 2],
+    spline: &BSplineCurve,
+    ivl: &Extent1d,
+    slack: f64,
+) -> Option<(Point3, f64)> {
+    let ([SurfaceKind::Plane(plane), SurfaceKind::Cone(wall)]
+    | [SurfaceKind::Cone(wall), SurfaceKind::Plane(plane)]) = faces.map(Surface::kind)
+    else {
+        return None;
+    };
+    let wall = wall.canonical();
+    let axis = wall.origin.z_axis().unitize().ok()?;
+    let (at, normal, _) = plane.is_planar();
+    let center = wall.origin.origin() + axis * (at - wall.origin.origin()).dot(axis);
+    let part = bspline_segment_on(spline, ivl)?;
+    let start = part.cpts().first()?.to_euclid_and_w().0 - center;
+    (normal.cross(axis).length() <= EFF_ZERO
+        && rim_of_a_round_wall(faces, center, axis, wall.radius, slack)
+        && nurb_is_coaxial_circle(&part, center, axis, slack / (1.0 + wall.radius))
+        && start.dot(axis).abs() <= slack
+        && (start.length() - wall.radius).abs() <= slack)
+        .then_some((center, wall.radius))
 }
 
 /// How far from the straight edge between `ends` a ball of `radius` touches the two flat `faces`,
@@ -230,6 +299,14 @@ fn rim_of_a_round_wall(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::curve::Curve;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::kernel::Kernel;
+    use crate::nurbs::math::CPoint;
+    use crate::primitive::api_curves::create_arc;
+    use crate::primitive::api_primitives::create_cylinder;
+    use crate::surface::plane::Plane;
+    use crate::topology::face::p2::surface;
 
     fn point(ends: [[f64; 3]; 2]) -> [Point3; 2] {
         ends.map(Point3::from_array)
@@ -290,5 +367,49 @@ mod tests {
         assert!(reach(0.0, 1.0).apart_from(&reach(4.01, 1.0)));
         assert!(!reach(0.0, 1.0).apart_from(&reach(40.0, 1.5)));
         assert!(!reach(0.0, 1.0).apart_from(&reach(f64::NAN, 1.0)));
+    }
+
+    /// A straight spline runs back past its ends where its control points do; the hull holds it all.
+    #[test]
+    fn a_straight_spline_runs_between_its_farthest_control_points() {
+        let at = |x: f64| CPoint::new(x, 2.0 * x, 1.0, 1.0);
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let spline =
+            BSplineCurve::from_data(3, 2, 5, 2, &[at(1.0), at(-3.0), at(4.0)], &knots).unwrap();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        assert_eq!(
+            straight_spline_ends(&spline, &whole),
+            Some(point([[-3.0, -6.0, 1.0], [4.0, 8.0, 1.0]]))
+        );
+    }
+
+    /// A rounded corner's rim far from the origin is the wall's circle within the blend's slack; an
+    /// arc of another radius, of another centre or off the flat face is none.
+    #[test]
+    fn a_spline_is_a_rim_only_where_it_draws_the_walls_circle() {
+        let mut k = Kernel::default();
+        let centre = Point3::new(142.3, 36.7, 10.0);
+        let flat = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(centre, Vec3::X, Vec3::Y)).unwrap(),
+        );
+        let hole = create_cylinder(&mut k, Point3::new(142.3, 36.7, 0.0), 2.0, 10.0).unwrap();
+        let wall = hole
+            .faces()
+            .ids()
+            .filter_map(|f| surface(&hole, f).unwrap())
+            .find(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
+            .unwrap()
+            .clone();
+        let rim = |centre: Point3, radius: f64| {
+            let arc = create_arc(centre, radius, 90.0, 180.0).unwrap();
+            let ivl = Curve::from(arc.clone()).natural_interval();
+            rim_as_a_spline([&flat, &wall], &arc, &ivl, 1.0e-3)
+        };
+        let (found, radius) = rim(centre, 2.0).expect("the wall's rim");
+        assert!(found.distance(centre) <= 1.0e-9 && (radius - 2.0).abs() <= 1.0e-12);
+        assert!(rim(centre, 2.1).is_none(), "another radius");
+        for off in [Vec3::X * 0.1, Vec3::Z * 0.1] {
+            assert!(rim(centre + off, 2.0).is_none(), "off by {off:?}");
+        }
     }
 }

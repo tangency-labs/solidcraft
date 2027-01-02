@@ -1973,6 +1973,11 @@ pub(super) struct MeetingPlaces {
 /// face's boundary there, which the stations along the edge do not reach, on an edge that none
 /// of the call's `blended` edges is. Each of the two is looked for where `places` says it may be.
 ///
+/// `least` is the least size at which other bands of the call meet: only a smaller one matters.
+/// Where the two are clear of each other along the edge at that size, they meet there at none
+/// under it (they overlap from one radius on, as the halvings take it), so that radius is not
+/// searched for: it takes some fifty times as many sections (solidcraft#44041).
+///
 /// # Errors
 ///
 /// Those of the section solves, [`ball_through`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
@@ -1985,6 +1990,7 @@ pub(super) fn bands_meet_at(
     [mine, theirs]: [usize; 2],
     blended: &[EdgeId],
     places: MeetingPlaces,
+    least: Option<f64>,
 ) -> Result<Option<f64>> {
     let (rolls, law) = rolls_a_ball(this);
     let (other_rolls, other_law) = rolls_a_ball(other);
@@ -2119,6 +2125,11 @@ pub(super) fn bands_meet_at(
             break 'stations None;
         }
         k.work_counters.add_band_meet_search();
+        if let Some(size) = least.filter(|&size| size < own) {
+            if least_at(target, this, other, size)? > 0.0 {
+                break 'stations None;
+            }
+        }
         let (mut hi, mut lo) = (own, 0.0);
         let least = least_at(target, this, other, hi)?;
         if !(least <= 0.0) {
