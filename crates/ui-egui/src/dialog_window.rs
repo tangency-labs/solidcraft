@@ -1754,16 +1754,16 @@ mod tests {
         }
     }
 
-    /// (#34244 review) Undo and Redo pressed in one input batch with a click on one of the form's options: the
-    /// click comes first and forgets the drags, as it does in two frames, so the option stays clicked. Undo then
-    /// takes back the design's last step, in the window as in the docked card, and a Redo of the drag goes
+    /// (#34244 review) Undo and Redo pressed in the dialog's window in one input batch with a click on one of the
+    /// form's options: the click comes first and forgets the drags, as it does when the key is pressed after it,
+    /// so the option stays clicked. Undo then takes back the design's last step, and a Redo of the drag goes
     /// nowhere. Fails when the drag's step is made after the click: the whole form went back to before the drag,
     /// and Thin Extrude was off again.
     #[test]
     fn an_option_clicked_together_with_an_undo_stays_clicked() {
         use crate::dialogs::Kind;
-        for (own, redo) in [(true, false), (false, false), (true, true)] {
-            let case = format!("own window: {own}, Redo: {redo}");
+        for (together, redo) in [(true, false), (false, false), (true, true)] {
+            let case = format!("in one batch: {together}, Redo: {redo}");
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
             h.ctx.set_embed_viewports(false);
@@ -1775,12 +1775,10 @@ mod tests {
             let events = window_events();
             crate::dialogs::start_from_sketch(&mut h.app, "solid.extrude", sketch);
             h.frames(2);
-            if own {
-                h.app.start("ui.dialog_pop_out");
-            }
+            h.app.start("ui.dialog_pop_out");
             h.frames(3);
             let d = h.app.dialog.as_mut().expect("the Extrude dialog");
-            assert_eq!(shows(&h.app.dialog_window, d), own, "{case}");
+            assert!(shows(&h.app.dialog_window, d), "{case}");
             crate::dialog_drag_undo::before_change(d);
             let Kind::Extrude { distance, .. } = &mut d.kind else { panic!("{case}: an Extrude") };
             *distance = "17 mm".into();
@@ -1798,13 +1796,10 @@ mod tests {
             let button =
                 |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
             let key = press(if redo { egui::Key::Y } else { egui::Key::Z }, egui::Modifiers::COMMAND);
-            for batch in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false), key]] {
-                if own {
-                    events.replace(batch);
-                    h.frames(1);
-                } else {
-                    h.frame_with(batch);
-                }
+            let end = if together { vec![vec![button(false), key]] } else { vec![vec![button(false)], vec![key]] };
+            for batch in [vec![egui::Event::PointerMoved(at)], vec![button(true)]].into_iter().chain(end) {
+                events.replace(batch);
+                h.frames(1);
             }
             h.frames(3);
             assert_eq!(form(&h), (dragged, true), "{case}: the option stays, and so does the distance");

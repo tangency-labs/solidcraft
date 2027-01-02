@@ -10460,7 +10460,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A click that picked nothing forgets the drags, and so does typing; Dock Dialog is no edit of
         // the form and keeps them (#34244 review). Before a step of the same input batch: one made now
         // would put the whole form back to before the drag, the option just clicked with it. An Undo
-        // then goes on to the design, as it does behind a click in a docked card.
+        // then goes on to the design, as one pressed after the click does.
         let edited = clicked_out && !picked && !window_pressed.get();
         if window_keys.typed || edited {
             crate::dialog_drag_undo::forget(&mut d);
