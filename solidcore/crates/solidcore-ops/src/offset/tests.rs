@@ -28910,19 +28910,19 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
 }
 
 /// solidcraft#37994: nor does a cavity made on each side of the open plane take a round off.
-/// [`crossed_cut_and_join_cylinders`], its upright at (0, 57.5) rounded `1/2 + d`, shelled 1/2: the
-/// round inside is dropped at 0.00001 and named, and kept at 0.00005. The round is 10 high, its
-/// inside 1/2 less, and each adds a face, 3 edges and 2 vertices to the shell of
+/// [`crossed_cut_and_join_cylinders`], its upright at (27.5, 57.5) rounded `0.3 + d`, shelled 0.3:
+/// the round inside is dropped up to 0.00002 and named, and kept at 0.00005. The round is 10 high,
+/// its inside 0.3 less, and each adds a face, 3 edges and 2 vertices to the shell of
 /// [`crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face`].
 #[test]
 fn a_shell_names_a_round_dropped_from_a_cavity_cut_at_the_open_plane() {
     all_fixes();
     let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
-    let t = 0.5;
-    for (d, rounds) in [(1e-5, 1), (5e-5, 2)] {
+    let t = 0.3;
+    for (d, rounds) in [(1e-5, 1), (2e-5, 1), (5e-5, 2)] {
         let case = format!("{d} over the wall");
         let (body, ..) = crossed_cut_and_join_cylinders();
-        let upright = edge_at(&body, [0.0, 57.5, 5.0]);
+        let upright = edge_at(&body, [27.5, 57.5, 5.0]);
         let r = t + d;
         blend(&body, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
         let inner = if rounds == 2 { corner(d) } else { 0.0 };
@@ -28936,7 +28936,7 @@ fn a_shell_names_a_round_dropped_from_a_cavity_cut_at_the_open_plane() {
         for c in &notes.sharp_inside {
             assert!((c.radius - d).abs() < 1e-14, "{case}: {c:?}");
             let [x, y, _] = c.at.unwrap();
-            assert!(x < r && y > 57.5 - r, "{case}: {c:?}");
+            assert!(x > 27.5 - r && y > 57.5 - r, "{case}: {c:?}");
         }
     }
 }
