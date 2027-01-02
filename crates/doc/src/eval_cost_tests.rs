@@ -11699,6 +11699,10 @@ fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
     let again = cache.lock().unwrap().state(1).unwrap().state;
     assert!(stored.bodies.shares(0, &again.bodies, 0));
     assert!(stored.bodies.shares(1, &again.bodies, 1));
+    // Reusing both records adds no new shapes. This entry still needs the
+    // unresolved name's source even if the earlier snapshot is evicted.
+    assert_eq!(again.added_bytes(&stored), 0);
+    assert_eq!(cache.lock().unwrap().states.map[&1].bytes, pinned + 1);
 
     // Once the second body has names, its copy no longer needs the source.
     let names = crate::naming::face_names(&state.bodies[1]);
