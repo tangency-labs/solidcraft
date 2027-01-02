@@ -249,7 +249,7 @@ fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Valu
 }
 
 /// The start of the app's error when no open tab matches a call's `document`.
-const NO_TAB_MATCHES: &str = "no open design matches `document`";
+pub(crate) const NO_TAB_MATCHES: &str = "no open design matches `document`";
 
 /// Tell a call that named no `document` why it was refused, when `own_args` gave it this client's
 /// own tab and the app found that tab closed.

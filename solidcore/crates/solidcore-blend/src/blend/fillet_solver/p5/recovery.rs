@@ -677,9 +677,11 @@ impl Recovery<'_> {
             let Some(on_x) = eu::radial(self.target, beyond)? else {
                 continue;
             };
-            self.fillets
-                .fillet_vertex_mut(vertex)?
-                .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(on_x)));
+            let record = self.fillets.fillet_vertex_mut(vertex)?;
+            record.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(on_x)));
+            // the rail comes onto N there: N's other end can lie at another edge the blend's two
+            // faces meet along (a flat cut into a cone), whose ball the search must not find
+            record.side_edge_near = Some(at);
             return Ok(true);
         }
         Ok(false)
