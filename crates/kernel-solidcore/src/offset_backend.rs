@@ -49,6 +49,10 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         }
         // How much room the wall needs and how much the kernel found (#27213).
         SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
+        SmError::WallsTouch if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the moved face would touch another face along a line (a hole's wall that just reaches the side, for example), \
+             which leaves no solid there; another distance may work"
+        )),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
         SmError::WallsTouch => {
             let wall = wall.map(|t| format!(" {t} mm")).unwrap_or_default();
@@ -122,7 +126,16 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                     ..
                 },
             ..
-        } if op == "offset faces" => KernelError::Invalid(format!("{op}: {why}; a smaller distance may work")),
+        } if op == "offset faces" => {
+            // The kernel's own words for walls that run through each other are about its merge.
+            let why = match why {
+                solidcore_ops::OffsetRefusal::LoopsCross { crossing: solidcore_ops::LoopCrossing::Unmerged } => {
+                    "the moved face would run into another face of the body, such as a hole's wall".to_owned()
+                }
+                why => why.to_string(),
+            };
+            KernelError::Invalid(format!("{op}: {why}; a smaller distance may work"))
+        }
         // The faces beside the moved one could not be carried on to meet it, or not to make a sound
         // solid: some of a ring's flat's moves after earlier ones (#36429).
         SmError::Refused(solidcore_ops::Error::OffsetRefused {
@@ -1026,16 +1039,39 @@ fn went_past(e: &SmError) -> bool {
     matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
+/// Whether another distance than the one refused with `e` may be one the faces can move by, and the
+/// refusal names no limit of it: what [`crate::offset_faces_saying_fit`] looks for one after.
+fn may_fit_smaller(e: &SmError) -> bool {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else {
+        return matches!(e, SmError::NoRoom | SmError::NotSolid | SmError::WallsTouch) || e.is_generic_kernel_failure();
+    };
+    let Ops::OffsetRefused { why, .. } = refusal else { return false };
+    !matches!(
+        why,
+        Why::Collapses { .. } | Why::PastSide { .. } | Why::FaceCloses { .. } | Why::DistanceUnresolved { .. } | Why::ToleranceUnresolved { .. }
+            // Mostly a move after earlier ones that is refused at any distance, slowly each time: the
+            // refusal's advice, one move in place of several, is what helps.
+            | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. }
+    )
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
 /// beside them ([`Body::rounds_extended`]).
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+    offset_faces_sized(b, at, distance, &mut false)
+}
+
+/// [`offset_faces`]. A refusal sets `sized` where it is one of the distance that names no limit
+/// ([`may_fit_smaller`]): not a pick that finds no face, nor a stop.
+pub(crate) fn offset_faces_sized(b: &Body, at: &[Vec3], distance: f64, sized: &mut bool) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
-    offset_picked(b, (&sb, order), picked, at, distance)
+    offset_picked(b, (&sb, order), picked, at, distance, sized)
 }
 
 /// [`offset_faces`] of the faces given by their numbers in `b`'s face order, where a point could
@@ -1049,7 +1085,7 @@ pub(crate) fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) ->
     let Some(numbers) = order.as_ref() else { return Ok(None) };
     let input = crate::offset::with_same_surface(b, faces);
     let smlib = in_smlib_order(NAME, &input, numbers)?;
-    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance).map(Some)
+    offset_picked(b, (&sb, order), PickedFaces { input, smlib }, &[], distance, &mut false).map(Some)
 }
 
 /// The faces of `b` that look like a round resting on a sharp edge and that a move of the faces at
@@ -1079,8 +1115,16 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
 }
 
 /// The faces `picked` of `b` moved by `distance`. `sb` is the SMLib form `b` keeps, with its
-/// numbering, and `at` the points that picked the faces, where points did.
-fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+/// numbering, and `at` the points that picked the faces, where points did. `sized`: as
+/// [`offset_faces_sized`]'s.
+fn offset_picked(
+    b: &Body,
+    (sb, order): (&Brep, Option<Order>),
+    picked: PickedFaces,
+    at: &[Vec3],
+    distance: f64,
+    sized: &mut bool,
+) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     // A surface body that closes has no free edge: its faces move as a solid's do, and always did.
     let sheet = b.is_surface() && b.open_edge_count()? > 0;
@@ -1093,6 +1137,8 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let run = tagged.offset_faces_by_index(&picked.smlib, distance);
     let past = run.as_ref().is_err_and(went_past);
+    // (what the kernel moved can still be refused below, for where the faces ended up)
+    *sized = run.as_ref().map_or_else(may_fit_smaller, |_| true);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
