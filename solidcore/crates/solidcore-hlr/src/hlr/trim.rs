@@ -30,6 +30,7 @@ use super::vec::V3;
 use crate::eval::SurfaceEval;
 use crate::math::det;
 use crate::math::Vec3;
+use std::sync::OnceLock;
 
 /// Polylines one after another: each point is joined to the next one of its run. A segment is
 /// named by the place of its first point. A boundary sampled densely is held once as points,
@@ -502,6 +503,12 @@ struct Index {
     /// The shifts `[du, dv]` across periods, u's outer.
     shifts: Vec<[f64; 2]>,
     vcross: Vec<f64>,
+    /// Those of `vcross` on segments that are not level. One that is level cannot be taken for
+    /// lying on either side of a level path.
+    tilted: Vec<f64>,
+    /// A line u = const beside the whole boundary, and how often the boundary is crossed on the
+    /// level path from it to the inside point. Made when it is first needed.
+    beside: OnceLock<(f64, usize)>,
     /// Where each bucket's entries start in `entries`, and where the last one ends.
     starts: Vec<usize>,
     /// The buckets one after another, each in the order the segments were shifted.
@@ -565,11 +572,15 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
                 .map(move |(j, a, b)| (j, s, [a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]))
         })
     };
-    let mut vcross = Vec::new();
+    let (mut vcross, mut tilted) = (Vec::new(), Vec::new());
     let (mut v0, mut v1, mut span_sum, mut non_horiz) = (f64::MAX, f64::MIN, 0.0f64, 0usize);
     for (_, _, a, b) in shifted() {
         if spans(r[0], a[0], b[0]) {
-            vcross.push(a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]));
+            let v = a[1] + (b[1] - a[1]) * (r[0] - a[0]) / (b[0] - a[0]);
+            vcross.push(v);
+            if a[1] != b[1] {
+                tilted.push(v);
+            }
         }
         // Horizontal rims still cross the vertical leg. Keep only their crossings,
         // since they cannot cross the horizontal leg or appear in a v-bucket.
@@ -580,8 +591,10 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
             non_horiz += 1;
         }
     }
-    vcross.sort_by(f64::total_cmp);
-    vcross.shrink_to_fit();
+    for list in [&mut vcross, &mut tilted] {
+        list.sort_by(f64::total_cmp);
+        list.shrink_to_fit();
+    }
     let (starts, entries, v0, v1, dv) = if non_horiz == 0 || !(v0 < v1) {
         (Vec::new(), Vec::new(), 0., 0., 1.)
     } else {
@@ -638,6 +651,8 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
     Some(Index {
         shifts,
         vcross,
+        tilted,
+        beside: OnceLock::new(),
         starts,
         entries,
         v0,
@@ -1023,7 +1038,7 @@ impl Trim {
         use std::mem::size_of;
         let index = self.index.as_ref().map_or(0, |ix| {
             ix.shifts.capacity() * size_of::<[f64; 2]>()
-                + ix.vcross.capacity() * size_of::<f64>()
+                + (ix.vcross.capacity() + ix.tilted.capacity()) * size_of::<f64>()
                 + ix.starts.capacity() * size_of::<usize>()
                 + ix.entries.capacity() * size_of::<u64>()
         });
@@ -1082,7 +1097,12 @@ impl Trim {
     }
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
-    /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r.
+    /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r. Where
+    /// that turns within rounding of the boundary (r midway along a face, q as high as the lowest
+    /// point of a round hole there), either leg can take the crossing there for the other's. Then
+    /// they are counted on a path that turns beside the whole boundary, where nothing can touch it.
+    /// A chart that closes on itself has no such place, and there it is the straight path from q to
+    /// r. For a point on the boundary itself every path is as good, and this one is kept.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {
         if self.unsupported.is_some() {
             return None;
@@ -1094,39 +1114,102 @@ impl Trim {
             lift(uv[0], r[0], self.period[0]),
             lift(uv[1], r[1], self.period[1]),
         ];
-        let mut crossings = 0usize;
-        // Horizontal leg at v = q.v between q.u and r.u. Outside [v0, v1) no non-horizontal
-        // segment can span q.v.
-        let buckets = ix.starts.len().saturating_sub(1);
-        if buckets > 0 && q[1] >= ix.v0 && q[1] < ix.v1 {
-            let (ulo, uhi) = (q[0].min(r[0]), q[0].max(r[0]));
-            let k = (((q[1] - ix.v0) / ix.dv).floor().max(0.) as usize).min(buckets - 1);
-            let bucket = match (ix.starts.get(k), ix.starts.get(k + 1)) {
-                (Some(from), Some(to)) => ix.entries.get(*from..*to).unwrap_or_default(),
-                _ => &[],
-            };
-            for e in bucket {
-                let Some((j, s)) = decode(*e) else {
-                    continue;
-                };
-                let (Some((a, b)), Some([dx, dy])) = (self.uv.segment(j), ix.shifts.get(s)) else {
-                    continue;
-                };
-                let (a, b) = ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]);
-                if spans(q[1], a[1], b[1]) {
-                    let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
-                    if u > ulo && u <= uhi {
-                        crossings += 1;
-                    }
-                }
+        let (level, touches) = self.level_crossings(ix, q, r[0]);
+        let rounding = 1e-11 * (1. + ix.v0.abs().max(ix.v1.abs()));
+        let below = |v: f64| ix.tilted.partition_point(|x| *x < v);
+        let turns_on_it = touches || below(q[1] - rounding) < below(q[1] + rounding);
+        let crossings = if !turns_on_it || self.on_boundary(ix, q, rounding) {
+            // Vertical leg at u = r.u between q.v and r.v.
+            let (vlo, vhi) = (q[1].min(r[1]), q[1].max(r[1]));
+            let first = ix.vcross.partition_point(|v| *v <= vlo);
+            let last = ix.vcross.partition_point(|v| *v <= vhi);
+            level + last.saturating_sub(first)
+        } else if self.period[0].is_none() {
+            let (u, from_r) = *ix.beside.get_or_init(|| {
+                let (lo, hi) = self.uv_bounds().unwrap_or((r, r));
+                let u = lo[0] - 0.1 * (hi[0] - lo[0]);
+                (u, self.level_crossings(ix, r, u).0)
+            });
+            self.level_crossings(ix, q, u).0 + from_r
+        } else {
+            self.straight_crossings(ix, q, r)
+        };
+        Some(crossings % 2 == 0)
+    }
+
+    /// Boundary crossings on the path from q level to the line `u`, and whether it ends within
+    /// rounding of one. Outside [v0, v1) no non-horizontal segment can span q.v.
+    fn level_crossings(&self, ix: &Index, q: [f64; 2], u: f64) -> (usize, bool) {
+        let (mut count, mut touches) = (0usize, false);
+        if !(q[1] >= ix.v0 && q[1] < ix.v1) {
+            return (count, touches);
+        }
+        let rounding = 1e-11 * (1. + u.abs());
+        let (ulo, uhi) = (q[0].min(u), q[0].max(u));
+        for (a, b) in self.bucket(ix, q[1]) {
+            if spans(q[1], a[1], b[1]) {
+                let at = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
+                touches |= (at - u).abs() < rounding;
+                count += usize::from(at > ulo && at <= uhi);
             }
         }
-        // Vertical leg at u = r.u between q.v and r.v.
-        let (vlo, vhi) = (q[1].min(r[1]), q[1].max(r[1]));
-        let first = ix.vcross.partition_point(|v| *v <= vlo);
-        let last = ix.vcross.partition_point(|v| *v <= vhi);
-        crossings += last.saturating_sub(first);
-        Some(crossings % 2 == 0)
+        (count, touches)
+    }
+
+    /// Whether `q` is within `rounding` of a segment that is not level.
+    fn on_boundary(&self, ix: &Index, q: [f64; 2], rounding: f64) -> bool {
+        [q[1] - rounding, q[1] + rounding]
+            .into_iter()
+            .flat_map(|v| self.bucket(ix, v))
+            .any(|(a, b)| point_segment(q, a, b) <= rounding)
+    }
+
+    /// The non-horizontal segments, shifted, of the bucket at height `v`, or of the one nearest it.
+    fn bucket<'a>(
+        &'a self,
+        ix: &'a Index,
+        v: f64,
+    ) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + 'a {
+        let buckets = ix.starts.len().saturating_sub(1);
+        let k = (((v - ix.v0) / ix.dv).floor().max(0.) as usize).min(buckets.saturating_sub(1));
+        let entries = match (ix.starts.get(k), ix.starts.get(k + 1)) {
+            (Some(from), Some(to)) => ix.entries.get(*from..*to).unwrap_or_default(),
+            _ => &[],
+        };
+        entries.iter().filter_map(|e| {
+            let (j, s) = decode(*e)?;
+            let ((a, b), [dx, dy]) = (self.uv.segment(j)?, ix.shifts.get(s)?);
+            Some(([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]))
+        })
+    }
+
+    /// Boundary crossings on the straight path from `q` to `r`, neither of them on the boundary, all
+    /// of which is looked at. It has no turn, and a corner of the boundary lies on one side of it
+    /// for both segments that meet there, so a crossing at one counts once.
+    fn straight_crossings(&self, ix: &Index, q: [f64; 2], r: [f64; 2]) -> usize {
+        let d = [r[0] - q[0], r[1] - q[1]];
+        let along = |p: [f64; 2]| (p[0] - q[0]) * d[0] + (p[1] - q[1]) * d[1];
+        let left = |p: [f64; 2]| (p[1] - q[1]) * d[0] - (p[0] - q[0]) * d[1];
+        self.copies(ix)
+            .filter(|&(a, b)| {
+                let (la, lb) = (left(a), left(b));
+                if (la > 0.) == (lb > 0.) {
+                    return false;
+                }
+                let at = along(a) + (along(b) - along(a)) * la / (la - lb);
+                at > 0. && at < d[0] * d[0] + d[1] * d[1]
+            })
+            .count()
+    }
+
+    /// The boundary's segments under every shift.
+    fn copies<'a>(&'a self, ix: &'a Index) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + 'a {
+        ix.shifts.iter().flat_map(|[dx, dy]| {
+            let shift = move |p: [f64; 2]| [p[0] + dx, p[1] + dy];
+            self.uv
+                .segments()
+                .map(move |(_, a, b)| (shift(a), shift(b)))
+        })
     }
 
     /// The chart box of the unwrapped boundary.
@@ -1200,7 +1283,7 @@ impl Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten, Exact, Runs};
+    use super::{index, straighten, Exact, Runs, Trim};
     use crate::hlr::curve::C3;
     use crate::math::Vec3;
 
@@ -1266,6 +1349,110 @@ mod tests {
         assert!(index.entries.is_empty());
         assert!(index.starts.is_empty());
         assert_eq!(index.vcross, [0., 1.]);
+    }
+
+    /// A trim of these segments alone.
+    fn trim_of(segs: &[([f64; 2], [f64; 2])], period: [Option<f64>; 2], inside: [f64; 2]) -> Trim {
+        let uv = runs(segs);
+        let far = Vec3::new(f64::MAX, f64::MAX, f64::MAX);
+        Trim {
+            index: index(&uv, period, inside),
+            uv,
+            period,
+            inside: Some(inside),
+            chords: Vec::new(),
+            exact: Vec::new(),
+            pieces: Vec::new(),
+            chord_error: 0.,
+            lo: far,
+            hi: -far,
+            unsupported: None,
+            grid: None,
+        }
+    }
+
+    /// A square hole standing on its corner, midway along a plate whose inside point is beside the
+    /// middle of its long edge: the path from a point as high as the hole's lowest or highest
+    /// corner turns on that corner.
+    #[test]
+    fn a_point_as_high_as_a_corner_above_the_inside_point_is_inside() {
+        let (long, wide, half) = (61.7, 33.1, 5.1);
+        let (x, y) = (0.5 * long, 0.5 * wide);
+        let ring = |p: [[f64; 2]; 4]| [0, 1, 2, 3].map(|i| (p[i], p[(i + 1) % 4]));
+        let plate = ring([[0., 0.], [long, 0.], [long, wide], [0., wide]]);
+        let hole = ring([[x - half, y], [x, y + half], [x + half, y], [x, y - half]]);
+        let inside = [x, 0.9 * wide];
+        let made = |segs: &[([f64; 2], [f64; 2])], inside| trim_of(segs, [None, None], inside);
+        let trim = made(&[plate, hole].concat(), inside);
+        for v in [y - half, y + half, y, 0.31 * wide] {
+            for (u, want) in [
+                (3.7, true),
+                (long - 3.7, true),
+                (-3.7, false),
+                (long + 3.7, false),
+            ] {
+                assert_eq!(trim.contains([u, v]), Some(want), "at {u} {v}");
+            }
+        }
+        assert_eq!(trim.contains([x, y]), Some(false));
+        // A wide window whose top is level but for rounding, level with the point beside it.
+        let top = f64::from_bits(y.to_bits() + 1);
+        let window = ring([[9.1, 5.3], [9.1, y], [long - 9.1, top], [long - 9.1, 5.3]]);
+        let trim = made(&[plate, window].concat(), inside);
+        assert_eq!(trim.contains([3.7, y]), Some(true));
+        assert_eq!(trim.contains([long - 3.7, y]), Some(true));
+        // A second hole with a corner on the line the inside point is level with, wherever along it.
+        for part in [0.05, 0.146, 0.382, 0.7] {
+            let (u, v) = (part * long, inside[1]);
+            let corner = ring([[u, v], [u - 0.7, v + 0.9], [u, v + 1.3], [u + 0.7, v + 0.9]]);
+            let trim = made(&[plate, hole, corner].concat(), inside);
+            assert_eq!(trim.contains([1.3, y + half]), Some(true), "{part}");
+            assert_eq!(trim.contains([1.3, y - half]), Some(true), "{part}");
+        }
+    }
+
+    /// The same on a chart that closes on itself, a sleeve between two rims: a wide window whose top
+    /// is level but for rounding, and holes with a corner level with the inside point.
+    #[test]
+    fn a_point_as_high_as_a_rim_on_a_closed_chart_is_inside() {
+        let (turn, tall) = (61.7_f64, 33.1_f64);
+        let (x, y) = (0.5 * turn, 0.5 * tall);
+        let inside = [x, 0.9 * tall];
+        let rims = [([0., 0.], [turn, 0.]), ([turn, tall], [0., tall])];
+        let ring = |p: [[f64; 2]; 4]| [0, 1, 2, 3].map(|i| (p[i], p[(i + 1) % 4]));
+        let top = f64::from_bits(y.to_bits() + 1);
+        for (left, right) in [(y, top), (top, y), (y, y)] {
+            let window = ring([
+                [9.1, 5.3],
+                [9.1, left],
+                [turn - 9.1, right],
+                [turn - 9.1, 5.3],
+            ]);
+            let segs = [&rims[..], &window[..]].concat();
+            let trim = trim_of(&segs, [Some(turn), None], inside);
+            for u in [3.7, turn - 3.7, 3.7 + turn] {
+                assert_eq!(trim.contains([u, y]), Some(true), "{u}");
+                assert_eq!(trim.contains([u, top]), Some(true), "{u}");
+            }
+            assert_eq!(trim.contains([x, y - 1.]), Some(false));
+        }
+        let hole = ring([[x - 5.1, y], [x, y + 5.1], [x + 5.1, y], [x, y - 5.1]]);
+        let mut segs = [&rims[..], &hole[..]].concat();
+        for part in [0.146, 0.382, 0.764] {
+            let (u, v) = (part * turn, inside[1]);
+            segs.extend(ring([
+                [u, v],
+                [u - 0.7, v + 0.9],
+                [u, v + 1.3],
+                [u + 0.7, v + 0.9],
+            ]));
+        }
+        let trim = trim_of(&segs, [Some(turn), None], inside);
+        for v in [y - 5.1, y + 5.1] {
+            for u in [1.3, turn - 1.3] {
+                assert_eq!(trim.contains([u, v]), Some(true), "{u} {v}");
+            }
+        }
     }
 
     /// A segment shifted across periods is named, not copied: each bucket lists the segment and
