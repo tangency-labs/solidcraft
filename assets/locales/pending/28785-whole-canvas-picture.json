@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.canvas_whole": "Show the whole picture",
+    "browser.canvas_whole_tip": "Off, the picture shows only on the face it lies on"
+  },
+  "ar": {
+    "browser.canvas_whole": "إظهار الصورة كاملة",
+    "browser.canvas_whole_tip": "عند الإيقاف تظهر الصورة على الوجه الذي توضع عليه فقط"
+  },
+  "de": {
+    "browser.canvas_whole": "Ganzes Bild anzeigen",
+    "browser.canvas_whole_tip": "Ohne Haken ist das Bild nur auf der Fläche zu sehen, auf der es liegt"
+  },
+  "fr": {
+    "browser.canvas_whole": "Afficher l'image entière",
+    "browser.canvas_whole_tip": "Sans cette option, l'image n'apparaît que sur la face où elle est posée"
+  },
+  "he": {
+    "browser.canvas_whole": "הצגת התמונה כולה",
+    "browser.canvas_whole_tip": "כשהאפשרות כבויה, התמונה מוצגת רק על הפאה שעליה היא מונחת"
+  },
+  "ja": {
+    "browser.canvas_whole": "画像全体を表示",
+    "browser.canvas_whole_tip": "オフの場合、画像は配置した面の上にだけ表示されます"
+  },
+  "ko": {
+    "browser.canvas_whole": "그림 전체 표시",
+    "browser.canvas_whole_tip": "끄면 그림이 놓인 면 위에만 표시됩니다"
+  },
+  "vi": {
+    "browser.canvas_whole": "Hiện toàn bộ ảnh",
+    "browser.canvas_whole_tip": "Khi tắt, ảnh chỉ hiện trên mặt mà nó nằm"
+  },
+  "zh": {
+    "browser.canvas_whole": "显示整张图片",
+    "browser.canvas_whole_tip": "关闭时，图片只显示在其所在的面上"
+  }
+}

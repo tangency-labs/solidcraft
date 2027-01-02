@@ -1,0 +1,1 @@
+blend: a variable round of a closed rim starts its radius at the rim's point nearest its start point, not at the wall's seam (#43216)

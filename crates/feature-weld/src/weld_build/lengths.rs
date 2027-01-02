@@ -2455,23 +2455,13 @@ fn pieces(beads: &[Body], cuts: &[Cut]) -> Result<Vec<Body>> {
     Ok(out)
 }
 
-/// How much of `piece` lies along the lengths `spans` (each its course and its two ends along it),
-/// 0 to 1: read at three points of each of its edges but the ones on the `cuts`, the long edges the
-/// most.
+/// How much of `piece` lies along the lengths `spans` (each its course and its two ends along it), 0 to 1. Read at three points of each
+/// of its edges, the long edges the most: those on the course itself, for a toe can stand so far off it that its nearest place lies past
+/// a corner, on the next side (W241). Where the piece has none there, as of a pass over another one, the others but the ones on the
+/// `cuts`, and those whose nearest place is a length's own end, which is the gap's too.
 fn share_along(piece: &Body, paths: &[Path], spans: &[(usize, [f64; 2])], cuts: &[Cut]) -> f64 {
-    let inside = |p: [f64; 3]| {
-        let nearest = paths.iter().enumerate().map(|(k, path)| (k, path.place(p))).min_by(|x, y| x.1.0.total_cmp(&y.1.0));
-        let Some((k, (_, s))) = nearest else { return false };
-        let round = paths.get(k).filter(|p| p.closed).map_or(0.0, Path::length);
-        // (within half the cut: a piece past it starts farther off)
-        let holds = |[from, to]: [f64; 2], s: f64| s >= from - 0.5 * KERF && s <= to + 0.5 * KERF;
-        spans
-            .iter()
-            .filter(|(on, _)| *on == k)
-            .any(|&(_, span)| holds(span, s) || (round > 0.0 && (holds(span, s + round) || holds(span, s - round))))
-    };
-    // by whether the point lies on a cut, then whether it lies along a length
-    let mut share = [[0.0; 2]; 2];
+    // by what the point tells (on the course, off it, on a cut or an end), then whether it lies along a length
+    let mut share = [[0.0; 2]; 3];
     for e in 0..piece.edge_count() {
         let Some(curve) = piece.edge_curve(e) else { continue };
         let [a, b] = curve.interval();
@@ -2479,12 +2469,23 @@ fn share_along(piece: &Body, paths: &[Path], spans: &[(usize, [f64; 2])], cuts: 
         let [Some(p), Some(q), Some(r), Some(u), Some(v)] = [0.0, 0.25, 0.5, 0.75, 1.0].map(at) else { continue };
         let long = far(p, q) + far(q, r) + far(r, u) + far(u, v);
         for x in [q, r, u] {
-            share[usize::from(cuts.iter().any(|c| c.holds(x)))][usize::from(inside(x))] += long;
+            let nearest = paths.iter().enumerate().map(|(k, path)| (k, path, path.place(x))).min_by(|x, y| x.2.0.total_cmp(&y.2.0));
+            let Some((k, path, (off, s))) = nearest else { continue };
+            let own = || spans.iter().filter(|(on, _)| *on == k).map(|(_, span)| *span);
+            let round = if path.closed { path.length() } else { 0.0 };
+            // (within half the cut: a piece past it starts farther off)
+            let holds = |[from, to]: [f64; 2], s: f64| s >= from - 0.5 * KERF && s <= to + 0.5 * KERF;
+            let inside = own().any(|span| [0.0, round, -round].into_iter().any(|by| holds(span, s + by)));
+            let tells = if cuts.iter().any(|c| c.holds(x)) || own().flatten().any(|end| path.apart(end, s) <= 0.5 * KERF) {
+                2
+            } else {
+                usize::from(off > TOUCH * TOUCH)
+            };
+            share[tells][usize::from(inside)] += long;
         }
     }
-    // (what lies on a cut counts only where nothing else does)
-    let [out, within] = if share[0][0] + share[0][1] > 0.0 { share[0] } else { share[1] };
-    if out + within > 0.0 { within / (out + within) } else { 0.0 }
+    // (each kind counts only where there is none before it)
+    share.into_iter().find(|[out, within]| out + within > 0.0).map_or(0.0, |[out, within]| within / (out + within))
 }
 
 /// Where a joint lies on the courses `paths`, read by its start, its middle and its end: its course, from where to

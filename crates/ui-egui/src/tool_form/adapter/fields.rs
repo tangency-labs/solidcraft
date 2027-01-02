@@ -349,7 +349,7 @@ impl Panel {
                 A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. } | A::Drawing(_) | A::Tiles { .. } | A::Buttons { .. },
             )
             | E::Content(C::Report(_))
-            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. } | K::PickedResults { .. }) => deferred(field.id),
+            | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results(_)) => deferred(field.id),
         };
         if before != self.phase
             && matches!(field.element, E::Content(C::Multiline { .. }) | E::Control(K::TimeSlider { .. } | K::Slider { .. } | K::Scrub { .. }))

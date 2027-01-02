@@ -154,12 +154,22 @@ impl Ancestry {
     /// The bytes of the solids `state` reaches through its bodies' names and copies that are
     /// not its own bodies' solids: what storing `state` keeps alive besides itself. The same
     /// number as walking the chain (`pinned_ancestor_bytes` in the tests).
+    #[cfg(test)]
     pub(super) fn pinned(&mut self, state: &ModelState) -> usize {
-        if !state.retained_bodies().any(|b| b.names.retains_ancestors()) {
+        self.pinned_after(state, &[])
+    }
+
+    /// The cache detaches only visible bodies. Joint stock follows them in
+    /// [`ModelState::retained_bodies`] and always keeps its naming links. Every
+    /// solid still counts as the state's own, including the ones detached.
+    pub(super) fn pinned_after(&mut self, state: &ModelState, detach: &[bool]) -> usize {
+        let linked =
+            state.retained_bodies().enumerate().filter_map(|(i, b)| (b.names.retains_ancestors() && detach.get(i) != Some(&true)).then_some(b));
+        let mut seen = HashSet::new();
+        let reached: Vec<Reached> = linked.flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
+        if reached.is_empty() {
             return 0;
         }
-        let mut seen = HashSet::new();
-        let reached: Vec<Reached> = state.retained_bodies().flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
         let reach = self.union_of(&reached);
         let own: HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
         let mut bytes = reach.bytes;

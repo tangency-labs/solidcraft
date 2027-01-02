@@ -173,6 +173,11 @@ fn emboss_projected(
     let (face, point) = on;
     let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, face, point)?;
     let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, face, at, plane, regions, signed, place)?;
+    // (said once for all the copies a Pattern or a Mirror makes)
+    let said = warning.as_deref().is_some_and(|w| w.contains(PAST_PICKED_SIDE));
+    if !said && pieces.iter().any(|p| p.past_picked_side) {
+        append_warning(warning, format!("{PAST_PICKED_SIDE}, so another side of the body was changed as well"));
+    }
     // A piece's faces from the slab between the face's offsets are its floor, and
     // the one that lies just outside the picked face.
     let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
@@ -4951,6 +4956,24 @@ fn sheet_eval_ending(
                 Some(copied) => place.iter().map(|&k| copied.get(k).copied().unwrap_or(ends)).collect(),
                 None => picked.iter().zip(&gaps).map(|(edge, gaps)| ends.at(edge, &picked).measured_from_outside(*gaps)).collect(),
             };
+            // Set-backs or extensions that no end takes, the edges closing a ring, would otherwise be
+            // left out without a word (#44780). A copy says nothing: its source has. Asked before a
+            // set-back is measured from outside the edge: one that ends short of it has an end.
+            let given = |v: (f64, f64)| v.0 > 0.0 || v.1 > 0.0;
+            let taken: Vec<_> = picked.iter().map(|edge| ends.at(edge, &picked)).collect();
+            for (what, idle) in [
+                ("set-backs", given(ends.setback) && !taken.iter().any(|e| given(e.setback))),
+                ("extensions", given(ends.extension) && !taken.iter().any(|e| given(e.extension))),
+            ] {
+                if idle && copied.is_none() {
+                    append_warning(
+                        warning,
+                        format!(
+                            "the {what} are not used: every end of the feature's edges meets another of its edges, and such a corner closes as without them"
+                        ),
+                    );
+                }
+            }
             // Where two of the edges meet at an inside corner (a hole's, or one the outline turns
             // in at), their flanges laid flat would run into each other: a slit along the corner's
             // bisector parts them first, deeper than any of their bends' tangent lines lie inside
@@ -7177,6 +7200,21 @@ fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
     }
     let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
     (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// What is wrong with an Emboss onto a picked face whose profile only fits another side of the body.
+const PAST_PICKED_SIDE: &str = "the profile runs past the edge of the picked side";
+
+/// Why the Emboss that gave `built` would be refused if it were made now (#34357): its profile runs
+/// past the edge of the side picked, and changed another side of the body it crosses whole. Asked
+/// by the commands that make or edit an Emboss, as [`emboss_apart`] is: a rebuild keeps both sides
+/// and warns. Read from that warning, which a saved model keeps with the result.
+#[must_use]
+pub fn emboss_past_picked_side(built: &FeatureResult) -> Option<String> {
+    built.warning.as_deref().filter(|w| w.contains(PAST_PICKED_SIDE))?;
+    Some(format!(
+        "emboss: {PAST_PICKED_SIDE}, and would change another side of the body as well; make the profile smaller, or move it so that it lies on the picked side"
+    ))
 }
 
 /// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
