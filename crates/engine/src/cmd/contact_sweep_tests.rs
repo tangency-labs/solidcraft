@@ -868,8 +868,7 @@ fn plates_with_countersunk_holes_stop_on_their_outlines() {
 /// narrower: the distance in the plane to the wall at the pin's levels is more than the corner has to
 /// go, up to about 10 times for the thinnest pin, so it is no gap for a move up. Closed in on from the
 /// start toward a placement just past the contact (in the hole's layer alone), the pin comes to rest
-/// clear of the plate and short of the contact; the drive stops short of it too, on the solids' meshes
-/// (taken as nearer by their chord tolerances).
+/// clear of the plate and short of the contact; the drive stops next to it too, never past it.
 #[test]
 fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
     // The pin's radius, how far off the hole's axis along x and where its foot starts, and the direction.
@@ -927,7 +926,7 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
             clear(&s)
         );
         eprintln!("{told}");
-        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 0.15) {
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 2.1 * touch(&s)) {
             wrong.push(told);
         }
     }
@@ -2738,8 +2737,8 @@ fn a_block_running_flush_along_a_track_stops_at_its_step_not_where_it_first_touc
 /// wall on the plate whose face is at y = 25. A grounded cube 1000 out in a contact set with it makes the
 /// even spacing a seventh of a degree. The block and the plate, at rest on each other as on a contact a drag
 /// holds, could pass into each other anywhere along the way, so the drive checks every even position while
-/// the block moves along the plate: it runs on to within one spacing (and its mesh's allowance) short of the
-/// wall, as checking every even position does, not where it started.
+/// the block moves along the plate: it runs on to the wall, as checking every even position does, and does
+/// not stay where it started.
 #[test]
 fn a_block_resting_flush_on_a_plate_runs_along_it_to_a_wall() {
     let mut s = Session::default();
@@ -2800,9 +2799,8 @@ fn a_block_resting_on_a_plate_closes_in_on_a_wall_it_meets_within_the_first_even
     assert_eq!(even, 2);
     assert!(stopped_by(&r["stopped_by_contact"], "Wall", "Block"), "{r}");
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
-    // Short of it by up to the tolerance of the contact meshes, a thousandth of the block's size (0.017),
-    // not by the even spacing (1.3).
-    assert!((1.0 - 0.02..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
+    // Next to it, not short by the even spacing (1.3).
+    assert!((1.0 - 2.1 * touch(&s)..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -2829,11 +2827,10 @@ fn a_corner_clipped_for_longer_than_the_even_spacing_stops_the_drive() {
     let (_, even, r) = checks_of(&mut s, "Joint", 2.0 * 2_f64.sqrt());
     assert_eq!(even, 2);
     assert!(r["stopped_by_contact"].is_object(), "{r}");
-    // The corner meets the face at x = 10 a fifth of the way; closing in stops short of it by up to the
-    // tolerance of the contact meshes, a thousandth of the cubes' size (0.017 mm, 0.024 along the slider).
+    // The corner meets the face at x = 10 a fifth of the way; closing in stops next to it.
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
     let touch = 0.4 * 2_f64.sqrt();
-    assert!((touch - 0.03..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
+    assert!((touch - 4e-5..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -2854,9 +2851,9 @@ fn a_corner_clipped_by_a_slow_follower_for_many_even_spacings_stops_the_drive() 
     let (_, even, r) = checks_of(&mut s, "Input Joint", 5.0);
     assert!(even > 30, "{even}");
     assert!(r["stopped_by_contact"].is_object(), "{r}");
-    // A fifth of the way, 1 degree, less the tolerance of the contact meshes (0.024 mm along the slider).
+    // A fifth of the way, 1 degree, which closing in stops next to.
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0].to_degrees();
-    assert!((1.0 - 0.05..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
+    assert!((1.0 - 1e-4..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -3156,7 +3153,7 @@ fn slanted_bar(name: &str, front: f64, y: f64) -> Vec<(&'static str, Value)> {
 }
 
 /// The slanted bar slid at a wall, its face at x = 10: the bar cannot be read on its faces, so the pair
-/// is decided on the solids as before: measured on their meshes, it stops short of 5 by up to their chords.
+/// is decided on the solids, and its gap is measured between them: it stops next to 5, never past it.
 #[test]
 fn a_part_the_faces_cannot_read_stops_on_the_solids() {
     let mut s = Session::default();
@@ -3171,7 +3168,7 @@ fn a_part_the_faces_cannot_read_stops_on_the_solids() {
     run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
     run(&mut s, "contact.enable_sets", json!({"enabled": true}));
     let (value, stopped) = drive(&mut s, json!(-30));
-    assert!(stopped && (-5.0..-4.95).contains(&value), "{value}");
+    assert!(stopped && (-5.0..-5.0 + 2.1 * touch(&s)).contains(&value), "{value}");
 }
 
 /// Parts the faces are not read of, each driven into a stop its dimensions give: the slanted bar 5 from
@@ -3221,13 +3218,47 @@ fn parts_the_faces_cannot_read_stop_next_to_their_contact() {
     }
 }
 
+/// The gap closing in goes by between solids, of the slanted bar (its near end flat) and of an ellipsoid at
+/// a wall, each standing `gap` off it: never more than that and at least half of it, however near the two
+/// are and whether or not the pair was measured before, also nearer. Further apart than the largest body is
+/// large it is that size, and where they touch there is none.
+#[test]
+fn a_gap_between_solids_is_never_more_than_it_is_and_at_least_half() {
+    let ellipsoid = vec![
+        ("solid.sphere", json!({"radius": 1, "center": [21, 0, 0], "body_name": "Ellipsoid"})),
+        ("solid.scale", json!({"bodies": ["Ellipsoid"], "factors": [6, 9, 4], "about": {"point": [21, 0, 0]}})),
+    ];
+    for (name, moving) in [("bar", slanted_bar("Bar", 15.0, 0.0)), ("ellipsoid", ellipsoid)] {
+        let mut s = Session::default();
+        part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+        part(&mut s, "Moving", &moving);
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Moving");
+        let g = ContactGeometry::new(&s).unwrap();
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let mut kept = super::Spent::default();
+        for gap in [40.0, 5.0, 2.0, 0.5, 1e-2, 1e-4, 1e-6, 3.0] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": gap - 5.0}));
+            let frames = g.frames(&s).unwrap();
+            for spent in [&mut kept, &mut super::Spent::default()] {
+                let found = g.solid_gap((0, 1), &frames, spent).unwrap();
+                assert!((0.499 * gap..=gap + 1e-9).contains(&found), "{name}: {found} for {gap}");
+            }
+        }
+        for (value, want) in [(1000.0, g.scale()), (-5.0, 0.0)] {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
+            let found = g.solid_gap((0, 1), &g.frames(&s).unwrap(), &mut kept).unwrap();
+            assert!((found - want).abs() <= 1e-7, "{name} at {value}: {found} for {want}");
+        }
+    }
+}
+
 /// A carriage of a box (flat), a ball (curved) and the slanted bar (solids) slides at a wall whose face is
 /// at x = 10, each in a lane of its own, in one drive: each pair is decided its own way, and whichever is
 /// in front stops it, after its near side's distance from the wall: never past, short by the stand-off at
-/// most, or by up to its chords for the bar, measured on its meshes.
+/// most.
 #[test]
 fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
-    for (box_at, ball_at, bar_at, room) in [(17.0, 15.0, 16.0, 0.0), (13.0, 15.0, 16.0, 0.0), (17.0, 15.0, 14.0, 0.05)] {
+    for (box_at, ball_at, bar_at) in [(17.0, 15.0, 16.0), (13.0, 15.0, 16.0), (17.0, 15.0, 14.0)] {
         let want = 10.0 - f64::min(box_at, f64::min(ball_at, bar_at));
         let mut s = Session::default();
         part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 60, "height": 20, "corner": [0, -10, -10]}))]);
@@ -3247,7 +3278,7 @@ fn a_flat_a_curved_and_a_solid_pair_stop_one_drive_whichever_is_first() {
         run(&mut s, "contact.enable_sets", json!({"enabled": true}));
         let band = touch(&s);
         let (value, stopped) = drive(&mut s, json!(-30));
-        assert!(stopped && value >= want && value < want + 2.1 * band + room, "{box_at} {ball_at} {bar_at}: {value} for {want}");
+        assert!(stopped && value >= want && value < want + 2.1 * band, "{box_at} {ball_at} {bar_at}: {value} for {want}");
     }
 }
 
