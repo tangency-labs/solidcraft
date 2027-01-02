@@ -520,6 +520,17 @@ fn main_design_part() -> BTreeMap<String, bool> {
     h.frames(3);
     collect(&mut h, "navigation drag scopes", &mut requested);
     click(&mut h, "nav:slot:drag_scope");
+    // So is Views: its menu lists the standard views, a saved one and the row that saves one (#42875).
+    let camera = h.app.cam;
+    h.app.run("view.save", json!({"name":"Audit view","camera":camera})).unwrap();
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["home","views"]}}));
+    h.frames(3);
+    click(&mut h, "nav:slot:views");
+    h.frames(3);
+    collect(&mut h, "navigation views", &mut requested);
+    click(&mut h, "nav:slot:views");
+    h.app.run("view.delete", json!({"view":"Audit view"})).unwrap();
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
     h.frames(3);

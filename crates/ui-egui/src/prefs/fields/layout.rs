@@ -36,6 +36,9 @@ macro_rules! layout_preferences {
             /// The Browser draws no Sketches folder (except while searching): the History lists the
             /// sketches, so they are not shown twice. Off by default: every component has its folder.
             browser_hide_sketches_folder: bool = false, PAGE_LAYOUT;
+            /// The Browser's Named Views folder lists only the views saved in the design, without Top, Front,
+            /// Right and Home, and is not drawn while there are none (#42875). Off by default.
+            browser_hide_standard_views: bool = false, PAGE_LAYOUT;
             /// With the History in the Browser, each component lists its features straight under its
             /// row, after its folders, instead of in a History folder. Off by default: the folder.
             browser_history_without_folder: bool = false, PAGE_LAYOUT;
