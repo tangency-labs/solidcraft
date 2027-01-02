@@ -23579,6 +23579,67 @@ fn curved_beads_that_share_a_whole_end_are_sewn_w807ends() {
     assert!(super::shared_ends::joined(&pieces).is_none(), "they meet by a part of an end too");
 }
 
+/// W210: two beads that share a whole end are sewn too where the end has more corners on the one side than on the other, on a straight
+/// edge: a bead in strips beside one in a single strip. An end that takes only a part of that edge is not the same.
+#[test]
+fn beads_are_sewn_where_one_end_has_more_corners_on_a_straight_edge_w210() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let bead = |[from, to]: [f64; 2], corners: &[[f64; 2]]| {
+        let outer = Loop2::polygon(&corners.iter().map(|&[y, z]| Vec2::new(y, z)).collect::<Vec<_>>());
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer, holes: Vec::new() }], from, to).unwrap()
+    };
+    let (plain, strips) = ([[0.0, 0.0], [3.0, 0.0], [0.0, 3.0]], [[0.0, 0.0], [3.0, 0.0], [2.0, 1.0], [1.0, 2.0], [0.0, 3.0]]);
+    let pieces = [bead([0.0, 10.0], &plain), bead([10.0, 20.0], &strips)];
+    assert_eq!(pieces[1].edge_count(), 15, "the corners on the straight edge are kept");
+    let sewn = super::shared_ends::joined(&pieces).expect("they share a whole end");
+    assert_eq!(sewn.len(), 1);
+    // 4.5 mm2 along 20
+    let volume = solidcraft_kernel::measure(&sewn[0]).unwrap().volume;
+    assert!(sewn[0].open_edge_count().unwrap() == 0 && (volume - 90.0).abs() < 1e-6, "{volume}");
+    let part = [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 3.0]];
+    assert!(super::shared_ends::joined(&[bead([0.0, 10.0], &plain), bead([10.0, 20.0], &part)]).is_none(), "a part of the end only");
+}
+
+/// W210: a tube of 60 on a box section of 60 with rounded edges. The root goes round the tube over the flat top and down over both
+/// rounded edges, in seven pieces, to the box's sides, where it ends: two beads. With edges of 3, 4 and 5 mm the pieces ended on
+/// planes that lean 6e-5 rad against each other, the kernel refused some of the unions, and 6, 5 and 3 loose pieces were left. At
+/// 5 and 6 mm the pieces are sewn by the ends they share: united, the kernel asks four to five times as often whether to stop.
+#[test]
+fn a_fillet_round_a_tube_as_wide_as_its_box_is_two_beads_at_every_edge_radius_w210() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    use std::f64::consts::FRAC_PI_2;
+    let section = |r: f64| {
+        let c = 30.0 - r;
+        let centres = [[c, c], [-c, c], [-c, -c], [c, -c]];
+        let mut segs = Vec::new();
+        for (k, [y, z]) in centres.into_iter().enumerate() {
+            let (start, end) = (k as f64 * FRAC_PI_2, (k + 1) as f64 * FRAC_PI_2);
+            let on = |[y, z]: [f64; 2]| Vec2::new(y + r * end.det_cos(), z + r * end.det_sin());
+            segs.push(Seg2::Arc { center: Vec2::new(y, z), radius: r, start, sweep: FRAC_PI_2 });
+            segs.push(Seg2::Line { a: on([y, z]), b: on(centres[(k + 1) % 4]) });
+        }
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        solidcraft_kernel::extrude_planar_regions(&plane, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], -100.0, 100.0).unwrap()
+    };
+    let up: Vec3 = [0.0, 0.0, 1.0].into();
+    let round = |r: f64| solidcraft_kernel::cylinder([0.0; 3].into(), up, r, 90.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&round(30.0), &round(26.0), BoolOp::Cut).unwrap().unwrap();
+    for (r, most) in [(3.0, u64::MAX), (4.0, u64::MAX), (5.0, 30_000), (6.0, 25_000)] {
+        let run = section(r);
+        let stub = solidcraft_kernel::boolean(&tube, &run, BoolOp::Cut).unwrap().unwrap();
+        let at = [30.0, 0.0, 30.0];
+        let pick = edge_pick("stub", stub.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0, at);
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![pick])], |s| (s.face, s.all_around) = ("flat".into(), true));
+        let parts = [("run", &run), ("stub", &stub)];
+        let (got, stopped) = solidcraft_kernel::within_polls(most, || build_weld(&s, &parts));
+        assert!(!stopped, "edges of {r}: more than {most} polls");
+        let volumes: Vec<f64> = got.unwrap().bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert_eq!(volumes.len(), 2, "edges of {r}: {volumes:?}");
+        assert!((volumes[0] - volumes[1]).abs() < 1e-3 * volumes[0], "edges of {r}: one side as the other, {volumes:?}");
+    }
+}
+
 /// W108: the questions of one click read the picked joint once between them and are answered as each
 /// alone, nothing kept after; a part clear of a point is told so as near its box as the reach.
 #[test]

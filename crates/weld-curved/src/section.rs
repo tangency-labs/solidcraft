@@ -6,7 +6,7 @@
 use cad_geom::about_line::{arc_under, lean, less_along, off_line};
 use cad_geom::det::DetMath;
 use cad_geom::round_form::flat_rows;
-use cad_geom::stock_surf::{leftward, meet, sides, strips_turn};
+use cad_geom::stock_surf::{along_crossing, leftward, meet, sides, strips_turn};
 use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
 
@@ -1169,7 +1169,13 @@ impl<'a> Tracer<'a> {
         {
             return Some((p + tan * ((t - b) * self.pace), tan, true));
         }
-        let (at, tan) = (self.curve.point(t)?, self.curve.tangent(t)?);
+        let (at, mut tan) = (self.curve.point(t)?, self.curve.tangent(t)?);
+        // (at its ends square to the faces' own line, which the root is fitted to: the bead that goes on from there reads the same
+        // faces, and so ends on the same plane)
+        if t == a || t == b {
+            let faces = self.wall.face(self.wall_face).surf.zip(self.seat.face(self.seat_face).surf);
+            tan = faces.and_then(|(wall, seat)| along_crossing(&wall, &seat, at, tan)).unwrap_or(tan);
+        }
         let turned = self.turning(at).and_then(|(_, up, share)| less_along(tan, up.along, share));
         Some((at, turned.unwrap_or(tan), false))
     }

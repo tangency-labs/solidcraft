@@ -13,34 +13,42 @@ use solidcraft_kernel::{Body, FaceSurface, face_surface, map_on_threads, profile
 use super::curved::keeps;
 use super::{TOUCH, boxes_beyond};
 
-/// A flat face of a bead: the way out of it, and the ends and the middle of each of its edges.
+/// A flat face of a bead: the way out of it, the ends and the middle of each of its edges, and its straight edges.
 struct Flat {
     face: usize,
     out: Vec3,
     points: Vec<Vec3>,
+    straight: Vec<[Vec3; 2]>,
 }
 
-fn flats(body: &Body) -> Vec<Flat> {
+fn flats(body: &Body, tol: f64) -> Vec<Flat> {
     let top = body.topology();
     let read = |face: usize| -> Option<Flat> {
         let Some(FaceSurface::Plane { normal, .. }) = face_surface(body, face) else { return None };
-        let mut points = Vec::new();
+        let (mut points, mut straight) = (Vec::new(), Vec::new());
         for (e, _) in top.face_edge_loops(face)?.into_iter().flatten() {
             let curve = body.edge_curve(e as usize)?;
             let [a, b] = curve.interval();
-            for t in [a, 0.5 * (a + b), b] {
-                points.push(curve.point(t)?);
+            let [from, quarter, middle, last, to] = [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| curve.point(a + (b - a) * t));
+            let line = [from?, to?];
+            points.extend([line[0], middle?, line[1]]);
+            if [quarter?, middle?, last?].iter().all(|p| p.dist_to_segment(line[0], line[1]) <= tol) {
+                straight.push(line);
             }
         }
-        Some(Flat { face, out: normal.vec(), points })
+        Some(Flat { face, out: normal.vec(), points, straight })
     };
     (0..body.face_count()).filter_map(read).collect()
 }
 
-/// Whether two flat faces are one and the same, seen from both its sides. (The sewing proves it: it closes only then.)
+/// Whether two flat faces are one and the same, seen from both its sides. (The sewing proves it: it closes only then.) A corner of
+/// one may lie on a straight edge of the other: a bead that stands proud on a rounded edge is laid in several strips from toe to
+/// toe, the one beside it on the flat in one, and the end they share has as many corners as strips on the one side only.
 fn same(a: &Flat, b: &Flat, tol: f64) -> bool {
-    let on = |p: &Vec3, other: &Flat| other.points.iter().any(|q| (*p - *q).len() <= tol);
-    a.points.len() == b.points.len() && lean(a.out, b.out) < 0.0 && a.points.iter().all(|p| on(p, b)) && b.points.iter().all(|q| on(q, a))
+    let on = |p: &Vec3, other: &Flat| {
+        other.points.iter().any(|q| p.dist(*q) <= tol) || other.straight.iter().any(|[a, b]| p.dist_to_segment(*a, *b) <= tol)
+    };
+    lean(a.out, b.out) < 0.0 && a.points.iter().all(|p| on(p, b)) && b.points.iter().all(|q| on(q, a))
 }
 
 /// An end two beads share: which beads, the place of it among the flat faces of each, and its plane, out of the first and
@@ -67,7 +75,7 @@ fn linked(count: usize, links: impl Iterator<Item = [usize; 2]>) -> Vec<usize> {
 /// one it is told apart from, and where what is sewn does not close: the pieces are then united as they are.
 pub(super) fn joined(pieces: &[Body]) -> Option<Vec<Body>> {
     let tol = profiles::zone_tolerance().ok()?;
-    let ends: Vec<Vec<Flat>> = pieces.iter().map(flats).collect();
+    let ends: Vec<Vec<Flat>> = pieces.iter().map(|piece| flats(piece, tol)).collect();
     let pairs = (0..pieces.len()).flat_map(|j| (0..j).map(move |i| [i, j]));
     let close: Vec<[usize; 2]> = pairs.filter(|&[i, j]| !boxes_beyond(&pieces[i], &pieces[j], TOUCH)).collect();
     let mut shared: Vec<Shared> = Vec::new();
@@ -119,11 +127,11 @@ pub(super) fn joined(pieces: &[Body]) -> Option<Vec<Body>> {
                 return None;
             }
             let body = lumps.pop()?;
-            let left = flats(&body);
+            let left = flats(&body, tol);
             // (looking the same way: the end itself, not the one across from it)
             let still = |(bead, k): (usize, usize)| {
                 let end = &ends[bead][k];
-                let turned = Flat { face: end.face, out: -end.out, points: end.points.clone() };
+                let turned = Flat { face: end.face, out: -end.out, points: end.points.clone(), straight: end.straight.clone() };
                 left.iter().find(|flat| same(&turned, flat, tol)).map(|flat| flat.face)
             };
             let open = mine.map(still).collect::<Option<_>>()?;

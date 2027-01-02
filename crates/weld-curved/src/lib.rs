@@ -739,7 +739,8 @@ fn sewn_as(joint: &Joint<'_>, size: Size, ends: &Ends, only: Option<&Length>) ->
     let past = (RUN_ON * size.legs[0].max(size.legs[1])).min(room(&tracer.wall, joint.wall_face)).min(room(&tracer.seat, joint.seat_face));
     let more = ((past * n as f64 / length).ceil() as usize).min(400);
     let (before, after) = (if tracer.ends[0].is_some() { more } else { 0 }, if tracer.ends[1].is_some() { more } else { 0 });
-    let at = |i: usize| a + (b - a) * (i as f64 - before as f64) / n as f64;
+    // (the last one on the root at `b` itself: a sum rounded beside it is no end of the root, whose section takes the faces' own line)
+    let at = |i: usize| if i == before + n { b } else { a + (b - a) * (i as f64 - before as f64) / n as f64 };
     let read_all = |tracer: &Tracer<'_>| -> Vec<Result<Section, Flaw>> { (0..=before + n + after).map(|i| tracer.section(at(i))).collect() };
     let mut read = read_all(&tracer);
     let mut whole: Vec<(f64, Option<[bool; 2]>)> = read.iter().enumerate().map(|(i, got)| (at(i), whole_legs(got))).collect();
