@@ -445,43 +445,48 @@ pub(crate) fn without_used_up_rounds(b: &Body, open: &[usize], out: f64) -> std:
     }
     let curved: Vec<usize> = (0..b.face_count()).filter(|f| !open.contains(f) && b.planar_face(*f).is_none()).collect();
     let most = out + b.tolerance();
-    // (a surface that bends round the space outside it curves below zero)
-    let used_up = |face: usize, at: Vec3| -> std::result::Result<Option<bool>, KernelError> {
-        Ok(b.face_principal_curvatures_at(face, at)?.map(|[_, least]| least * most <= -1.0))
+    // Each of `at`, a face and a point of it, with whether the face is used up there: all asked in
+    // one go, as each asking copies the body. (A surface that bends round the space outside it
+    // curves below zero.)
+    let used_up = |at: Vec<(usize, Vec3)>| -> std::result::Result<Vec<(usize, Option<bool>)>, KernelError> {
+        let found = b.face_principal_curvatures_at_points(&at)?;
+        Ok(at.iter().zip(found).map(|((face, _), k)| (*face, k.map(|[_, least]| least * most <= -1.0))).collect())
     };
-    let mut tight = HashMap::new();
-    for (&face, inside) in curved.iter().zip(b.points_inside_faces(&curved)?) {
-        let Some((at, _)) = inside else { continue };
-        if used_up(face, at)? == Some(true) {
-            tight.insert(face, 0_usize);
-        }
-    }
+    let inside = curved.iter().zip(b.points_inside_faces(&curved)?).filter_map(|(&face, inside)| Some((face, inside?.0))).collect();
+    let mut tight: HashMap<usize, usize> = used_up(inside)?.into_iter().filter(|(_, used)| *used == Some(true)).map(|(face, _)| (face, 0)).collect();
     if tight.is_empty() {
         return Ok(None);
     }
-    for (faces, points) in b.edge_faces_and_points() {
-        // (a round that grows along its edge is used up only in part: its wider end keeps a wall)
-        for face in faces.iter().filter_map(|f| usize::try_from(*f).ok()) {
-            if tight.contains_key(&face) {
-                for &at in &points {
-                    if used_up(face, at)? == Some(false) {
-                        tight.remove(&face);
-                        break;
-                    }
-                }
-            }
+    let edges: Vec<(Vec<usize>, Vec<Vec3>)> = b
+        .edge_faces_and_points()
+        .into_iter()
+        .map(|(faces, points)| (faces.iter().filter_map(|f| usize::try_from(*f).ok()).collect(), points))
+        .collect();
+    // (a round that grows along its edge is used up only in part: its wider end keeps a wall)
+    let along = edges.iter().flat_map(|(faces, points)| {
+        let asked = faces.iter().copied().filter(|face| tight.contains_key(face));
+        asked.flat_map(|face| points.iter().map(move |at| (face, *at)))
+    });
+    for (face, used) in used_up(along.collect())? {
+        if used == Some(false) {
+            tight.remove(&face);
         }
-        let [f, g] = faces.as_slice() else { continue };
-        let (Ok(f), Ok(g)) = (usize::try_from(*f), usize::try_from(*g)) else { continue };
-        if !(tight.contains_key(&f) || tight.contains_key(&g)) {
-            continue;
-        }
-        let Some(&at) = points.get(points.len() / 2) else { continue };
-        if let (Some(m), Some(n)) = (b.face_normal_at(f, at)?, b.face_normal_at(g, at)?)
-            && (m - n).length() < 0.02
+    }
+    let beside: Vec<([usize; 2], Vec3)> = edges
+        .iter()
+        .filter_map(|(faces, points)| {
+            let pair: [usize; 2] = faces.as_slice().try_into().ok()?;
+            pair.iter().any(|face| tight.contains_key(face)).then_some((pair, *points.get(points.len() / 2)?))
+        })
+        .collect();
+    let sides: Vec<(usize, Vec3)> = beside.iter().flat_map(|(pair, at)| pair.map(|face| (face, *at))).collect();
+    let normals = b.face_normals_at(&sides)?;
+    for ((pair, _), normals) in beside.iter().zip(normals.as_chunks::<2>().0) {
+        if let [Some(m), Some(n)] = normals
+            && (*m - *n).length() < 0.02
         {
-            for face in [f, g] {
-                if let Some(smooth) = tight.get_mut(&face) {
+            for face in pair {
+                if let Some(smooth) = tight.get_mut(face) {
                     *smooth += 1;
                 }
             }

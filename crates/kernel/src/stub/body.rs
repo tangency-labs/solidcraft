@@ -1049,6 +1049,14 @@ impl Body {
         refused("face curvature")
     }
 
+    /// The principal curvatures of faces at points, in `queries`'s order.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_curvatures_at_points(&self, _queries: &[(usize, Vec3)]) -> Result<Vec<Option<[f64; 2]>>> {
+        refused("face curvatures")
+    }
+
     /// How far face `face` strays along `direction`.
     ///
     /// # Errors

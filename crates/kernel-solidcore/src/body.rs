@@ -6251,6 +6251,34 @@ impl Body {
         }
     }
 
+    /// [`Body::face_principal_curvatures_at`] for each `(face, point)` of `queries`, in their order,
+    /// under one rollback snapshot of the body
+    /// ([`solidcore_ops::Body::face_principal_curvatures_at_points`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Body::face_principal_curvatures_at`], for the first query that has one.
+    pub fn face_principal_curvatures_at_points(&self, queries: &[(usize, Vec3)]) -> Result<Vec<Option<[f64; 2]>>> {
+        let mut out = vec![None; queries.len()];
+        let Some(form) = self.ops_body() else { return Ok(out) };
+        let (body, order) = &*form;
+        let faces = self.record.faces.len();
+        let (slots, asked): (Vec<_>, Vec<_>) = out
+            .iter_mut()
+            .zip(queries)
+            .filter(|(_, (face, p))| *face < faces && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+            .map(|(slot, &(face, p))| (slot, (face, [p.x, p.y, p.z])))
+            .unzip();
+        let found = crate::watch::under_stop(|| body.face_principal_curvatures_at_points(order, &asked)).map_err(|e| match e {
+            solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the face has no side that faces out: {why}")),
+            e => ops_failure("face curvature", e),
+        })?;
+        for (slot, p) in slots.into_iter().zip(found) {
+            *slot = p.map(|p| [p.k1, p.k2]);
+        }
+        Ok(out)
+    }
+
     /// Exact material classes, boundary face indices and outward normals for all points.
     /// The entire request, including optional face selection, uses one ops rollback scope
     /// and cached kernel face boxes; no per-point or per-face body snapshots, no mesh.
