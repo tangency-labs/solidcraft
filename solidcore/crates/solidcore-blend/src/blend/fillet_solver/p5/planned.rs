@@ -7,19 +7,26 @@
 //! is one piece per pair of faces the balls touch; the piece on the solver's own faces keeps
 //! the traced round, and each piece beyond a crossing is built exactly by its class on the
 //! face it reaches, between its sections. Every vertex is placed from the plan's section,
-//! solved on the piece's supports over their extended domains and checked against the plan's
-//! centre: a foot may lie past its face.
+//! solved on the piece's supports over their extended domains, grown to hold the plan's feet
+//! ([`hold_foot`]), and checked against the plan's centre: a foot may lie past its face.
 
 use super::{
     caller, edge, get_mut, offset_required, EntityRef, FilletGeomId, FilletGeomType,
     FilletVertexType, OffsetSurface, OffsetSurfaceSlot, PointClassType, Recovery, Result,
     SolidError, Solver, SurfaceId, TsectPnt, VertexId, OP,
 };
-use crate::blend::fillet_executive::session::support_plan::{EndEvent, EndPlan, RunOut, Section};
+use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
+use crate::blend::fillet_executive::session::support_plan::{
+    EndEvent, EndPlan, RunOut, Section, DIR_TOL,
+};
 use crate::blend::fillet_geom::p1::FilStatus;
-use crate::blend::fillet_solver::p1::FilletSolver;
+use crate::blend::fillet_solver::p1::{evaluate_point_out_of_bounds, FilletSolver};
+use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::intersect::surface_intersector::p1::SrfIndex;
+use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::surface::surface::Surface;
 use crate::topology::EdgeId;
 
 /// How the last piece of a planned end ends. The caller of the pieces supplies it: the pieces
@@ -77,6 +84,63 @@ impl LastPieceEnd {
             crossed,
         }))
     }
+}
+
+/// Grows `domain`, the parameters the flat support `surface` is searched over for a section
+/// of the plan, to hold `foot`, the section's foot on it, and the ball's `radius` about the
+/// foot. Nothing where the foot is in `domain` already.
+///
+/// The domain a section is solved over is the trace's: the support's own parameters carried
+/// on by the solver's extension factor, half their span. That length is the support's, not the
+/// plan's: the last piece is built up to a section a radius past the farthest point of the
+/// end face's cut, and past the end of the rail on the fixed face every later foot on that
+/// face lies on its plane continued, as far from the face as the cut runs. A foot past the
+/// domain is not found, and the section solved instead is not the plan's.
+///
+/// The feet the plan places past a face are on its two planes (the fixed face, and the face
+/// the last piece reaches), and a plane's parameters are read here as affine in the point:
+/// the foot's are those of the least-squares step from the middle of the support's own
+/// parameters, kept only where the support's point there is the foot within `tol`. Any other
+/// support holds its feet in its face, and its domain is left as it is.
+fn hold_foot(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &mut Extent2d,
+    foot: Point3,
+    radius: f64,
+    tol: f64,
+) -> Result<()> {
+    let middle = surface.natural_uv_domain_if_built().mid();
+    if BlendQuadric::from_surface(k, surface, middle, tol)?.kind != QuadricKind::Plane {
+        return Ok(());
+    }
+    let (origin, du, dv) = surface.evaluate_1st_derivatives(k, middle, true, true)?;
+    let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
+    let det = uu * vv - uv * uv;
+    // (written to refuse a NaN too)
+    let spanned = det > DIR_TOL * DIR_TOL * uu * vv;
+    if !spanned {
+        return Ok(());
+    }
+    let to = foot - origin;
+    let (tu, tv) = (du.dot(to), dv.dot(to));
+    let at = Point2::new(
+        middle.x + (vv * tu - uv * tv) / det,
+        middle.y + (uu * tv - uv * tu) / det,
+    );
+    if domain.contains_point(at, 0.0) {
+        return Ok(());
+    }
+    let there = evaluate_point_out_of_bounds(k, surface, at)?;
+    // (written to refuse a NaN too)
+    let affine = there.distance(foot) <= tol;
+    if !affine {
+        return Ok(());
+    }
+    let about = Vec2::new(radius / uu.sqrt(), radius / vv.sqrt());
+    domain.add_point(at - about);
+    domain.add_point(at + about);
+    Ok(())
 }
 
 impl Recovery<'_> {
@@ -505,7 +569,7 @@ impl Recovery<'_> {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let (lo, hi) = (domain.min(), domain.max());
         let across = 0.5 * (lo.y + hi.y);
-        let at = |u: f64, v: f64| surface.evaluate_point(k, crate::math::Point2::new(u, v));
+        let at = |u: f64, v: f64| surface.evaluate_point(k, Point2::new(u, v));
         // the surface runs with its rails, from the solver's vertex 0 to its vertex 1
         let (far_u, near_u) = if along { (lo.x, hi.x) } else { (hi.x, lo.x) };
         let (start, middle, end) = (at(far_u, lo.y)?, at(far_u, across)?, at(far_u, hi.y)?);
@@ -543,7 +607,7 @@ impl Recovery<'_> {
     /// planned end.
     fn section_of(&mut self, section: &Section, along: bool) -> Result<TsectPnt> {
         let k = self.k;
-        let base = |c: &Self, which: usize| -> Result<crate::surface::surface::Surface> {
+        let base = |c: &Self, which: usize| -> Result<Surface> {
             Ok(offset_required(c.solver.solver().surface(which)?)?
                 .surface
                 .base_surface()
@@ -556,6 +620,25 @@ impl Recovery<'_> {
             .setup_offset_extension(k, &base0, &mut domain0)?;
         self.solver
             .setup_offset_extension(k, &base1, &mut domain1)?;
+        let tol = self
+            .solver
+            .solver()
+            .approx_tol_3d
+            .max(self.target.tolerance());
+        for (which, (base, domain)) in [(&base0, &mut domain0), (&base1, &mut domain1)]
+            .into_iter()
+            .enumerate()
+        {
+            let radius = offset_required(self.solver.solver().surface(which)?)?
+                .surface
+                .offset_distance()
+                .abs();
+            let foot = *section
+                .feet
+                .get(which)
+                .ok_or_else(|| SolidError::invalid_input(OP, "rail index above 1"))?;
+            hold_foot(k, base, domain, foot, radius, tol)?;
+        }
         let normal = if along {
             section.normal
         } else {

@@ -1,0 +1,1 @@
+blend: a round past a smooth edge of its side whose last ball rests on the end face's plane farther past the face than half the plane's span is built cut by the next face, where it failed with status 1001, Fillet Surface Computation Failure (#40653)

@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends a round past a smooth edge of its side whose last ball rests on the end face's plane farther past the face than half the plane's span builds it as a fillet does (#40653)
