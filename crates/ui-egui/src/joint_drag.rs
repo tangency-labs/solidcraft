@@ -2169,6 +2169,22 @@ mod tests {
         }
     }
 
+    /// (#42112) Assemble opens without that question, on the design that has the move: Cancel puts the parts back to
+    /// where they stood as the mode opened, so the arm stays where it was let go.
+    #[test]
+    fn assemble_opens_on_the_design_with_a_slow_release_landed() {
+        let mut arm = hinged_arm();
+        run(&mut arm.0, "assemble.finish", json!({}));
+        let (mut h, end, _, _, gate) = computing_release_of(arm);
+        gate.send(()).unwrap();
+        h.app.start("assemble.begin");
+        assert!(h.app.released.is_none() && h.app.tree.capture_prompt.is_none(), "{:?}", h.app.tree.capture_prompt);
+        let at = arm_at(&h, end);
+        assert!(h.app.session.assembling() && at.dist(end) > 1.0, "{at:?}");
+        run(&mut h, "assemble.cancel", json!({}));
+        assert!(arm_at(&h, end).dist(at) < 1e-9, "{:?} for {at:?}", arm_at(&h, end));
+    }
+
     /// The last frame stays over a design changed meanwhile, until the release computed again for
     /// it lands.
     #[test]

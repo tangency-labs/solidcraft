@@ -7407,12 +7407,13 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
 }
 
 /// [`needs_capture`] with a dragged part's release still computing applied first: the design does
-/// not have its move yet, and a file saved without the question would not hold it. With Move/Copy's Add to
+/// not have its move yet, and a file saved without the question would not hold it, nor would Cancel in
+/// Assemble mode, which goes back to the design the mode opened on. With Move/Copy's Add to
 /// Timeline off a moved component is kept where it stands instead, without an entry and without a question
 /// (#42112). A driven joint still asks, as driving one is often only a look, and so does a move that needs
 /// an entry to follow its parameter.
 pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
-    if changes_or_writes(what) {
+    if changes_or_writes(what) || what == "assemble.begin" {
         crate::joint_drag::land(app);
     }
     if !app.preferences.capture_in_timeline && needs_capture(app, what) && app.session.uncaptured_joint_count() == 0 {
