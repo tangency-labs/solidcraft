@@ -1164,6 +1164,49 @@ fn tapered_extrude_of_lines_and_arcs() {
     assert_eq!(m.merged.faces, 5, "quarter disc: bottom, top, two flat walls and the cone");
 }
 
+/// #23836: a slot whose round end is two quarter circles that miss each other by a hair, as the
+/// sketch takes them for one corner, extruded straight and tapered, as the outline and as a hole
+/// in a plate: the solid of the slot without the gap. The taper was refused from a gap of 1e-6 mm
+/// ("invalid argument for SMLib"), the straight extrusion from 1e-5 mm ("not a closed solid").
+#[test]
+fn extrudes_of_arcs_that_miss_each_other_by_a_hair() {
+    let (r, l, h) = (5.0, 20.0, 3.0);
+    // The second quarter starts `gap` from the first one's end; the line after it meets its end.
+    let slot = |gap: f64| {
+        let c = Vec2::new(l, 0.0) + Vec2::new(0.6, 0.8) * gap;
+        Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, -r), b: Vec2::new(l, -r) },
+                Seg2::Arc { center: Vec2::new(l, 0.0), radius: r, start: -PI / 2.0, sweep: PI / 2.0 },
+                Seg2::Arc { center: c, radius: r, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: c + Vec2::new(0.0, r), b: Vec2::new(0.0, r) },
+                Seg2::Line { a: Vec2::new(0.0, r), b: Vec2::new(0.0, -r) },
+            ],
+        }
+    };
+    let plate = Loop2::polygon(&[Vec2::new(-10.0, -15.0), Vec2::new(35.0, -15.0), Vec2::new(35.0, 15.0), Vec2::new(-10.0, 15.0)]);
+    let volume = |region: &Region2, taper: f64| {
+        let made = if taper == 0.0 {
+            extrude(&Plane::XY, std::slice::from_ref(region), 0.0, h).map(|v| v.into_iter().next().unwrap())
+        } else {
+            extrude_tapered(&Plane::XY, region, h, 1.0, taper, crate::DraftCorner::default())
+        };
+        made.map(|b| measure(&b).unwrap().volume).unwrap_or_else(|e| panic!("taper {taper}: {e}"))
+    };
+    for taper in [0.0, -0.1, 0.1] {
+        for hole in [false, true] {
+            let region = |gap: f64| {
+                if hole { Region2 { outer: plate.clone(), holes: vec![slot(gap).reversed()] } } else { Region2 { outer: slot(gap), holes: vec![] } }
+            };
+            let exact = volume(&region(0.0), taper);
+            for gap in [5e-7, 2.5e-6, 1.1e-5, 9e-5, 2.4e-4] {
+                let v = volume(&region(gap), taper);
+                assert!((v - exact).abs() < 40.0 * h * gap, "taper {taper}, hole {hole}, gap {gap}: {v} vs {exact}");
+            }
+        }
+    }
+}
+
 /// A circle with a lobe on each side (four arcs of three circles, meeting at corners: the outline of
 /// a scale pocket with finger notches) tapered inward: every circle shrinks by d = z · tan 45°,
 /// and the corners go to where the shrunk circles cross, so each section is the union of the
@@ -5506,6 +5549,68 @@ fn released_kernel_forms_are_made_again_from_the_record() {
     drop(drilled);
     assert!(forms.gone());
     forms.release();
+}
+
+/// #38997: a boolean is looked at for another try on the found cylinders only where a body was read
+/// on a written cylinder off the found one, as 100 m out. A look is a full check and makes the
+/// result's form, so an ordinary cut near the origin is to have none, with its bodies' forms kept
+/// or not. The cut takes 5 x 10 x 5 out of a drilled block, clear of the hole.
+#[test]
+fn only_a_boolean_on_a_far_written_cylinder_is_looked_at_for_another_try() {
+    use crate::smlib_boolean::{boolean_as_read, cylinders_found};
+    for (at, looks) in [(Vec3::ZERO, 0), (Vec3::new(100_009.999_98, -200_000.0, 50_000.0), 1)] {
+        let block = box_solid(at, at + Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let hole = cylinder(at + Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let slot = box_solid(at + Vec3::new(5.0, 10.0, 5.0), at + Vec3::new(10.0, 20.0, 15.0)).unwrap();
+        for kept in [false, true] {
+            drilled.release_kernel_form();
+            if kept {
+                drilled.smlib().unwrap();
+            }
+            let asked = std::cell::Cell::new(0);
+            let made = cylinders_found(
+                &[&drilled, &slot],
+                || boolean_as_read(&drilled, &slot, BoolOp::Cut, None),
+                |r| {
+                    asked.set(asked.get() + 1);
+                    r.is_ok()
+                },
+            );
+            assert_eq!(asked.get(), looks, "at {at:?}, form kept: {kept}");
+            assert_eq!(drilled.holds_kernel_form(), kept, "at {at:?}: the question makes no form");
+            let (volume, exact) = (made.unwrap().unwrap().measured_volume().unwrap(), 12_000.0 - 250.0 * std::f64::consts::PI - 250.0);
+            assert!((volume - exact).abs() < 1e-6 * exact, "at {at:?}: {volume} against {exact}");
+        }
+    }
+}
+
+/// #38997: a first try made before the search for another on the found cylinders still starts it where
+/// that try read a body on a written cylinder, though the search reads none itself and no form is kept.
+#[test]
+fn a_try_made_before_says_that_it_read_a_written_cylinder() {
+    use crate::smlib_boolean::{boolean_as_read, cylinders_found, tried_before};
+    for (at, looks) in [(Vec3::ZERO, 0), (Vec3::new(100_009.999_98, -200_000.0, 50_000.0), 1)] {
+        let block = box_solid(at, at + Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let hole = cylinder(at + Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let slot = box_solid(at + Vec3::new(5.0, 10.0, 5.0), at + Vec3::new(10.0, 20.0, 15.0)).unwrap();
+        drilled.release_kernel_form();
+        let cut = || boolean_as_read(&drilled, &slot, BoolOp::Cut, None);
+        let mut before = Some(solidcore_ops::session::noting_written_cylinders(cut));
+        assert!(!drilled.holds_kernel_form(), "at {at:?}: no form is kept to be asked instead");
+        let asked = std::cell::Cell::new(0);
+        let made = cylinders_found(
+            &[&drilled, &slot],
+            || tried_before(&mut before).unwrap_or_else(cut),
+            |r| {
+                asked.set(asked.get() + 1);
+                r.is_ok()
+            },
+        );
+        assert!(made.is_ok() && before.is_none(), "at {at:?}");
+        assert_eq!(asked.get(), looks, "at {at:?}");
+    }
 }
 
 /// #881: a pleated band lofted to a nearly flat one, both 18 vertices from (-26, 3), counter-

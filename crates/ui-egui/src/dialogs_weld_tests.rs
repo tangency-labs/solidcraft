@@ -127,6 +127,106 @@ fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
     id
 }
 
+/// #43694: in an inch design a formula typed in the Weld panel is in inches, as a number is: a leg, the
+/// weld on the other side, the gap, From/To, and the intermittent lengths, whose keys are in mm. A weld
+/// that names a parameter follows it at that size. The panel sends the text as typed and weld.create reads
+/// it so: one saved up to 0.77.0 with its bare numbers in mm keeps its size when it is edited.
+#[test]
+fn formulas_typed_in_the_weld_panel_are_in_the_designs_unit() {
+    let mut app = app();
+    // (its sizes are in mm, so it is made before the design is in inches)
+    let foot = tee(&mut app, 0);
+    app.run("document.units", json!({"units":"in"})).unwrap();
+    app.run("parameters.add", json!({"name":"w","expression":"1/8"})).unwrap();
+    let settings = |app: &SolveApp, d: &Dialog| app.session.weld_settings(&request(d).unwrap()).unwrap();
+    let panel = |app: &SolveApp, set: &dyn Fn(&mut WeldPanelState)| {
+        let mut d = Dialog::for_command(app, "weld.create").unwrap();
+        let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+        set(&mut state.panel);
+        d
+    };
+    let is = |mm: f64, inches: f64, what: &str| assert!((mm - inches * 25.4).abs() < 1e-6, "{what}: {mm} mm is not {inches} in");
+    for (text, inches) in [("0.25", 0.25), ("1/4", 0.25), ("w + 1/8", 0.25), ("max(w, 1/4)", 0.25), ("1/4 in", 0.25)] {
+        let fillet = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Fillet);
+            p.size_by_leg = true;
+            p.size.z = text.into();
+            (p.spans, p.span_count, p.span_by_gap) = (true, "2".into(), 1);
+            (p.span_length, p.span_gap) = (text.into(), text.into());
+            let other = p.clone();
+            p.both_sides = true;
+            p.other = Some(Box::new(other));
+        };
+        let s = settings(&app, &panel(&app, &fillet));
+        is(s.size["z"], inches, text);
+        let (_, other) = s.sides_apart().expect("a weld of its own on the other side");
+        is(other.size["z"], inches, &format!("the other side's {text}"));
+        let spans = s.spans.as_ref().unwrap();
+        is(spans.length_mm, inches, &format!("a length of {text}"));
+        is(spans.pitch_mm, 2.0 * inches, &format!("a pitch of {text} and {text}"));
+        let part = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Fillet);
+            (p.extent, p.extent_start, p.extent_length) = (true, text.into(), text.into());
+        };
+        let [from, length] = settings(&app, &panel(&app, &part)).extent.unwrap();
+        is(from, inches, &format!("from {text}"));
+        is(length, inches, &format!("to {text}"));
+        let butt = |p: &mut WeldPanelState| {
+            p.pick_type(WeldType::Butt);
+            p.root_gap = text.into();
+        };
+        is(settings(&app, &panel(&app, &butt)).root_gap.unwrap(), inches, &format!("a gap of {text}"));
+    }
+
+    // Made on a joint, it keeps the formula and follows `w`.
+    let mut d = panel(&app, &|p| {
+        p.pick_type(WeldType::Fillet);
+        p.size_by_leg = true;
+        p.size.z = "w + 1/8".into();
+    });
+    d.inputs[0].items = foot;
+    let id = app.run("weld.create", request(&d).unwrap()).unwrap()["id"].as_u64().unwrap();
+    let weld = |app: &SolveApp| app.session.doc.welds[0].settings.clone();
+    is(weld(&app).size["z"], 0.25, "on the joint");
+    app.run("parameters.change", json!({"name":"w","expression":"1/4"})).unwrap();
+    is(weld(&app).size["z"], 0.375, "after a change of w");
+
+    // The same as 0.77.0 saved it, the 1/8 in mm: Edit Weld sends the formula back as it was, and it stays so.
+    let old = &mut app.session.doc_mut().welds[0];
+    old.settings.expression_units.clear();
+    old.settings.size.insert("z".into(), 6.35 + 0.125);
+    old.symbol = old.settings.symbol().ok();
+    edit(&mut app, id);
+    let d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    assert_eq!(request(&d).unwrap()["size"]["z"], "w + 1/8");
+    let kept = settings(&app, &d).size["z"];
+    assert!((kept - 6.475).abs() < 1e-6, "{kept} mm, not the 6.475 it was saved with");
+}
+
+/// #43694: two joints clicked in an inch design are two rows, and each one's formula is in inches, that of the
+/// row not shown too. One Done makes both at that size.
+#[test]
+fn formulas_typed_in_each_row_of_the_weld_panel_are_in_the_designs_unit() {
+    let mut app = app();
+    let mut items = tee(&mut app, 0);
+    items.extend(tee(&mut app, 1));
+    app.run("document.units", json!({"units":"in"})).unwrap();
+    app.run("parameters.add", json!({"name":"w","expression":"1/8"})).unwrap();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = items;
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!("the Weld panel") };
+    assert_eq!((state.mixed.rows.len(), state.mixed.at), (2, 0));
+    for (panel, text) in [(&mut state.panel, "1/4"), (&mut state.mixed.rows[1].1, "w + 1/8")] {
+        assert_eq!(panel.weld_type, WeldType::Fillet);
+        panel.size_by_leg = true;
+        panel.size.z = text.into();
+    }
+    assert!(!event(&mut app, &mut d, WeldPanelEvent::Done), "{:?}", d.error);
+    let legs: Vec<f64> = app.session.doc.welds.iter().map(|w| w.settings.size["z"]).collect();
+    assert!(legs.len() == 2 && legs.iter().all(|z| (z - 6.35).abs() < 1e-6), "{legs:?} mm");
+}
+
 #[test]
 fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
     let mut h = crate::scenario::Harness::new();
@@ -7827,6 +7927,75 @@ fn an_edited_weld_keeps_the_settings_the_panel_does_not_show() {
     }
 }
 
+/// Edit Weld shows the groove depth given with a weld's symbol, which the panel has no field for, also
+/// when the weld's own depth is typed anew, and leaves building that symbol to `weld.create`; a new
+/// weld made after it in the same panel has none.
+#[test]
+fn an_edited_weld_keeps_the_groove_depth_given_with_its_symbol() {
+    let mut weld = json!({"weld_type":"butt","process":"135","groove":"v","penetration":"partial","size":{"s":16},"symbol_standard":"aws_a2_4_2020"});
+    let mut app = app();
+    let mut symbol = serde_json::to_value(app.session.weld_settings(&weld).unwrap().symbol().unwrap()).unwrap();
+    symbol["arrow_side"]["groove_depth_mm"] = json!(10.0);
+    weld["symbol"] = symbol.clone();
+    let id = saved_unplaced(&mut app.session, &weld);
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    assert!(request(&d).unwrap()["symbol"].is_null(), "built by the command");
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    let shown = |state: &WeldDialog| serde_json::to_value(crate::weld_panel::symbol::record(&state.panel).unwrap()).unwrap();
+    assert_eq!(shown(state), symbol, "nothing changed");
+    state.panel.size.s = "14".into();
+    let side = &shown(state)["arrow_side"];
+    assert_eq!((&side["groove_depth_mm"], &side["size"]["mm"]), (&json!(10.0), &json!(14.0)));
+    applied_again(&app, state);
+    let next = &params(state).unwrap()["symbol"]["arrow_side"];
+    assert!(next.is_object() && next.get("groove_depth_mm").is_none(), "{next}");
+}
+
+/// A groove weld with a groove depth, opened in Edit Weld and confirmed with OK, is refused and
+/// left as it is when the panel's change would lose the depth (switching from partial to full
+/// penetration); an edit that keeps the groove and its partial depth is applied and keeps the
+/// depth, beside the root gap typed as a sum: 1 mm + 2 mm = 3 mm.
+#[test]
+fn an_edited_weld_that_would_lose_a_groove_depth_is_refused() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let line = h.app.run("sketch.line", json!({"points":[[0, 0], [40, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut weld = json!({"weld_type":"butt","groove":"v","penetration":"partial","size":{"s":16},"path":{"sketch":sketch,"curves":line["curves"]}});
+    let mut symbol = h.app.session.weld_settings(&weld).unwrap().symbol().unwrap();
+    symbol.arrow_side.as_mut().unwrap().groove_depth_mm = Some(10.0);
+    weld["symbol"] = json!(symbol);
+    let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+    for lose in [true, false] {
+        edit(&mut h.app, id);
+        h.frames(3);
+        let Some(Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel") };
+        if lose {
+            state.panel.partial_penetration = false;
+            state.panel.size.t = "16".into();
+        } else {
+            state.panel.root_gap = "1 mm + 2 mm".into();
+        }
+        let before = h.app.session.doc.clone();
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.frames(3);
+        let error = h.app.dialog.as_ref().and_then(|d| d.error.clone());
+        let saved = h.app.session.doc.welds.iter().find(|w| w.id == id).unwrap();
+        let built = saved.symbol.as_ref().unwrap();
+        assert_eq!(built.groove_depths(), symbol.groove_depths());
+        if lose {
+            assert!(error.as_deref().is_some_and(|why| why.contains("groove depth")), "{error:?}");
+            assert_eq!(h.app.session.doc, before);
+            h.app.dialog = None;
+        } else {
+            assert!(h.app.dialog.is_none(), "{error:?}");
+            assert_eq!(built.arrow_side.as_ref().and_then(|side| side.gap_mm), Some(3.0));
+        }
+    }
+}
+
 #[test]
 fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     let mut app = app();
@@ -8164,4 +8333,16 @@ fn a_built_weld_s_bead_is_drawn_in_the_viewport_but_is_not_a_body() {
     assert_eq!(drawn(&h), welded);
     h.app.run("weld.delete", json!({"id": id})).unwrap();
     assert_eq!(drawn(&h), parts, "weld.delete takes it out too");
+}
+
+/// W230: the window's text of a fillet angle gets the sentence on the two editions only under 60 degrees, not at 60, 120 or 121.
+#[test]
+fn the_window_says_both_editions_of_an_angle_under_60_w230() {
+    let app = app();
+    let sentence = "EN 1993-1-8:2024 no longer does: the weld's strength may be found by testing.";
+    for (degrees, under) in [(59.0, true), (60.0, false), (120.0, false), (121.0, false)] {
+        let text = angle_outside_text(&app, degrees, 60.0, 120.0, "EN 1993-1-8:2005 4.3.2.1, EN 1993-1-8:2024 6.3.2.1");
+        assert_eq!(text.contains(sentence), under, "{degrees}°: {text}");
+        assert!(text.starts_with("The faces meet at"), "{degrees}°: {text}");
+    }
 }

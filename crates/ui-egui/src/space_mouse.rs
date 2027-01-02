@@ -2750,7 +2750,7 @@ mod tests {
             let mut raw = [0_i16; 6];
             raw[step.axis] = if step.positive { 300 } else { -300 };
             feed(&mut app, raw.into(), 0.5);
-            feed(&mut app, Axes::default(), 0.1);
+            feed(&mut app, Axes::default(), 1.2);
         }
         let (_, wizard) = app.space_mouse.calibrating.as_ref().unwrap();
         let calibration = wizard.result().unwrap().unwrap();

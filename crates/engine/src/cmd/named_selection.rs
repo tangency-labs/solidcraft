@@ -281,8 +281,13 @@ impl Session {
 
 /// Resolve the same references as Apply, without changing the live selection. Read the
 /// current persistent name after resolution: a rebuild may have renumbered the faces.
-pub(super) fn step_face_names(s: &Session, bodies: &[String], names: &mut solidcraft_io::StepFaceNames) -> Result<()> {
-    resolve_face_names(s, "file.export_step", bodies, &crate::schema::file::NamedSelectionsParam::Flag(true), names).map(|_| ())
+pub(super) fn step_face_names(
+    s: &Session,
+    bodies: &[String],
+    asked: &crate::schema::file::NamedSelectionsParam,
+    names: &mut solidcraft_io::StepFaceNames,
+) -> Result<()> {
+    resolve_face_names(s, "file.export_step", bodies, asked, names).map(|_| ())
 }
 
 fn apply_face_selection_group(

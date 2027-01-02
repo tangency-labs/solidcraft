@@ -120,7 +120,7 @@ impl FeatureKind {
             FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
-            FeatureKind::SurfaceExtend { .. } => &["up_to"],
+            FeatureKind::SurfaceExtend { .. } => &["face", "up_to"],
             _ => &[],
         }
     }
@@ -162,6 +162,7 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceExtend { body, .. }
             | FeatureKind::SurfaceMatch { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
             | FeatureKind::SurfaceConvertToNurbs { body, .. }
@@ -199,10 +200,20 @@ impl FeatureKind {
         !(slot == 1 && matches!(up_to, Some(crate::ThreadLimit::Face(_))))
     }
 
+    /// The face point slot of the face a Surface Extend goes up to: after its reference face, where
+    /// it has one (#35407). `None` for an extension up to anything else, and for another feature.
+    pub fn extend_target_slot(&self) -> Option<usize> {
+        match self {
+            FeatureKind::SurfaceExtend { face, up_to: Some(crate::ExtendTo::Face(_)), .. } => Some(usize::from(face.is_some())),
+            _ => None,
+        }
+    }
+
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
     /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the faces a
-    /// sweep is square to, the tool face of Split Face, Surface Trim and Surface Extend, and the reference faces of
-    /// Morph. The point is named, and found again, on that body only.
+    /// sweep is square to, the tool face of Split Face, Surface Trim and Surface Extend, a Surface Extend's reference
+    /// face, which comes before its tool face, and the reference faces of Morph. The point is named, and found again, on
+    /// that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
@@ -217,9 +228,9 @@ impl FeatureKind {
                     face_bodies.get(slot).map(AsRef::as_ref)
                 }
             }
-            FeatureKind::SurfaceTrim { tool: Some(face), .. } | FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(face)), .. }
-                if slot == 0 =>
-            {
+            FeatureKind::SurfaceTrim { tool: Some(face), .. } if slot == 0 => Some(face.body.as_ref()),
+            FeatureKind::SurfaceExtend { body, face: Some(_), .. } if slot == 0 => Some(body.as_ref()),
+            FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(face)), .. } if self.extend_target_slot() == Some(slot) => {
                 Some(face.body.as_ref())
             }
             FeatureKind::Sweep { .. } | FeatureKind::SurfaceSweep { .. } => {

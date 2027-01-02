@@ -341,10 +341,17 @@ pub enum SolutionRequested {
     FindAmbiguities = 2,
     /// `SM_SR_NODES`: only the tree nodes where solutions may exist.
     Nodes = 3,
+    /// Not upstream: of a minimisation ([`SolverOperation::Minimize`]), any one solution no
+    /// farther than the best answer the solve starts from, and the solve stops at the first
+    /// ([`GlobalSolver::is_answered`]). For a caller that asks whether two objects come within
+    /// a reach, not how near they come: it starts the solve from the reach, which culls every
+    /// branch farther apart, and reads whether there is a solution. Every other operation
+    /// treats it as [`SolutionRequested::All`].
+    AnyWithin = 4,
 }
 
 impl SolutionRequested {
-    /// Every request type, in upstream order.
+    /// Every upstream request type, in upstream order.
     pub const ALL: [Self; 4] = [Self::Single, Self::All, Self::FindAmbiguities, Self::Nodes];
 
     /// The upstream enum value.
@@ -1055,6 +1062,16 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         } else {
             self.tolerance_3d
         }
+    }
+
+    /// (not upstream) Whether the solve holds the one solution it was asked for
+    /// ([`SolutionRequested::AnyWithin`]), so nothing it has left to search can change its
+    /// answer.
+    #[must_use]
+    pub fn is_answered(&self) -> bool {
+        self.solution_requested == SolutionRequested::AnyWithin
+            && self.operation == SolverOperation::Minimize
+            && !self.solutions.is_empty()
     }
 
     /// (not upstream, #27545) Whether every tree this solve traverses vouches that its node
@@ -2113,6 +2130,11 @@ where
         ));
     }
 
+    // (not upstream) no more work - the one solution asked for is found
+    if solver.solver().is_answered() {
+        return Ok(());
+    }
+
     // no more work - these nodes no longer contain possible answer
     if !solver.branch_may_contain_answers(branch)? {
         return Ok(());
@@ -2805,6 +2827,17 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         // locals
         let sol_value = solution.start.solution_value;
         let this_sol_sq = sol_value * sol_value;
+
+        // (not upstream) any one solution within the starting best answer: the first is kept,
+        // and one past it, though within tolerance of it, is none
+        if s.solution_requested == SolutionRequested::AnyWithin && op == SolverOperation::Minimize {
+            if s.solutions.is_empty() && this_sol_sq <= s.best_answer_so_far_sq {
+                s.best_answer_so_far_sq = this_sol_sq;
+                s.solutions.add(solution);
+            }
+            return Ok(());
+        }
+
         let mut better_than_best = false;
         let mut far_from_best = false;
 

@@ -99,6 +99,9 @@ pub(crate) struct Placement {
     pub joins: Vec<[u32; 2]>,
     /// A reference part: its lines merge apart from the model's, as both are drawn.
     pub reference: bool,
+    /// Its own lines are left out: it hides what is behind it, and a line under one of its own is
+    /// drawn in that one's place.
+    pub edgeless: bool,
 }
 #[derive(Clone)]
 pub(crate) struct Scene {
@@ -195,23 +198,56 @@ fn cell_of(body: &ModelBody) -> usize {
     Arc::as_ptr(&body.display_identity()) as *const () as usize
 }
 
+/// A short-lived index for one batch. The display cell narrows the search; the full
+/// check still distinguishes bodies, placements and tolerances that share an address.
+/// Keep the meshes themselves in arrival order for eviction.
+struct MeshesByCell<'a>(Vec<(usize, &'a KeptMesh)>);
+
+impl<'a> MeshesByCell<'a> {
+    fn new(meshes: &'a [KeptMesh]) -> Self {
+        let mut entries: Vec<_> = meshes.iter().enumerate().collect();
+        entries.sort_unstable_by_key(|(index, mesh)| (mesh.cell, *index));
+        Self(entries)
+    }
+
+    fn at(&self, cell: usize) -> impl DoubleEndedIterator<Item = (usize, &'a KeptMesh)> + '_ {
+        let first = self.0.partition_point(|(_, mesh)| mesh.cell < cell);
+        let end = self.0.partition_point(|(_, mesh)| mesh.cell <= cell);
+        self.0.iter().take(end).skip(first).copied()
+    }
+
+    /// A later matching mesh wins, including within a single batch.
+    fn replaces(&self, old: &KeptMesh, from: usize) -> bool {
+        self.at(old.cell).rev().take_while(|(i, _)| *i >= from).any(|(_, new)| old.of(new.cell, &new.body, new.shown_at, &new.tolerance))
+    }
+}
+
 impl KeptMeshes {
-    /// The mesh kept for `body` at `tolerance`.
-    fn find(&self, body: &ModelBody, tolerance: &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> {
-        let (cell, shown) = (cell_of(body), shown_at(body));
-        self.kept.iter().find(|k| k.of(cell, &body.body, shown, tolerance)).map(|k| k.mesh.clone())
+    /// For a small view a few direct searches cost less than sorting a whole assembly.
+    fn lookup(&self, requests: usize) -> impl Fn(&ModelBody, &solidcraft_kernel::MeshTolerance) -> Option<Arc<Mesh>> + '_ {
+        let sorted = (requests > 32).then(|| MeshesByCell::new(&self.kept));
+        move |body, tolerance| {
+            let (cell, shown) = (cell_of(body), shown_at(body));
+            let matches = |k: &&KeptMesh| k.of(cell, &body.body, shown, tolerance);
+            let kept = match &sorted {
+                Some(index) => index.at(cell).map(|(_, mesh)| mesh).find(matches),
+                None => self.kept.iter().find(matches),
+            };
+            kept.map(|k| k.mesh.clone())
+        }
     }
 
     /// Keeps `made`, each in place of what was kept for the same body and tolerance, within
     /// [`KEPT_MESH_BYTES`]: the oldest go first, and a mesh larger than that is not kept.
-    fn keep(&mut self, made: Vec<KeptMesh>) {
-        for mesh in made {
-            if mesh.bytes > KEPT_MESH_BYTES {
-                continue;
-            }
-            self.kept.retain(|k| !k.of(mesh.cell, &mesh.body, mesh.shown_at, &mesh.tolerance));
-            self.kept.push(mesh);
+    fn keep(&mut self, mut made: Vec<KeptMesh>) {
+        made.retain(|mesh| mesh.bytes <= KEPT_MESH_BYTES);
+        if made.is_empty() {
+            return;
         }
+        let incoming = MeshesByCell::new(&made);
+        self.kept.retain(|old| !incoming.replaces(old, 0));
+        let keep: Vec<_> = made.iter().enumerate().map(|(i, mesh)| !incoming.replaces(mesh, i + 1)).collect();
+        self.kept.extend(made.into_iter().zip(keep).filter_map(|(mesh, keep)| keep.then_some(mesh)));
         self.bytes = self.kept.iter().map(|k| k.bytes).fold(0, usize::saturating_add);
         let mut first = 0;
         while self.bytes > KEPT_MESH_BYTES
@@ -416,9 +452,9 @@ fn prepare_limited(
     // assembly before enforcing the cache budget. One-shot exports stage nothing.
     let made = Mutex::new(Vec::new());
     let staged = AtomicUsize::new(0);
-    let found = kept.as_deref();
+    let found = kept.as_deref().map(|cache| cache.lookup(items.len()));
     let mesh_body = |item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance| -> solidcraft_kernel::Result<Arc<Mesh>> {
-        if let Some(mesh) = found.and_then(|cache| cache.find(item.body, tolerance)) {
+        if let Some(mesh) = found.as_ref().and_then(|lookup| lookup(item.body, tolerance)) {
             return Ok(mesh);
         }
         let mesh = Arc::new(make(item, tolerance)?);
@@ -564,9 +600,11 @@ fn prepare_limited(
             tangent: p.tangent,
             joins: p.joins,
             reference: false,
+            edgeless: false,
         });
     }
     let bytes = budget.map_or_else(|| bytes.load(Ordering::Relaxed), |b| b.geometry);
+    drop(found);
     if let Some(kept) = kept {
         kept.keep(made.into_inner().unwrap_or_default());
     }
@@ -895,5 +933,53 @@ mod tests {
         assert_eq!(scene(&s, 0.02, &mut kept), (1, true), "only the box the change made anew");
         assert_eq!(kept.len(), 2, "the old box's mesh went with it");
         assert_eq!(scene(&s, 0.05, &mut kept), (2, true));
+    }
+
+    /// A display address alone is not an identity. Exercise both kinds of replacement
+    /// (old cache and current batch) before evicting in arrival order.
+    #[test]
+    fn kept_meshes_replace_only_matching_entries_in_arrival_order() {
+        let make = |name: &str| ModelBody::new(name.to_owned(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let a = make("a");
+        let b = make("b");
+        let fine = solidcraft_kernel::MeshTolerance { chord: 0.01, angle: None };
+        let coarse = solidcraft_kernel::MeshTolerance { chord: 0.1, angle: None };
+        let entry = |body: &ModelBody, tolerance, bytes| KeptMesh {
+            cell: cell_of(body),
+            body: body.body.clone(),
+            shown_at: shown_at(body),
+            tolerance,
+            mesh: Arc::new(Mesh::default()),
+            bytes,
+        };
+        let mut kept = KeptMeshes::default();
+        let mut collision = entry(&b, fine, 1);
+        collision.cell = cell_of(&a);
+        let mut placed = entry(&a, fine, 2);
+        placed.shown_at = Some(IDENTITY);
+        let old = entry(&a, coarse, 3);
+        let coarse_mesh = old.mesh.clone();
+        kept.keep(vec![collision, placed, old, entry(&a, fine, 4)]);
+        let last = entry(&a, fine, 6);
+        let winner = last.mesh.clone();
+        kept.keep(vec![entry(&a, fine, 5), entry(&b, fine, 7), last, entry(&a, fine, KEPT_MESH_BYTES + 1)]);
+        assert_eq!(kept.kept.iter().map(|k| k.bytes).collect::<Vec<_>>(), [1, 2, 3, 7, 6]);
+        assert_eq!(kept.bytes(), 19);
+        for requests in [1, 128] {
+            let find = kept.lookup(requests);
+            assert!(Arc::ptr_eq(&find(&a, &fine).unwrap(), &winner));
+            assert!(Arc::ptr_eq(&find(&a, &coarse).unwrap(), &coarse_mesh));
+            assert!(find(&b, &coarse).is_none());
+        }
+        kept.trim(13);
+        assert_eq!(kept.bytes(), 13);
+        assert_eq!(kept.len(), 2);
+        kept.keep(vec![entry(&b, coarse, KEPT_MESH_BYTES - 6)]);
+        assert_eq!(kept.bytes(), KEPT_MESH_BYTES);
+        assert!(Arc::ptr_eq(&kept.kept[0].mesh, &winner));
+        let mut state = ModelState::default();
+        state.bodies.push(a);
+        kept.only_of(&state);
+        assert_eq!((kept.len(), kept.bytes()), (1, 6));
     }
 }

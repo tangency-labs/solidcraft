@@ -24,9 +24,9 @@ use solidcraft_kernel_api::record::brep::history::{Change, EdgeOrigin, FaceOrigi
 use solidcraft_kernel_api::record::brep::{Curve, Surface};
 use solidcraft_kernel_api::record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_api::{
-    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, HeldBody, HeldCurve, HeldCurveKind,
-    HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface,
-    HeldTopology, KernelForm, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
+    BackendError, BackendId, BoolOp, ClassifiedPoint, EdgeExact, Exported, ExtrudeSides, FaceExact, FaceHit, FormMeasures, HeldBody, HeldCurve,
+    HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldPlane, HeldRegion, HeldShell, HeldSplitTool,
+    HeldSurface, HeldTopology, KernelForm, Measured, MeasuredBox, Note, Place, PlaceOn, Primitive, StoredBody, UnitNormal, Validity,
 };
 
 /// The probe kernel's name.
@@ -302,7 +302,14 @@ impl HeldBody for ProbeBox {
 
     fn write_form(&self) -> Option<Result<KernelForm, BackendError>> {
         let text = self.min.iter().chain(&self.max).map(f64::to_string).collect::<Vec<_>>().join(" ");
-        Some(Ok(KernelForm { kernel: NAME.to_owned(), version: VERSION.to_owned(), text }))
+        Some(Ok(KernelForm { kernel: NAME.to_owned(), version: VERSION.to_owned(), text, measured: None }))
+    }
+
+    fn measures(&self) -> Option<Result<FormMeasures, BackendError>> {
+        let mass = self.mass()?;
+        let measured = |value: f64| Some(Measured { value, error: 1e-9 * value.abs() });
+        let bounds = Some(MeasuredBox { min: self.min, max: self.max, error: 0.0 });
+        Some(mass.map(|m| FormMeasures { volume: measured(m.volume), area: measured(m.area), bounds }))
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
