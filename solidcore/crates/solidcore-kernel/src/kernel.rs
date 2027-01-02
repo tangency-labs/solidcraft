@@ -1761,6 +1761,14 @@ pub struct Caches {
     /// asks for; every other removal keeps upstream's, both faces analytic. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_spline_by_analytic: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#42820): whether a global point solve on a small net
+    /// leaves out the search for a nearer minimum by the tree solve
+    /// (`surface::surface_point_solve::p2`). Set only while
+    /// `intersect::surface_drop_lib::p2::DropPt::get_next_point` drops the next point of a curve:
+    /// the pieces a drop is cut into at a corner of the domain depend on the foot found there, and
+    /// a boundary curve lying along the domain's own edge would get a sliver beside the corner. A
+    /// [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
+    pub(crate) net_minima_only: Cell<bool>,
     /// Not upstream (T349): whether the proof of a new UV trim's distance from its edge
     /// (`topology::edgeuse::p3::trim_raise_distance`) closes every bisection piece whose bound
     /// is at most the largest gap it has evaluated, instead of cutting each piece along the
@@ -1848,6 +1856,7 @@ impl Default for Caches {
             sunk_cylinders_apart: Cell::new(false),
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
+            net_minima_only: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
             leaning_walls_apart: Cell::new(false),
@@ -1881,6 +1890,7 @@ impl Caches {
             sunk_cylinders_apart: Cell::new(self.sunk_cylinders_apart.get()),
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
+            net_minima_only: Cell::new(self.net_minima_only.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),

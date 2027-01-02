@@ -9813,6 +9813,93 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     }
 }
 
+/// A saved plane of numbers or parameters lies on no pick, so Edit Feature left Split Body's tool
+/// slot empty and OK stayed waiting for it: no edit of such a split could be saved.
+#[test]
+fn edit_ok_keeps_a_split_bodys_saved_plane() {
+    for (moved, origin) in
+        [(false, json!([100, 100, 5])), (true, json!([100, 100, 5])), (false, json!([100, 100, "h"])), (true, json!([100, 100, "h"]))]
+    {
+        let mut h = Harness::new();
+        if moved {
+            h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        }
+        h.app.run("parameters.add", json!({"name":"h","expression":"5 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let plane = json!({"origin":origin,"normal":[0,0,1]});
+        let id = h.app.run("solid.split_body", json!({"body":"B","plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        if moved {
+            let occurrence = h.app.session.doc.occurrences[0].id;
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,30],"capture":false})).unwrap();
+        }
+        let case = format!("moved {moved}, plane at {origin}");
+        let volumes = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let mut v: Vec<i64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap().round() as i64).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}");
+        h.app.edit_feature(id);
+        h.frames(6);
+        // The saved plane goes to the command as its `plane`, and only as that: strict
+        // validation refuses a parameter the command has no name for.
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(!sent[0].1.to_string().contains(SPLIT_SAVED_PLANE), "{case}: {}", sent[0].1);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}: nothing was changed");
+        // A plane given with a parameter goes on following it.
+        if origin[2] == "h" {
+            h.app.run("parameters.change", json!({"name":"h","expression":"8 mm"})).unwrap();
+            assert_eq!(volumes(&mut h), [3200, 4800], "{case}");
+        }
+    }
+}
+
+/// The same on a body turned inside its component (#46106): the saved plane is in the body's own frame.
+/// The block is 20 x 30 x 20 mm, split 5 mm above its foot and then turned a quarter about X, so that
+/// its height points to -y. A plane taken to the wrong frame would halve it along another side.
+#[test]
+fn edit_ok_keeps_a_split_bodys_saved_plane_on_a_turned_body() {
+    for origin in [json!([100, 100, 5]), json!([100, 100, "h"])] {
+        let case = format!("plane at {origin}");
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        h.app.run("parameters.add", json!({"name":"h","expression":"5 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":30,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let split = json!({"body":"B","plane":{"origin":origin,"normal":[0,0,1]}});
+        let id = h.app.run("solid.split_body", split).unwrap()["feature"].as_u64().unwrap();
+        let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        std::sync::Arc::make_mut(&mut h.app.session.doc).body_offsets.insert("B".into(), turn);
+        h.app.session.refresh();
+        let volumes = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let mut v: Vec<i64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap().round() as i64).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(volumes(&mut h), [3000, 9000], "{case}");
+        h.app.edit_feature(id);
+        h.frames(6);
+        let shown = h.app.dialog.as_ref().unwrap().extra.get(SPLIT_SAVED_PLANE).cloned().unwrap_or_default();
+        if origin[2] != "h" {
+            assert!(same_saved(&shown["origin"], &json!([100.0, -5.0, 100.0])), "{case}: shown at {shown}");
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        assert_eq!(volumes(&mut h), [3000, 9000], "{case}: nothing was changed");
+        if origin[2] == "h" {
+            h.app.run("parameters.change", json!({"name":"h","expression":"8 mm"})).unwrap();
+            assert_eq!(volumes(&mut h), [4800, 7200], "{case}: shown at {shown}");
+        }
+    }
+}
+
 /// A plane given with a parameter lies on no pick, so Edit Feature left the plane's slot empty
 /// and OK stayed waiting for it: no edit of such a feature could be saved.
 #[test]

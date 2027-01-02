@@ -219,6 +219,58 @@ pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
     doc.occurrences.iter().map(|o| worlds.world(o.id)).collect()
 }
 
+/// What may stand elsewhere in the world in one design than in another ([`worlds_apart`]).
+#[derive(Default)]
+pub struct WorldsApart {
+    /// Occurrences, in their order: the position in the designs' lists, and the world transform in
+    /// the one design and in the other.
+    pub occurrences: Vec<(usize, Mat, Mat)>,
+    /// Copies that flexible occurrences have ([`Document::posed_worlds`]), in the one design and in
+    /// the other.
+    pub copies: Vec<(PlacedCopy, PlacedCopy)>,
+}
+
+/// The occurrences and copies that may stand elsewhere in the world in `after` than in `before`:
+/// each one placed otherwise in its parent, and everything inside it. All others stand where they
+/// stood, and no world transform is worked out for them. `None` where the two designs do not have
+/// the same occurrences, names and copies.
+pub fn worlds_apart(before: &Document, after: &Document) -> Option<WorldsApart> {
+    let pairs = || before.occurrences.iter().zip(&after.occurrences);
+    let poses = || before.assembly.poses.iter().zip(&after.assembly.poses);
+    let same = before.occurrences.len() == after.occurrences.len()
+        && before.assembly.poses.len() == after.assembly.poses.len()
+        && pairs().all(|(a, b)| (a.id, a.component, a.parent) == (b.id, b.component, b.parent) && a.name == b.name)
+        && poses().all(|(a, b)| copy_of(a) == copy_of(b));
+    if !same {
+        return None;
+    }
+    // By id, and the components they place: what has one of those above it goes with it, whichever
+    // occurrence of the component a walk up from it takes.
+    let mut ids: BTreeSet<u64> = poses().filter(|(a, b)| a.transform != b.transform).map(|(a, _)| a.inner).collect();
+    let mut components = BTreeSet::new();
+    loop {
+        let found = (ids.len(), components.len());
+        for (a, b) in pairs() {
+            if a.transform != b.transform || (a.parent != 0 && components.contains(&a.parent)) || ids.contains(&a.id) {
+                ids.insert(a.id);
+                components.insert(a.component);
+            }
+        }
+        if found == (ids.len(), components.len()) {
+            break;
+        }
+    }
+    if ids.is_empty() {
+        return Some(WorldsApart::default());
+    }
+    let (was, now) = (Worlds::of(before), Worlds::of(after));
+    let occurrences = before.occurrences.iter().enumerate().filter(|(_, o)| ids.contains(&o.id));
+    Some(WorldsApart {
+        occurrences: occurrences.map(|(at, o)| (at, was.world(o.id), now.world(o.id))).collect(),
+        copies: before.posed_worlds_of(|inner| ids.contains(&inner)).into_iter().zip(after.posed_worlds_of(|inner| ids.contains(&inner))).collect(),
+    })
+}
+
 /// [`occurrence_world`](super::occurrence_world) of any occurrence of one design, with the lookups
 /// made once, for a step that asks it of many occurrences.
 pub(crate) struct Worlds<'a> {
@@ -528,10 +580,15 @@ impl Document {
     /// occurrence of each component above the pose's occurrence, as `occurrence_world` places
     /// an occurrence.
     pub fn posed_worlds(&self) -> Vec<PlacedCopy> {
+        self.posed_worlds_of(|_| true)
+    }
+
+    /// [`Self::posed_worlds`] of the inner occurrences `of` names.
+    fn posed_worlds_of(&self, of: impl Fn(u64) -> bool) -> Vec<PlacedCopy> {
         let Some(poses) = Poses::of(self) else { return Vec::new() };
         let index = Index::of(self);
-        let mut out = Vec::with_capacity(self.assembly.poses.len());
-        for pose in &self.assembly.poses {
+        let mut out = Vec::new();
+        for pose in self.assembly.poses.iter().filter(|pose| of(pose.inner)) {
             let Some(top) = index.at(pose.occurrence) else { continue };
             let Some(chain) = index.shown_chain(top, &pose.through, pose.inner) else { continue };
             out.push(PlacedCopy { occurrence: pose.occurrence, through: pose.through.clone(), inner: pose.inner, world: poses.along(&chain) });

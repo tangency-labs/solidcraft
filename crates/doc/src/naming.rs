@@ -1258,15 +1258,25 @@ pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
 /// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
 /// without meshing and no downstream compatibility path needs its live `origin`.
 pub(crate) fn try_detach_for_cache(b: &mut ModelBody) -> Option<()> {
+    resolve_for_cache(b).then(|| detach_resolved(b))
+}
+
+/// Decide once, in body order. Resolving a later copy can fill a shared cell, so
+/// retrying this decision while copying could change which ancestors stay pinned.
+pub(crate) fn resolve_for_cache(b: &ModelBody) -> bool {
     if !b.names.retains_ancestors() || b.frame_member_line.is_some() {
-        return None;
+        return false;
     }
     if let Some(o) = b.names.origin.as_ref()
         && matches!(o.feature.kind, FeatureKind::FrameMember { .. } | FeatureKind::Align { .. } | FeatureKind::Move { copy: false, .. })
     {
-        return None;
+        return false;
     }
-    resolve_names_no_mesh(b, 16)?;
+    resolve_names_no_mesh(b, 16).is_some()
+}
+
+/// Apply a successful [`resolve_for_cache`] to the cache copy of the same body.
+pub(crate) fn detach_resolved(b: &mut ModelBody) {
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;
         (o.feature.id == b.feature && makes_body_alone(&o.feature.kind) && o.before.body(&b.name).is_none()).then_some(o.feature.id)
@@ -1282,7 +1292,6 @@ pub(crate) fn try_detach_for_cache(b: &mut ModelBody) -> Option<()> {
     cell.lineage = None;
     cell.copy_moved = None;
     cell.saved = true;
-    Some(())
 }
 
 /// A body's names, with what finding them again needs: from the history of the feature that

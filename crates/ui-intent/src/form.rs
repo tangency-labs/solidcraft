@@ -868,6 +868,28 @@ pub struct ResultRow {
     /// What a click on the row picks ([`Control::Results`]); `None`: the row can't be picked.
     pub pick: Option<usize>,
 }
+/// The list of a [`Control::Results`].
+pub struct ResultList<'a> {
+    pub id: &'a str,
+    /// Which answer this is, for a list that is filled again: another one starts at its top, with its
+    /// groups as they come.
+    pub answer: u64,
+    pub columns: [&'a str; 2],
+    /// The columns' shares of the width.
+    pub widths: [f32; 2],
+    pub groups: Vec<ResultGroup>,
+    /// The row picked, by its [`ResultRow::pick`]; `None`: a list to read only.
+    pub picked: Option<&'a mut Option<usize>>,
+    /// Set when a row is clicked, also the one picked already.
+    pub clicked: Option<&'a mut bool>,
+    /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
+    pub reveal: Option<&'a mut bool>,
+}
+impl Default for ResultList<'_> {
+    fn default() -> Self {
+        ResultList { id: "", answer: 0, columns: [""; 2], widths: [1.5, 1.0], groups: Vec::new(), picked: None, clicked: None, reveal: None }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResultSeverity {
     #[default]
@@ -932,25 +954,7 @@ pub enum Control<'a> {
         choices: Vec<SymbolOption>,
         selected: &'a mut usize,
     },
-    Results {
-        id: &'a str,
-        columns: [&'a str; 2],
-        groups: Vec<ResultGroup>,
-        /// The row picked, by its [`ResultRow::pick`]; `None`: a list to read only.
-        picked: Option<&'a mut Option<usize>>,
-        /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
-        reveal: Option<&'a mut bool>,
-    },
-    /// [`Control::Results`] whose rows are clicked: each row is named by its group and its place in
-    /// it, both from 0. A list with another `answer` starts at its top.
-    PickedResults {
-        id: &'a str,
-        answer: u64,
-        columns: [&'a str; 2],
-        groups: Vec<ResultGroup>,
-        selected: Option<(usize, usize)>,
-        clicked: &'a mut Option<(usize, usize)>,
-    },
+    Results(ResultList<'a>),
     FocusedExpression {
         id: &'a str,
         label: &'a str,

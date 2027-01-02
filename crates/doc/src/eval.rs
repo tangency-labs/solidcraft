@@ -5222,36 +5222,55 @@ impl CacheCopies {
     }
 }
 
-/// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
-/// whenever exact face names can be materialized without meshing. What the bodies that could not
-/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`]. A body copied
-/// for the state cached before this one keeps that copy (`copies`), unless its names could not be
-/// detached then: they may have been worked out since.
-fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> Arc<ModelState> {
+/// A decision for each visible body, made once in body order. Keep a strong reference
+/// to any reusable copy until the budget check and the copy agree on its names.
+#[derive(Default)]
+struct CacheDetachments {
+    detach: Vec<bool>,
+    reuse: Vec<Option<Arc<ModelBody>>>,
+}
+
+fn cache_detachments(state: &ModelState, copies: &CacheCopies) -> CacheDetachments {
     let held = |b: &ModelBody| b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty());
     if !state.bodies.iter().any(|b| b.names.retains_ancestors() || held(b)) {
+        return CacheDetachments::default();
+    }
+    let choice = |(i, b): (usize, &ModelBody)| {
+        let known = copies.of(&state.bodies, i);
+        if known.as_ref().is_some_and(|copy| !copy.names.retains_ancestors()) {
+            (true, known)
+        } else if crate::naming::resolve_for_cache(b) {
+            // A copy that kept its ancestors may have learnt its exact names since.
+            (true, None)
+        } else {
+            (false, known)
+        }
+    };
+    let (detach, reuse) = state.bodies.iter().enumerate().map(choice).unzip();
+    CacheDetachments { detach, reuse }
+}
+
+/// Apply the same decisions used for the byte charge, only once the state fits.
+fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies, plan: CacheDetachments) -> Arc<ModelState> {
+    if plan.detach.is_empty() {
         return state.clone();
     }
-    let copy_of = |(i, b): (usize, &ModelBody)| {
-        let known = copies.of(&state.bodies, i);
-        if let Some(copy) = known.as_ref().filter(|copy| !copy.names.retains_ancestors()) {
-            return copy.clone();
+    let copy_of = |((b, known), release): ((&ModelBody, Option<Arc<ModelBody>>), bool)| {
+        if let Some(copy) = known {
+            return copy;
         }
         let mut copy = b.clone();
         copy.cuts = Arc::default();
         copy.sections = Arc::default();
-        let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
-        match (crate::naming::try_detach_for_cache(&mut copy), known) {
-            (None, Some(known)) => known,
-            (detached, _) => {
-                if detached.is_some() && !keep_made {
-                    copy.made = crate::lineage::Made::Before;
-                }
-                Arc::new(copy)
+        if release {
+            crate::naming::detach_resolved(&mut copy);
+            if !b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order) {
+                copy.made = crate::lineage::Made::Before;
             }
         }
+        Arc::new(copy)
     };
-    let bodies: BodyList = state.bodies.iter().enumerate().map(copy_of).collect();
+    let bodies: BodyList = state.bodies.iter().zip(plan.reuse).zip(plan.detach).map(copy_of).collect();
     copies.0 = state.bodies.as_slice().iter().zip(bodies.as_slice()).map(|(live, copy)| (Arc::downgrade(live), Arc::downgrade(copy))).collect();
     let mut detached = (**state).clone();
     detached.bodies = bodies;
@@ -5259,7 +5278,7 @@ fn detach_state_for_cache(state: &Arc<ModelState>, copies: &mut CacheCopies) -> 
 }
 
 /// Retained body bytes of earlier `ModelState`s still reachable through un-detached `NameCell`
-/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned`]
+/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned_after`]
 /// gives without walking them again for every state (the tests check they agree).
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
@@ -5350,12 +5369,25 @@ impl CacheEntry {
         // that restores an earlier model takes it back instead of building the feature again.
         // The whole result holds every body of its state, those earlier features made too: it
         // pays for one's display once no other kept result that holds it does.
-        let whole = self.cache_whole.then(|| {
+        let whole = if self.cache_whole {
             let mut copies = cache.lock().map(|mut m| std::mem::take(&mut m.copies)).unwrap_or_default();
-            let whole = self.whole.with(detach_state_for_cache(&self.whole.state, &mut copies));
-            let display = whole.state.display_units();
-            (whole, display, copies)
-        });
+            let plan = cache_detachments(&self.whole.state, &copies);
+            let (pinned, fits) = {
+                let Ok(mut m) = cache.lock() else { return };
+                let pinned = m.ancestry.pinned_after(&self.whole.state, &plan.detach);
+                // Only look up the debt. Take it when committing the result under the lock.
+                let owed = m.owed.iter().find(|(w, _)| w.ptr_eq(&self.charged_from) && w.strong_count() > 0).map_or(0, |(_, bytes)| *bytes);
+                (pinned, whole_charge(self.bytes, owed, pinned, m.states.budget).0.is_some())
+            };
+            let prepared = fits.then(|| {
+                let whole = self.whole.with(detach_state_for_cache(&self.whole.state, &mut copies, plan));
+                let display = whole.state.display_units();
+                (whole, display)
+            });
+            Some((copies, pinned, prepared))
+        } else {
+            None
+        };
         if let Ok(mut m) = cache.lock() {
             let ms = self.whole.ms;
             if let Some((k, change)) = self.change {
@@ -5367,19 +5399,17 @@ impl CacheEntry {
                     m.changes.put_with_display(k, change, bytes, ms, &display);
                 }
             }
-            let Some((whole, display, copies)) = whole else {
-                return;
-            };
+            let Some((copies, pinned, prepared)) = whole else { return };
             m.copies = copies;
-            let pinned_bytes = m.ancestry.pinned(&whole.state);
+            // Another user of the cache can change the budget or pay the debt while
+            // the copy is prepared. A skipped state still owes its own bytes.
             let owed = take_owed(&mut m.owed, &self.charged_from);
             let charge = self.bytes.saturating_add(owed);
-            let (stored, owed) = whole_charge(self.bytes, owed, pinned_bytes, m.states.budget);
-            if owed > 0 {
-                m.owed.push((Arc::downgrade(&self.whole.state), owed));
-            }
-            if let Some(total_bytes) = stored {
-                m.store_whole(self.key, (whole, &display), total_bytes, charge, &self.whole.state, ms);
+            let (stored, _) = whole_charge(self.bytes, owed, pinned, m.states.budget);
+            if let (Some((whole, display)), Some(total)) = (prepared, stored) {
+                m.store_whole(self.key, (whole, &display), total, charge, &self.whole.state, ms);
+            } else if charge > 0 {
+                m.owed.push((Arc::downgrade(&self.whole.state), charge));
             }
         }
     }
@@ -6920,6 +6950,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+        // Saved embosses predating the warning that a profile runs past the picked side (#34357)
+        // rebuild once, so that a design that holds one says so.
+        "emboss-past-picked-side-34357".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved flanges on an edge that ends at a rounded inside corner ran on under the panel
@@ -42919,7 +42952,7 @@ mod more;
 pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
-pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, new_setback_from, refold_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, emboss_past_picked_side, new_setback_from, refold_cut_salt};
 #[path = "eval_along.rs"]
 mod along;
 #[path = "eval_ancestry.rs"]

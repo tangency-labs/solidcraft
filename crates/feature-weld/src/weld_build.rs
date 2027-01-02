@@ -2384,6 +2384,7 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     {
         // (or by any of its edges, by one pick, several corners at once, or with the walls' ends, W112)
         let mut built = built?;
+        corner_fill::no_ends_told(s, parts, &mut built.notices);
         // (it runs along no path a length could be laid on, but for one with the seam over it, which tells its own)
         if !built.notices.iter().any(|n| matches!(n, WeldNotice::PathCourse { .. })) {
             built.notices.push(WeldNotice::NoPath);
@@ -13657,15 +13658,61 @@ fn bar_beside(p: &Picked, at: [f64; 3], parts: &[(&str, &Body)]) -> Option<[[f64
     None
 }
 
+/// Where to read the joint of a straight edge of `p`'s part (its ends `points`) picked at `q` over an
+/// opening in the part it stands on (a hole on the joint line): the middle of the nearest stretch of
+/// the edge that part lies against. `None` where a part lies against the edge at `q`, or where `q` is
+/// not between two stretches on one part.
+fn beside_opening(p: &Picked, q: [f64; 3], points: &[Vec3], parts: &[(&str, &Body)]) -> Option<[f64; 3]> {
+    let &[a, b] = points else { return None };
+    let (a, way) = (arr(a), vsub(arr(b), arr(a)));
+    let length = dot(way, way).sqrt();
+    let along = vunit(way)?;
+    let on = |t: f64| {
+        let at = vadd(a, vscale(along, t));
+        parts
+            .iter()
+            .enumerate()
+            .position(|(i, (_, body))| i != p.part && !box_beyond(body, at, TOUCH) && body.face_within(at.into(), TOUCH).ok().flatten().is_some())
+    };
+    let picked = dot(vsub(q, a), along).clamp(0.0, length);
+    if on(picked).is_some() {
+        return None;
+    }
+    // shortcut: asked every half millimetre (at most a thousand places), a stretch shorter than that
+    // can be passed over; upgrade to reading where the part's faces cross the edge if one is missed
+    let step = (length / 1000.0).max(0.5);
+    let places = |way: f64| (1..).map(move |k| picked + way * step * f64::from(k)).take_while(move |t| (0.0..=length).contains(t));
+    // each way from the pick: the part the first stretch lies on, how near it starts and its middle
+    let stretch = |way: f64| {
+        let mut ahead = places(way).peekable();
+        loop {
+            let first = ahead.find(|&t| on(t).is_some())?;
+            let part = on(first)?;
+            let mut last = None;
+            while let Some(t) = ahead.next_if(|&t| on(t) == Some(part)) {
+                last = Some(t);
+            }
+            // a touch at one place (an edge's end against a wall) is no support under it
+            if let Some(last) = last {
+                return Some((part, (first - picked).abs(), (first + last) / 2.0));
+            }
+        }
+    };
+    let (one, other) = (stretch(-1.0)?, stretch(1.0)?);
+    let (_, _, middle) = if one.1 <= other.1 { one } else { other };
+    (one.0 == other.0).then(|| vadd(a, vscale(along, middle)))
+}
+
 /// An edge picked where two separate parts meet (a tube's foot on a plate): the pair of points
 /// naming the joint, on the face of the edge's part that stands off the other part and on the
 /// other part's face under it.
 fn edge_as_faces(p: &Picked, parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
     let _span = solidcraft_profile::span("weld", "edge_as_faces");
-    let q = p.at?;
     let body = parts[p.part].1;
     let adjacency = body.edge_faces_and_points();
-    let (faces, _) = adjacency.get(p.index)?;
+    let (faces, points) = adjacency.get(p.index)?;
+    // over an opening in the part under it, read beside the opening (#44344)
+    let q = beside_opening(p, p.at?, points, parts).unwrap_or(p.at?);
     // (both faces asked at the same point: what is read of the other parts there is read once)
     let mut read = NearRead::default();
     let (_, wall, other, m) = faces
