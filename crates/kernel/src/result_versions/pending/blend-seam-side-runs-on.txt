@@ -1,0 +1,1 @@
+blend: a round set to reduce its radius to fit, along the seam of two sewn surfaces where a side runs on almost in line past the seam's end, gets the radius asked for; it was reduced (#44488)

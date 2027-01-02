@@ -25,13 +25,17 @@ fn area(b: &Body) -> f64 {
 }
 
 /// The seam of `sewn` (along y = 0, through x = 10) rounded with radius 2 by setting its ends
-/// apart: the rejoined body, which SMLib refuses to round as it is.
+/// apart: the rejoined body, the same as the one the round of `sewn` as it is makes.
 fn rounded(sewn: &Body) -> Body {
     let picks = [Vec3::new(10.0, 0.0, 0.0)];
-    assert!(fillet_removing(sewn, &picks, 2.0, FilletTurn::Mitre).is_err(), "the seam rounds as it is");
+    let (whole, _) = fillet_removing(sewn, &picks, 2.0, FilletTurn::Mitre).unwrap();
     let apart = seam_ends_set_apart(sewn).unwrap().expect("a face runs on past the seam's end");
     let (blended, _) = fillet_removing(&apart.kept, &picks, 2.0, FilletTurn::Mitre).unwrap();
-    seam_ends_rejoined(&apart, &blended).unwrap()
+    let rejoined = seam_ends_rejoined(&apart, &blended).unwrap();
+    assert_eq!(whole.face_count(), rejoined.face_count());
+    assert_eq!(whole.vertex_count(), rejoined.vertex_count());
+    assert!((area(&whole) - area(&rejoined)).abs() < 1e-6 * area(&rejoined), "{} vs {}", area(&whole), area(&rejoined));
+    rejoined
 }
 
 /// One surface body of three faces (the wall, the round and the floor), `want` in area, which
