@@ -1206,7 +1206,11 @@ impl Sketch {
                     .iter()
                     .filter(|(_, k)| k.is_finite())
                     .filter_map(|(id, k)| curves.get(id.as_str()).map(|i| (*i, *k)))
-                    .filter(|(i, _)| self.curves.get(*i).is_some_and(|c| matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. })))
+                    .filter(|(i, _)| {
+                        self.curves
+                            .get(*i)
+                            .is_some_and(|c| matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }))
+                    })
                     .collect(),
             });
         }
@@ -1676,7 +1680,9 @@ impl Sketch {
             .filter_map(|c| {
                 let curve = self.curves.get(*c)?;
                 match curve.kind {
-                    CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some((curve.id.clone(), r / l)),
+                    CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => {
+                        Some((curve.id.clone(), r / l))
+                    }
                     _ => None,
                 }
             })
@@ -2682,7 +2688,7 @@ impl Sketch {
                         let mut kind = sc.kind.clone();
                         kind.map_points(&|p| seed_to_copy_pi.get(&p).copied().unwrap_or(p));
                         match &mut kind {
-                            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => {
+                            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => {
                                 *r = (*r * radius_scale).abs().max(1e-9);
                             }
                             _ => {}
@@ -2714,7 +2720,7 @@ impl Sketch {
                                 "h"
                             } else {
                                 match &kind {
-                                    CurveKind::Ellipse { .. } => "e",
+                                    CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "e",
                                     CurveKind::Spline { .. } => "s",
                                     CurveKind::Conic { .. } => "n",
                                     CurveKind::Line { .. } => "l",
@@ -3355,7 +3361,7 @@ impl Sketch {
             }
             match c.kind {
                 CurveKind::Circle { c, r } => grow(self.point(c)?, r.abs()),
-                CurveKind::Ellipse { c, m, r } => {
+                CurveKind::Ellipse { c, m, r } | CurveKind::EllipticalArc { c, m, r, .. } => {
                     let (c, m) = (self.point(c)?, self.point(m)?);
                     grow(c, c.dist(m).max(r.abs()));
                 }

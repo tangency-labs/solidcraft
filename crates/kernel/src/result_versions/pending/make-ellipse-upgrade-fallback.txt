@@ -1,0 +1,1 @@
+make: retain the original rational profile conic when analytic ellipse construction fails

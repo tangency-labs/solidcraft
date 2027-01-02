@@ -282,7 +282,7 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         .iter()
         .enumerate()
         .map(|(i, c)| match c.kind {
-            CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
+            CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }
                 if !c.fixed
                     && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
@@ -503,7 +503,9 @@ impl State<'_> {
     /// An ellipse's major and minor half-axes with trial values (#24228).
     fn ellipse_axes(&self, c: usize) -> Option<(f64, f64)> {
         match self.sk.curves.get(c).map(|x| &x.kind) {
-            Some(CurveKind::Ellipse { c: ci, m, .. }) => Some((self.p(*ci).dist(self.p(*m)), self.radius_of(c))),
+            Some(CurveKind::Ellipse { c: ci, m, .. } | CurveKind::EllipticalArc { c: ci, m, .. }) => {
+                Some((self.p(*ci).dist(self.p(*m)), self.radius_of(c)))
+            }
             _ => None,
         }
     }
@@ -544,6 +546,7 @@ impl State<'_> {
     }
     fn built_poly(&self, c: usize) -> Vec<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind) {
+            Some(CurveKind::EllipticalArc { .. }) => self.built_segs(c).iter().flat_map(|s| s.polyline(1e-3)).collect(),
             Some(CurveKind::Ellipse { c: ci, m, r }) => {
                 let r = match self.lay.rvar.get(c).copied().flatten() {
                     Some(v) => self.x.get(v).copied().unwrap_or(*r),
@@ -580,7 +583,7 @@ impl State<'_> {
     }
     fn freeform_dist(&self, c: usize, q: Vec2) -> f64 {
         let segs: Vec<Seg2> = match self.sk.curves.get(c).map(|c| &c.kind) {
-            Some(CurveKind::Ellipse { c: ci, m, .. }) => {
+            Some(CurveKind::Ellipse { c: ci, m, .. } | CurveKind::EllipticalArc { c: ci, m, .. }) => {
                 let center = self.p(*ci);
                 let u = self.p(*m) - center;
                 let a = u.len();
@@ -669,6 +672,12 @@ impl State<'_> {
     }
     fn built_segs(&self, c: usize) -> Vec<Seg2> {
         match self.sk.curves.get(c).map(|c| &c.kind) {
+            Some(CurveKind::EllipticalArc { c: ci, m, a, b, .. }) => {
+                let (center, major, r) = (self.p(*ci), self.p(*m), self.radius_of(c));
+                cad_geom::sketch::ellipse_interval(center, major, r, self.p(*a), self.p(*b))
+                    .map(|t| cad_geom::sketch::ellipse_spans(center, major, r, t))
+                    .unwrap_or_default()
+            }
             Some(CurveKind::Line { a, b }) => vec![Seg2::Line { a: self.p(*a), b: self.p(*b) }],
             Some(CurveKind::Circle { .. }) => {
                 let (center, radius) = self.round(c);
@@ -684,17 +693,7 @@ impl State<'_> {
                 vec![Seg2::Arc { center, radius, start, sweep }]
             }
             Some(CurveKind::Ellipse { c: ci, m, .. }) => {
-                let center = self.p(*ci);
-                let u = self.p(*m) - center;
-                let v = u.perp().normalized().unwrap_or(Vec2::ZERO) * self.radius_of(c);
-                let corner = [u, v, -u, -v, u];
-                corner
-                    .windows(2)
-                    .filter_map(|w| match w {
-                        [x, y] => Some(Seg2::Conic { a: center + *x, apex: center + *x + *y, b: center + *y, w: std::f64::consts::FRAC_1_SQRT_2 }),
-                        _ => None,
-                    })
-                    .collect()
+                cad_geom::sketch::ellipse_spans(self.p(*ci), self.p(*m), self.radius_of(c), [0.0, std::f64::consts::TAU])
             }
             Some(CurveKind::Spline { pts, control, degree, periodic, handles, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
@@ -778,7 +777,7 @@ impl State<'_> {
     /// Radius of a circle or arc; an ellipse's minor radius.
     fn radius_of(&self, c: usize) -> f64 {
         match self.sk.curves.get(c).map(|x| &x.kind) {
-            Some(CurveKind::Ellipse { r, .. }) => match self.lay.rvar.get(c).copied().flatten() {
+            Some(CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }) => match self.lay.rvar.get(c).copied().flatten() {
                 Some(v) => self.x.get(v).copied().unwrap_or(*r),
                 None => *r,
             },
@@ -850,7 +849,11 @@ impl State<'_> {
     fn curvature_at(&self, c: usize, p: usize) -> Vec2 {
         let Some(kind) = self.sk.curves.get(c).map(|c| &c.kind) else { return Vec2::ZERO };
         match kind {
-            CurveKind::Line { .. } | CurveKind::Ellipse { .. } => Vec2::ZERO,
+            CurveKind::Line { .. } => Vec2::ZERO,
+            CurveKind::Ellipse { c: center, m, .. } | CurveKind::EllipticalArc { c: center, m, .. } => {
+                cad_geom::sketch::ellipse_directions(self.p(*center), self.p(*m), self.radius_of(c), self.p(p))
+                    .map_or(Vec2::ZERO, |(_, curvature)| curvature)
+            }
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)
@@ -912,7 +915,7 @@ impl State<'_> {
             kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
                 self.direction_nearest(c, self.p(p))?.normalized()
             }
-            CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
+            CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
             CurveKind::Spline { pts, control, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() {
@@ -1372,6 +1375,11 @@ enum Block<'a> {
         a: usize,
         b: usize,
     },
+    EllipticalArc {
+        curve: usize,
+        a: usize,
+        b: usize,
+    },
     Arc {
         c: usize,
         a: usize,
@@ -1421,6 +1429,7 @@ enum Block<'a> {
 fn copy_block<'a>(b: &Block<'a>) -> Block<'a> {
     match b {
         Block::Closure { a, b } => Block::Closure { a: *a, b: *b },
+        Block::EllipticalArc { curve, a, b } => Block::EllipticalArc { curve: *curve, a: *a, b: *b },
         Block::Arc { c, a, b } => Block::Arc { c: *c, a: *a, b: *b },
         Block::LeadIn(points) => Block::LeadIn(*points),
         Block::Frame { p, o, x, u, v, f } => Block::Frame { p: *p, o: *o, x: *x, u: *u, v: *v, f: *f },
@@ -1441,6 +1450,9 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
         Block::Closure { a, b } => {
             let d = s.p(*a) - s.p(*b);
             out.extend([d.x, d.y]);
+        }
+        Block::EllipticalArc { curve, a, b } => {
+            out.extend([s.freeform_dist(*curve, s.p(*a)), s.freeform_dist(*curve, s.p(*b))]);
         }
         Block::Arc { c, a, b } => {
             let cc = s.p(*c);
@@ -1750,7 +1762,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
     let is = |c: usize, f: fn(&CurveKind) -> bool| sk.curves.get(c).is_some_and(|x| f(&x.kind));
     let line = |c: usize| is(c, |k| matches!(k, CurveKind::Line { .. }));
     let arc = |c: usize| is(c, |k| matches!(k, CurveKind::Arc { .. }));
-    let ellipse = |c: usize| is(c, |k| matches!(k, CurveKind::Ellipse { .. }));
+    let ellipse = |c: usize| is(c, |k| matches!(k, CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }));
     let freeform = |c: usize| is(c, CurveKind::is_freeform);
     // A tangency reads a free-form curve as such, else a line and a round, or two rounds.
     let tangent = |a: usize, b: usize| {
@@ -1767,6 +1779,7 @@ fn block_refs(sk: &Sketch, b: &Block) -> Vec<Ref> {
     match b {
         Block::Closure { a, b } => vec![P(*a), P(*b)],
         Block::Arc { c, a, b } => vec![P(*c), P(*a), P(*b)],
+        Block::EllipticalArc { curve, a, b } => vec![C(*curve), P(*a), P(*b)],
         Block::LeadIn(points) => std::iter::once(points.corner).chain(points.sides).map(P).collect(),
         Block::Frame { p, o, x, .. } => vec![P(*p), P(*o), P(*x)],
         Block::FrameLength { o, x, .. } => vec![P(*o), P(*x)],
@@ -3852,7 +3865,11 @@ fn walk_links(
         .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
     let radius = |i: usize, c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }
+            if c.link.is_some() && !sk.is_closed_group_text_curve(i) =>
+        {
+            Some(r)
+        }
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3886,7 +3903,11 @@ fn walk_links(
             p.pos = *s;
         }
         for (c, r) in step.curves.iter_mut().zip(&solved.1) {
-            if let (CurveKind::Circle { r: radius, .. } | CurveKind::Ellipse { r: radius, .. }, Some(r)) = (&mut c.kind, r) {
+            if let (
+                CurveKind::Circle { r: radius, .. } | CurveKind::Ellipse { r: radius, .. } | CurveKind::EllipticalArc { r: radius, .. },
+                Some(r),
+            ) = (&mut c.kind, r)
+            {
                 *radius = *r;
             }
         }
@@ -3896,7 +3917,11 @@ fn walk_links(
             }
         }
         for &(i, a, b) in &radii {
-            if let Some(crate::model::Curve { kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, .. }) = step.curves.get_mut(i) {
+            if let Some(crate::model::Curve {
+                kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. },
+                ..
+            }) = step.curves.get_mut(i)
+            {
                 *r = a + (b - a) * t;
             }
         }
@@ -3978,7 +4003,7 @@ type Walked = (Vec<Vec2>, Vec<Option<f64>>);
 
 fn walked(sk: &Sketch) -> Walked {
     let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r),
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => Some(r),
         _ => None,
     };
     (sk.points.iter().map(|p| p.pos).collect(), sk.curves.iter().map(radius).collect())
@@ -4001,7 +4026,8 @@ fn initial_x(sk: &Sketch, lay: &Layout) -> Vec<f64> {
         }
     }
     for (i, c) in sk.curves.iter().enumerate() {
-        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&c.kind, lay.rvar.get(i).copied().flatten())
+        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, Some(v)) =
+            (&c.kind, lay.rvar.get(i).copied().flatten())
             && let Some(s) = x.get_mut(v)
         {
             *s = *r;
@@ -4016,6 +4042,9 @@ fn initial_x(sk: &Sketch, lay: &Layout) -> Vec<f64> {
 fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -> (Vec<(Block<'a>, Vec<usize>)>, Vec<bool>) {
     let mut raw = Vec::new();
     for (k, c) in sk.curves.iter().enumerate() {
+        if let CurveKind::EllipticalArc { a, b, .. } = c.kind {
+            raw.push(Block::EllipticalArc { curve: k, a, b });
+        }
         if let CurveKind::Spline { pts, periodic: true, control: false, .. } = &c.kind
             && let (Some(a), Some(b)) = (pts.first(), pts.last())
             && a != b
@@ -6424,7 +6453,9 @@ fn solve_inner(
             }
         }
         for (i, c) in sk.curves.iter_mut().enumerate() {
-            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
+            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, Some(v)) =
+                (&mut c.kind, lay.rvar.get(i).copied().flatten())
+            {
                 *r = vals.get(v).copied().unwrap_or(*r).abs().max(1e-9);
             }
         }

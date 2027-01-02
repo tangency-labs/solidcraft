@@ -162,7 +162,11 @@ pub(super) fn keep_corners(
             p.pos = *s;
         }
         for (c, r) in step.curves.iter_mut().zip(&from.1) {
-            if let (CurveKind::Circle { r: radius, .. } | CurveKind::Ellipse { r: radius, .. }, Some(r)) = (&mut c.kind, r) {
+            if let (
+                CurveKind::Circle { r: radius, .. } | CurveKind::Ellipse { r: radius, .. } | CurveKind::EllipticalArc { r: radius, .. },
+                Some(r),
+            ) = (&mut c.kind, r)
+            {
                 *radius = *r;
             }
         }

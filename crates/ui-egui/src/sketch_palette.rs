@@ -590,7 +590,12 @@ fn unconstrained_total(sketch: &solidcraft_engine::sketch::Sketch, left_out: &so
             !c.fixed
                 && c.link.is_none()
                 && !left_out.curve(*i)
-                && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Ellipse { .. })
+                && matches!(
+                    c.kind,
+                    solidcraft_engine::sketch::CurveKind::Circle { .. }
+                        | solidcraft_engine::sketch::CurveKind::Ellipse { .. }
+                        | solidcraft_engine::sketch::CurveKind::EllipticalArc { .. }
+                )
         })
         .count();
     coordinates.saturating_add(radii)

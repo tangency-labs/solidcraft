@@ -14253,6 +14253,20 @@ mod dropped_view_jobs {
     }
 }
 
+#[test]
+fn sheet_sketch_elliptical_arc_keeps_its_actual_span_count() {
+    let (s, owner, id) = stroke_editor();
+    let mut solved = s.doc.solve_sheet_sketch(owner, id).unwrap();
+    let sk = &mut solved.sketch;
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+    sk.add_curve(solidcraft_sketch::CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
+    // One quarter turn is one rational quadratic; the full ellipse is four.
+    assert_eq!(sketch::paper_group(&solved, 0.35).unwrap().items.len(), 1);
+}
+
 /// A view's own kinds and limits pick its automatic marks (#32487): four Ø6 holes on a ring and a
 /// Ø16 hole in its middle draw five crosses and a bolt circle. Bolt circles off leaves the crosses;
 /// a smallest radius of 5 keeps the Ø16 only; a largest of 3 keeps the ring, a limit holding its own

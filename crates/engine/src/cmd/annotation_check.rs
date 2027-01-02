@@ -353,7 +353,7 @@ pub(super) fn from_a_centre(sketch: &Sketch, kind: &ConstraintKind) -> bool {
     use solidcraft_sketch::CurveKind;
     let centre = |p: &usize| {
         sketch.curves.iter().any(
-            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == *p),
+            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } | CurveKind::EllipticalArc { c: at, .. } if at == *p),
         )
     };
     let (points, _) = kind.indices();

@@ -1,0 +1,1 @@
+make: elliptic conic quarters in profiles keep analytic ellipse edges when extruded or revolved

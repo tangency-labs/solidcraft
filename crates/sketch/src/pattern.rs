@@ -594,7 +594,10 @@ impl Sketch {
                     );
                 }
                 for (a, b) in cs.iter().zip(&made) {
-                    if matches!(self.curves.get(*a).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
+                    if matches!(
+                        self.curves.get(*a).map(|c| &c.kind),
+                        Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. })
+                    ) {
                         cons.push(self.add_constraint(ConstraintKind::PatternRadius { a: *a, b: *b }, None)?);
                     }
                 }
@@ -725,7 +728,7 @@ impl Sketch {
                     "h"
                 } else {
                     match &kind {
-                        CurveKind::Ellipse { .. } => "e",
+                        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "e",
                         CurveKind::Spline { .. } => "s",
                         CurveKind::Conic { .. } => "n",
                         CurveKind::Line { .. } => "l",
@@ -757,7 +760,7 @@ impl Sketch {
                 for parent in [&mut copy.spline_handle_of, &mut copy.spline_control_polygon_of].into_iter().flatten() {
                     *parent = curve_id_map.get(parent).cloned().ok_or_else(|| SketchError::Invalid("missing spline handle parent".into()))?;
                 }
-                let is_round = matches!(copy.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. });
+                let is_round = matches!(copy.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. });
                 self.curves.push(copy);
                 let copy_ci = self.curves.len() - 1;
                 seed_curve_to_copy.insert(seed_ci, copy_ci);
@@ -857,7 +860,7 @@ impl Sketch {
                     "h"
                 } else {
                     match &kind {
-                        CurveKind::Ellipse { .. } => "e",
+                        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "e",
                         CurveKind::Spline { .. } => "s",
                         CurveKind::Conic { .. } => "n",
                         CurveKind::Line { .. } => "l",
@@ -889,7 +892,7 @@ impl Sketch {
                 for parent in [&mut copy.spline_handle_of, &mut copy.spline_control_polygon_of].into_iter().flatten() {
                     *parent = curve_id_map.get(parent).cloned().ok_or_else(|| SketchError::Invalid("missing spline handle parent".into()))?;
                 }
-                let is_round = matches!(copy.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. });
+                let is_round = matches!(copy.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. });
                 self.curves.push(copy);
                 let copy_ci = self.curves.len() - 1;
                 seed_curve_to_copy.insert(seed_ci, copy_ci);
@@ -947,7 +950,8 @@ impl Sketch {
         let curve_map: std::collections::HashMap<String, usize> = self.curves.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
         for (cid, k) in &group.radii {
             if let Some(&ci) = curve_map.get(cid)
-                && let Some(Curve { kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, .. }) = self.curves.get_mut(ci)
+                && let Some(Curve { kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, .. }) =
+                    self.curves.get_mut(ci)
             {
                 let nr = (*k * len).abs().max(1e-9);
                 if nr.is_finite() {
@@ -1101,11 +1105,15 @@ impl Sketch {
                         }
                         crate::ConstraintKind::PatternRadius { a, b } => {
                             let r = match self.curves.get(a).map(|c| &c.kind) {
-                                Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }) => Some(*r),
+                                Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }) => Some(*r),
                                 _ => None,
                             };
-                            if let (Some(r), Some(CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. })) =
-                                (r, self.curves.get_mut(b).map(|c| &mut c.kind))
+                            if let (
+                                Some(r),
+                                Some(
+                                    CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. } | CurveKind::EllipticalArc { r: copy, .. },
+                                ),
+                            ) = (r, self.curves.get_mut(b).map(|c| &mut c.kind))
                             {
                                 *copy = r;
                             }
@@ -2105,7 +2113,7 @@ fn copy_through(
             "h"
         } else {
             match &kind {
-                CurveKind::Ellipse { .. } => "e",
+                CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "e",
                 CurveKind::Spline { .. } => "s",
                 CurveKind::Conic { .. } => "n",
                 CurveKind::Line { .. } => "l",

@@ -1715,7 +1715,9 @@ fn sketch_moved(saved: &solidcraft_sketch::Sketch, now: &solidcraft_sketch::Sket
 /// The radius a sketch curve keeps itself, not in its points: a circle's, or an ellipse's minor one.
 fn own_radius(curve: &solidcraft_sketch::Curve) -> Option<f64> {
     match curve.kind {
-        solidcraft_sketch::CurveKind::Circle { r, .. } | solidcraft_sketch::CurveKind::Ellipse { r, .. } => Some(r),
+        solidcraft_sketch::CurveKind::Circle { r, .. }
+        | solidcraft_sketch::CurveKind::Ellipse { r, .. }
+        | solidcraft_sketch::CurveKind::EllipticalArc { r, .. } => Some(r),
         _ => None,
     }
 }
