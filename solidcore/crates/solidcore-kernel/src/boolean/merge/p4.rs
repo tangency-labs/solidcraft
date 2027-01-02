@@ -1935,16 +1935,39 @@ fn classify_outside_slivers(
     Ok(false)
 }
 
-/// Whether the region on the side the first normal of [`interior_face_sides`] tells of holds the
-/// material, and that normal, for a face with material on one side of it; `None` for another
-/// face, or where a query does not answer.
-fn material_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<(bool, Vec3)>> {
-    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(k, b, f))? else {
+/// Whether the region on the side the normal points to holds the material, and that normal, for a
+/// cylinder wall with material on one side of it; `None` for another face, or where a query does
+/// not answer. The normal is read at a corner: a cylinder has one everywhere, which turns no
+/// further over a narrow face than the face does, and a face under a micrometre wide gives no
+/// point inside it that is provably clear of its edges.
+fn material_side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(bool, Vec3)>> {
+    use crate::nurbs::knots::Side;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let (Some(surface), Some(fu)) = (face::surface(b, f)?, face::upward_faceuse(b, f)?) else {
         return Ok(None);
     };
-    let Some(((first, second), normal)) = ignored(interior_face_sides(k, b, f, point))? else {
+    let Some(&corner) = crate::topology::face::p4::vertices(b, f, None, false, None)?.first()
+    else {
         return Ok(None);
     };
+    let corner = vertex::point(b, corner)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let Some(at) =
+        ignored(surface.drop_point::<NoObject>(k, corner, &domain, &DropPointOptions::default()))?
+    else {
+        return Ok(None);
+    };
+    let Some(normal) = ignored(surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left))?
+    else {
+        return Ok(None);
+    };
+    let normal = if eu::faceuse_orientation(b, fu)? == OrientType::Opposite {
+        -normal
+    } else {
+        normal
+    };
+    let (first, second) = region_pair(b, fu)?;
     let (Some(first), Some(second)) = (decided_void(b, first)?, decided_void(b, second)?) else {
         return Ok(None);
     };

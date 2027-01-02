@@ -192,7 +192,10 @@
 //! there. Each wall then has a sliver between the crossing and that edge, the two within the
 //! tolerance of each other and bounded by the same edges. Read apart, one was kept and the other
 //! deleted, and the result had a face with the same region on both of its sides. They are one
-//! coincident pair, and the merge classifies them together (`classify_outside_slivers`).
+//! coincident pair, and the merge classifies them together (`classify_outside_slivers`). Two walls
+//! whose axes lean apart by a hair leave such slivers beside a seam too, where their crossing runs
+//! from the seam's foot; there the two are proved within the tolerance from the tubes round their
+//! edges (`along_leaning_wall`).
 //!
 //! **Two skew cylinders crossing by a hair** ([`crossed_cylinder_lens_witness`], #34616). Two
 //! cylinders with non-parallel unit axes `A₁`, `A₂` (`|A₁ × A₂| > PARALLEL`), radii `r₁`, `r₂`,
@@ -446,6 +449,9 @@ pub(crate) fn is_cylinder_wall(source: &Brep, f: FaceId) -> Result<bool> {
 /// is read at the point of `f`'s cylinder nearest it, at the same angle). Its arcs' middles
 /// lie outside `g`'s cylinder, as those of the strip inside it ([`strip_witness`]) lie inside.
 ///
+/// Where the two axes lean apart, the face may lie on either side of `g`'s wall, within the
+/// tolerance of it ([`along_leaning_wall`]).
+///
 /// # Errors
 ///
 /// Those of the queries of the faces, edges and curves.
@@ -463,7 +469,10 @@ pub(crate) fn outside_sliver(
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
     let distance = wall.off_axis(own.origin);
     let overlap = own.radius + wall.radius - distance;
-    if own.axis.cross(wall.axis).length() > PARALLEL || !(distance > 0.0 && overlap > 0.0) {
+    if own.axis.cross(wall.axis).length() > PARALLEL {
+        return along_leaning_wall(k, source, f, &own, &wall, reach);
+    }
+    if !(distance > 0.0 && overlap > 0.0) {
         return Ok(false);
     }
     // the window is under a quarter turn, as in `strip_witness`
@@ -499,6 +508,84 @@ pub(crate) fn outside_sliver(
             .arc_middles
             .iter()
             .all(|p| wall.off_axis(*p) > wall.radius))
+}
+
+/// [`outside_sliver`] where the axes lean: whether the narrow face `f` of `source` on the cylinder
+/// `own` lies within `reach` of the cylinder `wall` all over, on either side of it.
+///
+/// Proved from the edges alone, as [`plane_lies_along_wall`] is. Every edge lies in tubes between
+/// two points ([`Curve::piece_tube`]). The distance from `wall`'s axis is convex, so on the hull of
+/// the tubes it is at most the largest at their ends and their radius; and it is at least how far a
+/// point is from the axis along any one direction `n` square to it, which is smallest at an end
+/// too. A point of the face lies on an arc of `own` square to its axis that ends on the boundary, no
+/// longer across than `wide`: it is within the arc's height `wide² / (4 r)` of the chord. The
+/// boundary on `own` is as far from the edges as they stray from it (an edge drawn from the other
+/// operand lies on its wall), and that is added as well.
+///
+/// # Errors
+///
+/// Those of the queries of the face's loops, edges and curves, or cancellation.
+fn along_leaning_wall(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    own: &Cylinder,
+    wall: &Cylinder,
+    reach: f64,
+) -> Result<bool> {
+    if face::loops(source, f, false, None)?.len() != 1 {
+        return Ok(false);
+    }
+    let tubes = core::cell::RefCell::new(Vec::new());
+    let held = edges_within(k, source, f, |[a, b], rho| {
+        tubes.borrow_mut().extend([(a, rho), (b, rho)]);
+        true
+    })?;
+    let tubes = tubes.into_inner();
+    let Some(&(first, _)) = tubes.first().filter(|_| held) else {
+        return Ok(false);
+    };
+    let across = |c: &Cylinder, v: Vec3| v - v.dot(c.axis) * c.axis;
+    let outward = |c: &Cylinder| {
+        let out = across(c, first - c.origin);
+        let length = out.length();
+        (length > 0.0).then(|| out * (1.0 / length))
+    };
+    let (Some(n), Some(own_n)) = (outward(wall), outward(own)) else {
+        return Ok(false);
+    };
+    // how far the edges are from an axis, at the least and at the most
+    let between = |c: &Cylinder, n: Vec3| {
+        tubes
+            .iter()
+            .fold((f64::INFINITY, 0.0_f64), |(low, high), &(p, rho)| {
+                (
+                    low.min((p - c.origin).dot(n) - rho),
+                    high.max(c.off_axis(p) + rho),
+                )
+            })
+    };
+    let (low, high) = between(wall, n);
+    let (own_low, own_high) = between(own, own_n);
+    let stray = (own.radius - own_low).max(own_high - own.radius);
+    let wide = 2.0
+        * tubes.iter().fold(stray, |w, &(p, rho)| {
+            w.max(across(own, p - first).length() + rho + stray)
+        });
+    // (an arc under a third of a turn, so the face is the piece of `own` the edges hold)
+    if wide.is_nan() || wide > own.radius {
+        return Ok(false);
+    }
+    let size = tubes
+        .iter()
+        .fold(own.origin.max_dimension(), |m, (p, _)| {
+            m.max(p.max_dimension())
+        })
+        .max(wall.origin.max_dimension())
+        + own.radius
+        + wall.radius;
+    let off = stray + wide * wide / (4.0 * own.radius) + gamma(64) * size;
+    Ok(high + off <= wall.radius + reach && low - off >= wall.radius - reach)
 }
 
 /// Where face `f` of `source` on cylinder `own` is the shallow lens cut into a skew cylinder

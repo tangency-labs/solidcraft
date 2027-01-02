@@ -1694,6 +1694,10 @@ impl SurfaceIntersector<'_> {
                 (SrfIndex::Second, true) => self.closed_u[1],
                 (SrfIndex::Second, false) => self.closed_v[1],
             };
+            // Not upstream: an end that passes through the other surface ends a curve there
+            if !seam && self.end_passes_through(k, point, s, b.tangent_u())? {
+                return Ok(class(false));
+            }
             let mut stride = self.this_approx_tol_3d / tangent.length() / 2.0;
             stride *= 100.0;
 
@@ -1743,6 +1747,66 @@ impl SurfaceIntersector<'_> {
             degenerate: false,
             beside_seam,
         })
+    }
+
+    /// Not upstream: whether the end of surface `s`'s domain that `point` is on passes through the
+    /// other surface beside the point: from more than the tolerance on one side of it to more
+    /// than the tolerance on the other. The two sides of the surface `s` meet along a curve that
+    /// ends between the two places, so the point is no touch, however flat the surfaces cross
+    /// there. Two round walls whose axes lean apart by 3e-4 cross at that angle; at a rim the
+    /// straight steps of [`SurfaceIntersector::walk_gap_side`] leave their bent crossing, and the
+    /// growing gap was read as a touch: both ends of the crossing were lost, and it with them.
+    ///
+    /// The places are where the end, going on as it does at the point, is four tolerances clear.
+    /// `false` where one of them is off the end or has no nearest point on the other surface, or
+    /// the end bends back before it is clear.
+    fn end_passes_through(
+        &self,
+        k: &Kernel,
+        point: &TsectPnt,
+        s: SrfIndex,
+        u_end: bool,
+    ) -> Result<bool> {
+        let o = other(s);
+        let along = if u_end {
+            point.srf_dv(s)
+        } else {
+            point.srf_du(s)
+        };
+        let normal = point.srf_norm(o);
+        let rise = along.dot(normal).abs() / normal.length();
+        let step = 4.0 * self.this_approx_tol_3d / rise;
+        if !step.is_finite() {
+            return Ok(false);
+        }
+        let mut clear = [0.0; 2];
+        for (height, step) in clear.iter_mut().zip([step, -step]) {
+            let uv = point.uv_pos(s)
+                + if u_end {
+                    Point2::new(0.0, step)
+                } else {
+                    Point2::new(step, 0.0)
+                };
+            if !self.domain(s).contains_point(uv, 0.0) {
+                return Ok(false);
+            }
+            let at = self.surface(s).evaluate_point(k, uv)?;
+            let Some([u, v]) = surface_local_point_solve_normalize(
+                k,
+                self.surface(o),
+                self.domain(o),
+                at,
+                point.uv_pos(o),
+            )?
+            else {
+                return Ok(false);
+            };
+            let foot = self.surface(o).evaluate_point(k, Point2::new(u, v))?;
+            *height = (at - foot).dot(normal) / normal.length();
+        }
+        let [one, two] = clear;
+        let tol = self.this_approx_tol_3d;
+        Ok((one > tol && two < -tol) || (one < -tol && two > tol))
     }
 
     /// The natural boundaries of surface `s` the point is on and whether they are

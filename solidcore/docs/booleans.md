@@ -1562,7 +1562,18 @@ What the port does today:
   crossing line, on the other wall within the tolerance, it is imprinted there and leaves two
   slivers past the crossing, one of each wall, with the same edges. A union or an intersection
   classifies them together, as the coincident pair they are (#37662, `classify_outside_slivers`, `merge/p4.rs`), where each
-  is proved within the tolerance of the other wall by the same window. Open: a cylinder whose seam lies on the
+  is proved within the tolerance of the other wall by the same window. An upright peg in a round
+  pocket of the same radius that leans by a hair leaves such slivers where the pocket leans
+  along its wall at the seams: the walls cross halfway between the two seams, a sliver a few
+  millimetres high and a few thousandths of one wide at most on either side. The walls lean there, so the
+  sliver is proved within the tolerance from its edges instead: each lies in tubes between two points, the
+  distance from an axis is convex, and an arc of the wall across the sliver bulges from its
+  chord by no more than its height (`along_leaning_wall`, `wall_strips.rs`). Which side of a sliver holds the
+  material is read from the wall's normal at a corner, as a face under a micrometre wide has no
+  inner point clear of its edges. Open: such a peg in a pocket that leans by less than about 5e-5,
+  where the walls part by little more than the tolerance over the whole depth, and one of the
+  same radius whose two rims cross within a few ten thousandths of a millimetre of a knot of the peg's
+  rim: the knot is read as a second crossing; a cylinder whose seam lies on the
   line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
