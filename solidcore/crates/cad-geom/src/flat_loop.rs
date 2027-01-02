@@ -66,7 +66,7 @@ impl FlatLoop {
     /// farther past itself than its tolerance or the polygon's own error, is not one that crosses.
     /// Of several places, one is given.
     ///
-    /// A crossing within that distance of a corner of both stretches is not seen: this tells a loop
+    /// A crossing within that distance of a corner of the polygon is not seen: this tells a loop
     /// that crosses itself, and does not prove that one doesn't.
     #[must_use]
     pub fn crossing(&self, drawn: &[Vec3]) -> Option<Vec3> {
@@ -78,18 +78,20 @@ impl FlatLoop {
             * 2.0;
         // Each of two stretches is drawn within 10⁻⁵ of its own size.
         let slack = self.tol.max(size * 2e-5);
-        let corners = straightened(drawn.iter().map(flat).collect(), size * 1e-9);
+        let corners: Vec<[f64; 2]> = drawn.iter().map(flat).collect();
+        let corners = straightened(&corners, size * 1e-9);
         let mut sides: Vec<Side> = Polygon { corners }.sides().collect();
         // Two sides cross only where their spans along u overlap: in order of their lowest u, each
         // against those still open there.
-        let span = |s: &Side, k: usize| (s.0[k].min(s.1[k]), s.0[k].max(s.1[k]));
-        sides.sort_by(|a, b| span(a, 0).0.total_cmp(&span(b, 0).0));
+        let along_u = |([a, _], [z, _]): &Side| (a.min(*z), a.max(*z));
+        let along_v = |([_, a], [_, z]): &Side| (a.min(*z), a.max(*z));
+        sides.sort_by(|a, b| along_u(a).0.total_cmp(&along_u(b).0));
         let mut open: Vec<Side> = Vec::new();
         for side in sides {
-            let (from, (low, high)) = (span(&side, 0).0, span(&side, 1));
-            open.retain(|o| span(o, 0).1 >= from);
+            let (from, (low, high)) = (along_u(&side).0, along_v(&side));
+            open.retain(|o| along_u(o).1 >= from);
             let met = open.iter().find_map(|o| {
-                let (l, h) = span(o, 1);
+                let (l, h) = along_v(o);
                 (l <= high && low <= h).then(|| sides_cross(o, &side, slack))?
             });
             if let Some([x, y]) = met {
@@ -133,10 +135,10 @@ fn sides_cross(s: &Side, t: &Side, slack: f64) -> Option<[f64; 2]> {
 
 /// The closed polygon `corners` without those that lie on the line between the corner kept before
 /// them and the next, within `near`: a line drawn in pieces is one side.
-fn straightened(corners: Vec<[f64; 2]>, near: f64) -> Vec<[f64; 2]> {
+fn straightened(corners: &[[f64; 2]], near: f64) -> Vec<[f64; 2]> {
     let mut kept: Vec<[f64; 2]> = Vec::with_capacity(corners.len());
     for (k, &p) in corners.iter().enumerate() {
-        let next = corners.get(k + 1).or(corners.first());
+        let next = corners.get(k + 1).or_else(|| corners.first());
         if let (Some(a), Some(z)) = (kept.last(), next) {
             let (dx, dy) = (z[0] - a[0], z[1] - a[1]);
             let (x, y) = (p[0] - a[0], p[1] - a[1]);
