@@ -1231,6 +1231,40 @@ fn end_plate_click_on_a_lit_end_of_a_rebuilt_member_picks_it() {
     assert!(crate::dialogs_end_plate::lit_ends(&h.app).is_empty(), "nothing left to light");
 }
 
+/// The preview can give the free end of a member the number the design gives the picked end: this
+/// round bar's top is face 1 of the design, and its foot is face 1 of the bar cut back at the top.
+/// The foot is still free, so it lights and Apply takes it.
+#[test]
+fn end_plate_lights_a_free_end_the_preview_numbers_as_the_picked_one() {
+    let mut h = crate::scenario::Harness::new();
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Post path"})),
+        ("sketch.options", json!({"sketch_3d": true})),
+        ("sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 300]]})),
+        ("sketch.finish", json!({})),
+        ("frame.member", json!({"sketch": "Post path", "body_name": "Post", "profile": {"kind": "round_bar", "diameter": 30}})),
+        ("select.set", json!({"items": [{"type": "face", "body": "Post", "point": [0, 0, 300]}]})),
+    ] {
+        let r = h.call("engine.execute", json!({"command": c, "params": p}));
+        assert_eq!(r["ok"], true, "{c}: {r}");
+    }
+    h.call("ui.start", json!({"command": "frame.end_plate"}));
+    h.frames_after_preview(30);
+    let Some(Kind::EndPlate(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("{:?}", h.app.status) };
+    let foot = k.inspect.as_ref().unwrap()["fitting"][0].clone();
+    let top = ends_and_button(&h, "Apply to 1").0;
+    assert!(matches!(top.as_slice(), [Sel::Face { index, .. }] if json!(index) == foot["index"]), "one number for both ends: {top:?} {foot}");
+    let lit = crate::dialogs_end_plate::lit_ends(&h.app);
+    assert!(matches!(lit.as_slice(), [(body, _, [_, _, z])] if body == "Post" && z.abs() < 1e-6), "the foot lights: {lit:?}");
+    assert_eq!(ends_and_button(&h, "Apply to 1").1, Some(true), "Apply to 1 is offered");
+    let at = h.widget("Apply to 1").unwrap();
+    h.step(&json!({"click": at})).unwrap();
+    h.frames_after_preview(30);
+    let items = ends_and_button(&h, "Apply to 0").0;
+    assert!(matches!(items.as_slice(), [_, Sel::Face { body, point, .. }] if body == "Post" && point.z.abs() < 1e-6), "{items:?}");
+    assert!(crate::dialogs_end_plate::lit_ends(&h.app).is_empty(), "nothing left to light");
+}
+
 /// While the inspect reply is from before a pick (the preview is still computing), an end picked
 /// since still lights there under the preview's number for it: Apply doesn't count it, and a
 /// click on Apply leaves it picked.
