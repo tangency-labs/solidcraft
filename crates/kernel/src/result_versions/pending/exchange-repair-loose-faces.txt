@@ -1,0 +1,1 @@
+exchange: Repair Part with Patch holes leaves loose faces that enclose no volume out of the part instead of doubling or refusing them, and a void inside the part stays a void (#39294)
