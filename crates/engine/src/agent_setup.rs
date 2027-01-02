@@ -538,7 +538,9 @@ fn insert_member(text: &mut String, obj: &Obj, key: &str, value: &Value) {
     match obj.members.last() {
         Some(last) => text.insert_str(last.val.1, &format!(",\n{member_indent}{member}")),
         None => {
-            let inner = format!("\n{member_indent}{member}\n{closing_indent}");
+            // An object with no members can still hold the user's comments.
+            let kept = text.get(obj.open + 1..obj.close).unwrap_or_default().trim_end();
+            let inner = format!("{kept}\n{member_indent}{member}\n{closing_indent}");
             text.replace_range(obj.open + 1..obj.close, &inner);
         }
     }
@@ -554,7 +556,18 @@ fn remove_member(text: &mut String, obj: &Obj, i: usize) {
     {
         text.replace_range(prev.val.1..m.val.1, "");
     } else {
-        text.replace_range(obj.open + 1..obj.close, "");
+        // The only member. Comments around it stay.
+        let before = text.get(obj.open + 1..m.key_at).unwrap_or_default().trim_end();
+        let after = text.get(m.val.1..obj.close).unwrap_or_default().trim_start();
+        let after = after.strip_prefix(',').unwrap_or(after).trim_start();
+        let rest = if after.is_empty() && before.is_empty() {
+            String::new()
+        } else {
+            let closing_indent = line_indent(text, obj.open);
+            let gap = if after.is_empty() { "" } else { "\n" };
+            format!("{before}{gap}{after}\n{closing_indent}")
+        };
+        text.replace_range(obj.open + 1..obj.close, &rest);
     }
 }
 
@@ -579,16 +592,23 @@ enum Mode {
 }
 
 /// Where OpenCode V2 keeps its servers: the object at `mcp.servers`, if the `mcp` object at `mcp`
-/// has one. With a `"type"` of `"local"` or `"remote"` it is instead a V1 server that is named
-/// `servers`, which is how OpenCode tells them apart.
+/// has one. With a `"type"` of `"local"` or `"remote"`, or with only an on/off `"enabled"`, it is
+/// instead a V1 server that is named `servers`, which is how OpenCode tells them apart.
 fn opencode_v2_list(text: &str, mcp: usize) -> Result<Option<usize>, String> {
     let b = text.as_bytes();
     let Some(open) = scan_object(b, mcp, 0)?.members.iter().find(|m| m.key == "servers").map(|m| m.val.0) else { return Ok(None) };
     if b.get(open) != Some(&b'{') {
         return Ok(None);
     }
-    let v1_server =
-        scan_object(b, open, 0)?.members.iter().any(|m| m.key == "type" && matches!(text.get(m.val.0..m.val.1), Some("\"local\"" | "\"remote\"")));
+    let list = scan_object(b, open, 0)?;
+    let value = |key: &str| {
+        let m = list.members.iter().find(|m| m.key == key)?;
+        serde_json::from_str::<Value>(text.get(m.val.0..m.val.1)?).ok()
+    };
+    let v1_server = match value("type") {
+        Some(kind) => matches!(kind.as_str(), Some("local" | "remote")),
+        None => value("enabled").is_some_and(|v| v.is_boolean()),
+    };
     Ok((!v1_server).then_some(open))
 }
 
@@ -1086,6 +1106,21 @@ mod tests {
         let mut both = format!(r#"{{"mcp": {{"solidcraft": {entry}, "servers": {{"solidcraft": {entry}}}}}}}"#);
         assert_eq!(edit_json(&mut both, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
         assert_eq!(parse(&both), json!({"mcp": {"servers": {}}}));
+
+        // A comment in an empty list stays, when the entry is added and when it is taken out.
+        let src = v2("/* keep */");
+        let (mut t, c) = edit(&src, Shape::OpenCode);
+        assert_eq!(c, [("solidcraft", Change::Added)]);
+        assert!(t.contains("/* keep */"), "{t}");
+        assert_eq!(edit_json(&mut t, Shape::OpenCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
+        assert!(t.contains("/* keep */") && !t.contains("solidcraft"), "{t}");
+
+        // A V1 server called `servers` with an escaped `type`, or only switched off, is no list.
+        for old in [r#"{"type": "\u006cocal", "command": ["o"]}"#, r#"{"enabled": false}"#] {
+            let (t, _) = edit(&format!(r#"{{"mcp": {{"servers": {old}}}}}"#), Shape::OpenCode);
+            assert_eq!(parse(&t)["mcp"]["servers"], serde_json::from_str::<Value>(old).unwrap(), "{t}");
+            assert_eq!(parse(&t)["mcp"]["solidcraft"]["enabled"], true, "{t}");
+        }
 
         // A V1 server that happens to be called `servers` is not the V2 list.
         let (t, _) = edit(r#"{"mcp": {"servers": {"type": "local", "command": ["o"]}}}"#, Shape::OpenCode);
