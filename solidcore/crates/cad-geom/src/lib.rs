@@ -200,6 +200,7 @@ pub mod section_line;
 pub mod section_path;
 pub mod section_points;
 pub mod shadow_strips;
+pub mod shaft;
 pub mod shared_spread;
 pub mod sheet_corner;
 pub mod sheet_crossing;
