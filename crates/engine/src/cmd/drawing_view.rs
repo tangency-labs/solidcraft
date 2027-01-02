@@ -346,6 +346,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "scale?: \"paper:model\" (default twice the parent's); ",
             "place?: {at: [x, y]} (default right of the parent, a gap past its boundary) → {view, sheet, scale: {text, factor, fitted}, boundary_mm, letter, outside?}. A detail view: the parent's region drawn again at its own scale, its lines cut to the region, labelled DETAIL and its letter; ",
             "the parent shows the region's outline, thin, and the letter beside it. Its parent's settings except its scale; ",
+            "of a flat pattern view it shows that region of the flat, its bend lines too, and the bend notes that lie wholly inside; ",
             "a view made from it, and a shaded one, are not supported yet. One undo step; ",
             "no model is evaluated.",
         )),
@@ -361,7 +362,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "or line_mm: the same line drawn across the parent on its sheet, its points in paper mm (give one); ",
             "place?: {at: [x, y]} (default: where the projected view looking its way would sit, lined up with its parent, its boundary 20 mm past the parent's: away from the arrows in third angle, towards them in first; where that shares paper with another view on the sheet or leaves its drawing space, moved on along that side, away from the parent and still lined up with it, past the views in its way, 20 mm past each; with no clear place that way it stays at the first, for drawing.check to list); cut_only?: revolved|removed, to show only the hatched cut faces and nothing behind them, for a line of kind full: revolved turns them into the parent view at the line (no letter, no line drawn, no place: they stay at the line as the parent moves and the part changes), removed puts them at place and names them with the line's letter → {view, sheet: its parent's, scale: its parent's, boundary_mm, letter?, outside?}. A view of the parent's model cut along the line, looking the arrows' way; ",
             "its scale and display settings follow its parent. Full, half and offset sections are supported so far; ",
-            "aligned and shaded section views are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
+            "aligned section views, and shaded ones of the cut face alone, are refused as \"not supported yet\". The line is saved with this view, on the parent, so it moves and scales with the parent: this is the way to draw a section line, never a free line, sketch or text on the sheet; ",
             "drawing.view.edit's set.line moves the cut, checked for kind and shape as a new line is, but kept when it misses the part: the view then shows its placeholder (provenance cut_away, or not_cut for one of its cut faces alone) until the line crosses the part again. One undo step; ",
             "the design is unchanged.",
         )),
@@ -605,7 +606,7 @@ pub(super) fn check_drawn<'a>(
 ) -> Result<()> {
     let mut references = references.into_iter().peekable();
     if references.peek().is_some()
-        && let Some(why) = record.view(view).and_then(crate::drawing_view::no_model_edges)
+        && let Some(why) = crate::drawing_view::no_model_edges(record, view)
     {
         return Err(bad(cmd, why));
     }
@@ -616,11 +617,12 @@ pub(super) fn check_drawn<'a>(
 }
 
 /// Why view `view` of `record` doesn't draw the first body of `references` it leaves out, in words
-/// ([`left_out_named`]); nothing when it draws them all, or for a view that can't be resolved, which its own
+/// ([`NamedBodies`]); nothing when it draws them all, or for a view that can't be resolved, which its own
 /// reply reports. The view is resolved once, however many references there are.
 fn not_drawn<'a>(s: &Session, record: &Drawing, view: u64, references: impl IntoIterator<Item = Reference<'a>>) -> Option<String> {
     let resolved = crate::drawing_view::drawn_view(s, record, view).ok()?;
-    let left = references.into_iter().find_map(|r| crate::drawing_view::left_out_named(s, &resolved, r.path(), r.body()))?;
+    let bodies = crate::drawing_view::NamedBodies::new(s, &resolved);
+    let left = references.into_iter().find_map(|r| bodies.left_out(r.path(), r.body()))?;
     Some(match left {
         LeftOut::Hidden { by, set_by } => format!("its hide leaves out occurrence path {by:?}{}", set_on(set_by)),
         LeftOut::NotChosen { set_by } => format!("its source draws only the occurrences it chose{}", set_on(set_by)),
@@ -3251,7 +3253,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     show_cut_only(&mut staged);
     staged.validate().map_err(|e| bad(SECTION, e.to_string()))?;
     let resolved = crate::drawing_view::drawn_view(s, &staged, id).map_err(|e| bad(SECTION, e.to_string()))?;
-    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved) {
+    if let Some(why) = crate::drawing_view::not_cut_yet(&resolved).or_else(|| crate::drawing_view::not_drawable_apart(&resolved)) {
         return Err(bad(SECTION, why));
     }
 

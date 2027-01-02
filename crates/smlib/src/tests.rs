@@ -140,6 +140,7 @@ const NO_KERNEL: &[&str] = &[
     "of_body",
     "inertia_tensor",
     "is_valid",
+    "is_stopped",
     "failed_tests",
     "native",
     "arrays_keeping_splines",
@@ -181,6 +182,7 @@ const NO_KERNEL: &[&str] = &[
     "is_generic_kernel_failure",
     "is_axis_inside_face",
     "is_failed_operation",
+    "is_no_solid",
 ];
 
 const ANSWERING: &[&str] = &[
@@ -235,7 +237,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
-    "shell_faces_with_walls",
+    "shell_faces_noted",
     "curved_wall_at_four_face_corner",
     "rest_of_flat_ends",
     "rounds_left_on_edges",
@@ -461,7 +463,7 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
-    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
+    says("shell_faces_noted", a.shell_faces_noted(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
     says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
     says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
