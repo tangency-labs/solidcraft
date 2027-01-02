@@ -4583,10 +4583,20 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
+    saying_doubled(st, warning, |st, warning| sheet_eval_ending(doc, vals, f, None, st, warning))
+}
+
+/// Runs `build` and adds to `warning` what it left of a sheet's flat lying over itself, unless the
+/// sheet lay so before it, as much or more.
+pub(super) fn saying_doubled(
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    build: impl FnOnce(&mut ModelState, &mut Option<String>) -> Result<()>,
+) -> Result<()> {
     // By the sheet's body and how much is doubled: a feature may reorder the sheets, and may lay
     // the flat elsewhere, which moves the place the note names and doubles no more of it.
     let before: Vec<(String, f64)> = st.surface_sheets.iter().filter_map(|s| Some((s.body.clone(), s.doubled?))).collect();
-    sheet_eval_ending(doc, vals, f, None, st, warning)?;
+    build(st, warning)?;
     for sheet in &st.surface_sheets {
         // To the three decimals the note gives.
         let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && area < had + 1e-3);
@@ -5178,7 +5188,7 @@ fn sheet_eval_ending(
                 append_warning(warning, note);
             }
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
-                // That one `sheet_eval` says, for every feature.
+                // That one `saying_doubled` says, for every feature.
                 if !note.starts_with(crate::LIES_OVER_ITSELF) {
                     append_warning(warning, note);
                 }

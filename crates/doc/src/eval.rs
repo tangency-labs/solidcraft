@@ -6609,6 +6609,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // lands on, however much shorter or longer than the copied one (#43327), rebuild once, so a
         // design that comes out differently says so.
         "copied-flange-ends-43327".hash(&mut h);
+        // And those whose copies leave the sheet's flat lying over itself, and said nothing of it.
+        "copied-flange-lies-over-itself".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
@@ -42211,9 +42213,12 @@ fn replay_planned(
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             let source = more::flange_source(doc, vals, inputs.before(sources, src)?, src)?;
-            for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
-                more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
-            }
+            more::saying_doubled(st, warning, |st, warning| {
+                for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+                    more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
+                }
+                Ok(())
+            })?;
             continue;
         }
         // A component pattern places assembly occurrences rather than solid geometry.
