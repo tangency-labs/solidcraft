@@ -103,6 +103,11 @@ pub struct MeshRepairReport {
     pub pinched_edges: usize,
     /// The ends (mm) of the first edge the surface touches itself along.
     pub first_pinched_edge: Option<[Vec3; 2]>,
+    /// The ends (mm) of the first few of [`Self::open_edges`], in an order that does not change
+    /// from run to run.
+    pub first_open_edges: Vec<[Vec3; 2]>,
+    /// The ends (mm) of the first few of [`Self::crowded_edges`], in the same order.
+    pub first_crowded_edges: Vec<[Vec3; 2]>,
 }
 
 impl MeshRepairReport {

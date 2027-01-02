@@ -261,6 +261,114 @@ fn repaired(points: &[V3], triangles: &[Tri]) -> Repaired {
     repair(points, triangles, NEVER).unwrap()
 }
 
+/// Three facets on the edge from (0, 0, 0) to (10, 0, 0): two make a flat sheet, one stands on it.
+const THREE_ON_AN_EDGE: ([V3; 5], [Tri; 3]) = (
+    [
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [0., 10., 0.],
+        [0., -10., 0.],
+        [0., 0., 10.],
+    ],
+    [[0, 1, 2], [1, 0, 3], [0, 1, 4]],
+);
+
+#[test]
+fn the_edges_left_are_placed_the_same_whatever_order_the_facets_are_in() {
+    let (points, triangles) = THREE_ON_AN_EDGE;
+    // Six edges have one facet. By lower corner (x, then y, then z), then by the other: the two
+    // from (0, -10, 0), then from (0, 0, 0) to (0, 0, 10) and to (0, 10, 0), then the two to
+    // (10, 0, 0) from (0, 0, 10) and from (0, 10, 0).
+    let open = vec![
+        [[0., -10., 0.], [0., 0., 0.]],
+        [[0., -10., 0.], [10., 0., 0.]],
+        [[0., 0., 0.], [0., 0., 10.]],
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        // The corners numbered the other way round as well; each map has its own order.
+        for flip in [false, true] {
+            let corner = |c: u32| if flip { 4 - c } else { c };
+            let mut at = points;
+            if flip {
+                at.reverse();
+            }
+            let tris = order.map(|i: usize| triangles[i].map(corner));
+            let mut report = RepairReport::default();
+            report.note_edges_left(&at, &edge_uses(&tris));
+            assert_eq!((report.open_edges, report.crowded_edges), (6, 1));
+            assert_eq!(report.first_open_edges, open, "{order:?} {flip}");
+            assert_eq!(
+                report.first_crowded_edges,
+                [[[0., 0., 0.], [10., 0., 0.]]],
+                "{order:?} {flip}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_repair_that_leaves_edges_open_says_where_the_first_are() {
+    // The standing facet goes, as the other two continue each other. The sheet they make has four
+    // open edges: the first three are the two from (0, -10, 0) and the one up to (0, 10, 0).
+    let (points, triangles) = THREE_ON_AN_EDGE;
+    let first = repair(&points, &triangles, NEVER).unwrap().report;
+    assert_eq!((first.open_edges, first.crowded_edges), (4, 0));
+    assert_eq!(
+        first.first_open_edges,
+        [
+            [[0., -10., 0.], [0., 0., 0.]],
+            [[0., -10., 0.], [10., 0., 0.]],
+            [[0., 0., 0.], [0., 10., 0.]],
+        ]
+    );
+    assert!(first.first_crowded_edges.is_empty(), "{first:?}");
+    for _ in 0..20 {
+        assert_eq!(repair(&points, &triangles, NEVER).unwrap().report, first);
+    }
+
+    // A flat 30 mm plate of no thickness with a 10 mm square hole: four open edges round it and
+    // four round the hole, which come after the first three of the outside.
+    let points = [
+        [0., 0., 0.],
+        [30., 0., 0.],
+        [30., 30., 0.],
+        [0., 30., 0.],
+        [10., 10., 0.],
+        [20., 10., 0.],
+        [20., 20., 0.],
+        [10., 20., 0.],
+    ];
+    let triangles: Vec<Tri> = (0..4)
+        .flat_map(|i| {
+            let j = (i + 1) % 4;
+            [[i, j, 4 + j], [i, 4 + j, 4 + i]]
+        })
+        .collect();
+    let plate = repair(&points, &triangles, NEVER).unwrap().report;
+    assert_eq!((plate.open_edges, plate.crowded_edges), (8, 0));
+    assert_eq!(
+        plate.first_open_edges,
+        [
+            [[0., 0., 0.], [0., 30., 0.]],
+            [[0., 0., 0.], [30., 0., 0.]],
+            [[0., 30., 0.], [30., 30., 0.]],
+        ]
+    );
+
+    // A mesh the repair closes has none to place.
+    let (points, mut triangles) = cuboid([0.0; 3], [10.0, 10.0, 10.0]);
+    triangles.drain(2..4);
+    let closed = repair(&points, &triangles, NEVER).unwrap().report;
+    assert!(closed.closed() && closed.first_open_edges.is_empty());
+}
+
 /// The repaired mesh is closed, faces out and holds `expected` mm³.
 fn assert_solid(r: &Repaired, expected: f64, within: f64) {
     assert!(r.report.closed(), "{:?}", r.report);
