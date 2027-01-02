@@ -1,4 +1,4 @@
-//! The Windows resources of solidcraft.exe (its icon and its version resource), written as a
+//! The Windows resources of solidcraft.exe (its icon, its manifest and its version resource), written as a
 //! compiled resource file (`.res`) with no resource compiler. The MSVC linker takes a `.res` as an
 //! input as it is, so `build.rs` passes this file to the link. Shared with
 //! `tests/windows_resources.rs`, which reads the file back.
@@ -7,28 +7,33 @@
 //!
 //! ```text
 //! 1 ICON "solidcraft.ico"
+//! 1 24 "solidcraft.exe.manifest"
 //! 1 VERSIONINFO ... (see `version_info`)
 //! ```
 //!
 //! with its default language (0x0409, U.S. English): an empty first entry, one `RT_ICON` per image
-//! of the `.ico` (ids 1, 2, ...), the `RT_GROUP_ICON` named 1 that lists them, then `RT_VERSION` 1.
+//! of the `.ico` (ids 1, 2, ...), the `RT_GROUP_ICON` named 1 that lists them, `RT_MANIFEST` 1,
+//! then `RT_VERSION` 1.
 //! Formats: "Resource File Formats" and "VS_VERSIONINFO" in Microsoft's Win32 documentation.
 
-/// `RT_ICON`, `RT_GROUP_ICON` and `RT_VERSION`.
+/// `RT_ICON`, `RT_GROUP_ICON`, `RT_VERSION` and `RT_MANIFEST`.
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 /// `MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)`, `rc.exe`'s language when none is given.
 const LANGUAGE: u16 = 0x0409;
 /// The memory flags `rc.exe` gives each kind: `MOVEABLE | DISCARDABLE` for an icon image,
-/// `MOVEABLE | PURE | DISCARDABLE` for an icon group, `MOVEABLE | PURE` for a version resource.
+/// `MOVEABLE | PURE | DISCARDABLE` for an icon group, `MOVEABLE | PURE` for a manifest and a version resource.
 const ICON_FLAGS: u16 = 0x1010;
 const GROUP_ICON_FLAGS: u16 = 0x1030;
+const MANIFEST_FLAGS: u16 = 0x0030;
 const VERSION_FLAGS: u16 = 0x0030;
 
-/// The `.res` file: the icon images of `ico` (the bytes of a `.ico` file) and the version
-/// resource for the package version `version`.
-pub fn resource_file(ico: &[u8], version: &str) -> Result<Vec<u8>, String> {
+/// The `.res` file: the icon images of `ico` (the bytes of a `.ico` file), the program's
+/// `manifest` (its XML, under id 1, the one Windows reads for a program) and the version resource
+/// for the package version `version`.
+pub fn resource_file(ico: &[u8], manifest: &[u8], version: &str) -> Result<Vec<u8>, String> {
     let images = icon_images(ico)?;
     let mut out = Vec::new();
     // Every `.res` starts with an empty entry (type 0, name 0), which marks the file as 32-bit.
@@ -46,6 +51,7 @@ pub fn resource_file(ico: &[u8], version: &str) -> Result<Vec<u8>, String> {
         put16(&mut group, u16::try_from(n + 1).map_err(|_| "too many icon images")?);
     }
     entry(&mut out, RT_GROUP_ICON, 1, GROUP_ICON_FLAGS, LANGUAGE, &group);
+    entry(&mut out, RT_MANIFEST, 1, MANIFEST_FLAGS, LANGUAGE, manifest);
     entry(&mut out, RT_VERSION, 1, VERSION_FLAGS, LANGUAGE, &version_info(version));
     Ok(out)
 }

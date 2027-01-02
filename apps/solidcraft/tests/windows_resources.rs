@@ -6,6 +6,7 @@
 mod windows_res;
 
 const ICO: &[u8] = include_bytes!("../../../assets/icons/app/windows/exports/solidcraft-executable.ico");
+const MANIFEST: &[u8] = include_bytes!("../solidcraft.exe.manifest");
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
@@ -84,11 +85,11 @@ fn text(value: &[u8]) -> String {
 
 #[test]
 fn the_exe_carries_every_icon_image_and_a_group_that_lists_them() {
-    let res = windows_res::resource_file(ICO, "0.69.0").unwrap();
+    let res = windows_res::resource_file(ICO, MANIFEST, "0.69.0").unwrap();
     let entries = entries(&res);
     let images = u16_at(ICO, 4) as usize;
     assert!(images >= 7, "the .ico has its 16 to 256 pixel images");
-    assert_eq!(entries.len(), 1 + images + 2, "the empty entry, the images, the group and the version");
+    assert_eq!(entries.len(), 1 + images + 3, "the empty entry, the images, the group, the manifest and the version");
     assert!(entries[0].kind == 0 && entries[0].name == 0 && entries[0].data.is_empty());
     for (n, entry) in entries[1..=images].iter().enumerate() {
         let dir = &ICO[6 + 16 * n..6 + 16 * (n + 1)];
@@ -108,9 +109,23 @@ fn the_exe_carries_every_icon_image_and_a_group_that_lists_them() {
     }
 }
 
+/// Without it the window and every rebuild wait for each other in the allocator once a long
+/// session has left many large free blocks (why: solidcraft.exe.manifest).
+#[test]
+fn the_exe_asks_windows_for_the_segment_heap() {
+    let res = windows_res::resource_file(ICO, MANIFEST, "0.69.0").unwrap();
+    let entries = entries(&res);
+    let manifests: Vec<_> = entries.iter().filter(|entry| entry.kind == 24).collect();
+    assert_eq!(manifests.len(), 1, "one RT_MANIFEST");
+    assert_eq!((manifests[0].name, manifests[0].flags, manifests[0].language), (1, 0x0030, 0x0409), "Windows reads id 1 for a program");
+    assert_eq!(manifests[0].data, MANIFEST, "the file's own bytes");
+    let heap = r#"<heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>"#;
+    assert!(std::str::from_utf8(MANIFEST).unwrap().contains(heap));
+}
+
 #[test]
 fn the_version_resource_reads_as_explorer_and_launchers_expect() {
-    let res = windows_res::resource_file(ICO, "0.26.0-rc.1").unwrap();
+    let res = windows_res::resource_file(ICO, MANIFEST, "0.26.0-rc.1").unwrap();
     let entries = entries(&res);
     let version = entries.last().unwrap();
     assert_eq!((version.kind, version.name, version.flags, version.language), (16, 1, 0x0030, 0x0409));
@@ -160,9 +175,9 @@ fn the_binary_version_takes_major_minor_patch() {
 
 #[test]
 fn a_file_that_is_not_an_icon_is_refused() {
-    assert!(windows_res::resource_file(b"not an icon", "0.69.0").is_err());
+    assert!(windows_res::resource_file(b"not an icon", MANIFEST, "0.69.0").is_err());
     // A directory entry that points past the end of the file.
     let mut cut = ICO[..6 + 16].to_vec();
     cut[4] = 1;
-    assert!(windows_res::resource_file(&cut, "0.69.0").is_err());
+    assert!(windows_res::resource_file(&cut, MANIFEST, "0.69.0").is_err());
 }
