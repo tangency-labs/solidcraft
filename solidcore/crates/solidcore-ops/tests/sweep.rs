@@ -5902,6 +5902,72 @@ fn a_loft_between_close_circles_of_very_different_size_does_not_fold_back() {
     }
 }
 
+/// tangency-labs/solidcraft#46555: the app lofts through three sections by degree 2, and only cubic
+/// skins were looked at. The wall through these squares and circles left the first section toward
+/// the second and turned back below it, through the end face. The wall made again keeps between
+/// the end planes, and its volume is that of [`hermite_revolution`], with `4 h^2` for a square's
+/// area in place of `PI r^2` (every slice is a square, its half side the same cubic).
+#[test]
+fn a_loft_through_three_close_sections_by_degree_2_does_not_fold_back() {
+    rig_fixes();
+    for (z, r) in [
+        ([0.0, 1.0, 40.0], [30.0, 3.0, 10.0]),
+        ([0.0, 1.5, 36.0], [25.0, 4.0, 12.0]),
+        ([0.0, 39.0, 40.0], [10.0, 3.0, 30.0]),
+    ] {
+        for round in [false, true] {
+            let sections: Vec<Vec<Curve>> = z
+                .iter()
+                .zip(r)
+                .map(|(&z, r)| {
+                    if round {
+                        vec![circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)]
+                    } else {
+                        square(-r, -r, 2.0 * r, z)
+                    }
+                })
+                .collect();
+            let b = loft(&sections, 2, true).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+            let truth = hermite_revolution(&z, &r) * if round { 1.0 } else { 4.0 / PI };
+            let v = b.volume(1e-9).unwrap();
+            assert!(
+                (v - truth).abs() < 1e-6 * truth,
+                "{z:?} {r:?} round {round}: {v} against {truth}"
+            );
+            for at in [-0.01, z[2] + 0.01] {
+                for i in 0..20 {
+                    let x = 1.5 * f64::from(i);
+                    let class = b.classify_point([x, 0.0, at]).unwrap();
+                    assert_eq!(
+                        class,
+                        solidcore_ops::PointClass::Outside,
+                        "{z:?} at {x}, {at}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Three squares whose plain skin dips past the first plane, and whose skin that leaves the first
+/// section straight toward the second neither folds nor passes a plane, keep that one. It is a
+/// quadratic over the sections' chord parameters with one knot half way between the first two;
+/// the volume is the integral of `4 h(t)^2 z'(t)` over it, solved apart from the kernel.
+#[test]
+fn a_loft_through_three_squares_that_stays_between_them_is_as_it_was() {
+    rig_fixes();
+    let sections: Vec<Vec<Curve>> = [(0.0, 5.0), (2.0, 20.0), (40.0, 5.0)]
+        .iter()
+        .map(|&(z, h)| square(-h, -h, 2.0 * h, z))
+        .collect();
+    let b = loft(&sections, 2, true).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (v, truth) = (b.volume(1e-9).unwrap(), 48346.8089);
+    assert!((v - truth).abs() < 1e-3, "{v} against {truth}");
+}
+
 /// Between the second and third of these circles the radius of the skin spaced by the sections'
 /// motion fell below 0 and came back: the wall shrank to a point twice, and was a solid that
 /// hung together there by nothing. The radius now stays between those of the two sections.

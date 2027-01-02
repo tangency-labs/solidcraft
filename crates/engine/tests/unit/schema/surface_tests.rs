@@ -576,6 +576,7 @@ fn surface_loft_contract_and_reply() {
     assert_keys(
         input_schema_for::<SurfaceLoftParams>(),
         &[
+            "adapt_guide",
             "body_name",
             "body_names",
             "centerline",
@@ -583,8 +584,10 @@ fn surface_loft_contract_and_reply() {
             "continuity",
             "crown",
             "faced",
+            "guide_alignment",
             "keep_between",
             "leave",
+            "merge_tangent",
             "name",
             "omit_construction",
             "participants",
