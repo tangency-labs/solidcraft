@@ -471,13 +471,14 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // thread and drawn when they are ready; tests build them in place
     app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
     let beads = |w: Arc<ModelState>| {
+        let of = |w| crate::hidden_welds::left_out(&app.session, w);
         // (parts shown where a drag brought them, their move waiting for the bead being built: none is asked for there)
         if crate::weld_drag::shown(app) {
-            app.session.with_weld_beads_ahead(w)
+            of(app.session.with_weld_beads_ahead(w))
         } else if cfg!(test) {
-            app.session.with_weld_beads(w)
+            of(app.session.with_weld_beads(w))
         } else {
-            app.session.with_weld_beads_soon(w)
+            of(app.session.with_weld_beads_soon(w))
         }
     };
     let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));

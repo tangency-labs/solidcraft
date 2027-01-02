@@ -9982,6 +9982,8 @@ pub struct BeforeIsolate {
     pub welds_folder_hidden: bool,
     /// Only welds are isolated: no part was hidden, and Unisolate leaves the parts as they are.
     pub only_welds: bool,
+    /// The last Isolate was of welds, whatever was isolated before it: their beads show though their parts are hidden.
+    pub welds_last: bool,
 }
 
 impl Visibility {

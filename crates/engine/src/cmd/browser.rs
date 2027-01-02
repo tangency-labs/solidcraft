@@ -1159,7 +1159,8 @@ fn folders_holding(s: &Session, world: &[String]) -> std::collections::BTreeSet<
 fn remember_before_isolate(s: &mut Session) {
     // (welds alone isolated so far: the parts are kept as they are only now)
     let welds = s.visibility.before_isolate.take_if(|before| before.only_welds);
-    if s.visibility.before_isolate.is_some() {
+    if let Some(before) = s.visibility.before_isolate.as_mut() {
+        before.welds_last = false;
         return;
     }
     let shown =
@@ -1196,6 +1197,7 @@ fn isolate_welds(s: &mut Session, keep: Vec<String>) -> Result<Value> {
     let hide: Vec<String> = beads.into_iter().filter(|key| !keep.contains(key) && !v.hidden_folders.contains(key)).collect();
     v.hidden_folders.extend(hide.iter().cloned());
     if let Some(before) = v.before_isolate.as_mut() {
+        before.welds_last = true;
         before.hidden_welds.extend(hide);
         before.welds_folder_hidden |= folder_hidden;
     }

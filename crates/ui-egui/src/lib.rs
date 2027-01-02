@@ -169,6 +169,7 @@ pub mod frame_section_picker;
 pub mod gizmo;
 pub mod gpu;
 pub mod help;
+pub(crate) mod hidden_welds;
 pub use solidcraft_ui_kit::history_bar;
 mod history_folds;
 pub(crate) mod history_rows;
