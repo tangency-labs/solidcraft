@@ -36833,3 +36833,210 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
         0.004,
     );
 }
+
+/// solidcraft#46649: moving the side of a parallel or nearly parallel lug (`0°`, `0.8°`, `1.0°`)
+/// outwards cannot take the round tip along and must be refused with a reason instead of leaving a
+/// step face, while moving it inwards still cuts the tip cleanly, `2.0°` stays refused outwards,
+/// `4.0°`/`5.0°` still follow the tip, and narrowing a concave half-round slot outwards still cuts
+/// its round end cleanly.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_nearly_parallel_lug_side_moved_out_is_refused_without_leaving_a_step() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let lug = |l: f64, r: f64, height: f64, degrees: f64, bore: f64| -> (Body, [f64; 3]) {
+        let h = degrees.to_radians();
+        let (sin, cos) = det::sin_cos(h);
+        let base = (sin * l + r) / cos;
+        let x = l + r * sin;
+        let y = r * cos;
+        let pts = [
+            [0.0, -base, 0.0],
+            [x, -y, 0.0],
+            [x, y, 0.0],
+            [0.0, base, 0.0],
+        ];
+        let profile = [0, 1, 2, 3].map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 4],
+        });
+        let prism = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let tip = make_cylinder([l, 0.0, 0.0], r, height).unwrap();
+        let body = crate::boolean::boolean(prism, tip, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let body = if bore > 0.0 {
+            let cut = make_cylinder([l, 0.0, -1.0], bore, height + 2.0).unwrap();
+            crate::boolean::boolean(body, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        } else {
+            body
+        };
+        (body, [x / 2.0, (base + y) / 2.0, height / 2.0])
+    };
+
+    // Outward move on parallel and nearly parallel lugs (0°..=2°) is refused with a reason and
+    // leaves the body untouched (including the #46649 issue geometry: l=56, r=5, h=8, d=1.5, and
+    // the second reproducer: l=78, r=7, h=11, d=2).
+    for (l, r, height, degrees, bore, d) in [
+        (56.0, 5.0, 8.0, 0.0, 0.0, 1.5),
+        (56.0, 5.0, 8.0, 0.8, 0.0, 1.5),
+        (56.0, 5.0, 8.0, 1.0, 0.0, 1.5),
+        (56.0, 5.0, 8.0, 1.0, 2.0, 1.5),
+        (56.0, 5.0, 8.0, 2.0, 0.0, 1.5),
+        (78.0, 7.0, 11.0, 0.8, 0.0, 2.0),
+        (78.0, 7.0, 11.0, 1.0, 0.0, 2.0),
+        (78.0, 7.0, 11.0, 1.05, 0.0, 2.0),
+    ] {
+        let (b, at) = lug(l, r, height, degrees, bore);
+        let before = volume(&b);
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let side = through(&b, &o, at);
+        let err = offset_faces(&b, &o, &[side], d)
+            .expect_err(&format!("{degrees}° bore={bore} d={d} should be refused"));
+        let msg = err.to_string();
+        assert!(
+            !msg.trim().is_empty(),
+            "{degrees}° bore={bore}: empty refusal message"
+        );
+        assert!(
+            rel(volume(&b), before) < 1e-9 && b.counts().unwrap() == counts,
+            "{degrees}° bore={bore}: body changed on refusal"
+        );
+    }
+
+    // Inward move at 0° and 1° still cuts the tip cleanly with exact closed-form volume and no
+    // extra step face (the cylinder's own seam may be merged into one tip face, reducing count
+    // from 7 to 6).
+    for (degrees, bore) in [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0)] {
+        let (b, at) = lug(56.0, 5.0, 8.0, degrees, bore);
+        let before = volume(&b);
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let side = through(&b, &o, at);
+        offset_faces(&b, &o, &[side], -1.5)
+            .unwrap_or_else(|e| panic!("inward {degrees}° bore={bore}: {e:?}"));
+        let (r, l, d, h) = (5.0_f64, 56.0_f64, 1.5_f64, degrees.to_radians());
+        let (sin, cos) = det::sin_cos(h);
+        let strip = d * (l + r * sin) / cos - d * d * (sin / cos) / 2.0;
+        let half =
+            0.5 * (r * r * det::acos((r - d) / r) - (r - d) * (r * r - (r - d) * (r - d)).sqrt());
+        let want = before - 8.0 * (strip + half);
+        assert!(
+            rel(volume(&b), want) < 1e-6,
+            "inward {degrees}° bore={bore}: got {} vs want {want}",
+            volume(&b)
+        );
+        assert!(
+            b.counts().unwrap()[0] <= counts[0],
+            "inward {degrees}° bore={bore}: {} faces vs {} before",
+            b.counts().unwrap()[0],
+            counts[0]
+        );
+        b.check_solid().unwrap();
+    }
+
+    // Outward move on a tapered link (large end > 180°, EndOfLink) is refused with a reason and
+    // leaves the body untouched; inward move still cuts both round ends cleanly.
+    {
+        let (a, r_small, l, d) = (12.0_f64, 5.0_f64, 30.0_f64, 1.5_f64);
+        let s = (a - r_small) / l;
+        let c = (1.0 - s * s).sqrt();
+        let p = [a * s, a * c, 0.0];
+        let q = [l + r_small * s, r_small * c, 0.0];
+        let pts = [p, q, [q[0], -q[1], 0.0], [p[0], -p[1], 0.0]];
+        let profile = [0, 1, 2, 3].map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 4],
+        });
+        let prism = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            8.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let link = crate::boolean::boolean(
+            prism,
+            make_cylinder([0.0, 0.0, 0.0], a, 8.0).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let link = crate::boolean::boolean(
+            link,
+            make_cylinder([l, 0.0, 0.0], r_small, 8.0).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&link);
+        let counts = link.counts().unwrap();
+        let o = order(&link);
+        let side = through(&link, &o, [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, 4.0]);
+        let err =
+            offset_faces(&link, &o, &[side], d).expect_err("link side moved out must be refused");
+        assert!(!err.to_string().trim().is_empty());
+        assert!(rel(volume(&link), before) < 1e-9 && link.counts().unwrap() == counts);
+        offset_faces(&link, &o, &[side], -d).expect("link side moved in must succeed");
+        assert!(volume(&link) < before);
+        link.check_solid().unwrap();
+    }
+
+    // Outward move at 5° (issue table: 8423.680491 mm³) and 4° (reproducer table: 21659.173 mm³)
+    // still lets the tip follow cleanly.
+    for (l, r, height, degrees, d, want) in [
+        (56.0, 5.0, 8.0, 5.0, 1.5, 8_423.680_491),
+        (78.0, 7.0, 11.0, 4.0, 2.0, 21_659.173),
+    ] {
+        let (b, at) = lug(l, r, height, degrees, 0.0);
+        let o = order(&b);
+        let side = through(&b, &o, at);
+        offset_faces(&b, &o, &[side], d).unwrap_or_else(|e| panic!("follow {degrees}°: {e:?}"));
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-5,
+            "follow {degrees}°: got {got} vs want {want}"
+        );
+        b.check_solid().unwrap();
+    }
+
+    // Control: a concave half-round slot in a block narrowed by moving one flat wall outwards
+    // (+1.5, toward the slot's axis) cuts the concave semicircle cleanly with no step.
+    let block = make_box([-20.0, -15.0, 0.0], [80.0, 30.0, 10.0]).unwrap();
+    let slot_rect = make_box([-25.0, -5.0, -1.0], [65.0, 10.0, 12.0]).unwrap();
+    let slot_end = make_cylinder([40.0, 0.0, -1.0], 5.0, 12.0).unwrap();
+    let slot = crate::boolean::boolean(slot_rect, slot_end, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let slotted = crate::boolean::boolean(block, slot, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = volume(&slotted);
+    let o = order(&slotted);
+    let wall = through(&slotted, &o, [10.0, 5.0, 5.0]);
+    offset_faces(&slotted, &o, &[wall], 1.5).expect("narrowing concave slot must succeed");
+    let d = 1.5_f64;
+    let r = 5.0_f64;
+    let half_seg =
+        0.5 * (r * r * det::acos((r - d) / r) - (r - d) * (r * r - (r - d) * (r - d)).sqrt());
+    let want = before + 10.0 * (60.0 * d + half_seg);
+    assert!(
+        rel(volume(&slotted), want) < 1e-6,
+        "concave slot: got {} vs want {want}",
+        volume(&slotted)
+    );
+    slotted.check_solid().unwrap();
+}
