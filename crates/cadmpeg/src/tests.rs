@@ -53,10 +53,10 @@ const EMPTY_PRT: &[u8] = include_bytes!("fixtures/creo/empty_part.prt");
 
 /// cadmpeg's example model, a 10 mm cube from the origin to (10, 10, 10), written by cadmpeg's
 /// writer for `codec` at `target`.
-fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
+fn cube_written(codec: &dyn cadmpeg_ir::codec::write::Encoder, target: &str) -> Vec<u8> {
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
     let ir = cadmpeg_ir::examples::unit_cube().unwrap();
-    let plan = cadmpeg_registry::build_encoder(codec).plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
+    let plan = codec.plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
     let mut out = Vec::new();
     plan.write_to(&mut out).unwrap();
     out
@@ -73,7 +73,7 @@ fn box_iges() -> Vec<u8> {
 }
 
 fn cube_usda() -> Vec<u8> {
-    cube_written(cadmpeg_registry::Format::Usd, "usda")
+    cube_written(&cadmpeg_codec_usd::UsdCodec, "usda")
 }
 
 /// The bodies `imported`'s records build, each with its volume and its faces, edges and vertices.
@@ -170,14 +170,14 @@ fn detects_each_format_from_its_contents() {
     assert_eq!(detect(&cube_usda()), Some(Format::Usd));
     assert_eq!(detect(TETRA_PRT), Some(Format::Creo));
     assert_eq!(detect(MEMBERS_ASM), Some(Format::Creo));
-    let step = cube_written(cadmpeg_registry::Format::Step, "ap242e1");
+    let step = cube_written(&cadmpeg_codec_step::StepCodec::default(), "ap242e1");
     assert_eq!(detect(&step), None, "STEP is read by our own reader");
     assert_eq!(detect(b"not a CAD file"), None);
     assert_eq!(detect(&[]), None);
 }
 
 /// A FreeCAD file's box: one solid of 6000 mm³, written by FreeCAD, under a root named after the
-/// file. FreeCAD's object label does not come through cadmpeg, so the body has no name.
+/// file.
 #[test]
 fn a_freecad_box_reads_as_one_solid() {
     let imported = import(BLOCK_FCSTD, Format::FreeCad, &ImportOptions::new("dir/block.FCStd")).unwrap();
@@ -240,6 +240,40 @@ fn an_unread_freecad_entry_is_linked_to_the_document() {
     assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
     let (refused, relinked) = checked("fcstd:native:object#999");
     assert!(refused.is_err() && !relinked, "{refused:?}");
+}
+
+/// Each body of a FreeCAD file is named after its object's label, not the object's internal name: a
+/// PartDesign Body called "Body" inside the file is "Bracket" in FreeCAD's tree (#16160).
+#[test]
+fn freecad_bodies_are_named_by_their_objects_labels() {
+    let named = |bytes: &[u8], file: &str| {
+        let imported = import(bytes, Format::FreeCad, &ImportOptions::new(file)).unwrap();
+        let mut names: Vec<(String, bool)> = imported.records.bodies.iter().map(|b| (b.name.clone(), b.hidden)).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(named(BLOCK_FCSTD, "part.FCStd"), [("Block".to_string(), false)]);
+    let based = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+    let want = [("Bar", false), ("Blank", true), ("Bracket", false), ("Stock", false)].map(|(n, hidden)| (n.to_string(), hidden));
+    assert_eq!(named(based, "part.FCStd"), want);
+}
+
+/// A label is read as FreeCAD writes it, with its accents and escaped characters; an object with
+/// no label, a blank one or XML that breaks off has none.
+#[test]
+fn a_freecad_label_is_read_from_the_objects_own_property() {
+    let object = |properties: &str| format!("<Object name=\"Box\"><Properties Count=\"2\">{properties}</Properties></Object>");
+    let label = |value: &str| format!("<Property name=\"Label\" type=\"App::PropertyString\"><String value=\"{value}\"/></Property>");
+    let other = "<Property name=\"Label2\" type=\"App::PropertyString\"><String value=\"a note\"/></Property>";
+    let read = |xml: String| decode::object_label(&xml);
+    assert_eq!(
+        read(object(&format!("{other}{}", label("Hülse Ø8 &amp; &quot;Deckel&quot; &lt;2&gt;")))).as_deref(),
+        Some("Hülse Ø8 & \"Deckel\" <2>")
+    );
+    assert_eq!(read(object(&label("  lid ").replace("/>", "></String>"))).as_deref(), Some("lid"));
+    for none in [object(other), object(&label(" ")), object(&label("&nosuch;")), "<Object><Property name=\"Label\"".to_string(), String::new()] {
+        assert_eq!(read(none.clone()), None, "{none}");
+    }
 }
 
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.
@@ -784,10 +818,8 @@ const PLATE_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/plat
 /// compare with the records: cadmpeg's STEP writer (AP214), then SolidCraft's STEP reader. Returns the
 /// import, or why there is none, and the writer's losses.
 fn by_step_text(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
-    use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-    let plan = match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
-        .plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214")))
-    {
+    use cadmpeg_ir::codec::write::{EncodeInput, Encoder, target::TargetRequest};
+    let plan = match cadmpeg_codec_step::StepCodec::default().plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214"))) {
         Ok(plan) => plan,
         Err(e) => return (Err(e.to_string()), Vec::new()),
     };
@@ -1025,6 +1057,187 @@ fn a_freecad_solid_with_part_of_an_ellipse_for_an_edge_is_whole() {
             assert_slanted_cylinder(&file, 4, up.unwrap_or(0.0), &format!("in two at {from:?} and {to:?}, placed {up:?}"));
         }
     }
+}
+
+/// A box in a hand-written FreeCAD file: its size (mm) along x, y and z, and where its least corner is.
+type PlacedBox = ([f64; 3], [f64; 3]);
+
+/// An object of a hand-written FreeCAD file: its name and type, the objects in its `Group`,
+/// whether FreeCAD shows it, and the boxes its shape holds.
+type StoredObject<'a> = (&'a str, &'a str, &'a [&'a str], bool, &'a [PlacedBox]);
+
+/// `boxes` as the shape text FreeCAD stores: each a solid at the origin with a placement of its
+/// own, one alone or all in a compound (`together`), as a storey keeps its members' shapes.
+fn stored_boxes(boxes: &[PlacedBox], together: bool) -> String {
+    let count = 34 * boxes.len() + usize::from(together);
+    // The shapes used, each with its side, by their places in the list from 0: a shape names
+    // another by its place from the end.
+    let uses = |of: &[(char, usize)]| of.iter().map(|(side, i)| format!("{side}{} 0 ", count - i)).collect::<String>() + "*";
+    let along = |axis: usize| ["1 0 0", "0 1 0", "0 0 1"][axis % 3];
+    let (mut locations, mut curves, mut surfaces, mut shapes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (n, (size, at)) in boxes.iter().enumerate() {
+        locations.push(format!("1\n1 0 0 {:?}\n0 1 0 {:?}\n0 0 1 {:?}", at[0], at[1], at[2]));
+        // The box's 8 corners, 12 edges (4 along each axis), 6 wires, 6 faces, shell and solid.
+        let (corner, edge, wire, face, shell) = (34 * n, 34 * n + 8, 34 * n + 20, 34 * n + 26, 34 * n + 32);
+        let point = |i: usize| std::array::from_fn::<f64, 3, _>(|axis| if (i >> axis) & 1 == 1 { size[axis] } else { 0.0 });
+        for i in 0..8 {
+            let [x, y, z] = point(i);
+            shapes.push(format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*"));
+        }
+        for (axis, length) in size.iter().enumerate() {
+            for i in 0..4 {
+                let from = ((i & 1) << ((axis + 1) % 3)) | ((i >> 1) << ((axis + 2) % 3));
+                let [x, y, z] = point(from);
+                curves.push(format!("1 {x:?} {y:?} {z:?} {}", along(axis)));
+                let ends = uses(&[('+', corner + from), ('-', corner + (from | (1 << axis)))]);
+                shapes.push(format!("Ed\n 1e-07 1 1 0\n1  {} 0 0 {length:?}\n0\n\n0101000\n{ends}", curves.len()));
+            }
+        }
+        // The two faces across each axis, their wires turning about it.
+        let sides = (0..3).flat_map(|axis| [(axis, 0), (axis, 1)]);
+        for (axis, side) in sides.clone() {
+            let (u, v) = (edge + (axis + 1) % 3 * 4, edge + (axis + 2) % 3 * 4);
+            shapes.push(format!("Wi\n\n0101100\n{}", uses(&[('+', u + 2 * side), ('+', v + side + 2), ('-', u + 1 + 2 * side), ('-', v + side)])));
+        }
+        for (i, (axis, side)) in sides.enumerate() {
+            let [x, y, z] = point(side << axis);
+            surfaces.push(format!("1 {x:?} {y:?} {z:?} {} {} {}", along(axis), along(axis + 1), along(axis + 2)));
+            shapes.push(format!("Fa\n0  1e-07 {} 0\n\n0101000\n{}", surfaces.len(), uses(&[('+', wire + i)])));
+        }
+        let faces: Vec<(char, usize)> = (0..6).map(|i| (if i % 2 == 0 { '-' } else { '+' }, face + i)).collect();
+        shapes.push(format!("Sh\n\n0101100\n{}", uses(&faces)));
+        shapes.push(format!("So\n\n0100000\n{}", uses(&[('+', shell)])));
+    }
+    if together {
+        let solids: String = (0..boxes.len()).map(|n| format!("+{} {} ", count - (34 * n + 33), n + 1)).collect();
+        shapes.push(format!("Co\n\n1100000\n{solids}*"));
+    }
+    [
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\nLocations {}\n{}", locations.len(), locations.join("\n")),
+        format!("Curve2ds 0\nCurves {}\n{}\nPolygon3D 0\nPolygonOnTriangulations 0", curves.len(), curves.join("\n")),
+        format!("Surfaces {}\n{}\nTriangulations 0\n", surfaces.len(), surfaces.join("\n")),
+        format!("TShapes {count}\n{}\n\n+1 {} \n", shapes.join("\n"), usize::from(!together)),
+    ]
+    .join("\n")
+}
+
+/// A FreeCAD file of `objects`, saved with its window open, so it says which are shown.
+fn freecad_file(objects: &[StoredObject<'_>]) -> Vec<u8> {
+    let (mut list, mut data, mut views, mut shapes) = (String::new(), String::new(), String::new(), Vec::new());
+    for (name, kind, holds, shown, boxes) in objects {
+        list += &format!("<Object type=\"{kind}\" name=\"{name}\"/>");
+        let links: String = holds.iter().map(|held| format!("<Link value=\"{held}\"/>")).collect();
+        let mut properties = vec![format!(
+            "<Property name=\"Group\" type=\"App::PropertyLinkList\"><LinkList count=\"{}\">{links}</LinkList></Property>",
+            holds.len()
+        )];
+        if !boxes.is_empty() {
+            let entry = format!("Shape{}.brp", shapes.len());
+            properties.push(format!("<Property name=\"Shape\" type=\"Part::PropertyPartShape\"><Part file=\"{entry}\"/></Property>"));
+            shapes.push((entry, stored_boxes(boxes, *kind == "App::GeometryPython")));
+        }
+        data += &format!("<Object name=\"{name}\"><Properties Count=\"{}\">{}</Properties></Object>", properties.len(), properties.concat());
+        views += &format!(
+            "<ViewProvider name=\"{name}\"><Properties Count=\"1\"><Property name=\"Visibility\" type=\"App::PropertyBool\"><Bool value=\"{shown}\"/></Property></Properties></ViewProvider>"
+        );
+    }
+    let count = objects.len();
+    let document = format!(
+        "<Document SchemaVersion=\"4\" ProgramVersion=\"0.21\" FileVersion=\"1\"><Properties Count=\"0\"></Properties><Objects Count=\"{count}\">{list}</Objects><ObjectData Count=\"{count}\">{data}</ObjectData></Document>"
+    );
+    let gui =
+        format!("<Document SchemaVersion=\"1\"><ViewProviderData Count=\"{count}\">{views}</ViewProviderData><Camera settings=\"\"/></Document>");
+    let mut entries = vec![("Document.xml", document.as_str()), ("GuiDocument.xml", gui.as_str())];
+    entries.extend(shapes.iter().map(|(name, text)| (name.as_str(), text.as_str())));
+    stored_zip(&entries)
+}
+
+/// `file` comes in by both routes with the boxes `expected` shown and no other body, each whole.
+fn assert_shown_boxes(file: &[u8], expected: &[PlacedBox], what: &str) {
+    let (step, _) = staged::restate_as_step("house.FCStd", file, DEFAULT_MAX_BYTES).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let imported = import(file, Format::FreeCad, &ImportOptions::new("house.FCStd")).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let mut boxes: Vec<(f64, [f64; 6])> = expected
+        .iter()
+        .map(|(size, at)| (size.iter().product(), std::array::from_fn(|i| if i < 3 { at[i] } else { at[i - 3] + size[i - 3] })))
+        .collect();
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.partial_cmp(&b.1).unwrap()));
+    let expected: Vec<(bool, usize, f64, [f64; 6])> = boxes.into_iter().map(|(volume, bbox)| (true, 6, volume, bbox)).collect();
+    for (route, read) in [("STEP", solidcraft_kernel::step_import(&step)), ("records", solidcraft_kernel::records_import(&imported.records))] {
+        let mut read = read.unwrap_or_else(|e| panic!("{what}, {route}: {e}"));
+        read.bodies.retain(|b| !b.hidden);
+        let shown = built(&read);
+        assert!(same_bodies(&shown, &expected), "{what}, {route}: {shown:?}, not {expected:?}");
+    }
+}
+
+const WALL: PlacedBox = ([40.0, 2.0, 25.0], [100.0, 0.0, 0.0]);
+const SIDE: PlacedBox = ([2.0, 30.0, 25.0], [100.0, 2.0, 0.0]);
+
+/// A FreeCAD storey keeps a shape of all its members' together, and a building one of its storeys',
+/// both shown beside the members' own (#45427). Each wall comes in once, whether its storey holds
+/// it or a plain group in the storey does, and what the user hid, a wall in a shown storey and a
+/// whole storey, stays hidden.
+#[test]
+fn a_freecad_building_brings_each_wall_in_once() {
+    const PARTITION: PlacedBox = ([20.0, 2.0, 25.0], [102.0, 15.0, 0.0]);
+    const CRATE: PlacedBox = ([5.0, 5.0, 5.0], [110.0, 5.0, 25.0]);
+    const SHED: PlacedBox = ([10.0, 10.0, 10.0], [200.0, 0.0, 0.0]);
+    let file = freecad_file(&[
+        ("Wall", "Part::FeaturePython", &[], true, &[WALL]),
+        ("Side", "Part::FeaturePython", &[], true, &[SIDE]),
+        ("Partition", "Part::FeaturePython", &[], false, &[PARTITION]),
+        ("Crate", "Part::FeaturePython", &[], false, &[CRATE]),
+        ("Shed", "Part::FeaturePython", &[], true, &[SHED]),
+        ("Sides", "App::DocumentObjectGroup", &["Side"], true, &[]),
+        ("Floor", "App::GeometryPython", &["Wall", "Sides", "Partition"], true, &[WALL, SIDE, PARTITION]),
+        ("Attic", "App::GeometryPython", &["Crate"], false, &[CRATE]),
+        ("House", "App::GeometryPython", &["Floor", "Attic"], true, &[WALL, SIDE, PARTITION, CRATE]),
+    ]);
+    assert_shown_boxes(&file, &[WALL, SIDE, SHED], "a building");
+}
+
+/// A solid of a storey's shape that no member has comes in, once, and only that one: where the
+/// members are not in the file (its building's shape repeats the storey's then), where a wall moved
+/// or grew since the storey was brought up to date, and where a member stores no shape itself, as
+/// an array of beams does in FreeCAD's own BIM example.
+#[test]
+fn a_freecad_storey_keeps_the_solids_only_it_has() {
+    let part = "Part::FeaturePython";
+    let storey = "App::GeometryPython";
+    let alone = freecad_file(&[("Floor", storey, &[], true, &[WALL, SIDE]), ("House", storey, &["Floor"], true, &[WALL, SIDE])]);
+    assert_shown_boxes(&alone, &[WALL, SIDE], "a storey without its members");
+    let (size, at) = WALL;
+    let moved = (size, [at[0], at[1] + 0.001, at[2]]);
+    let grown = ([size[0], size[1], size[2] + 0.001], at);
+    for (before, what) in [(moved, "a wall moved"), (grown, "a wall grown")] {
+        // The storey's shape is of before the change; the building's is of the wall as it is.
+        let file = freecad_file(&[
+            ("Wall", part, &[], true, &[WALL]),
+            ("Side", part, &[], true, &[SIDE]),
+            ("Floor", storey, &["Wall", "Side"], true, &[before, SIDE]),
+            ("House", storey, &["Floor"], true, &[WALL, SIDE]),
+        ]);
+        assert_shown_boxes(&file, &[WALL, SIDE, before], what);
+    }
+    const BEAM: PlacedBox = ([2.0, 2.0, 40.0], [150.0, 0.0, 0.0]);
+    let array = freecad_file(&[
+        ("Wall", part, &[], true, &[WALL]),
+        ("Side", part, &[], false, &[SIDE]),
+        ("Beams", part, &[], true, &[]),
+        ("Roof", storey, &["Wall", "Side", "Beams"], true, &[WALL, BEAM, SIDE]),
+        ("House", storey, &["Roof"], true, &[WALL, BEAM, SIDE]),
+    ]);
+    assert_shown_boxes(&array, &[WALL, BEAM], "beams only the storey has, beside a hidden wall");
+}
+
+/// A member is found by its name whatever letters that has, and storeys that hold each other, as in
+/// a damaged file, are not taken for copies of each other, which would leave nothing.
+#[test]
+fn a_freecad_storeys_members_are_found_by_name() {
+    let named = freecad_file(&[("Mür", "Part::FeaturePython", &[], true, &[WALL]), ("Étage", "App::GeometryPython", &["Mür"], true, &[WALL])]);
+    assert_shown_boxes(&named, &[WALL], "names outside ASCII");
+    let circle = freecad_file(&[("A", "App::GeometryPython", &["B"], true, &[WALL]), ("B", "App::GeometryPython", &["A"], true, &[WALL])]);
+    assert_shown_boxes(&circle, &[WALL, WALL], "two storeys that hold each other");
 }
 
 /// The parts compared between the two routes: every FreeCAD and Rhino fixture, and every
