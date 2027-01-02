@@ -1,4 +1,4 @@
-//! Exact rational tight-corner fans beside a cylindrical wall.
+//! Exact rational tight-corner fans beside one or two cylindrical walls.
 //!
 //! Upstream: none. Horizontal circles touch the real offset line and circle.
 //! Their normals use stereographic interpolation, weighted by the square roots
@@ -19,11 +19,24 @@
 //! `d=r+(R-r)q/R`, and the circle family becomes the existing planar fan.
 //! Actual planar supports continue to use their original arithmetic.
 //!
+//! Between two cylindrical walls (#20175) the same circles touch two offset cylinders. A
+//! circle of radius `d-q` touching both wall offsets by `q` has its centre `M` on both wall
+//! offsets by `d`, so for every `q` the centres run along one conic, whose foci are the two
+//! axes `C1`, `C2`. With `L=|C2-C1|`, `e=s1*s2` and `K=B2-e*B1`, and `f` the angle at `C1`
+//! from `C2` to `M`,
+//!
+//! `|M-C1| = (L²-K²)/(2(e*K+L*cos f))`, and `tan(f2/2) = |K+eL|/(|K-eL| tan(f/2))`
+//!
+//! for the direction `f2` of `M-C2` on a hyperbola (`L>|K|`; the inverse factor on an
+//! ellipse). Both unit normals are therefore squares of half-angle vectors linear in one
+//! parameter, and the interpolation between them gives degree (2,10) again. The parameter's
+//! weight is the one that puts the middle circle at `d=(r+R)/2`.
+//!
 //! Deviations: no surface fit, internal vertex or crease. No recursion.
 
 use crate::blend::blend_corner::patch::rational_span;
 use crate::blend::blend_corner::tight_spec::{
-    CylindricalCornerOffsets, TightCornerSpec, TightCornerSupports,
+    CylindricalCornerOffsets, OffsetWalls, RoundWall, TightCornerSpec, TightCornerSupports,
 };
 use crate::blend::fillet_exact::rational::FilletGeomParts;
 use crate::error::{Result, SolidError};
@@ -65,23 +78,96 @@ struct FanNet {
     weights: Vec<f64>,
 }
 
-/// Positive section radii and weights, and strictly advancing centres, certify
-/// a simple inward-moving circle family collapsing only at its floor contact.
-fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
+/// The circles of a fan as polynomials of the profile parameter `v` (centres and radii) and
+/// of `u` across the fan (their points), over the axes `e0`, `e1` in the base.
+struct Sections {
+    /// The circles' centres over `center_den`: `origin*den + x*e0 + y*e1`.
+    origin: Point3,
+    axes: [Vec3; 2],
+    center: [Bounded; 2],
+    /// What both numbers of `center` are still multiplied by.
+    reach: f64,
+    center_den: Bounded,
+    /// The circles' radii over `center_den` and the profile's denominator.
+    radius_num: Bounded,
+    /// The outward unit vector of the circles' points over `circle_den`.
+    circle: [Bounded; 2],
+    circle_den: Bounded,
+    /// The tip's three control directions, in the order of `u`.
+    tip: [Vec3; 3],
+    /// The size of the numbers these come from, for their rounding.
+    extent: f64,
+}
+
+/// A half-angle vector linear in `gamma`, as its two ends.
+type HalfAngle = [[f64; 2]; 2];
+
+/// `gamma=v^2/F`, `1-gamma=E/F` with `F` the profile's denominator: a linear polynomial in
+/// `gamma` in the profile parameter, times `F`.
+fn along_profile([a, b]: [f64; 2]) -> Result<Bounded> {
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    polynomial(0, 2, vec![a, a * w, b])
+}
+
+/// The radius polynomial's factor over `(1-gamma)`, on the profile: the radius times its
+/// denominator has degree three in `gamma` and vanishes at the floor contact.
+fn radius_on_profile(section: &Bounded, bi: &Binomials) -> Result<Bounded> {
+    let [a0, a1, a2, a3] = section.f.coefficients() else {
+        return Err(refuse("unexpected smooth fan radius degree"));
+    };
+    // P is the exact offset intersection. Only the rounding of this identity
+    // may be removed when factoring its known endpoint zero.
+    if a3.abs() > section.err {
+        return Err(refuse(
+            "smooth fan section does not close at the real floor contact",
+        ));
+    }
+    let g = [*a0, 1.5 * *a1, 3.0 * *a2];
+    let magnitude = g.iter().copied().fold(0.0_f64, |a, b| a.max(b.abs()));
+    let g_error = 3.0 * section.err + gamma(4) * magnitude;
+    if g.iter().any(|a| !a.is_finite() || *a <= g_error) {
+        return Err(refuse(
+            "smooth fan circle radius is not positive before the floor",
+        ));
+    }
+    let q = polynomial(0, 2, vec![0.0, 0.0, 1.0])?;
+    let complement = along_profile([1.0, 0.0])?;
+    let mut gv = complement
+        .mul(&complement, bi)?
+        .scale(g[0])
+        .add(&complement.mul(&q, bi)?.scale(2.0 * g[1]), bi)?
+        .add(&q.mul(&q, bi)?.scale(g[2]), bi)?;
+    // E+Q=F has coefficients at most one. Thus replacing G's three
+    // coefficients by their rounding enclosures adds at most g_error here.
+    gv.err = (gv.err + g_error) * (1.0 + gamma(4));
+    complement.mul(&gv, bi)
+}
+
+/// The circles between one plane and one cylinder, from the plane to the cylinder.
+fn plane_sections(
+    offsets: &CylindricalCornerOffsets,
+    plane_side: usize,
+    normal: Vec3,
+    round: RoundWall,
+    bi: &Binomials,
+) -> Result<Sections> {
     let frame = offsets.frame();
     let r = frame.corner_radius;
     let big_r = frame.round_radius;
-    let normal = offsets.plane_normal();
     let curved_normal = frame
         .wall_normals
-        .get(1 - offsets.plane_side())
+        .get(1 - plane_side)
         .copied()
         .ok_or_else(|| refuse("invalid cylindrical wall side"))?;
     let cosine = normal.dot(curved_normal);
     let transverse = curved_normal - normal * cosine;
     let tangent = transverse.unitize()?;
     let t0 = transverse.length() / (1.0 + cosine);
-    let (center, radius, side) = offsets.cylindrical_wall();
+    let RoundWall {
+        origin: center,
+        radius,
+        side,
+    } = round;
     let apex = offsets.join_at_offset(big_r)?;
     let end_normal = (apex - center).unitize()? * side;
     let t1 = tangent.dot(end_normal) / (1.0 + normal.dot(end_normal));
@@ -106,7 +192,6 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
             "smooth fan centres do not advance on one minor branch",
         ));
     }
-    let bi = Binomials::new();
     // In gamma=q/R, t=N/D and d=((H+sB)D²+(H-sB)N²)/(2N²).
     // The derivative has sign -(H+sB)*beta. Also a*2N²=(1-gamma)G,
     // where G is quadratic. Rounded Bernstein algebra proves G>0.
@@ -115,72 +200,226 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
     if !positive(&ng) || !positive(&dg) {
         return Err(refuse("smooth fan angle leaves the open minor arc"));
     }
-    let ng2 = ng.mul(&ng, &bi)?;
-    let dg2 = dg.mul(&dg, &bi)?;
+    let ng2 = ng.mul(&ng, bi)?;
+    let dg2 = dg.mul(&dg, bi)?;
     let ddg = ng2.scale(2.0);
     let dng = dg2
         .scale(distance + side * radius)
-        .add(&ng2.scale(distance - side * radius), &bi)?;
+        .add(&ng2.scale(distance - side * radius), bi)?;
     let gamma_poly = polynomial(0, 1, vec![0.0, 1.0])?;
-    let ag = dng.sub(&ddg.mul(&gamma_poly, &bi)?.scale(big_r), &bi)?;
-    let [a0, a1, a2, a3] = ag.f.coefficients() else {
-        return Err(refuse("unexpected smooth fan radius degree"));
-    };
-    // P is the exact offset intersection. Only the rounding of this identity
-    // may be removed when factoring its known endpoint zero.
-    if a3.abs() > ag.err {
-        return Err(refuse(
-            "smooth fan section does not close at the real floor contact",
-        ));
-    }
-    let g = [*a0, 1.5 * *a1, 3.0 * *a2];
-    let magnitude = g.iter().copied().fold(0.0_f64, |a, b| a.max(b.abs()));
-    let g_error = 3.0 * ag.err + gamma(4) * magnitude;
-    if g.iter().any(|a| !a.is_finite() || *a <= g_error) {
-        return Err(refuse(
-            "smooth fan circle radius is not positive before the floor",
-        ));
-    }
+    let ag = dng.sub(&ddg.mul(&gamma_poly, bi)?.scale(big_r), bi)?;
     // gamma=v²/F, h=R(1-v)²/F. The azimuth parameter is
     // lambda=gamma/[omega*(1-gamma)+gamma]. No measured volume enters it.
-    let w = core::f64::consts::FRAC_1_SQRT_2;
-    let profile = polynomial(0, 2, vec![1.0, w, 1.0])?;
-    let q = polynomial(0, 2, vec![0.0, 0.0, 1.0])?;
-    let h = polynomial(0, 2, vec![big_r, 0.0, 0.0])?;
-    let complement = polynomial(0, 2, vec![1.0, w, 0.0])?;
-    let n = polynomial(0, 2, vec![t0 * omega, t0 * omega * w, t0 + beta])?;
-    let d = polynomial(0, 2, vec![omega, omega * w, 1.0 - t0 * beta])?;
-    let nn = n.mul(&n, &bi)?;
-    let dd = d.mul(&d, &bi)?;
-    let nd = n.mul(&d, &bi)?;
+    let n = along_profile([t0 * omega, t0 + beta])?;
+    let d = along_profile([omega, 1.0 - t0 * beta])?;
+    let nn = n.mul(&n, bi)?;
+    let dd = d.mul(&d, bi)?;
+    let nd = n.mul(&d, bi)?;
     let center_den = nn.scale(2.0);
-    let cx = dd.sub(&nn, &bi)?;
+    let cx = dd.sub(&nn, bi)?;
     let cy = nd.scale(2.0);
-    let mut gv = complement
-        .mul(&complement, &bi)?
-        .scale(g[0])
-        .add(&complement.mul(&q, &bi)?.scale(2.0 * g[1]), &bi)?
-        .add(&q.mul(&q, &bi)?.scale(g[2]), &bi)?;
-    // E+Q=F has coefficients at most one. Thus replacing G's three
-    // coefficients by their rounding enclosures adds at most g_error here.
-    gv.err = (gv.err + g_error) * (1.0 + gamma(4));
-    let radius_num = complement.mul(&gv, &bi)?;
+    let radius_num = radius_on_profile(&ag, bi)?;
     let u = polynomial(1, 0, vec![0.0, 1.0])?;
-    let uu = u.mul(&u, &bi)?;
-    let un = uu.mul(&nn, &bi)?;
-    let circle_den = dd.add(&un, &bi)?;
-    let circle_x = dd.sub(&un, &bi)?;
-    let circle_y = u.mul(&nd, &bi)?.scale(2.0);
+    let uu = u.mul(&u, bi)?;
+    let un = uu.mul(&nn, bi)?;
+    let circle_den = dd.add(&un, bi)?;
+    let circle_x = dd.sub(&un, bi)?;
+    let circle_y = u.mul(&nd, bi)?.scale(2.0);
+    Ok(Sections {
+        origin: center,
+        axes: [normal, tangent],
+        center: [cx, cy],
+        reach: distance + side * radius,
+        center_den,
+        radius_num,
+        circle: [circle_x, circle_y],
+        circle_den,
+        tip: [normal, normal + tangent * t0, curved_normal],
+        extent: center.max_dimension() + radius,
+    })
+}
+
+/// The unit half-angle vector of a direction in the upper half plane.
+fn half_angle(x: f64, y: f64) -> Result<[f64; 2]> {
+    let length = (x * x + y * y).sqrt();
+    let (c, s) = (x / length, y / length);
+    let (a, b) = if c >= 0.0 { (1.0 + c, s) } else { (s, 1.0 - c) };
+    let norm = (a * a + b * b).sqrt();
+    if !(norm.is_finite() && norm > 0.0 && s > 0.0) {
+        return Err(refuse(
+            "smooth fan centre lies on the line of its walls' axes",
+        ));
+    }
+    Ok([a / norm, b / norm])
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+/// The circles between two cylinders, from the first to the second (#20175). The module's
+/// text has the conic their centres run along.
+fn round_sections(
+    offsets: &CylindricalCornerOffsets,
+    [first, second]: [RoundWall; 2],
+    bi: &Binomials,
+) -> Result<Sections> {
+    let frame = offsets.frame();
+    let r = frame.corner_radius;
+    let big_r = frame.round_radius;
+    let apart = second.origin - first.origin;
+    let length = apart.length();
+    let axis = apart.unitize()?;
+    let across = offsets.branch();
+    let toward = |offset: f64| -> Result<[f64; 2]> {
+        let arm = offsets.join_at_offset(offset)? - first.origin;
+        half_angle(arm.dot(axis), arm.dot(across))
+    };
+    let start = toward(r)?;
+    let middle = toward(0.5 * (r + big_r))?;
+    let end = toward(big_r)?;
+    let omega = cross2(middle, end) / cross2(start, middle);
+    let same = first.side * second.side;
+    let k = second.radius - same * first.radius;
+    let spread = (length - k) * (length + k);
+    // A focus inside the curve's bend: the hyperbola of L>|K| or the ellipse of L<|K|.
+    let hyperbola = spread > 0.0;
+    let turn = if hyperbola { 1.0 } else { -1.0 };
+    let spread = spread.abs();
+    let (near, far) = ((same * k + length) * turn, (same * k - length) * turn);
+    if !(omega.is_finite() && omega > 0.0 && spread.is_finite() && spread > 0.0) {
+        return Err(refuse(
+            "smooth fan centres do not advance on one minor branch",
+        ));
+    }
+    // What rounding of the walls' own numbers can move in a coefficient below.
+    let extent = length + k.abs() + first.radius + second.radius + big_r;
+    let input = gamma(64) * (1.0 + omega * omega) * extent;
+    let widen = |mut p: Bounded, by: f64| {
+        p.err += by;
+        p
+    };
+    let sums = |d: &Bounded, n: &Bounded| -> Result<[Bounded; 3]> {
+        let (dd, nn) = (d.mul(d, bi)?, n.mul(n, bi)?);
+        Ok([dd.add(&nn, bi)?, dd.sub(&nn, bi)?, d.mul(n, bi)?.scale(2.0)])
+    };
+    let denominator = |d: &Bounded, n: &Bounded| -> Result<Bounded> {
+        let sum = d
+            .mul(d, bi)?
+            .scale(2.0 * near)
+            .add(&n.mul(n, bi)?.scale(2.0 * far), bi)?;
+        Ok(widen(sum, input))
+    };
+    let angle: HalfAngle = [[omega * start[0], end[0]], [omega * start[1], end[1]]];
+
+    // The radius d-q over the centre's denominator, in gamma=q/R.
+    let [dg, ng] = [
+        polynomial(0, 1, angle[0].to_vec())?,
+        polynomial(0, 1, angle[1].to_vec())?,
+    ];
+    let wg = denominator(&dg, &ng)?;
+    let [square, _, _] = sums(&dg, &ng)?;
+    let q = polynomial(0, 1, vec![0.0, big_r])?;
+    let section = square
+        .scale(first.side * spread)
+        .sub(&wg.scale(first.side * first.radius), bi)?
+        .sub(&wg.mul(&q, bi)?, bi)?;
+    let radius_num = radius_on_profile(&widen(section, input * extent), bi)?;
+
+    let [d, n] = [along_profile(angle[0])?, along_profile(angle[1])?];
+    let center_den = denominator(&d, &n)?;
+    let [_, cx, cy] = sums(&d, &n)?;
+    // The half angles of both walls' normals towards the ball, on the same side.
+    let (plus, minus) = ((k + same * length).abs(), (k - same * length).abs());
+    let other: HalfAngle = if hyperbola {
+        [angle[1].map(|v| v * minus), angle[0].map(|v| v * plus)]
+    } else {
+        [angle[0].map(|v| v * plus), angle[1].map(|v| v * minus)]
+    };
+    let facing = |[x, y]: HalfAngle, side: f64| {
+        if side > 0.0 {
+            [x, y]
+        } else {
+            [y.map(|v| -v), x]
+        }
+    };
+    let one = facing(angle, first.side);
+    let two = facing(other, second.side);
+    let dot = one[0][0] * two[0][0] + one[1][0] * two[1][0];
+    let size = (two[0][0] * two[0][0] + two[1][0] * two[1][0]).sqrt();
+    let scale = omega / size * if dot < 0.0 { -1.0 } else { 1.0 };
+    if !(scale.is_finite() && scale != 0.0) {
+        return Err(refuse("smooth fan angle leaves the open minor arc"));
+    }
+    let from = polynomial(1, 0, vec![1.0, 0.0])?;
+    let to = polynomial(1, 0, vec![0.0, 1.0])?;
+    let mix = |a: [f64; 2], b: [f64; 2]| -> Result<Bounded> {
+        let b = b.map(|v| v * scale);
+        from.mul(&along_profile(a)?, bi)?
+            .add(&to.mul(&along_profile(b)?, bi)?, bi)
+    };
+    let [circle_den, circle_x, circle_y] = sums(&mix(one[0], two[0])?, &mix(one[1], two[1])?)?;
+    let [n0, n1] = frame.wall_normals;
+    Ok(Sections {
+        origin: first.origin,
+        axes: [axis, across],
+        center: [
+            widen(cx.scale(spread), input * extent),
+            widen(cy.scale(spread), input * extent),
+        ],
+        reach: 1.0,
+        center_den,
+        radius_num,
+        circle: [circle_x, circle_y],
+        circle_den,
+        tip: [n0, (n0 + n1) / (1.0 + n0.dot(n1)), n1],
+        extent: first.origin.max_dimension() + second.origin.max_dimension() + extent,
+    })
+}
+
+/// Positive section radii and weights, and strictly advancing centres, certify
+/// a simple inward-moving circle family collapsing only at its floor contact.
+fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
+    let frame = offsets.frame();
+    let r = frame.corner_radius;
+    let big_r = frame.round_radius;
+    let apex = offsets.join_at_offset(big_r)?;
+    let bi = Binomials::new();
+    let (sections, reversed) = match offsets.walls() {
+        OffsetWalls::PlaneAndRound {
+            plane_side,
+            plane_normal,
+            round,
+        } => (
+            plane_sections(offsets, plane_side, plane_normal, round, &bi)?,
+            plane_side == 1,
+        ),
+        OffsetWalls::Rounds(walls) => (round_sections(offsets, walls, &bi)?, false),
+    };
+    let Sections {
+        origin,
+        axes: [e0, e1],
+        center: [cx, cy],
+        reach,
+        center_den,
+        radius_num,
+        circle: [circle_x, circle_y],
+        circle_den,
+        tip,
+        extent,
+    } = sections;
+    let profile = along_profile([1.0, 1.0])?;
+    let h = polynomial(0, 2, vec![big_r, 0.0, 0.0])?;
     let weight = center_den.mul(&profile, &bi)?.mul(&circle_den, &bi)?;
     if !positive(&weight) || weight.f.degrees() != (2, 10) {
         return Err(refuse("smooth fan has no positive homogeneous denominator"));
     }
-    let component = |c: f64, n0: f64, e: f64, up: f64| -> Result<Bounded> {
+    let component = |c: f64, x: f64, y: f64, up: f64| -> Result<Bounded> {
         let centre = center_den
             .scale(c)
-            .add(&cx.scale((distance + side * radius) * n0), &bi)?
-            .add(&cy.scale((distance + side * radius) * e), &bi)?;
-        let radial = circle_x.scale(n0).add(&circle_y.scale(e), &bi)?;
+            .add(&cx.scale(reach * x), &bi)?
+            .add(&cy.scale(reach * y), &bi)?;
+        let radial = circle_x.scale(x).add(&circle_y.scale(y), &bi)?;
         centre
             .mul(&profile, &bi)?
             .mul(&circle_den, &bi)?
@@ -190,9 +429,9 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
                 &bi,
             )
     };
-    let x = component(center.x, normal.x, tangent.x, frame.base_normal.x)?;
-    let y = component(center.y, normal.y, tangent.y, frame.base_normal.y)?;
-    let z = component(center.z, normal.z, tangent.z, frame.base_normal.z)?;
+    let x = component(origin.x, e0.x, e1.x, frame.base_normal.x)?;
+    let y = component(origin.y, e0.y, e1.y, frame.base_normal.y)?;
+    let z = component(origin.z, e0.z, e1.z, frame.base_normal.z)?;
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return Err(refuse("non-finite smooth fan control net"));
     }
@@ -201,8 +440,7 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
     let top = frame.base_normal * big_r;
     let numerator_error = x.err + y.err + z.err;
     let denominator_error = weight.err;
-    let frame_roundoff = gamma(128)
-        * (1.0 + frame.axis_origin.max_dimension() + center.max_dimension() + radius + big_r);
+    let frame_roundoff = gamma(128) * (1.0 + frame.axis_origin.max_dimension() + extent + big_r);
     for (index, (((&x, &y), &z), &weight)) in
         x.f.coefficients()
             .iter()
@@ -217,13 +455,10 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
         let mut point = computed;
         // Preserve boundary anchors exactly, at arithmetic rounding only.
         if column == 0 {
-            let radial = match row {
-                0 => normal,
-                1 => normal + tangent * t0,
-                2 => curved_normal,
-                _ => return Err(refuse("unexpected smooth fan transverse degree")),
-            };
-            point = frame.axis_origin - radial * r + top;
+            let radial = tip
+                .get(row)
+                .ok_or_else(|| refuse("unexpected smooth fan transverse degree"))?;
+            point = frame.axis_origin - *radial * r + top;
         } else if column == ROW - 1 {
             point = apex;
         }
@@ -259,7 +494,7 @@ fn fan_net(offsets: &CylindricalCornerOffsets) -> Result<FanNet> {
     for weight in &mut weights {
         *weight *= scale;
     }
-    if offsets.plane_side() == 1 {
+    if reversed {
         points = points.chunks_exact(ROW).rev().flatten().copied().collect();
         weights = weights.chunks_exact(ROW).rev().flatten().copied().collect();
     }
@@ -351,9 +586,7 @@ impl CylindricalCornerOffsets {
             tol,
         )?
         else {
-            return Err(refuse(
-                "smooth fan needs one planar and one cylindrical wall",
-            ));
+            return Err(refuse("smooth fan needs a cylindrical wall"));
         };
         let mut surface = Surface::from(derived.smooth_patch(base_is_rail0)?);
         let definition = CornerDefinition::tight_corner(k, base, tip, walls, derived.frame(), tol)?;
@@ -380,11 +613,16 @@ fn coordinate_roundoff(point: Point3, origin: Point3) -> f64 {
     gamma(64) * (1.0 + point.max_dimension() + origin.max_dimension())
 }
 
-/// Certifies a minor circular flank on its entire rational control net.
+/// Certifies a circular flank of less than one turn on its entire rational control net, and
+/// returns its length.
+///
+/// The weights are positive and the control points wind one way round the centre, each by less
+/// than half a turn. A line through the centre crosses the curve no more often than it crosses
+/// that polygon, so the curve winds the same way, without turning back.
 ///
 /// # Errors
 /// Those of topology lookup, trimming, conversion and evaluation. `Ok(None)` when
-/// any circle, hemisphere or monotonicity certificate is absent.
+/// any circle or winding certificate is absent.
 #[allow(clippy::too_many_arguments)]
 pub fn circular_flank_length(
     k: &Kernel,
@@ -405,20 +643,6 @@ pub fn circular_flank_length(
         return Ok(None);
     }
     let normal = normal.unitize()?;
-    let Some(curve) = edge::curve(target, edge_id)? else {
-        return Ok(None);
-    };
-    let interval = edge::interval(target, edge_id)?;
-    let start = curve.evaluate_point(k, interval.min())?;
-    let end = curve.evaluate_point(k, interval.max())?;
-    let a = start - center;
-    let b = end - center;
-    let angle = crate::math::det::atan2(a.cross(b).length(), a.dot(b));
-    if !(angle.is_finite() && angle > 0.0 && angle < core::f64::consts::PI) {
-        return Ok(None);
-    }
-    let hemisphere = (a.unitize()? + b.unitize()?).unitize()?;
-    let chord = (end - start).unitize()?;
     let Some(trimmed) = edge::create_trimmed_nurbs_curve(k, target, edge_id)? else {
         return Ok(None);
     };
@@ -441,26 +665,31 @@ pub fn circular_flank_length(
     {
         return Ok(None);
     }
-    let mut previous: Option<(f64, f64)> = None;
+    let mut previous: Option<(Vec3, f64)> = None;
+    let mut angle = 0.0_f64;
     for &point in &points {
         if !finite(point) {
             return Ok(None);
         }
         let rounding = coordinate_roundoff(point, center);
         let relative = point - center;
-        let progress = (point - start).dot(chord);
-        if !rounding.is_finite()
-            || relative.dot(normal).abs() > rounding
-            || relative.dot(hemisphere) <= rounding
-        {
+        if !rounding.is_finite() || relative.dot(normal).abs() > rounding {
             return Ok(None);
         }
         if let Some((before, before_rounding)) = previous {
-            if progress - before <= rounding + before_rounding {
+            let turn = before.cross(relative).dot(normal);
+            let error = rounding * before.length() + before_rounding * relative.length();
+            // The first step sets the way round.
+            if turn.abs() <= error || turn * angle < 0.0 {
                 return Ok(None);
             }
+            angle += crate::math::det::atan2(turn, before.dot(relative));
         }
-        previous = Some((progress, rounding));
+        previous = Some((relative, rounding));
+    }
+    let angle = angle.abs();
+    if !(angle.is_finite() && angle > 0.0 && angle < core::f64::consts::TAU) {
+        return Ok(None);
     }
     let homogeneous: Vec<[f64; 4]> = nurb
         .cpts()
