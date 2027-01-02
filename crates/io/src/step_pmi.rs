@@ -32,6 +32,7 @@ use cad_values::Vec3;
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
+use solidcraft_doc::persistent_name::EdgeName;
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
@@ -152,22 +153,21 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
         LinkSource::Face { .. } => link.face_name.clone(),
         _ => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
     };
-    // An edge's name is its faces' names, sorted and joined by `|`, `~n` numbering its pieces.
-    let named: Vec<usize> = name
-        .iter()
-        .flat_map(|n| n.split('~').next().unwrap_or_default().split('|').map(str::to_owned).collect::<Vec<_>>())
-        .filter_map(|n| annotated_face(b, &n))
-        .collect();
-    let candidates: Vec<usize> = if named.is_empty() {
-        (0..b.body.face_count()).filter(|f| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some()).collect()
+    // An edge's name is its faces' names, and a round's or chamfer's holds those of the edge it was made on.
+    let names = name.iter().filter_map(|n| EdgeName::parse(n).ok()).flat_map(|edge| edge.faces);
+    let named: Vec<(usize, bool)> = names.filter_map(|face| Some((annotated_face(b, &face.to_string())?, face.is_blend()))).collect();
+    let candidates: Vec<(usize, bool)> = if named.is_empty() {
+        let lies_on = |f: &usize| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some();
+        (0..b.body.face_count()).filter(lies_on).map(|f| (f, false)).collect()
     } else {
         named
     };
-    let mut faces: Vec<PmiFace> = candidates
-        .iter()
-        .filter(|f| !matches!(solidcraft_kernel::face_surface(&b.body, **f), Some(FaceSurface::Plane { .. })))
-        .map(|face| PmiFace { body: index, face: *face })
-        .collect();
+    let curved: Vec<(usize, bool)> =
+        candidates.into_iter().filter(|(f, _)| !matches!(solidcraft_kernel::face_surface(&b.body, *f), Some(FaceSurface::Plane { .. }))).collect();
+    // The edge between a hole's wall and its round or chamfer measures the wall.
+    let on_wall = curved.iter().any(|(_, blend)| !blend);
+    let mut faces: Vec<PmiFace> =
+        curved.into_iter().filter(|(_, blend)| !(on_wall && *blend)).map(|(face, _)| PmiFace { body: index, face }).collect();
     faces.sort();
     faces.dedup();
     if faces.is_empty() {
