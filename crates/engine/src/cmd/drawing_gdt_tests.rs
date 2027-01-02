@@ -5760,7 +5760,7 @@ fn pmi_written(s: &mut Session, params: Value) -> (Value, Vec<(String, Vec<Strin
             }
             let surface = get(item.params()[2].as_ref_id());
             match surface.name() {
-                "CYLINDRICAL_SURFACE" => format!("CYLINDRICAL_SURFACE {}", surface.params()[2].as_f64().unwrap()),
+                "CYLINDRICAL_SURFACE" => format!("CYLINDRICAL_SURFACE {}", (surface.params()[2].as_f64().unwrap() * 1e9).round() / 1e9),
                 name => format!("{name} {}", at(surface.params()[1].as_ref_id().unwrap())),
             }
         };
@@ -5984,6 +5984,213 @@ fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
             let got = written_measure(&text, name).to_degrees();
             assert!((got - want).abs() < 1e-6, "{value} {tolerance}: {name} {got}, not {want}");
         }
+    }
+}
+
+/// #46904: a Ø on the outer edge of a hole's chamfer or round was left out of the STEP file, its edge's
+/// name read only as far as the first face. It is written on that chamfer's or round's face; one on the
+/// edge they share with the hole's wall, and one on the hole's other rim, on the wall alone.
+#[test]
+fn a_diameter_on_each_rim_of_a_chamfered_or_rounded_hole_is_in_step() {
+    for (command, size, surface) in [("solid.chamfer", "distance", "CONICAL_SURFACE"), ("solid.fillet", "radius", "TOROIDAL_SURFACE")] {
+        let wall = "CYLINDRICAL_SURFACE";
+        for (rim, on, diameter) in [([33, 0, 15], surface, 14.0), ([34, 1, 15], wall, 12.0), ([34, 40, 15], wall, 12.0)] {
+            let mut s = model_fixture();
+            run(&mut s, command, json!({"edges": [[34, 0, 15]], size: 1}));
+            let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+            let entities = json!([{"edge": rim, "body": "Box"}]);
+            let made = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [60, 30]}));
+            assert!((made["measured"].as_f64().unwrap() - diameter).abs() < 1e-6, "{command}, {rim:?}: {made}");
+            let (reply, written, _) = pmi_written(&mut s, json!({}));
+            let faces: Vec<&str> = written.iter().flat_map(|(_, faces)| faces).filter_map(|face| face.split(' ').next()).collect();
+            assert_eq!(faces, [on], "{command}, {rim:?}: {reply}");
+            assert!(reply["dimensions"] == 1 && reply.get("not_written").is_none(), "{command}, {rim:?}: {reply}");
+        }
+    }
+}
+
+/// The R of a box's rounded corner was left out the same way (#46904): its arc's name holds the two
+/// sides' names as well. And in a shell, the edge between a round's inner side and the wall under it
+/// measures that wall, as its outer one does.
+#[test]
+fn a_rounded_corners_radius_and_a_shelled_rounds_inner_rim_are_in_step() {
+    let mut s = model_fixture();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // the middle of the corner's arc on the top face, 5 mm from its centre (5, 5)
+    let middle = 5.0 - 12.5_f64.sqrt();
+    let arc = json!([{"edge": [middle, middle, 30.0], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": arc, "type": "radius", "text_at": [-10, -10]}));
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    let [(_, faces)] = written.as_slice() else { panic!("one size: {reply}") };
+    assert_eq!(faces, &["CYLINDRICAL_SURFACE 5"], "{reply}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -30, 0], "length": 80, "width": 60, "height": 4, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "base": [0, 0, 4], "operation": "join", "targets": ["Box"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 24]], "radius": 5}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 20, 0]], "thickness": 2}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let rim = json!([{"edge": [18, 0, 19], "body": "Box"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [30, 40]}));
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    let [(_, faces)] = written.as_slice() else { panic!("one size: {reply}") };
+    assert_eq!(faces, &["CYLINDRICAL_SURFACE 18"], "{reply}");
+}
+
+/// A groove cut later parts the hole's wall in two, and its name then finds no single face (#46904). A Ø
+/// on the edge it shares with its chamfer or round was written on both, and one on the edge of a hole with
+/// neither was left out. Each is on the wall's piece there.
+#[test]
+fn a_diameter_stays_on_the_wall_that_a_later_groove_parts() {
+    for (command, size, rim) in [("solid.chamfer", "distance", [34, 1, 15]), ("solid.fillet", "radius", [34, 1, 15]), ("", "", [34, 0, 15])] {
+        let mut s = model_fixture();
+        if !command.is_empty() {
+            run(&mut s, command, json!({"edges": [[34, 0, 15]], size: 1}));
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30]}));
+        let groove = json!({"radius": 9, "height": 4, "base": [40, 15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+        run(&mut s, "solid.cylinder", groove);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        let [(_, faces)] = written.as_slice() else { panic!("{command}, one size: {reply}") };
+        assert_eq!(faces, &["CYLINDRICAL_SURFACE 6"], "{command}: {reply}");
+    }
+}
+
+/// A `2×` on one of two like holes, each with a chamfer at both ends, is on the two holes. Where a groove
+/// leaves one of them in two pieces, the pieces are two like holes to the kernel, and the `2×` is left out
+/// (#46904). Other holes may be in pieces: of one through two arms and one in the front arm only, all alike,
+/// a `3×` on the last is on the three. And two through both arms are four, also where the front of the block is
+/// in two pieces, one of them told by its rounded corner.
+#[test]
+fn a_counted_diameter_does_not_take_the_pieces_of_one_hole_for_two() {
+    let through = json!({"radius": 4, "height": 42, "base": [60, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+    let front = json!({"radius": 4, "height": 15, "base": [60, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+    let groove = ("solid.cylinder", json!({"radius": 6, "height": 4, "base": [20, 18, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let slot = ("solid.box", json!({"corner": [-1, 10, 5], "length": 82, "width": 20, "height": 32, "operation": "cut", "targets": ["Box"]}));
+    let corner = ("solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5}));
+    let front_slot = ("solid.box", json!({"corner": [40, -1, -1], "length": 4, "width": 5, "height": 32, "operation": "cut", "targets": ["Box"]}));
+    let both_ends = json!([[16, 0, 15], [56, 0, 15], [16, 40, 15], [56, 40, 15]]);
+    for (second, chamfered, before, rim, count, after, written) in [
+        (&through, &both_ends, vec![], [16, 1, 15], 2, None, true),
+        (&through, &both_ends, vec![], [16, 1, 15], 2, Some(&groove), false),
+        (&through, &both_ends, vec![&groove], [16, 1, 15], 2, None, false),
+        (&through, &both_ends, vec![&groove], [16, 18, 15], 2, None, false),
+        (&through, &json!([]), vec![], [16, 0, 15], 2, Some(&groove), false),
+        (&front, &json!([[16, 0, 15], [16, 40, 15], [56, 0, 15]]), vec![&slot], [56, 1, 15], 3, None, true),
+        (&through, &json!([]), vec![&corner, &slot, &front_slot], [16, 0, 15], 4, None, true),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+        let first = json!({"radius": 4, "height": 42, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+        run(&mut s, "solid.cylinder", first);
+        run(&mut s, "solid.cylinder", second.clone());
+        if chamfered.as_array().is_some_and(|edges| !edges.is_empty()) {
+            run(&mut s, "solid.chamfer", json!({"edges": chamfered, "distance": 1}));
+        }
+        for (command, cut) in &before {
+            run(&mut s, command, cut.clone());
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let entities = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [15, 40]}));
+        let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+        run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "count": count}));
+        if let Some((command, cut)) = after {
+            run(&mut s, command, cut.clone());
+        }
+        let (reply, _, _) = pmi_written(&mut s, json!({}));
+        let what = format!("{count}× at {rim:?}, chamfered at {chamfered}, cut before {before:?}, after {after:?}: {reply}");
+        if written {
+            assert!(reply["dimensions"] == 1 && reply.get("not_written").is_none(), "{what}");
+        } else {
+            assert_eq!(reply["dimensions"], 0, "{what}");
+            assert!(reply["not_written"][0].as_str().unwrap().contains(&format!("is in pieces, so its {count}× is not checked")), "{what}");
+        }
+    }
+}
+
+/// The R of a rounded corner stays on the corner when a later cut parts a face of its arc. A channel
+/// through the arc's middle leaves the top in two pieces, and the corner's round ends at the channel's own
+/// wall, which the R was written on as well (#46904). A notch leaves the corner's round itself in two,
+/// under a round of the top's edges: the R is on both rounds as without the notch.
+#[test]
+fn a_rounded_corners_radius_stays_on_it_when_a_later_cut_parts_its_faces() {
+    let channel = ("solid.cylinder", json!({"radius": 3.5, "height": 42, "base": [4, -1, 31], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let notch = ("solid.box", json!({"corner": [-1, -1, 12], "length": 9, "width": 9, "height": 4, "operation": "cut", "targets": ["Box"]}));
+    for (top_rounded, (command, cut), on) in
+        [(false, channel, vec!["CYLINDRICAL_SURFACE"]), (true, notch, vec!["CYLINDRICAL_SURFACE", "TOROIDAL_SURFACE"])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 15]], "radius": 5}));
+        if top_rounded {
+            run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1}));
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let middle = 5.0 - 12.5_f64.sqrt();
+        let arc = json!([{"edge": [middle, middle, if top_rounded { 29.0 } else { 30.0 }], "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": arc, "type": "radius", "text_at": [-10, -10]}));
+        run(&mut s, command, cut);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        let [(_, faces)] = written.as_slice() else { panic!("{command}, one size: {reply}") };
+        assert!(faces.iter().any(|face| face == "CYLINDRICAL_SURFACE 5"), "{command}: {faces:?}, {reply}");
+        let mut kinds: Vec<&str> = faces.iter().filter_map(|face| face.split(' ').next()).collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, on, "{command}: {faces:?}, {reply}");
+    }
+}
+
+/// A tolerance of 0, as one at maximum material can be, isn't written yet: it is listed in `not_written`,
+/// and the file is written with the Ø it is on. The kernel refused the whole file for it.
+#[test]
+fn a_tolerance_of_0_is_left_out_of_step_and_the_rest_is_written() {
+    for (chamfered, rim) in [(false, [34, 0, 15]), (true, [33, 0, 15])] {
+        let mut s = model_fixture();
+        if chamfered {
+            run(&mut s, "solid.chamfer", json!({"edges": [[34, 0, 15]], "distance": 1}));
+        }
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [60, 30]}));
+        let mut frame = json!({"plane": plane, "controls": {"dimension": "k1"}, "at": [70, 10], "characteristic": "straightness"});
+        frame.as_object_mut().unwrap().extend(json!({"tolerance_mm": 0, "diameter": true, "material": "maximum"}).as_object().unwrap().clone());
+        run(&mut s, "annotation.frame.add", frame);
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert!(written.len() == 1 && reply["dimensions"] == 1 && reply["tolerances"] == 0, "chamfered {chamfered}: {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("a tolerance of 0"), "chamfered {chamfered}: {reply}");
+    }
+}
+
+/// A distance from the centre of a circle on a chamfer, a round or a cone isn't written, as only a
+/// cylinder's axis is: it is listed in `not_written`, and the file is written with the circle's Ø. The
+/// kernel refused the whole file for a hole cut as a cone.
+#[test]
+fn a_distance_from_a_centre_on_no_cylinder_is_left_out_of_step_and_the_rest_is_written() {
+    let cone = json!({"radius": 10, "top_radius": 7, "height": 40, "base": [40, 0, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+    let cases = [
+        ("solid.cone", cone, [30, 0, 15], "CONICAL_SURFACE"),
+        ("solid.chamfer", json!({"edges": [[34, 0, 15]], "distance": 1}), [33, 0, 15], "CONICAL_SURFACE"),
+        ("solid.fillet", json!({"edges": [[34, 0, 15]], "radius": 1}), [33, 0, 15], "TOROIDAL_SURFACE"),
+    ];
+    for (command, params, rim, surface) in cases {
+        let mut s = model_fixture();
+        run(&mut s, command, params);
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let entities = json!([{"edge": rim, "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "diameter", "text_at": [60, 30]}));
+        let curves = &s.doc.annotations.planes[0].sketch.curves;
+        let circle = curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+        let ends = json!([format!("{circle}.center"), {"edge": [0, 0, 15], "body": "Box"}]);
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [20, -15]}));
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        let [(_, faces)] = written.as_slice() else { panic!("{command}, one size: {reply}") };
+        assert!(faces.len() == 1 && faces[0].starts_with(surface), "{command}: {faces:?}, {reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("only a cylinder's axis is written"), "{command}: {reply}");
     }
 }
 
