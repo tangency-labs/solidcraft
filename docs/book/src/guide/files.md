@@ -530,7 +530,7 @@ runs: holes filled over their own corners, doubled, flipped and stray facets put
 the repair cannot close is refused, naming the edges left. Solids that touch along a shared edge
 are refused too, as the repair cannot tell where to part them; solids a hair apart there stay
 apart. Round ones that share a line, like two cylinders side by side, are closed where that cuts no
-more than 1 % off either of them.
+more than 1 % off each of them, all its lines together.
 
 Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
 the selected mesh. The reply names the source in its component, its triangle count and
