@@ -2455,9 +2455,25 @@ impl Session {
     /// Weld `id`'s settings, what is set on its symbol by hand read in its corners; its symbol as the view
     /// draws it before that; and the design's length unit in mm. None where it has no symbol.
     fn weld_symbol_built(&self, id: u64) -> Option<(WeldSettings, solidcraft_feature_weld::symbol_drawing::Weld, f64)> {
+        let weld = self.doc.welds.iter().find(|w| w.id == id)?;
+        let (s, built, _, unit) = self.weld_symbol_as_drawn(weld, false)?;
+        Some((s, built, unit))
+    }
+
+    /// `weld`'s settings (with any by-hand throats read in its corners), its symbol as the view
+    /// draws it before by-hand overrides, its cached builder notices, and the design's length unit
+    /// in mm. `None` when the weld is suppressed, its symbol is deleted, or it has no symbol.
+    /// `saved_symbol`: preserve a whole symbol saved otherwise than `weld.settings` give it.
+    pub(crate) fn weld_symbol_as_drawn(
+        &self,
+        weld: &solidcraft_doc::weld::WeldRecord,
+        saved_symbol: bool,
+    ) -> Option<(WeldSettings, solidcraft_feature_weld::symbol_drawing::Weld, Option<Arc<[WeldNotice]>>, f64)> {
         use solidcraft_doc::weld_build::{fillet_legs_per_throat, hole_shut, plug_hole, plug_parts, seam_is_stake, stake_size};
-        let weld = self.doc.welds.iter().find(|w| w.id == id && !w.suppressed && !w.symbol_deleted)?;
-        let told = self.weld_notices(id);
+        if weld.suppressed || weld.symbol_deleted {
+            return None;
+        }
+        let told = self.weld_notices(weld.id);
         // (the parts, and the picks on them, where they are now: as the view draws the symbol)
         let world = if self.shown_apart() { None } else { self.world_state().ok() };
         let state = world.unwrap_or_else(|| self.model.state());
@@ -2466,8 +2482,9 @@ impl Session {
         let s = &s;
         let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let unit = solidcraft_doc::expr::unit_info(solidcraft_doc::expr::length_unit_or_mm(&self.doc.units)).map_or(1.0, |(_, mm)| mm);
+        let saved = saved_symbol.then_some(weld.symbol.as_ref()).flatten();
         // the symbol as the view draws it, before what is set by hand
-        let mut built = s.symbol_in_view(None, told.as_deref().unwrap_or_default(), || fillet_legs_per_throat(s, &parts), unit)?;
+        let mut built = s.symbol_in_view(saved, told.as_deref().unwrap_or_default(), || fillet_legs_per_throat(s, &parts), unit)?;
         if seam_is_stake(s, &parts) {
             built = built.as_stake(stake_size(s, &parts), unit);
         }
@@ -2478,7 +2495,7 @@ impl Session {
                 built = built.as_hole_shut();
             }
         }
-        Some((s.by_hand_in_corners(|| fillet_legs_per_throat(s, &parts), unit), built, unit))
+        Some((s.by_hand_in_corners(|| fillet_legs_per_throat(s, &parts), unit), built, told, unit))
     }
 
     /// What weld `id`'s builder told of it, where this session holds beads that built from its

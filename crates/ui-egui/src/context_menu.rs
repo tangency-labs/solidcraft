@@ -5802,8 +5802,16 @@ mod tests {
         for name in SYMBOL_STANDARDS {
             let all = |h: &crate::scenario::Harness| h.app.session.doc.welds.iter().map(|w| w.settings.symbol_standard.clone()).collect::<Vec<_>>();
             let before = all(&h);
+            h.app.status = None;
             match h.app.run("weld.standard", json!({ "standard": name })) {
-                Ok(_) => assert!(all(&h).iter().all(|own| own == name), "{name}"),
+                Ok(reply) => {
+                    assert!(all(&h).iter().all(|own| own == name), "{name}");
+                    if *name == "gost_2_312_72" {
+                        assert!(reply["notes"].as_array().is_some_and(|n| !n.is_empty()), "{reply}");
+                        let status = h.app.status.as_ref().expect("GOST notice shown in status");
+                        assert!(status.0.contains("W1") && status.0.contains(*name) && !status.2, "{status:?}");
+                    }
+                }
                 Err(why) => assert_eq!(all(&h), before, "{name}: {why}"),
             }
         }

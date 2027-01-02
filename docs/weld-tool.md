@@ -124,12 +124,16 @@ joint's own angle and with its own face (an a5 fillet becomes a 7.1 leg at a rig
 angle, a 10 leg at 120°), so its bead stays the same; a new fillet in an AWS design
 is sized so too. A weld whose joints meet at different angles, where no one leg
 keeps the throat, refuses the switch, named. Every weld switches or none
-does: a weld whose symbol still has no form under the new standard (a deep
-penetration fillet under AWS) refuses the switch, named. Clearing is allowed only in a design with no welds; new welds
+does under ISO or AWS: a weld whose symbol still has no form under the new
+standard (a deep penetration fillet under AWS) refuses the switch, named. Under
+JIS, GB/T or GOST the switch succeeds and `notes` names each weld the standard
+cannot draw (such as unequal fillet legs under GB/T, intermittent lengths
+without a count under JIS, or a weld without `joint_standard` and `weld_code`
+under GOST), as `weld.create` does. Clearing is allowed only in a design with no welds; new welds
 then fall back to the preference. The preference itself reinterprets nothing: each new graphic
 saves `symbol_standard` when it is made. The panel uses the same
-convention: ISO A puts the identification line above for arrow side and below
-for other side. All conventions keep the arrow leader. The symbol and shared
+convention: ISO A puts the dashed identification line below the continuous
+reference line, whichever side is welded. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed
 icon-and-label button at the left, using the existing weld bead icon; **Cancel**
 and **OK** form the normal pair on the right. At narrow widths the left label

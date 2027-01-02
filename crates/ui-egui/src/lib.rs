@@ -3235,6 +3235,13 @@ impl SolveApp {
                         self.set_status(n.to_string(), false);
                     }
                 }
+                // Welds whose symbol the new standard cannot draw (JIS, GB/T or GOST): say each, so
+                // every one is in Messages and the last is on the status line.
+                "weld.standard" => {
+                    for note in v.get("notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_localized_status(note.to_string(), false);
+                    }
+                }
                 "mesh.reduce" => {
                     if let (Some(original), Some(target), Some(achieved)) = (
                         v.get("original_triangles").and_then(Value::as_u64),
