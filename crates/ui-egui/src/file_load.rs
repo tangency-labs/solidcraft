@@ -5724,12 +5724,15 @@ M30
 
     /// A batch lists, and its status says, that a sheet it wrote has the mass of another configuration than
     /// it shows, also when a later sheet can't be written (#43638). Here the first sheet shows `Thin`,
-    /// which isn't active, and the second the design as it is. The refusal of the second has no full stop:
-    /// it gets that of the language before the next sentence.
+    /// which isn't active, and the second the design as it is. A refusal of the second with no full stop
+    /// gets that of the language before the next sentence, and one that ends its line doesn't get a second.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_selected_sheet_batch_says_when_a_sheet_is_of_another_configuration() {
-        for (refused, language, stop) in [(false, "en", ""), (true, "en", "."), (true, "ja", "。")] {
+        const REFUSED: &str = "synthetic export refusal";
+        const LINE: &str = "synthetic export refusal.\n";
+        for (refusal, language, stop) in [(None, "en", ""), (Some(REFUSED), "en", "."), (Some(REFUSED), "ja", "。"), (Some(LINE), "en", "")] {
+            let refused = refusal.is_some();
             let mut h = crate::scenario::Harness::new();
             let _language = solidcraft_ui_text::scope(language);
             let mut session = Session::default();
@@ -5753,11 +5756,11 @@ M30
             let path = |name: &str| h.dir.join(name).to_string_lossy().into_owned();
             let files = sheets.iter().copied().zip(["thin.svg", "as-it-is.svg"].map(path)).collect();
             let batch = SheetBatch { drawing: id, format: "svg", files, stamp: None, lines: Default::default() };
-            if refused {
+            if let Some(refusal) = refusal {
                 let second = batch.files[1].1.clone();
                 session.set_command_check(Some(Arc::new(move |id, params, _| {
                     if id == "drawing.export" && params["path"].as_str() == Some(second.as_str()) {
-                        return Err("synthetic export refusal".into());
+                        return Err(refusal.into());
                     }
                     Ok(())
                 })));
@@ -5773,8 +5776,9 @@ M30
             assert_eq!(result["exports"][0]["other_configuration"], json!(found), "{response}");
             let said = match before {
                 Some(error) => {
-                    assert!(error.ends_with("synthetic export refusal"), "{error}");
-                    solidcraft_ui_text::format("drawing_export.status_other_configuration", &[("status", &format!("{error}{stop}"))])
+                    assert!(error.ends_with(refusal.unwrap()), "{error:?}");
+                    let ended = format!("{}{stop}", error.trim_end());
+                    solidcraft_ui_text::format("drawing_export.status_other_configuration", &[("status", &ended)])
                 }
                 None => {
                     let folder = h.dir.to_string_lossy().into_owned();

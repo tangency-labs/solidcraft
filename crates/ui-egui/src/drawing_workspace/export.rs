@@ -142,9 +142,10 @@ pub(crate) fn shows_other_configuration(reply: &Value) -> bool {
 
 /// `text` of `status`: a sentence after what `status` says. A status can end in the reason of a refused
 /// command or of the system, which often has no full stop. It gets the one `text` ends with, so that of
-/// its language.
+/// its language. Blanks and line ends after the reason are dropped.
 pub(crate) fn said_after(status: &str, text: impl Fn(&str) -> String) -> String {
     const ENDS: [char; 8] = ['.', '!', '?', '…', '。', '！', '？', '؟'];
+    let status = status.trim_end();
     let said = text(status);
     match said.chars().next_back() {
         Some(stop) if ENDS.contains(&stop) && !status.ends_with(ENDS) => text(&format!("{status}{stop}")),
