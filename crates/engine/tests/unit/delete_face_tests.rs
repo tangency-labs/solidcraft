@@ -1427,9 +1427,9 @@ fn a_flat_strip_of_a_chamfer_goes_alone_and_the_round_one_beside_it_next() {
 /// seam of the round's surface (39 degrees round the boss from +X), so the body holds it as two
 /// faces, and picking it was refused.
 ///
-/// Either half comes off with one pick, and the note says where a face not picked went too. The
-/// sharp part is a plate 60 x 24 x 10 and the strip |y| < 12 of the boss's disc over 20, and with
-/// one half left on it has half of what the rounds add.
+/// Either half comes off with one pick. No note says that the other of its two faces went too: they
+/// are shown as one face (#46083). The sharp part is a plate 60 x 24 x 10 and the strip |y| < 12 of
+/// the boss's disc over 20, and with one half left on it has half of what the rounds add.
 #[test]
 fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
     let part = || {
@@ -1455,10 +1455,8 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         let (sin, cos) = cad_geom::det::sin_cos(turn.to_radians());
         [(15.0 + low) * cos, (15.0 + low) * sin, low]
     };
-    let rest = "Delete Face: also removed 1 face (the rest of the same curved face)";
-    let picks: [(&[f64], f64, bool); 5] =
-        [(&[180.0], 0.5, false), (&[10.0], 0.5, true), (&[44.0], 0.5, true), (&[10.0, 44.0], 0.5, false), (&[180.0, 10.0], 0.0, true)];
-    for (turns, left, grew) in picks {
+    let picks: [(&[f64], f64); 5] = [(&[180.0], 0.5), (&[10.0], 0.5), (&[44.0], 0.5), (&[10.0, 44.0], 0.5), (&[180.0, 10.0], 0.0)];
+    for (turns, left) in picks {
         let mut s = part();
         let added = volume(&mut s, "P") - sharp;
         assert!(added > 100.0, "the rounds are there: {added}");
@@ -1468,7 +1466,7 @@ fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
         assert!((v - want).abs() < 1e-5, "{turns:?}: {v}, want {want}");
         let id = done["feature"].as_u64().unwrap();
         let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|grown| grown.notice()));
-        assert_eq!(said.as_deref(), grew.then_some(rest), "{turns:?}");
+        assert_eq!(said, None, "{turns:?}");
         let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
         assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
     }
