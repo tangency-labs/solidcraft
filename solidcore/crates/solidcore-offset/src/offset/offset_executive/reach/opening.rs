@@ -294,6 +294,10 @@ fn rim_pieces(
     follow_rim(k, b, faceuse, e, [face, wall], &mut |_, _, _| Ok(false))
 }
 
+/// Whether a rim may end at a vertex, asked with the piece of it that leads there, the vertex and
+/// its edges.
+type RimEnds<'a> = dyn FnMut(EdgeId, VertexId, &[EdgeId]) -> Result<bool> + 'a;
+
 /// The edges between the open face `face`, of face use `faceuse`, and `wall`, or another face on
 /// the wall's surface, that `e` leads to from vertex to vertex. Where an edge of another face comes
 /// in at one of those vertices, `ends` says whether the rim may end there, asked with the piece
@@ -310,7 +314,7 @@ fn follow_rim(
     faceuse: FaceuseId,
     e: EdgeId,
     [face, wall]: [FaceId; 2],
-    ends: &mut dyn FnMut(EdgeId, VertexId, &[EdgeId]) -> Result<bool>,
+    ends: &mut RimEnds<'_>,
 ) -> Result<BTreeSet<EdgeId>> {
     let mut walls = BTreeSet::from([wall]);
     let mut beside = Vec::new();

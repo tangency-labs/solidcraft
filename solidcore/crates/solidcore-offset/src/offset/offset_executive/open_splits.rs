@@ -82,6 +82,9 @@ pub(super) enum OpenSplits<'a> {
 /// An edge between two open faces on one surface, and the two faces.
 type Split = (EdgeId, [FaceId; 2]);
 
+/// Open faces, each with how it holds a crossing, and the walls of those crossings.
+type HeldCrossings = (Vec<(FaceId, Held)>, Vec<FaceId>);
+
 /// A wall whose offset is certified to cross the surface of an open face beside it.
 struct Met {
     open: FaceId,
@@ -645,7 +648,7 @@ fn held_crossings(
     open: &[FaceId],
     past: &[FaceId],
     wall: f64,
-) -> Result<(Vec<(FaceId, Held)>, Vec<FaceId>)> {
+) -> Result<HeldCrossings> {
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
     let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
     let (mut held, mut walls) = (Vec::new(), Vec::new());
