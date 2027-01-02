@@ -1041,6 +1041,191 @@ fn ok_takes_the_previews_round_and_builds_it_no_more() {
     assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
 }
 
+/// Open Shell on the block's top face with a wall of `thickness` mm, its preview in.
+fn shell_window(h: &mut Harness, thickness: &str) {
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Block", "point": [20, 15, 20]}]})).unwrap();
+    h.app.start("solid.shell");
+    h.frames(2);
+    shell_wall(h, thickness);
+    until_previewed(h);
+}
+
+fn shell_wall(h: &mut Harness, mm: &str) {
+    let Some(crate::dialogs::Kind::Shell { thickness }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Shell window") };
+    *thickness = mm.into();
+}
+
+/// A block with two upright edges rounded a hair more than a wall of 2 mm, whose Shell then says that
+/// the corners inside stay sharp.
+fn rounded_block() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 0, 10], [40, 30, 10]], "radius": 2.00001})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// #46184: OK after a Shell's live preview takes the preview's Shell and builds it no more, and the
+/// design is the one the command makes: the same faces by name, the same size and warning, one Undo
+/// step, and the same when saved and opened again. With the wall changed after the preview, OK
+/// builds the wall the window shows.
+#[test]
+fn ok_takes_the_previews_shell_and_builds_it_no_more() {
+    if one_core("ok_takes_the_previews_shell_and_builds_it_no_more") {
+        return;
+    }
+    let part = |h: &mut Harness| {
+        let faces = h.app.run("model.faces", json!({"body": "Block"})).unwrap();
+        let warnings: Vec<_> = h.app.session.model.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect();
+        (faces, h.app.run("inspect.measure", json!({})).unwrap()["total"].clone(), warnings)
+    };
+    for (previewed, wanted) in [("2", "2"), ("2", "3")] {
+        let mut h = rounded_block();
+        let (undo, before) = (h.app.session.undo.len(), part(&mut h));
+        shell_window(&mut h, previewed);
+        let ok = built(&h);
+        shell_wall(&mut h, wanted);
+        // (OK itself, with no frame between: a frame would preview the new wall first)
+        let d = h.app.dialog.as_ref().unwrap();
+        let mut applying = crate::dialogs::begin_applying(&h.app, d).expect("OK computes beside the window");
+        let prepared = match applying.ready.take() {
+            Some(ready) => ready,
+            None => applying.done.recv_timeout(Duration::from_secs(300)).expect("OK answers"),
+        };
+        drop(applying);
+        assert_eq!(built(&h) - ok, usize::from(previewed != wanted), "a wall of {wanted} previewed at {previewed}");
+        h.app.session.accept_commands(prepared.unwrap()).unwrap();
+        h.app.dialog = None;
+        h.frames(2);
+        let made = part(&mut h);
+
+        let mut by_command = rounded_block();
+        by_command.app.run("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": wanted, "body": "Block"})).unwrap();
+        assert_eq!(made, part(&mut by_command), "a wall of {wanted} previewed at {previewed}");
+        let told = made.2.iter().any(|(_, warning)| warning.is_some());
+        assert_eq!(told, wanted == "2", "the sharp corners inside are told: {:?}", made.2);
+
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(part(&mut h), before);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(part(&mut h), made);
+
+        let path = h.dir.join("shelled.solidcraft");
+        h.app.session.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut opened = Harness::new();
+        opened.app.session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(part(&mut opened), made, "saved and opened again");
+    }
+}
+
+/// #46184: the same through the window's own OK button.
+#[test]
+fn the_ok_button_applies_the_previews_shell() {
+    if one_core("the_ok_button_applies_the_previews_shell") {
+        return;
+    }
+    let mut h = rounded_block();
+    shell_window(&mut h, "2");
+    let ok = built(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(built(&h), ok, "OK built the Shell again");
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// Block `A` past both sides of the YZ plane, with the cut `Pocket` in its top, and block `B`
+/// overlapping its far end.
+fn block_to_copy() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"corner": [-10, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "A"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [-5, 5, 10], "radius": 1.5, "height": 20, "operation": "cut", "name": "Pocket"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [25, 5, 5], "length": 20, "width": 10, "height": 10, "body_name": "B"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// #46248: OK in the windows of Combine, Mirror and Rectangular Pattern takes what the live preview
+/// built and builds nothing, and the design is the one the same commands make without a preview: the
+/// same faces by name, sizes and warnings, one Undo step, Undo and Redo, and the same when saved and
+/// opened again.
+#[test]
+fn ok_takes_the_previews_combine_mirror_and_pattern() {
+    use solidcraft_engine::Sel;
+    if one_core("ok_takes_the_previews_combine_mirror_and_pattern") {
+        return;
+    }
+    let part = |h: &mut Harness| {
+        let names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let faces: Vec<_> = names.iter().map(|name| h.app.run("model.faces", json!({"body": name})).unwrap()).collect();
+        let told: Vec<_> = h.app.session.model.results.iter().map(|r| (r.error.clone(), r.warning.clone())).collect();
+        (names, faces, h.app.run("inspect.measure", json!({})).unwrap()["total"].clone(), told)
+    };
+    let body = |name: &str| vec![Sel::Body { name: name.into() }];
+    for window in ["solid.combine", "solid.mirror", "solid.pattern.rectangular"] {
+        let mut h = block_to_copy();
+        let (undo, before) = (h.app.session.undo.len(), part(&mut h));
+        let pocket = h.app.session.doc.find_feature("Pocket").unwrap().id;
+        h.app.start(window);
+        h.frames(4);
+        if window == "solid.pattern.rectangular" {
+            h.step(&json!({"click": {"handle": "dialog:Object Type"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:Object Type:Features"}})).unwrap();
+        }
+        let d = h.app.dialog.as_mut().unwrap();
+        match &mut d.kind {
+            crate::dialogs::Kind::PatternRect { spacing, .. } => {
+                *spacing = "7".into();
+                d.inputs[0].items = vec![Sel::Feature { id: pocket }];
+                d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+            }
+            _ if window == "solid.mirror" => {
+                d.inputs[0].items = body("A");
+                d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+                d.extra.insert("combine".into(), json!(true));
+            }
+            _ => {
+                d.inputs[0].items = body("A");
+                d.inputs[1].items = body("B");
+            }
+        }
+        until_previewed(&mut h);
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let ok = built(&h);
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{window}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(built(&h), ok, "{window}: OK built it again");
+        let made = part(&mut h);
+        assert_ne!(made.2, before.2, "{window}: the part changed");
+        assert!(made.3.iter().all(|(error, _)| error.is_none()), "{window}: {:?}", made.3);
+
+        let mut by_command = block_to_copy();
+        for (command, params) in &cmds {
+            by_command.app.session.execute(command, params).unwrap();
+        }
+        assert_eq!(made, part(&mut by_command), "{window}");
+
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{window}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(part(&mut h), before, "{window}");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(part(&mut h), made, "{window}");
+
+        let path = h.dir.join("copied.solidcraft");
+        h.app.session.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut opened = Harness::new();
+        opened.app.session.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(part(&mut opened), made, "{window}: saved and opened again");
+    }
+}
+
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
 /// its face) previews, unchecked; OK takes that build, its check refuses it, and the window says
 /// exactly what OK says when it builds the round itself.

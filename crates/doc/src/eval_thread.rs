@@ -1570,12 +1570,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
         }
     }
-    if *modeled
-        && !doc.threads_as_symbols
-        && *tip == ThreadTip::None
-        && selected.len() > 1
-        && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature
-    {
+    if *modeled && !doc.threads_as_symbols && *tip == ThreadTip::None && selected.len() > 1 && threads_share_a_cut() {
         match cut_grouped(st, &selected, *continuous_flanks) {
             Ok(Some(next)) => {
                 *st = next;
@@ -1681,6 +1676,16 @@ fn groove_tool(
     Ok(tool)
 }
 
+/// Whether the feature under way leaves its checks to its end, so that the modelled threads it cuts
+/// may share one cut and one check. With the checks off they are cut one by one: not what
+/// [`kernel::Validation::EachFeature`] builds ([`kernel::not_recordable`]).
+fn threads_share_a_cut() -> bool {
+    if super::EVAL_VALIDATION.get() == kernel::Validation::Off {
+        kernel::not_recordable();
+    }
+    super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature
+}
+
 /// Separate external grooves on one body can share its cut and its final validity check.
 /// Unsupported or overlapping tool sets retain the ordinary per-face cutter.
 fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) -> Result<Option<ModelState>> {
@@ -1771,7 +1776,7 @@ fn tap_tools_apart(group: &[&ThreadOn]) -> bool {
 /// wall is set before the first groove: a wall set on a grooved body pays for each groove on it
 /// (docs/perf.md, "A modelled Thread on holes").
 pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flanks: bool) -> Result<Option<ModelState>> {
-    if ons.len() < 2 || super::EVAL_VALIDATION.get() != kernel::Validation::EachFeature {
+    if ons.len() < 2 || !threads_share_a_cut() {
         return Ok(None);
     }
     if ons

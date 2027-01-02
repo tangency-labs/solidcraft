@@ -1407,8 +1407,9 @@ impl DialogComputation {
         if let Some(joined) = app.evaluated_beside(d, &cmds) {
             session.prime(&joined);
         }
-        // The live preview built these commands: OK takes its build of a round or chamfer and
-        // runs only the check, which refuses what it refused before (#27101).
+        // The live preview built these commands: OK takes its build of a feature that allows it
+        // (a round, a mirror, ..) and runs only the check, which refuses what it refused before
+        // (#27101).
         if let Some(previewed) = app.preview.evaluated_for(&cmds, app.session.revision) {
             session.prime_also(previewed);
         }

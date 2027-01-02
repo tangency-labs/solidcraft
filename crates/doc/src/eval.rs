@@ -493,8 +493,7 @@ impl ModelBody {
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
     fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
-        // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
-        // check here: only features that never cut this way record it (`takes_unchecked_build`).
+        // A certified retry must rebuild a fast cut.
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (recipe, bop == BoolOp::Cut, &self.name, validation.id(), build_digest(kernel::rigor::rigor())).hash(&mut h);
@@ -508,6 +507,11 @@ impl ModelBody {
             && (validation != kernel::Validation::EachFeature
                 || c.left.as_ref().is_some_and(|b| kernel::failing_check(&b.body).is_ok_and(|check| check.passed())))
         {
+            // With checks off, the cut may never have been checked, and taking it leaves the
+            // feature no check: OK builds such a feature itself ([`UncheckedBuild`]).
+            if validation == kernel::Validation::Off {
+                kernel::not_recordable();
+            }
             return Ok(c.left);
         }
         let mut left = Some(self.traced());
@@ -4164,9 +4168,23 @@ fn same_context_but_checks(previous: u64, ctx: u64, validation: kernel::Validati
 }
 
 /// Features whose recorded preview build an `each_feature` evaluation can check and adopt
-/// ([`UncheckedBuild`]): rounds, chamfers and face offsets.
+/// ([`UncheckedBuild`]): rounds, chamfers, face offsets, shells, combined bodies, and patterns and
+/// mirrors of features or bodies. (The kernel checks the walls of a shell as it makes them, in a
+/// preview too: only what the feature does with them afterwards leaves a check.) A build that took
+/// another way than an `each_feature` one, or a cut a body remembers, says so itself
+/// ([`kernel::not_recordable`]).
 fn takes_unchecked_build(f: &Feature) -> bool {
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::OffsetFace { .. })
+    match &f.kind {
+        FeatureKind::Fillet { .. }
+        | FeatureKind::Chamfer { .. }
+        | FeatureKind::OffsetFace { .. }
+        | FeatureKind::Shell { .. }
+        | FeatureKind::Mirror { .. } => true,
+        // (tools placed by constraints, copied faces and placed components build other ways)
+        FeatureKind::Combine { placement, .. } => placement.is_empty(),
+        FeatureKind::Pattern { faces, components, .. } => faces.is_empty() && components.is_empty(),
+        _ => false,
+    }
 }
 
 impl EvalCache {
@@ -14730,12 +14748,12 @@ impl Model {
         matches!(self.preview, PreviewRigor::CertifiedDirect | PreviewRigor::AtRest)
     }
 
-    /// Under `Validation::Off`, build the rounds and chamfers as `each_feature` builds them, with
-    /// what each step combined kept on its result, unchecked ([`kernel::validating_recorded`]): a
-    /// live preview's. An `each_feature` model offered this one's results
-    /// ([`Model::prime_also`]) then takes such a build for the same feature on the same model
-    /// and only checks it, as its own build would have been checked (#27101): OK after a preview
-    /// does not build the feature again.
+    /// Under `Validation::Off`, build the features an `each_feature` evaluation may take
+    /// ([`takes_unchecked_build`]) as it builds them, with what each step combined kept on its
+    /// result, unchecked ([`kernel::validating_recorded`]): a live preview's. An `each_feature`
+    /// model offered this one's results ([`Model::prime_also`]) then takes such a build for the
+    /// same feature on the same model and only checks it, as its own build would have been checked
+    /// (#27101): OK after a preview does not build the feature again.
     pub fn set_records_unchecked(&mut self, on: bool) {
         self.records_unchecked = on;
     }
@@ -15816,7 +15834,7 @@ impl Model {
             .collect();
         let primed: Vec<Primed> = self.primed.iter().chain(retried.as_deref()).filter(|p| !self.no_cache && p.context == base_ctx).cloned().collect();
         // Copies evaluated under `Validation::Off` in this same context otherwise (a live
-        // preview's): their recorded builds of rounds and chamfers are taken and checked here
+        // preview's): their recorded builds ([`takes_unchecked_build`]) are taken and checked here
         // ([`UncheckedBuild`]).
         let primed_unchecked: Vec<Primed> = if validation == kernel::Validation::EachFeature && !self.no_cache {
             let off = validation_digest(kernel::Validation::Off) ^ validation_digest(validation);
@@ -44652,6 +44670,17 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// [`kernel::rigor::certified_retry_follows`], asked by a build that goes on another way when no
+/// certified run comes after this one. A live preview's fast run has none, where OK's has: what
+/// the preview then builds is not what OK would ([`kernel::not_recordable`]).
+fn certified_run_follows() -> bool {
+    let follows = kernel::rigor::certified_retry_follows();
+    if !follows && kernel::rigor::rigor() == kernel::rigor::Rigor::Fast {
+        kernel::not_recordable();
+    }
+    follows
+}
+
 /// Whether a kernel other than solidcore holds `body`: solidcore builds no size to compare with there.
 fn held_elsewhere(body: &kernel::Body) -> bool {
     body.held_body().is_some_and(|held| held.backend().0 != kernel::api::route::SOLIDCORE)
@@ -47017,8 +47046,8 @@ fn eval_feature_kind(
                             // the opened faces of the two bodies lie on each other there, which takes minutes where
                             // they are curved (the long side of a sweep).
                             if stay.is_ok()
-                                && kernel::rigor::certified_retry_follows()
                                 && matches!(&push, Err(e) if !rebuild_stopped(e) && !proofs_cannot_change(&f.kind, e))
+                                && certified_run_follows()
                             {
                                 push = kernel::with_rigor(kernel::rigor::Rigor::Certified, pushed);
                             }
@@ -47094,7 +47123,7 @@ fn eval_feature_kind(
                             Ok(made) => made,
                             Err(e) => {
                                 // (what the proofs may still build comes first)
-                                let last = !kernel::rigor::certified_retry_follows() || proofs_cannot_change(&f.kind, &e);
+                                let last = proofs_cannot_change(&f.kind, &e) || !certified_run_follows();
                                 return match if last && !rebuild_stopped(&e) { stepped() } else { Ok(None) } {
                                     Ok(Some(made)) => Ok(made),
                                     Err(stop) if rebuild_stopped(&stop) => Err(stop),

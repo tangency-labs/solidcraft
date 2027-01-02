@@ -3641,6 +3641,137 @@ fn a_rib_ending_over_a_hole_in_the_wall_builds() {
     }
 }
 
+/// #46248: OK takes what the preview of a Mirror built, but not the copy of a rib with a step beside a
+/// hole's edge: with "Certify geometry" off OK leaves that step to a certified run, which a preview
+/// does not have. OK then builds the copy itself, and the part is the one without a preview.
+#[test]
+fn ok_builds_the_mirrored_rib_over_a_hole_itself() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let bracket = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[-9,-30,-4],"length":49,"width":60,"height":4,"body_name":"Bracket"}));
+            run(&mut s, "solid.box", json!({"corner":[-9,-30,-1],"length":9,"width":60,"height":27,"operation":"join"}));
+            for y in [-12, 12] {
+                run(&mut s, "solid.cylinder", json!({"base":[-10,y,8],"axis":[1,0,0],"radius":3,"height":11,"operation":"cut"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-12,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"S"}));
+            let line = run(&mut s, "sketch.line", json!({"points":[[19, 1], [2, 18]]}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.rib", json!({"sketch":"S","curves":[line],"thickness":3,"extend":true,"name":"Rib"}));
+            run(&mut s, "document.certify_geometry", json!({"on": false}));
+            s
+        };
+        let mirror = ("solid.mirror", json!({"features":["Rib"],"plane":"XZ"}));
+        let (mut plain, mut s) = (bracket(), bracket());
+        run(&mut plain, mirror.0, mirror.1.clone());
+        let (_, previewed) = s.preview_evaluated(&[(mirror.0.to_string(), mirror.1.clone())]).unwrap();
+        let built = |s: &Session| s.model.cache.lock().unwrap().built;
+        let shown = built(&s);
+        s.prime_also(&previewed);
+        run(&mut s, mirror.0, mirror.1);
+        s.unprime();
+        // (the copy of the fast run, which its check refuses, and the certified one)
+        assert_eq!(built(&s) - shown, 2, "OK took the copy of the preview");
+        let part = |s: &mut Session| (volume(s), run(s, "model.faces", json!({"body":"Bracket"})));
+        assert_eq!(part(&mut s), part(&mut plain));
+    });
+}
+
+/// What OK's command `id` makes of `s` after the preview a window shows for it: its first pass, and
+/// the second one where that refusal asks for it, certified or at rest (#36093). With the preview's
+/// own words where it refuses, and how many features OK built.
+fn ok_after_its_preview(s: &mut Session, id: &str, p: &Value) -> (Option<String>, std::result::Result<(), String>, usize) {
+    let cmds = [(id.to_string(), p.clone())];
+    let mut shown = s.preview_evaluated(&cmds);
+    if let Err(first) = &shown {
+        let mut second = s.scratch();
+        match (first.is_unretried(), first.is_size_unsearched()) {
+            (true, _) => second.model.set_preview_certified(true),
+            (_, true) => second.model.set_preview_at_rest(true),
+            _ => {}
+        }
+        if second.model.is_preview_second_pass() {
+            shown = second.preview_evaluated(&cmds);
+        }
+    }
+    let built = |s: &Session| s.model.cache.lock().unwrap().built;
+    let before = built(s);
+    if let Ok((_, evaluated)) = &shown {
+        s.prime_also(evaluated);
+    }
+    let done = s.execute(id, p).map(drop).map_err(|e| e.to_string());
+    s.unprime();
+    (shown.err().map(|e| e.to_string()), done, built(s) - before)
+}
+
+/// #46248 with #36093: a copy of a round that is too large where it lands is refused by the preview
+/// with the words of OK, also where the first pass leaves the size that builds to a later one. The
+/// round is on a block, its copy on a slab that ends in a wider drum, whose top edge has a strip
+/// 3 mm wide to round on. A wall thicker than the block takes is refused in the same words too.
+#[test]
+fn a_refused_preview_of_a_copy_or_a_shell_says_what_ok_says() {
+    let mut searched_later = 0;
+    for (certify, radius) in [(true, 5.5), (true, 6.0), (false, 5.5), (false, 6.0)] {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let refused = [
+                ("solid.mirror", -103.0, json!({"features": ["Round"], "plane": {"origin": [0, -50, 0], "normal": [0, 1, 0]}})),
+                ("solid.pattern.rectangular", -100.0, json!({"features": ["Round"], "dir1": [0, -1, 0], "count1": 2, "spacing1": 100})),
+                ("solid.shell", -100.0, json!({"body": "Block", "faces": [[20, 15, 10]], "thickness": 16})),
+            ];
+            for (id, y, p) in refused {
+                let case = format!("{id}, certify {certify}, {radius} mm");
+                let mut s = Session::default();
+                run(&mut s, "document.certify_geometry", json!({"on": certify}));
+                run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+                run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 40, "width": 3, "height": 10, "body_name": "Slab"}));
+                let drum = json!({"base": [40, y + 1.5, 0], "radius": 4, "height": 10, "operation": "join", "targets": ["Slab"]});
+                run(&mut s, "solid.cylinder", drum);
+                if id != "solid.shell" {
+                    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 10]], "radius": radius, "name": "Round"}));
+                }
+                let first = s.preview_evaluated(&[(id.to_string(), p.clone())]).err().unwrap_or_else(|| panic!("{case}: refused"));
+                searched_later += usize::from(first.is_size_unsearched());
+                let (shown, done, _) = ok_after_its_preview(&mut s, id, &p);
+                let said = done.expect_err(&case);
+                assert_eq!(shown.as_deref(), Some(said.as_str()), "{case}");
+            }
+        });
+    }
+    assert!(searched_later > 0, "a first pass that leaves the size to a later one is among them");
+}
+
+/// #46248: OK takes the preview of the copies of an Emboss with no picked face (#23815). One on a
+/// picked face offsets that face, whose check a preview skips, so OK builds its copies itself. The
+/// part is the one it makes without a preview, either way.
+#[test]
+fn ok_makes_the_same_copies_of_an_emboss_after_its_preview() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (pick, mode) in [(None, "emboss"), (Some([5, 14, 20]), "emboss"), (Some([5, 14, 20]), "deboss")] {
+            let part = || {
+                let mut s = Session::default();
+                run(&mut s, "document.certify_geometry", json!({"on": false}));
+                run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 30, "height": 20, "body_name": "Part"}));
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Mark"}));
+                run(&mut s, "sketch.line", json!({"points": [[3, 13], [9, 13], [3, 17]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut emboss = json!({"sketch": "Mark", "depth": 1, "mode": mode, "name": "Mark1"});
+                if let Some(pick) = pick {
+                    emboss["face"] = json!(pick);
+                }
+                run(&mut s, "solid.emboss", emboss);
+                s
+            };
+            let copy = json!({"features": ["Mark1"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}});
+            let (mut plain, mut s) = (part(), part());
+            run(&mut plain, "solid.mirror", copy.clone());
+            let (shown, done, built) = ok_after_its_preview(&mut s, "solid.mirror", &copy);
+            assert_eq!((shown, done, built), (None, Ok(()), usize::from(pick.is_some())), "{mode}, {pick:?}: what OK built");
+            let faces = |s: &mut Session| (volume(s), run(s, "model.faces", json!({"body": "Part"})));
+            assert_eq!(faces(&mut s), faces(&mut plain), "{mode}, {pick:?}");
+        }
+    });
+}
+
 /// A rib at 45° over a shelf standing out of the wall keeps its whole volume (#43908): it has a
 /// step at the shelf's front edge, with no material behind it, and builds with the step there.
 /// The rib is `t` thick and runs from (0, c) on the wall down to (c, 0) on the floor, t c²/2 before
