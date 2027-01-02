@@ -247,8 +247,9 @@
 //!   it is built only where its normal is shown to vanish nowhere, with the strengths' fold
 //!   certificate ([`check_ring`]), and refused naming the two neighbours farthest apart
 //!   otherwise. With two curves across, which way round the others run is not read from their
-//!   order: the likeliest way is built first, and the next ones where it isn't shown regular
-//!   ([`ring_ways`]), whichever curve is given first. Nothing here shows whether two parts of
+//!   order: the likeliest way is built first, and the next ones only where it folds
+//!   ([`ring_ways`]; [`first_regular`] says why more than one is built), whichever curve is given
+//!   first. Nothing here shows whether two parts of
 //!   the surface pass through each other. Its normal `S_u × S_v` is turned to point out of what it
 //!   encloses, whatever way its curves run.
 //!
@@ -3252,10 +3253,10 @@ fn close_seam(net: &mut [Vec<Vec3>]) {
 /// their crossings `x` read from their seams ([`seams`]): the surface, facing out, and its sides.
 ///
 /// With three curves or more across, each curve's crossings say which way round it runs
-/// ([`ring_senses`]). With two they don't, and the ways are tried in the order [`ring_ways`]
-/// gives them, until one gives a surface shown to have a normal everywhere ([`check_ring`]).
-/// Where none does, the refusal is the likeliest way's. Whatever that is, two curves of a direction
-/// that meet ([`meeting`]) are its cause, and are named instead.
+/// ([`ring_senses`]). With two they don't, and the ways are taken in the order [`ring_ways`]
+/// gives them, past those that fold, to the first that has a normal everywhere
+/// ([`first_regular`]). Where all fold, the refusal is the likeliest way's. Whatever a refusal is,
+/// two curves of a direction that meet ([`meeting`]) are its cause, and are named instead.
 fn ring<'a>(
     k: &Kernel,
     us: &mut [Track<'a>],
@@ -3340,14 +3341,9 @@ fn ring<'a>(
     }
 }
 
-/// Whether `e` says that a ring isn't shown to have a normal everywhere ([`check_ring`]).
-fn not_regular(e: &Stop) -> bool {
-    matches!(
-        e,
-        Stop::Refused(
-            NetworkSurfaceRefusal::RingFolds { .. } | NetworkSurfaceRefusal::RingUndecided { .. }
-        )
-    )
+/// Whether `e` says that a ring folds, at a place found ([`check_ring`]).
+fn folds(e: &Stop) -> bool {
+    matches!(e, Stop::Refused(NetworkSurfaceRefusal::RingFolds { .. }))
 }
 
 /// What [`first_regular`] finds: the one thing made, or the two ways that serve alike.
@@ -3357,9 +3353,19 @@ enum Found<T, W> {
     Two([W; 2]),
 }
 
-/// The first of `ways` (each with its loss, least first) that `make` makes, past those refused as
-/// [`not_regular`]; or two, where the next one within [`ALIKE_WAYS`] of its loss is made as well,
-/// so that rounding never decides between them. With none, the first refusal.
+/// The first of `ways` (each with its loss, least first) that `make` makes, past those that
+/// [`folds`] rules out; or two, where the next one within [`ALIKE_WAYS`] of its loss is made as
+/// well, so that rounding never decides between them. Where all fold, the first refusal.
+///
+/// More than one way is built here on purpose, though a construction is otherwise chosen from the
+/// geometry and built once. Two curves across don't say which way round the others run, so each
+/// way is a correct reading of the same curves, built by the same construction, and [`ring_ways`]
+/// only says which is likelier: on rare sound rings it puts the right way second. What rules a way
+/// out is a property of its surface, the fold the certificate finds at a place (or comes too near
+/// to tell from one, which is refused just the same), not that its construction failed. Any other
+/// refusal says nothing against the way, so it ends the search and is given back: after a check
+/// that ran out of work ([`NetworkSurfaceRefusal::RingUndecided`]) above all, a less likely ring
+/// is never built in its place. The ways are at most [`RING_WAYS`].
 fn first_regular<T, W: Copy>(
     ways: &[(f64, W)],
     mut make: impl FnMut(&W) -> Step<T>,
@@ -3376,15 +3382,9 @@ fn first_regular<T, W: Copy>(
                 Some((_, other)) => return Ok(Found::Two([other, *way])),
                 None => found = Some((*loss, *way, made)),
             },
-            Err(Stop::Failed(e)) => return Err(Stop::Failed(e)),
-            // the likeliest way's refusal stands for the others'
-            Err(e) if other.is_none() && refused.is_none() => {
-                if !not_regular(&e) {
-                    return Err(e);
-                }
-                refused = Some(e);
-            }
-            Err(_) => {}
+            // the likeliest way's fold stands for the others'
+            Err(e) if folds(&e) => refused = refused.or(Some(e)),
+            Err(e) => return Err(e),
         }
     }
     match (found, refused) {
@@ -7821,8 +7821,10 @@ mod tests {
     }
 
     /// Of ways round a ring, the first that is regular is taken, and the next only looked at where
-    /// it is as likely to rounding; two as likely and both regular are both given back, and no
-    /// regular one is the likeliest's refusal. A refusal that isn't about the normal stops at once.
+    /// it is as likely to rounding; two as likely and both regular are both given back, and where
+    /// all fold the refusal is the likeliest's. Only a fold moves on to the next way: a check that
+    /// ran out of work, or any other refusal, is given back from whichever way it comes, and no
+    /// way after it is made.
     #[test]
     fn of_two_ways_alike_neither_is_picked_by_rounding() {
         let id = u_id(0);
@@ -7862,19 +7864,38 @@ mod tests {
             "{none:?}"
         );
         assert_eq!(tried, [7, 8, 9]);
-        let mut count = 0;
-        let stopped = first_regular(&alike, |_| -> Step<usize> {
-            count += 1;
-            refuse(NetworkSurfaceRefusal::SamePlace)
-        });
-        assert!(
-            matches!(
-                stopped,
-                Err(Stop::Refused(NetworkSurfaceRefusal::SamePlace))
-            ),
-            "{stopped:?}"
-        );
-        assert_eq!(count, 1);
+        // `at` stops with `why`, the ways in `regular` are made, the others fold
+        let stop = |ways: &[(f64, usize)], regular: &[usize], at: usize, why| {
+            let mut tried = Vec::new();
+            let found = first_regular(ways, |way| {
+                tried.push(*way);
+                if *way == at {
+                    refuse(why)
+                } else if regular.contains(way) {
+                    Ok(*way)
+                } else {
+                    folds(*way as f64)
+                }
+            });
+            match found {
+                Err(Stop::Refused(r)) => assert_eq!(r, why),
+                other => panic!("{other:?}"),
+            }
+            tried
+        };
+        let between = [id, id];
+        for why in [
+            NetworkSurfaceRefusal::RingUndecided { between },
+            NetworkSurfaceRefusal::SamePlace,
+        ] {
+            // the likeliest way, though the next would be made
+            assert_eq!(stop(&apart, &[8, 9], 7, why), [7]);
+            // the next, after a fold, though the third would be made
+            assert_eq!(stop(&apart, &[9], 8, why), [7, 8]);
+            // one of two alike, in either order, though the other is made
+            assert_eq!(stop(&alike, &[8], 7, why), [7]);
+            assert_eq!(stop(&alike, &[7], 8, why), [7, 8]);
+        }
     }
 
     /// Work that ran out shows no fold, and is told as undecided with no place.
