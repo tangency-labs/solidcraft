@@ -1649,6 +1649,82 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
     ))
 }
 
+/// Prove that analytic rails are constant translations carried unchanged by the path's
+/// rotation-minimising frame. This compares every defining point, never samples a curve.
+/// A translation must be square to each line and parallel to every bend axis. Consequently
+/// its station-plane crossing is the translated path point and both rail fits are rigid.
+/// Comparisons allow only floating-point rounding (32 operations on the defining coordinates).
+#[must_use]
+pub fn rigid_translated_rails(path: &[Piece], rails: &[Vec<Piece>]) -> bool {
+    if path.is_empty() || path.len() > MAX_PIECES || rails.is_empty() || rails.len() > 2 {
+        return false;
+    }
+    // A spline's rail is not compared here, so it is not proved.
+    let start = |p: &Piece| match *p {
+        Piece::Spline(_) => None,
+        Piece::Line { a, .. } => Some(a),
+        Piece::Arc { start, .. } | Piece::Helix { start, .. } => Some(start),
+    };
+    let Some(first) = path.first().and_then(start) else {
+        return false;
+    };
+    let mut offsets = Vec::new();
+    for rail in rails {
+        let Some(r0) = rail.first().and_then(start) else {
+            return false;
+        };
+        let d = r0 - first;
+        let near = |v: Vec3, size: f64| v.length() <= 32.0 * f64::EPSILON * size;
+        if !finite(d) || d.length() == 0.0 || rail.len() != path.len() {
+            return false;
+        }
+        for (p, r) in path.iter().zip(rail) {
+            let (Some(from), Some(to)) = (start(p), start(r)) else {
+                return false;
+            };
+            let size = from.length() + to.length() + d.length();
+            match (p, r) {
+                (&Piece::Line { a, b }, &Piece::Line { a: ra, b: rb }) => {
+                    let perpendicular =
+                        d.dot(b - a).abs() <= 32.0 * f64::EPSILON * d.length() * (b - a).length();
+                    if !near(ra - a - d, size)
+                        || !near(rb - b - d, size + b.length() + rb.length())
+                        || !perpendicular
+                    {
+                        return false;
+                    }
+                }
+                (
+                    &Piece::Arc {
+                        centre,
+                        axis,
+                        start,
+                        angle,
+                    },
+                    &Piece::Arc {
+                        centre: rc,
+                        axis: rx,
+                        start: rs,
+                        angle: ra,
+                    },
+                ) => {
+                    if axis != rx
+                        || angle != ra
+                        || !near(rs - start - d, size)
+                        || !near(rc - centre - d, size + centre.length() + rc.length())
+                        || !near(d.cross(axis), d.length() * axis.length())
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        offsets.push(d);
+    }
+    !matches!(offsets.as_slice(), [a, b] if (*a - *b).length() <= 32.0 * f64::EPSILON * (a.length() + b.length()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1780,5 +1856,40 @@ mod tests {
             assert!(at.x > 3.9 && at.y > 2.9, "f={f}: {at:?}");
             assert!((at.x - at.y - 1.0).abs() < 1e-12);
         }
+    }
+}
+
+#[cfg(test)]
+mod rigid_rail_tests {
+    use super::*;
+
+    #[test]
+    fn rigid_rail_certificate_checks_definitions_between_ends() {
+        let path = vec![Piece::Arc {
+            centre: Vec3::ZERO,
+            axis: Vec3::Z,
+            start: Vec3::X * 40.0,
+            angle: std::f64::consts::FRAC_PI_6,
+        }];
+        let rail = vec![Piece::Arc {
+            centre: Vec3::Z * 10.0,
+            axis: Vec3::Z,
+            start: Vec3::X * 40.0 + Vec3::Z * 10.0,
+            angle: std::f64::consts::FRAC_PI_6,
+        }];
+        assert!(rigid_translated_rails(&path, std::slice::from_ref(&rail)));
+        let mut changed = rail;
+        if let Some(Piece::Arc { centre, .. }) = changed.first_mut() {
+            *centre += Vec3::X * 0.001;
+        }
+        assert!(!rigid_translated_rails(&path, &[changed]));
+        // A radial translation is not invariant under the bend's rotations.
+        let radial = vec![Piece::Arc {
+            centre: Vec3::X * 10.0,
+            axis: Vec3::Z,
+            start: Vec3::X * 50.0,
+            angle: std::f64::consts::FRAC_PI_6,
+        }];
+        assert!(!rigid_translated_rails(&path, &[radial]));
     }
 }

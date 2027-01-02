@@ -32,6 +32,7 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         rails,
         rail_fit,
         whole_curves,
+        rails_sampled,
         ..
     } = &f.kind
     else {
@@ -99,10 +100,19 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         .or_else(|| segs.first().map(kernel::PathSeg::start))
         .unwrap_or(start);
     let Some(rails) = rails_for(path_start, &segs)? else { return Ok(None) };
+    // Where the kernel proves that the rails follow the ordinary sweep for the entire path, that
+    // exact construction is kept instead of interpolating its stations.
+    let rigid = !*rails_sampled && points.is_none() && {
+        let paths: Option<Vec<_>> = rails.iter().map(|rail| rail_segments(doc, st, rail, f.component, path_start).ok().flatten()).collect();
+        paths.is_some_and(|paths| kernel::rigid_sweep_rails(&segs, &paths))
+    };
     let on = points.as_ref().map_or(PathOn::Segs(&segs), PathOn::Points);
     let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), on)?;
     along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
-        let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
+        let mut ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
+        if rigid && ctl.orientation == kernel::SweepOrientation::Perpendicular && ctl.twist == 0.0 && ctl.scale == 1.0 {
+            ctl.rails.clear();
+        }
         // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
         if let Some(path) = &points {
             return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
@@ -223,6 +233,7 @@ mod tests {
             operation: Operation::NewBody,
             targets: Vec::new(),
             whole_curves: false,
+            rails_sampled: false,
         };
         let sweep = doc.add_feature(kind, None).unwrap();
         let mut model = Model::new();

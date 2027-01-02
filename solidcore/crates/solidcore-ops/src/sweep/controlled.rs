@@ -437,3 +437,26 @@ fn not_traced(why: NotTraced) -> &'static str {
         }
     }
 }
+
+/// Whether the rails impose exactly the path's rigid transport, from their analytic pieces.
+#[must_use]
+pub fn rigid_rails(path: &[Piece], rails: &[Vec<Piece>]) -> bool {
+    let pieces = |curve: &[Piece]| {
+        curve
+            .iter()
+            .map(kernel_piece)
+            .collect::<solidcore::Result<Vec<_>>>()
+    };
+    // A piece the kernel cannot read proves nothing.
+    let Ok(path) = pieces(path) else {
+        return false;
+    };
+    let Ok(rails) = rails
+        .iter()
+        .map(|r| pieces(r))
+        .collect::<solidcore::Result<Vec<_>>>()
+    else {
+        return false;
+    };
+    stations::rigid_translated_rails(&path, &rails)
+}

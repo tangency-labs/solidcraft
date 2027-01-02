@@ -3966,7 +3966,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if sets_path(set, "sections") {
         s.flush_deferred_edits();
     }
-    let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(s, &f, &mut nf);
+    let on_its_rails = !sets_path(set, "rails_leaning") && !sets_path(set, "rails_sampled") && keep_old_rail_walls_for_the_same_shape(s, &f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -6593,16 +6593,16 @@ fn saved_radii_dropped_note(name: &str) -> String {
     format!("{name} had kept the smaller radius it was saved with; this edit changes it, so it now gets the size this version builds")
 }
 
-/// A loft saved leaning off its three or more rails (`rails_leaning`) keeps that shape through an
-/// edit or a redefine that leaves everything its shape is made from as it was: a new name, body
-/// name or operation moves none of its walls. One that changes an input makes it on its rails.
-/// The sections are compared by the outlines they come to, since a window sends a whole sketch
+/// A loft saved leaning off its three or more rails (`rails_leaning`), or a sweep saved with
+/// sampled walls between its rails (`rails_sampled`), keeps that shape through an edit or a
+/// redefine that leaves everything its shape is made from as it was: a new name, body name or
+/// operation moves none of its walls. One that changes an input makes it anew.
+/// A loft's sections are compared by the outlines they come to, since a window sends a whole sketch
 /// back as its profile. True where the mark was dropped.
-fn keep_rails_leaning_for_the_same_loft(s: &Session, before: &Feature, after: &mut Feature) -> bool {
-    if !matches!(before.kind, FeatureKind::Loft { rails_leaning: true, .. } | FeatureKind::SurfaceLoft { rails_leaning: true, .. }) {
-        return false;
-    }
-    let same_sections = solidcraft_doc::same_loft_sections(&s.doc, &s.model.state_before(before.id), before.component, &before.kind, &after.kind);
+fn keep_old_rail_walls_for_the_same_shape(s: &Session, before: &Feature, after: &mut Feature) -> bool {
+    let leaning = matches!(before.kind, FeatureKind::Loft { rails_leaning: true, .. } | FeatureKind::SurfaceLoft { rails_leaning: true, .. });
+    let same_sections =
+        leaning && solidcraft_doc::same_loft_sections(&s.doc, &s.model.state_before(before.id), before.component, &before.kind, &after.kind);
     match (&before.kind, &mut after.kind) {
         (
             FeatureKind::Loft { rails: r0, rail_fit: f0, centerline: l0, connectors: c0, leave: e0, continuity: g0, rails_leaning: true, .. },
@@ -6618,6 +6618,54 @@ fn keep_rails_leaning_for_the_same_loft(s: &Session, before: &Feature, after: &m
         ) => {
             *rails_leaning = same_sections && rails == r0 && rail_fit == f0 && connectors == c0 && leave == e0 && continuity == g0 && crown == w0;
             !*rails_leaning
+        }
+        (
+            FeatureKind::Sweep {
+                sketch: s0,
+                profiles: p0,
+                path_sketch: t0,
+                path: h0,
+                path_body: b0,
+                path_edges: g0,
+                orientation: o0,
+                twist: w0,
+                scale: k0,
+                rails: r0,
+                rail_fit: f0,
+                whole_curves: c0,
+                rails_sampled: true,
+                ..
+            },
+            FeatureKind::Sweep {
+                sketch,
+                profiles,
+                path_sketch,
+                path,
+                path_body,
+                path_edges,
+                orientation,
+                twist,
+                scale,
+                rails,
+                rail_fit,
+                whole_curves,
+                rails_sampled,
+                ..
+            },
+        ) => {
+            *rails_sampled = sketch == s0
+                && profiles == p0
+                && path_sketch == t0
+                && path == h0
+                && path_body == b0
+                && path_edges == g0
+                && orientation == o0
+                && twist == w0
+                && scale == k0
+                && rails == r0
+                && rail_fit == f0
+                && whole_curves == c0;
+            !*rails_sampled
         }
         _ => false,
     }
@@ -6676,13 +6724,22 @@ pub(super) fn keep_edited_omit_construction(before: &FeatureKind, params: &Value
     }
 }
 
-/// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
-/// Nothing where its rails were taken away: with fewer than three it never leant.
+/// What an edit that `dropped` that mark says of the loft or sweep `id`: its walls are made anew.
+/// Nothing where the mark never changed its shape: a loft with fewer than three rails, a sweep
+/// with none or along a body's edges.
 fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
-    let loft = s.doc.feature(id).filter(|_| dropped)?;
-    let (FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. }) = &loft.kind else { return None };
+    let feature = s.doc.feature(id).filter(|_| dropped)?;
+    if let FeatureKind::Sweep { rails, path_body: None, .. } = &feature.kind {
+        return (!rails.is_empty()).then(|| {
+            format!(
+                "{} was made by an older version: where its guide rails run parallel to the path it now has exact walls, so check later steps that picked one",
+                feature.name
+            )
+        });
+    }
+    let (FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. }) = &feature.kind else { return None };
     (rails.len() > 2).then(|| {
-        format!("{} was made by an older version, a little off its guide rails: it now follows them, so its shape may move slightly", loft.name)
+        format!("{} was made by an older version, a little off its guide rails: it now follows them, so its shape may move slightly", feature.name)
     })
 }
 
@@ -8419,7 +8476,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     keep_scale_thread_records(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     keep_pattern_path_start_for_the_same_picks(s, &old, &mut new);
-    let on_its_rails = keep_rails_leaning_for_the_same_loft(s, &old, &mut new);
+    let on_its_rails = keep_old_rail_walls_for_the_same_shape(s, &old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_match_side(&old.kind, &mut new.kind);
