@@ -5737,12 +5737,15 @@ fn a_fillet_on_a_stitched_patch_says_that_its_name_turned_away() {
 
 /// A saved name of a whole face finds the pieces it was split into since, on a copy as on the body it
 /// was copied from (#25455). A slot made longer cuts the top in two: the edge at the end stays one
-/// edge and keeps its round. The edge across the slot is two edges then, and asks for a new pick.
+/// edge and keeps its round. The edge across the slot is two edges then, and both keep the round: the
+/// whole edge was picked (#41229).
 #[test]
 fn a_round_on_a_copy_keeps_its_edge_when_a_longer_slot_splits_the_top_as_on_the_original() {
-    let quarter = (1.0 - std::f64::consts::FRAC_PI_4) * 20.0;
+    // The block of 40 x 20 x 10 mm without the slot of 6 x 20 x 4 mm is 7520 mm³. A round of 1 mm takes
+    // 1 - pi/4 mm² off along its edge: 20 mm at the end, and 15 + 19 mm on both sides of the slot.
+    let rounded = |length: f64| 7520.0 - (1.0 - std::f64::consts::FRAC_PI_4) * length;
     for (copy, x) in [(false, 0.0), (true, 60.0)] {
-        for (edge, want) in [([x, 10.0, 10.0], Some(7520.0 - quarter)), ([x + 5.0, 20.0, 10.0], None)] {
+        for (edge, want) in [([x, 10.0, 10.0], rounded(20.0)), ([x + 5.0, 20.0, 10.0], rounded(34.0))] {
             let mut s = crate::session();
             run(&mut s, "parameters.add", json!({"name": "len", "expression": "12 mm"}));
             run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
@@ -5754,13 +5757,8 @@ fn a_round_on_a_copy_keeps_its_edge_when_a_longer_slot_splits_the_top_as_on_the_
             run(&mut s, "solid.box", slot);
             run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 1, "name": "Round"}));
             run(&mut s, "parameters.change", json!({"name": "len", "expression": "20 mm"}));
-            match want {
-                Some(want) => {
-                    assert_eq!(error(&s, "Round"), None, "copy: {copy}");
-                    assert!(has_volume(&s, body, want), "copy: {copy}, {} {want}", volume_of(&s, body));
-                }
-                None => assert!(reselect(&s, "Round").is_some(), "copy: {copy}, {:?}", error(&s, "Round")),
-            }
+            assert_eq!(error(&s, "Round"), None, "copy: {copy}");
+            assert!(has_volume(&s, body, want), "copy: {copy}, {} {want}", volume_of(&s, body));
         }
     }
 }

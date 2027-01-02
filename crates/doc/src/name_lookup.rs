@@ -1558,9 +1558,11 @@ pub(crate) fn edges_renamed(b: &ModelBody, names: &std::collections::BTreeSet<St
 /// numbered edges between its faces (`…~1`, `…~2`). Every such piece is returned when they join
 /// end to end, through the vertices they share in the B-rep, into one unbranched chain. Every
 /// edge between the name's faces must belong to that chain, or to the unique intersection line
-/// of the same two planar faces: a cut can remove the middle of that line (#41229). A branched
-/// chain or another edge between the same names outside that curve (a second intersection,
-/// split or whole) asks to be picked again.
+/// of the same two planar faces: a cut can remove the middle of that line (#41229). Only a name of
+/// two whole faces reaches over such a gap: one that names a piece of a face was picked on one
+/// piece of the line, and its neighbours on that line were not picked. A branched chain or another
+/// edge between the same names outside that curve (a second intersection, split or whole) asks to
+/// be picked again.
 pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
@@ -1593,7 +1595,11 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     let connected = pieces.len() == cands.len();
     if !connected {
         // Connectivity alone cannot recognise an edge whose middle a cut removed. The
-        // same two planes have only one intersection line, even with gaps in its trims.
+        // same two planes have only one intersection line, even with gaps in its trims. A name
+        // that holds a piece of a face says that the line had gaps when it was picked.
+        if sides_of_edge(name).iter().any(|side| naming::strip_piece(side) != side) {
+            return None;
+        }
         split_edge_on_one_line(b, &cands)?;
         pieces = cands;
     }
