@@ -3,7 +3,6 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 
 use solidcore_record::Vec3;
 use solidcraft_geom::{Aabb3, Mesh};
@@ -56,12 +55,6 @@ impl TriMesh {
         out
     }
 
-    /// Measured properties of a mesh body.
-    pub(crate) fn measure(&self) -> (solidcraft_geom::MeshMeasure, solidcraft_geom::Aabb3) {
-        let m = self.to_mesh();
-        (m.measure(), m.bounds())
-    }
-
     /// Triangle count.
     pub(crate) fn face_count(&self) -> usize {
         self.triangles.len()
@@ -70,17 +63,6 @@ impl TriMesh {
     /// Vertex count.
     pub(crate) fn vertex_count(&self) -> usize {
         self.positions.len()
-    }
-
-    /// Distinct undirected triangle sides.
-    pub(crate) fn edge_count(&self) -> usize {
-        let mut set = std::collections::HashSet::new();
-        for t in &self.triangles {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                set.insert(MeshEdge::new(a, b));
-            }
-        }
-        set.len()
     }
 
     /// Signed volume ×6.
@@ -104,22 +86,6 @@ pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceI
         }
     })?;
     Ok(FaceInfo { index: 0, area, centroid, plane_normal })
-}
-
-#[derive(PartialEq, Eq)]
-struct MeshEdge(u32, u32);
-
-impl MeshEdge {
-    fn new(a: u32, b: u32) -> Self {
-        Self(a.min(b), a.max(b))
-    }
-}
-
-impl Hash for MeshEdge {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash both indices in one write while keeping the table entries aligned to u32.
-        state.write_u64((u64::from(self.0) << 32) | u64::from(self.1));
-    }
 }
 
 /// A mesh body from triangles (`positions` in mm). Coincident vertices are merged, degenerate

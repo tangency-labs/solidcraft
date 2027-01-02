@@ -4,10 +4,14 @@
 //! application that measures a mesh without a kernel run one implementation. The arithmetic is
 //! the kernel's, operation for operation; solidcore's mesh tests still cover it.
 
+use crate::Aabb3;
+use crate::hash::BitsMap;
+use crate::mesh_sides::for_each_side;
 use crate::vec_geom::Vec3Geom as _;
 use crate::vector::{add, cross, dot, scaled, sub};
 use cad_values::Vec3;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
 
 /// Area, area centroid and a shared facet direction for a mesh body measured as one face.
 /// The direction uses the legacy angular test on facet normals. Returns `None` if stopped,
@@ -160,6 +164,15 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
     points: &[P],
     triangles: &[[u32; 3]],
 ) -> Option<(f64, Option<[f64; 3]>)> {
+    known_closed_volume(points, triangles).filter(|_| closes_by_position(points, triangles))
+}
+
+/// [`closed_surface_volume`] of a surface the caller knows to be closed, which is not looked at
+/// again. Of an open one the result means nothing: it depends on the first triangle.
+fn known_closed_volume<P: Copy + Into<[f64; 3]>>(
+    points: &[P],
+    triangles: &[[u32; 3]],
+) -> Option<(f64, Option<[f64; 3]>)> {
     let corners = || {
         triangles.iter().filter_map(|t| {
             let [a, b, c] = t.map(|i| points.get(i as usize).map(|&p| -> [f64; 3] { p.into() }));
@@ -167,17 +180,11 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
         })
     };
     let origin = corners().next()?[0];
-    let key = |p: [f64; 3]| p.map(|v| (v + 0.0).to_bits());
-    let mut edges: HashMap<([u64; 3], [u64; 3]), i64> = HashMap::new();
     let mut six = 0.0;
     let mut first = [0.0; 3];
     for [a, b, c] in corners() {
         if !a.iter().chain(&b).chain(&c).all(|v| v.is_finite()) {
             return None;
-        }
-        for (p, q) in [(a, b), (b, c), (c, a)] {
-            *edges.entry((key(p), key(q))).or_default() += 1;
-            *edges.entry((key(q), key(p))).or_default() -= 1;
         }
         let [a, b, c] = [a, b, c].map(|p| sub(p, origin));
         let det = dot(a, cross(b, c));
@@ -185,7 +192,7 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
         first = add(first, scaled(add(add(a, b), c), det));
     }
     let volume = six / 6.0;
-    if !volume.is_finite() || edges.values().any(|&n| n != 0) {
+    if !volume.is_finite() {
         return None;
     }
     let centroid = if six.abs() > 1e-12 {
@@ -198,6 +205,101 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
         None
     };
     Some((volume, centroid))
+}
+
+/// Whether every side of the triangles is met as often one way round as the other, once their
+/// corners are matched by position. A triangle with a missing vertex is left out. The work grows
+/// with the triangles, however many points no triangle names.
+fn closes_by_position<P: Copy + Into<[f64; 3]>>(points: &[P], triangles: &[[u32; 3]]) -> bool {
+    let most = points.len().min(triangles.len().saturating_mul(3));
+    let mut numbers =
+        BitsMap::<[u64; 3], u32>::with_capacity_and_hasher(most, BuildHasherDefault::default());
+    // Each point's position, numbered from 1 as the corners come to it; 0 before that.
+    let mut place = vec![0u32; points.len()];
+    let mut number = |i: u32| -> Option<u32> {
+        let (p, place) = (points.get(i as usize)?, place.get_mut(i as usize)?);
+        if *place == 0 {
+            let p: [f64; 3] = (*p).into();
+            let next = u32::try_from(numbers.len() + 1).ok()?;
+            // `+ 0.0` turns -0 into 0, so both are one position.
+            *place = *numbers
+                .entry(p.map(|v| (v + 0.0).to_bits()))
+                .or_insert(next);
+        }
+        Some(*place)
+    };
+    let placed: Vec<[u32; 3]> = triangles
+        .iter()
+        .filter(|t| t.iter().all(|&i| (i as usize) < points.len()))
+        .filter_map(|&[a, b, c]| Some([number(a)?, number(b)?, number(c)?]))
+        .collect();
+    let mut closes = true;
+    for_each_side(numbers.len() + 1, &placed, |side| {
+        // A side of no length runs both ways at once.
+        closes &= side.low == side.high || side.up.count == side.down.count;
+    });
+    closes
+}
+
+/// What the triangles of a surface measure ([`surface_measure`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceMeasure {
+    /// The signed volume: negative when a closed surface faces inwards.
+    pub volume: f64,
+    /// The area of the triangles.
+    pub area: f64,
+    /// The centre of the volume, or `None` where the volume is too small to place one.
+    pub centroid: Option<Vec3>,
+}
+
+/// Volume, area and centre of volume of the `triangles` on `points`. `closed`: the caller knows
+/// that they close, so it is not worked out from their positions. A triangle with a missing vertex
+/// is left out.
+///
+/// A closed surface's volume and centre come from a point on it, so they don't lose to rounding far
+/// from the origin. An open one's volume depends on the point it is measured from, so it keeps the
+/// coordinate origin: one that measures inside out from there still does.
+pub fn surface_measure(points: &[Vec3], triangles: &[[u32; 3]], closed: bool) -> SurfaceMeasure {
+    let (mut six, mut area, mut first) = (0.0, 0.0, Vec3::ZERO);
+    for t in triangles {
+        let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize).copied()) else {
+            continue;
+        };
+        let det = a.dot(b.cross(c));
+        six += det;
+        first += (a + b + c) * det;
+        area += (b - a).cross(c - a).len() * 0.5;
+    }
+    let of_closed = if closed {
+        known_closed_volume(points, triangles)
+    } else {
+        closed_surface_volume(points, triangles)
+    };
+    match of_closed {
+        Some((volume, centroid)) => SurfaceMeasure {
+            volume,
+            area,
+            centroid: centroid.map(Vec3::from),
+        },
+        None => SurfaceMeasure {
+            volume: six / 6.0,
+            area,
+            centroid: (six.abs() > 1e-12).then(|| first / (4.0 * six)),
+        },
+    }
+}
+
+/// The box of the corners of `triangles`: a point that no triangle names is no part of it.
+pub fn corner_bounds(points: &[Vec3], triangles: &[[u32; 3]]) -> Aabb3 {
+    let mut bounds = Aabb3::EMPTY;
+    for t in triangles {
+        if let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) {
+            for p in [a, b, c] {
+                bounds.add(*p);
+            }
+        }
+    }
+    bounds
 }
 
 /// The moment of inertia about the line through `origin` along `direction` (any length, either
@@ -335,6 +437,93 @@ mod tests {
         let doubled = [triangles[0], triangles[0]];
         assert_eq!(closed_mesh_mass_properties(&points, &doubled), None);
         assert_eq!(closed_mesh_mass_properties(&points, &[[0, 1, 99]]), None);
+    }
+
+    /// A surface is closed exactly when each of its sides, named by the positions of its ends, is
+    /// met as often one way round as the other: on random triangles over few points, some at the
+    /// same position, some of no length, and some naming a point that is not there.
+    #[test]
+    fn a_surface_is_closed_by_its_sides_matched_by_position() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let (mut closed, mut open) = (0, 0);
+        for k in 0..2000 {
+            let points: Vec<[f64; 3]> = (0..4 + below(5))
+                .map(|_| [0; 3].map(|_| [0.0, -0.0, 1.0][below(3) as usize]))
+                .collect();
+            let n = points.len() as u64 + u64::from(k % 7 == 0);
+            let mut triangles: Vec<[u32; 3]> = Vec::new();
+            for _ in 0..below(4) {
+                // A tetrahedron's faces close whatever its corners are; one triangle rarely does.
+                let c = [0; 4].map(|_| below(n) as u32);
+                triangles.extend(
+                    [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]].map(|t| t.map(|i: usize| c[i])),
+                );
+            }
+            if below(3) == 0 {
+                triangles.push([0; 3].map(|_| below(n) as u32));
+            }
+            let mut net: std::collections::BTreeMap<[[u64; 3]; 2], i64> =
+                std::collections::BTreeMap::new();
+            for t in &triangles {
+                let Some(t) = t
+                    .iter()
+                    .map(|&i| {
+                        points
+                            .get(i as usize)
+                            .map(|p| p.map(|v| (v + 0.0).to_bits()))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    *net.entry([p, q]).or_default() += 1;
+                    *net.entry([q, p]).or_default() -= 1;
+                }
+            }
+            let closes = net.values().all(|&n| n == 0);
+            assert_eq!(
+                super::closes_by_position(&points, &triangles),
+                closes,
+                "{points:?} {triangles:?}"
+            );
+            if closes {
+                closed += 1;
+            } else {
+                open += 1;
+            }
+        }
+        assert!(closed > 100 && open > 100, "{closed} closed, {open} open");
+    }
+
+    /// Points that no triangle names are not looked at: a few triangles among a million points are
+    /// closed or open as they are on their own.
+    #[test]
+    fn points_no_triangle_names_are_not_read() {
+        /// A point that counts how often it is read.
+        #[derive(Clone, Copy)]
+        struct Read<'a>([f64; 3], &'a std::cell::Cell<usize>);
+        impl From<Read<'_>> for [f64; 3] {
+            fn from(p: Read<'_>) -> [f64; 3] {
+                p.1.set(p.1.get() + 1);
+                p.0
+            }
+        }
+        let (corners, triangles) = cube();
+        let reads = std::cell::Cell::new(0);
+        let mut points: Vec<_> = corners.iter().map(|&p| Read(p, &reads)).collect();
+        points.resize(1_000_000, Read([7.0; 3], &reads));
+        for (triangles, closed) in [(&triangles[..], true), (&triangles[1..], false)] {
+            reads.set(0);
+            assert_eq!(super::closes_by_position(&points, triangles), closed);
+            assert_eq!(reads.get(), 8, "each corner once");
+        }
     }
 
     /// Unwelded vertices that differ only by `-0.0` vs `+0.0` still represent the same shared

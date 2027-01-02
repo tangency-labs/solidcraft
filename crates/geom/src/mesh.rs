@@ -630,25 +630,8 @@ impl MeshGeom for Mesh {
     }
 
     fn measure(&self) -> MeshMeasure {
-        let (mut v6, mut area, mut c) = (0.0, 0.0, Vec3::ZERO);
-        for t in &self.triangles {
-            let Some([a, b, cc]) = self.tri(t) else { continue };
-            let d = a.dot(b.cross(cc));
-            v6 += d;
-            c += (a + b + cc) * d;
-            area += (b - a).cross(cc - a).len() * 0.5;
-        }
-        // A closed mesh's volume and centre come from a point on it, so they don't lose to
-        // rounding far from the origin. An open mesh's volume depends on the point it is measured
-        // from, so it keeps the coordinate origin: one that measures inside out from there still
-        // does, and its mass stays unknown.
-        if let Some((volume, centroid)) = cad_geom::mass::closed_surface_volume(&self.positions, self.triangle_indices()) {
-            let centroid = centroid.map_or_else(|| self.bounds().center(), Vec3::from);
-            return MeshMeasure { volume, area, centroid };
-        }
-        let volume = v6 / 6.0;
-        let centroid = if v6.abs() > 1e-12 { c / (4.0 * v6) } else { self.bounds().center() };
-        MeshMeasure { volume, area, centroid }
+        let m = cad_geom::mass::surface_measure(&self.positions, self.triangle_indices(), false);
+        MeshMeasure { volume: m.volume, area: m.area, centroid: m.centroid.unwrap_or_else(|| self.bounds().center()) }
     }
 
     fn append(&mut self, o: &Mesh, face_offset: u32) {
