@@ -309,6 +309,15 @@ impl SurfaceEval {
         self.derivs(uv[0], uv[1]).map(|d| d.0)
     }
 
+    /// Natural normal, including the spline evaluator's limit at a pole.
+    pub(super) fn natural_normal(&self, [u, v]: [f64; 2]) -> Option<Vec3> {
+        if let Self::Eval(s @ EvalSurface::Nurbs(_), _) = self {
+            return s.eval(u, v).ok().map(|(_, n)| n);
+        }
+        let (_, du, dv) = self.derivs(u, v)?;
+        du.cross(dv).normalized()
+    }
+
     /// Whether the natural orientations of two qualified coplanar supports
     /// oppose each other. Each parameter rectangle must have a regular interior.
     pub fn opposed_to(
@@ -319,8 +328,7 @@ impl SurfaceEval {
     ) -> Option<bool> {
         let normal = |surface: &Self, domain: [[f64; 2]; 2]| {
             let [u, v] = domain.map(|[a, b]| a + (b - a) * 0.37);
-            let (_, du, dv) = surface.derivs(u, v)?;
-            du.cross(dv).normalized()
+            surface.natural_normal([u, v])
         };
         Some(normal(self, domain)?.dot(normal(support, support_domain)?) < 0.0)
     }

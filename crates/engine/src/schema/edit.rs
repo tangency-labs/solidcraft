@@ -70,6 +70,15 @@ pub struct DialogOkParams {}
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DialogOkResult {}
 
+/// `ui.dialog_apply` takes nothing: it runs Apply in the app's open dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DialogApplyParams {}
+
+/// Never produced: headless calls are refused, and the app runs Apply in its own dialog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DialogApplyResult {}
+
 /// `edit.repeat` takes no parameters: it starts the last tool with its defaults.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -2146,6 +2155,13 @@ pub struct TimelineRedefined {
     /// state (`Session::set_keep_failed_features`, #34504). Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The material a Frame Member or an Endplate Connector gives its bodies, by name, or `member`
+    /// for plates that have their members'. Left out when it is not set, and by other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    /// The library entry given, when `entry` named the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 /// Choose what a click on the model picks while no dialog or tool takes the pick: faces, edges

@@ -63,7 +63,7 @@ use solidcore::offset::offset_faces::{
     OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
-use solidcore::offset::thin_features::shell_brep_with_walls;
+use solidcore::offset::thin_features::shell_brep_noted;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
@@ -484,6 +484,10 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellHollowNotKept { distance } => OffsetRefusal::HollowNotKept { distance },
+        OffsetFailure::ShellCutsTakeHollow { distance } => {
+            OffsetRefusal::CutsTakeHollow { distance }
+        }
         OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
             face: face_index(index(EntityRef::Face(face))),
             at,
@@ -578,6 +582,7 @@ fn unsound(
     Some(match what {
         K::Check { failures, first } => Unsoundness::Check { failures, first },
         K::GeometryUnchecked => Unsoundness::GeometryUnchecked,
+        K::LoopCrossesItself => Unsoundness::LoopCrossesItself,
         K::LoopOrientationUndecided => Unsoundness::LoopOrientationUndecided,
         K::LoopGapNotClosable => Unsoundness::LoopGapNotClosable,
         K::NotManifoldSolid => Unsoundness::NotManifoldSolid,
@@ -661,21 +666,21 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
-    shell_brep_full_with_walls(k, b, distance, open).map(|s| s.made)
+    shell_brep_full_noted(k, b, distance, open).map(|s| s.made)
 }
 
-/// What [`shell_brep_full_with_walls`] makes.
+/// What [`shell_brep_full_noted`] makes.
 struct Shelled {
     made: Brep,
-    /// The walls it left thicker than asked.
-    walls: Vec<ThickWall>,
+    /// What it made otherwise than asked.
+    notes: ShellNotes,
     /// Whether booleans put it together shell by shell ([`shell_by_shell`]): it may then touch
     /// itself along an edge, as a boolean's result may ([`Expect::touching`]).
     by_shell: bool,
 }
 
-/// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
-fn shell_brep_full_with_walls(
+/// [`shell_brep_full`], with what it made otherwise than asked ([`ShellNotes`]).
+fn shell_brep_full_noted(
     k: &mut Kernel,
     b: &Brep,
     distance: f64,
@@ -689,25 +694,56 @@ fn shell_brep_full_with_walls(
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
     let apart = shell_by_shell(k, b, options, open)?;
     let by_shell = apart.is_some();
-    let (made, walls) = match apart {
+    let (made, notes) = match apart {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
-        None => shell_brep_with_walls(k, b, options, open)?,
+        None => shell_brep_noted(k, b, options, open)?,
     };
-    let walls = walls.into_iter().map(|w| ThickWall {
+    let walls = notes.walls.into_iter().map(|w| ThickWall {
         at: [w.at.x, w.at.y, w.at.z],
         outside: [w.outside.x, w.outside.y, w.outside.z],
         thickness: w.thickness,
     });
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| SharpInside {
+        at: c.at.map(|at| [at.x, at.y, at.z]),
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = ShellNotes {
+        walls: walls.collect(),
+        sharp_inside: sharp_inside.collect(),
+    };
     Ok(Shelled {
         made,
-        walls: walls.collect(),
+        notes,
         by_shell,
     })
 }
 
+/// What a shell made otherwise than asked, for the caller to say beside the body
+/// ([`shell_noted`]): nothing for most shells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where a feature the shell left solid leaves the wall thicker than asked.
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner the shell left sharp.
+    pub sharp_inside: Vec<SharpInside>,
+}
+
+/// An outer round a hair larger than the wall, whose inside corner a shell left sharp: the round
+/// left inside is smaller than any the kernel builds ([`shell_noted`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the round, on a face of the body shelled; `None` where none was found.
+    pub at: Option<[f64; 3]>,
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius the kernel builds a round with on the body.
+    pub least: f64,
+}
+
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
-/// faces cannot be offset by the wall ([`shell_with_walls`], solidcraft#36479).
+/// faces cannot be offset by the wall ([`shell_noted`], solidcraft#36479).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThickWall {
     /// The point of the hollow's wall where the wall was measured.
@@ -877,14 +913,14 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
+    let by = |rules| shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
     let (first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
         let mut first = by(ShellRules::Usual);
         let invalid = matches!(
             first,
-            Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+            Err(Error::NotSolidBecause(crate::SolidTest::Invalid, _))
         );
         if invalid && shells_leaving_a_closing_hair() != left {
             first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
@@ -927,24 +963,23 @@ pub enum ShellRules {
     ClosingHairs,
 }
 
-/// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
-/// wall thicker than asked: none for most shells.
+/// [`shell_with`] by one set of `rules`, with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
 /// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
-pub fn shell_with_walls(
+pub fn shell_noted(
     body: &Body,
     order: &Order,
     open: &[usize],
     thickness: f64,
     contract: Contract,
     rules: ShellRules,
-) -> Result<Vec<ThickWall>> {
+) -> Result<ShellNotes> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    let mut thick = Vec::new();
+    let mut notes = ShellNotes::default();
     let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
     let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
@@ -997,10 +1032,10 @@ pub fn shell_with_walls(
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
-            k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
+            k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
-                shell_brep_full_with_walls(k, b, thickness, &open)
+                shell_brep_full_noted(k, b, thickness, &open)
             });
             left = hair_left;
             made
@@ -1018,7 +1053,7 @@ pub fn shell_with_walls(
             }
             Ok(mut s) => {
                 short_ended_trims_healed(k, &mut s.made)?;
-                thick = s.walls;
+                notes = s.notes;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
                     expect.touching()
@@ -1037,7 +1072,7 @@ pub fn shell_with_walls(
         LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
     }
     done??;
-    Ok(thick)
+    Ok(notes)
 }
 
 /// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter

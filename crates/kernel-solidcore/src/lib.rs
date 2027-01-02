@@ -19,6 +19,7 @@ pub use lip_refusal::LipRefusal;
 pub mod adopt;
 pub mod assemble;
 pub mod backend;
+mod bar_ends;
 pub mod bead;
 mod blend;
 mod blend_corner;
@@ -108,6 +109,8 @@ mod fair;
 mod fill;
 #[cfg(test)]
 mod fillet_hole_corner_tests;
+#[cfg(test)]
+mod fillet_left_out_tests;
 #[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
@@ -424,7 +427,10 @@ pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
+pub use bridge::plain_blend;
 pub use bridge::sample_grid;
+pub use bridge::sew_blend;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
@@ -477,12 +483,14 @@ pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
+pub use distance::GapSolid;
 pub use distance::Members;
 pub use distance::WHOLE_BODY_PROBE_FACES;
 pub use distance::body_distance;
 pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
+pub use distance::faces_within;
 pub use distance::first_overlap;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_out_of_bounds;
@@ -544,6 +552,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_loops_across_with;
 pub use fill::patch_parts;
 pub use fill::patch_path;
 pub use held::RecordReadSite;
@@ -691,8 +700,8 @@ pub use repair::RefusedFace;
 pub use repair::RepairOptions;
 pub use repair::RepairRefusal;
 pub use repair::RepairReport;
-pub use repair::SewnGap;
 pub use repair::repair;
+pub use repair::{LooseFaces, SewnGap};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -839,8 +848,6 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
-pub use step_out::Ap242Edition;
-pub use step_out::CurveSet;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -869,6 +876,7 @@ pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
+pub use step_out::{Ap242Edition, CurveSet, LengthUnit};
 pub use stitch_split::stitch_split;
 pub use stitch_split::stitch_split_with;
 pub use surface_extend::ExtendLimit;
@@ -897,6 +905,7 @@ pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
 pub use surface_kind::extended_rounds;
+pub use surface_kind::face_cones;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
@@ -1098,7 +1107,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
-        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopsCross { .. } | Why::Unsound { what: Unsoundness::LoopCrossesItself } => Cause::LoopsCross,
         Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
@@ -1164,14 +1173,10 @@ impl<T: Cause + ?Sized> Cause for &T {
 }
 
 /// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
-/// than an answer about the input; a call made inside another stays a failure
-/// ([`crate::body::ops_stopped`]).
+/// than an answer about the input ([`solidcraft_smlib::Error::is_stopped`]); a call made inside
+/// another stays a failure, as for [`crate::body::ops_stopped`].
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
-    match e {
-        solidcraft_smlib::Error::Cancelled(_) => true,
-        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
-        _ => false,
-    }
+    e.is_stopped()
 }
 
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
