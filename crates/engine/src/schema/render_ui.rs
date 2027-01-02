@@ -67,11 +67,42 @@ pub struct CompareDivider {
 #[serde(deny_unknown_fields)]
 pub struct BatchParams {
     /// Optional render.start request. Its setup is shared, with each saved shot's camera.
-    /// Without either option, use the first saved shot's setup (name order).
+    /// By default, use the first saved shot's setup (name order).
     pub request: Option<std::collections::BTreeMap<String, serde_json::Value>>,
     /// Use each shot's own saved GPU path setup on Penumbra. Cannot be combined with request.
     #[serde(default)]
     pub saved_settings: bool,
+    /// Ordered stills from saved setups. Use alone, with 1..8 entries.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<BatchOutput>", length(min = 1, max = 8))]
+    pub outputs: Option<Vec<BatchOutput>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchOutput {
+    /// Exact saved setup name. A shot can appear more than once.
+    pub shot: String,
+    /// Width in pixels. The image may contain at most 33,554,432 pixels.
+    #[schemars(range(min = 1, max = 8192))]
+    pub width: u32,
+    #[schemars(range(min = 1, max = 8192))]
+    pub height: u32,
+    /// Defaults to the shot's coverage setting.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "BatchBackground")]
+    pub background: Option<BatchBackground>,
+    /// Retain the linear master in addition to the display image. Defaults to the saved value.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub linear_exr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchBackground {
+    Scene,
+    Transparent,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

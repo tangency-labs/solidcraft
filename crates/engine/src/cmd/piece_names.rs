@@ -158,6 +158,28 @@ pub(crate) fn unsettled(doc: &Document) -> bool {
         || super::round_names::unsettled(doc)
 }
 
+/// Drop the faces an Unstitch of `doc`, a design just opened, keeps for its pieces
+/// (`Feature::pieces_by_face`, #46046) where they don't give the pieces the names the design was saved
+/// with: an older version counts the pieces, and its later steps are on those it counted. The same where
+/// that can't be seen, as the Unstitch is suppressed, after the history marker or failed. `model`: the
+/// design evaluated by this build. Whether any was dropped; the design is then evaluated again.
+pub(crate) fn drop_unfit_pieces(doc: &mut std::sync::Arc<Document>, model: &solidcraft_doc::Model) -> bool {
+    let fits = |f: &Feature| {
+        model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !f.suppressed && solidcraft_doc::fits_stored_names(&r.state, f))
+    };
+    let unfit: Vec<u64> = doc.features.iter().filter(|f| !f.pieces_by_face.is_empty() && !fits(f)).map(|f| f.id).collect();
+    if unfit.is_empty() {
+        return false;
+    }
+    let doc = std::sync::Arc::make_mut(doc);
+    for id in unfit {
+        if let Some(f) = doc.feature_mut(id) {
+            f.pieces_by_face.clear();
+        }
+    }
+    true
+}
+
 /// Whether `f` is an Unstitch without explicit face picks.
 fn is_open_unstitch(f: &Feature) -> bool {
     matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { faces, .. } if faces.is_empty())
@@ -525,6 +547,14 @@ pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = super::round_names::take(doc, from);
     taken |= super::cap_names::take(doc, from);
     for f in &from.features {
+        // Dropped as they are not those of the saved names ([`drop_unfit_pieces`]).
+        if matches!(&f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })
+            && f.pieces_by_face.is_empty()
+            && let Some(mine) = doc.feature_mut(f.id).filter(|mine| !mine.pieces_by_face.is_empty())
+        {
+            mine.pieces_by_face.clear();
+            taken = true;
+        }
         if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)
         {

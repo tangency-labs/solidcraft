@@ -11,7 +11,7 @@
 //! when model parts are there too ([`measure`]).
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use cad_values::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
+use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
 use solidcraft_doc::sheet::BendWords;
@@ -65,7 +65,7 @@ pub use threads::ThreadLine;
 mod flat;
 
 pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
-pub(crate) use flat::{HOLE_RECORDS, hole_items, holes_fit, holes_left_out};
+pub(crate) use flat::{hole_items, holes_fit, holes_left_out, holes_near};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -631,17 +631,36 @@ pub enum LeftOut {
     InDesign { set_by: SetBy },
 }
 
-/// [`left_out`] for a body a pick or a saved reference names in the design of `s`. An empty `path`
-/// there means the placement the design gives the body's component, its first one, so the view is
-/// asked about that occurrence: its `hide` and `source` name a component's body by its occurrences
-/// (#44553, #44554).
-pub fn left_out_named(s: &Session, view: &DrawnView, path: &[u64], body: &str) -> Option<LeftOut> {
-    if path.is_empty()
-        && let Some(placed) = s.model.state().body(body)
-    {
-        return left_out(view, &s.doc.first_path(s.doc.model_body_component(placed)), body);
+/// [`left_out`] for the bodies that picks and saved references name in a design. An empty path there
+/// means the placement the design gives the body's component, its first one, so the view is asked
+/// about that occurrence: its `hide` and `source` name a component's body by its occurrences
+/// (#44553, #44554). The placement is the one in the configuration the view draws, which can keep
+/// the body in another component; a body that configuration leaves out keeps its place in the design.
+/// That session is made once, when the first such body needs it.
+pub struct NamedBodies<'a> {
+    pub view: &'a DrawnView,
+    placed: &'a Session,
+    sessions: RefCell<ViewSessions<'a>>,
+}
+
+impl<'a> NamedBodies<'a> {
+    /// The bodies the design of `s` names, on saved view `view`.
+    pub fn new(s: &'a Session, view: &'a DrawnView) -> NamedBodies<'a> {
+        NamedBodies { view, placed: s, sessions: RefCell::new(ViewSessions::new(s)) }
     }
-    left_out(view, path, body)
+
+    /// Why the view doesn't draw body `body` named through occurrence path `path`, if it doesn't.
+    pub fn left_out(&self, path: &[u64], body: &str) -> Option<LeftOut> {
+        if !path.is_empty() || Filter::of_view(self.view).keeps_all() {
+            return left_out(self.view, path, body);
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        let from = sessions.of(self.view).unwrap_or(self.placed);
+        let first = [from, self.placed]
+            .into_iter()
+            .find_map(|s| s.model.state().body(body).map(|placed| s.doc.first_path(s.doc.model_body_component(placed))));
+        left_out(self.view, first.as_deref().unwrap_or_default(), body)
+    }
 }
 
 /// Why saved view `view` doesn't draw body `body` (its definition's body name) placed by occurrence
@@ -1090,7 +1109,7 @@ pub fn unsupported_centre_view(d: &Drawing, id: u64) -> Option<&'static str> {
     let view = d.resolve_view(id).ok()?;
     if d.own_source() != Some(view.source) {
         Some("a view of another design")
-    } else if d.view(id).and_then(no_model_edges).is_some() {
+    } else if no_model_edges(d, id).is_some() {
         Some("a flat pattern view")
     } else if view.exploded.value != Exploded::Assembled {
         Some("an exploded view")
@@ -1228,12 +1247,12 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
     }
 }
 
-/// Why nothing on saved view `view` can point at the model, if nothing can (#13030): a flat pattern
-/// view draws its body's flat, whose edges aren't the model's, so no dimension, balloon or note
-/// leader has a place on it. A note on it that points at nothing is drawn.
-pub fn no_model_edges(view: &View) -> Option<&'static str> {
+/// Why nothing on saved view `id` of `d` can point at the model, if nothing can (#13030): a flat pattern
+/// view, or a detail of one, draws its body's flat, whose edges aren't the model's, so no dimension,
+/// balloon or note leader has a place on it. A note on it that points at nothing is drawn.
+pub fn no_model_edges(d: &Drawing, id: u64) -> Option<&'static str> {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
-    matches!(view.kind, ViewKind::Flat { .. }).then_some(why)
+    d.flat_body_of(id).map(|_| why)
 }
 
 /// What saved view `view` shows of `shown`, with its extents on its plane, or why there's nothing to
@@ -1725,7 +1744,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && no_model_edges(d, id).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
@@ -1788,7 +1807,7 @@ pub fn flat_on_sheet(drawing: &Drawing, id: u64, flat: &Result<Flat>, cmd: &str)
 /// A flat pattern view's extents and what it shows, from its [`flat`]: [`placed`]'s input.
 pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2), Unmeasured> {
     let flat = flat.as_ref().map_err(|_| Unmeasured::NoFlat)?;
-    Ok((Extents { model: flat.model, error_mm: 0.0, bodies: 1, about: None }, flat.model))
+    Ok((flat.extents(), flat.model))
 }
 
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the

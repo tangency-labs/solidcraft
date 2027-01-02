@@ -35,7 +35,7 @@ use solidcore::blend::past_opening::edges_through;
 use solidcore::blend::run_out::RunOut;
 use solidcore::topology::edge;
 
-use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, Prism, SplitEnds};
+use super::{blend_impl_in, Blend, BlendOptions, Blended, Corners, InTurn, Prism};
 use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -58,7 +58,6 @@ pub(super) fn blend_consuming_faces(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -230,7 +229,6 @@ pub(super) fn blend_consuming_faces(
         Corners::Filled,
         options,
         InTurn::Yes,
-        split,
     ) {
         Ok(Blended { made, .. }) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

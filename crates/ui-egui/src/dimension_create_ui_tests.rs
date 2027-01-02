@@ -4209,6 +4209,39 @@ fn plate_without_dimensions() -> (Harness, u64) {
     (h, extrude)
 }
 
+/// The values and dimensions Edit Dimensions shows are one design's: on another tab, whose feature
+/// and sketch have the same ids, nothing of that design's is shown, and they are back on return.
+#[test]
+fn edit_dimensions_stays_with_its_design() {
+    crate::feature_dims::cancel();
+    let (mut h, extrude) = plate_without_dimensions();
+    let sketch = crate::context_menu::feature_and_sketch(&h.app, Some(extrude)).1;
+    let first = h.app.docs.active_tab();
+    // A second design with the same plate, so the same ids.
+    h.app.start("file.new");
+    let other = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,-4]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":other,"distance":5})).unwrap();
+    let second = h.app.docs.active_tab();
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+
+    let item = crate::ui_kit::Item::action("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({"sketch": sketch, "feature": extrude}));
+    edit_dimensions(&mut h, &[item]);
+    assert!(!crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, second));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "the other design shows no feature's values");
+    assert_eq!(h.app.viewport.edit_dimensions, None, "and no sketch's dimensions");
+    assert!(crate::dim_view::model_drawn().is_empty());
+    assert!(crate::documents::select_tab(&mut h.app, first));
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude), "the first design shows them as it was left");
+    assert_eq!(h.app.viewport.edit_dimensions, sketch);
+}
+
 /// Run the Edit Dimensions entry of a menu.
 fn edit_dimensions(h: &mut Harness, items: &[crate::ui_kit::Item]) {
     let item = items.iter().find(|i| i.id == "ui.editDimensions").expect("the menu has Edit Dimensions");
@@ -4414,6 +4447,59 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     h.settle();
     assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "Esc hides the values");
     assert_eq!(h.app.viewport.edit_feature, None);
+}
+
+/// #42084: Ctrl+S in the box of a value shown on the model, and in a sketch dimension's box,
+/// takes what is typed and saves it, where leaving the box by Tab drops it.
+#[test]
+fn ctrl_s_in_a_value_box_in_the_view_saves_what_is_typed() {
+    let (mut h, distance) = plate_values_shown();
+    let path = h.dir.join("plate.sc");
+    h.app.run("file.save_as", json!({"path":path})).unwrap();
+    h.settle();
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    crate::feature_dims::set_text("8");
+    h.step(&json!({"key":"S","cmd":true})).unwrap();
+    h.frames(6);
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0);
+    assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+    // Long enough after the first click to be no double-click.
+    h.frames(60);
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    h.frames(2);
+    crate::feature_dims::set_text("12 +");
+    h.step(&json!({"key":"S","cmd":true})).unwrap();
+    h.frames(6);
+    h.settle();
+    let error = h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("The design was not saved"));
+    assert!(error, "{:?}", h.app.status);
+    assert!(crate::feature_dims::editing(), "a refused value stays in its box");
+    assert_eq!(plate_height(&h), 8.0);
+    crate::feature_dims::cancel();
+
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let path = h.dir.join("line.sc");
+    h.app.run("file.save_as", json!({"path":path})).unwrap();
+    h.settle();
+    for (text, saved) in [("25", true), ("12 +", false)] {
+        crate::dim_view::edit_param(&h.app, "d1");
+        h.frames(5);
+        type_value(&mut h, text);
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        h.settle();
+        let error = h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.starts_with("The design was not saved"));
+        assert_eq!(error, !saved, "{text}: {:?}", h.app.status);
+        assert_eq!(crate::dim_view::editing(), !saved, "{text}: a refused value stays in its box");
+        assert!((h.app.session.doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 25.).abs() < 1e-6);
+        assert!(!h.app.session.is_dirty(), "{text}: 25 is saved, and 12 + changed nothing");
+    }
+    crate::dim_view::cancel();
 }
 
 /// A click on a value shown on the model opens its box with the value selected: typing replaces
