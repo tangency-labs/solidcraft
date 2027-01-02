@@ -98,7 +98,11 @@
 //!   §7.5), not fitted through three samples as `IsArc` does: two fitted end circles of an
 //!   extruded arc put its axis off the extrusion's direction by more than rounding (1.4e-13
 //!   rad on a 94 mm r 40 wall), so the cylinder was off its own NURBS form and failed the
-//!   exact-class proof (`implicit::lies_on`). The cone recogniser and the rebuild keep `IsArc`.
+//!   exact-class proof (`implicit::lies_on`). The rebuild keeps `IsArc`, and so does the cone
+//!   recogniser, which reads a short arc's circles from their chords where `IsArc`'s make no cone.
+//! - **Cone recogniser's frame.** Where the frame of a short arc's fitted end circles leaves the
+//!   generator off the form by more than rounding, it is placed on the form's first and last
+//!   rulings (`ConeFrame::on_rulings`).
 //! - **Recursion.** None of these functions recurses.
 //! - **Debug code.** The `SM_DEBUG_CODE` checks and drawing are omitted.
 
@@ -125,6 +129,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, IsoCurveOptions, LocationType, SurfParamType,
 };
+use crate::nurbs::crv_common::SHORT_ARC_SINE;
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::implicit;
@@ -516,6 +521,109 @@ fn iso_arc_from_chord(
     }))
 }
 
+/// Where a cone stands ([`Cone::new_bounded`]'s numbers): its STEP bottom circle's centre and
+/// axes, its radii at the bottom and at `height` above it.
+#[derive(Debug, Clone, Copy)]
+struct ConeFrame {
+    origin: Point3,
+    x_axis: Vec3,
+    y_axis: Vec3,
+    radii: (f64, f64),
+    height: f64,
+}
+
+impl ConeFrame {
+    /// Not upstream: this frame placed on the form's `first` and `last` rulings, each from the
+    /// bottom circle to the top, `sweep` radians apart: its generator is the first one. `None`
+    /// where it already is, to the rounding of the points' size, so a cone the end circles place
+    /// well keeps its bits, or where the rulings fix no axis (an apex, a ruling along a radius).
+    ///
+    /// Each end circle is fitted to its own row, and on a short arc the fit's plane is off by the
+    /// points' rounding over the arc's sagitta: 1.5e-8 rad on a 0.1 degree arc of radius 3390,
+    /// which moved the generator 5e-5 off the form. The rulings are a height apart and need no
+    /// such division. With `c` the unit chord from the first to the last, `h` half the sweep
+    /// and `b` the unit radial of the arc's middle, they are `H z + g (cos h b -+ sin h c)`, `g`
+    /// what the radius grows by: their difference gives `g`, and their mean, square to `c`,
+    /// leans from the axis `z` by `asin(g cos h / |mean|)`. The radius is a chord over `2 sin h`,
+    /// and its error moves the centre with it, along the arc's middle radial. Equal radii are a
+    /// cylinder, whose axis runs along the ruling, as [`Cone::is_nurb_surface_cylinder`] takes it
+    /// (#16488).
+    fn on_rulings(&self, first: [Point3; 2], last: [Point3; 2], sweep: f64) -> Option<Self> {
+        let z_axis = self.x_axis.cross(self.y_axis);
+        let ([near, far], [near_end, far_end]) = (first, last);
+        let (r_near, r_far) = self.radii;
+        if !(r_near > 0.0 && r_far > 0.0) {
+            return None;
+        }
+        let far_centre = self.origin + self.height * z_axis;
+        let rounding = f64::EPSILON * 16.0 * (1.0 + near.max_dimension() + far.max_dimension());
+        if (self.origin + r_near * self.x_axis).distance(near) <= rounding
+            && (far_centre + r_far * self.x_axis).distance(far) <= rounding
+        {
+            return None;
+        }
+        let ruling = far - near;
+        // the wider circle fixes the axis' plane best
+        let (mut centre, on_wider, chord) = if r_near >= r_far {
+            (self.origin, near, near_end - near)
+        } else {
+            (far_centre, far, far_end - far)
+        };
+        let z_axis = if r_near == r_far {
+            ruling.unitize().ok()?
+        } else {
+            let (sin, cos) = (det::sin(0.5 * sweep), det::cos(0.5 * sweep));
+            let c = chord.unitize().ok()?;
+            let other = far_end - near_end;
+            let mean = (ruling + other) * 0.5;
+            let grows = (other - ruling).dot(c) / (2.0 * sin);
+            let lean = grows * cos / mean.length();
+            if lean.is_nan() || lean.abs() >= 1.0 {
+                return None;
+            }
+            let upright = ((1.0 - lean) * (1.0 + lean)).sqrt();
+            let mean = mean.unitize().ok()?;
+            let mut across = c.cross(mean).unitize().ok()?;
+            if across.dot(on_wider - centre) < 0.0 {
+                across = -across;
+            }
+            let middle = across * upright + mean * lean;
+            centre = on_wider - (middle * cos - c * sin) * (chord.length() / (2.0 * sin));
+            mean * upright - across * lean
+        };
+        // the generator is the first ruling itself: the axis in one plane with it
+        let y_axis = ruling.cross(on_wider - centre).unitize().ok()?;
+        let z_axis = (z_axis - y_axis * z_axis.dot(y_axis)).unitize().ok()?;
+        let x_axis = y_axis.cross(z_axis);
+        let origin = centre + z_axis * (near - centre).dot(z_axis);
+        let bottom = (near - origin).dot(x_axis);
+        let top = if r_near == r_far {
+            bottom
+        } else {
+            (far - origin).dot(x_axis)
+        };
+        Some(Self {
+            origin,
+            x_axis,
+            y_axis,
+            radii: (bottom, top),
+            height: ruling.dot(z_axis),
+        })
+    }
+
+    /// Whether the form these numbers were read from fixes their axis to within `tol` at the
+    /// wall, `chord` the wider of its rows' chords. The chords are good to the rounding of the
+    /// radius `R`, `eps R`, and what the radius grows by is read from them over `chord / R`, along
+    /// the height `H`: the axis leans by `eps R^2 / (chord H)`, and a plane square to it leaves
+    /// the wall's own arc by `R` times that. A 0.02 degree arc of radius 30000, 13 high, leaves
+    /// 4e-5. A cylinder's axis is its ruling.
+    fn axis_is_fixed(&self, chord: f64, tol: f64) -> bool {
+        let (r_near, r_far) = self.radii;
+        let r = max2(r_near, r_far);
+        r_near == r_far || f64::EPSILON * r * r * r <= tol * chord * self.height
+    }
+}
+
 /// The point at the middle of the natural interval of a degenerate iso curve (status
 /// ignored upstream: `SM_UNDEF_DOUBLE` on failure).
 fn mid_point(curve: &BSplineCurve) -> Result<Point3> {
@@ -565,6 +673,18 @@ fn end_circles(
     bot_knot: f64,
     scaled_zero: f64,
 ) -> Result<EndCircles> {
+    end_circles_by(k, s, sweep, [top_knot, bot_knot], scaled_zero, false)
+}
+
+/// [`end_circles`], with `from_chord` read by [`iso_arc_from_chord`].
+fn end_circles_by(
+    k: &Kernel,
+    s: &BSplineSurface,
+    sweep: SurfParamType,
+    [top_knot, bot_knot]: [f64; 2],
+    scaled_zero: f64,
+    from_chord: bool,
+) -> Result<EndCircles> {
     // make temporary Top and Bot BSPline isoParameter curves - hopefully arc shapes
     // (a failed curve is not a cone)
     let top_iso = match iso_curve(k, s, sweep, top_knot)? {
@@ -583,16 +703,15 @@ fn end_circles(
     let degen_tol = scaled_zero / ANALYTIC_TOL_SCALE;
     let mut top_degenerate = top_iso.is_degenerate(k, degen_tol, None)?;
     let mut bot_degenerate = bot_iso.is_degenerate(k, degen_tol, None)?;
-    let top_arc = if top_degenerate {
-        None
-    } else {
-        iso_arc_within(k, &top_iso, degen_tol, scaled_zero)?
+    let arc = |iso: &BSplineCurve| {
+        if from_chord {
+            iso_arc_from_chord(k, iso, scaled_zero, None)
+        } else {
+            iso_arc_within(k, iso, degen_tol, scaled_zero)
+        }
     };
-    let bot_arc = if bot_degenerate {
-        None
-    } else {
-        iso_arc_within(k, &bot_iso, degen_tol, scaled_zero)?
-    };
+    let top_arc = if top_degenerate { None } else { arc(&top_iso)? };
+    let bot_arc = if bot_degenerate { None } else { arc(&bot_iso)? };
     // If an end iso curve sits in the narrow window between `degen_tol` and `scaled_zero`
     // and is too small to fit as an arc, keep treating it as a degenerate apex as before so
     // the tighter floor only adds tiny-circle recognitions and loses none.
@@ -1385,6 +1504,30 @@ impl Cone {
         tolerance_scale: f64,
         this: Option<&crate::surface::surface::Surface>,
     ) -> Result<Option<Self>> {
+        if let Some(cone) = Self::nurb_surface_cone(k, test_surface, tolerance_scale, this, false)?
+        {
+            return Ok(Some(cone));
+        }
+        Self::nurb_surface_cone(k, test_surface, tolerance_scale, this, true)
+    }
+
+    /// [`Self::is_nurb_surface_cone_on`] with its circles fitted to three points of each row, or
+    /// with `from_chord` from [`iso_arc_from_chord`].
+    ///
+    /// Not upstream, and for a short arc alone ([`SHORT_ARC_SINE`]): there a fitted centre is off
+    /// its axis by the points' rounding over the square of the arc, each row's by its own, so the
+    /// form of a cone was refused where that passed the zero (up to 7e-9 on a 0.23 degree arc of
+    /// radius 41) and went on as a surface of revolution, which is not carried round its axis as a
+    /// cone is. The rows of a cone have one middle weight, so centres read from it are off alike
+    /// and stay on one line. As for a cylinder, what is read so is kept only where
+    /// [`implicit::lies_on`] proves the form on it.
+    fn nurb_surface_cone(
+        k: &Kernel,
+        test_surface: &BSplineSurface,
+        tolerance_scale: f64,
+        this: Option<&crate::surface::surface::Surface>,
+        from_chord: bool,
+    ) -> Result<Option<Self>> {
         let corner = |uv| match this {
             Some(s) => s.evaluate_point(k, uv),
             None => test_surface.evaluate_point(uv),
@@ -1440,17 +1583,22 @@ impl Cone {
 
         // classify the top and bottom isoParameter curves
         // (an end iso curve that cannot be made is not a cone either)
-        let EndCircles::Found(mut top, bot) = end_circles(
+        let EndCircles::Found(mut top, bot) = end_circles_by(
             k,
             test_surface,
             sweep_iso_param,
-            top_knot,
-            bot_knot,
+            [top_knot, bot_knot],
             scaled_zero,
+            from_chord,
         )?
         else {
             return Ok(None);
         };
+        let sweep = (top.end_ang - top.start_ang) * PI / 180.0;
+        let short_arc = sweep < 0.5 * PI && det::sin(sweep) < SHORT_ARC_SINE;
+        if from_chord && !short_arc {
+            return Ok(None);
+        }
 
         // check for not a cone - top/bot start angles or top/bot end angles vary
         if twisted(&top, &bot, ang_tol)? {
@@ -1485,7 +1633,12 @@ impl Cone {
         };
 
         // It must be circular.
-        let Some(mid) = iso_arc(k, &mid_iso, scaled_zero)? else {
+        let mid = if from_chord {
+            iso_arc_from_chord(k, &mid_iso, scaled_zero, None)?
+        } else {
+            iso_arc(k, &mid_iso, scaled_zero)?
+        };
+        let Some(mid) = mid else {
             return Ok(None);
         };
 
@@ -1576,21 +1729,76 @@ impl Cone {
             top.radius = bot.radius;
         }
 
-        // build the analytic cone surface
         // bInsideOut toggles the STEP Origin between Top and Bot NurbCircles
-        let mut cone = Self::new_bounded(
-            if inside_out {
-                top.frame.origin()
-            } else {
-                bot.frame.origin()
-            },
+        let mut frame = ConeFrame {
+            origin: if inside_out { center_top } else { center_bot },
             x_axis,
             y_axis,
-            if inside_out { top.radius } else { bot.radius },
-            if inside_out { bot.radius } else { top.radius },
+            radii: if inside_out {
+                (top.radius, bot.radius)
+            } else {
+                (bot.radius, top.radius)
+            },
+            height,
+        };
+        // A short arc's form has the last word: its first and last rulings, each from the STEP
+        // bottom to its top.
+        let at = |across: f64, along: f64| {
+            ignored(corner(if swap_uv {
+                Point2::new(along, across)
+            } else {
+                Point2::new(across, along)
+            }))
+        };
+        let (from, to) = if swap_uv {
+            (uv_domain.min().y, uv_domain.max().y)
+        } else {
+            (uv_domain.min().x, uv_domain.max().x)
+        };
+        let (low, high) = if inside_out {
+            (top_knot, bot_knot)
+        } else {
+            (bot_knot, top_knot)
+        };
+        let rulings = if short_arc {
+            (at(from, low)?, at(from, high)?, at(to, low)?, at(to, high)?)
+        } else {
+            (None, None, None, None)
+        };
+        if let (Some(near), Some(far), Some(near_end), Some(far_end)) = rulings {
+            let placed = frame.on_rulings([near, far], [near_end, far_end], sweep);
+            let own = placed.is_none() && !from_chord;
+            frame = placed.unwrap_or(frame);
+            // (no cone where the form does not say where its axis is, to a small fraction of the
+            // model tolerance at the wall: it stays the spline it is)
+            let tol = 0.01 * k.tolerances.approx_tol_3d;
+            let chord = max2(near.distance(near_end), far.distance(far_end));
+            if !(own || frame.axis_is_fixed(chord, tol)) {
+                return Ok(None);
+            }
+        }
+        if from_chord {
+            let certificate = implicit::Implicit::Cone {
+                origin: frame.origin,
+                axis: frame.x_axis.cross(frame.y_axis),
+                radius: frame.radii.0,
+                tan_angle: (frame.radii.1 - frame.radii.0) / frame.height,
+            };
+            if !implicit::lies_on(test_surface, &certificate)? {
+                return Ok(None);
+            }
+        }
+
+        // build the analytic cone surface
+        let mut cone = Self::new_bounded(
+            frame.origin,
+            frame.x_axis,
+            frame.y_axis,
+            frame.radii.0,
+            frame.radii.1,
             top.start_ang,
             top.end_ang,
-            height,
+            frame.height,
             swap_uv,
             inside_out,
             false,
@@ -2951,6 +3159,100 @@ mod tests {
             let (y, z) = on(start, radius);
             let from_axis = placement.origin() + r * placement.x_axis() - Vec3::new(-95.0, y, z);
             assert!(from_axis.cross(axis).length() < 1e-11, "{from_axis:?}");
+        }
+    }
+
+    /// The exact form of the wall over the arc of `[radius, start, sweep]` (radians) about z,
+    /// leaning out by `lean` degrees over `tall`. The arc's middle is at (1.1, 3.6), so the
+    /// coordinates are small.
+    fn tapered_arc_wall([radius, start, sweep]: [f64; 3], lean: f64, tall: f64) -> BSplineSurface {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        let top = radius + tall * det::tan(lean.to_radians());
+        let (middle, w) = (start + 0.5 * sweep, det::cos(0.5 * sweep));
+        let (cx, cy) = (
+            1.1 - radius * det::cos(middle),
+            3.6 - radius * det::sin(middle),
+        );
+        let row = |a: f64, w: f64| {
+            let at = |r: f64, z: f64| {
+                let (x, y) = (cx + r / w * det::cos(a), cy + r / w * det::sin(a));
+                CPoint::new(x * w, y * w, z * w, w)
+            };
+            vec![at(radius, 0.0), at(top, tall)]
+        };
+        let net = vec![row(start, 1.0), row(middle, w), row(start + sweep, 1.0)];
+        let across = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let nurb = Nurb::new(net, 2, 1, across, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// A 0.02 degree arc of radius 30000 says where its cone's axis is only to 4e-5 at the wall
+    /// 13 high: no cone is made of it, whatever angle it starts at.
+    #[test]
+    fn a_tapered_arc_that_does_not_fix_its_axis_is_no_cone() {
+        let k = kernel();
+        for step in 0..12 {
+            let start = 0.3 + f64::from(step) * PI / 6.0;
+            let form = tapered_arc_wall([30000.0, start, 0.02_f64.to_radians()], -2.74, 13.5);
+            let found = Cone::is_nurb_surface_cone(&k, &form, 1.0).unwrap();
+            assert!(found.is_none(), "from {start}: {found:?}");
+        }
+    }
+
+    /// The wall over a short arc, tapered: the cone recognised in its exact form starts and ends
+    /// its generator on the form, whatever angle the arc starts at, its axis is the arc's to within
+    /// 1e-6 at the wall, so a plane square to it cuts the wall's own arc, and it passes the check.
+    /// Each end circle was fitted to its own row, whose plane is off by the points' rounding over
+    /// the arc's sagitta, and the generator was up to 5e-5 off the form.
+    #[test]
+    fn a_short_tapered_arcs_cone_has_its_generator_on_the_form() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::surface::implicit::{lies_on, AnalyticSupport};
+        use crate::surface::surface::Surface;
+        let k = kernel();
+        for (radius, sweep, lean, tall) in [
+            (1890.4, 0.1_f64, 0.46_f64, 13.74),
+            (1890.4, 0.1, -0.46, 13.74),
+            (947.2, 0.05, -1.78, 12.4),
+            (347.9, 0.83, 2.3, 21.5),
+            (37.8, 13.3, 0.23, 20.07),
+        ] {
+            for step in 0..12 {
+                let start = 0.3 + f64::from(step) * PI / 6.0;
+                let form = tapered_arc_wall([radius, start, sweep.to_radians()], lean, tall);
+                let what = format!("radius {radius}, from {start}");
+                let cone = Cone::is_nurb_surface_cone(&k, &form, 1.0)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{what}: no cone"));
+                let position = cone.rev().position();
+                let (o, x, z) = (position.origin(), position.x_axis(), position.z_axis());
+                let ends = [
+                    (o + cone.bot_radius() * x, Point2::new(0.0, 0.0)),
+                    (
+                        o + cone.height(&k).unwrap() * z + cone.top_radius() * x,
+                        Point2::new(0.0, 1.0),
+                    ),
+                ];
+                for (generator, uv) in ends {
+                    let off = generator.distance(form.evaluate_point(uv).unwrap());
+                    assert!(
+                        off < 1e-11,
+                        "{what}: the generator is {off:e} off at {uv:?}"
+                    );
+                }
+                let tilt = z.cross(Vec3::Z).length() * radius;
+                assert!(tilt < 1e-6, "{what}: the axis is {tilt:e} off at the wall");
+                let surface = Surface::from(cone);
+                let mut reports = AssertArray::new();
+                let valid = surface
+                    .assert_valid(&k, Some(&mut reports), 3, ObjectKey(1))
+                    .unwrap();
+                let failed: Vec<_> = reports.reports().iter().filter(|r| !r.ok).collect();
+                assert!(valid && failed.is_empty(), "{what}: {failed:?}");
+                let support = AnalyticSupport::of(&surface).expect("an analytic surface");
+                assert!(lies_on(&form, &support.implicit()).unwrap(), "{what}");
+            }
         }
     }
 
