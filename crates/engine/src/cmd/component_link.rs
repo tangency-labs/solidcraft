@@ -6659,9 +6659,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
         let units_anew = !keep_units && reads_units_anew(&s.doc, link, &old.0);
         let cacheable = !units_anew
             && (link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded)));
-        // An older link may have the same bodies without a record of the source's suppressions or
-        // mass overrides.
-        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !tree.missing_suppressions() && !tree.missing_overrides());
+        // An older link may have the same bodies without a record of the source's suppressions,
+        // component folders or mass overrides.
+        let unread = |tree: &solidcraft_doc::LinkTree| tree.missing_suppressions() || tree.missing_folders() || tree.missing_overrides();
+        let reuse_tree = link.tree.as_ref().is_none_or(|tree| same_bytes && !unread(tree));
         let kept_faces = s
             .doc
             .feature(link.feature)

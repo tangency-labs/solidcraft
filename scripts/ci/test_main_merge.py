@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -454,10 +455,12 @@ class Reuse(unittest.TestCase):
 
     def setUp(self):
         self.calls = []
-        self.real_get = main_merge.get
+        self.real = main_merge.get, main_merge.recent_main
+        main_merge.recent_main = lambda repo, run, jobs, token: run.get("html_url") not in self.old
+        self.old = ()
 
     def tearDown(self):
-        main_merge.get = self.real_get
+        main_merge.get, main_merge.recent_main = self.real
 
     def fake(self, answers):
         def get(url, token):
@@ -472,6 +475,19 @@ class Reuse(unittest.TestCase):
         self.fake({"attempts/1/jobs": {"jobs": [{"name": "Native Linux tests", "conclusion": "success"}]},
                    "attempts/1": {"conclusion": "success", "html_url": "u1"}})
         self.assertEqual(main_merge.previous_attempt("o/r", "9", 2, "t"), "u1")
+
+    def test_a_run_with_an_old_main_is_not_carried(self):
+        run = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5"}
+        jobs = {"jobs": [{"name": "Native Linux tests", "conclusion": "success"}]}
+        self.fake({"attempts/1/jobs": jobs, "attempts/1": {"conclusion": "success", "html_url": "u5"},
+                   "/jobs": jobs, "runs?head_sha=old": {"workflow_runs": [run]}})
+        self.chain = ["old"]
+        self.assertEqual(self.carried(), "carried=u5")
+        self.old = ("u5",)
+        self.assertEqual(main_merge.previous_attempt("o/r", "9", 2, "t"), "")
+        self.assertEqual(main_merge.passing_run("o/r", "old", "t", 7, "o/r", "b"), "")
+        self.assertEqual(self.carried(), "carried=")
+        self.assertEqual(self.carried("--full-ci"), "carried=")
 
     def test_previous_attempt_that_failed_or_first_attempt(self):
         self.fake({"attempts/1": {"conclusion": "failure", "html_url": "u1"}})
@@ -594,6 +610,48 @@ class Reuse(unittest.TestCase):
         main_merge.get = get
         self.assertEqual(self.carried(), "carried=")
         self.assertEqual(self.carried("--full-ci"), "carried=")
+
+
+class RecentMain(unittest.TestCase):
+    """A run counts by the age of the main its head was merged into, as its checkout logged it."""
+    HEAD, MAIN = "a" * 40, "b" * 40
+    JOBS = [{"name": "Repository checks", "id": 1}, {"name": "Select checks", "id": 2}]
+
+    def ask(self, hours=1, log=None, jobs=JOBS, head=HEAD):
+        log = f"2027-01-01T10:00:00.1Z HEAD is now at 1234abc Merge {self.HEAD} into {self.MAIN}\n" if log is None else log
+        real, asked = (main_merge.get_text, main_merge.landed_at), []
+        main_merge.get_text = lambda url, token: asked.append(url) or "2027-01-01T09:59:59.1Z Fetching\r\n" + log
+        main_merge.landed_at = lambda repo, sha, token: time.time() - hours * 3600 if sha == self.MAIN else 1 / 0
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                return main_merge.recent_main("o/r", {"html_url": "u", "head_sha": head}, jobs, "t"), asked
+        finally:
+            main_merge.get_text, main_merge.landed_at = real
+
+    def test_the_age_is_that_of_the_main_it_was_tested_with(self):
+        self.assertEqual(self.ask(71), (True, [main_merge.API + "/repos/o/r/actions/jobs/2/logs"]))
+        self.assertFalse(self.ask(73)[0])
+
+    def test_a_log_that_does_not_say_it_does_not_count(self):
+        line = f"HEAD is now at 1234abc Merge {self.HEAD} into {self.MAIN}"
+        self.assertTrue(self.ask(log=f"2027-01-01T10:00:00.1Z {line}\r\n")[0])
+        for log in ("", f"2027-01-01T10:00:00.1Z echo {line}\n", f"2027-01-01T10:00:00.1Z {line} and more\n"):
+            self.assertFalse(self.ask(log=log)[0], log)
+        self.assertFalse(self.ask(head="c" * 40)[0])
+        self.assertFalse(self.ask(jobs=self.JOBS[:1])[0])
+
+    def test_the_landing_time_from_the_clone_or_the_api(self):
+        real = main_merge.git, main_merge.get
+        try:
+            main_merge.git = lambda *a: "1798797600\n"
+            self.assertEqual(main_merge.landed_at("o/r", self.MAIN, "t"), 1798797600)
+            def missing(*a):
+                raise subprocess.CalledProcessError(128, a)
+            main_merge.git = missing
+            main_merge.get = lambda url, token: {"commit": {"committer": {"date": "2027-01-01T10:00:00Z"}}}
+            self.assertEqual(main_merge.landed_at("o/r", self.MAIN, "t"), 1798797600)
+        finally:
+            main_merge.git, main_merge.get = real
 
 
 if __name__ == "__main__":
