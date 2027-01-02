@@ -98,6 +98,7 @@ pub mod foot_channel;
 pub mod foot_outline;
 pub mod forms;
 pub mod frame;
+pub mod ground_clearance;
 pub mod half_spaces;
 pub mod hash;
 pub mod heavier_glyph;
