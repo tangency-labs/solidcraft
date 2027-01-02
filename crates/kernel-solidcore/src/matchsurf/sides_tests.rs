@@ -248,8 +248,12 @@ fn another_face_of_the_sheet_stays_joined() {
 
 /// A block 20 deep under z = 0 over x in [-20, 0], its top's edge x = 0 the target. A flat face beside it
 /// goes on from the top: with the front held on z = 0 too, all of it is that plane, 900 mm². One that
-/// starts from that edge towards the block and comes back over itself would be laid on the block's top,
-/// and is refused by its number.
+/// starts from that edge towards the block, its control points (0, 0), (-10, 15) and (30, 10) in x and z,
+/// is turned: half of the length of that start, sqrt(10² + 15²)/2 = 9.014, goes on from the block. The
+/// point then goes down to z = 0 along the normal of the plane of the face's corners, (-1, 0, 3), by
+/// which 15 down is 5 along x. So the middle of a section, a quarter of the first and last points
+/// and half of this one, is at x = (9.014 + 5)/2 + 30/4 = 14.507 and z = 10/4, and no point is over the
+/// block.
 #[test]
 fn a_side_goes_on_from_a_solids_face_and_not_back_over_it() {
     let at = Vec3::new;
@@ -267,8 +271,14 @@ fn a_side_goes_on_from_a_solids_face_and_not_back_over_it() {
     let sides =
         [SideTarget { target: &edge.0, pick: &edge.1, order: Continuity::G1 }, SideTarget { target: &high, pick: &pick, order: Continuity::G0 }];
     // Half way across (0, -10, 30) and (0, 15, 10): 2.5 and 10.
-    let why = match_sides_with_warning(&bulged, &[at(2.5, 15.0, 10.0)], &sides).unwrap_err().to_string();
-    assert!(why.contains("side 1 cannot be smooth with its target"), "{why}");
+    let (made, warning) = match_sides_with_warning(&bulged, &[at(2.5, 15.0, 10.0)], &sides).unwrap();
+    assert!(!warning.is_some_and(|said| said.contains("side ")), "both hold");
+    assert!(off(&made, FLAT, 0) < 1e-9);
+    let patch = Patch::of(made.record(), 0).unwrap();
+    let front = Side::ALL.into_iter().find(|s| patch.at(*s, 0.5).unwrap().y.abs() < 1e-9).unwrap();
+    let middle = at((325.0f64.sqrt() / 2.0 + 5.0) / 2.0 + 7.5, 0.0, 2.5);
+    assert!(patch.at(front, 0.5).unwrap().dist(middle) < 1e-6, "{}", patch.at(front, 0.5).unwrap());
+    assert!((0..=20).all(|i| patch.at(front, f64::from(i) / 20.0).unwrap().x > -1e-9));
 }
 
 /// A spline face cut smaller than its surface is refused by the cut, for now: here a 60 x 60 one cut
@@ -280,4 +290,25 @@ fn a_face_cut_from_a_larger_one_is_refused() {
     let part = crate::trim(&whole, &cut, MIDDLE).unwrap();
     let why = matched(&part, MIDDLE, &[beside(BOWL, 0), beside(BOWL, 2)], Continuity::G2).unwrap_err().to_string();
     assert!(why.contains("along a line that is not a side of its surface"), "{why}");
+}
+
+/// Edges that end 0.0002 mm apart at the corner, past the face's own tolerance, are refused with that
+/// number, not with 0.000.
+#[test]
+fn a_small_gap_at_the_corner_is_given_as_it_is() {
+    let sides = [beside(FLAT, 0), beside(Graph { up: 2e-4, ..FLAT }, 2)];
+    let said = matched(&face(), MIDDLE, &sides, Continuity::G0).unwrap_err().to_string();
+    assert!(said.contains("they end 2.0e-4 mm apart"), "{said}");
+}
+
+/// A flat face with three edges closes to a point along one side of its net: a side to be smooth that
+/// runs into it is refused for that point.
+#[test]
+fn a_side_that_runs_into_a_point_says_so() {
+    let at = |x, y| Vec3::new(x, y, 0.0);
+    let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(0.0, 20.0)]);
+    let triangle = crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let left = (FLAT.over([-20.0, 0.0], [0.0, 20.0]), [at(0.0, 10.0)]);
+    let said = matched(&triangle, at(5.0, 5.0), &[left, beside(FLAT, 2)], Continuity::G1).unwrap_err().to_string();
+    assert!(said.contains("closes to a point"), "{said}");
 }

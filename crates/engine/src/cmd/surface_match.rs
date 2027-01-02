@@ -1755,9 +1755,21 @@ mod tests {
 
     #[cfg(feature = "solidcore")]
     /// Several sides at once (#46636). A 20 x 20 face, x and y from 5 to 25, in a 30 x 30 gap between
-    /// four flat sheets: all four sides moved to the gap's edges give 30 · 30 = 900 mm². The left and
-    /// the front side alone give the corners (0, 0), (30, 0), (25, 25) and (0, 30), the one between the
-    /// two sides not listed staying: (30 · 25 + 25 · 30) / 2 = 750 mm².
+    /// four flat sheets: all four sides moved to the gap's edges give 30 · 30 = 900 mm². The left (g2)
+    /// and the front side (g0) alone give the corners (0, 0), (30, 0), (25, 25) and (0, 30), the one
+    /// between the two sides not listed staying: between straight lines (30 · 25 + 25 · 30) / 2 = 750 mm².
+    /// The two sides not listed are not straight: as the far side of a match of one, each keeps its two
+    /// outermost rows, and its own points follow the corner that moved, by (-5, 5) or (5, -5), in shares w
+    /// that fall from 1 to 0 with the least bending, the last two 0.
+    /// - The back side crosses the left one's three rows and the right one's two, five points: 1, a, b, 0,
+    ///   0. The sum of squares of 1 - 2a + b, a - 2b and b is least for 5a - 4b = 2 and 4a - 6b = 1:
+    ///   a = 4/7, b = 3/14.
+    /// - The right side crosses the front one's row and the back one's two: 1, 0, 0.
+    ///
+    /// A point t along the back side is (5 + 20t - 5W, 25 + 5W), W the curve of the shares. The area under
+    /// it over y = 25, of 5W (20 - 5W') dt, is 100 times the integral of W, and 12.5. That integral is the
+    /// shares' mean: 5/14 and 1/3, where a straight side has 1/2. So the sides take away 100 (1/2 - 5/14) =
+    /// 100/7 and 100 (1/2 - 1/3) = 50/3, and 750 - 650/21 = 719.0476 mm² are left.
     #[test]
     fn a_match_moves_every_side_it_lists() {
         let mut s = Session::default();
@@ -1781,16 +1793,30 @@ mod tests {
         assert!((sheet_area(&mut opened) - 900.0).abs() < 1e-3);
 
         run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.match", "params": {"body": "P", "sides": [front, left]}}));
-        assert!((sheet_area(&mut s) - 750.0).abs() < 1e-3, "{}", sheet_area(&mut s));
+        assert!((sheet_area(&mut s) - (750.0 - 650.0 / 21.0)).abs() < 1e-3, "{}", sheet_area(&mut s));
         run(&mut s, "edit.undo", json!({}));
         assert!((sheet_area(&mut s) - 900.0).abs() < 1e-3);
         run(&mut s, "edit.undo", json!({}));
         assert!((sheet_area(&mut s) - 400.0).abs() < 1e-3);
 
-        // One entry is the match it is without `sides`, and is saved as that.
-        run(&mut s, "surface.match", json!({"body": "P", "sides": [left]}));
-        assert!(!s.doc.to_json().contains("\"also\""));
-        run(&mut s, "edit.undo", json!({}));
+        // One entry is the match it is without `sides`, saved as that and refused as that.
+        for keep in [json!(null), json!(false)] {
+            let saved = |s: &mut Session, mut p: Value| {
+                p["body"] = json!("P");
+                p["keep_other_faces"] = keep.clone();
+                let made = run(s, "surface.match", p);
+                let kind = s.doc.feature(made["feature"].as_u64().unwrap()).unwrap().kind.clone();
+                run(s, "edit.undo", json!({}));
+                serde_json::to_value(kind).unwrap()
+            };
+            let one = saved(&mut s, json!({"sides": [left]}));
+            assert_eq!(one, saved(&mut s, left.clone()));
+            assert!(one.get("also").is_none(), "{one}");
+        }
+        let position = |s: &mut Session, p: Value| s.execute("surface.match", &p).unwrap_err().to_string();
+        let mut alone = front.clone();
+        alone["body"] = json!("P");
+        assert_eq!(position(&mut s, json!({"body": "P", "sides": [front]})), position(&mut s, alone));
 
         let refused = |s: &mut Session, p: Value, why: &str| {
             let said = s.execute("surface.match", &p).unwrap_err().to_string();
@@ -1801,6 +1827,30 @@ mod tests {
         refused(&mut s, json!({"body": "P", "sides": [left, side("F", [15.0, 0.0, 0.0], "mirror")]}), "mirror is not supported yet");
         refused(&mut s, json!({"body": "P", "sides": [left, side("Nope", [15.0, 0.0, 0.0], "g1")]}), "no body `Nope`");
         refused(&mut s, json!({"body": "P", "sides": [left, right], "keep_other_faces": false}), "always stay");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A match of one side saved by 0.80.0 has the marks of one (`edge_middle` and `turned_side` off). Given
+    /// a second side it is new in both, and back with the first alone it goes on reading the edge itself.
+    #[test]
+    fn a_saved_match_given_another_side_is_a_new_one() {
+        let mut s = Session::default();
+        flat_sheet(&mut s, "P", [5.0, 5.0], [25.0, 25.0]);
+        flat_sheet(&mut s, "L", [-20.0, 0.0], [0.0, 30.0]);
+        flat_sheet(&mut s, "F", [0.0, -20.0], [30.0, 0.0]);
+        let side = |target: &str, at: [f64; 3]| json!({"target": target, "edges": [at], "order": "g1"});
+        let (left, front) = (side("L", [0.0, 15.0, 0.0]), side("F", [15.0, 0.0, 0.0]));
+        let made = run(&mut s, "surface.match", json!({"body": "P", "sides": [left]}));
+        let id = made["feature"].as_u64().unwrap();
+        let mut old = (*s.doc).clone();
+        let FeatureKind::SurfaceMatch { turned_side, edge_middle, .. } = &mut old.feature_mut(id).unwrap().kind else { panic!("not a match") };
+        (*turned_side, *edge_middle) = (false, false);
+        let mut s = Session::new(old);
+        for (sides, want) in [(json!([left]), [false, false]), (json!([left, front]), [true, true]), (json!([left]), [true, true])] {
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.match", "params": {"body": "P", "sides": sides}}));
+            let FeatureKind::SurfaceMatch { turned_side, edge_middle, .. } = &s.doc.feature(id).unwrap().kind else { panic!("not a match") };
+            assert_eq!([*turned_side, *edge_middle], want, "{sides}");
+        }
     }
 
     #[cfg(feature = "solidcore")]
