@@ -3343,6 +3343,24 @@ fn the_area_of_a_saved_round_does_not_depend_on_what_was_asked_first() {
     }
 }
 
+/// The points over the faces that `model.faces` asks for leave the kernel's form of the saved body as
+/// the record gives it, so a later feature starts from the same body whether its faces were listed or
+/// not (#45508).
+#[cfg(feature = "solidcore")]
+#[test]
+fn the_points_over_its_faces_leave_a_saved_body_as_it_was() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-rounds-uneven-sheet-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let body = s.model.state().body("W").unwrap().body.clone();
+    let as_read = || body.ops_body().is_some_and(|form| form.0.copy_as_made(&form.1).unwrap().is_some());
+    let over = body.points_over_faces(body.size() / 64.0, 4096).unwrap();
+    assert!((0..body.face_count()).all(|face| over.iter().any(|(of, _)| *of == face)), "a face without points");
+    assert!(as_read(), "the points over the faces changed the body");
+    body.area_samples(body.size() / 64.0, 4096, solidcraft_kernel::api::AreaPart::ALL).unwrap();
+    assert!(!as_read(), "the samples mend the trims of this body, so the check above is worth something");
+}
+
 /// The volume a round along the top chain of [`stand_in`]'s plate takes off, by its radius: what
 /// the round removes as its radius grows from nothing, integrated along the path of the rolling
 /// ball's centre. Growing the radius by dr sinks the round's point at the angle a from the

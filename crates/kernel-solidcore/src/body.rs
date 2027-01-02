@@ -7120,6 +7120,26 @@ impl Body {
         })
     }
 
+    /// Points over the faces as [`Body::area_samples`] gives them for the whole body, each with its
+    /// face, read from a copy of the body: the sampling moves the ends of trims, which must not reach
+    /// the form later questions and features work on (#45508).
+    ///
+    /// # Errors
+    /// As [`Body::area_samples`].
+    pub fn points_over_faces(&self, spacing: f64, max: usize) -> Result<Vec<(usize, Vec3)>> {
+        const WHAT: &str = "points over the faces";
+        let form = self.exact_form(WHAT)?;
+        let (ops, order) = &*form;
+        let read = || {
+            let (copy, order) = ops.copy_with_order(order)?;
+            let all = solidcraft_kernel_api::AreaPart::ALL;
+            let from = solidcore_ops::measure::AreaPlace { face: all.from.face, strip: all.from.strip };
+            copy.area_samples(&order, spacing, max, solidcore_ops::measure::AreaPart { from, about: all.about })
+        };
+        let made = guard(WHAT, || crate::watch::under_stop(read).map_err(|e| ops_failure(WHAT, e)))?;
+        Ok(made.points.into_iter().map(|p| (p.face, Vec3::from(p.point))).collect())
+    }
+
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
     /// loose one is already kept, so a pick needs no warm-up for this body.
     pub(crate) fn has_ray_box(&self) -> bool {

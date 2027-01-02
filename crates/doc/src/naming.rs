@@ -2674,8 +2674,7 @@ fn points_over(b: &ModelBody) -> Vec<(usize, Vec3)> {
     /// The points over the body for each side of its box, and the most of them.
     const ACROSS: f64 = 64.0;
     const MOST: usize = 4096;
-    let made = b.body.area_samples(b.body.size() / ACROSS, MOST, solidcraft_kernel::api::AreaPart::ALL);
-    made.map(|made| made.points.into_iter().map(|p| (p.face, p.point.into())).collect()).unwrap_or_default()
+    b.body.points_over_faces(b.body.size() / ACROSS, MOST).unwrap_or_default()
 }
 
 /// Picks from the names listed by `model.faces` on one solid. The caller resolves any

@@ -1474,6 +1474,14 @@ impl Body {
         refused("Body::area_samples")
     }
 
+    /// Points over its faces, each with its face: refused, the stub has no kernel to evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn points_over_faces(&self, _spacing: f64, _max: usize) -> Result<Vec<(usize, Vec3)>> {
+        refused("Body::points_over_faces")
+    }
+
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
     /// faces, or (counted) where its kernel gives none.
     #[must_use]
