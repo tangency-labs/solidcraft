@@ -115,11 +115,12 @@ pub struct CarriedFace {
     /// that touches further off rolls on over that face, not over the slab.
     pub turn: Option<[f64; 3]>,
     /// Where the carried face (or a coplanar piece it runs on into) has a sharp convex outer edge
-    /// running along the picked one, dropping behind its plane, closer than `contact[1]`: how far
-    /// from the edge's line, and from where to where along the picked edge, from `origin`, as far
-    /// as the slab lies beside it. A rolling round cut off at such an edge leaves a ridge along it
-    /// instead of resting on the edge (solidcraft#43654).
-    pub sharp_drop: Option<[f64; 3]>,
+    /// running along the picked one, dropping behind its plane, closer than `contact[1]`:
+    /// `[d_max, from, to, d_min]` where `d_max` and `d_min` are the farthest and nearest distances
+    /// from the edge's line, and `[from, to]` is the span along the picked edge from `origin` as
+    /// far as the slab lies beside it. A rolling round cut off at such an edge leaves a ridge
+    /// along it instead of resting on the edge (solidcraft#43654).
+    pub sharp_drop: Option<[f64; 4]>,
 }
 
 /// The slab's `ends` ([`CarriedFace::ends`]) with each that leans in over the carried face made
@@ -733,8 +734,8 @@ fn ends_in_turn(
 /// Where `c.face` (or a coplanar piece it runs on into, [`run_on_in_plane`]) has a sharp convex
 /// outer edge running along `e` (within ~14° of `c.along`), dropping behind `c.face`'s plane
 /// (`normal`), strictly on the `off` side (`d_min > tol`) and closer than `c.contact[1]`
-/// (`d_max < level`): `[d_max, from, to]` for the nearest such edge, merging collinear pieces at
-/// the same distance within `tol` (solidcraft#43654).
+/// (`d_max < level`): `[d_max, from, to, d_min]` for the nearest such edge, merging collinear
+/// pieces at the same distance within `tol` (solidcraft#43654).
 fn sharp_drop(
     k: &Kernel,
     b: &mut Brep,
@@ -743,14 +744,14 @@ fn sharp_drop(
     normal: Vec3,
     beside: impl Fn(f64) -> [f64; 2],
     tol: f64,
-) -> Result<Option<[f64; 3]>> {
+) -> Result<Option<[f64; 4]>> {
     let level = c.contact[1];
     if !(level.is_finite() && level > tol) {
         return Ok(None);
     }
     let off = c.across * -c.other_side;
     let pieces = run_on_in_plane(k, b, c)?;
-    let mut best: Option<[f64; 3]> = None;
+    let mut best: Option<[f64; 4]> = None;
     for &piece in &pieces {
         let loops = face_get_boundary_loops(b, piece)?;
         let Some(&outer_len) = loops.edge_counts.first() else {
@@ -830,11 +831,11 @@ fn sharp_drop(
                 continue;
             }
             best = Some(match best {
-                None => [d_max, start, end],
-                Some([bd, bf, bt]) if (d_max - bd).abs() <= tol => {
-                    [bd.min(d_max), bf.min(start), bt.max(end)]
+                None => [d_max, start, end, d_min],
+                Some([bd, bf, bt, bn]) if (d_max - bd).abs() <= tol => {
+                    [bd.min(d_max), bf.min(start), bt.max(end), bn.min(d_min)]
                 }
-                Some([bd, _, _]) if d_max < bd => [d_max, start, end],
+                Some([bd, _, _, _]) if d_max < bd => [d_max, start, end, d_min],
                 Some(prev) => prev,
             });
         }
@@ -842,14 +843,14 @@ fn sharp_drop(
     Ok(best)
 }
 
-/// The fraction `d / contact` of a carried-on round's requested size that fits without passing
-/// `sharp_drop` (`[d, from, to]`), or `None` when the inputs are not finite or `d` is not
-/// strictly inside `(0, contact[1])`.
+/// The fraction `d_min / contact[0]` of a carried-on round's requested size that fits without
+/// passing `sharp_drop` (`[d_max, from, to, d_min]`), or `None` when the inputs are not finite or
+/// `d_min` is not strictly inside `(0, contact[0])`.
 #[must_use]
-pub fn sharp_drop_fit_ratio(sharp_drop: Option<[f64; 3]>, contact: [f64; 2]) -> Option<f64> {
-    let [d, _, _] = sharp_drop?;
-    let level = contact[1];
-    (d.is_finite() && level.is_finite() && level > 0.0 && d > 0.0 && d < level).then_some(d / level)
+pub fn sharp_drop_fit_ratio(sharp_drop: Option<[f64; 4]>, contact: [f64; 2]) -> Option<f64> {
+    let [_, _, _, d] = sharp_drop?;
+    let reach = contact[0];
+    (d.is_finite() && reach.is_finite() && reach > 0.0 && d > 0.0 && d < reach).then_some(d / reach)
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
