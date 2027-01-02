@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/curvature-round-between-two-ends-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated cube with a sloped block joined on top and one curvature-continuous fillet, saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |
