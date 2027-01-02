@@ -1672,7 +1672,7 @@ mod tests {
         assert_eq!(taken, 2);
         let volume = |model: &Model| kernel::measure(&model.results[1].state.bodies[0].body).unwrap().volume;
         let before = volume(&edited);
-        let FeatureKind::Cylinder { radius, .. } = &mut doc.feature_mut(cuts[0]).unwrap().kind else { unreachable!() };
+        let FeatureKind::Cylinder { radius, .. } = &mut doc.feature_mut(cuts[0]).unwrap().kind else { panic!("expected a cylinder") };
         *radius = "3".into();
         CUTS_TAKEN.with(|c| c.set(0));
         with_cores(4, || edited.evaluate(&doc));
