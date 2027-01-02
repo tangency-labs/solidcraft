@@ -830,14 +830,21 @@ fn cancelled_started_chat_reply(label: &str) -> Value {
     })
 }
 
+/// The design `work` computes for, when it is bound to a specific document snapshot.
+fn work_doc(work: &Work) -> Option<&Arc<solidcraft_engine::doc::Document>> {
+    match work {
+        Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } | Work::BackgroundSketchBatch { doc, .. } => Some(doc),
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::RestoreCheckpoint { doc, .. } => Some(doc),
+        #[cfg(not(target_arch = "wasm32"))]
+        Work::ExtractComponent { doc, .. } => Some(doc),
+        _ => None,
+    }
+}
+
 /// Whether `work` targets a document that has left `session`.
 fn work_left(session: &solidcraft_engine::Session, work: &Work) -> bool {
-    match work {
-        Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } | Work::BackgroundSketchBatch { doc, .. } => !shows_design(session, doc),
-        #[cfg(not(target_arch = "wasm32"))]
-        Work::ExtractComponent { doc, .. } => !shows_design(session, doc),
-        _ => false,
-    }
+    work_doc(work).is_some_and(|doc| !shows_design(session, doc))
 }
 
 /// Whether stopping `work` may still leave a file written by its worker thread.
@@ -873,6 +880,22 @@ enum Work {
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
+    /// `edit.restore_checkpoint` evaluated completely on a scratch copy off the window thread so
+    /// the window thread adopts the restored session without re-running `refresh()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    RestoreCheckpoint {
+        prepared: Receiver<Result<(solidcraft_engine::Session, Value), String>>,
+        params: Value,
+        checkpoint_id: u64,
+        doc: Arc<solidcraft_engine::doc::Document>,
+        revision: u64,
+        checkpoint_ids: Vec<u64>,
+        next_checkpoint: u64,
+        tries: u8,
+        level: Option<solidcraft_engine::schema::ParamCheck>,
+        param_warnings: Vec<String>,
+        progress: Arc<Progress>,
+    },
     /// `component.extract` computed on a scratch copy off the window thread. Never re-run after
     /// launch because the worker writes the extracted design file on disk.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1026,6 +1049,8 @@ impl ControlJob {
             Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } | Work::BackgroundSketchBatch { progress, .. } => progress.cancel(),
             #[cfg(not(target_arch = "wasm32"))]
             Work::ExtractComponent { progress, .. } => progress.cancel(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::RestoreCheckpoint { progress, .. } => progress.cancel(),
             _ => {}
         }
     }
@@ -1068,7 +1093,7 @@ impl ControlJob {
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
-    /// tab switch: keep an in-flight `Ahead`, `BreakLink` or `BackgroundSketchBatch` job aligned
+    /// tab switch: keep an in-flight `Ahead`, `BreakLink`, `BackgroundSketchBatch` or `RestoreCheckpoint` job aligned
     /// with the new view revision.
     pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
         match &mut self.work {
@@ -1083,6 +1108,10 @@ impl ControlJob {
                 *revision = after;
             }
             Work::BreakLink { revision, .. } | Work::BackgroundSketchBatch { revision, .. } if *revision == before => {
+                *revision = after;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Work::RestoreCheckpoint { revision, .. } if *revision == before => {
                 *revision = after;
             }
             _ => {}
@@ -2401,6 +2430,44 @@ impl SolveApp {
         if is_read_only_request(&req) {
             return Some(req);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(req.method.as_str(), "engine.execute" | "command")
+            && let Some((command, _)) = executed(&req.params)
+            && spec_id(command) == Some("edit.restore_checkpoint")
+        {
+            if self.saving.is_some() || crate::edit_in_place::saving_finish_host(self) {
+                return Some(req);
+            }
+            if job_busy {
+                let held = match target {
+                    JobTarget::App => &mut self.control_held,
+                    JobTarget::Chat => &mut self.chat_jobs.held,
+                };
+                requeue_held(held, req);
+                return None;
+            }
+            if crate::sketch_view::sync(self).is_err() {
+                return Some(req);
+            }
+            let prepared = match prepare_restore_checkpoint_request(&self.session, req) {
+                Ok(prepared) => prepared,
+                Err(fallback) => return fallback.map(|req| *req),
+            };
+            let job = spawn_restore_checkpoint_worker(
+                &self.session,
+                &self.preferences,
+                crate::prefs::drawn_quality(self),
+                prepared,
+                0,
+                #[cfg(test)]
+                &self.apply_gate,
+            );
+            match target {
+                JobTarget::App => self.control_job = job,
+                JobTarget::Chat => self.chat_jobs.job = job,
+            }
+            return None;
+        }
         // `component.break_link`: runs whole on a worker with `session.path` preserved so relative
         // linked `.sc` files resolve properly and `bring_history` never freezes the window (#35347).
         if cfg!(not(target_arch = "wasm32"))
@@ -2823,6 +2890,12 @@ impl SolveApp {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&job.work, Work::RestoreCheckpoint { .. }) {
+            self.finish_foreground_restore_checkpoint(target, job);
+            ctx.request_repaint();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if matches!(&job.work, Work::ExtractComponent { .. }) {
             self.finish_foreground_extract_component(job);
             ctx.request_repaint();
@@ -2865,6 +2938,120 @@ impl SolveApp {
         self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_foreground_restore_checkpoint(&mut self, target: JobTarget, job: ControlJob) {
+        if (self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self))
+            && job.req.ticket.wait_again()
+        {
+            self.hold_for_its_design(job, target);
+            return;
+        }
+        if !job.req.ticket.back() {
+            let _ = job.req.reply.send(stopped_reply(&job.label, false));
+            return;
+        }
+        let Work::RestoreCheckpoint {
+            prepared,
+            params,
+            checkpoint_id,
+            doc,
+            revision,
+            checkpoint_ids,
+            next_checkpoint,
+            tries,
+            level,
+            param_warnings,
+            ..
+        } = job.work
+        else {
+            return;
+        };
+        if self.session.provisional {
+            let _ = job.req.reply.send(restore_checkpoint_reply(
+                Err("the design is still rebuilding; try again once it finishes".into()),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        let scope = match crate::control::request_scope_for_control(&self.session, &job.req) {
+            Ok(scope) => scope,
+            Err(error) => {
+                let _ = job.req.reply.send(restore_checkpoint_reply(Err(error), level, param_warnings));
+                return;
+            }
+        };
+        let same = restore_checkpoint_same_state(&self.session, &doc, revision, &checkpoint_ids, next_checkpoint);
+        if !same && tries < MAX_TRIES && self.session.can_restore_checkpoint_off_thread(checkpoint_id) {
+            let retry = PreparedRestoreCheckpoint { req: job.req, checkpoint_id, params, scope, level, param_warnings };
+            if let Some(next) = spawn_restore_checkpoint_worker(
+                &self.session,
+                &self.preferences,
+                crate::prefs::drawn_quality(self),
+                retry,
+                tries + 1,
+                #[cfg(test)]
+                &self.apply_gate,
+            ) {
+                match target {
+                    JobTarget::App => self.control_job = Some(next),
+                    JobTarget::Chat => self.chat_jobs.job = Some(next),
+                }
+            }
+            return;
+        }
+        if !same {
+            let _ = job.req.reply.send(restore_checkpoint_reply(
+                Err(format!("the design changed while `{}` computed; nothing was applied", job.label)),
+                level,
+                param_warnings,
+            ));
+            return;
+        }
+        let was_empty = self.session.cached_world_state().is_some_and(|world| world.bodies.is_empty());
+        let design_before = self.session.design_revision();
+        let prev_revision = self.session.revision;
+        let selected_before = self.session.selection.clone();
+        let before = self.session.doc.clone();
+        self.docs.camera_recalled = false;
+        let result: Result<Value, String> = match prepared.try_recv() {
+            Ok(Ok((made_session, out))) => {
+                let chat_turn = job.req.chat_turn.as_ref();
+                let accepted = crate::agent_chat::with_tool_request(self, chat_turn, |app| {
+                    app.session.accept_restore_checkpoint(made_session, &params, &out).map_err(|e| e.to_string())
+                });
+                if accepted.is_ok() && chat_turn.is_some() {
+                    self.agent_chat.clear_model_changes();
+                }
+                accepted.map(|()| {
+                    if job.req.app_only
+                        && let Some(scope) = scope.as_ref()
+                    {
+                        crate::linked_source::remember_links_brought_in(&before.links, &self.session.doc.links, scope);
+                    }
+                    self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                    if was_empty
+                        && self.session.forms_prototype.is_none()
+                        && !self.docs.camera_recalled
+                        && self.session.active_sketch.is_none()
+                        && self.session.undo.len() <= 2
+                        && self.session.cached_world_state().is_some_and(|world| world.bodies.len() == 1)
+                    {
+                        self.fit_view();
+                    }
+                    self.follow_view_request(false);
+                    out
+                })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("the checkpoint restore failed; the current design is unchanged".into()),
+        };
+        let result = self.after_command("edit.restore_checkpoint", &params, prev_revision, selected_before, result);
+        let mut reply = restore_checkpoint_reply(result, level, param_warnings);
+        crate::control::say_revisions(&mut reply, design_before, self.session.design_revision());
+        let _ = job.req.reply.send(reply);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2966,7 +3153,8 @@ impl SolveApp {
     /// when the file comes to the front, also when its request named none.
     fn hold_for_its_design(&mut self, job: ControlJob, target: JobTarget) {
         let ControlJob { mut req, work, .. } = job;
-        if let Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } = &work
+        req.started.store(false, Ordering::Relaxed);
+        if let Some(doc) = work_doc(&work)
             && target == JobTarget::App
             && req.design.is_none()
             && shows_design(&self.session, doc)
@@ -3377,6 +3565,23 @@ impl SolveApp {
                     }
                     crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
+                    continue;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(&job.work, Work::RestoreCheckpoint { .. }) {
+                    let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
+                    if finish_background_restore_checkpoint(
+                        slot,
+                        bg.preferences,
+                        bg.view_fov,
+                        quality,
+                        req_shared,
+                        job,
+                        #[cfg(test)]
+                        &apply_gate,
+                    ) {
+                        need_poll_repaint = true;
+                    }
                     continue;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4287,6 +4492,30 @@ fn offload_background_chat_control(
     if is_read_only_request(&req) {
         return Some(req);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(req.method.as_str(), "engine.execute" | "command")
+        && let Some((command, _)) = executed(&req.params)
+        && spec_id(command) == Some("edit.restore_checkpoint")
+    {
+        if slot.jobs.chat_jobs.job.is_some() {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        let prepared = match prepare_restore_checkpoint_request(&slot.session, req) {
+            Ok(prepared) => prepared,
+            Err(fallback) => return fallback.map(|req| *req),
+        };
+        slot.jobs.chat_jobs.job = spawn_restore_checkpoint_worker(
+            &slot.session,
+            bg.preferences,
+            quality,
+            prepared,
+            0,
+            #[cfg(test)]
+            apply_gate,
+        );
+        return None;
+    }
     if cfg!(not(target_arch = "wasm32"))
         && !slot.session.provisional
         && let Some(params) = break_link_request(&req)
@@ -4383,6 +4612,298 @@ fn offload_background_chat_control(
     job.req.ticket.computing(false);
     slot.jobs.chat_jobs.job = Some(job);
     None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PreparedRestoreCheckpoint {
+    req: ControlRequest,
+    checkpoint_id: u64,
+    params: Value,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    param_warnings: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_checkpoint_off_thread_id(params: &Value) -> Option<u64> {
+    match params.get("forget") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => return None,
+    }
+    match params.get("keep") {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+        Some(_) => return None,
+    }
+    params.get("checkpoint").and_then(Value::as_u64)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_checkpoint_reply(
+    result: Result<Value, String>,
+    level: Option<solidcraft_engine::schema::ParamCheck>,
+    param_warnings: Vec<String>,
+) -> Value {
+    let mut reply = match result {
+        Ok(value) => json!({"ok": true, "result": value}),
+        Err(error) => json!({"ok": false, "error": error}),
+    };
+    crate::control::add_param_warnings(&mut reply, param_warnings);
+    if let Some(level) = level {
+        reply["param_check"] = json!(level.name());
+    }
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn restore_checkpoint_same_state(
+    session: &solidcraft_engine::Session,
+    doc: &Arc<solidcraft_engine::doc::Document>,
+    revision: u64,
+    checkpoint_ids: &[u64],
+    next_checkpoint: u64,
+) -> bool {
+    Arc::ptr_eq(&session.doc, doc)
+        && session.revision == revision
+        && session.forms_prototype.is_none()
+        && session.next_checkpoint_id() == next_checkpoint
+        && session.checkpoint_ids() == checkpoint_ids
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_restore_checkpoint_request(
+    session: &solidcraft_engine::Session,
+    req: ControlRequest,
+) -> Result<PreparedRestoreCheckpoint, Option<Box<ControlRequest>>> {
+    let Ok(q) = crate::control_params::parse::<crate::control_params::Execute>(&req.params) else {
+        return Err(Some(Box::new(req)));
+    };
+    let params = q.params();
+    let Some(checkpoint_id) = restore_checkpoint_off_thread_id(&params) else {
+        return Err(Some(Box::new(req)));
+    };
+    if session.provisional || !session.can_restore_checkpoint_off_thread(checkpoint_id) {
+        return Err(Some(Box::new(req)));
+    }
+    let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else {
+        return Err(Some(Box::new(req)));
+    };
+    let param_warnings = match level.map(|level| crate::control::contract_check_before_run("edit.restore_checkpoint", &params, level)).transpose() {
+        Ok(warnings) => warnings.unwrap_or_default(),
+        Err(error) => {
+            let mut reply = json!({"ok": false, "error": error});
+            if let Some(level) = level {
+                reply["param_check"] = json!(level.name());
+            }
+            let _ = req.reply.send(reply);
+            return Err(None);
+        }
+    };
+    let scope = match crate::control::request_scope_for_control(session, &req) {
+        Ok(scope) => scope,
+        Err(error) => {
+            let _ = req.reply.send(json!({"ok": false, "error": error}));
+            return Err(None);
+        }
+    };
+    Ok(PreparedRestoreCheckpoint { req, checkpoint_id, params, scope, level, param_warnings })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_restore_checkpoint_worker(
+    session: &solidcraft_engine::Session,
+    preferences: &crate::prefs::Prefs,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    prepared_req: PreparedRestoreCheckpoint,
+    tries: u8,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> Option<ControlJob> {
+    let PreparedRestoreCheckpoint { req, checkpoint_id, params, scope, level, param_warnings } = prepared_req;
+    let mut scratch = session.scratch_for_restore_checkpoint();
+    scratch.set_validation(preferences.validation);
+    scratch.plugin_state.user.import_prompt = None;
+    scratch.plugin_state.user.dialog_folders = None;
+    scratch.plugin_state.defer_user_settings();
+    scratch.disabled_plugins = session.disabled_plugins.clone();
+    scratch.plugin_limits = session.plugin_limits;
+    scratch.libraries = Arc::clone(&session.libraries);
+    crate::print_face_ui::sync(&mut scratch, preferences);
+    crate::dialogs_library::sync(&mut scratch, preferences);
+    if level.is_some() {
+        scratch.param_check = solidcraft_engine::schema::ParamCheck::Off;
+    }
+    let (tx, prepared) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let gate = apply_gate.clone();
+    let progress = progress_of(&req.ticket);
+    let worker_progress = progress.clone();
+    let worker_params = params.clone();
+    let worker_scope = scope.clone();
+    let language = preferences.language.clone();
+    let Some(done) = spawn(worker_scope, worker_progress.clone(), move || {
+        let _language = solidcraft_ui_text::scope(&language);
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.lock().ok().and_then(|g| g.recv().ok());
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if worker_progress.is_cancelled() {
+                return Err("checkpoint restore cancelled".into());
+            }
+            scratch
+                .run_copy_command("edit.restore_checkpoint", &worker_params, |session| {
+                    let out = session.execute("edit.restore_checkpoint", &worker_params).map_err(|e| e.to_string())?;
+                    if worker_progress.is_cancelled() {
+                        return Err("checkpoint restore cancelled".into());
+                    }
+                    if let Ok(world) = session.world_state() {
+                        world.warm_display_at(quality, || !worker_progress.is_cancelled());
+                    }
+                    Ok(out)
+                })
+                .map(|out| (scratch.finish_background_work(), out))
+        }))
+        .unwrap_or_else(|_| Err("the checkpoint restore failed; the current design is unchanged".into()));
+        let _ = tx.send(result);
+        None
+    }) else {
+        let _ = req.reply.send(restore_checkpoint_reply(Err("could not start checkpoint restore".into()), level, param_warnings));
+        return None;
+    };
+    req.ticket.computing(false);
+    Some(ControlJob {
+        label: label_for(&preferences.language, "edit.restore_checkpoint"),
+        req,
+        work: Work::RestoreCheckpoint {
+            prepared,
+            params,
+            checkpoint_id,
+            doc: session.doc.clone(),
+            revision: session.revision,
+            checkpoint_ids: session.checkpoint_ids(),
+            next_checkpoint: session.next_checkpoint_id(),
+            tries,
+            level,
+            param_warnings,
+            progress,
+        },
+        done,
+        started: crate::now_ms(),
+        steps: None,
+    })
+}
+
+/// Adopt (or retry/refuse) a finished `Work::RestoreCheckpoint` on its background tab. Returns
+/// `true` when a retry job was spawned and needs polling.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn finish_background_restore_checkpoint(
+    slot: &mut crate::documents::DocSlot,
+    preferences: &crate::prefs::Prefs,
+    view_fov: f64,
+    quality: solidcraft_engine::doc::display_quality::DisplayQuality,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    job: ControlJob,
+    #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
+) -> bool {
+    if !job.req.ticket.back() {
+        let _ = job.req.reply.send(stopped_reply(&job.label, false));
+        return false;
+    }
+    let Work::RestoreCheckpoint {
+        prepared, params, checkpoint_id, doc, revision, checkpoint_ids, next_checkpoint, tries, level, param_warnings, ..
+    } = job.work
+    else {
+        return false;
+    };
+    let crate::documents::DocSlot { session, agent_chat, cam, big_operation, jobs, .. } = slot;
+    if !shows_design(session, &doc) {
+        let _ = job.req.reply.send(design_replaced(&job.label));
+        return false;
+    }
+    if session.provisional {
+        let _ = job.req.reply.send(restore_checkpoint_reply(
+            Err("the design is still rebuilding; try again once it finishes".into()),
+            level,
+            param_warnings,
+        ));
+        return false;
+    }
+    let scope = match crate::control::request_scope_for_control(session, &job.req) {
+        Ok(scope) => scope,
+        Err(error) => {
+            let _ = job.req.reply.send(restore_checkpoint_reply(Err(error), level, param_warnings));
+            return false;
+        }
+    };
+    let same = restore_checkpoint_same_state(session, &doc, revision, &checkpoint_ids, next_checkpoint);
+    if !same && tries < MAX_TRIES && session.can_restore_checkpoint_off_thread(checkpoint_id) {
+        let retry = PreparedRestoreCheckpoint { req: job.req, checkpoint_id, params, scope, level, param_warnings };
+        if let Some(next) = spawn_restore_checkpoint_worker(
+            session,
+            preferences,
+            quality,
+            retry,
+            tries + 1,
+            #[cfg(test)]
+            apply_gate,
+        ) {
+            jobs.chat_jobs.job = Some(next);
+            return true;
+        }
+        return false;
+    }
+    if !same {
+        let _ = job.req.reply.send(restore_checkpoint_reply(
+            Err(format!("the design changed while `{}` computed; nothing was applied", job.label)),
+            level,
+            param_warnings,
+        ));
+        return false;
+    }
+    let locale = solidcraft_ui_text::Locale::for_language(&preferences.language);
+    let label = label_for(&preferences.language, "edit.restore_checkpoint");
+    let was_empty = session.cached_world_state().is_some_and(|world| world.bodies.is_empty());
+    let design_before = session.design_revision();
+    let before = session.doc.clone();
+    let result: Result<Value, String> = match prepared.try_recv() {
+        Ok(Ok((made_session, out))) => {
+            let chat_turn = job.req.chat_turn.as_ref();
+            let chat = shared_chat.unwrap_or(agent_chat);
+            let accepted = crate::agent_chat::with_tool_request_on(chat, session, chat_turn, |session| {
+                session.accept_restore_checkpoint(made_session, &params, &out).map_err(|e| e.to_string())
+            });
+            if chat_turn.is_some() {
+                chat.clear_model_changes();
+            }
+            accepted.map(|()| {
+                if job.req.app_only
+                    && let Some(scope) = scope.as_ref()
+                {
+                    crate::linked_source::remember_links_brought_in(&before.links, &session.doc.links, scope);
+                }
+                if was_empty
+                    && session.active_sketch.is_none()
+                    && session.undo.len() <= 2
+                    && session.cached_world_state().is_some_and(|world| world.bodies.len() == 1)
+                {
+                    crate::control::fit_background_camera(session, cam, view_fov);
+                }
+                *big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
+                out
+            })
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err("the checkpoint restore failed; the current design is unchanged".into()),
+    };
+    crate::issue_report::ticket::log_command("edit.restore_checkpoint", &result, " on a background tab");
+    match &result {
+        Ok(_) => session.echo(tr!(locale, "ui.command_done", command = label.as_str())),
+        Err(error) => session.echo(crate::friendly_error("edit.restore_checkpoint", error)),
+    }
+    let mut reply = restore_checkpoint_reply(result, level, param_warnings);
+    crate::control::say_revisions(&mut reply, design_before, session.design_revision());
+    let _ = job.req.reply.send(reply);
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8026,6 +8547,340 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bg_worker_done(slot: &mut crate::documents::DocSlot) {
+        let job = slot.jobs.chat_jobs.job.as_mut().expect("background job computing");
+        let result = job.done.recv().expect("background worker answers");
+        let (tx, done) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        job.done = done;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore_checkpoint_scene() -> (crate::scenario::Harness, u64, u64) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("parameters.add", json!({"name": "len", "expression": "40 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "len", "width": 20, "height": 10})).unwrap();
+        let cp1 = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "len", "expression": "70 mm"})).unwrap();
+        let cp2 = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "len", "expression": "90 mm"})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        (h, cp1, cp2)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn foreground_restore_checkpoint_runs_off_thread_for_keep_false_and_true() {
+        for keep in [false, true] {
+            let (mut h, cp1, _cp2) = restore_checkpoint_scene();
+            let (mut twin, twin_cp1, _twin_cp2) = restore_checkpoint_scene();
+            assert_eq!(cp1, twin_cp1);
+            let doc_before = h.app.session.doc.clone();
+            let eval_before = h.app.session.eval_count();
+            let recomputed_before = h.app.session.model.recomputed;
+            *h.app.session.model.cache.lock().unwrap() = Default::default();
+
+            let params = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1, "keep": keep}});
+            let (req, reply) = ControlRequest::new("engine.execute", params.clone());
+            assert!(req.ticket.take());
+            let left = h.app.offload_control_into(&h.ctx, req, JobTarget::App);
+            assert!(left.is_none(), "keep {keep}: restore_checkpoint leaves the window thread");
+            assert!(
+                matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::RestoreCheckpoint { .. })),
+                "keep {keep}: scheduled as Work::RestoreCheckpoint"
+            );
+            assert!(Arc::ptr_eq(&doc_before, &h.app.session.doc), "keep {keep}: nothing applied while computing");
+
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            let beside = reply.try_recv().expect("answered once worker finished");
+            assert_eq!(beside["ok"], true, "keep {keep}: {beside}");
+            assert_eq!(beside["result"]["restored"], true, "keep {keep}: {beside}");
+            assert_eq!(h.app.session.eval_count(), eval_before, "keep {keep}: refresh() must not re-run on window thread");
+            assert!(h.app.session.model.recomputed > recomputed_before, "keep {keep}: cold restore evaluated on worker");
+            let world = h.app.session.cached_world_state().expect("keep: world state warmed off thread");
+            assert!(!world.bodies.is_empty(), "keep {keep}: restored bodies exist");
+            assert!(
+                world.bodies.iter().all(|b| b.cached_mesh().is_some()),
+                "keep {keep}: worker warmed display meshes at view quality before adoption"
+            );
+
+            twin.app.apply_off_thread = None;
+            let (sync_req, sync_reply) = ControlRequest::new("engine.execute", params.clone());
+            assert!(sync_req.ticket.take());
+            let sync_left = twin.app.offload_control_into(&twin.ctx, sync_req, JobTarget::App);
+            twin.app.run_control(&twin.ctx, sync_left.expect("sync fallback"));
+            let here = sync_reply.try_recv().expect("sync answered");
+
+            assert_eq!(untimed(&beside), untimed(&here), "keep {keep}: reply matches sync");
+            assert!(*h.app.session.doc == *twin.app.session.doc, "keep {keep}: doc matches sync");
+            assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "keep {keep}: undo matches sync");
+            assert_eq!(h.app.session.redo.len(), twin.app.session.redo.len(), "keep {keep}: redo matches sync");
+            assert_eq!(h.app.session.checkpoint_ids(), twin.app.session.checkpoint_ids(), "keep {keep}: checkpoints match sync");
+
+            if keep {
+                // A previous `keep: true` stored `Some(Arc::new(None))` when no Form existed; a
+                // second restore of that checkpoint must still run off-thread.
+                let (again_req, again_reply) = ControlRequest::new("engine.execute", params);
+                assert!(again_req.ticket.take());
+                assert!(h.app.offload_control_into(&h.ctx, again_req, JobTarget::App).is_none());
+                assert!(matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::RestoreCheckpoint { .. })));
+                worker_done(&mut h.app);
+                h.app.poll_control_jobs(&h.ctx);
+                assert_eq!(again_reply.try_recv().expect("second keep restore")["ok"], true);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_tab_restore_checkpoint_runs_off_thread_without_switching_tabs() {
+        let (mut h, cp1, cp2) = restore_checkpoint_scene();
+        let bg_doc = h.app.session.document_id.clone();
+        let bg_expected_undo = h.app.session.undo.len() - 1;
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.sphere", json!({"diameter": 8})).unwrap();
+        let active_doc = h.app.session.document_id.clone();
+        let active_doc_arc = h.app.session.doc.clone();
+        assert_ne!(active_doc, bg_doc);
+
+        let bg_eval_before = h.app.docs.slot(0).unwrap().session.eval_count();
+        let bg_doc_before = h.app.docs.slot(0).unwrap().session.doc.clone();
+        *h.app.docs.slot(0).unwrap().session.model.cache.lock().unwrap() = Default::default();
+        assert_eq!(h.app.docs.slot(0).unwrap().session.checkpoint_ids(), vec![cp1, cp2]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (mut req, reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": bg_doc, "command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}, "param_check": "warn"}),
+        );
+        req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        // On a busy machine the tab's feature checks can outlast one frame: the restore waits held.
+        for _ in 0..5000 {
+            h.app.drain_background_chat_jobs(&h.ctx);
+            if h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(h.app.session.document_id, active_doc, "active tab must not switch");
+        assert!(Arc::ptr_eq(&h.app.session.doc, &active_doc_arc), "active tab doc untouched");
+        {
+            let slot = h.app.docs.slot_mut(0).unwrap();
+            assert!(
+                matches!(slot.jobs.chat_jobs.job.as_ref().map(|j| &j.work), Some(Work::RestoreCheckpoint { .. })),
+                "background tab runs Work::RestoreCheckpoint: answered {:?}, {} held, features checked {}, checks waited for {}",
+                reply.try_recv().ok(),
+                slot.jobs.chat_jobs.held.len(),
+                !slot.session.model.checking_features(),
+                slot.jobs.chat_jobs.checks_waiting
+            );
+            assert!(Arc::ptr_eq(&slot.session.doc, &bg_doc_before), "nothing applied while worker computes");
+            bg_worker_done(slot);
+        }
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("background restore answered");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["result"]["restored"], true, "{got}");
+        assert_eq!(got["param_check"], "warn", "{got}");
+        assert_eq!(h.app.session.document_id, active_doc, "active tab stayed active");
+
+        let slot = h.app.docs.slot(0).unwrap();
+        assert_eq!(slot.session.eval_count(), bg_eval_before, "background refresh() must not re-run on window thread");
+        assert!(!Arc::ptr_eq(&slot.session.doc, &bg_doc_before), "background doc updated");
+        assert!(slot.session.checkpoint_ids().is_empty(), "keep: false consumed cp1 and cp2");
+        assert_eq!(slot.session.undo.len(), bg_expected_undo, "background undo restored");
+        assert_eq!(slot.session.redo.len(), 0, "background redo restored");
+        let bg_world = slot.session.cached_world_state().expect("background world state warmed off thread");
+        assert!(!bg_world.bodies.is_empty(), "background restored bodies exist");
+        assert!(
+            bg_world.bodies.iter().all(|b| b.cached_mesh().is_some()),
+            "background restore worker warmed display meshes at view quality before adoption"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_checkpoint_fallbacks_stay_synchronous() {
+        let (mut h, cp1, _cp2) = restore_checkpoint_scene();
+
+        // forget: true
+        let (req, _) =
+            ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1, "forget": true}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "forget: true stays synchronous");
+
+        // invalid params and missing checkpoint
+        for params in [json!({"checkpoint": "not-an-id"}), json!({"checkpoint": cp1, "keep": "yes"}), json!({}), json!({"checkpoint": 9999})] {
+            let (req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": params}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "fallback for {params}");
+        }
+
+        // agent_off_thread = false
+        h.app.preferences.agent_off_thread = false;
+        let (req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "agent_off_thread=false stays synchronous");
+        h.app.preferences.agent_off_thread = true;
+
+        // session.provisional
+        h.app.session.provisional = true;
+        let (req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "provisional stays synchronous");
+        h.app.session.provisional = false;
+
+        // active Form editor
+        h.app.run("form.prototype.create", json!({"primitive": "box"})).unwrap();
+        let cp_form = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+        let (req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "active Form stays synchronous");
+
+        // checkpoint capturing a Form, even after the Form closes
+        h.app.run("form.prototype.commit", json!({"tolerance": 0.05})).unwrap();
+        assert!(h.app.session.forms_prototype.is_none());
+        let (req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp_form}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_some(), "checkpoint with Form stays synchronous");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_checkpoint_cancel_stops_worker_and_leaves_state_unchanged() {
+        let (mut h, cp1, cp2) = restore_checkpoint_scene();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let doc_before = h.app.session.doc.clone();
+        let undo_before = h.app.session.undo.len();
+
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+        let job = h.app.control_job.as_ref().expect("restore job spawned");
+        job.req.ticket.cancel();
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+
+        let got = reply.try_recv().expect("cancelled reply");
+        assert_eq!(got["ok"], false, "{got}");
+        assert_eq!(got["stopped"], true, "{got}");
+        assert!(Arc::ptr_eq(&h.app.session.doc, &doc_before), "cancelled restore must not mutate doc");
+        assert_eq!(h.app.session.undo.len(), undo_before);
+        assert_eq!(h.app.session.checkpoint_ids(), vec![cp1, cp2]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_checkpoint_stale_mutation_retries_then_refuses_without_clobbering() {
+        // Part A: stale revision retries and adopts cleanly.
+        let (mut h, cp1, _cp2) = restore_checkpoint_scene();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        // Mutate the design while worker 0 was finishing.
+        h.app.run("parameters.change", json!({"name": "len", "expression": "100 mm"})).unwrap();
+        h.app.poll_control_jobs(&h.ctx);
+        assert!(
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::RestoreCheckpoint { tries: 1, .. })),
+            "stale mutation must trigger retry"
+        );
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("retry reply");
+        assert_eq!(got["ok"], true, "{got}");
+        assert!(h.app.session.checkpoint_ids().is_empty());
+
+        // Part B: repeated mutations exhaust MAX_TRIES and refuse without clobbering newer doc.
+        let (mut h, cp1, _cp2) = restore_checkpoint_scene();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+        let mut latest_doc = h.app.session.doc.clone();
+        for attempt in 0..=MAX_TRIES {
+            let _ = gate_tx.send(());
+            worker_done(&mut h.app);
+            let expr = format!("{} mm", 105 + u32::from(attempt) * 5);
+            h.app.run("parameters.change", json!({"name": "len", "expression": expr})).unwrap();
+            latest_doc = h.app.session.doc.clone();
+            h.app.poll_control_jobs(&h.ctx);
+        }
+        let got = reply.try_recv().expect("refused after MAX_TRIES");
+        assert_eq!(got["ok"], false, "{got}");
+        assert!(got["error"].as_str().is_some_and(|e| e.contains("the design changed while")), "{got}");
+        assert!(Arc::ptr_eq(&h.app.session.doc, &latest_doc), "newer doc must stay untouched");
+
+        // Part C: target checkpoint dropped while in flight refuses without clobbering.
+        let (mut h, cp1, cp2) = restore_checkpoint_scene();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        h.app.run("edit.restore_checkpoint", json!({"checkpoint": cp1, "forget": true})).unwrap();
+        let kept_doc = h.app.session.doc.clone();
+        h.app.poll_control_jobs(&h.ctx);
+        let got = reply.try_recv().expect("refused after checkpoint forgotten");
+        assert_eq!(got["ok"], false, "{got}");
+        assert!(Arc::ptr_eq(&h.app.session.doc, &kept_doc), "doc must stay untouched");
+        assert_eq!(h.app.session.checkpoint_ids(), vec![cp2]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_checkpoint_prunes_active_component_and_keeps_revision_monotonic_across_tab_switch() {
+        let (mut h, cp1, _cp2) = restore_checkpoint_scene();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+        h.app.run("component.create", json!({"name": "Sub"})).unwrap();
+        assert_ne!(h.app.session.active_component, 0, "component.create activates the new component");
+
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+
+        // Simulate a tab switch advancing revision/visibility_revision while the worker computes.
+        for _ in 0..4 {
+            let before = h.app.session.revision;
+            h.app.session.invalidate_view(before);
+            h.app.control_job.as_mut().expect("restore job").view_changed(before, h.app.session.revision);
+        }
+        let prev_rev = h.app.session.revision;
+        let prev_auth = h.app.session.authoring_revision();
+
+        let _ = gate_tx.send(());
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+
+        let got = reply.try_recv().expect("restore reply after tab switch");
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(h.app.session.active_component, 0, "dangling active_component must be pruned");
+        assert!(h.app.session.active_occurrence_path.is_none(), "dangling active_occurrence_path must be pruned");
+        assert!(h.app.session.cached_world_state().is_some(), "warmed world_cache must remain valid");
+        assert!(h.app.session.revision > prev_rev, "revision must stay strictly monotonic across tab switch");
+        assert!(h.app.session.authoring_revision() >= prev_auth, "authoring_revision must not regress across tab switch");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

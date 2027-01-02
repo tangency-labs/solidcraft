@@ -245,6 +245,35 @@ fn child() {
             assert_eq!(crate::recovery::capture_bytes(&replay).unwrap(), crate::recovery::capture_bytes(&s).unwrap());
             println!("FORM_JOURNAL_OK");
         }
+        "restore_checkpoint_replay" => {
+            let cp = s.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "operation": "new_body"})).unwrap();
+            let params = json!({"checkpoint": cp});
+            // A worker restore stopped or refused before acceptance writes nothing to the journal.
+            let mut stopped = s.scratch_for_restore_checkpoint();
+            let _ = stopped.execute("edit.restore_checkpoint", &params).unwrap();
+            drop(stopped);
+            let before_accept = read_live_journal(STATE.get().unwrap());
+            assert_eq!(before_accept.base, json!("new"));
+            assert!(
+                !before_accept.replay.iter().any(|c| c["command"] == "edit.restore_checkpoint"),
+                "stopped restore must not be journaled: {:?}",
+                before_accept.replay
+            );
+
+            // Accepting the worker restore records it once and keeps the replay chain unbroken.
+            let mut scratch = s.scratch_for_restore_checkpoint();
+            let out = scratch.execute("edit.restore_checkpoint", &params).unwrap();
+            s.accept_restore_checkpoint(scratch, &params, &out).unwrap();
+            s.execute("solid.box", &json!({"length": 6, "width": 6, "height": 6, "corner": [30, 0, 0], "operation": "new_body"})).unwrap();
+
+            let journal = read_live_journal(STATE.get().unwrap());
+            assert_eq!(journal.base, json!("new"));
+            let ids: Vec<_> = journal.replay.iter().filter_map(|c| c["command"].as_str()).collect();
+            assert_eq!(ids, ["solid.box", "solid.box", "edit.restore_checkpoint", "solid.box"]);
+            assert_eq!(journal.replay[2]["params"], params);
+            println!("RESTORE_CHECKPOINT_JOURNAL_OK");
+        }
         "render" => {
             s.execute("render.settings.set", &json!({"name":"Studio","set":{"exposure_ev":2}})).unwrap();
             s.execute("render.settings.get", &json!({"name":"Studio"})).unwrap();
@@ -589,6 +618,14 @@ fn a_worker_panic_outside_the_kernel_guard_is_a_command_panic() {
     assert_eq!(v["thread"], "solidcraft-kernel-0");
     assert!(v["message"].as_str().unwrap().contains("a worker panic in a command"), "{v}");
     assert_eq!(v["base"], "the design as it was when the command started");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn accepted_restore_checkpoint_is_recorded_in_crash_journal_and_stopped_one_is_not() {
+    let d = fresh_dir("restore-checkpoint-replay");
+    let (out, ok) = run_child(&d, "restore_checkpoint_replay");
+    assert!(ok && out.contains("RESTORE_CHECKPOINT_JOURNAL_OK"), "{out}");
     let _ = fs::remove_dir_all(&d);
 }
 
