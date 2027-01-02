@@ -54997,6 +54997,77 @@ mod cache_retention_tests {
     }
 
     #[test]
+    fn ancestry_charges_each_shared_solid_once_with_partly_detached_copies() {
+        let make = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+        let own = make("own", 1.0);
+        let pinned = make("pinned", 2.0);
+        let mut a = make("A", 3.0);
+        a.names = crate::naming::NameCell::same(&own);
+        let mut b = make("B", 4.0);
+        b.names = crate::naming::NameCell::same(&pinned);
+        let state = ModelState { bodies: vec![own.clone(), own, a, b.clone(), b].into(), ..Default::default() };
+        let expected = pinned.body.retained_bytes();
+        assert!(expected > 0);
+        let mut cache = ancestry::Ancestry::default();
+        assert_eq!(cache.pinned(&state), pinned_ancestor_bytes(&state));
+        assert_eq!(cache.pinned_after(&state, &[false, false, false, true, false]), expected);
+        assert_eq!(cache.pinned_after(&state, &[false, false, false, true, true]), 0);
+        assert_eq!(cache.pinned(&state), expected);
+    }
+
+    #[test]
+    fn ancestry_subtracts_shared_solids_once_across_a_word_boundary() {
+        let sources: Vec<_> = (0..66)
+            .map(|i| ModelBody::new(format!("S{i}"), kernel::box_solid(Vec3::ZERO, Vec3::new(f64::from(i + 1), 2.0, 3.0)).unwrap(), 1))
+            .collect();
+        let mut state = ModelState::default();
+        // Reach solids 0 through 64 in order. All these visible bodies share solid 0.
+        for source in &sources[..65] {
+            let mut copy = sources[0].clone();
+            copy.name = format!("Copy of {}", source.name);
+            copy.names = crate::naming::NameCell::same(source);
+            state.bodies.push(copy);
+        }
+        // Solids 0 and 64 use the same bit in different words. Solid 64 is both visible
+        // and joint stock. Only the stock keeps its naming link to solid 65.
+        let mut stock = sources[64].clone();
+        stock.names = crate::naming::NameCell::same(&sources[65]);
+        let stock = Arc::new(stock);
+        state.bodies.push_shared(stock.clone());
+        state.frame_members.push(crate::frame::MemberRecord {
+            feature: 1,
+            line: "L1".into(),
+            body: stock.name.clone(),
+            ends: [None; 2],
+            fitted: [None, None],
+            joint_stock: Some(stock),
+            built: None,
+        });
+        let mut detach = [false; 66];
+        detach[65] = true;
+        let other: usize = sources[1..64].iter().map(|b| b.body.retained_bytes()).sum();
+        let with_stock = other + sources[65].body.retained_bytes();
+        let mut cache = ancestry::Ancestry::default();
+        assert_eq!(pinned_ancestor_bytes(&state), with_stock);
+        assert_eq!(cache.pinned_after(&state, &detach), with_stock);
+        // A pair can repeat a solid. With joint stock the same pair can
+        // retain A, B, A, so comparing only neighbours would deduct A twice.
+        let mut a = sources[64].clone();
+        a.names = crate::naming::NameCell::same(&state.bodies[65]);
+        let mut pair = ModelState { bodies: vec![a.clone(), a.clone()].into(), ..Default::default() };
+        let spare = sources[65].body.retained_bytes();
+        assert_eq!(cache.pinned(&pair), spare);
+        assert_eq!(cache.pinned_after(&pair, &[true, false]), spare);
+        pair.bodies = vec![a, state.bodies[0].clone()].into();
+        assert_eq!(cache.pinned(&pair), spare);
+        pair.frame_members = state.frame_members.clone();
+        assert_eq!(pinned_ancestor_bytes(&pair), spare);
+        assert_eq!(cache.pinned(&pair), spare);
+        state.frame_members.clear();
+        assert_eq!(cache.pinned_after(&state, &detach), other);
+    }
+
+    #[test]
     fn ancestry_charges_what_walking_the_chain_charges() {
         let doc = multi_feature_plate();
         let mut model = Model::new();
