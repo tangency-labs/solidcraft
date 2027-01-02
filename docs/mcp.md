@@ -1220,6 +1220,13 @@ internal checkpoints, or when 15 or more steps take one with `internal`. A check
 takes stays after a successful batch. A rollback uses it up. An older app without checkpoints
 undoes as many steps as the batch added to its undo history.
 
+A `batch`, `run_script`, `check_parameters`, `cross_section` or `finalize_part` that names no
+`document` keeps to the design the app shows when it starts, also when someone turns to another tab
+before it is done. If that design is closed meanwhile, the reply says so and no other design is
+changed. Only a `batch`'s own steps can take it to another tab (`document.activate` or `doc.open`,
+with `rollback: false`). With two open tabs that hold copies of one file, which have the same id, the
+call acts on the tab in front, as single commands do.
+
 Someone may change the same design in the app's window while a `batch` or a `run_script` sends its
 steps one by one. Going back would remove that change too, so the design then stays as it is: the
 steps that ran remain in it, and the reply says `rolled_back: false` with the reason in
