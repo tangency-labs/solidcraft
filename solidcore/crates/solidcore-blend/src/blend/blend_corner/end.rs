@@ -120,11 +120,11 @@ pub enum EndEdges {
     /// Not the fork's: the end rib was deleted where the end face runs on tangentially past
     /// the side edge's far end; the executive does a global merge (as WR-303's end rib).
     GlobalMerge,
-    /// Not the fork's (tangency-labs/solidcraft#38477): the End's rail rolls over its face's
-    /// tangent edge before the end face, and its end is not placed yet: the side edge it missed
-    /// is curved, so there is no line past its end to place it on. The end rib waits for the
-    /// rails' rollover, which finds that end, this fillet vertex, on the face beyond.
-    AwaitsRollover(VertexId),
+    /// Not the fork's (tangency-labs/solidcraft#38477): one or both of the End's rails roll
+    /// over their face's tangent edge before the end face, and their ends are not placed yet:
+    /// the side edge missed is curved, so there is no line past its end to place it on. The end
+    /// rib waits for the rails' rollover, which finds each waiting end on the face beyond.
+    AwaitsRollover(VertexId, Option<VertexId>),
     /// The End is refused.
     Refused(EndRefusal),
 }
@@ -1699,6 +1699,32 @@ fn rail_rolls_on_past_side_edge_walk(
     };
     // the continuation lies on the end face: the face rolled over is F's neighbour
     Ok(eu1::face(target, beyond)? != Some(rail_face))
+}
+
+/// Whether the second missed rail end at a two-sided rollover End corner also leaves its side
+/// edge across a tangent edge onto a neighbour face that meets the end face.
+fn second_rail_rolls_on_past_side_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    fil_faces: [FaceId; 2],
+    second_fv: VertexId,
+) -> Result<bool> {
+    let second_record = pseudo.fillet_vertex(second_fv)?;
+    if second_record.point_class() != PointClassType::Edgeuse {
+        return Ok(false);
+    }
+    let Some(EntityRef::Edgeuse(second_looked)) = second_record.point_class_object() else {
+        return Ok(false);
+    };
+    let second_side_eu = side_edgeuse_at_vertex(target, corner, second_looked)?;
+    let second_side_faces = [
+        face_of(target, second_side_eu)?,
+        radial_face(target, second_side_eu)?,
+    ];
+    let second_rail = rail_face(fil_faces, second_side_faces);
+    rail_rolls_on_past_side_edge(k, target, corner, second_side_eu, second_rail)
 }
 
 /// Not the fork's (#15767): whether the cross-section of the round at its other rail's end
@@ -4891,7 +4917,62 @@ pub fn calc_end_edge_geom(
         return Ok(if pseudo.fillet_vertex(miss_fv)?.is_processed() {
             EndEdges::Built
         } else {
-            EndEdges::AwaitsRollover(miss_fv)
+            EndEdges::AwaitsRollover(miss_fv, None)
+        });
+    } else if !runs_on
+        && !both_miss
+        && misses[0]
+        && misses[1]
+        && rail_rolls_on_past_side_edge(
+            k,
+            target,
+            corner,
+            side_eu,
+            rail_face(fil_faces, side_faces),
+        )?
+        && second_rail_rolls_on_past_side_edge(
+            k,
+            target,
+            pseudo,
+            corner,
+            fil_faces,
+            if miss_fv == start_fv {
+                end_fv
+            } else {
+                start_fv
+            },
+        )?
+    {
+        // Both rails run past their side edges' far ends because both rail faces continue
+        // tangentially onto neighbour faces that also meet the end face. Record the fallback
+        // size refusal that `main` would have emitted so any downstream rollover failure still
+        // reports the fitting radius, then wait for `ProcessRollOver` to roll both rails onto
+        // their continuation faces and place both ends.
+        let second_fv = if miss_fv == start_fv {
+            end_fv
+        } else {
+            start_fv
+        };
+        match two_missed_rails_refusal(
+            k, target, pseudo, corner, solvers, fil_eu, side_eu, other_face, fil_faces, second_fv,
+        ) {
+            Ok(held) => corner.refusal_carried_past = Some(held),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        let mut waiting = [None; 2];
+        let mut count = 0;
+        for fv in [miss_fv, second_fv] {
+            if !pseudo.fillet_vertex(fv)?.is_processed() {
+                if let Some(slot) = waiting.get_mut(count) {
+                    *slot = Some(fv);
+                    count += 1;
+                }
+            }
+        }
+        return Ok(match waiting {
+            [Some(a), b] => EndEdges::AwaitsRollover(a, b),
+            _ => EndEdges::Built,
         });
     } else if !runs_on && !both_miss {
         // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
@@ -4974,44 +5055,89 @@ pub fn calc_end_edge_geom(
             } else {
                 start_fv
             };
-            let second_record = pseudo.fillet_vertex(second_fv)?;
-            if second_record.point_class() == PointClassType::Edgeuse {
-                if let Some(EntityRef::Edgeuse(second_eu)) = second_record.point_class_object() {
-                    let second_side_faces =
-                        [face_of(target, second_eu)?, radial_face(target, second_eu)?];
-                    let second_other = if second_side_faces.contains(&fil_faces[0]) {
-                        fil_faces[1]
-                    } else {
-                        fil_faces[0]
-                    };
-                    let second_rail = rail_face(fil_faces, second_side_faces);
-                    let second_continues =
-                        end_face_runs_on_past_side_edge(k, target, corner, second_eu, second_rail)?;
-                    if !second_continues {
-                        match refuse_end_past_side_edge(
-                            k,
-                            target,
-                            corner,
-                            solvers,
-                            fil_eu,
-                            second_eu,
-                            second_other,
-                        ) {
-                            Ok(second) => {
-                                if !refusal.as_ref().is_ok_and(|first| first.fit <= second.fit) {
-                                    refusal = Ok(second);
-                                }
-                            }
-                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                            Err(_) => {}
-                        }
-                    }
-                }
-            }
+            refusal = merge_second_missed_rail_refusal(
+                k, target, pseudo, corner, solvers, fil_eu, fil_faces, second_fv, refusal,
+            )?;
         }
         return refusal.map(EndEdges::Refused);
     }
     Ok(EndEdges::Built)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn two_missed_rails_refusal(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    side_eu: EdgeuseId,
+    other_face: FaceId,
+    fil_faces: [FaceId; 2],
+    second_fv: VertexId,
+) -> Result<EndRefusal> {
+    let first = end_refusal_past_side_edge(k, target, corner, solvers, fil_eu, side_eu, other_face);
+    let refusal = first
+        .and_then(|found| found.ok_or_else(|| unbuildable(OP, CornerStep::EndRailNotPastSideEdge)));
+    if refusal
+        .as_ref()
+        .err()
+        .is_some_and(SolidError::is_unported_or_cancelled)
+    {
+        return refusal;
+    }
+    merge_second_missed_rail_refusal(
+        k, target, pseudo, corner, solvers, fil_eu, fil_faces, second_fv, refusal,
+    )?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_second_missed_rail_refusal(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    fil_faces: [FaceId; 2],
+    second_fv: VertexId,
+    mut refusal: Result<EndRefusal>,
+) -> Result<Result<EndRefusal>> {
+    let second_record = pseudo.fillet_vertex(second_fv)?;
+    if second_record.point_class() == PointClassType::Edgeuse {
+        if let Some(EntityRef::Edgeuse(second_eu)) = second_record.point_class_object() {
+            let second_side_faces = [face_of(target, second_eu)?, radial_face(target, second_eu)?];
+            let second_other = if second_side_faces.contains(&fil_faces[0]) {
+                fil_faces[1]
+            } else {
+                fil_faces[0]
+            };
+            let second_rail = rail_face(fil_faces, second_side_faces);
+            let second_continues =
+                end_face_runs_on_past_side_edge(k, target, corner, second_eu, second_rail)?;
+            if !second_continues {
+                match refuse_end_past_side_edge(
+                    k,
+                    target,
+                    corner,
+                    solvers,
+                    fil_eu,
+                    second_eu,
+                    second_other,
+                ) {
+                    Ok(second) => {
+                        if !refusal.as_ref().is_ok_and(|first| first.fit <= second.fit) {
+                            refusal = Ok(second);
+                        }
+                    }
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    Ok(refusal)
 }
 
 /// Not the fork's (T-6526): the refusal of [`calc_end_edge_geom`]'s End of mixed convexity (an

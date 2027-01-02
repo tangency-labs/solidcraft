@@ -5736,6 +5736,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 &mut note_open_end,
             )?;
             executive.open_ends.append(&mut open_ends);
+            let mut awaiting_rollover_placed = false;
             let refusal = match refusal {
                 crate::blend::blend_corner::end::EndEdges::Built => None,
                 crate::blend::blend_corner::end::EndEdges::GlobalMerge => {
@@ -5745,20 +5746,36 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // Not the fork's (#38477): built in the adjusted corner's pass, the rail's
                 // traced end standing in until the rollover finds its end. With no rollover
                 // to come the rib is computed now, and fails for its missing end
-                crate::blend::blend_corner::end::EndEdges::AwaitsRollover(rail_end) => {
-                    if rolls_over
-                        && !executive.rollover_adjusting
-                        && crate::blend::blend_corner::end::place_at_traced_end(
-                            k, target, pseudo, corner, rail_end,
-                        )?
-                    {
-                        pseudo.fillet_vertex_mut(rail_end)?.set_stands_in();
-                        executive
-                            .awaiting_rollover
-                            .push((FilletObject::Corner(id), rail_end));
-                        return Ok(());
+                crate::blend::blend_corner::end::EndEdges::AwaitsRollover(
+                    first_end,
+                    second_end,
+                ) => {
+                    if rolls_over && !executive.rollover_adjusting {
+                        let ends = [Some(first_end), second_end];
+                        let mut placed = true;
+                        for fv in ends.iter().flatten().copied() {
+                            if !crate::blend::blend_corner::end::place_at_traced_end(
+                                k, target, pseudo, corner, fv,
+                            )? {
+                                placed = false;
+                                break;
+                            }
+                        }
+                        if placed {
+                            for fv in ends.iter().flatten().copied() {
+                                pseudo.fillet_vertex_mut(fv)?.set_stands_in();
+                                executive
+                                    .awaiting_rollover
+                                    .push((FilletObject::Corner(id), fv));
+                            }
+                            awaiting_rollover_placed = true;
+                        }
                     }
-                    None
+                    if awaiting_rollover_placed {
+                        None
+                    } else {
+                        corner.refusal_carried_past.take()
+                    }
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
             };
@@ -5794,6 +5811,9 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 let narrow = narrow_end(target, &held)?;
                 executive.hold_end(held, edge, at, narrow);
             }
+            if awaiting_rollover_placed {
+                return Ok(());
+            }
             if let Some(refusal) = refusal {
                 let narrow = narrow_end(target, &refusal)?;
                 executive.note_end_refusal(&refusal, fit_edge(&refusal), narrow);
@@ -5812,6 +5832,25 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             }
         }
         corner.place_run_into_end_face(target, pseudo)?;
+        if executive.rollover_adjusting
+            && !end_not_found
+            && crate::blend::blend_corner::rollover_seam_end::split_rollover_end_at_seam_crossing(
+                k,
+                target,
+                pseudo,
+                id,
+                corner,
+                |sid| {
+                    solvers
+                        .get_mut(sid.0 as usize)
+                        .and_then(Option::as_mut)
+                        .map(SolverObject::base_mut)
+                },
+                |face| extended_surfaces.get(&face),
+            )?
+        {
+            return Ok(());
+        }
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,

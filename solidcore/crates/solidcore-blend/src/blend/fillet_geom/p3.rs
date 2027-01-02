@@ -1291,16 +1291,40 @@ impl FilletBrep {
         let mut domain2 = surf2.surface.natural_uv_domain_with_nurb(k)?;
         let tolerance = solver.solver().approx_tol_3d;
         let ang_tol = solver.solver().ang_tol_rad;
-        // Not upstream (#16948): on an unbounded curve (the line of an edge read from a record)
-        // the length is the edge's, for a blend that rides an edge partway. Against the curve's
-        // own every two rail ends are one, and the piece is traced from the first of them past the
-        // others to the end of its surfaces. Other blends keep the curve's own: a round whose edge
-        // goes on tangentially into an edge that is not rounded is refused by that
+        // Not upstream (#16948, #35915): on an unbounded curve (the line of an edge read from a
+        // record) the length is the edge's for a blend that rides an edge partway, a
+        // `TangentRollover` piece, or a sibling piece on a solver with a two-sided tangent
+        // rollover (both rails rolled off the solver's original faces). Against the unbounded
+        // curve's own length every two rail ends collapse into one in `sorted_insert_index`, so a
+        // split piece whose first rail's start vertex is a `Mate` drops its seam vertex and traces
+        // only past its end vertex. Other blends keep the curve's own: a round whose edge goes on
+        // tangentially into an edge that is not rounded (one-sided rollover) is refused by that
         // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
-        // length it would end in a step there
+        // length it would end in a step there.
         let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
+        let solver_id = geom.fillet_solver();
+        let solver_faces = [0, 1].map(|side| {
+            solver
+                .solver()
+                .edgeuse(side)
+                .ok()
+                .flatten()
+                .and_then(|eu| eu1::face(target, eu).ok().flatten())
+        });
+        let rail_target_face = |rail: EdgeId| self.fillet_edge(rail).ok()?.original_face();
+        let rolled_over = geom_type == FilletGeomType::TangentRollover
+            || self.geoms().iter().any(|other| {
+                other.fillet_solver() == solver_id
+                    && other.fillet_geom_type() == FilletGeomType::TangentRollover
+                    && solver_faces.iter().enumerate().all(|(side, &sf)| {
+                        matches!(
+                            (other.rail(side).and_then(rail_target_face), sf),
+                            (Some(rf), Some(sf)) if rf != sf
+                        )
+                    })
+            });
         let scale = match edge_ivl {
-            Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
+            Some(on_edge) if !ivl.is_bounded() && (rides || rolled_over) => on_edge.length(),
             _ => ivl.length(),
         };
 

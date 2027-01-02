@@ -6302,6 +6302,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 return self.refuse_corner_past_its_face(k, access, failed);
             }
             if let Err(failed) = self.classify_solver_rails(k, access) {
+                if self.held_end.is_some() {
+                    return Err(failed);
+                }
                 return match self.refuse_rollover_past_its_fit(k, access, failed) {
                     Err(failed) => self.refuse_end_run_not_built(k, access, failed),
                     refused => refused,

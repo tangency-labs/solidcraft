@@ -88,6 +88,7 @@ pub use solidcore_kernel::blend::blend_corner::patch;
 pub(crate) mod piece;
 pub(crate) use solidcore_kernel::blend::blend_corner::proved_trim;
 pub mod rollover;
+pub(crate) mod rollover_seam_end;
 pub mod section_mitre;
 pub mod separate_ends;
 pub mod setback;

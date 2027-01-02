@@ -1,0 +1,1 @@
+offset: a concave round rebuilt after a face move whose two rails both roll over tangent edges just before an end face splits its end boundary at the seam crossings and builds, where it was refused (#35915)
