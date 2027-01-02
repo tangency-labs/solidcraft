@@ -138,6 +138,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "parameters.name_point",
+            reason: "It names a point given by its id in a single request, so there is nothing to pick or preview",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",
             reason: "it only reads a body and returns a report, called with its parameters",
         })

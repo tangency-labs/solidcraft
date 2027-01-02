@@ -8,7 +8,7 @@
 //! (`Sketch::spline_rebuild_source`, `Sketch::replace_with_control_spline`). A closed spline
 //! curvature-continuous at its seam is refused: the rebuild holds its seam tangent, not its
 //! curvature. So is one with a point the rebuild takes away that something outside the sketch
-//! holds, or a measurement of such a point that an expression uses ([`still_used`]). 3D sketch
+//! holds, or a measurement of such a point or its named coordinate that an expression uses ([`still_used`]). 3D sketch
 //! splines are not rebuilt yet: a drawn 3D control spline holds no knots of its own.
 
 use cad_values::Vec2;
@@ -202,6 +202,21 @@ fn still_used(doc: &Document, sketch: u64, after: &Sketch, removed: &Replaced) -
         let users = doc.users_left_without(name, sketch, &|id| removed.constraints.iter().any(|c| c == id));
         if !users.is_empty() {
             return Err(format!("the rebuild takes away the measurement `{name}`, used by {}; change that first", users.join(", ")));
+        }
+    }
+    // The coordinates of a point the user named (`mount.x`, #34665) go with the point.
+    for (i, name) in was.named_points() {
+        if !was.points.get(i).is_some_and(|q| removed.points.contains(&q.id)) {
+            continue;
+        }
+        for coordinate in solidcraft_doc::expr::coordinate_names(name) {
+            let users = doc.users_left_without(&coordinate, sketch, &|id| removed.constraints.iter().any(|c| c == id));
+            if !users.is_empty() {
+                return Err(format!(
+                    "the rebuild takes away the point `{name}`, whose coordinate `{coordinate}` is used by {}; change that first",
+                    users.join(", ")
+                ));
+            }
         }
     }
     Ok(())

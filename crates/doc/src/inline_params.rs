@@ -266,6 +266,9 @@ impl Document {
         for d in &found.defs {
             self.user_parameter_namespace(&d.name)?;
             if self.name_taken(&d.name) && !self.defines_again(d) {
+                if let Some(why) = self.coordinate_name_problem(&d.name) {
+                    return Err(DocError::Invalid(why));
+                }
                 return Err(DocError::Invalid(format!(
                     "there is already a parameter `{}`: type `{}` to use it, or change it in Parameters",
                     d.name, d.name
@@ -282,8 +285,15 @@ impl Document {
             // its bare number stays a millimetre length whatever they are (#8865): `w = 5` is
             // what `5` is there.
             let unit = d.unit.unwrap_or_else(|| Self::infer_unit_in(&next.param_values().0, &d.expression, "mm"));
-            next.add_user_param(&d.name, &d.expression, Some(&unit), None)
-                .map_err(|e| DocError::Invalid(format!("`{} = {}`: {e}", d.name, d.expression)))?;
+            // `next` reads the name already, where the definition stood: a construction point's `z`
+            // that nothing else reads still gives way to it (#34665).
+            let gives_way = next.param(&d.name).is_none() && next.text_param(&d.name).is_none() && self.coordinate_gives_way(&d.name);
+            let stored = if gives_way {
+                next.store_param(&d.name, &d.expression, Some(&unit), None, true)
+            } else {
+                next.add_user_param(&d.name, &d.expression, Some(&unit), None)
+            };
+            stored.map_err(|e| DocError::Invalid(format!("`{} = {}`: {e}", d.name, d.expression)))?;
             let unit = next.param(&d.name).map(|p| p.unit.clone()).unwrap_or_default();
             out.push(Defined { name: d.name, expression: d.expression, unit });
         }

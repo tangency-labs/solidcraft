@@ -103,10 +103,13 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(solidcraft_sketch::PointExprs::list))
                 // 3D points placed by expressions (#10608).
                 .chain(sketch.wire_point_exprs());
-            pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
+            // The coordinates of the sketch's own points (`p1.x`) come with it: only the rest are
+            // parameters to bring (#34665).
+            let reads = |e: &String| solidcraft_doc::expression_design_references(sketch, e);
+            pending.extend(text_and_points.flat_map(|(_, e)| reads(e)));
             for equation in &sketch.equations {
                 for (what, e) in equation.list() {
-                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                    pending.extend(reads(e).into_iter().filter(|n| !equation.hides(what, n)));
                 }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));

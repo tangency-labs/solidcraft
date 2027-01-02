@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.parameters.name_point": "Name Point"
+  },
+  "ar": {
+    "cmd.parameters.name_point": "تسمية النقطة"
+  },
+  "de": {
+    "cmd.parameters.name_point": "Punkt benennen"
+  },
+  "he": {
+    "cmd.parameters.name_point": "מתן שם לנקודה"
+  },
+  "ja": {
+    "cmd.parameters.name_point": "点に名前を付ける"
+  },
+  "ko": {
+    "cmd.parameters.name_point": "점 이름 지정"
+  },
+  "vi": {
+    "cmd.parameters.name_point": "Đặt tên điểm"
+  },
+  "zh": {
+    "cmd.parameters.name_point": "为点命名"
+  }
+}
