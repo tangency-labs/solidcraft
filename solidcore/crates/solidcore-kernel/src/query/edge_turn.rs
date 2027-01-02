@@ -10,7 +10,7 @@
 //! |---------------|----------|
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
-//! | [`convex_at`] | (none)   |
+//! | [`convex_at`], `convex_along` | (none) |
 //! | [`material_off`] | (none) |
 //! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
@@ -280,6 +280,44 @@ pub fn convex_at(
     let Some((t, _)) = end_at(b, e, v)? else {
         return Ok(None);
     };
+    convex_there(k, b, e, t, smooth)
+}
+
+/// Whether edge `e`, closed or not, is convex ([`convex_at`]) at each quarter of the way along
+/// it; `None` where one of the three is not decided or they differ. Two planar faces meet at one
+/// angle all along their edge; beside a curved face the three say what the edge does there, not
+/// between them.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a smooth angle out of range; those of the evaluations.
+pub(crate) fn convex_along(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Option<bool>> {
+    if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a smooth angle not in (0, pi / 2)"));
+    }
+    if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
+        return Ok(None);
+    }
+    let ivl = edge::interval(b, e)?;
+    let mut all = None;
+    for part in [0.25, 0.5, 0.75] {
+        let t = ivl.min() + (ivl.max() - ivl.min()) * part;
+        let here = convex_there(k, b, e, t, smooth)?;
+        if here.is_none() || all.is_some_and(|have| Some(have) != here) {
+            return Ok(None);
+        }
+        all = here;
+    }
+    Ok(all)
+}
+
+/// [`convex_at`] at parameter `t` of `e`, an edge between two face uses, for a `smooth` in range.
+fn convex_there(k: &Kernel, b: &mut Brep, e: EdgeId, t: f64, smooth: f64) -> Result<Option<bool>> {
     let Some((eu0, eu_r)) = material_edgeuses(b, e)? else {
         return Ok(None);
     };

@@ -786,6 +786,9 @@ turns into the next, and carry on. They are the active component's planes, so in
 turned they turn with it. The status bar and a label beside the cursor name the plane.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+Near the X, Y or Z line through the last point the next point snaps onto that line, and the segment
+is held along the axis. Bring the pointer to where the line meets a face and the point lands on the
+face; move on past it and the line goes through.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in

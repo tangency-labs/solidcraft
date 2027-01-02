@@ -442,6 +442,7 @@ struct BodyKey {
     source_name: Option<String>,
     source_transform: [u64; 16],
     support_frame: Option<[[u64; 4]; 4]>,
+    origin: Option<crate::BodyOrigin>,
     split_from: Option<String>,
     separated_from: Option<(String, u64)>,
     copied_from: Option<(String, u64)>,
@@ -473,6 +474,7 @@ impl BodyKey {
             source_name: b.source_name.clone(),
             source_transform,
             support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
+            origin: b.origin,
             split_from: b.split_from.clone(),
             separated_from: b.separated_from.clone(),
             copied_from: b.copied_from.clone(),
@@ -602,7 +604,7 @@ impl Writer {
             made.entry(b.feature).or_default().push(&b.name);
         }
         let mut indices = Vec::new();
-        for (&feature, names) in &st.feature_bodies {
+        for (&feature, names) in st.feature_bodies.iter() {
             if names.iter().map(String::as_str).eq(made.get(&feature).into_iter().flatten().copied()) {
                 continue;
             }
@@ -749,6 +751,9 @@ impl Writer {
         }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
+        }
+        if let Some(origin) = &b.origin {
+            r["origin"] = json!(origin);
         }
         if b.transferred {
             r["transferred"] = json!(true);
@@ -1284,6 +1289,13 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            // Its bodies say which frame or connector they come from: not in a model taken from an
+            // older release's and never evaluated since.
+            // What comes before the first of them has no origin to miss.
+            let first = doc.features.iter().find(|f| crate::body_origin::gives_origins(&f.kind));
+            if first.is_some_and(|first| self.results.iter().skip_while(|r| r.id != first.id).all(|r| r.state.origins_known())) {
+                records["body_origin_records"] = json!(1);
+            }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
                 records["rib_new_body_records"] = json!(1);
             }
@@ -1504,6 +1516,7 @@ impl SavedModel {
         .into_iter()
         .map(|r| r.unwrap_or_else(|| Err(bad("saved model: sketch"))))
         .collect::<Result<Vec<_>>>()?;
+        // Each held once, by every state that lists it.
         let mut model_bodies = Vec::new();
         for r in list("model_bodies")? {
             let body = bodies.get(index(r.get("body"), bodies.len())?).cloned().ok_or_else(|| bad("saved model: body"))?;
@@ -1550,6 +1563,7 @@ impl SavedModel {
                 b.rim_anchor = Some(Arc::new(anchor));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
+            b.origin = r.get("origin").map(decode).transpose().map_err(|_| bad("saved model: origin"))?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
             b.kept_removed = r.get("kept_removed").and_then(Json::as_bool).unwrap_or(false);
             // Older saved models keep none: their pieces read as bodies of their own until the
@@ -1625,7 +1639,7 @@ impl SavedModel {
                 }
                 b.body = b.body.clone().with_paint(Some(paint));
             }
-            model_bodies.push(b);
+            model_bodies.push(Arc::new(b));
         }
         // Sheets made from surfaces: none in a model that holds none. Each one's weight is what it
         // costs to clone (its items and text), as a marking's is.
@@ -1722,7 +1736,8 @@ impl SavedModel {
             let w = 1usize.saturating_add((t.body.len().saturating_add(t.designation.len())) / 64);
             thread_weight.push(thread_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
-        // Each reference to a body clones its names, so long ones count by the 64 bytes.
+        // A state that comes to change a body it lists copies its names, so long ones count by the
+        // 64 bytes.
         let mut body_weight = vec![0usize];
         for b in &model_bodies {
             let text = [
@@ -1806,7 +1821,6 @@ impl SavedModel {
         // All states of a loaded model share one `OriginFrames` cache (as evaluated states do),
         // so joint origin resolution on one state is reused across the timeline.
         let origin_frames = OriginFrames::default();
-        let stock_bodies = vec![std::sync::OnceLock::new(); model_bodies.len()];
         let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<ModelState> {
             // Runs of consecutive indices, each within the list it indexes.
             let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
@@ -1844,6 +1858,7 @@ impl SavedModel {
                 cut_splits.extend(notes.cut_split.clone().map(|split| (*feature, split)));
             }
             let mut st = ModelState {
+                origins_unknown: self.records.get("body_origin_records").is_none(),
                 merged_mirror_pieces: match s.get("merged_mirror_pieces") {
                     Some(v) => {
                         let map: BTreeMap<String, String> = decode(v).map_err(invalid)?;
@@ -1930,11 +1945,11 @@ impl SavedModel {
                 sketch_keys,
                 blend_edges: decode(field("blend_edges")?).map_err(invalid)?,
                 feature_bodies: match s.get("feature_bodies") {
-                    None => BTreeMap::new(),
+                    None => SharedMap::new(),
                     // Saved by 0.68 to 0.76: the entries themselves.
                     Some(v @ Json::Object(_)) => decode(v).map_err(invalid)?,
                     Some(_) => {
-                        let mut map = BTreeMap::new();
+                        let mut map = SharedMap::new();
                         for i in ids("feature_bodies", feature_bodies.len())? {
                             let (feature, names) = feature_bodies.get(i).ok_or_else(|| bad("saved model: feature bodies"))?;
                             if map.insert(*feature, names.clone()).is_some() {
@@ -1951,7 +1966,7 @@ impl SavedModel {
                 // added later changes its Moves' fingerprints, so they are evaluated again.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
-                    None => BTreeMap::new(),
+                    None => SharedMap::new(),
                 },
                 // Older saved models have none: their patterns left no body out.
                 pattern_left_out: match s.get("pattern_left_out") {
@@ -2019,8 +2034,7 @@ impl SavedModel {
                         .get(id)
                         .filter(|b| b.feature == member.feature && b.name == member.body && member.fitted.iter().any(Option::is_some))
                         .ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    let shared = stock_bodies.get(id).ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    member.joint_stock = Some(shared.get_or_init(|| Arc::new(stock.clone())).clone());
+                    member.joint_stock = Some(stock.clone());
                 }
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
                 let unmodified = record.get("unmodified").and_then(Json::as_bool).ok_or_else(|| bad("saved model: frame member identity"))?;
@@ -2516,6 +2530,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("body_origin_records") {
+            records["body_origin_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
@@ -2580,6 +2597,7 @@ impl Model {
                 state: state.clone(),
                 unchecked: None,
                 unretried: false,
+                charged: false,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2661,6 +2679,11 @@ impl Model {
     }
 
     fn adopt_on_its_kernel(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
+        let recovering = final_only && !fingerprints_match;
+        if !recovering && saved.records.get("body_origin_records").is_none() && doc.features.iter().any(|f| f.material.is_some()) {
+            // An older release saved over it: its pieces and copies would be weighed as the default.
+            return Err(bad("saved model: it does not say which frame its bodies come from"));
+        }
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -2716,11 +2739,10 @@ impl Model {
         // stated bounds. A certified design is left as it was saved.
         if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
             kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                let mut together = Together::default();
                 for state in &mut states {
-                    let state = Arc::make_mut(state);
-                    for body in &mut state.bodies {
-                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
-                    }
+                    let named = |body: &mut ModelBody| body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                    Arc::make_mut(state).bodies.change_together(&mut together, |_| true, named);
                 }
             });
         }
@@ -2763,13 +2785,16 @@ impl Model {
         let origin_frames = states.first().map(|s| s.origin_frames.clone()).unwrap_or_default();
         let empty = Arc::new(ModelState { origin_frames, ..ModelState::default() });
         let mut before = empty.clone();
+        // The rows of its bodies.
+        let mut along = super::along::Along::default();
         // Whether `before` is the state before the feature: one the file left out only stands in.
         let mut exact = true;
         let mut prev = 0;
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
+        let mut constructed = Together::default();
         let mut prepared_states = std::collections::HashSet::new();
-        let mut known_feature_bodies = BTreeMap::new();
+        let mut known_feature_bodies = SharedMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
         let mut poses = HashMap::new();
         let mut stepper = super::CaptureStepper::new(doc, &vals);
@@ -2785,6 +2810,9 @@ impl Model {
         let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
+        // The rows stored in the first pass's cache, with their keys: charged below, once every
+        // row is stored, if that cache becomes the model's and still holds them (#34422 review).
+        let mut pass1_held = Vec::new();
         let mut any_errored = false;
         let mut skipped_matches_doc = true;
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
@@ -2844,13 +2872,17 @@ impl Model {
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
-                for body in &mut Arc::make_mut(current).bodies {
-                    let key = (body.body.solid_id(), body.names.id());
-                    if original && body.feature == f.id && before.body(&body.name).is_none() {
-                        construction.insert(key, f.id);
-                    }
-                    body.names.cached_construction = construction.get(&key).copied();
+                let key = |body: &ModelBody| (body.body.solid_id(), body.names.id());
+                if original {
+                    let made = current.bodies.iter().filter(|body| body.feature == f.id && before.body(&body.name).is_none());
+                    construction.extend(made.map(|body| (key(body), f.id)));
                 }
+                let made_by = |body: &ModelBody| construction.get(&key(body)).copied();
+                Arc::make_mut(current).bodies.change_together(
+                    &mut constructed,
+                    |body| body.names.cached_construction != made_by(body),
+                    |body| body.names.cached_construction = made_by(body),
+                );
                 if !skipped && !errored && exact {
                     sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, current);
                 }
@@ -2908,6 +2940,7 @@ impl Model {
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
                 unretried: false,
+                charged: false,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
@@ -2935,7 +2968,7 @@ impl Model {
                 if !pose_only(f)
                     && let Some(cache) = pass1_cache.as_mut()
                 {
-                    let reached = cache_adopted_result(
+                    let (reached, held) = cache_adopted_result(
                         cache,
                         eval_doc,
                         &vals,
@@ -2944,11 +2977,15 @@ impl Model {
                         ctx,
                         shared,
                         &before,
+                        &mut along,
                         &import_digests,
                         &constructions,
                         &component_digests,
                         &feature_components,
                     );
+                    if let Some(k) = held {
+                        pass1_held.push((results.len(), k));
+                    }
                     pass1_component_keys.insert(f.id, reached);
                 }
                 // An errored feature leaves `before` unchanged, so `exact` stays intact for
@@ -3027,6 +3064,13 @@ impl Model {
         // stale model goes into the cache as what these inputs give.
         model.stamped_records = model.stamps_hold(doc).then(|| doc.body_components.clone());
         let stale = model.stamped_records.is_none();
+        // The adopted rows were charged to the first pass's cache: when it is not the model's, no
+        // row's state is held there (#34422 review).
+        if skip_unkept_eval || unkept > 0 || posed || stale {
+            for r in &mut model.results {
+                r.charged = false;
+            }
+        }
         if skip_unkept_eval {
             drop(pass1_cache);
             log::info!(
@@ -3047,13 +3091,18 @@ impl Model {
             // out here from the state it left, the one it failed on. Without it the failure would
             // be evaluated again, and with it every kept feature after it (#37085).
             let failures = doc.features.iter().zip(&model.results).filter(|(_, r)| !r.unkept && r.error.is_some());
-            model.component_keys = failures.map(|(f, r)| (f.id, component_digests.reachable_digest(doc, f, &r.state))).collect();
+            let mut rows = super::along::Along::default();
+            let keys = failures.map(|(f, r)| {
+                let along = rows.at(&r.state, &doc.body_components);
+                (f.id, component_digests.reachable_digest(f, &r.state, along))
+            });
+            model.component_keys = keys.collect();
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state
             // in a thinned file written before `feature_bodies` was saved.
             {
                 let mut before = model.empty.clone();
-                let mut known = BTreeMap::new();
+                let mut known = SharedMap::new();
                 for (f, r) in doc.features.iter().zip(&mut model.results) {
                     if !r.skipped {
                         if r.error.is_none() {
@@ -3075,9 +3124,11 @@ impl Model {
             // Each result where an evaluation would have put it, so an edit undone (or set back)
             // finds it again rather than evaluating the feature anew.
             let mut before = model.empty.clone();
+            let mut along = super::along::Along::default();
             let mut cache_stepper = super::CaptureStepper::new(doc, &vals);
             let mut cache_joints = std::collections::BTreeMap::new();
             // A stale model's results are not what these inputs give: none goes into the cache.
+            let mut stored_rows = Vec::new();
             if let (false, Ok(mut cache)) = (stale, model.cache.lock()) {
                 for (i, (f, r)) in doc.features.iter().zip(&model.results).enumerate().filter(|(_, (_, r))| !r.skipped && r.error.is_none()) {
                     if let Some(s) = cache_stepper.as_mut() {
@@ -3087,7 +3138,7 @@ impl Model {
                     // A pose-only feature's fingerprint leaves its pose out, so its saved result may be
                     // from another pose than `doc`'s: it is no result for `doc`'s key (#12139).
                     if !pose_only(f) {
-                        let reached = cache_adopted_result(
+                        let (reached, held) = cache_adopted_result(
                             &mut cache,
                             eval_doc,
                             &vals,
@@ -3096,11 +3147,15 @@ impl Model {
                             ctx,
                             shared,
                             &before,
+                            &mut along,
                             &model.import_digests,
                             &constructions,
                             &component_digests,
                             &feature_components,
                         );
+                        if let Some(k) = held {
+                            stored_rows.push((i, k));
+                        }
                         model.component_keys.insert(f.id, reached);
                     }
                     let prev_state = before;
@@ -3112,8 +3167,38 @@ impl Model {
                         s.advance(&mut cache_joints, &vals, f, &prev_state, &before);
                     }
                 }
+                // A row a later, larger one pushed out of the cache again is not held there: it
+                // stays for the next checkpoint to charge (#34422 review).
+                cache.keep_rows_still_held(&mut stored_rows, |i| model.results.get(i).map(|r| &r.state));
+            }
+            // The rows stored here are charged now: when the tail the evaluation above left is
+            // resumed, its next checkpoint charges from the last of them, not from the state
+            // charged before the reused rows, which would charge their bodies again (#34422
+            // review). Rows stored nowhere stay after it, so that checkpoint charges them.
+            // A later row the evaluation above already charged (a pose-only feature the rows stored
+            // here leave out) stays the baseline: the latest charged state in chain order (#34422
+            // review).
+            let last_stored = stored_rows.last().and_then(|&(i, _)| model.results.get(i).map(|r| (i, r.state.clone())));
+            if let (Some((i, state)), Some(tail)) = (last_stored, model.tail.as_mut().map(Arc::make_mut)) {
+                let charged_at = model.results.iter().rposition(|r| Arc::ptr_eq(&r.state, &tail.charged));
+                if charged_at.is_none_or(|c| c < i) {
+                    tail.charged = state;
+                }
+            }
+            for (i, _) in stored_rows {
+                if let Some(r) = model.results.get_mut(i) {
+                    r.charged = true;
+                }
             }
         } else if let Some(cache) = pass1_cache.filter(|_| !stale) {
+            // Charged only while this cache still holds them once every row is stored: a later,
+            // larger row can push an earlier one out again (#34422 review).
+            cache.keep_rows_still_held(&mut pass1_held, |i| model.results.get(i).map(|r| &r.state));
+            for (i, _) in pass1_held {
+                if let Some(r) = model.results.get_mut(i) {
+                    r.charged = true;
+                }
+            }
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
@@ -3130,7 +3215,7 @@ impl Model {
 /// Fill missing `feature_bodies` entries on an adopted saved state from `before` -> `state` so
 /// designs saved before `feature_bodies` existed resolve modifying features (Combine, Fillet,
 /// Shell, Move, etc.) immediately without waiting for an upstream rebuild.
-fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTreeMap<u64, Arc<[String]>>, state: &mut Arc<ModelState>) {
+fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut SharedMap<u64, Arc<[String]>>, state: &mut Arc<ModelState>) {
     if let Some(saved) = state.feature_bodies.get(&f.id) {
         known.insert(f.id, saved.clone());
     } else {
@@ -3143,10 +3228,12 @@ fn sync_adopted_feature_bodies(f: &Feature, before: &ModelState, known: &mut BTr
     }
     let needs_update = known.keys().any(|fid| !state.feature_bodies.contains_key(fid));
     if needs_update {
-        let st = Arc::make_mut(state);
-        for (fid, names) in known.iter() {
-            st.feature_bodies.entry(*fid).or_insert_with(|| names.clone());
+        // The records known so far, which the states share, with what this state says otherwise.
+        let mut all = known.clone();
+        for (fid, names) in state.feature_bodies.iter().filter(|(fid, names)| known.get(fid) != Some(names)) {
+            all.insert(*fid, names.clone());
         }
+        Arc::make_mut(state).feature_bodies = all;
     }
 }
 
@@ -3384,6 +3471,9 @@ fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
         .collect()
 }
 
+/// Stores adopted row `r`'s results in `cache` under the keys an evaluation would use, and gives
+/// the key reached after it, with the key its whole state is held under when the cache still
+/// holds it.
 #[allow(clippy::too_many_arguments)]
 fn cache_adopted_result(
     cache: &mut EvalCache,
@@ -3393,23 +3483,26 @@ fn cache_adopted_result(
     r: &FeatureResult,
     ctx: u64,
     shared: u64,
-    before: &ModelState,
+    before: &Arc<ModelState>,
+    along: &mut super::along::Along,
     import_digests: &ImportDigests,
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
     feature_components: &super::FeatureComponents,
-) -> u64 {
+) -> (u64, Option<u64>) {
     // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
     // again for every feature that read a body, so adopting a large design cost its features
     // squared.
-    let key = EvalKey::with_components(
+    let along = along.at(before, &eval_doc.body_components);
+    let start = super::Start { state: before, along, digest: before.digest_along(along) };
+    let key = EvalKey::from_start(
         eval_doc,
         vals,
         f,
         r.fingerprint,
         ctx,
         shared,
-        before,
+        start,
         import_digests,
         constructions,
         component_digests,
@@ -3418,7 +3511,7 @@ fn cache_adopted_result(
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
-        return key.reached;
+        return (key.reached, None);
     }
     let whole = CachedEval {
         error: None,
@@ -3442,20 +3535,25 @@ fn cache_adopted_result(
     // bodies were not stamped with this key (saved by a version that keyed them
     // otherwise, or stamped by the whole model): `stamp` would work their names out
     // afresh, with no lineage to work them from. It is evaluated again instead.
-    if let Some((k, read)) = &key.reads
+    if let Some(reads) = &key.reads
         && !f.shell_piece_order
-        && let Some(change) = r.state.change_from(before, f, read)
+        && let Some(change) = r.state.change_from(before, f, &reads.read)
     {
         // A change that holds whatever the bodies it did not read was stamped with the
         // key without them; one saved before that key, with the other.
-        let relative = key.relative.filter(|_| change.relative().is_some());
-        if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
+        let stamped = |k: &u64| change.made_bodies_stamped(*k);
+        let relative = key.relative.filter(|_| change.relative().is_some()).filter(stamped);
+        if let Some(k) = relative.or_else(|| Some(reads.key(f, start)).filter(stamped)) {
             let (bytes, display) = (change.retained_bytes(), change.display_units());
             cache.changes.put_with_display(k, whole.with(change), bytes, r.ms, &display);
         }
     }
-    cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), r.ms, &r.state.display_units());
-    key.reached
+    // Charged only while the cache holds it: a state worth less than every other one is dropped
+    // at once, and a row no entry holds must stay for the next checkpoint to charge (#34422
+    // review). The key it is held under goes back, so the caller checks again once every row is
+    // stored.
+    let stored = cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), r.ms, &r.state.display_units());
+    (key.reached, stored.then_some(key.whole))
 }
 
 /// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
