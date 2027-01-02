@@ -30,8 +30,10 @@
 use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
 use solidcraft_doc::ModelBody;
-use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face, annotated_face_match};
+use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face_match};
+use solidcraft_doc::drawing::dimension::faces_named;
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace, Status};
+use solidcraft_doc::naming::strip_piece;
 use solidcraft_doc::persistent_name::{Base, EdgeName, FaceName};
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
 use solidcraft_geom::Vec3Geom;
@@ -131,8 +133,9 @@ fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
 
 /// The faces of the feature of size a Ø or R dimension on `plane` measures: the faces of the
 /// linked body that are not planes, found by the persistent names the projected circle keeps (an
-/// edge's name is its faces' names), else through the model point it was projected from.
-fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
+/// edge's name is its faces' names), else through the model point it was projected from. And whether
+/// they can be a piece of one, as [`circle_faces`] tells.
+fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<(Vec<PmiFace>, bool), String> {
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
@@ -149,8 +152,9 @@ fn rounds(face: &FaceName) -> bool {
     }
 }
 
-/// The faces a projected circle `curve` of `sketch` lies on, as [`size_faces`] finds them.
-fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<Vec<PmiFace>, String> {
+/// The faces a projected circle `curve` of `sketch` lies on, as [`size_faces`] finds them, and whether they
+/// can be one piece of a hole's wall beside another, which a count must not take for two holes.
+fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<(Vec<PmiFace>, bool), String> {
     let link = sketch.curves.get(curve).and_then(|x| x.link.as_deref()).and_then(|id| sketch.links.iter().find(|l| l.id == id));
     let Some(link) = link else { return Err("its dimension's circle is not projected from the model".into()) };
     let (LinkSource::Edge { body, at } | LinkSource::Face { body, at }) = &link.source else {
@@ -163,37 +167,47 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
     };
     // An edge's name is its faces' names, and a round's or chamfer's holds those of the edge it was made on.
     let names: Vec<FaceName> = name.iter().filter_map(|n| EdgeName::parse(n).ok()).flat_map(|edge| edge.faces).collect();
-    let named: Vec<(usize, bool)> = names.iter().filter_map(|face| Some((annotated_face(b, &face.to_string())?, rounds(face)))).collect();
-    // A wall that a later cut left in pieces isn't found by its name. Its round or chamfer alone doesn't
-    // tell what is measured, and the saved point does.
+    let found: Vec<(Vec<usize>, bool)> = names.iter().map(|face| (faces_named(b, &face.to_string()).0, rounds(face))).collect();
+    let curved = |f: usize| !matches!(solidcraft_kernel::face_surface(&b.body, f), Some(FaceSurface::Plane { .. }));
+    let lies_on = |f: usize| b.body.point_lies_on_face(f, *at, ON_FACE).ok().flatten().is_some();
+    // A face that a later cut left in pieces is those of them at the saved point, unless another wall is
+    // found whole.
+    let whole_wall = found.iter().any(|(faces, blend)| !blend && matches!(faces.as_slice(), [f] if curved(*f)));
+    let taken: Vec<(usize, bool, bool)> = found
+        .iter()
+        .flat_map(|(faces, blend)| faces.iter().map(move |f| (*f, *blend, faces.len() == 1)))
+        .filter(|(f, _, whole)| *whole || (!whole_wall && lies_on(*f)))
+        .collect();
+    let in_pieces = taken.iter().any(|(f, _, whole)| !whole && curved(*f));
+    let named: Vec<(usize, bool)> = taken.into_iter().map(|(f, blend, _)| (f, blend)).collect();
+    // A round or chamfer alone doesn't tell what is measured where the wall beside it isn't found.
     let wall_lost = named.iter().all(|(_, blend)| *blend) && names.iter().any(|face| !rounds(face));
-    let candidates: Vec<(usize, bool)> = if named.is_empty() || wall_lost {
-        let today = solidcraft_doc::naming::face_names(b);
-        let blend = |f: usize| today.get(f).and_then(|n| FaceName::parse(n).ok()).is_some_and(|face| rounds(&face));
-        let lies_on = |f: &usize| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some();
-        (0..b.body.face_count()).filter(lies_on).map(|f| (f, blend(f))).collect()
-    } else {
-        named
-    };
-    let curved: Vec<(usize, bool)> =
-        candidates.into_iter().filter(|(f, _)| !matches!(solidcraft_kernel::face_surface(&b.body, *f), Some(FaceSurface::Plane { .. }))).collect();
+    let candidates: Vec<(usize, bool)> =
+        if named.is_empty() || wall_lost { (0..b.body.face_count()).filter(|f| lies_on(*f)).map(|f| (f, false)).collect() } else { named };
+    let sized: Vec<(usize, bool)> = candidates.into_iter().filter(|(f, _)| curved(*f)).collect();
     // The edge between a hole's wall and its round or chamfer measures the wall.
-    let on_wall = curved.iter().any(|(_, blend)| !blend);
+    let on_wall = sized.iter().any(|(_, blend)| !blend);
+    // A wall is a piece where a later cut parted it, or where its name tells it from another by a round or chamfer.
+    // Where every face of the edge is a piece, the hole's parts are taken for holes of their own, as in two arms.
+    let told_by_blend = |face: &FaceName| !rounds(face) && face.to_string().contains('|');
+    let all_pieces = names.len() < 2 || names.iter().zip(&found).all(|(face, (faces, blend))| !blend && (faces.len() != 1 || told_by_blend(face)));
+    let piece = !all_pieces && (in_pieces || names.iter().any(told_by_blend));
     let mut faces: Vec<PmiFace> =
-        curved.into_iter().filter(|(_, blend)| !(on_wall && *blend)).map(|(face, _)| PmiFace { body: index, face }).collect();
+        sized.into_iter().filter(|(_, blend)| !(on_wall && *blend)).map(|(face, _)| PmiFace { body: index, face }).collect();
     faces.sort();
     faces.dedup();
     if faces.is_empty() {
         let on = name.map_or_else(|| "at its saved point".to_owned(), |n| format!("on edge `{n}`"));
         return Err(format!("no curved face of `{body}` is found {on} where its dimension measures"));
     }
-    Ok(faces)
+    Ok((faces, piece))
 }
 
 /// The like features of the feature whose faces a `n×` Ø or R measures, each by its faces: the
 /// kernel finds them (`solidcraft_kernel::like_features`, whole round holes or bosses of one
-/// radius and length); the count names how many there are.
-fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
+/// radius and length); the count names how many there are. Where the faces can be a `piece` of a hole's
+/// wall ([`circle_faces`]), two pieces of that wall are not taken for two holes.
+fn like_features(bodies: &[&ModelBody], (faces, piece): (&[PmiFace], bool), n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
     let Some(first) = faces.first() else { return Err("its feature has no faces".into()) };
     let b = bodies.get(first.body).ok_or_else(|| "its body is not in the export".to_owned())?;
     let groups = solidcraft_kernel::like_features(&b.body).map_err(|e| format!("its like features are not found: {e}"))?;
@@ -203,6 +217,13 @@ fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec
         .ok_or_else(|| format!("the feature it measures on `{}` is not a whole round hole or boss, so its {n}× is not checked", b.name))?;
     if group.len() != n as usize {
         return Err(format!("it says {n}× but `{}` has {} like features of that size", b.name, group.len()));
+    }
+    if piece {
+        let names = solidcraft_doc::naming::face_names(b);
+        let wall = |f: usize| names.get(f).map(|n| strip_piece(n));
+        if group.iter().filter(|f| f.faces.iter().any(|x| wall(*x) == wall(first.face))).count() > 1 {
+            return Err(format!("the hole or boss it measures on `{}` is in pieces, so its {n}× is not checked", b.name));
+        }
     }
     Ok(group.iter().map(|f| f.faces.iter().map(|face| PmiItem::Face(PmiFace { body: first.body, face: *face })).collect()).collect())
 }
@@ -265,11 +286,11 @@ fn count(c: &Constraint) -> Result<Option<u32>, String> {
 }
 
 /// A ⌀ or R on `faces`, or on each of the `count` like features of theirs.
-fn size(bodies: &[&ModelBody], c: &Constraint, faces: Vec<PmiFace>, count: Option<u32>) -> Result<PmiMeasured, String> {
+fn size(bodies: &[&ModelBody], c: &Constraint, (faces, piece): (Vec<PmiFace>, bool), count: Option<u32>) -> Result<PmiMeasured, String> {
     let size = if matches!(c.kind, ConstraintKind::Radius { .. }) { PmiSize::Radius } else { PmiSize::Diameter };
     Ok(match count {
         None => PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() },
-        Some(n) => PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? },
+        Some(n) => PmiMeasured::PatternSize { size, features: like_features(bodies, (&faces, piece), n)? },
     })
 }
 
@@ -360,7 +381,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     let point_end = |p: usize| -> Result<PmiItem, String> {
         // A circle's centre: the axis of the hole or boss the circle was projected from.
         if let Some(curve) = centre(p) {
-            let faces = circle_faces(bodies, sketch, curve)?;
+            let (faces, _) = circle_faces(bodies, sketch, curve)?;
             let [face] = faces.as_slice() else {
                 return Err("one of its ends is a circle's centre whose circle lies on more than one curved face".into());
             };
@@ -506,7 +527,7 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
             if plane.sketch.constraints.iter().any(|c| c.id == *constraint && c.count.is_some_and(|n| n > 1)) {
                 return Err("it is on a size of several like features; a pattern of features is written for the size only yet".into());
             }
-            Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect())
+            Ok(size_faces(bodies, plane, constraint)?.0.into_iter().map(PmiItem::Face).collect())
         }
     }
 }
