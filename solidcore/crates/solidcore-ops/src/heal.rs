@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
-    heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
+    heal_curve_cusps as kernel_heal_curve_cusps, heal_every_curve_cusp as kernel_heal_every_cusp,
+    CurveCuspHealed, CuspRefusal,
 };
 use solidcore::heal::face_loops::{heal_face_loops as core_heal_face_loops, LoopRefusal};
 use solidcore::heal::periodic_seams::{
@@ -995,6 +996,30 @@ pub fn heal_curve_cusps_beside(
     order: &Order,
     join: Option<&dyn Join>,
 ) -> Result<(Option<HealedBody>, CurveCuspReport)> {
+    curve_cusps_healed(body, order, join, false)
+}
+
+/// [`heal_curve_cusps`] for a caller that takes the healed body only when every cusp of it is
+/// healed: `None`, with the first one that is not in `refused`, as soon as it is met. The body is
+/// then neither checked nor proved, which [`heal_curve_cusps`] does to keep a body some of whose
+/// cusps are healed.
+///
+/// # Errors
+/// As [`heal_curve_cusps`].
+pub fn heal_every_curve_cusp(
+    body: &Body,
+    order: &Order,
+) -> Result<(Option<HealedBody>, CurveCuspReport)> {
+    curve_cusps_healed(body, order, None, true)
+}
+
+/// [`heal_curve_cusps_beside`], and with `every` [`heal_every_curve_cusp`].
+fn curve_cusps_healed(
+    body: &Body,
+    order: &Order,
+    join: Option<&dyn Join>,
+    every: bool,
+) -> Result<(Option<HealedBody>, CurveCuspReport)> {
     let mut report = CurveCuspReport {
         before: None,
         after: None,
@@ -1048,10 +1073,15 @@ pub fn heal_curve_cusps_beside(
                 (a, expect_copy, copies, tolerances, max_orig_tol)
             };
             let healed = match edit_brep(k, &mut a, |k, b, scope| {
-                kernel_heal_curve_cusps(k, b, scope.env)
+                if every {
+                    kernel_heal_every_cusp(k, b, scope.env)
+                } else {
+                    kernel_heal_curve_cusps(k, b, scope.env)
+                }
             }) {
                 Ok(h) => h,
-                Err(e) if e.is_cancelled() => return Err(e),
+                // an operation's own result: a defect of the kernel is its answer, not a cusp left
+                Err(e) if e.is_cancelled() || (every && e.is_defect()) => return Err(e),
                 Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
             };
             Ok(Ok(Ok((
@@ -1103,6 +1133,10 @@ pub fn heal_curve_cusps_beside(
         }
     }
     summarise_curve_cusps(&healed, &mut report);
+    if every && !report.refused.is_empty() {
+        report.why_not = Some("a curve cusp could not be healed".into());
+        return Ok((None, report));
+    }
     // check-once: a heal that changed nothing gives back no body, so nothing is checked or proved.
     if !healed.any_changed() {
         report.why_not = Some("no curve cusp could be healed".into());
