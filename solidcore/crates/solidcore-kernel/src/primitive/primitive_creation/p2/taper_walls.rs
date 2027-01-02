@@ -85,6 +85,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's NaN-safe tests
 
 use super::PrimitiveCreationAccess;
+use crate::curve::composite_curve::p2::tip_turn;
 use crate::curve::composite_curve::{CompositeCurve, OffsetDirection};
 use crate::curve::curve::p2::{CIRCLE_TYPE, LINE_TYPE};
 use crate::curve::curve::{Curve, CurveKind};
@@ -1367,6 +1368,7 @@ fn with_tangent_planes(
     d: Vec3,
     offset: f64,
     side: f64,
+    tol: f64,
 ) -> Result<Vec<Wall>> {
     let count = walls.len();
     let mut out = Vec::new();
@@ -1385,7 +1387,26 @@ fn with_tangent_planes(
         };
         let ta = ta.unitize()?;
         let tb = tb.unitize()?;
-        let turn = n.ccw_angle_between(ta, tb)?;
+        let mut turn = n.ccw_angle_between(ta, tb)?;
+        if turn.abs() >= PI - EFF_ZERO_SQRT {
+            // a tip, whose turn has only rounding's sign (not in the fork, #16003)
+            let bend = |w: &Wall| {
+                if w.arc {
+                    w.axis.dot(n) / w.radius
+                } else {
+                    0.0
+                }
+            };
+            let long = |w: &Wall| {
+                if w.arc {
+                    w.radius * (w.end_ang - w.start_ang)
+                } else {
+                    w.start.distance(w.end)
+                }
+            };
+            let lean = -n.dot(ta.cross(tb));
+            turn = tip_turn(lean, bend(a) + bend(b), min2(long(a), long(b)), tol).unwrap_or(turn);
+        }
         // the offset parts where the corner turns away from the side it goes to
         let gap = turn.abs() > EFF_ZERO_SQRT && side * turn < 0.0;
         if gap {
@@ -2847,26 +2868,21 @@ fn walls_closing_at_apexes(
     let moves = moving_side(&walls, n);
     for i in 0..count {
         let before = (i + count - 1) % count;
-        let wa = at_ref(&walls, before)?;
         let wb = at_ref(&walls, i)?;
-        let ta = tangent_at(wa, wb.start)?;
-        let tb = tangent_at(wb, wb.start)?;
-        let turn = n.ccw_angle_between(ta, tb)?;
+        // (at a tip of the profile the two walls touch, and from there up cross on both sides of
+        // it: the nearer crossing was taken, which only rounding tells there, #16003)
+        let (kind, toward) = sections.kind(before, i, wb.start, n)?;
         sections.pieces.push(Piece {
             a: before,
             b: i,
-            kind: if turn.abs() > EFF_ZERO_SQRT {
-                PieceKind::Crossing
-            } else {
-                PieceKind::Ruling
-            },
+            kind,
             seam: Seam {
                 p: wb.start,
                 f0: 0.0,
                 ..Seam::default()
             },
             none: false,
-            toward: None,
+            toward,
         });
         *sections.ins.get_mut(i).ok_or_else(|| defect(WALL_INDEX))? = i;
         *sections
@@ -3680,7 +3696,7 @@ pub(super) fn curvature_keeping_walls(
     let d = n;
     let n = profile_plane(&walls, d, tol)?;
     if input.tangent {
-        walls = with_tangent_planes(&walls, n, d, input.offset, side)?;
+        walls = with_tangent_planes(&walls, n, d, input.offset, side, tol)?;
     }
     lean_offsets(&mut walls, n, d);
     walls_closing_at_apexes(a, kernel_brep, target, input, walls, n, h)

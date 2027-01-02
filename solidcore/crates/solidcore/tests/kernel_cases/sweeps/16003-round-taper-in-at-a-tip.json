@@ -1,0 +1,133 @@
+{
+ "area": "sweeps",
+ "bodies": {},
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "round",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 1.0,
+    "draft": 0.5235987755982988,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        0.0,
+        5.0,
+        0.0
+       ],
+       "start": [
+        2.5,
+        5.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        5.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        5.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        5.0,
+        7.5,
+        0.0
+       ],
+       "start": [
+        5.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        -1.0
+       ],
+       "center": [
+        2.5,
+        7.5,
+        0.0
+       ],
+       "end": 1.5707963267948966,
+       "radius": 2.5,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.0
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "case": "16003-round-taper-in-at-a-tip",
+ "expected": {
+  "body_count": 1,
+  "edges": 15,
+  "faces": 7,
+  "method": "The section at d = z tan 30 is what lies under the arc grown to r = 2.5 + d, w = 2.5 - d wide, and the block beside it: w (5 - 2d) + w (7.5 - d) - (w sqrt(10 d) + r^2 asin(w / r)) / 2, integrated over z in 0..1 (Simpson over s, z = s^2, in which it is smooth). Five walls and two caps.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#16003"
+  ],
+  "vertices": 10,
+  "volume_mm3": 20.443894537496,
+  "what": "an outline 5 wide whose side x = 5 runs up to a tip at (5, 7.5), where an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, extruded 1 with a taper of 30 degrees inward and round corners: no corner opens, and the two walls at the tip meet along a curved seam"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b1"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#16003"
+ ],
+ "ungraded": [],
+ "what": "an outline 5 wide whose side x = 5 runs up to a tip at (5, 7.5), where an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, extruded 1 with a taper of 30 degrees inward and round corners: no corner opens, and the two walls at the tip meet along a curved seam",
+ "why_not": []
+}

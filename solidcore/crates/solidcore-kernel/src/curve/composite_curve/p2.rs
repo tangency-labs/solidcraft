@@ -23,6 +23,11 @@
 //! Deviations:
 //! - **Join breaks** (not upstream). [`CompositeCurve::make_composite_nurb_with_breaks`]
 //!   also returns each segment's span in the joined curve (tangency-labs/solidcore#3139).
+//! - **Round corners at a tip** (not upstream, #16003). Where the curves turn back by half a
+//!   turn, upstream fills no corner on either side, and the offset on the side that opens
+//!   there stays open. With [`OffsetCornerType::FilletCorner`] it gets its arc: the side is
+//!   told by the way the two curves part ([`CompositeCurve::create_offsets_of_many_curves`]).
+//!   The other corners have none there, as the two offsets' extensions are parallel.
 //! - **Attributes.** A [`Curve`] carries no attribute list, so the offsetters pass each
 //!   curve with its offset map attribute as an [`OffsetPiece`]. Copies and trims keep
 //!   the attribute (upstream's `SM_AB_COPY` behaviour copies it with `MakeCopy`), and
@@ -97,7 +102,7 @@ use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
+use crate::math::{min2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::topology::database_io::{DatabaseReader, DatabaseWriter, FileType, InputStream};
@@ -591,6 +596,8 @@ struct CornerSite<'a> {
     this_ivl: Extent1d,
     /// The previous curve's end (the centre of fillet corners).
     corner: Point3,
+    /// The previous curve's tangent there.
+    ahead: Vec3,
     comp: usize,
     this_idx: usize,
     prev_idx: usize,
@@ -641,6 +648,14 @@ fn add_corner(
     if p1.distance(p2) < tol {
         return Ok(());
     }
+
+    // SolidCraft change (#16003): an arc offset past its centre runs the other way, or nowhere;
+    // a round corner goes on the way the curve itself runs
+    let v1 = if p.corner == OffsetCornerType::FilletCorner && v1.dot(site.ahead) <= 0.0 {
+        site.ahead
+    } else {
+        v1
+    };
 
     // build a corner curve(s) to fill in the corner gap
     let cc = create_corner(k, site.corner, p1, v1, p2, v2, p.corner, distance, tol)?;
@@ -769,6 +784,92 @@ fn offset_curve_has_outside_point(curve: &Curve) -> bool {
     [point.x, point.y, point.z]
         .into_iter()
         .any(|x| x.is_finite() && crate::geom::certified::next_down(x.abs() - error) > LIMIT)
+}
+
+/// The unit tangent and the signed curvature about `normal` (counterclockwise over 0) of `curve`
+/// where it ends, or starts, run along `sense`.
+fn run_at_end(
+    k: &Kernel,
+    normal: Vec3,
+    curve: &Curve,
+    sense: bool,
+    ends: bool,
+) -> Result<(Vec3, f64)> {
+    let ivl = curve.natural_interval();
+    let t = if sense == ends { ivl.max() } else { ivl.min() };
+    let v = curve.evaluate(k, t, 2, true, true)?;
+    let (d, dd) = (
+        v.get(1).copied().unwrap_or(Vec3::UNDEF),
+        v.get(2).copied().unwrap_or(Vec3::UNDEF),
+    );
+    // run against its parameter its tangent turns round, its second derivative stays
+    let d = if sense { d } else { -d };
+    let speed = d.length();
+    let bend = normal.dot(d.cross(dd)) / (speed * speed * speed);
+    Ok((d.unitize()?, bend))
+}
+
+/// The point where `segment` ends, or starts, as its composite runs it.
+fn segment_end(k: &Kernel, segment: &CompositeCurveSegment, ends: bool) -> Result<Point3> {
+    let ivl = segment.curve.natural_interval();
+    let t = if segment.same_sense == ends {
+        ivl.max()
+    } else {
+        ivl.min()
+    };
+    segment.curve.evaluate_point(k, t)
+}
+
+/// About how long `curve` is.
+fn rough_length(k: &Kernel, curve: &Curve) -> Result<f64> {
+    Ok(curve
+        .approximate_length(k, &curve.natural_interval(), 3, false)?
+        .0)
+}
+
+/// How far a curve that bends by `bend` leaves its tangent over `length`.
+fn leaves_tangent(bend: f64, length: f64) -> f64 {
+    0.5 * bend.abs() * length * length
+}
+
+/// (not upstream, #16003) The turn at a tip, where a curve `after` runs back beside the curve
+/// `before` it within the angle a corner counts from: pi or -pi, which the tangents' angle tells
+/// by rounding only. Seen from the tip, `after` lies to the left of `before` by
+/// `lean u + parting u^2 / 2` at the distance `u`, with `lean` the angle between the two and
+/// `parting` the sum of their bends. Where that is over 0 on average the gap between them lies to
+/// the right of the way they are run, the tip turns to the right, and an offset to the left opens
+/// there. `None` where the two part by no more than `tol` on average over the length `shorter` of
+/// the shorter one (a line run back over itself, or curves that bend alike and part later):
+/// neither side is told.
+pub(crate) fn tip_turn(lean: f64, parting: f64, shorter: f64, tol: f64) -> Option<f64> {
+    let left = shorter * (0.5 * lean + parting * shorter / 6.0);
+    if left.is_nan() || left.abs() <= tol {
+        return None;
+    }
+    Some(if left > 0.0 { -PI } else { PI })
+}
+
+/// (not upstream, #16003) The turn about `normal` from curve `before` to `after`, each with the
+/// sense it is run along, at the corner where one runs into the other: in (-pi, pi), and at a tip
+/// as [`tip_turn`] tells it.
+fn corner_turn(
+    k: &Kernel,
+    normal: Vec3,
+    (before, before_sense): (&Curve, bool),
+    (after, after_sense): (&Curve, bool),
+    tol: f64,
+) -> Result<Option<f64>> {
+    let normal = normal.unitize()?;
+    let (d1, bend1) = run_at_end(k, normal, before, before_sense, true)?;
+    let (d2, bend2) = run_at_end(k, normal, after, after_sense, false)?;
+    let angle = normal.ccw_angle_between(d1, d2)?;
+    if angle.abs() < PI - EFF_ZERO_SQRT {
+        return Ok(Some(angle));
+    }
+    let shorter = min2(rough_length(k, before)?, rough_length(k, after)?);
+    // (the angle's distance from half a turn, from its sine)
+    let lean = -normal.dot(d1.cross(d2));
+    Ok(tip_turn(lean, bend1 + bend2, shorter, tol))
 }
 
 /// The raw offset of `base` over `ivl` at `signed_distance` with its attribute, or
@@ -1010,6 +1111,62 @@ impl CompositeCurve {
         Ok(Self::create_offsets_of_many_curves(k, &[self], &[side], &p)?.offsets)
     }
 
+    /// (not upstream, #16003) Whether this profile is closed and its offset to `side` opens no corner,
+    /// so that no corner rule has a gap to fill, and closes one where a curve ends that is not
+    /// straight: that corner moves along a curve as the offset grows. A curve is straight that
+    /// leaves its tangent by no more than `tol` over its length, and a tip is told as
+    /// [`corner_turn`] tells it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and angles at the corners.
+    pub(crate) fn closes_curved_corners_only(
+        &self,
+        k: &Kernel,
+        normal: Vec3,
+        side: OffsetDirection,
+        tol: f64,
+    ) -> Result<bool> {
+        let toward = match side {
+            OffsetDirection::LeftHandSide => 1.0,
+            OffsetDirection::RightHandSide => -1.0,
+            OffsetDirection::BothSides | OffsetDirection::Unknown => return Ok(false),
+        };
+        let (Some(first), Some(end)) = (self.segments.first(), self.segments.last()) else {
+            return Ok(false);
+        };
+        let start = segment_end(k, first, false)?;
+        if !self.closed && start.distance(segment_end(k, end, true)?) > tol {
+            return Ok(false);
+        }
+        let mut curved = false;
+        let mut last = Some(end);
+        for segment in &self.segments {
+            let Some(before) = last.replace(segment) else {
+                return Ok(false);
+            };
+            let before = (&before.curve, before.same_sense);
+            let after = (&segment.curve, segment.same_sense);
+            k.check_cancelled(OP_OFFSETS)?;
+            // (a corner that cannot be read is not known to close)
+            let turn = match corner_turn(k, normal, before, after, tol) {
+                Ok(Some(turn)) => turn,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(None) | Err(_) => return Ok(false),
+            };
+            if toward * turn < -EFF_ZERO_SQRT {
+                return Ok(false);
+            }
+            if toward * turn > EFF_ZERO_SQRT {
+                for ((curve, sense), ends) in [(before, true), (after, false)] {
+                    let (_, bend) = run_at_end(k, normal, curve, sense, ends)?;
+                    curved |= leaves_tangent(bend, rough_length(k, curve)?) > tol;
+                }
+            }
+        }
+        Ok(curved)
+    }
+
     /// `CreateOffsetsOfManyCurves`: the simultaneous offset of `curves` at
     /// `params.offset_distance`, curve `i` to side `directions[i]` (`1` left, `2`
     /// right, `3` both; a negative distance swaps left and right).
@@ -1021,7 +1178,8 @@ impl CompositeCurve {
     /// (and between the last and first curves of a closed composite) turning by more
     /// than `SM_EFF_ZERO_SQRT` and less than `pi - SM_EFF_ZERO_SQRT` towards the offset
     /// side, the gap between the offsets' ends is filled with corner curves
-    /// (`sm_CreateCorner`). With `trim_results` the offsets are intersected, split and
+    /// (`sm_CreateCorner`); with round corners also at a tip that opens on the offset side
+    /// (not upstream, #16003). With `trim_results` the offsets are intersected, split and
     /// classified ([`Self::intersect_and_trim_offsets`]). Every curve is finally
     /// approximated by a B-spline within `approx_tol_3d` (failed approximations are
     /// dropped). Each output carries the offset map attribute of what it came from.
@@ -1211,21 +1369,34 @@ impl CompositeCurve {
                     this,
                     this_ivl,
                     corner: pv1.first().copied().unwrap_or(Vec3::UNDEF),
+                    ahead: d1,
                     comp: ii,
                     this_idx: jj,
                     prev_idx,
                 };
 
                 // Check the angle between the two orig curves where they meet.
-                let angle = p.plane_normal.ccw_angle_between(d1, d2)?;
+                let mut angle = p.plane_normal.ccw_angle_between(d1, d2)?;
 
-                // Generate a right corner when the angle is non zero up to just under 180 degrees
-                if angle > EFF_ZERO_SQRT && angle < PI - EFF_ZERO_SQRT && right {
+                // SolidCraft change (#16003): at 180 degrees upstream generates no corner. A round
+                // one closes the side that opens there; the other corners' extensions are parallel
+                if angle.abs() >= PI - EFF_ZERO_SQRT {
+                    let tip = if p.corner == OffsetCornerType::FilletCorner {
+                        let (before, after) = ((prev, true), (this, true));
+                        corner_turn(k, p.plane_normal, before, after, p.xsect_tol_3d)?
+                    } else {
+                        None
+                    };
+                    angle = tip.unwrap_or(0.0);
+                }
+
+                // Generate a right corner when the angle is non zero up to 180 degrees
+                if angle > EFF_ZERO_SQRT && right {
                     add_corner(k, &site, &p, distance, distance, &mut offsets)?;
                 }
 
-                // Generate a left corner when the angle is non zero down to just over -180 degrees
-                if angle < -EFF_ZERO_SQRT && angle > -PI + EFF_ZERO_SQRT && left {
+                // Generate a left corner when the angle is non zero down to -180 degrees
+                if angle < -EFF_ZERO_SQRT && left {
                     add_corner(k, &site, &p, distance, -distance, &mut offsets)?;
                 }
             }
@@ -1554,6 +1725,7 @@ impl CompositeCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::ellipse::Ellipse;
     use crate::topology::database_io::DatabaseReader;
 
     fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
@@ -1768,6 +1940,142 @@ mod tests {
                 Some(&CurveFailure::OffsetCurveOutsideModel)
             );
         }
+    }
+
+    /// #16003: at a tip, where the next curve runs back beside the last one, the turn's sign is
+    /// the side the next one lies on, whichever way either curve's parameter runs. A line back
+    /// over the same line lies on neither.
+    #[test]
+    fn a_tip_turns_to_the_side_the_next_curve_runs_back_on() {
+        let k = Kernel::default();
+        let (foot, tip) = ([5.0, 0.0, 0.0], [5.0, 7.5, 0.0]);
+        let arc = |ends: [[f64; 2]; 2], mid: [f64; 2]| {
+            let [a, m, b] = [ends[0], mid, ends[1]].map(|q| Vec3::new(q[0], q[1], 0.0));
+            Curve::from(Ellipse::circle_from_3_points(&k, a, m, b, 3, false).unwrap())
+        };
+        // quarters of radius 2.5 from the tip down to either side
+        let bend = 2.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let quarter = |side: f64, back: bool| {
+            let mut ends = [[5.0, 7.5], [5.0 + 2.5 * side, 5.0]];
+            if back {
+                ends.reverse();
+            }
+            arc(ends, [5.0 + side * bend, 5.0 + bend])
+        };
+        let turn = |normal, before: (&Curve, bool), after: (&Curve, bool)| {
+            corner_turn(&k, normal, before, after, 1e-6).unwrap()
+        };
+        let (up, down) = (line(foot, tip), line(tip, foot));
+        for before in [(&up, true), (&down, false)] {
+            for back in [false, true] {
+                let (left, right) = (quarter(-1.0, back), quarter(1.0, back));
+                assert_eq!(turn(Vec3::Z, before, (&left, !back)), Some(PI));
+                assert_eq!(turn(Vec3::Z, before, (&right, !back)), Some(-PI));
+                assert_eq!(turn(-Vec3::Z, before, (&left, !back)), Some(-PI));
+            }
+            assert_eq!(
+                turn(Vec3::Z, before, (&line(tip, [5.0, 1.0, 0.0]), true)),
+                None
+            );
+        }
+        let square = turn(Vec3::Z, (&up, true), (&line(tip, [0.0, 7.5, 0.0]), true));
+        assert!((square.unwrap() - 0.5 * PI).abs() < 1e-12);
+    }
+
+    /// #16003: a lens of two parabolas over a chord of 1000 whose tips are 5e-7 wide in angle, under the
+    /// angle a corner counts from: 1.2e-4 across its middle. Its tips turn the way it is run round;
+    /// the bends alone say the opposite.
+    #[test]
+    fn a_slender_lens_turns_its_own_way_at_its_tips() {
+        let k = Kernel::default();
+        let bulge = 1000.0 * 5e-7 / 8.0;
+        for side in [1.0, -1.0] {
+            // (a parabola's middle control point stands twice as high as its middle)
+            let arc = |from: f64, to: f64, y: f64| {
+                let points = [(from, 0.0), (500.0, 2.0 * side * y), (to, 0.0)]
+                    .map(|(x, y)| Vec3::new(x, y, 0.0));
+                let made = BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 3,
+                    degree: 2,
+                    control_points: &points,
+                    form: BSplineCurveForm::Unspecified,
+                    knot_multiplicities: &[3, 3],
+                    knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights: None,
+                    trim: None,
+                });
+                Curve::from(made.unwrap())
+            };
+            let (low, high) = (arc(0.0, 1000.0, -bulge), arc(1000.0, 0.0, bulge));
+            for (before, after) in [(&low, &high), (&high, &low)] {
+                let turn = corner_turn(&k, Vec3::Z, (before, true), (after, true), 1e-6).unwrap();
+                assert_eq!(turn, Some(side * PI));
+            }
+        }
+    }
+
+    /// #16003: the round at a tip an arc of radius 2.5 runs into, offset by 1 and past the arc's
+    /// centre by 3: it passes over the tip either way, though the arc's offset has turned round.
+    #[test]
+    fn a_round_corner_passes_over_a_tip_whose_arc_is_offset_past_its_centre() {
+        let k = Kernel::default();
+        let bend = 2.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let [a, m, tip] =
+            [(2.5, 5.0), (5.0 - bend, 5.0 + bend), (5.0, 7.5)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        let arc = Ellipse::circle_from_3_points(&k, a, m, tip, 3, false).unwrap();
+        let curves = vec![
+            Curve::from(arc),
+            line([5.0, 7.5, 0.0], [5.0, 0.0, 0.0]),
+            line([5.0, 0.0, 0.0], [2.5, 5.0, 0.0]),
+        ];
+        let profile = CompositeCurve::with_curves(3, curves, true, None, None).unwrap();
+        for distance in [1.0, 3.0] {
+            let params = OffsetParams {
+                xsect_tol_3d: 2e-6,
+                approx_tol_3d: 1e-9,
+                plane_normal: Vec3::Z,
+                corner: OffsetCornerType::FilletCorner,
+                trim_results: false,
+                offset_distance: distance,
+                match_parameterization: false,
+            };
+            let made = profile
+                .create_trimmed_offsets(&k, OffsetDirection::LeftHandSide, &params)
+                .unwrap();
+            let over = tip + distance * Vec3::Y;
+            let rounds = made.iter().filter(|piece| {
+                let curve = &piece.curve;
+                let mid = curve.natural_interval().evaluate(0.5);
+                curve.evaluate_point(&k, mid).unwrap().distance(over) < 1e-6
+            });
+            assert_eq!(rounds.count(), 1, "{distance}");
+        }
+    }
+
+    /// #16003: only a closed profile has a corner where its last curve ends.
+    #[test]
+    fn an_open_chain_closes_no_corner_between_its_ends() {
+        let k = Kernel::default();
+        let arc = |to: [f64; 2], mid: [f64; 2]| {
+            let [a, m, b] = [[10.0, 0.0], mid, to].map(|q| Vec3::new(q[0], q[1], 0.0));
+            Curve::from(Ellipse::circle_from_3_points(&k, a, m, b, 3, false).unwrap())
+        };
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let closes = |curves: Vec<Curve>, closed: bool| {
+            CompositeCurve::with_curves(3, curves, closed, None, None)
+                .unwrap()
+                .closes_curved_corners_only(&k, Vec3::Z, OffsetDirection::LeftHandSide, 1e-6)
+                .unwrap()
+        };
+        let base = line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+        let quarter = arc([0.0, 10.0], [10.0 * half, 10.0 * half]);
+        assert!(!closes(
+            vec![base.copy(&k).unwrap(), quarter.copy(&k).unwrap()],
+            false
+        ));
+        let side = line([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]);
+        assert!(closes(vec![base, quarter, side], true));
     }
 
     #[test]

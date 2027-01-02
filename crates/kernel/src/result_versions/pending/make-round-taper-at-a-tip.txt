@@ -1,0 +1,1 @@
+make: a taper builds the right walls where the outline runs to a tip, with every corner rule leaning in and with round corners leaning out; with round corners two walls that meet beside an arc keep their curved seam when no corner opens (#16003)
