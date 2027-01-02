@@ -57,7 +57,15 @@ const MOST_HALVINGS: u32 = 8;
 /// [`MOST_HALVINGS`] it is at least 1/8 where the piece's depth passes.
 const LEAST_TOWARDS: f64 = 0.0625;
 
-/// The part of the overlap that the rounding of a piece may come to.
+/// How much the rounding here may come to, for each unit of the lengths it is read from and over
+/// the sine between the axes. Counted in units of 2^-53: the normal is a cross product over that
+/// sine, off by under 8 of them over it, and a wall's other direction by under 6 more. An offset
+/// from an axis is then off by under 32 over the sine, of the whole way from the axis's point, in
+/// its two parts together; its length, the quotient and the sums add under 8. Twice that for the
+/// two walls, and under 16 for the axes' distance in the overlap, is under 100.
+const ROUNDING: f64 = 64.0 * f64::EPSILON;
+
+/// The part of the overlap that a piece's error and rounding may come to.
 const MOST_ROUNDING: f64 = 1e-3;
 
 /// One of the two cylinders.
@@ -78,6 +86,10 @@ pub(super) struct OneCrossing {
     normal: Vec3,
     /// How far the cylinders overlap: their radii less that distance.
     overlap: f64,
+    /// The lengths the overlap is read from: the radii and the way between the axes' points.
+    reach: f64,
+    /// [`ROUNDING`] over the sine between the axes.
+    rounding: f64,
 }
 
 /// A point of a cylinder's axis, its unit axis and its radius; `None` for another surface.
@@ -104,7 +116,8 @@ impl OneCrossing {
             return None;
         }
         let normal = cross / sine;
-        let along = (o2 - o1).dot(normal);
+        let between = o2 - o1;
+        let along = between.dot(normal);
         let (normal, distance) = if along < 0.0 {
             (-normal, -along)
         } else {
@@ -127,6 +140,8 @@ impl OneCrossing {
             walls: [wall(o1, a1, r1), wall(o2, a2, r2)],
             normal,
             overlap,
+            reach: r1 + r2 + between.length(),
+            rounding: ROUNDING / sine,
         })
     }
 
@@ -136,6 +151,12 @@ impl OneCrossing {
             let off = point - wall.origin;
             [off.dot(wall.across), off.dot(self.normal)]
         })
+    }
+
+    /// A bound of the rounding in what is read at points no further than `far` from either wall's
+    /// axis point ([`ROUNDING`]).
+    fn rounding_within(&self, far: f64) -> f64 {
+        self.rounding * (self.reach + far)
     }
 
     /// Whether [`MOST_LEFT`] of the overlap, less `slack`, or less is left at `point`, and it is no
@@ -171,15 +192,19 @@ impl OneCrossing {
     fn turn_along(&self, hull: &[(Point3, f64)]) -> Option<f64> {
         let (&(first, _), &(last, _)) = (hull.first()?, hull.last()?);
         let count = f64::from(u32::try_from(hull.len()).ok()?);
-        let (mut sum, mut error) = (Vec3::ZERO, 0.0);
+        let (mut sum, mut error, mut farthest) = (Vec3::ZERO, 0.0, 0.0);
         for &(point, e) in hull {
             sum += point;
             error = max2(error, e);
+            for wall in &self.walls {
+                farthest = max2(farthest, point.distance(wall.origin));
+            }
         }
         // a point is off by sqrt(3) of its coordinates' error at most, and so is each of the two
-        // distances; the rest is for the rounding here. Under the next line's limit it moves
-        // `(y, v)`, scaled, by less than a thousandth: far less than `LEAST_TOWARDS`
-        let slack = 8.0 * error;
+        // distances. What the overlap and the offsets are off by through the rounding here comes
+        // on top. Under the next line's limit both move `(y, v)`, scaled, by less than a
+        // thousandth: far less than `LEAST_TOWARDS`
+        let slack = 8.0 * error + self.rounding_within(farthest);
         let precise = slack <= MOST_ROUNDING * self.overlap;
         if !precise {
             return None;
@@ -494,6 +519,33 @@ mod tests {
         // points known no better than a part of the overlap, and no points
         assert_eq!(hull(&chord, 1e-8), None);
         assert_eq!(hull(&[], 0.0), None);
+    }
+
+    /// The same chord on walls of 2^27 and 2^28, where the numbers lie 1.5e-8 and more apart: the
+    /// rounding of what is left is no longer small beside an overlap of 1.5e-5, so nothing is
+    /// told. With the overlap as many times larger as the walls it is told as before.
+    #[test]
+    fn a_piece_is_not_told_where_rounding_is_large_beside_the_overlap() {
+        let (r, q) = (134_217_728.0, 268_435_456.0);
+        let turn = |overlap: f64| {
+            let wall = |middle: Vec3, axis: Vec3, seam: Vec3, radius: f64| {
+                let to = axis.cross(seam);
+                let from = middle - 2.0 * axis;
+                Surface::from(Cone::new_cylinder_bounded(
+                    from, seam, to, radius, 0.0, 360.0, 4.0, false, false, true,
+                ))
+            };
+            let a = wall(Vec3::ZERO, Vec3::X, -Vec3::Z, r);
+            let b = wall((r + q - overlap) * Vec3::Z, Vec3::Y, Vec3::Z, q);
+            let one = OneCrossing::of([&a, &b]).unwrap();
+            let [across, along] = one.walls.each_ref().map(|wall| wall.half_width);
+            let (sin, cos) = det::sin_cos(50.0_f64.to_radians());
+            let hull = [-sin, sin].map(|sin| (Vec3::new(along * cos, across * sin, r), 0.0));
+            one.turn_along(&hull)
+        };
+        assert_eq!(turn(1.5e-5), None);
+        let told = turn(1.5e-5 * r / 0.25).unwrap();
+        assert!((told.abs() - 100.0_f64.to_radians()).abs() < 1e-3, "{told}");
     }
 
     /// A loop of long chords is told by halving them, whichever way it runs. One with a chord that
