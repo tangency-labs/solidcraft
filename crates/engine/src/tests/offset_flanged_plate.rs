@@ -395,6 +395,60 @@ fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
     assert!((volume - 5032.6115).abs() < 1e-3, "{volume}");
 }
 
+/// #46649: moving one side of a parallel or nearly parallel lug (`0°`, `0.8°`, `1.0°`) outwards
+/// leaves the tip unable to follow and must be refused with a reason instead of leaving a step,
+/// whether the tip was joined as a cylinder or drawn with an arc, and with or without a bore.
+/// `2.0°` remains refused and `4.0°`/`5.0°` still take the tip along.
+#[test]
+fn a_nearly_parallel_lug_side_moved_out_is_refused() {
+    let lug = |l: f64, r: f64, height: f64, degrees: f64, arc: bool, bore: f64| {
+        let h = degrees.to_radians();
+        let (base, x, y) = ((h.det_sin() * l + r) / h.det_cos(), l + r * h.det_sin(), r * h.det_cos());
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        if arc {
+            run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[x, -y], [0, -base], [0, base], [x, y]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"sketch": "S", "start": [x, y], "end": [x, -y], "through": [l + r, 0]}));
+        } else {
+            run(&mut s, "sketch.line", json!({"sketch": "S", "points": [[0, -base], [x, -y], [x, y], [0, base], [0, -base]]}));
+        }
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": height, "body_name": "Lug"}));
+        if !arc {
+            run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": r, "height": height, "operation": "join"}));
+        }
+        if bore > 0.0 {
+            run(&mut s, "solid.cylinder", json!({"base": [l, 0, 0], "axis": [0, 0, 1], "radius": bore, "height": height, "operation": "cut"}));
+        }
+        (s, json!([[x / 2.0, (base + y) / 2.0, height / 2.0]]))
+    };
+    for (l, r, height, degrees, d) in [
+        (56.0, 5.0, 8.0, 0.0, 1.5),
+        (56.0, 5.0, 8.0, 0.8, 1.5),
+        (56.0, 5.0, 8.0, 1.0, 1.5),
+        (56.0, 5.0, 8.0, 2.0, 1.5),
+        (78.0, 7.0, 11.0, 0.8, 2.0),
+        (78.0, 7.0, 11.0, 1.0, 2.0),
+    ] {
+        for (arc, bore) in [(false, 0.0), (false, 2.0), (true, 0.0)] {
+            let (mut s, on) = lug(l, r, height, degrees, arc, bore);
+            let (whole, faces) = sheet(&mut s);
+            let out = s.execute("solid.offset_face", &json!({"faces": on, "distance": d}));
+            let err = out.expect_err(&format!("{degrees}° arc={arc} bore={bore}: moved out"));
+            assert!(!err.to_string().trim().is_empty(), "{degrees}° arc={arc} bore={bore}: empty error");
+            let (after, after_faces) = sheet(&mut s);
+            assert!(
+                rel(after, whole) < 1e-9 && after_faces == faces,
+                "{degrees}° arc={arc} bore={bore}: {after} ({after_faces}) vs {whole} ({faces})"
+            );
+        }
+    }
+    // 5° outward still follows the tip (8423.680491 mm³).
+    let (mut s, on) = lug(56.0, 5.0, 8.0, 5.0, false, 0.0);
+    run(&mut s, "solid.offset_face", json!({"faces": on, "distance": 1.5}));
+    let (volume, _) = sheet(&mut s);
+    assert!(rel(volume, 8423.680_491) < 1e-6, "5° follow: {volume}");
+}
+
 /// A lug cut from `outline` (its first point again last), `height` high, with a round tip and a round
 /// corner of the radii `rounds` at the outline's joints `[tip, corner]`, a `bore` (its radius, and its
 /// upper rim's rounding, 0 for none) in the tip, and a `hole` (its radius, a point 120 mm from its

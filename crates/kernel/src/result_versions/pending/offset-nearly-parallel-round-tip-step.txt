@@ -1,0 +1,1 @@
+offset: moving a face out beside a parallel or nearly parallel round tip refuses instead of leaving a step (#46649)

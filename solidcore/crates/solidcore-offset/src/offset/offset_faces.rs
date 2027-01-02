@@ -1347,6 +1347,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) Whether the faces move into the body: a
     /// round on a convex edge left where it is is then cut by the moved face, and leaves no step.
     inward: bool,
+    /// (not in the fork, tangency-labs/solidcraft#46649) Whether the faces move out of the body
+    /// (`distance > 0`): leaving a convex round behind then leaves a step instead of cutting it.
+    outward: bool,
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
@@ -1394,12 +1397,17 @@ enum Recognised {
     /// A blend that can be taken off and put back, and how its surface's normals turn across
     /// its section (positive where they point away from the centre of the section's circle).
     Blend(Box<Followed>, f64),
-    /// The two faces it rolls on do not meet at an angle: it blends no edge.
+    /// The two faces it rolls on have nearly the same normal: it blends no edge.
     NoEdge,
+    /// A half round (or nearly one, within [`TANGENCY_TOL_DEG`] of half a turn) between parallel
+    /// or nearly parallel faces, and how its surface's normals turn across its section (positive
+    /// where they point away from the centre of the section's circle; not in the fork,
+    /// tangency-labs/solidcraft#46649).
+    HalfRound(f64),
     /// It turns through more than half a circle, a link's large end: the two faces it rolls on
-    /// (these) meet behind it, and it blends no edge either (not in the fork,
-    /// tangency-labs/solidcraft#37278).
-    EndOfLink([FaceId; 2]),
+    /// (these) meet behind it, and it blends no edge either, with how its normals turn across its
+    /// section (not in the fork, tangency-labs/solidcraft#37278).
+    EndOfLink([FaceId; 2], f64),
     /// A blend that cannot be taken off and put back, and why.
     Unsupported(&'static str),
 }
@@ -1554,7 +1562,31 @@ impl OffsetFacesExecutive {
                 match Self::recognised(k, b, blend, &id, tol, &[])? {
                     Recognised::Blend(followed, _) => blends.push(*followed),
                     Recognised::NoEdge => {}
-                    Recognised::EndOfLink(supports) => ends_of_links.push(supports),
+                    Recognised::HalfRound(bulge) => {
+                        if self.outward
+                            && !self.inside_only
+                            && stands_out(k, b, blend, Some(bulge))?
+                        {
+                            return Err(self.refuse(
+                                OffsetFacesRefusal::Unsupported,
+                                "a round beside a moved face cannot follow because the faces it rolls on are parallel or nearly parallel, and moving the face out without it would leave a step",
+                                None,
+                            ));
+                        }
+                    }
+                    Recognised::EndOfLink(supports, bulge) => {
+                        if self.outward
+                            && !self.inside_only
+                            && stands_out(k, b, blend, Some(bulge))?
+                        {
+                            return Err(self.refuse(
+                                OffsetFacesRefusal::Unsupported,
+                                "a round beside a moved face turns through more than half a circle and cannot follow, and moving the face out without it would leave a step",
+                                None,
+                            ));
+                        }
+                        ends_of_links.push(supports);
+                    }
                     Recognised::Unsupported(why) => {
                         return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
                     }
@@ -1578,7 +1610,15 @@ impl OffsetFacesExecutive {
                 .any(|link| link.iter().all(|f| supports.contains(f)))
                 || (blend.blend.is_some_and(|f| only_trimmed.contains(&f))
                     && small_end_of_cut_link(k, b, &blend, tol)?);
-            if !of_a_link {
+            if of_a_link {
+                if self.outward && !self.inside_only {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a round beside a moved face is the end of a link and cannot follow, and moving the face out without it would leave a step",
+                        None,
+                    ));
+                }
+            } else {
                 following.push(blend);
             }
         }
@@ -1617,7 +1657,9 @@ impl OffsetFacesExecutive {
                 Some(bulge)
             }
             Recognised::Unsupported(_) => None,
-            Recognised::NoEdge | Recognised::EndOfLink(_) => return Ok(Some((round, id))),
+            Recognised::NoEdge | Recognised::HalfRound(_) | Recognised::EndOfLink(..) => {
+                return Ok(Some((round, id)))
+            }
         };
         if self.inward && stands_out(k, b, round, bulge)? {
             if self.trimmed == TrimmedRounds::Stay {
@@ -1861,10 +1903,16 @@ impl OffsetFacesExecutive {
             }
             let cos = normals[0].dot(normals[1]) / (normals[0].length() * normals[1].length());
             let limit = det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
-            // (`!(dCos > -limit) || !(dCos < limit)`: a NaN cosine skips too)
-            let at_an_angle = cos > -limit && cos < limit;
-            if !at_an_angle {
+            // (`!(cos < limit)`: a NaN cosine skips too)
+            if !(cos < limit) {
                 return Ok(Recognised::NoEdge);
+            }
+            // across the section the surface's normals turn away from each other where
+            // they point away from the centre of the section's circle
+            let (n0, n1) = (normals[0].unitize()?, normals[1].unitize()?);
+            let bulge = (on1 - on0).dot(n1 - n0);
+            if !(cos > -limit) {
+                return Ok(Recognised::HalfRound(bulge));
             }
             // (not in the fork, tangency-labs/solidcraft#37278) Nor does a round of more than
             // half a turn, a link's large end: the faces it rolls on meet behind it. The normal
@@ -1885,12 +1933,10 @@ impl OffsetFacesExecutive {
             }
             at_corner = cos >= -det::sin(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
             let across = surf.evaluate_normal(k, middle, Side::Left, Side::Left)?;
-            if across.dot(normals[0].unitize()? + normals[1].unitize()?) <= 0.0 {
-                return Ok(Recognised::EndOfLink(supports));
+            if across.dot(n0 + n1) <= 0.0 {
+                return Ok(Recognised::EndOfLink(supports, bulge));
             }
-            // across the section the surface's normals turn away from each other where
-            // they point away from the centre of the section's circle
-            (on1 - on0).dot(normals[1].unitize()? - normals[0].unitize()?)
+            bulge
         };
 
         // Its kind, as SMLib recovers it exactly: a circular section at constant
@@ -6877,6 +6923,7 @@ impl OffsetFacesExecutive {
         self.reason.clear();
         self.followed = 0;
         self.inward = false;
+        self.outward = false;
         self.sheet = false;
         self.trimmed = TrimmedRounds::Follow;
         if faces.is_empty() || faces.len() != surfaces.len() {
@@ -7351,6 +7398,7 @@ impl OffsetFacesExecutive {
         distance: f64,
     ) -> Result<()> {
         self.inward = distance < 0.0;
+        self.outward = distance > 0.0;
         self.trimmed = TrimmedRounds::Follow;
         self.met_corner = false;
         self.met.clear();
@@ -8135,7 +8183,7 @@ impl OffsetFacesExecutive {
                 }
                 match Self::recognised(k, b, across, &id, tol, over)? {
                     Recognised::Blend(followed, _) => blends.push(*followed),
-                    Recognised::NoEdge | Recognised::EndOfLink(_) => {}
+                    Recognised::NoEdge | Recognised::HalfRound(_) | Recognised::EndOfLink(..) => {}
                     Recognised::Unsupported(why) => {
                         return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
                     }
