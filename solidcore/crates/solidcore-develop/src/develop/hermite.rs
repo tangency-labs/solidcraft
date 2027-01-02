@@ -115,24 +115,27 @@ impl Hom {
     }
 }
 
-impl Smooth {
-    /// Whether the piece is one point: every number that says where it runs is the same, a
-    /// spline's control points within the rounding of cutting it ([`smooth_pieces`]).
-    #[must_use]
-    pub fn is_point(&self) -> bool {
-        match &self.form {
-            Form::Line { d, .. } => d.len2() == 0.0,
-            Form::Conic { x, y, .. } => x.len2() + y.len2() == 0.0,
-            Form::Bezier { ctrl, .. } => {
-                let first = ctrl.first().and_then(|h| h.point());
-                first.is_some_and(|c| {
-                    let near = |h: &Hom| h.point().is_some_and(|p| p.dist(c) <= self.slack);
-                    ctrl.iter().all(near)
-                })
-            }
-        }
-    }
+/// Whether the curve of `pieces` ([`smooth_pieces`]) is one point as a whole: every number that says
+/// where it runs is the same, the control points of all pieces of a spline within the rounding of cutting it
+/// of the first one's first. Pieces that are each a point can still add up to a length.
+#[must_use]
+pub fn is_point(pieces: &[Smooth]) -> bool {
+    let start = pieces.first().and_then(|s| match &s.form {
+        Form::Bezier { ctrl, .. } => Some((ctrl.first()?.point()?, s.slack)),
+        _ => None,
+    });
+    pieces.iter().all(|s| match &s.form {
+        Form::Line { d, .. } => d.len2() == 0.0,
+        Form::Conic { x, y, .. } => x.len2() + y.len2() == 0.0,
+        Form::Bezier { ctrl, .. } => start.is_some_and(|(c, slack)| {
+            let off = slack.max(s.slack);
+            let near = |h: &Hom| h.point().is_some_and(|p| p.dist(c) <= off);
+            ctrl.iter().all(near)
+        }),
+    })
+}
 
+impl Smooth {
     /// The piece of the parameter.
     #[must_use]
     pub fn span(&self) -> [f64; 2] {

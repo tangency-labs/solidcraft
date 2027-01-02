@@ -753,7 +753,7 @@ fn cell(net: &Nurbs, at: (usize, Span), u: [f64; 2], rail: f64, about: Vec3) -> 
 /// proved regular.
 ///
 /// # Errors
-/// `Cancelled`, asked at each cell.
+/// `Cancelled`, asked at each span for each rail tried, and at each cell.
 pub(super) fn unroll(
     k: &Kernel,
     net: &Nurbs,
@@ -763,16 +763,17 @@ pub(super) fn unroll(
 ) -> Result<Option<(Vec<Cell>, Pose)>> {
     // Half way up, from where the wall's two rows are nearest, unless the wall is much narrower there
     // than along a row: near a cone's tip.
-    let narrowest = |rail: f64| {
+    let narrowest = |rail: f64| -> Result<(f64, f64)> {
         let mut least = f64::INFINITY;
         for (i, span) in spans.iter().enumerate() {
+            k.check_cancelled(OP)?;
             let m = 0.5 * (span.u[0] + span.u[1]);
             let one = cell(net, (i, *span), [m, m], rail, about);
             least = least.min(one.map_or(0.0, |c| c.shape[1].near(0.0)));
         }
-        least
+        Ok((least, rail))
     };
-    let tried = [0.5, 0.0, 1.0].map(|rail| (narrowest(rail), rail));
+    let tried = [narrowest(0.5)?, narrowest(0.0)?, narrowest(1.0)?];
     let most = tried.iter().map(|(wide, _)| *wide).fold(0.0, f64::max);
     let found = tried.into_iter().find(|(wide, _)| *wide >= 0.4 * most);
     let Some((_, rail)) = found else {

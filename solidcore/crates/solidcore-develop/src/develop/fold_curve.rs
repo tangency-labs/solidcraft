@@ -693,7 +693,7 @@ fn fold_as(
     }
     let pieces =
         hermite::smooth_pieces(curve, span).ok_or_else(|| fail(DevelopFailure::NotSpline))?;
-    if pieces.iter().all(Smooth::is_point) {
+    if hermite::is_point(&pieces) {
         return Err(fail(DevelopFailure::EdgeNoLength));
     }
     let length: f64 = pieces.iter().map(reach).sum();
@@ -737,7 +737,8 @@ fn fold_as(
         };
         follow.lead = true;
         let lead = hermite::smooth_pieces(&lead, [0.0, 1.0]);
-        for piece in lead.iter().flatten().filter(|piece| !piece.is_point()) {
+        let lead = lead.filter(|pieces| !hermite::is_point(pieces));
+        for piece in lead.iter().flatten() {
             follow.piece(piece)?;
         }
         follow.lead = false;
@@ -843,7 +844,7 @@ fn no_length(curve: &Curve, span: [f64; 2], target: f64) -> bool {
         _ => true,
     };
     hermite::smooth_pieces(curve, span)
-        .is_some_and(|pieces| pieces.iter().all(|piece| piece.is_point() && told(piece)))
+        .is_some_and(|pieces| hermite::is_point(&pieces) && pieces.iter().all(told))
 }
 
 /// Whether both are arcs, and the end of the first and the start of the second further apart than

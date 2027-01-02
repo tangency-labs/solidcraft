@@ -731,6 +731,28 @@ fn a_short_spline_far_off_is_not_left_out() {
     assert!(short(1.0, 0.0).unwrap().is_empty());
 }
 
+/// A spline of 20 spans, each too short to be told from a point, is 20 times as long as a whole: it is not
+/// left out. At x = 1e6 a place is known to 1.4e-7, a span is 1e-7 long and the spline 2e-6, twice the target;
+/// it lies far past the wall's end at x = 40, so it is refused, but not for having no length. Without one it
+/// is left out.
+#[test]
+fn a_spline_of_many_short_spans_is_not_left_out() {
+    let anchor = at_vertex(&parabola(&[-40.0, 40.0]));
+    let k = Kernel::default();
+    let spans = |long: f64| {
+        let points = (0..=20).map(|i| [1e6 + long * f64::from(i), 0.0, 0.0]);
+        let inner = (0..=20).map(f64::from);
+        let knots = std::iter::once(0.0).chain(inner).chain([20.0]).collect();
+        let points = points.collect();
+        let chain = [(Curve::Spline { knots, points }, [0.0, 20.0])];
+        fold_chain(&k, &anchor, &chain, false, TARGET)
+    };
+    let why = spans(1e-7).unwrap_err().why;
+    let why = why.develop_failure();
+    assert_ne!(why, Some(&DevelopFailure::EdgeNoLength));
+    assert!(spans(0.0).unwrap().is_empty());
+}
+
 /// Between two rows of very different weights, `x = 10 u` and `z = 100 v / (1 + 9 v)`: the point at z = 50 is
 /// at v = 1/11, and is found.
 #[test]
@@ -842,6 +864,24 @@ fn a_stopped_call_stops_on_a_wall() {
     assert!(stopped(
         &fold_chain(&k, &anchor, &l, false, TARGET).unwrap_err().why
     ));
+}
+
+/// It stops too while the line is chosen that a wall is unrolled along. Three are tried over a flat wall of 8
+/// spans: after the one question at the start, the 12th is in the second of them. With the 8 cells alone it
+/// would be asked 9 times in all.
+#[test]
+fn a_stopped_call_stops_while_a_line_is_chosen() {
+    let row: Vec<[f64; 2]> = (0..=8).map(|i| [10.0 * f64::from(i), 0.0]).collect();
+    let inner = (0..=8).map(f64::from);
+    let knots = std::iter::once(0.0).chain(inner).chain([8.0]).collect();
+    let wall = raised(&row, knots);
+    assert!(UnrolledWall::new(&Kernel::default(), &wall).is_ok());
+    let mut k = Kernel::default();
+    let token = CancelToken::after_polls(12);
+    k.set_cancel_token(token.clone());
+    let why = UnrolledWall::new(&k, &wall).unwrap_err();
+    assert!(matches!(why, SolidError::Cancelled { .. }), "{why:?}");
+    assert_eq!(token.polls(), Some(12));
 }
 
 /// The corner of a wall is a place on it, whatever its first knot rounds to.
