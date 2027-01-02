@@ -41,7 +41,7 @@ const MODIFY: Blocks = &[
     &["ui.openLinkedDesign", "ui.openComponentDesign"],
     &["component.from_bodies", "body.collision", "occurrence.enable", "ui.lock"],
     &["solid.remove", "frame.remove_member", "body.remove_history"],
-    &["ui.groupSelected"],
+    &["ui.groupSelected", "ui.moveToGroup"],
 ];
 
 const INSPECT: Blocks = &[

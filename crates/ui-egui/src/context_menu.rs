@@ -1294,6 +1294,20 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         v.push(Item::sep());
         v.push(act("ui.groupSelected", "Group Selected", "folder").with(p));
     }
+    // Into a group there is, one level down: in Organize, or a body's Modify.
+    if !crate::render_workspace::active(app)
+        && let Some(row) = crate::browser::move_to_group(app, target)
+    {
+        if let Some(organize) = v.iter_mut().find(|item| item.id == "ui.group.organize") {
+            organize.enabled |= row.enabled;
+            organize.children.insert(0, row);
+        } else if has_submenus(app, target) {
+            v.push(row);
+        } else {
+            v.push(Item::sep());
+            v.push(group("Organize", "folder", vec![row]));
+        }
+    }
     // Anything of the model selected: it can be kept as a named selection (#18716).
     if crate::browser::selection_savable(app, target) {
         v.push(Item::sep());

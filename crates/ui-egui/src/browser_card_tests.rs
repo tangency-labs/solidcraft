@@ -4029,6 +4029,76 @@ fn component_groups_render_drag_hide_and_group_selected() {
     assert!(h.app.session.body_visible("BoltA_Body") && h.app.session.body_visible("Bracket_Body"));
 }
 
+/// #46219: Organize on a component's menu lists the groups there are, nested as in the Browser, under Move to Folder:
+/// every selected component goes into the one picked, at its end, as one step. The group that holds them all is off,
+/// and Move out of Folder takes them out. A body has it in Modify, a sketch in Organize, each with its own folder's
+/// groups, and without a group there is no such entry.
+#[test]
+fn move_to_folder_lists_the_groups_and_moves_the_selection_into_one() {
+    use crate::context_menu::{self, Target};
+    fn row(menu: &[crate::ui_kit::Item], submenu: &str) -> Option<crate::ui_kit::Item> {
+        let held = menu.iter().find(|i| i.id == submenu)?;
+        held.children.iter().find(|i| i.id == "ui.moveToGroup").cloned()
+    }
+    let mut h = Harness::new();
+    let parts = ["A", "B", "C"].map(|name| {
+        let id = h.app.run("component.create", json!({"name": name})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        id
+    });
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.settle();
+    let at = |id: u64| Target::Occurrence { path: vec![id] };
+    let body = Target::Body { name: "Plate".into() };
+    assert!(row(&context_menu::shown(&h.app, &at(parts[0])), "ui.group.organize").is_none(), "no group, no entry");
+    assert!(row(&context_menu::shown(&h.app, &body), "ui.menu.modify").is_none());
+
+    let make = |h: &mut Harness, params: serde_json::Value| h.app.run("browser.group", params).unwrap()["group"].as_u64().unwrap();
+    let outer = make(&mut h, json!({"folder": "components", "name": "Hardware", "items": [parts[2].to_string()]}));
+    let inner = make(&mut h, json!({"parent": outer, "name": "Screws", "items": []}));
+    let bodies = make(&mut h, json!({"folder": "bodies", "name": "Plates", "items": []}));
+    make(&mut h, json!({"folder": "sketches", "name": "Layouts", "items": []}));
+    h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [parts[0]]}, {"type": "occurrence", "path": [parts[1]]}]})).unwrap();
+    h.settle();
+    let held = |h: &Harness, id: u64| {
+        let groups = &h.app.session.doc.browser_groups;
+        groups.iter().find(|g| json!(g.id) == json!(id)).unwrap().item_keys().map(str::to_string).collect::<Vec<_>>()
+    };
+
+    // Through the menu as it is drawn.
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{}", parts[1])}, "button": "right"})).unwrap();
+    h.step(&json!({"move": {"handle": "menu:ui.group.organize"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"move": {"handle": "menu:ui.moveToGroup"}})).unwrap();
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"widget": "Hardware"})).unwrap();
+    h.settle();
+    assert_eq!(held(&h, outer), [parts[2], parts[0], parts[1]].map(|id| id.to_string()), "at the end, both");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
+
+    let listed = row(&context_menu::shown(&h.app, &at(parts[0])), "ui.group.organize").unwrap().children;
+    let shown: Vec<_> = listed.iter().filter(|i| !i.is_sep()).map(|i| (i.label.as_str(), i.indent, i.enabled)).collect();
+    assert_eq!(shown, [("Hardware", 0, false), ("Screws", 1, true), ("Move out of Folder", 0, true)]);
+    context_menu::run_item(&mut h.app, &listed[1], egui::Pos2::ZERO);
+    assert_eq!(held(&h, inner), [parts[0], parts[1]].map(|id| id.to_string()));
+    context_menu::run_item(&mut h.app, listed.last().unwrap(), egui::Pos2::ZERO);
+    assert!(held(&h, inner).is_empty(), "out again");
+    assert_eq!(held(&h, outer), [parts[2].to_string()]);
+
+    // A row outside the selection goes alone; bodies and sketches have their own groups.
+    let other = row(&context_menu::shown(&h.app, &at(parts[2])), "ui.group.organize").unwrap().children;
+    assert_eq!(other[1].params.as_ref().unwrap()["items"], json!([parts[2].to_string()]));
+    let of_body = row(&context_menu::shown(&h.app, &body), "ui.menu.modify").unwrap().children;
+    assert_eq!(of_body.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Plates"]);
+    context_menu::run_item(&mut h.app, &of_body[0], egui::Pos2::ZERO);
+    assert_eq!(held(&h, bodies), ["Plate"]);
+    let of_sketch = row(&context_menu::shown(&h.app, &Target::Sketch { id: sketch }), "ui.group.organize").unwrap().children;
+    assert_eq!(of_sketch.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Layouts"]);
+}
+
 /// #26898: the Exploded Views folder lists the design's exploded views under an Assembled row. A
 /// click on a row's mark shows that view and marks it; Assembled, or Collapse on the folder's
 /// menu, puts the parts back. A view deleted while shown leaves its placements shown (#30315):
