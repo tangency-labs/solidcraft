@@ -262,6 +262,7 @@ pub fn items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     let visible = app.session.doc.point_clouds.iter().find(|c| c.id == id).is_some_and(|c| c.visible);
     vec![
         Item::action("ui.editPointCloud", "Edit Point Cloud", "edit").with(json!({ "cloud": id })),
+        Item::action("ui.pointCloudDeviation", "Point Cloud Deviation", "compare").with(json!({ "cloud": id })),
         Item::action("scan.align", "Align Scan", "align").with(json!({ "cloud": id })),
         Item::sep(),
         Item::action("pointcloud.delete", "Delete", "delete").with(json!({ "cloud": id })),

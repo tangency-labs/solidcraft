@@ -162,7 +162,10 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `within_tolerance` count each measured point once; they are not weighted by area.
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
-  `per_point: true` adds every distance in sampling order.
+  `per_point: true` adds every distance in sampling order (`distances`) and each point's closest
+  point on the body (`closest`).
+- **Cancel.** Run with a progress that is cancelled, the command stops measuring and answers that
+  it was cancelled, with no result.
 - **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
   to apply visibility and up to four point filters before sampling. This uses the placed
   points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
@@ -172,7 +175,22 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   The command refuses mesh inputs, filters on other elements and more than four filters
   with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
   the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
-  maps the distances back to the original cloud.
+  maps the distances and closest points back to the original cloud.
+
+In the app, **Point Cloud Deviation** in a cloud's menu opens a card that runs the command for a
+body and a tolerance:
+
+- The measurement runs beside the window, and Cancel stops it. A cancelled measurement shows
+  nothing.
+- The cloud is coloured by each sampled point's distance on a bar from the largest distance to
+  its opposite (signed) or from 0 (unsigned), with the tolerance marked on the bar. Points not
+  sampled or not measured are grey. The colours belong to the card: the cloud's own colours, the
+  design and the undo stack do not change, and closing the card puts the cloud back as it was.
+- With the pointer on a measured point, the view shows its distance and its closest point on the
+  body, read from the same result as the card's numbers.
+- A result is current only for what it measured. Once the cloud's points, placement or units, the
+  body, or the tolerance change (a cloud read again under the same id included), the colours come
+  off and the card says the result is out of date.
 
 What the numbers do and do not say:
 

@@ -53,7 +53,8 @@ pub struct PointCloudDeviationKeys {
     #[serde(default, deserialize_with = "worst")]
     #[schemars(schema_with = "worst_schema")]
     pub worst: Option<f64>,
-    /// `true` adds `distances`: one entry per sampled point in order, null for a failure. Default: false.
+    /// `true` adds `distances` and `closest`: one entry each per sampled point in order, null for a
+    /// failure. Default: false.
     #[serde(default)]
     pub per_point: Option<bool>,
     /// For a point cloud, apply visibility and up to four point filters before sampling. Default false.
@@ -211,7 +212,7 @@ pub struct PointCloudDeviationResult {
     /// With shown_only, active point filter names or visibility if the cloud or its folder is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out_by: Option<Vec<String>>,
-    /// Source point indices in distances order with shown_only and per_point.
+    /// Source point indices in the order of distances and closest, with shown_only and per_point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_indices: Option<Vec<usize>>,
     /// How many of them were measured.
@@ -244,6 +245,10 @@ pub struct PointCloudDeviationResult {
     /// `null` for a point that could not be measured. Otherwise absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distances: Option<Vec<Option<f64>>>,
+    /// With `per_point`: for each entry of `distances`, the closest point on the body's faces
+    /// (mm), `null` for a point that could not be measured. Otherwise absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closest: Option<Vec<Option<[f64; 3]>>>,
     /// The body's own tolerance (mm): the kernel solves each distance on the exact geometry,
     /// and a point within this distance of a face counts as on it.
     pub body_tolerance_mm: f64,

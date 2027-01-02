@@ -36,10 +36,11 @@ pub static COMMANDS: &[CommandSpec] =
              true for a body that encloses a volume measured on all its faces, refused for any other); worst? (0 to 1000, default 10); \
              per_point?: bool → cloud and cloud_points or mesh and mesh_vertices, body, faces, signed, sign_convention, tolerance_mm, \
              sample_step, sampled, measured, failed, left_out?, left_out_by?, sample_indices?, mean_abs_mm, mean_signed_mm, rms_mm, max_abs_mm, within_tolerance, within_tolerance_fraction, \
-             outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], distances (with per_point), \
-             body_tolerance_mm, point_precision_mm (cloud only), warnings. Each sample measures one cloud point or shared mesh vertex in index \
-             order against the exact faces, edges and vertices of the body. Both inputs keep their current placements. Statistics count each \
-             measured point once and are null when no point was measured. The sampled maximum says nothing about unscanned areas",
+             outside, inside, on_boundary, worst: [{index, point, closest, distance_mm}], failures: [{index, reason}], distances and \
+             closest (with per_point), body_tolerance_mm, point_precision_mm (cloud only), warnings. Each sample measures one cloud point or \
+             shared mesh vertex in index order against the exact faces, edges and vertices of the body. Both inputs keep their current \
+             placements. Statistics count each measured point once and are null when no point was measured. The sampled maximum says nothing \
+             about unscanned areas",
         )];
 
 /// The default tolerance (mm).
@@ -318,7 +319,13 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source = samples.describe(s, shown_only, &mut warnings);
 
+    // Cancel reaches the worker threads through the progress watching this one: a point not yet
+    // measured is skipped, and the command then answers that it was cancelled.
+    let progress = solidcraft_doc::progress::current();
     let outcomes: Vec<Outcome> = solidcraft_kernel::map_on_threads(&indices, THREADS, |&i| {
+        if progress.as_ref().is_some_and(|p| p.is_cancelled()) {
+            return Outcome::Failed("cancelled".to_string());
+        }
         let Some(point) = samples.point(i) else { return Outcome::Failed(format!("the point is missing from the {kind}")) };
         if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
             return Outcome::Failed("the point's coordinates are not finite".to_string());
@@ -352,7 +359,12 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
 
+    if solidcraft_doc::progress::cancelled() {
+        return Err(EngineError::Cancelled(cmd.to_string()));
+    }
+
     let mut distances: Vec<Option<f64>> = Vec::with_capacity(outcomes.len());
+    let mut closest_points: Vec<Option<[f64; 3]>> = Vec::with_capacity(if per_point { outcomes.len() } else { 0 });
     let mut listed: Vec<DeviationPoint> = Vec::new();
     let mut failures: Vec<DeviationFailure> = Vec::new();
     let (mut failed, mut within, mut sum_abs, mut sum_signed, mut sum_sq) = (0usize, 0usize, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -364,6 +376,9 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
             Outcome::Failed(reason) => {
                 failed += 1;
                 distances.push(None);
+                if per_point {
+                    closest_points.push(None);
+                }
                 if failures.len() < MAX_FAILURES {
                     failures.push(DeviationFailure { index, reason: reason.clone() });
                 }
@@ -395,6 +410,9 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 max_abs = Some(max_abs.map_or(a, |m: f64| m.max(a)));
                 distances.push(Some(value));
+                if per_point {
+                    closest_points.push(Some((*closest).into()));
+                }
                 listed.push(DeviationPoint { index, point: (*point).into(), closest: (*closest).into(), distance_mm: value });
             }
         }
@@ -436,6 +454,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         worst: listed,
         failures,
         distances: per_point.then_some(distances),
+        closest: per_point.then_some(closest_points),
         body_tolerance_mm: body.tolerance(),
         warnings,
         param_warnings: Vec::new(),
@@ -519,9 +538,11 @@ mod tests {
         assert!(close(f(&r, "max_abs_mm"), 0.25));
         assert!(close(f(&r, "mean_abs_mm"), 0.5 / 3.0));
         assert!(close(f(&r, "rms_mm"), (0.125_f64 / 3.0).sqrt()));
+        assert_eq!(r["closest"].as_array().unwrap().len(), 3);
         for row in r["worst"].as_array().unwrap() {
             let index = row["index"].as_u64().unwrap() as usize;
             assert_eq!(row["distance_mm"], distances[index]);
+            assert_eq!(row["closest"], r["closest"][index]);
             assert!(close(row["closest"][2].as_f64().unwrap(), 5.0));
         }
 
@@ -610,6 +631,13 @@ mod tests {
         assert!(close(f(&r, "rms_mm"), ((0.05f64.det_powi(2) + 0.01 + 0.09 + 0.04) / 4.0).sqrt()));
         assert!(close(f(&r, "max_abs_mm"), 0.3));
         assert_eq!((r["outside"].as_u64(), r["inside"].as_u64()), (Some(3), Some(1)));
+        // Each point's closest point on the body: straight below or above it on the top face.
+        let closest = r["closest"].as_array().unwrap();
+        assert_eq!(closest.len(), 4);
+        for (c, p) in closest.iter().zip(pts) {
+            let c: Vec<f64> = c.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!(close(c[0], f64::from(p[0])) && close(c[1], f64::from(p[1])) && close(c[2], 10.0), "closest {c:?} to {p:?}");
+        }
         assert_eq!(r["worst"][0]["index"], json!(2));
         let c = &r["worst"][0]["closest"];
         assert!(close(c[0].as_f64().unwrap(), 15.0) && close(c[1].as_f64().unwrap(), 5.0) && close(c[2].as_f64().unwrap(), 10.0));
@@ -757,6 +785,39 @@ mod tests {
         assert!(hidden["rms_mm"].is_null());
     }
 
+    /// `distances`, `closest` and `sample_indices` are one entry each per sampled point, in one
+    /// order: entry `k` of each is about the same point of the cloud.
+    #[test]
+    fn closest_points_follow_the_shown_points_as_their_distances_do() {
+        // Over the box's top (z = 10), each point at its own height, so no two entries are alike.
+        let heights = [1.0, 2.0, 9.0, 3.0, 4.0, 8.0, 5.0, 6.0];
+        let points: Vec<_> = heights.iter().enumerate().map(|(i, h)| [1.0 + i as f32, 5.0, 10.0 + *h as f32]).collect();
+        let mut s = box_and_cloud("shown-closest", &points);
+        let cmd = "pointcloud.deviation";
+        // Heights 2 to 6 are kept: points 1, 3, 4, 6 and 7, with others between them.
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "filters": [{"property": "z", "range": [12, 16]}]})).unwrap();
+        for (shown_only, max_samples, sampled) in
+            [(true, 100, vec![1, 3, 4, 6, 7]), (true, 3, vec![1, 4, 7]), (false, 100, vec![0, 1, 2, 3, 4, 5, 6, 7]), (false, 3, vec![0_usize, 3, 6])]
+        {
+            let p = json!({"cloud": "scan", "body": "Box", "shown_only": shown_only, "per_point": true, "max_samples": max_samples});
+            let r = s.execute(cmd, &p).unwrap();
+            assert_eq!(r["sampled"], sampled.len(), "{r}");
+            assert_eq!(r.get("sample_indices"), shown_only.then(|| json!(sampled)).as_ref(), "{r}");
+            let (distances, closest) = (r["distances"].as_array().unwrap(), r["closest"].as_array().unwrap());
+            assert_eq!((distances.len(), closest.len()), (sampled.len(), sampled.len()), "{r}");
+            for ((&i, d), at) in sampled.iter().zip(distances).zip(closest) {
+                assert!(close(d.as_f64().unwrap(), heights[i]), "point {i}: {r}");
+                for (got, want) in at.as_array().unwrap().iter().zip([1.0 + i as f64, 5.0, 10.0]) {
+                    assert!(close(got.as_f64().unwrap(), want), "point {i}: {r}");
+                }
+            }
+        }
+        let hidden = json!({"cloud": "scan", "body": "Box", "shown_only": true, "per_point": true});
+        s.execute("pointcloud.edit", &json!({"cloud": "scan", "visible": false})).unwrap();
+        let r = s.execute(cmd, &hidden).unwrap();
+        assert_eq!((&r["distances"], &r["closest"], &r["sample_indices"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    }
+
     #[test]
     fn a_cloud_in_a_hidden_folder_has_no_shown_points() {
         let mut s = box_and_cloud("folder", &[[1.0, 5.0, 11.0], [2.0, 5.0, 11.0]]);
@@ -870,5 +931,18 @@ mod tests {
         ] {
             assert!(s.execute("pointcloud.deviation", &p).is_err(), "{p} should be refused");
         }
+    }
+
+    #[test]
+    fn a_cancelled_run_answers_cancelled_and_publishes_no_result() {
+        let mut s = box_and_cloud("cancel", &[[5.0, 5.0, 10.5], [15.0, 15.0, 11.0]]);
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})));
+        assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+        // Without a cancel, the same call measures both points.
+        let r = s.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})).unwrap();
+        assert_eq!(r["measured"].as_u64(), Some(2));
+        assert!(r.get("closest").is_none() && r.get("distances").is_none());
     }
 }
