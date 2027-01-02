@@ -206,6 +206,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "model.mesh",
     "model.edges",
     "model.faces",
+    "model.identities",
     "model.select",
     "plugin.inspect",
     // Reads and parses a DXF or SolidCraft file from disk, which can be large.
@@ -710,6 +711,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "model.body_features",
     "model.edges",
     "model.faces",
+    "model.identities",
     "model.select",
     "model.threads",
     "sketch.inspect",

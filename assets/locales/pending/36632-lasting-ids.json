@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.model_identities": "List Lasting IDs"
+  },
+  "ar": {
+    "cmd.model_identities": "قائمة المعرّفات الدائمة"
+  },
+  "de": {
+    "cmd.model_identities": "Dauerhafte IDs auflisten"
+  },
+  "he": {
+    "cmd.model_identities": "רשימת מזהים קבועים"
+  },
+  "ja": {
+    "cmd.model_identities": "永続IDを一覧表示"
+  },
+  "ko": {
+    "cmd.model_identities": "영구 ID 목록"
+  },
+  "vi": {
+    "cmd.model_identities": "Danh sách ID bền vững"
+  },
+  "zh": {
+    "cmd.model_identities": "列出永久标识"
+  }
+}
