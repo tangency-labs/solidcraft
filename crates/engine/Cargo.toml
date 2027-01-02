@@ -135,6 +135,8 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# Exercise held-body joint origins when solidcore is present; keep stub tests kernel-free.
+solidcraft-kernel = { workspace = true, features = ["test-support-loopback"] }
 solidcraft-weld-curved = { workspace = true }
 # A kernel that is not solidcore, for tests of a design that runs on one of its own.
 solidcraft-kernel-probe = { workspace = true }

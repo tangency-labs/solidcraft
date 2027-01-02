@@ -184,6 +184,16 @@ mod tests {
     /// no inner loops; one hole taken away leaves two (area 800 − 2 · 4π); the face's own loops
     /// are kept by identity. Nothing to take away is refused.
     #[test]
+    fn one_face_point_is_the_point_the_whole_body_gives_for_it() {
+        let b = plate();
+        let all = face_points(&b).unwrap();
+        assert_eq!(all.len(), b.face_count());
+        for (face, p) in all.iter().enumerate() {
+            assert_eq!(face_point(&b, face).unwrap(), *p, "face {face}");
+        }
+    }
+
+    #[test]
     fn plate_with_three_holes_untrimmed_to_its_rectangle() {
         let b = plate();
         let top = face_at(&b, Vec3::new(5.0, 5.0, 2.0));

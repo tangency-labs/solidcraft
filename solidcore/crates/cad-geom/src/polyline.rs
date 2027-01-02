@@ -163,24 +163,30 @@ fn scaled_dist(a: Vec3, b: Vec3) -> f64 {
 /// for a line of no length, infinite length, or non-finite inputs.
 #[must_use]
 pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
+    point_and_tangent_at(line, t).map(|(p, _)| p)
+}
+
+fn point_and_tangent_at(line: &[Vec3], t: f64) -> Option<(Vec3, Vec3)> {
     if !t.is_finite() {
         return None;
     }
     let total = total_length(line)?;
     let goal = total * t.clamp(0.0, 1.0);
     let mut acc = 0.0;
+    let mut along = None;
     for (a, b) in pieces(line) {
-        let Segment::Finite(l, _) = segment_length_and_unit(a, b) else {
+        let Segment::Finite(l, unit) = segment_length_and_unit(a, b) else {
             continue;
         };
         if acc + l >= goal {
             let frac = ((goal - acc) / l).clamp(0.0, 1.0);
             let p = a + (b - a) * frac;
-            return is_finite(p).then_some(p);
+            return is_finite(p).then_some((p, unit));
         }
         acc += l;
+        along = Some(unit);
     }
-    line.last().copied()
+    line.last().copied().zip(along)
 }
 
 /// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
@@ -249,6 +255,23 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         acc += l;
     }
     best.map(|(_, f)| f.clamp(0.0, 1.0))
+}
+
+/// Half-length point and the direction of its segment.
+pub fn polyline_middle_frame(line: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    point_and_tangent_at(line, 0.5)
+}
+
+/// Direction away from the end at `p`, ignoring repeated samples at that end.
+pub fn polyline_leaving(line: &[Vec3], p: Vec3, tolerance: f64) -> Option<Vec3> {
+    let (first, last) = (*line.first()?, *line.last()?);
+    if first.dist(p) <= tolerance {
+        (*line.iter().find(|q| q.dist(first) > tolerance * 0.5)? - first).normalized()
+    } else if last.dist(p) <= tolerance {
+        (*line.iter().rev().find(|q| q.dist(last) > tolerance * 0.5)? - last).normalized()
+    } else {
+        None
+    }
 }
 
 /// Whether a rail that ends at `last` can level off to the end of a path after leaving it at `p`

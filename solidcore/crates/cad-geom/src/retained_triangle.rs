@@ -141,6 +141,7 @@ pub fn triangle_gap_exceeds_clearance(a: [Vec3; 3], b: [Vec3; 3], clearance: f64
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
