@@ -831,6 +831,7 @@ mod tests {
                 mesh: None,
                 unchecked_faces: Vec::new(),
                 own_form: None,
+                split_lines: Vec::new(),
             }],
             vec![kernel::StepNode {
                 name: name.into(),

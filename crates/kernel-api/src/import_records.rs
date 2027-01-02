@@ -242,6 +242,12 @@ pub struct RecordBody {
     /// reads it back; elsewhere the body is left out by name, and stays in the design as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_form: Option<KernelForm>,
+    /// The lines this body's faces were split along on purpose (Split Face), each as points in the
+    /// record's own coordinates (millimetres): the pieces on either side stay apart, as they did
+    /// in the body the record was made of. Empty for a body with none. A copy
+    /// ([`RecordBody::copy_of`]) keeps the original body's. Older records omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_lines: Vec<Vec<[f64; 3]>>,
 }
 
 /// A body as its kernel writes it to be kept in a design ([`crate::HeldBody::write_form`]).

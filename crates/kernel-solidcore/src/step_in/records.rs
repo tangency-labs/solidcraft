@@ -436,7 +436,10 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             Some(paint) => body.with_paint(Some(body_paint(paint, &face_origin))),
             None => body,
         };
-        let body = body.with_unchecked_faces(unchecked.clone());
+        // The lines its faces were split along on purpose keep the pieces apart in the body made
+        // of the record, as they did in this one.
+        let split_lines = record_split_lines(entry.body);
+        let body = body.with_unchecked_faces(unchecked.clone()).with_split_lines(split_lines_of(&split_lines));
         if !sheet {
             solids += 1;
         }
@@ -472,6 +475,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             sheet,
             unchecked_faces: unchecked,
             own_form,
+            split_lines,
         });
         imported_bodies.push(ImportedBody {
             source_item: k as u64,
@@ -752,7 +756,8 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
     let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
     let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
     let sheet = r.sheet || brep.regions.len() <= 1;
-    let body = crate::Body::from_record(brep).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
+    let body =
+        crate::Body::from_record(brep).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked).with_split_lines(split_lines_of(&r.split_lines));
     let body = match note {
         Some(note) => body.with_import_note(note),
         None => body,
@@ -806,7 +811,7 @@ fn own_part_of(r: &RecordBody, form: &KernelForm) -> std::result::Result<Part, S
     let unchecked = r.unchecked_faces.iter().copied().filter(|f| *f < faces).collect();
     let closed = !r.sheet && !body.is_surface();
     Ok(Part {
-        body: body.with_unchecked_faces(unchecked),
+        body: body.with_unchecked_faces(unchecked).with_split_lines(split_lines_of(&r.split_lines)),
         closed,
         file_faces: faces,
         face_origin: r.face_origin.clone(),
@@ -814,6 +819,24 @@ fn own_part_of(r: &RecordBody, form: &KernelForm) -> std::result::Result<Part, S
         refused: None,
         split_edges: 0,
     })
+}
+
+/// The lines `body`'s faces were split along on purpose (Split Face), as a record keeps them
+/// ([`RecordBody::split_lines`]). A line with a point that is not finite is left out, as Split Face
+/// leaves one out: the record's text could not hold it.
+fn record_split_lines(body: &Body) -> Vec<Vec<[f64; 3]>> {
+    let lines = body.split_lines().map_or(&[][..], |lines| lines.as_slice());
+    lines.iter().filter(|line| line.iter().all(|p| p.is_finite())).map(|line| line.iter().map(|p| [p.x, p.y, p.z]).collect()).collect()
+}
+
+/// The split lines `lines` of a record body ([`RecordBody::split_lines`]) as the body made of it keeps
+/// them; `None` for none. A record from a file is hostile: a line with a point that is not finite is
+/// left out.
+fn split_lines_of(lines: &[Vec<[f64; 3]>]) -> Option<Arc<Vec<Vec<solidcore_record::Vec3>>>> {
+    let finite = |line: &&Vec<[f64; 3]>| line.iter().flatten().all(|x| x.is_finite());
+    let kept: Vec<Vec<solidcore_record::Vec3>> =
+        lines.iter().filter(finite).map(|line| line.iter().map(|p| solidcore_record::Vec3::new(p[0], p[1], p[2])).collect()).collect();
+    (!kept.is_empty()).then(|| Arc::new(kept))
 }
 
 /// The body SMLib makes of one record, checked first: a record from a file is hostile input.
@@ -827,6 +850,7 @@ fn part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     let sheet = r.sheet || brep.regions.len() <= 1;
     let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
     let mut part = record_part(&brep, &r.face_origin, sheet).map_err(|f| f.msg)?;
+    part.body = part.body.with_split_lines(split_lines_of(&r.split_lines));
     if let Some(note) = note {
         part.body = part.body.with_import_note(note);
     }

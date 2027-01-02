@@ -10636,6 +10636,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         sheet: false,
         unchecked_faces: Vec::new(),
         own_form: None,
+        split_lines: Vec::new(),
     };
     let raw = solidcraft_kernel::ImportRecords::new(vec![body.clone()], Vec::new(), vec!["note".into()], "FreeCAD".into());
     let shared = SharedRecords::new(raw.clone());

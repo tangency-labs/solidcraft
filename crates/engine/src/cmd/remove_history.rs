@@ -4,8 +4,9 @@
 //!
 //! When the body passes SMLib's checks cleanly, the base feature freezes it into native
 //! `ImportRecords` (`records_from_bodies`, stored as `blobs/*.records`) rather than round-tripping
-//! through STEP, preserving per-edge/per-vertex tolerances (including repairs) and 1-to-1 face
-//! indexing. When the body has a kernel refusal or failing check, it falls back to STEP so the
+//! through STEP, preserving per-edge/per-vertex tolerances (including repairs), 1-to-1 face
+//! indexing and the lines its faces were split along on purpose (Split Face), which keep those
+//! pieces apart. When the body has a kernel refusal or failing check, it falls back to STEP so the
 //! flaw is never hidden behind `native: true`.
 //!
 //! The features that built only this body go; one that also builds or changes another body stays,

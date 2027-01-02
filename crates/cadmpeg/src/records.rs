@@ -150,6 +150,7 @@ pub(crate) fn traced_records_with(
             mesh: None,
             unchecked_faces: Vec::new(),
             own_form: None,
+            split_lines: Vec::new(),
         };
         unplaced.push(assembly::Unplaced { body: r.body, record });
     }
@@ -231,6 +232,7 @@ pub(crate) fn traced_records_with(
             }),
             unchecked_faces: Vec::new(),
             own_form: None,
+            split_lines: Vec::new(),
         };
         unplaced.push(assembly::Unplaced { body: id.to_string(), record });
     }

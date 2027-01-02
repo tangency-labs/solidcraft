@@ -8298,6 +8298,7 @@ mod exact_loop_tests {
                 sheet: false,
                 unchecked_faces: Vec::new(),
                 own_form: None,
+                split_lines: Vec::new(),
             }],
             Vec::new(),
             Vec::new(),

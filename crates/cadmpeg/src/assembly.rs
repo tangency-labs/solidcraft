@@ -319,6 +319,7 @@ impl Walk<'_, '_> {
                                 sheet: u.record.sheet,
                                 unchecked_faces: Vec::new(),
                                 own_form: None,
+                                split_lines: Vec::new(),
                             },
                             None => {
                                 self.first.insert(i, at);
@@ -387,9 +388,15 @@ impl Walk<'_, '_> {
             }
             let placement = solidcraft_doc::mat_mul(world, &b.placement.unwrap_or(IDENTITY));
             let part = match self.grafted.get(source) {
-                Some(&first) => {
-                    RecordBody { brep: None, face_origin: Vec::new(), mesh: None, copy_of: Some(first), unchecked_faces: Vec::new(), ..b.clone() }
-                }
+                Some(&first) => RecordBody {
+                    brep: None,
+                    face_origin: Vec::new(),
+                    mesh: None,
+                    copy_of: Some(first),
+                    unchecked_faces: Vec::new(),
+                    split_lines: Vec::new(),
+                    ..b.clone()
+                },
                 // A copy whose original did not fit is left out with it.
                 None if b.copy_of.is_some() => continue,
                 None => {
