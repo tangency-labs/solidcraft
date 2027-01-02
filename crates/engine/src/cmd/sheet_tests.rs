@@ -22632,3 +22632,34 @@ fn a_mirrored_second_edge_flange_ends_where_the_copied_one_does() {
         assert!((volume(&mut s) - 40_000.0 - 2.0 * one).abs() < 1e-3, "up {up}: {} for {one}", volume(&mut s) - 40_000.0);
     }
 }
+
+/// #46502 parts an edge for edge flanges only: a hem on the rest of the edge beside a flange is as it
+/// was, also where it is refused or runs into the flange, until it says itself which edge it is on.
+/// Volumes and refusals are those of 0.80.0.
+#[test]
+fn a_hem_beside_an_edge_flange_on_part_of_its_edge_is_as_before() {
+    let built = [
+        ("inside", true, Some(47_763.610)),
+        ("inside", false, None),
+        ("outside", true, Some(47_050.619)),
+        ("outside", false, Some(47_050.619)),
+        ("material_outside", true, None),
+        ("material_outside", false, Some(46_794.619)),
+        ("middle", true, Some(46_836.619)),
+        ("middle", false, Some(46_836.619)),
+        ("tangent", true, Some(47_763.610)),
+        ("tangent", false, None),
+    ];
+    for (position, up, want) in built {
+        for z in [2.0, 0.0] {
+            let what = format!("first {position}, up {up}, picked at z {z}");
+            let mut s = plate_with_a_flange_on_part_of_its_edge(position, up, (0.0, 40.0));
+            let hem = s.execute("sheet.hem", &json!({"edges": [[120, 0, z]], "length": 12, "gap": 1}));
+            match (want, hem) {
+                (Some(want), Ok(_)) => assert!((volume(&mut s) - want).abs() < 1e-3, "{what}: {} want {want}", volume(&mut s)),
+                (None, Err(e)) => assert!(e.to_string().contains("no free edge of the sheet lies at"), "{what}: {e}"),
+                (_, got) => panic!("{what}: {got:?}"),
+            }
+        }
+    }
+}
