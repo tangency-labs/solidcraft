@@ -1503,7 +1503,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         // given ([`loft_reversed`]): its ends turn round with it.
         return if joins.is_some() {
             let (leaves, ends) = loft_shape::solid_ends(shape, first != 0)?;
-            crate::smlib_sweeps::loft_joined(&pieces, first, leaves, ends, !shape.connectors.is_empty(), skin_options(shape))
+            crate::smlib_sweeps::loft_joined_with(&pieces, first, leaves, ends, !shape.connectors.is_empty(), skin_options(shape), shape.ruled)
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
         };
@@ -1669,7 +1669,7 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
     let ends = loft_shape::solid_ends(shape, reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, ends, skin_options(shape))
+    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, ends, skin_options(shape), shape.ruled)
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1691,6 +1691,7 @@ fn smlib_loft_regions_by(
     joins: LoftJoins,
     (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
     options: solidcore_ops::sweep::LoftOptions,
+    ruled: bool,
 ) -> Result<Body> {
     let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
         loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
@@ -1720,11 +1721,11 @@ fn smlib_loft_regions_by(
         && (sections.iter().any(|(_, pieces)| pieces.len() > MAX_SEGS)
             || sections.iter().map(|(_, pieces)| pieces.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES)
     {
-        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), options);
+        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), options, ruled);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
     if joins.is_some() {
-        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, options)
+        crate::smlib_sweeps::loft_joined_with(&sections, first, leaves, ends, false, options, ruled)
     } else {
         crate::smlib_sweeps::loft(&sections, first)
     }

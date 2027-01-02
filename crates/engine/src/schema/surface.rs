@@ -1571,6 +1571,11 @@ pub struct SolidLoftParams {
     /// twist the walls. By default a circle on a parallel plane starts in line with the one before.
     #[serde(default)]
     pub keep_circle_starts: Option<bool>,
+    /// Connect consecutive sections with straight (degree-1, piecewise-linear) walls instead of a
+    /// smooth spline across 3 or more sections, avoiding spline overshoot between uneven stations.
+    /// Requires g0 continuity and default end angles/strengths, with no rails or centerline. Default: false.
+    #[serde(default)]
+    pub ruled: Option<bool>,
     /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
     /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
     /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.

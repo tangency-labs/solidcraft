@@ -15420,6 +15420,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
+                ruled: false,
             },
             None,
         )
@@ -17286,6 +17287,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
+                ruled: false,
             },
             None,
         )

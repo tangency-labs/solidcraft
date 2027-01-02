@@ -31504,6 +31504,7 @@ fn feature_tools_with_constructor(
             rails_leaning,
             measured_spacing,
             measured_ends,
+            ruled,
             ..
         } => {
             let mut secs = Vec::new();
@@ -31673,6 +31674,7 @@ fn feature_tools_with_constructor(
                     align_circle_seams: !keep_starts,
                     homogeneous_spacing: !*measured_spacing,
                     control_point_ends: !*measured_ends,
+                    ruled: *ruled,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
@@ -56113,6 +56115,7 @@ mod blend_failing_edge_diagnostic_tests {
                     rails_leaning: false,
                     measured_spacing: true,
                     measured_ends: true,
+                    ruled: false,
                 },
                 Some("LoftTest"),
             )

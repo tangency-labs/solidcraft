@@ -492,6 +492,9 @@ pub struct LoftShape {
     /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
     /// Closed sections are matched the old way whatever it says.
     pub steady_halves: bool,
+    /// Connect consecutive sections with straight (degree-1, piecewise-linear) walls instead of a
+    /// smooth spline across 3 or more sections, preventing spline overshoot between uneven stations.
+    pub ruled: bool,
 }
 
 impl Default for LoftShape {
@@ -505,6 +508,7 @@ impl Default for LoftShape {
             homogeneous_spacing: false,
             control_point_ends: false,
             steady_halves: false,
+            ruled: false,
         }
     }
 }
@@ -513,7 +517,7 @@ impl LoftShape {
     /// Whether it changes nothing: no connector, both ends at their default and at `g0`, the
     /// sections spaced as a new loft's.
     pub fn is_plain(&self) -> bool {
-        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends() && !self.homogeneous_spacing && !self.ruled
     }
 
     /// Whether both ends only pass through their sections (`g0`).
