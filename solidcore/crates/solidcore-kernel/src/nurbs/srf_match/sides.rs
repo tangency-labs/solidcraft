@@ -50,8 +50,16 @@
 //! size of the difference ([`SidesRefused`]). Targets that only curve differently there (in the
 //! twist `II(a, b)` or in the curvature along one of the two edges) leave a miss that halving the
 //! spans only squeezes against the corner, bending the surface hard; so such a corner is named
-//! ([`SidesMatched::conflicts`]) and halving stops once a step lowers the worst miss less than
-//! [`GAIN`] times.
+//! ([`SidesMatched::conflicts`]), and for the tangent planes and curvatures of its two sides alone
+//! the spans are halved only while a step lowers the worst miss [`GAIN`] times. The positions of
+//! those sides, and everything about the others, agree with what is asked at that corner and are
+//! brought within the limits as without it. Only these second derivatives are compared: targets that
+//! first differ in a higher one are not named, and the seams say what is left.
+//!
+//! **The way a side leaves.** A stage takes from a section only what stands off the target's tangent
+//! plane, so a surface that starts back over its target would be laid flat on it, a cusp at the
+//! seam. A side of order 1 or more whose surface, put in position, leaves towards the target's own
+//! face, or square to its tangent plane, is refused ([`SidesRefused::Back`]).
 //!
 //! Bounded: [`HALVINGS`] halvings, [`MAX_COUNT`] control points each way; no recursion.
 
@@ -85,14 +93,23 @@ const HALVINGS: usize = 5;
 /// The most control points each way.
 const MAX_COUNT: usize = 260;
 
+/// The most control points each way of a surface that is matched: a row's equations grow with the
+/// third power of their number.
+const MAX_GIVEN: usize = 1000;
+
 /// The most knots carried over from a target's edge, and the most at which each keeps the
 /// multiplicity that holds the edge exactly.
 const MAX_CARRIED: usize = 32;
 const MAX_EXACT: usize = 24;
 
-/// How many times a halving has to lower the worst miss to go on, where targets disagree at a
-/// corner: such a miss halves with the spans, that of a smooth target falls at least 4 times.
+/// How many times a halving has to lower the worst miss of the sides whose targets disagree at a
+/// corner to go on for their sake: such a miss halves with the spans, that of a smooth target falls
+/// at least 4 times once the spans are short against its features.
 const GAIN: f64 = 3.0;
+
+/// The least part of the way a side leaves that must lie in the target's tangent plane, square to the
+/// edge and away from the target's face: a little over 1 degree from square.
+const ONWARD: f64 = 0.02;
 
 /// The share of the caller's limits aimed at, so that what is reported as held is held well.
 const AIM: f64 = 0.2;
@@ -162,6 +179,10 @@ pub struct SideAsk<'a> {
     pub partials: TargetPartials<'a>,
     /// The chain's knots, where it is one polynomial spline.
     pub carried: Option<Carried>,
+    /// Whether the boundary of the target's face, which runs counter-clockwise about the normal
+    /// `S_u x S_v`, runs the chain's way: it tells the side of the chain the face lies on. `None`
+    /// where that does not matter (another face goes on smoothly there) or is not known.
+    pub runs_along: Option<bool>,
 }
 
 /// What counts as holding an order, and as one point.
@@ -277,6 +298,14 @@ pub enum SidesRefused {
         at: Vec3,
         /// The angle between them, radians.
         angle: f64,
+    },
+    /// A side to be smooth with its target leaves it back over the target's own face, or square to
+    /// it.
+    Back {
+        /// The entry.
+        side: usize,
+        /// Where on the side.
+        at: Vec3,
     },
 }
 
@@ -673,12 +702,14 @@ fn section(s: &Surface, side: Boundary, f: f64) -> Result<([Vec3; 4], Vec3)> {
 /// # Errors
 /// `InvalidInput` for no side or more than four, an order past [`MAX_ORDER`], limits not positive,
 /// a rational or unclamped surface, a target with no tangent plane at its edge or whose edge is off
-/// it; those of the refinement and the evaluations. What keeps the sides from meeting is not an
-/// error but the inner [`SidesRefused`].
+/// it; those of `poll`, which is asked before every stage whether to go on, of the refinement and of
+/// the evaluations. What keeps the sides from meeting is not an error but the inner
+/// [`SidesRefused`].
 pub fn match_sides(
     srf: &Surface,
     asks: &[SideAsk<'_>],
     limits: &SidesLimits,
+    poll: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<SidesMatched, SidesRefused>> {
     if asks.is_empty() || asks.len() > 4 || asks.iter().any(|a| a.order > MAX_ORDER) {
         return Err(invalid("one to four sides, each of order 0 to 3"));
@@ -695,6 +726,11 @@ pub fn match_sides(
     }
     if srf.is_rational() || !clamped(srf) {
         return Err(invalid("a rational or unclamped surface"));
+    }
+    if srf.n().max(srf.m()) >= MAX_GIVEN {
+        return Err(invalid(
+            "a surface of more than 1000 control points along a side",
+        ));
     }
     for (i, a) in asks.iter().enumerate() {
         if let Some(j) = asks.iter().take(i).position(|b| b.side == a.side) {
@@ -721,39 +757,62 @@ pub fn match_sides(
     };
     let size = size(srf)?;
     let mut base = prepared(srf, &targets)?;
-    let mut best: Option<(f64, Surface, Vec<SideSeam>)> = None;
+    let at_conflict = |i: usize| conflicts.iter().any(|c| c.sides.contains(&i));
+    let mut best: Option<(Misses, Surface, Vec<SideSeam>)> = None;
     for halving in 0..=HALVINGS {
-        let made = built(&base, &targets)?;
+        let made = match built(&base, &targets, poll)? {
+            Ok(made) => made,
+            Err(refused) => return Ok(Err(refused)),
+        };
         let seams = targets
             .iter()
             .map(|t| measured(&made, t, size))
             .collect::<Result<Vec<_>>>()?;
-        let share = |t: &Target<'_>, s: &SideSeam| s.worst_share(t.ask.order, limits) / AIM;
-        let each: Vec<f64> = targets
+        // What each side misses, and how much of that no corner stands in the way of.
+        let each: Vec<Misses> = targets
             .iter()
             .zip(&seams)
-            .map(|(t, s)| share(t, s))
+            .enumerate()
+            .map(|(i, (t, s))| {
+                let all = s.worst_share(t.ask.order, limits) / AIM;
+                let clear = if at_conflict(i) {
+                    s.worst_share(0, limits) / AIM
+                } else {
+                    all
+                };
+                Misses { all, clear }
+            })
             .collect();
-        let worst = each.iter().copied().fold(0.0, f64::max);
+        let worst = each.iter().fold(Misses::default(), |a, m| Misses {
+            all: a.all.max(m.all),
+            clear: a.clear.max(m.clear),
+        });
+        // Whether this step helps the sides at such a corner enough to go on for them.
         let before = best.as_ref().map(|(w, ..)| *w);
-        if before.is_none_or(|b| worst < if conflicts.is_empty() { b } else { b / GAIN }) {
+        let gained = before.is_none_or(|b| worst.all < b.all / GAIN);
+        let better = before.is_none_or(|b| {
+            let cleared = b.clear > 1.0 && worst.clear < b.clear;
+            cleared || (gained && worst.clear <= b.clear.max(1.0))
+        });
+        if better {
             best = Some((worst, made, seams));
-        } else if !conflicts.is_empty() {
+        }
+        if !(worst.all > 1.0) || halving == HALVINGS {
             break;
         }
-        if !(worst > 1.0) || halving == HALVINGS {
-            break;
-        }
-        // The spans along each side that misses; where only the corners' disagreement is left,
-        // they are still halved once, to see whether that helps.
+        // The spans along each side that misses.
         let missing = |u: bool| {
-            let along = targets
+            let mut along = targets
                 .iter()
                 .zip(&each)
                 .filter(|(t, _)| pins_u(t.ask.side) != u);
-            along.into_iter().any(|(_, e)| *e > 1.0)
+            along.any(|(_, m)| if gained { m.all > 1.0 } else { m.clear > 1.0 })
         };
-        let Some(finer) = halved(&base, [missing(true), missing(false)])? else {
+        let (along_u, along_v) = (missing(true), missing(false));
+        if !(along_u || along_v) {
+            break;
+        }
+        let Some(finer) = halved(&base, [along_u, along_v])? else {
             break;
         };
         base = finer;
@@ -766,6 +825,14 @@ pub fn match_sides(
         conflicts,
         folds,
     }))
+}
+
+/// How far sides are from holding, as multiples of the limits aimed at: in all, and in what no
+/// disagreement at a corner keeps them from reaching.
+#[derive(Clone, Copy, Debug, Default)]
+struct Misses {
+    all: f64,
+    clear: f64,
 }
 
 /// The diagonal of the surface's four corners' box.
@@ -816,12 +883,16 @@ fn corners(
                     distance,
                 }));
             }
-            let (leave_a, leave_b) = (
-                section(srf, a.ask.side, fa)?.0,
-                section(srf, b.ask.side, fb)?.0,
-            );
-            let ([_, leave_a, ..], [_, leave_b, ..]) = (leave_a, leave_b);
-            let (ja, jb) = (a.jet(pa, leave_a)?, b.jet(pb, leave_b)?);
+            // A side held in position only is not asked for a tangent plane, which its target may
+            // not have there (the apex of a cone).
+            let jet = |t: &Target<'_>, place, f| -> Result<Option<Jet>> {
+                if t.ask.order == 0 {
+                    return Ok(None);
+                }
+                let ([_, leave, ..], _) = section(srf, t.ask.side, f)?;
+                t.jet(place, leave).map(Some)
+            };
+            let (ja, jb) = (jet(a, pa, fa)?, jet(b, pb, fb)?);
             let way = |w: Vec3| {
                 w.unitize()
                     .map_err(|_| invalid("a picked edge that stands still at its end"))
@@ -831,11 +902,11 @@ fn corners(
             // The angle between two planes of normals n and m, and of a direction out of a plane.
             let planes = |n: Vec3, m: Vec3| det::atan2(n.cross(m).length(), n.dot(m).abs());
             let out = |n: Vec3, w: Vec3| det::atan2(n.dot(w).abs(), n.cross(w).length());
-            let angle = match (a.ask.order, b.ask.order) {
-                (0, 0) => 0.0,
-                (_, 0) => out(ja.n, eu),
-                (0, _) => out(jb.n, ev),
-                _ => planes(ja.n, jb.n),
+            let angle = match (&ja, &jb) {
+                (None, None) => 0.0,
+                (Some(ja), None) => out(ja.n, eu),
+                (None, Some(jb)) => out(jb.n, ev),
+                (Some(ja), Some(jb)) => planes(ja.n, jb.n),
             };
             if !(angle <= PLANES) {
                 return Ok(Err(SidesRefused::Planes { sides, at, angle }));
@@ -844,15 +915,15 @@ fn corners(
             // curvature times a length.
             let (la, lb) = (a.chain.length(), b.chain.length());
             let mut differ = 0.0f64;
-            if a.ask.order >= 1 && b.ask.order >= 1 {
+            if let (Some(ja), Some(jb)) = (&ja, &jb) {
                 let twist = ja.form(eu, ev, ja.n)? - jb.form(eu, ev, ja.n)?;
                 differ = differ.max(twist.abs() * la.max(lb));
             }
-            if a.ask.order >= 2 {
+            if let Some(ja) = ja.as_ref().filter(|_| a.ask.order >= 2) {
                 let edge = b.chain.curvature(fb, ja.n)?;
                 differ = differ.max((ja.form(eu, eu, ja.n)? - edge).abs() * lb);
             }
-            if b.ask.order >= 2 {
+            if let Some(jb) = jb.as_ref().filter(|_| b.ask.order >= 2) {
                 let edge = a.chain.curvature(fa, jb.n)?;
                 differ = differ.max((jb.form(ev, ev, jb.n)? - edge).abs() * la);
             }
@@ -1016,8 +1087,44 @@ struct Places {
     basis: Vec<Vec<f64>>,
 }
 
+/// The first side of order 1 or more that `s`, in position, leaves back over its target's face or
+/// square to it, and where ([`ONWARD`]).
+fn back(s: &Surface, targets: &[Target<'_>], places: &[Places]) -> Result<Option<SidesRefused>> {
+    for (side, (t, at)) in targets.iter().zip(places).enumerate() {
+        if t.ask.order == 0 {
+            continue;
+        }
+        for (place, f) in at.points.iter().zip(&at.shares) {
+            let ([p, leave, ..], _) = section(s, t.ask.side, *f)?;
+            let n = t.jet(*place, leave)?.n;
+            let edge = if t.chain.reversed {
+                place.1 * -1.0
+            } else {
+                place.1
+            };
+            // Where the edge stands still, the places beside it tell.
+            let Ok(past) = edge.cross(n).unitize() else {
+                continue;
+            };
+            let onward = match t.ask.runs_along {
+                Some(true) => leave.dot(past),
+                Some(false) => -leave.dot(past),
+                None => leave.dot(past).abs(),
+            };
+            if !(onward > ONWARD * leave.length()) {
+                return Ok(Some(SidesRefused::Back { side, at: p }));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// `base` with every stage built (the module notes' 1 to 3).
-fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
+fn built(
+    base: &Surface,
+    targets: &[Target<'_>],
+    poll: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<Surface, SidesRefused>> {
     let axes = [Axis::of(base, true), Axis::of(base, false)];
     let [au, av] = &axes;
     let places = targets
@@ -1060,7 +1167,11 @@ fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
     let stages = targets.iter().map(|t| t.ask.order).max().unwrap_or(0);
     let mut ways = Ways::Own;
     for k in 0..=stages {
+        poll()?;
         if k == 1 {
+            if let Some(refused) = back(&s, targets, &places)? {
+                return Ok(Err(refused));
+            }
             ways = one_way(base, &s, targets, &places)?;
         }
         let mut moves = Grid::zero(au.count, av.count);
@@ -1083,7 +1194,7 @@ fn built(base: &Surface, targets: &[Target<'_>]) -> Result<Surface> {
             }
         }
     }
-    Ok(s)
+    Ok(Ok(s))
 }
 
 /// The control point `j` of row `k` of `side`.

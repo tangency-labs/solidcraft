@@ -51,6 +51,8 @@ struct Seam<'a> {
     one_face: bool,
     surface: ExactSurface,
     runs_along: Option<bool>,
+    /// The same where no other face goes on smoothly past the edges ([`TargetSide::ends_along`]).
+    ends_along: Option<bool>,
     /// The widest tolerance of the picked edges.
     tolerance: f64,
 }
@@ -67,8 +69,8 @@ struct Seam<'a> {
 /// # Errors
 /// [`KernelError::Invalid`] for one entry or more than [`MAX_SIDES`], two entries for one side, two
 /// targets whose edges end apart or whose tangent planes differ at the corner their sides share, a
-/// closed face or chain, a face whose boundary leaves the sides of its surface, and everything one
-/// side is refused for.
+/// side to be smooth that starts back over its target, a closed face or chain, a face whose
+/// boundary leaves the sides of its surface, and everything one side is refused for.
 pub fn match_sides_with_warning(body: &Body, faces: &[Vec3], sides: &[SideTarget<'_>]) -> Result<(Body, Option<String>)> {
     if !(1..=MAX_SIDES).contains(&sides.len()) {
         return Err(KernelError::Invalid(format!("a match takes 1 to {MAX_SIDES} sides of a face")));
@@ -244,14 +246,20 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
     };
     let face = face.ok_or_else(|| KernelError::Invalid("no face of the target holds the picked edges".into()))?;
     let edges: Vec<(&b::Edge, bool)> = chain.iter().filter_map(|(e, forward)| target.edges.get(*e).map(|x| (x, *forward))).collect();
-    // The way the face's boundary runs is one thing for the whole chain, and matters only where no
-    // other face shares it ([`bridge::frames`]).
-    let ways: Option<Vec<bool>> = chain
-        .iter()
-        .zip(&edges)
-        .map(|(&(e, forward), (edge, _))| bridge::boundary_runs_along(target, face, e).filter(|_| edge.uses.len() == 1).map(|runs| runs == forward))
-        .collect();
-    let runs_along = ways.and_then(|w| w.first().copied().filter(|first| w.iter().all(|x| x == first)));
+    // The way the face's boundary runs is one thing for the whole chain. For reading a knot it matters
+    // only where no other face shares the edge ([`bridge::frames`]); for which side of the edge the
+    // face is on, where none goes on smoothly from it there.
+    let runs = |counts: &dyn Fn(&b::Edge) -> bool| -> Option<bool> {
+        let way = |&(e, forward): &(usize, bool)| {
+            target.edges.get(e).filter(|x| counts(x))?;
+            Some(bridge::boundary_runs_along(target, face, e)? == forward)
+        };
+        let ways = chain.iter().map(way).collect::<Option<Vec<bool>>>()?;
+        ways.first().copied().filter(|first| ways.iter().all(|x| x == first))
+    };
+    let free = |e: &b::Edge| e.uses.len() == 1;
+    let runs_along = runs(&free);
+    let ends_along = runs(&|e| free(e) || parts_from(target, face, e));
     Ok(Seam {
         target,
         side,
@@ -261,6 +269,7 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
         one_face,
         surface: Patch::of(target, face)?.surface,
         runs_along,
+        ends_along,
         tolerance: edges.iter().fold(0.0, |t, (e, _)| t.max(e.tolerance)),
         chain,
     })
@@ -270,6 +279,16 @@ fn seam<'a>(original: &Patch, s: &SideTarget<'a>) -> Result<Seam<'a>> {
 fn bounding(r: &b::Brep, chain: &Chain) -> Option<usize> {
     let bounds = |f: usize, e: usize| r.edges.get(e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == f));
     (0..r.faces.len()).find(|f| chain.iter().all(|(e, _)| bounds(*f, *e)))
+}
+
+/// Whether the other faces of `r` at its edge `e` all turn away from `face` there, by more than a
+/// degree at the edge's middle.
+fn parts_from(r: &b::Brep, face: usize, e: &b::Edge) -> bool {
+    let mid = ExactCurve::read(e.parameters()).ok().and_then(|c| c.at(e.interval, 0.5)).map(|(p, _)| p);
+    let normal = |f: usize| Patch::of(r, f).ok()?.normal_near(mid?).map(|(n, _)| n);
+    let Some(own) = normal(face) else { return false };
+    let others = e.uses.iter().map(|u| u.face as usize).filter(|f| *f != face);
+    others.into_iter().all(|f| normal(f).is_some_and(|n| angle_deg(own, n) > 1.0))
 }
 
 /// What counts as held by a match of `body` to `seams`: the gap the modelling tolerance or the
@@ -301,6 +320,7 @@ fn built(body: &Body, sheet: &b::Brep, seams: &[Seam<'_>]) -> Result<ops::SidesM
                 chain: chain.collect(),
                 surface: &s.surface,
                 runs_along: s.runs_along,
+                ends_along: s.ends_along,
                 // An edge may lie a fit tolerance off its own face, as the bridge allows.
                 reach: (body.size() * 1e-4).max(2.0 * s.tolerance),
             }
@@ -325,6 +345,11 @@ fn built(body: &Body, sheet: &b::Brep, seams: &[Seam<'_>]) -> Result<ops::SidesM
                 z + 1,
                 place([at.x, at.y, at.z]),
                 angle.to_degrees()
+            ),
+            SidesRefused::Back { side, at } => format!(
+                "side {} cannot be smooth with its target: near {} the face starts back over the target's own face, or square to it. Match that side alone, which turns it, or use g0 for it",
+                side + 1,
+                place([at.x, at.y, at.z])
             ),
         })
     })

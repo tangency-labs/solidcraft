@@ -2213,6 +2213,7 @@ surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
 surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
 surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
 surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
+surface.match .sides[]<MatchSideParams>.edges[] Point3
 surface.midsurface .exclude[] Point3
 surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr

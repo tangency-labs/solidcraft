@@ -41,6 +41,9 @@ pub struct TargetSide<'a> {
     /// Whether that face's boundary runs the chain's way, where the face is the only one there: a
     /// surface with a knot along the chain is then read on the face's side of it.
     pub runs_along: Option<bool>,
+    /// Which way that face's boundary runs, as [`Self::runs_along`], where past the chain nothing
+    /// goes on smoothly from the face: a side that leaves over the face is then refused.
+    pub ends_along: Option<bool>,
     /// How far the chain may lie off the surface.
     pub reach: f64,
 }
@@ -141,10 +144,12 @@ pub fn match_sides(
             chain: curves.iter().map(|c| c as _).collect(),
             partials,
             carried: read.carried.clone(),
+            runs_along: side.ends_along,
         })
         .collect();
-    let matched = run("surface_cvs::match_sides", |_| {
-        Ok(match kernel_match_sides(&surface, &asks, limits) {
+    let matched = run("surface_cvs::match_sides", |k| {
+        let poll = || k.check_cancelled("surface_cvs::match_sides");
+        Ok(match kernel_match_sides(&surface, &asks, limits, &poll) {
             Ok(made) => Ok(made),
             Err(SolidError::InvalidInput { reason, .. }) => Err(Error::Unsupported(reason)),
             Err(e) => return Err(e),

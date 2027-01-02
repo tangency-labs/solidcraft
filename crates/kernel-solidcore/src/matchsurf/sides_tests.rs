@@ -238,11 +238,37 @@ fn another_face_of_the_sheet_stays_joined() {
     let joined = |b: &Body| b.record().edges.iter().filter(|e| e.uses.len() == 2).count();
     assert_eq!((bent.face_count(), joined(&bent)), (2, 1));
     let front = (FLAT.over([0.0, 25.0], [-20.0, 0.0]), [at(12.5, 0.0, 0.0)]);
-    let (made, _) = matched(&bent, at(15.0, 15.0, 0.0), &[beside(FLAT, 0), front], Continuity::G1).unwrap();
+    let (made, warning) = matched(&bent, at(15.0, 15.0, 0.0), &[beside(FLAT, 0), front], Continuity::G1).unwrap();
     assert_eq!((made.face_count(), joined(&made)), (2, 1));
+    assert_eq!(warning, None);
     assert_eq!(made.history().unwrap().operands, 3, "over the body and both targets");
     let area = crate::measure(&made).unwrap().area;
     assert!((area - 1050.0).abs() < 1e-6, "{area}");
+}
+
+/// A block 20 deep under z = 0 over x in [-20, 0], its top's edge x = 0 the target. A flat face beside it
+/// goes on from the top: with the front held on z = 0 too, all of it is that plane, 900 mm². One that
+/// starts from that edge towards the block and comes back over itself would be laid on the block's top,
+/// and is refused by its number.
+#[test]
+fn a_side_goes_on_from_a_solids_face_and_not_back_over_it() {
+    let at = Vec3::new;
+    let outer = Loop2::polygon(&[Vec2::new(-20.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(0.0, 30.0), Vec2::new(-20.0, 30.0)]);
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], -20.0, 0.0).unwrap().pop().unwrap();
+    let edge = (block, [at(0.0, 15.0, 0.0)]);
+    let (made, warning) = matched(&face(), MIDDLE, &[edge.clone(), beside(FLAT, 2), beside(FLAT, 1)], Continuity::G1).unwrap();
+    assert_eq!(warning, None);
+    assert!((crate::measure(&made).unwrap().area - 900.0).abs() < 1e-6);
+    let bulged = sheet(
+        [2, 1],
+        &[at(0.0, 0.0, 0.0), at(-10.0, 0.0, 15.0), at(30.0, 0.0, 10.0), at(0.0, 30.0, 0.0), at(-10.0, 30.0, 15.0), at(30.0, 30.0, 10.0)],
+    );
+    let (high, pick) = beside(Graph { up: 10.0, ..FLAT }, 1);
+    let sides =
+        [SideTarget { target: &edge.0, pick: &edge.1, order: Continuity::G1 }, SideTarget { target: &high, pick: &pick, order: Continuity::G0 }];
+    // Half way across (0, -10, 30) and (0, 15, 10): 2.5 and 10.
+    let why = match_sides_with_warning(&bulged, &[at(2.5, 15.0, 10.0)], &sides).unwrap_err().to_string();
+    assert!(why.contains("side 1 cannot be smooth with its target"), "{why}");
 }
 
 /// A spline face cut smaller than its surface is refused by the cut, for now: here a 60 x 60 one cut

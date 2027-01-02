@@ -145,6 +145,7 @@ struct Neighbour {
     shape: Shape,
     chain: Vec<CurveAt>,
     carried: Option<Carried>,
+    runs_along: Option<bool>,
 }
 
 /// The neighbour of a 30 x 30 square on `side`, its edge the graph's over that side, run evenly.
@@ -180,6 +181,7 @@ fn beside_at_pace(
             degree,
             knots: Vec::new(),
         }),
+        runs_along: None,
     }
 }
 
@@ -213,9 +215,10 @@ fn run_to(
             chain: n.chain.iter().map(|c| &**c as ChainCurve<'_>).collect(),
             partials,
             carried: n.carried.clone(),
+            runs_along: n.runs_along,
         })
         .collect();
-    match_sides(s, &asks, limits).unwrap()
+    match_sides(s, &asks, limits, &|| Ok(())).unwrap()
 }
 
 /// The clamped surface of degree `p` both ways on `spans` even spans, its control point (i, j) at
@@ -429,6 +432,78 @@ fn a_twist_that_disagrees_at_the_corner_is_named_and_measured() {
     assert!(count < 8, "the spans are not squeezed: {count}");
 }
 
+/// The same disagreement at the corner (0, 0), and a third side that has none: its edge,
+/// z = 2 (1 - cos(y / 4)), waves over 30, so that the first halvings do not yet bring it nearer by the
+/// factor a settled one does. It is held all the same, and the corner named.
+#[test]
+fn a_side_beside_a_disagreement_is_still_held() {
+    let wave = graph(|i, j, _, y| match (i, j) {
+        (0, 0) => 2.0 - 2.0 * det::cos(y / 4.0),
+        // The j-th derivative of -2 cos(y / 4).
+        (0, j) => -2.0 * 0.25f64.powi(j as i32) * turn(y / 4.0, j).1,
+        _ => 0.0,
+    });
+    let mut right = beside_square(Boundary::Right, 1, wave);
+    right.carried = None;
+    let n = [
+        beside_square(Boundary::Left, 1, bilinear(0.0, 0.0, 0.0, 1.0 / 300.0)),
+        beside_square(Boundary::Bottom, 1, bilinear(0.0, 0.0, 0.0, 0.0)),
+        right,
+    ];
+    let made = run(&square(), &n).unwrap();
+    println!("beside: {:?} {:?}", size_of(&made.surface), made.seams);
+    assert!(matches!(made.conflicts.as_slice(), [c] if c.sides == [0, 1]));
+    assert_eq!(made.seams[2].held(1, &LIMITS), Some(1));
+    for s in &made.seams {
+        assert!(s.gap < LIMITS.gap, "{s:?}");
+    }
+}
+
+/// A patch that starts from x = 0 towards -x and comes back over to x = 30: laid into the plane z = 0
+/// at its start it would run back over a neighbour at x < 0, a cusp, so it is refused; a neighbour at
+/// x > 0 it leaves the right way. The boundary of the first runs towards +y beside the patch,
+/// counter-clockwise about +z. A patch that starts straight up has no way on in that plane at all.
+#[test]
+fn a_side_that_starts_back_over_its_target_is_refused() {
+    let patch = |second: f64| {
+        let row = |x: f64, z: f64| [0.0, 30.0].map(|y| CPoint::from_point(Vec3::new(x, y, z)));
+        let rows = [row(0.0, 0.0), row(second, 15.0), row(30.0, 10.0)].map(Vec::from);
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        Surface::new(rows.into(), 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap()
+    };
+    let n = |runs_along| {
+        let mut left = beside_square(Boundary::Left, 1, bilinear(0.0, 0.0, 0.0, 0.0));
+        left.runs_along = runs_along;
+        let right = beside_square(Boundary::Right, 0, bilinear(10.0, 0.0, 0.0, 0.0));
+        [left, right]
+    };
+    for (second, runs_along, refused) in [
+        (-10.0, Some(true), true),
+        (-10.0, Some(false), false),
+        (10.0, Some(true), false),
+        (10.0, Some(false), true),
+        (0.0, None, true),
+        (10.0, None, false),
+    ] {
+        let made = run(&patch(second), &n(runs_along));
+        let back = matches!(made, Err(SidesRefused::Back { side: 0, .. }));
+        assert_eq!(back, refused, "{second}, {runs_along:?}: {made:?}");
+        assert_eq!(made.is_ok(), !refused, "{second}, {runs_along:?}");
+    }
+}
+
+/// A side held in position only may end where its target has no tangent plane, here nowhere: the
+/// other side, level, is held beside it.
+#[test]
+fn a_side_in_position_only_needs_no_tangent_plane() {
+    let mut front = beside_square(Boundary::Bottom, 0, bilinear(0.0, 0.0, 0.0, 0.0));
+    front.shape.partials = Rc::new(|_| table(|_, _| Vec3::ZERO));
+    let left = beside_square(Boundary::Left, 1, bilinear(0.0, 0.0, 0.0, 0.0));
+    let made = run(&square(), &[left, front]).unwrap();
+    assert_eq!(made.seams[0].held(1, &LIMITS), Some(1));
+    assert!(made.seams[1].gap < 1e-9);
+}
+
 /// What no surface can meet: chains that end 1 apart, planes leaning 30 degrees about their own
 /// edges, whose normals (-sin 30, 0, cos 30) and (0, -sin 30, cos 30) have the product cos² 30 =
 /// 3/4, 41.41 degrees apart, and one side named twice. With the front side held in position only,
@@ -513,6 +588,7 @@ fn round(
                 shape: shape.clone(),
                 chain: vec![curve(f)],
                 carried: None,
+                runs_along: None,
             }
         })
         .collect()
