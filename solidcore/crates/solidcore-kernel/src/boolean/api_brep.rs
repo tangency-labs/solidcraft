@@ -2166,6 +2166,46 @@ pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Re
     .map(|(o, _, _)| o.result)
 }
 
+/// The widths over their body's own tolerance that the edges of `breps` have, for
+/// [`boolean_union_in_list`]: taken before the first union of a list.
+#[must_use]
+pub fn wide_edge_widths(breps: &[Brep]) -> Vec<f64> {
+    breps
+        .iter()
+        .flat_map(crate::heal::bad_gaps::wide_edge_tolerances)
+        .collect()
+}
+
+/// [`boolean_union_constrained`] as one union of a list of bodies, `widths_before` being the
+/// list's [`wide_edge_widths`] before its first union. A union proves an edge of its first
+/// body narrower where the edge came with a wide width. In a list the first body can be the
+/// result of an earlier union, and a wide width that union gave says that it left a gap out:
+/// it is in none of `widths_before`, and stays for the check of the list's result.
+///
+/// # Errors
+///
+/// The merge's error.
+pub fn boolean_union_in_list(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    widths_before: &[f64],
+) -> Result<Brep> {
+    validate_boolean_operands(BooleanOperation::Union)?;
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        BooleanOperation::Union,
+        None,
+        MergeMethod::ByOperands,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
+            .with_constrain_mated_regions(true)
+            .with_widths_before(widths_before.to_vec()),
+    )
+    .map(|(o, _, _)| o.result)
+}
+
 /// Combines non-empty mutually disjoint closed manifold solids sharing the same B-rep tolerance
 /// into one B-rep in linear time via `SmBrep::MergeBrep`, preserving every operand's attributes
 /// and running [`crate::boolean::apart`]'s merge tail and post-boolean tolerance update once on

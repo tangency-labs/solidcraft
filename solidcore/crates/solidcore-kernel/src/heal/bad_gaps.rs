@@ -963,11 +963,19 @@ pub(crate) fn wide_edge_tolerances(b: &Brep) -> Vec<f64> {
         .collect()
 }
 
+/// Whether `width` is one of `widths`. The merge can take a body into its own scale and back.
+pub(crate) fn is_width_among(width: f64, widths: &[f64]) -> bool {
+    widths
+        .iter()
+        .any(|&parent| (width - parent).abs() <= 1e-9 * parent)
+}
+
 /// Re-enclose result boundaries whose old width exceeds the result's limit.
 /// A split can discard the stretch that needed the parent's width on either operand.
 /// Those are the `copied` edges of the other operand, and the primary's own, which the
 /// merge does not list: a piece of one still has its parent's width, one of `brought`
-/// ([`wide_edge_tolerances`] of the primary before the operation).
+/// ([`wide_edge_tolerances`] of the primary before the operation; in a union of a list of
+/// bodies, those of them that the list's bodies had before its first union).
 ///
 /// Every other wide edge got its width from the operation itself, for instance where a
 /// side runs in a thin gap along a face. That width says that the gap was left out, and the
@@ -980,8 +988,6 @@ pub(crate) fn tighten_boolean_edge_tolerances(
     copied: &BTreeSet<EdgeId>,
     brought: &[f64],
 ) -> Result<()> {
-    // The merge can take the body into its own scale and back.
-    let same = |width: f64, parent: f64| (width - parent).abs() <= 1e-9 * parent;
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     for e in b.edge_list().to_vec() {
         k.check_cancelled(OP)?;
@@ -989,7 +995,7 @@ pub(crate) fn tighten_boolean_edge_tolerances(
             let width = edge.tolerance;
             width.is_finite()
                 && width >= limit
-                && (copied.contains(&e) || brought.iter().any(|&parent| same(width, parent)))
+                && (copied.contains(&e) || is_width_among(width, brought))
         }) {
             continue;
         }
@@ -2672,6 +2678,54 @@ mod tests {
             };
             case().unwrap_or_else(|e| panic!("gap {gap}: {e:?}"));
         }
+    }
+
+    /// One union of a list of bodies takes the result of an earlier one as its primary. A wide
+    /// width that union gave says a gap was left out: it is none of the widths the list's
+    /// bodies came with, so it is not brought and stays. One of those widths is tightened.
+    #[test]
+    fn list_union_tightens_only_a_width_the_bodies_came_with() {
+        for (came_with, before) in [
+            (false, vec![]),
+            (false, vec![0.05]),
+            (true, vec![0.05, 0.1]),
+        ] {
+            let case = || -> Result<()> {
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    10.0,
+                    10.0,
+                    10.0,
+                )?;
+                let e = b
+                    .edge_list()
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| panic!("{before:?}: no edge"));
+                edge::set_tolerance(&mut b, e, 0.1, false, true)?;
+                // as the merge's adapter takes what its primary brought, in a list
+                let mut brought = wide_edge_tolerances(&b);
+                brought.retain(|&width| is_width_among(width, &before));
+                assert_eq!(brought.is_empty(), !came_with, "{before:?}");
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &brought)?;
+                let width = b.edge(e)?.tolerance;
+                if came_with {
+                    assert!(width < 0.01, "{before:?}: width {width}");
+                } else {
+                    assert_eq!(
+                        width, 0.1,
+                        "{before:?}: the earlier union's width must stay"
+                    );
+                }
+                Ok(())
+            };
+            case().unwrap_or_else(|e| panic!("{before:?}: {e:?}"));
+        }
+        // the merge can take a body into its own scale and back
+        assert!(is_width_among(0.02 * (1.0 + 1e-12), &[0.02]));
+        assert!(!is_width_among(0.02, &[0.01, 0.1]));
     }
 
     #[test]

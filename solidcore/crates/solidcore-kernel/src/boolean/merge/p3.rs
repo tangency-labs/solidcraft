@@ -113,6 +113,9 @@ pub struct DependencyMerge {
     carry_attributes: bool,
     constrain_mated_regions: bool,
     diagnose_empty: bool,
+    /// The wide edge widths the bodies of a list had before its first union
+    /// ([`DependencyMerge::with_widths_before`]).
+    widths_before: Option<Vec<f64>>,
 }
 
 impl DependencyMerge {
@@ -124,6 +127,7 @@ impl DependencyMerge {
             carry_attributes: self.carry_attributes,
             constrain_mated_regions: self.constrain_mated_regions,
             diagnose_empty: self.diagnose_empty,
+            widths_before: self.widths_before.clone(),
         }
     }
 }
@@ -290,6 +294,7 @@ impl DependencyMerge {
             carry_attributes: false,
             constrain_mated_regions: false,
             diagnose_empty: false,
+            widths_before: None,
         }
     }
 
@@ -309,6 +314,7 @@ impl DependencyMerge {
             carry_attributes: self.carry_attributes,
             constrain_mated_regions: self.constrain_mated_regions,
             diagnose_empty: self.diagnose_empty,
+            widths_before: self.widths_before.clone(),
         })
     }
 
@@ -320,6 +326,7 @@ impl DependencyMerge {
             carry_attributes: true,
             constrain_mated_regions: false,
             diagnose_empty: false,
+            widths_before: None,
         }
     }
 
@@ -328,6 +335,15 @@ impl DependencyMerge {
     #[must_use]
     pub(crate) const fn with_constrain_mated_regions(mut self, yes: bool) -> Self {
         self.constrain_mated_regions = yes;
+        self
+    }
+
+    /// One union of a list: only a wide width among `widths`, those the list's bodies came
+    /// with, counts as one the primary brought. A width an earlier union of the list gave
+    /// says that a gap was left out there, and it stays for the check of the list's result.
+    #[must_use]
+    pub(crate) fn with_widths_before(mut self, widths: Vec<f64>) -> Self {
+        self.widths_before = Some(widths);
         self
     }
 
@@ -384,6 +400,10 @@ impl BooleanDriver for DependencyMerge {
                 super::p4::MatedRegions::Constrained { differed: false };
         }
         engine.state.diagnose_empty = self.diagnose_empty;
+        engine
+            .intersector
+            .widths_before
+            .clone_from(&self.widths_before);
         if self.carry_attributes {
             // (not upstream) the operands' attributes go to the merge's objects under
             // `notification_key(0, is_other, entity)`, never under `surface.owner()`, so

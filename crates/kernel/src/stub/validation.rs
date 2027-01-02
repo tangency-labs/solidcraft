@@ -39,6 +39,15 @@ pub fn check_kept(body: &Body) -> Result<()> {
     unchecked("the check of a kept body")
 }
 
+/// A join's result before the feature's next join takes it: no stub step leaves a body
+/// unchecked, so there is nothing to refuse.
+///
+/// # Errors
+/// Never.
+pub fn check_left_out_gap(made: &Body, of: &[&Body]) -> Result<()> {
+    Ok(())
+}
+
 /// Whether [`check_kept`] still judges `body` as the step that made it left it: no stub step
 /// leaves a body unchecked, so always.
 #[must_use]
