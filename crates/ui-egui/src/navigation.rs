@@ -1004,6 +1004,7 @@ pub(crate) struct ViewDrag {
     orbit_circle_entered: bool,
     orbit_pivot: Option<Vec3>,
     orbit_pivot_at: Option<Pos2>,
+    previous_orbit: Option<PreviousOrbit>,
     orbit_mark: Option<Vec3>,
     cursor_wrap: Option<egui::Vec2>,
 }
@@ -1029,6 +1030,7 @@ impl ViewDrag {
         std::mem::swap(&mut self.orbit_circle_entered, &mut v.orbit_circle_entered);
         std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
         std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.previous_orbit, &mut v.previous_orbit);
         std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
         std::mem::swap(&mut self.cursor_wrap, &mut v.cursor_wrap);
     }
@@ -1834,6 +1836,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         }
     }
     if !dragging && motion.is_none() && !(trackpad_orbit && app.viewport.trackpad_gesture) {
+        if let Some(at) = app.viewport.orbit_pivot_at {
+            app.viewport.previous_orbit = PreviousOrbit::finish(app, rect, at);
+        }
         app.viewport.orbit_pivot = None;
         app.viewport.orbit_pivot_at = None;
         app.viewport.orbit_mark = None;
@@ -2396,6 +2401,7 @@ fn orientation_linked(app: &SolveApp) -> bool {
 /// Set, or with `None` drop, the point a middle click chose to turn about (#14589). Each
 /// view keeps its own; views whose orientations are linked share one.
 pub(crate) fn set_centred_pivot(app: &mut SolveApp, pivot: Option<Vec3>) {
+    app.viewport.previous_orbit = None;
     app.viewport.centred_pivot = pivot;
     if orientation_linked(app) {
         app.viewport.linked_centred_pivot = pivot;
@@ -2644,6 +2650,38 @@ fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option
 /// that is `None`, the camera's target) was when it was chosen.
 type KeptPivot = (Option<Vec3>, Option<Pos2>);
 
+/// A turn can bring an off-screen model midpoint into the view, e.g. behind a part
+/// framed by Fit (#34648). Releasing and pressing again without moving the view
+/// must not switch to that new depth. A pan, zoom or reframe chooses afresh.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviousOrbit {
+    camera: Camera,
+    rect: Rect,
+    middle: Vec3,
+    pivot: Option<Vec3>,
+    at: Pos2,
+}
+
+impl PreviousOrbit {
+    fn finish(app: &SolveApp, rect: Rect, at: Pos2) -> Option<Self> {
+        if app.preferences.navigation.orbit_around != OrbitAround::ViewCentre || crate::render_workspace::active(app) {
+            return None;
+        }
+        let middle = model_middle_in_view(app, rect)?;
+        let pivot = app.viewport.orbit_pivot;
+        (pivot != Some(middle)).then_some(Self { camera: app.cam, rect, middle, pivot, at })
+    }
+
+    fn resume(self, app: &SolveApp, rect: Rect) -> Option<(Option<Vec3>, Pos2)> {
+        (app.preferences.navigation.orbit_around == OrbitAround::ViewCentre
+            && self.camera == app.cam
+            && self.rect == rect
+            && !crate::render_workspace::active(app)
+            && model_middle_in_view(app, rect) == Some(self.middle))
+        .then_some((self.pivot, self.at))
+    }
+}
+
 /// [`view_middle`] for an orbit under way, with the screen point it was chosen under: the choice it
 /// began with (a point, or `None` for the camera's target) while that point is still where it was on
 /// screen (turning about it keeps it there), else the choice for the view now, as after a pan or a
@@ -2653,7 +2691,7 @@ type KeptPivot = (Option<Vec3>, Option<Pos2>);
 fn kept_view_middle(app: &SolveApp, rect: Rect, kept: Option<(Option<Vec3>, Pos2)>) -> (Option<Vec3>, Option<Pos2>) {
     let proj = projection(app, rect);
     let screen = |p: Option<Vec3>| proj.to_screen(p.unwrap_or(app.cam.target)).filter(|s| s.is_finite());
-    if let Some((p, at)) = kept
+    if let Some((p, at)) = kept.or_else(|| app.viewport.previous_orbit.and_then(|last| last.resume(app, rect)))
         && screen(p).is_some_and(|s| s.distance(at) < 0.5)
     {
         return (p, Some(at));

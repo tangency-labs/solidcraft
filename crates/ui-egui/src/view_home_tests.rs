@@ -809,6 +809,46 @@ fn navigation_bar_look_at_keeps_the_active_sketch_fallback() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// #34648: a second drag starts where the first stopped, even when the first
+/// brought the whole design's middle into view behind the framed box.
+#[test]
+fn consecutive_view_centre_orbits_do_not_switch_depth_after_fit() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.perspective = false;
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.preferences.navigation.free_orbit = false;
+    h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::ViewCentre;
+    h.app.preferences.navigation.orbit_around_selection = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Near"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[150,0,0],"length":10,"width":10,"height":10,"body_name":"Far"})).unwrap();
+    h.settle();
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Near"}]})).unwrap();
+    h.app.cam.set_view(StandardView::Front);
+    h.step(&json!({"key":"End"})).unwrap();
+    h.settle();
+    let rect = h.app.viewport.rect.unwrap();
+    let middle = crate::viewport::view_bounds(&h.app).center();
+    let on_screen = |h: &Harness, p| crate::viewport::projection(&h.app, rect).to_screen(p).unwrap();
+    assert!(!rect.contains(on_screen(&h, middle)));
+    let pivot = crate::navigation::view_middle(&h.app, rect).unwrap_or(h.app.cam.target);
+    let drag = |h: &mut Harness, dx: f32| {
+        let p = spot(h);
+        h.call("ui.drag", json!({"x0":p.x,"y0":p.y,"x1":p.x+dx,"y1":p.y,"button":"middle","shift":true,"steps":6}));
+        h.settle();
+    };
+    drag(&mut h, 196.0); // about a quarter turn, 0.008 radians per point
+    assert!(rect.contains(on_screen(&h, middle)));
+    let before = on_screen(&h, pivot);
+    drag(&mut h, 10.0);
+    assert!(on_screen(&h, pivot).distance(before) < 1.0, "the second drag keeps the first drag's pivot");
+    h.app.cam.pan(4.0, 0.0, f64::from(rect.height()));
+    let before = on_screen(&h, middle);
+    assert!(rect.contains(before));
+    drag(&mut h, 10.0);
+    assert!(on_screen(&h, middle).distance(before) < 1.0, "after a pan the view chooses its middle again");
+}
+
 /// In the default orbit mode, orbit turns about the middle of the part of the view the panels
 /// leave free, the middle Home moves the model to (#14651): straight after Home, an orbit keeps
 /// that point still and turns the model about it, with the Browser shown and with it hidden.
