@@ -388,6 +388,9 @@ struct Reader {
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
     /// second copy of the whole import for nothing.
     once: HashSet<u64>,
+    /// Surface models linked to a solid of the same product: the solid wins, the surface is
+    /// left unread (see `solidcore_step::topology::linked_surface_twins`).
+    surface_twins: HashSet<u64>,
     /// An item placed more than once: its first instance's display, shared by every instance
     /// (with the placement that first instance had), so the part is meshed once.
     shown: HashMap<u64, (Arc<crate::body::SharedDisplay>, M4)>,
@@ -481,6 +484,7 @@ impl Reader {
             shown_exactly: HashMap::new(),
             again: HashMap::new(),
             once: HashSet::new(),
+            surface_twins: HashSet::new(),
             shown: HashMap::new(),
             uses: HashMap::new(),
             oriented: HashMap::new(),
@@ -660,6 +664,14 @@ impl Reader {
             }
         }
         self.solid_items = solid_items;
+        // A surface representation linked to a solid of the same product is the same part
+        // written again: the solid wins and the surface is not imported (see
+        // `solidcore_step::topology::linked_surface_twins`). Progress counts what is read.
+        self.surface_twins = solidcore_step::topology::linked_surface_twins(ex);
+        if !self.surface_twins.is_empty() {
+            self.solid_items -=
+                self.surface_twins.iter().filter(|id| ex.get(**id).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()))).count();
+        }
         self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
         self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
@@ -1156,6 +1168,9 @@ impl Reader {
                 return;
             }
             let Some(e) = self.ex.get(item) else { continue };
+            if self.surface_twins.contains(&item) {
+                continue;
+            }
             match e.name() {
                 name if body_item(rep, name) => {
                     // Only batch consecutive solids: mapped items must retain traversal and

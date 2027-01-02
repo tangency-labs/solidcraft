@@ -147,6 +147,40 @@ pub fn is_body_item(name: &str) -> bool {
     SOLID_ITEMS.contains(&name) || SHELL_ITEMS.contains(&name) || FACE_ITEMS.contains(&name)
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+pub fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
+/// The solid items to skip because a solid representation of the same product is linked to
+/// them: writers such as Creo link both a solid representation and a surface representation
+/// of one part to a single product, the surfaces being the same part written again as open
+/// shells. Reading both would import the part twice, once closed and once open, so the
+/// surface twin is left unread when a solid of the same product is present. SolidCraft's
+/// own files are exempt (its writer puts a part's sheet beside its solid on purpose), and a
+/// product with a surface only keeps it. Keyed by product name, as [`Index::product`] names
+/// each item; representations reached only through a mapped item keep their own product.
+pub fn linked_surface_twins(ex: &Exchange) -> HashSet<u64> {
+    if own_file(ex) {
+        return HashSet::new();
+    }
+    let index = Index::new(ex);
+    let linked_solids: HashSet<&String> = ex
+        .entities
+        .iter()
+        .filter(|(_, e)| SOLID_ITEMS.contains(&e.name()) && e.name() != "SHELL_BASED_SURFACE_MODEL")
+        .filter_map(|(id, _)| index.product.get(id))
+        .collect();
+    if linked_solids.is_empty() {
+        return HashSet::new();
+    }
+    ex.entities
+        .iter()
+        .filter(|(_, e)| e.name() == "SHELL_BASED_SURFACE_MODEL")
+        .filter_map(|(id, _)| index.product.get(id).is_some_and(|p| linked_solids.contains(p)).then_some(*id))
+        .collect()
+}
+
 /// The topology a file holds outside any representation, as bodies to read (a file of bare
 /// geometry, or one whose topology no shape representation lists): every solid or surface model
 /// no other entity refers to, then every shell no solid, model or other shell lists, then every
@@ -291,6 +325,15 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
     let mut index = Index::new(ex);
+    // Some writers (Creo) link a solid representation and a surface representation of the
+    // same part to one product: the surfaces are the same part written again as open shells.
+    // Reading both would import the part twice, once closed and once open. Prefer the solid
+    // and leave the linked surface unread, unless SolidCraft wrote the file (its writer puts
+    // a part's sheet beside its solid on purpose). A product with a surface only still reads.
+    let twins = linked_surface_twins(ex);
+    if !twins.is_empty() {
+        solids.retain(|id| !twins.contains(id));
+    }
     // A surface model's closed shells read on their own sit where the model does.
     let mut items = Vec::with_capacity(solids.len());
     for solid in solids {
@@ -839,11 +882,6 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     // surface body of its own. One open shell stays the model item,
     // which carries the model's name and colour.
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
-}
-
-/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
-fn own_file(ex: &Exchange) -> bool {
-    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
 }
 
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.

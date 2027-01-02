@@ -11377,3 +11377,64 @@ fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// One product linked to a solid representation and a surface representation of the same part
+/// (what Creo writes: an `ADVANCED_BREP` solid and a `MANIFOLD_SURFACE` of open shells, faces
+/// written again) reads the solid once, not the solid plus its surface twin. A surface-only
+/// product still reads as a surface, and SolidCraft's own files keep both (its writer puts a
+/// part's sheet beside its solid under one product on purpose).
+#[test]
+fn a_product_with_a_solid_and_a_linked_surface_representation_reads_the_solid_once() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('part',#{shell})"));
+    let mut sheet_faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    sheet_faces.pop();
+    let open = w.add(format!("OPEN_SHELL('',({}))", list(&sheet_faces)));
+    let surface = w.add(format!("SHELL_BASED_SURFACE_MODEL('part',(#{open}))"));
+    let ctx = {
+        let l = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        let a = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+        let s = w.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
+        let u = w.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{l},'distance_accuracy_value','')", real(1e-7)));
+        w.add(format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{u}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{l},#{a},#{s}))REPRESENTATION_CONTEXT('',''))"
+        ))
+    };
+    let master = w.add(format!("SHAPE_REPRESENTATION('part',(),#{ctx})"));
+    let solid_rep = w.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{ctx})"));
+    let surface_rep = w.add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{surface}),#{ctx})"));
+    w.add(format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{master},#{solid_rep})"));
+    w.add(format!("SHAPE_REPRESENTATION_RELATIONSHIP('','',#{master},#{surface_rep})"));
+    let context_holder = w.add(format!("APPLICATION_CONTEXT('configuration controlled 3d designs of mechanical parts and assemblies')"));
+    let mechanical = w.add(format!("MECHANICAL_CONTEXT('',#{context_holder},'mechanical')"));
+    let product = w.add(format!("PRODUCT('part','part','',#{mechanical})"));
+    let formation = w.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+    let design_ctx = w.add(format!("DESIGN_CONTEXT('',#{context_holder},'design')"));
+    let definition = w.add(format!("PRODUCT_DEFINITION('design','',#{formation},#{design_ctx})"));
+    let pds = w.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+    w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{master})"));
+    let ex = parse(&w.s);
+    let r = read_solids(&ex);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 1, "the linked surface twin must not be read as a second body");
+    assert!(!r.solids[0].sheet);
+    assert_eq!(counts(&r.solids[0].brep), [2, 1, 6, 12, 8]);
+
+    // The surface on its own (no solid linked to the same product) still reads.
+    let mut w = W::default();
+    let mut sheet_faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    sheet_faces.pop();
+    let open = w.add(format!("OPEN_SHELL('',({}))", list(&sheet_faces)));
+    let surface = w.add(format!("SHELL_BASED_SURFACE_MODEL('sheet',(#{open}))"));
+    let s = one_solid(&w.file(&[surface]));
+    assert!(s.sheet);
+
+    // SolidCraft's own file: a part's solid and sheet under one product both read.
+    let mut own = ex.clone();
+    own.preprocessor = crate::write::product::PREPROCESSOR.into();
+    let r = read_solids(&own);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 2, "our own mixed solid+sheet product keeps both bodies");
+}
