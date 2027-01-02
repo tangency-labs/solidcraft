@@ -345,10 +345,12 @@ fn a_wall_moved_at_an_outside_corner_ends_on_the_half_it_lies_on() {
     all_as_by_hand(&parts, &[&[1], &[2], &[1, 2]], &EVERY_MOVE);
 }
 
-/// A wall moved by less than a micron. The edge that the corner opens along is too short for the
-/// checks then, and the corner stays on the fold, as it did before.
+/// A wall moved in by less than a micron. With every proof asked for, as in these tests, the corner
+/// opens then too. In a new design, with Certify Geometry off, the checks refuse that and the corner stays
+/// on the fold: `a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved` in
+/// `solidcraft-engine`.
 #[test]
-fn a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved() {
+fn a_wall_moved_by_less_than_a_micron_ends_on_the_half_it_lies_on() {
     let parts = [-0.3, -0.1, 0.3, 0.45]
         .map(|bend| on_top_and_below(&format!("planes bent {bend}"), bent(bend), 0.25)[0].clone());
     let moves = [Move::Offset(0.0006), Move::Offset(0.0008)];
