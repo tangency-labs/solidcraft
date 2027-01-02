@@ -6281,6 +6281,49 @@ pub fn least_wall_at(
     largest_wall(k, &region, d.signum()).map(Some)
 }
 
+/// [`least_wall`] restricted to the part of `uv_box` that `face` covers: patches
+/// [`FaceRegion::place`] proves outside are skipped and only points inside `face`
+/// ([`FaceRegion::contains`]) are sampled. `None` when `uv_box` is empty, `d` is zero, no
+/// patch overlaps `face`, or no point on `face` bends toward `d`.
+///
+/// # Errors
+///
+/// Those of [`least_wall`].
+pub fn least_wall_on(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+) -> Result<Option<f64>> {
+    if !d.is_finite() {
+        return Err(invalid("a distance or resolution that is not finite"));
+    }
+    let pieces = patches_in(s, uv_box)?;
+    if pieces.is_empty() || !positive(d.abs()) {
+        return Ok(None);
+    }
+    let mut kept: Vec<(&Piece, bool)> = Vec::new();
+    for piece in &pieces {
+        k.check_cancelled(OP)?;
+        let place = if face.needs_reach() {
+            Place::Unknown
+        } else {
+            face.place(placed(piece.range, piece.slack()), &Reach::NONE)
+        };
+        match place {
+            Place::Outside => {}
+            Place::Inside => kept.push((piece, true)),
+            Place::Unknown => kept.push((piece, false)),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let wall = largest_wall_among(&kept, d.signum(), face, None)?;
+    Ok(wall.radius.is_finite().then_some(wall.radius))
+}
+
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
 /// `None` when the offset by `d` keeps more than `resolution` of it.
 #[must_use]

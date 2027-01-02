@@ -288,21 +288,27 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 }
 
 /// Whether a line piece and an arc piece between the same two nodes are one path: they stay within
-/// twice `tol` of each other, and the turns at their two ends disagree on which side of the line
-/// the arc runs.
+/// twice `tol` of each other, and either what lies between them is thinner than [`MERGE_TOL`] or
+/// the turns at their two ends disagree on which side of the line the arc runs.
+///
+/// A circle half a millionth above a line crosses it twice, some thousandths apart, with nothing
+/// between the two that is wide enough to be a region.
 ///
 /// A circle a few millionths above a line crosses it twice, some hundredths apart. The end of a
 /// curve drawn to the touch between the two crossings lies on both and cuts both there. At that
 /// node the arc runs along the line or down towards it, and at the crossing it lies above it, so
 /// the turns at the two nodes disagree and the walk around the circle's region finds no way
-/// through. Where both ends agree the arc bounds a region with the line, however thin: it leaves
-/// the line at both, or is so flat that it runs along it at both.
+/// through. Where both ends agree a wider arc bounds a region with the line: it leaves the line at
+/// both, or is so flat that it runs along it at both.
 fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
     let Seg2::Line { a, b } = line.seg else { return false };
     let along = if line.u == arc.u { arc.seg } else { arc.seg.reversed() };
     let beside = |p: Vec2| side_of(&Shape::Line { a, b }, p).abs() <= 2.0 * tol;
     if line.u == line.v || ![along.start(), along.mid(), along.end()].into_iter().all(beside) {
         return false;
+    }
+    if (Loop2 { segs: vec![line.seg, along.reversed()] }).mean_width() <= MERGE_TOL {
+        return true;
     }
     // How far the arc turns off the line at either end, towards the side it bows to.
     let bend = curvature(&along);
@@ -2542,6 +2548,8 @@ enum Turns {
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
+/// Lines and arcs drawn twice beside an area that is found are left out only where that brings
+/// another area back (#44824).
 fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
     let free_form = |ci: &&usize| {
@@ -2562,48 +2570,57 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
-    let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
-    let better = |one: &Island, leave_out: LeaveOut| {
-        let strip = strip(one);
-        let found_again = area(one) > area(&all) + strip;
-        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(one) >= area(&all) - strip;
-        // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
-        let whole_again =
-            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(one) >= area(&all) - strip;
-        !one.incomplete && (found_again || without_crumbs || whole_again) && keeps_areas(&all, one, crumb)
-    };
-    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
-        let once = drawings.once(leave_out)?;
-        // With every corner closed: what it finds apart is not run together through a corner, also
-        // where the search with all curves found neither area.
-        let closed = drawings.once_closed(leave_out).filter(|curves| *curves != once).map(|curves| search(&curves));
-        let one = search(&once);
-        if better(&one, leave_out) && closed.as_ref().is_none_or(|closed| closed.incomplete || keeps_areas(closed, &one, crumb)) {
-            // The drawings hold which curves the last call left out.
-            drawings.once(leave_out)?;
-            return Some(one);
+    // Lines and arcs are cut exactly where they cross, so two drawings of them are mostly left as
+    // they are. An area lost beside one that is found shows only as an end that leads nowhere or a
+    // region the walk missed: the second drawing is left out there for a lost area alone, and
+    // crumbs stay.
+    let beside_an_area = straight && !settled && !only_crumbs;
+    for (lines_too, only_lost) in [(only_crumbs, false)].into_iter().chain(beside_an_area.then_some((true, true))) {
+        let Some(mut drawings) = Drawings::new(sk, curves, lines_too) else { continue };
+        let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+        let better = |one: &Island, leave_out: LeaveOut| {
+            let strip = strip(one);
+            let found_again = area(one) > area(&all) + strip;
+            let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(one) >= area(&all) - strip;
+            // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
+            let whole_again =
+                leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(one) >= area(&all) - strip;
+            let good = found_again || !only_lost && (without_crumbs || whole_again);
+            !one.incomplete && good && keeps_areas(&all, one, crumb)
+        };
+        let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
+            let once = drawings.once(leave_out)?;
+            // With every corner closed: what it finds apart is not run together through a corner, also
+            // where the search with all curves found neither area.
+            let closed = drawings.once_closed(leave_out).filter(|curves| *curves != once).map(|curves| search(&curves));
+            let one = search(&once);
+            if better(&one, leave_out) && closed.as_ref().is_none_or(|closed| closed.incomplete || keeps_areas(closed, &one, crumb)) {
+                // The drawings hold which curves the last call left out.
+                drawings.once(leave_out)?;
+                return Some(one);
+            }
+            let closed = closed.filter(|closed| better(closed, leave_out))?;
+            drawings.once_closed(leave_out)?;
+            Some(closed)
+        });
+        let Some(mut one) = found else { continue };
+        // A pick saved with the names of the second drawing's curves still finds its area.
+        let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
+        let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
+        let beside: std::collections::HashMap<&str, Vec<String>> = drawings
+            .beside(|k| id(k).is_some_and(|name| used.contains(name)))
+            .iter()
+            .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
+            .collect();
+        for l in &mut one.loops {
+            l.alternates.resize(l.ids.len(), Vec::new());
+            for (name, others) in l.ids.iter().zip(&mut l.alternates) {
+                others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
+            }
         }
-        let closed = closed.filter(|closed| better(closed, leave_out))?;
-        drawings.once_closed(leave_out)?;
-        Some(closed)
-    });
-    let Some(mut one) = found else { return all };
-    // A pick saved with the names of the second drawing's curves still finds its area.
-    let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
-    let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
-    let beside: std::collections::HashMap<&str, Vec<String>> = drawings
-        .beside(|k| id(k).is_some_and(|name| used.contains(name)))
-        .iter()
-        .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
-        .collect();
-    for l in &mut one.loops {
-        l.alternates.resize(l.ids.len(), Vec::new());
-        for (name, others) in l.ids.iter().zip(&mut l.alternates) {
-            others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
-        }
+        return one;
     }
-    one
+    all
 }
 
 /// Whether each area of `all`, but for a `crumb`, is in `one`, a search without curves drawn twice,
@@ -3189,6 +3206,22 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
+/// The first node of `grid` (cells `tol` wide) within `tol` of `p`, looking at the cell of `p`
+/// and the eight around it.
+fn node_near(grid: &std::collections::HashMap<(i64, i64), Vec<usize>>, nodes: &[Vec2], p: Vec2, tol: f64) -> Option<usize> {
+    let (cx, cy) = ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if let Some(v) = grid.get(&(cx + dx, cy + dy))
+                && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
+            {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
@@ -3435,6 +3468,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         end_cells.entry(grid.cell(*p)).or_default().push(k);
     }
     let all_ends: Vec<usize> = (0..ends.len()).collect();
+    // The points of ends that cut a curve one of whose own ends they were joined with: each meets
+    // that curve at its cut (`node` below).
+    let mut meets_at_cut: HashSet<usize> = HashSet::new();
     for (i, (_, sh)) in shapes.iter().enumerate() {
         let Some(b) = boxes.get(i) else { continue };
         let cand: Vec<usize> = match grid.cells(b) {
@@ -3448,7 +3484,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             // curve would keep a piece from the cut to its end that starts and ends at one
             // corner, and no loop gets past it. An end that merely lies near stays a cut, so a
             // line overshooting a corner keeps the short piece open.
-            if touches_own_end(end_corners.get(k).copied().flatten(), own) {
+            let end = end_corners.get(k).copied().flatten();
+            if touches_own_end(end, own) {
                 continue;
             }
             if let Some(p) = ends.get(k)
@@ -3456,6 +3493,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 && let Some(cu) = cuts.get_mut(i)
             {
                 cu.push((t, Cut::Firm));
+                if let Some((corner, q, cq)) = end
+                    && own.into_iter().flatten().any(|(oc, _, co)| oc == corner && co != cq)
+                {
+                    meets_at_cut.insert(q);
+                }
             }
         }
     }
@@ -3647,29 +3689,56 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
     let mut endpoint_nodes: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let cell = |p: Vec2| ((p.x / tol).floor() as i64, (p.y / tol).floor() as i64);
+    // An end that cut a curve whose own end it was joined with (`meets_at_cut`) lies on that curve
+    // a hair short of its end, and the curve runs on past it. The end meets the curve at the cut,
+    // as any end lying on a curve does: it takes the node within `tol` of it, the cut's, before
+    // its corner's. The piece from the cut to the curve's end then leads nowhere and is pruned,
+    // as where the end's curve comes first and the cut takes the end's node. Joined at the corner
+    // instead, the outline took that piece too: it ran on past the cut to the curve's end, and from
+    // there back to where the two curves cross (#44850). Such an end has one node however many
+    // curves end there (`met`). Met while its corner has a node and the cut's node is still to
+    // come (another curve of the corner came first), it waits: a node of its own outside the grid,
+    // which becomes the cut's node, or the corner's if there is none, once every piece has its
+    // nodes (`waiting`).
+    let mut met: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut waiting: Vec<(usize, Vec2, usize)> = Vec::new();
     let mut node = |p: Vec2, endpoint: Option<usize>| -> usize {
         let group = endpoint.and_then(|i| endpoint_groups.get(i).copied());
-        if let Some(i) = group.and_then(|group| endpoint_nodes.get(&group).copied()) {
+        let corner = group.and_then(|group| endpoint_nodes.get(&group).copied());
+        let at_cut = endpoint.filter(|i| meets_at_cut.contains(i));
+        if let Some(i) = at_cut.and_then(|e| met.get(&e).copied()) {
+            return i;
+        }
+        if let Some(i) = corner
+            && at_cut.is_none()
+        {
             return i;
         }
         let (cx, cy) = cell(p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(v) = grid.get(&(cx + dx, cy + dy))
-                    && let Some(i) = v.iter().copied().find(|i| nodes.get(*i).is_some_and(|q| q.dist(p) <= tol))
-                {
-                    if let Some(group) = group {
-                        endpoint_nodes.insert(group, i);
-                    }
-                    return i;
+        let i = match node_near(&grid, &nodes, p, tol) {
+            Some(i) => {
+                if let Some(group) = group {
+                    endpoint_nodes.entry(group).or_insert(i);
                 }
+                i
             }
-        }
-        nodes.push(p);
-        let i = nodes.len() - 1;
-        grid.entry((cx, cy)).or_default().push(i);
-        if let Some(group) = group {
-            endpoint_nodes.insert(group, i);
+            None => {
+                nodes.push(p);
+                let i = nodes.len() - 1;
+                match corner {
+                    Some(c) => waiting.push((i, p, c)),
+                    None => {
+                        grid.entry((cx, cy)).or_default().push(i);
+                        if let Some(group) = group {
+                            endpoint_nodes.insert(group, i);
+                        }
+                    }
+                }
+                i
+            }
+        };
+        if let Some(e) = at_cut {
+            met.insert(e, i);
         }
         i
     };
@@ -3837,6 +3906,60 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 }
             }
         }
+    }
+    // The ends that waited take the node within `tol` of them, now that every cut has one.
+    if !waiting.is_empty() {
+        let mut taken: Vec<usize> = (0..nodes.len()).collect();
+        for &(w, p, corner) in &waiting {
+            if let Some(slot) = taken.get_mut(w) {
+                *slot = node_near(&grid, &nodes, p, tol).unwrap_or(corner);
+            }
+        }
+        for e in &mut edges {
+            e.u = taken.get(e.u).copied().unwrap_or(e.u);
+            e.v = taken.get(e.v).copied().unwrap_or(e.v);
+        }
+        for i in met.values_mut() {
+            *i = taken.get(*i).copied().unwrap_or(*i);
+        }
+    }
+    // An end that meets a curve at its cut takes its whole corner with it. Another curve that ends
+    // at that corner, a hair past the cut, would otherwise start beside the end that lies there,
+    // cross its curve next to the corner with no node for it, and lose every profile. The pieces
+    // between the corner's own nodes, no longer than the ends are joined over, are that one point.
+    // So is one that ran from the corner to itself before, the cut and the corner one node from the
+    // start, where three curves or more end. Where only two do, it is a gap the sketch keeps open.
+    let mut moved: Vec<(usize, usize)> = met
+        .iter()
+        .filter_map(|(q, &cut)| Some((*endpoint_nodes.get(endpoint_groups.get(*q)?)?, cut)))
+        .filter(|(corner, cut)| corner != cut)
+        .collect();
+    if !met.is_empty() {
+        moved.sort_unstable();
+        let mut at_one: Vec<usize> = (0..nodes.len()).collect();
+        for (corner, cut) in moved {
+            union(&mut at_one, corner, cut);
+        }
+        let mut ends_at = std::collections::HashMap::<usize, usize>::new();
+        let drawn = curves.iter().filter_map(|ci| sk.curves.get(*ci)).filter(|c| !c.construction && !c.centerline && !c.infinite);
+        for q in drawn.filter_map(|c| c.kind.ends()).flat_map(|(a, b)| [a, b]) {
+            if let Some(&group) = endpoint_groups.get(q) {
+                *ends_at.entry(group).or_default() += 1;
+            }
+        }
+        let shared = |q: usize| endpoint_groups.get(q).and_then(|group| ends_at.get(group)).is_some_and(|n| *n > 2);
+        let shared: HashSet<usize> = met.iter().filter(|(q, _)| shared(**q)).map(|(_, &i)| find(&mut at_one, i)).collect();
+        edges.retain_mut(|e| {
+            let (u, v) = (find(&mut at_one, e.u), find(&mut at_one, e.v));
+            let length = match e.seg {
+                Seg2::Line { a, b } => a.dist(b),
+                Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
+                _ => f64::INFINITY,
+            };
+            let open = e.u == e.v && !shared.contains(&u);
+            (e.u, e.v) = (u, v);
+            u != v || length > ENDPOINT_JOIN_TOL || open
+        });
     }
     // A piece no longer than the end join tolerance that runs beside another piece between the
     // same two nodes is a point: its ends become one node. A split next to where a line touches
@@ -7576,7 +7699,9 @@ mod tests {
     fn hairline_slivers_between_picked_regions_are_taken_along() {
         let sk: Sketch = serde_json::from_str(r#"{"constraints":[{"c":0,"id":"k6","param":"d43","type":"diameter","value":1.5},{"c":1,"id":"k10","param":"d41","text":[0.7198819140348505,0.8702222874704866],"type":"diameter","value":1.5},{"id":"k11","l":2,"type":"horizontal"},{"id":"k12","l":4,"type":"horizontal"},{"id":"k13","l":3,"type":"vertical"},{"id":"k14","l":5,"type":"vertical"},{"id":"k15","l":6,"p":7,"type":"midpoint"},{"id":"k16","l":2,"param":"d42","type":"length","value":5.0},{"id":"k19","l":8,"type":"vertical"},{"id":"k20","l":8,"param":"d44","type":"length","value":1.0},{"c":0,"id":"k21","p":10,"type":"point_on_curve"},{"c":9,"id":"k22","p":10,"type":"point_on_curve"},{"c":1,"id":"k23","p":12,"type":"point_on_curve"},{"c":10,"id":"k24","p":12,"type":"point_on_curve"}],"counters":{"a":2,"c":2,"k":24,"l":11,"p":7},"curves":[{"c":1,"construction":false,"id":"c1","r":0.75,"type":"circle"},{"c":2,"construction":false,"id":"c2","r":0.75,"type":"circle"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"a":4,"b":5,"construction":false,"id":"l5","type":"line"},{"a":5,"b":6,"construction":false,"id":"l6","type":"line"},{"a":6,"b":3,"construction":false,"id":"l7","type":"line"},{"a":3,"b":5,"construction":true,"id":"l8","type":"line"},{"a":4,"b":6,"construction":true,"id":"l9","type":"line"},{"a":8,"b":9,"construction":false,"id":"l11","type":"line"},{"a":3,"b":6,"c":11,"construction":false,"id":"a1","reversed":true,"type":"arc"},{"a":5,"b":4,"c":13,"construction":false,"id":"a2","type":"arc"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":false,"id":"c1.center","pos":[32.45,7.698628719231746]},{"fixed":false,"id":"c2.center","pos":[37.45,7.698628719231746]},{"fixed":false,"id":"p1","pos":[32.45,6.95]},{"fixed":false,"id":"p2","pos":[37.45,6.95]},{"fixed":false,"id":"p3","pos":[37.45,8.447257438463492]},{"fixed":false,"id":"p4","pos":[32.45,8.447257438463492]},{"fixed":false,"id":"p5","pos":[34.95,7.698628719231746]},{"fixed":false,"id":"l11.start","pos":[34.95,5.95]},{"fixed":false,"id":"l11.end","pos":[34.95,6.95]},{"fixed":false,"id":"p6","pos":[33.19982864156647,7.682597241240228]},{"fixed":false,"id":"a1.center","pos":[32.451370340253256,7.6986287192317295]},{"fixed":false,"id":"p7","pos":[36.7006805684385,7.6666851833544944]},{"fixed":false,"id":"a2.center","pos":[37.44862872851365,7.69862871923171]}]}"#).unwrap();
         let all: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
-        assert_eq!(all.len(), 15);
+        // Not among them: the four caps where a circle passes less than the merge tolerance over a
+        // short side, 2.3e-9 mm² each and 8.4e-7 mm wide.
+        assert_eq!(all.len(), 11);
         let near = |r: &Region2, x: f64| (r.centroid().x - x).abs() < 1e-3 && (r.area() - 0.883).abs() < 1e-3;
         let halves: Vec<Region2> = [37.768, 37.132].iter().map(|&x| all.iter().find(|r| near(r, x)).unwrap().clone()).collect();
         let with = with_slivers_between(&all, &halves);
