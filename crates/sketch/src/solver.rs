@@ -15,7 +15,6 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::touch::{Partner, piece_reach, turning_gap};
-use cad_geom::touch_starts::passes_through_end;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -3645,7 +3644,9 @@ pub fn meets_end_at_an_angle(sk: &Sketch, curve: usize, other: usize) -> bool {
         _ => sk.center(other).zip(sk.radius(other)).map(|(c, r)| Partner::Round(c, r)),
     };
     let (Some(partner), Some((a, b))) = (partner, sk.curves.get(curve).and_then(|c| c.kind.ends())) else { return false };
-    [a, b].into_iter().any(|p| sk.point(p).zip(direction_at(sk, curve, p)).is_some_and(|(end, along)| passes_through_end(end, along, partner)))
+    [a, b].into_iter().any(|p| {
+        sk.point(p).zip(direction_at(sk, curve, p)).is_some_and(|(end, along)| cad_geom::touch_starts::passes_through_end(end, along, partner))
+    })
 }
 
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
