@@ -174,7 +174,7 @@ fn an_operation_names_its_own_faces_and_warnings() {
     assert_eq!(named.faces[1..], plain.faces[1..]);
     assert_eq!(history::of(&body, &done.changes, &operands, |_| None).unwrap(), plain);
 
-    let said = |own: fn() -> Option<warned::Said>| warned::notes("join", &done.report.warnings, &done.body, &operands, |_| own()).unwrap();
+    let said = |own: fn() -> Option<warned::Said>| warned::notes("join", &done.report.warnings, &done.body, &operands, |_| own());
     let common = said(|| None);
     assert!(common.iter().any(|n| n.text.contains("a single point")), "{common:?}");
     assert_eq!(said(|| Some(warned::Said::Quiet)), []);

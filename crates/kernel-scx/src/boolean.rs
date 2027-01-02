@@ -24,7 +24,7 @@ pub(crate) fn make(a: &ScxBody, b: &ScxBody, op: BoolOp) -> Result<Option<ScxBod
         let (a, b) = squeezed(a.brep(), b.brep(), cx).map_err(|e| sorted(what, e.kind(), e))?;
         scx_boolean::boolean(&a, &b, by, cx).map_err(|e| sorted(what, e.kind(), e))
     })?;
-    let notes = warned::notes(what, &done.report.warnings, &done.body, &[a, b], |_| None)?;
+    let notes = warned::notes(what, &done.report.warnings, &done.body, &[a, b], |_| None);
     if done.body.faces().len() == 0 {
         // No body is left to carry a note.
         return match notes.first() {

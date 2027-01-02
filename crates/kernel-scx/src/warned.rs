@@ -2,10 +2,9 @@
 
 use scx_brep::op::{LeftAtEnd, Mm, NotHonoured, Removal, Removed, Warning, WarningKind};
 use scx_brep::{Brep, EdgeId, Entity, VertexId};
-use solidcraft_kernel_api::{BackendError, Note, Place, PlaceOn, Vec3};
+use solidcraft_kernel_api::{Note, Place, PlaceOn, Vec3};
 
 use crate::body::ScxBody;
-use crate::refusal::fault;
 
 /// Whether a warning is no news to the user: the body is the one asked for, within the model's
 /// resolution, and scx only says how it knows or how it closed the body.
@@ -52,15 +51,9 @@ pub(crate) enum Said {
 /// What scx's `warnings` say to the user of the body `made` from `operands`, and what was left out
 /// of it, with its size. `own` says what a warning of that operation alone means, from
 /// its kind and the face or edge it is about, and is asked first; the words here are for what any
-/// operation can bring. A warning with words in neither refuses the body by the warning's name: it
-/// must not go unsaid.
-pub(crate) fn notes(
-    what: &str,
-    warnings: &[Warning],
-    made: &Brep,
-    operands: &[&ScxBody],
-    own: impl Fn(&Warning) -> Option<Said>,
-) -> Result<Vec<Note>, BackendError> {
+/// operation can bring. A warning with words in neither is a note with the warning's name: it must not
+/// go unsaid, and scx has still built and checked the body.
+pub(crate) fn notes(what: &str, warnings: &[Warning], made: &Brep, operands: &[&ScxBody], own: impl Fn(&Warning) -> Option<Said>) -> Vec<Note> {
     let left_out = left_out(made, operands);
     let mut notes: Vec<Note> = Vec::new();
     for &(how, text) in REMOVALS {
@@ -76,13 +69,13 @@ pub(crate) fn notes(
             Some(Said::Quiet) => continue,
             Some(Said::Note(note)) => note,
             None if quiet(&w.kind) => continue,
-            None => note(&w.kind).or_else(|| note_on(what, w, made, operands.first().copied())).ok_or_else(|| unsaid(what, w))?,
+            None => note(&w.kind).or_else(|| note_on(what, w, made, operands.first().copied())).unwrap_or_else(|| unsaid(what, w)),
         };
         if !notes.contains(&note) {
             notes.push(note);
         }
     }
-    Ok(notes)
+    notes
 }
 
 /// The ways an operation leaves out what is thinner than the model's resolution, and what that did to
@@ -273,8 +266,16 @@ pub(crate) fn note_at(text: &str, at: [Mm; 3]) -> Note {
     Note { text: text.replace("{at}", &shown(at)), at: vec![place] }
 }
 
-fn unsaid(what: &str, w: &Warning) -> BackendError {
-    let kind = format!("{:?}", w.kind);
+/// The note for a warning SolidCraft has no words for, as a later scx may add: its name, and of a pick
+/// that wasn't used the reason's.
+fn unsaid(what: &str, w: &Warning) -> Note {
+    let kind = match w.kind {
+        WarningKind::PickNotHonoured { why } => format!("{why:?}"),
+        kind => format!("{kind:?}"),
+    };
     let name = kind.split([' ', '{', '(']).next().unwrap_or_default();
-    fault(what, format_args!("the result comes with a warning SolidCraft has no words for ({name}), so it isn't used"))
+    Note {
+        text: format!("the {what} was made, but the kernel warns of something SolidCraft has no words for yet ({name}): check the result"),
+        at: Vec::new(),
+    }
 }
