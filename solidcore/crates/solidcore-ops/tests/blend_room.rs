@@ -7683,6 +7683,160 @@ fn blends_of_both_inner_corners_of_an_arm_run_up_its_rising_top() {
     }
 }
 
+/// A post whose upright edge at the origin stands at the angle `phi` between its walls, its top
+/// left open: 60 high, far over where [`sloped`] ends it.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn post(phi: f64) -> Body {
+    let at = |turn: f64, far: f64| (far * det::cos(turn), far * det::sin(turn));
+    prism(
+        &[(0.0, 0.0), (12.0, 0.0), at(phi / 2.0, 19.2), at(phi, 12.0)],
+        60.0,
+    )
+}
+
+/// `b` with what lies over both planes `z = 40 + low . (x, y)` and `z = 40 + off + high . (x, y)`
+/// cut off: its top is the higher of the two.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn sloped(b: Body, low: [f64; 2], high: [f64; 2], off: f64) -> Body {
+    let over = |[gx, gy]: [f64; 2], z: f64| {
+        let n = (gx * gx + gy * gy + 1.0).sqrt();
+        let space = make_box([-60.0, -60.0, 0.0], [120.0, 120.0, 90.0]).unwrap();
+        placed(space, [0.0, 0.0, z], [-gx / n, -gy / n, 1.0 / n])
+    };
+    let both = with_tool(
+        over(low, 40.0),
+        over(high, 40.0 + off),
+        BooleanOp::Intersect,
+    );
+    with_tool(b, both, BooleanOp::Subtract)
+}
+
+/// What a circular round whose contacts lie `leg` from the edge, or (`flat`) an equal chamfer of
+/// that distance, takes off [`post`] under the higher of [`sloped`]'s two planes. The section is
+/// the fan from the edge to its curve: over the piece of it to one step along the curve, of area
+/// `d`, the height at the share `u` of the way out is the higher of two straight lines, and
+/// `2 u` times it is integrated in closed form on either side of where they cross.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+fn taken_off(phi: f64, leg: f64, flat: bool, low: [f64; 2], high: [f64; 2], off: f64) -> f64 {
+    let (b0, b1) = ([1.0, 0.0], [det::cos(phi), det::sin(phi)]);
+    let (one, two) = ([leg, 0.0], [leg * b1[0], leg * b1[1]]);
+    let half = det::cos(phi / 2.0);
+    let (far, r) = (leg / half, leg * det::tan(phi / 2.0));
+    let middle = [far * half, far * det::sin(phi / 2.0)];
+    let turn = std::f64::consts::PI - phi;
+    let on = |t: f64| {
+        if flat {
+            [0, 1].map(|i| one[i] + (two[i] - one[i]) * t)
+        } else {
+            // from the contact on the wall y = 0, straight below the centre, the short way round
+            let at = -std::f64::consts::FRAC_PI_2 - turn * t;
+            [middle[0] + r * det::cos(at), middle[1] + r * det::sin(at)]
+        }
+    };
+    assert!((on(0.0)[0] - b0[0] * leg).abs() < 1e-12 && (on(1.0)[1] - two[1]).abs() < 1e-12);
+    let steps = 40_000;
+    let mut volume = 0.0;
+    let mut from = on(0.0);
+    for i in 1..=steps {
+        let to = on(f64::from(i) / f64::from(steps));
+        let area = 0.5 * (from[0] * to[1] - from[1] * to[0]);
+        let p = [0, 1].map(|i| 0.5 * (from[i] + to[i]));
+        let (a, b) = (
+            low[0] * p[0] + low[1] * p[1],
+            high[0] * p[0] + high[1] * p[1],
+        );
+        // the sloped end starts on the plane `off` higher and goes over to the other one
+        let crosses = if a - b > off { off / (a - b) } else { 1.0 };
+        let under = |h: f64, rise: f64, u: f64| h * u * u + 2.0 / 3.0 * rise * u * u * u;
+        volume +=
+            area * (under(40.0 + off, b, crosses) + under(40.0, a, 1.0) - under(40.0, a, crosses));
+        from = to;
+    }
+    volume
+}
+
+/// A post's upright edge ends on one sloped face, and another one rises from it nearer than the
+/// round or chamfer is wide (#46616), on one side of the edge or on both: the blend is cut on up
+/// to that one too. It is held to the closed form ([`taken_off`]) and, every kind of blend, to the
+/// same blend made on the post before its top is sloped. It stopped on the first face carried on,
+/// and the part kept what hung over there, 1.9 of 81.3 in the first of these.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_blend_that_ends_on_a_sloped_face_runs_on_up_another_that_rises_within_it() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    // the last says whether a curvature-continuous round is right there too: some are refused, and
+    // at 0.0045 it still stops on the first face
+    for (degrees, leg, low, high, off, smooth) in [
+        // the edge between the two faces crosses both walls within the blend
+        (90.0, 2.0, [1.0, 0.0], [0.0, -0.5], 0.05, false),
+        (90.0, 2.0, [1.0, 0.0], [0.0, -0.5], 0.001, false),
+        (90.0, 2.0, [1.0, 0.0], [0.0, -0.5], 0.2, false),
+        (90.0, 2.0, [1.0, 0.0], [0.0, -0.5], 0.8, false),
+        (60.0, 2.0, [1.0, 0.2], [0.1, -0.5], 0.1, true),
+        (120.0, 2.0, [0.6, 0.9], [0.1, 0.1], 0.2, false),
+        (75.0, 3.25, [0.724, 1.427], [0.078, -0.184], 0.075, false),
+        (90.0, 0.8, [0.509, 1.517], [-0.048, 0.013], 0.08, false),
+        // and one of them alone
+        (90.0, 2.0, [1.0, -0.6], [0.0, 0.1], 0.3, false),
+        (90.0, 2.0, [-0.3, 0.8], [0.2, 0.1], 0.4, false),
+        (120.0, 1.5, [0.8, 0.0], [0.0, 0.4], 0.1, false),
+        (60.0, 3.0, [1.0, -0.9], [0.0, 0.0], 0.5, true),
+        (60.0, 2.6, [-0.12, 0.16], [-1.139, 1.124], 0.0045, false),
+        (28.0, 7.0, [0.218, 0.45], [0.045, 0.022], 1.222, true),
+        // where the blend's end stood level at the edge between the two faces
+        (90.0, 3.0, [1.0, 0.0], [0.5, 0.0], 0.3, false),
+        (135.0, 2.5, [-1.589, -0.191], [-0.497, -0.058], 0.25, false),
+        (90.0, 3.0, [1.0, -0.5], [0.5, 0.0], 0.3, false),
+        (135.0, 1.04, [-0.386, 1.553], [-0.037, 0.033], 0.25, false),
+    ] {
+        let phi = f64::to_radians(degrees);
+        let tangent = det::tan(phi / 2.0);
+        for (kind, size) in [
+            (Blend::Chamfer, leg),
+            (Blend::Round, leg * tangent),
+            (Blend::Chord, 2.0 * leg * det::sin(phi / 2.0)),
+            (Blend::Curvature, leg * tangent),
+        ] {
+            if kind == Blend::Curvature && !smooth {
+                continue;
+            }
+            for turn in [0.0, 0.7] {
+                let case = format!(
+                    "{kind:?} {size}, {degrees} degrees, {low:?} {high:?} {off}, turned {turn}"
+                );
+                let first = post(phi);
+                let e = edge_at(&first, [0.0, 0.0, 30.0]);
+                blend(&first, kind, &[e], &[size], &[], Corners::Filled).unwrap();
+                let first = sloped(first, low, high, off).volume(1e-11).unwrap();
+                let b = sloped(post(phi), low, high, off);
+                let before = b.volume(1e-11).unwrap();
+                let e = edge_at(&b, [0.0, 0.0, 20.0]);
+                turned(&b, turn);
+                if let Err(e) = blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
+                    wrong.push(format!("{case}: refused, {e:?}"));
+                    continue;
+                }
+                let valid = b.check(CheckLevel::All).unwrap().is_valid();
+                let after = b.volume(1e-11).unwrap();
+                let want = (kind != Blend::Curvature)
+                    .then(|| taken_off(phi, leg, kind == Blend::Chamfer, low, high, off));
+                // a curvature round's surface is fitted to the kernel's tolerance
+                let near = if kind == Blend::Curvature { 1e-4 } else { 1e-6 };
+                let off_closed_form = want.is_some_and(|w| (before - after - w).abs() > 1e-6);
+                if !valid || (after - first).abs() > near || off_closed_form {
+                    wrong.push(format!(
+                        "{case}: took {}, made first {}, closed form {want:?}, valid {valid}",
+                        before - after,
+                        before - first,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A hole through the arm's side under the slope, within the round's width (#41953): the fill
 /// would close it, so the round ends on the level top as before.
 #[test]
