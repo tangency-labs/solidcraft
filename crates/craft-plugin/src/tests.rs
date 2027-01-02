@@ -1217,6 +1217,23 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
 }
 
 #[test]
+fn an_item_tree_selection_runs_its_declared_entry_and_no_other_event_does() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"item-tree": {"bind": "/setups", "on_select": "make"}});
+    let runtime = parse(&value).unwrap().runtime.unwrap();
+    let declarations = runtime.ui.as_ref().unwrap();
+    let select =
+        ui::UiEvent { panel: "tools".into(), event: ui::EventKind::Select, path: "/setups".into(), row: Some("0001-S-s1".into()), value: None };
+    assert_eq!(declarations.action_command("sample", 0, &select), Ok("sample.make".into()));
+    let mut elsewhere = select.clone();
+    elsewhere.path = "/other".into();
+    assert!(declarations.action_command("sample", 0, &elsewhere).is_err(), "only the tree's own binding");
+    let mut edit = select.clone();
+    edit.event = ui::EventKind::Edit;
+    assert!(declarations.action_command("sample", 0, &edit).is_err(), "a tree declares no edit action");
+}
+
+#[test]
 fn panel_row_actions_preserve_opaque_ids_with_slashes() {
     let mut value = panel_manifest();
     value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"table":{
