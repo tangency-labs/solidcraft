@@ -46,6 +46,7 @@ pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
 pub mod kernel_case;
+mod later_names;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -6844,6 +6845,10 @@ impl Session {
                 pins.push((f.id, names));
             }
         }
+        // The bodies of the steps after an open sketch are read again when it is finished.
+        if self.later_steps_wait() {
+            made_bodies.extend(known);
+        }
         let axis_pins = self.piece_axes_to_keep();
         self.made_bodies = made_bodies;
         let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty() && axis_pins.is_empty();
@@ -7717,6 +7722,7 @@ impl Session {
             }
         }
         self.kept_sketches = kept_why;
+        self.number_pieces_past_later_bodies();
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
         let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
@@ -7934,6 +7940,7 @@ impl Session {
         if !continues_run {
             if self.deferred_dirty {
                 self.flush_deferred_edits_checked()?;
+                self.number_pieces_past_later_bodies();
                 self.settle_pattern_names();
             }
             self.clear_deferred_edits();
@@ -8079,6 +8086,7 @@ impl Session {
                 let background = std::mem::replace(&mut self.background_checks, false);
                 let finished = self.sketch_finish_pending && !self.model.is_stale();
                 self.refresh();
+                self.number_pieces_past_later_bodies();
                 if finished {
                     self.settle_pattern_names();
                 } else {
@@ -8238,6 +8246,9 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        if track_copy_appearances {
+            self.note_made_bodies();
+        }
         // The open sketch, and the design and model from before it was opened: what Finish Sketch
         // compares with, as the change was made in the commands before it.
         let opened = self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch);
@@ -8550,6 +8561,7 @@ impl Session {
                     if matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") || self.replacements != replacements {
                         self.renote_patterns();
                     } else if !render_only && !display_only && !is_save {
+                        self.number_pieces_past_later_bodies();
                         self.settle_pattern_names();
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
@@ -9392,7 +9404,8 @@ impl Session {
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
-            made_bodies: MadeBodies::new(),
+            // Not so those of the steps that wait for an open sketch: the model doesn't have them.
+            made_bodies: if self.later_steps_wait() { self.made_bodies.clone() } else { MadeBodies::new() },
             copies_made: self.copies_made.clone(),
             piece_axes_asked: Default::default(),
             split_picks_asked: self.split_picks_asked.clone(),
@@ -10785,6 +10798,10 @@ impl Session {
         self.ids = computed.ids;
         self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
+        // Read from that model. What only this session knows is of steps that wait for an open sketch.
+        for (id, made) in std::mem::replace(&mut self.made_bodies, computed.made_bodies) {
+            self.made_bodies.entry(id).or_insert(made);
+        }
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
