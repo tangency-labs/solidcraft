@@ -744,6 +744,26 @@ pub(crate) fn screw_sweep_faces(
     super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
 }
 
+/// A screw sweep whose pitch changes along its turns ([`solidcore_ops::sweep::screw_sweep_pitches`]):
+/// `pitches` are (turn, pitch) pairs, with the profile curve each face of the body comes from.
+pub(crate) fn screw_sweep_pitches(
+    profile: &[Profile],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    turns: f64,
+    pitches: &[(f64, f64)],
+    tolerance: f64,
+) -> Result<(Body, Vec<Option<usize>>)> {
+    if !pitches.iter().all(|(_, pitch)| screw_ok(origin, *pitch, turns, tolerance)) || unit(axis).is_none() {
+        return Err(Error::Argument);
+    }
+    let curves = ops_curves(profile);
+    let walls = solidcore_ops::sweep::ScrewWalls::Pieces;
+    super::call::ops_as("screw_sweep_pitches", &[], sweep_error, || {
+        solidcore_ops::sweep::screw_sweep_pitches(&curves, origin, axis, turns, pitches, tolerance, walls)
+    })
+}
+
 /// Whether `profile` lies in one half-plane through the axis: the screw sweep's own section test
 /// ([`solidcore_ops::sweep::screw_section_holds_axis`]).
 pub(crate) fn screw_section_holds_axis(profile: &[Profile], origin: [f64; 3], axis: [f64; 3]) -> Result<bool> {

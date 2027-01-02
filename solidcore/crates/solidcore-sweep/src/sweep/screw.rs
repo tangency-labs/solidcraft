@@ -161,6 +161,19 @@ struct Screw {
     turns: f64,
     angles: Vec<f64>,
     offsets: Vec<f64>,
+    /// A pitch that changes along the turns ([`screw_sweep_pitches`]): empty for one `pitch`
+    /// throughout.
+    rises: Vec<Rise>,
+}
+
+/// One knot of a pitch law: at `angle` the motion has lifted by `lift` and rises at the pitch
+/// `pitch`. Between two knots the pitch runs linearly from one to the other, so the lift is a
+/// quadratic there and its rate never jumps.
+#[derive(Clone, Copy)]
+struct Rise {
+    angle: f64,
+    pitch: f64,
+    lift: f64,
 }
 
 impl Screw {
@@ -172,7 +185,45 @@ impl Screw {
     }
 
     fn lift(&self, a: f64) -> f64 {
-        self.pitch * a / TAU
+        let Some(from) = self.rise_before(a) else {
+            return self.pitch * a / TAU;
+        };
+        from.lift + 0.5 * (from.pitch + self.pitch_at(a)) * (a - from.angle) / TAU
+    }
+
+    /// The last knot of the pitch law at or before `a` (its first for an angle before it);
+    /// `None` without a law.
+    fn rise_before(&self, a: f64) -> Option<Rise> {
+        let first = self.rises.first()?;
+        let before = self.rises.iter().rev().find(|r| r.angle <= a);
+        Some(*before.unwrap_or(first))
+    }
+
+    /// The pitch the motion rises at where it has turned by `a`.
+    fn pitch_at(&self, a: f64) -> f64 {
+        for pair in self.rises.windows(2) {
+            if let [from, to] = pair {
+                if a >= from.angle && a < to.angle {
+                    let t = (a - from.angle) / (to.angle - from.angle);
+                    return from.pitch + (to.pitch - from.pitch) * t;
+                }
+            }
+        }
+        match (self.rises.first(), self.rises.last()) {
+            (Some(first), Some(_)) if a < first.angle => first.pitch,
+            (_, Some(last)) => last.pitch,
+            _ => self.pitch,
+        }
+    }
+
+    /// The lift of the control point between the stations `t0` and `t1`: where the tangents of
+    /// the lift at the two meet. Under one pitch that is the lift at the middle angle.
+    fn middle_lift(&self, t0: f64, t1: f64) -> f64 {
+        let mid = 0.5 * (t0 + t1);
+        if self.rises.is_empty() {
+            return self.lift(mid);
+        }
+        self.lift(t0) + self.pitch_at(t0) * (mid - t0) / TAU
     }
 
     fn offset(&self, a: f64) -> f64 {
@@ -314,6 +365,24 @@ pub(crate) fn lift_error(half: f64) -> f64 {
     worst
 }
 
+/// How far the rational quadratic lift of a span of half-angle `half` strays from the true lift
+/// for a rate of lift that grows by one per radian, at most, beside what [`lift_error`] gives
+/// for the rate at the span's middle: the true lift there is `phi^2 / 2` (about `half^4 / 20`).
+fn growing_lift_error(half: f64) -> f64 {
+    let c = det::cos(half);
+    let mut worst: f64 = 0.0;
+    for i in 0..=2048 {
+        let s = f64::from(i) / 2048.0;
+        // the ends' lift is half^2 / 2 and the middle control point's its negative
+        let middle = 0.5 * (1.0 - s * s) * c;
+        let ends = 0.5 * (1.0 + s * s);
+        let lift = 0.5 * half * half * (ends - middle) / (ends + middle);
+        let phi = 2.0 * det::atan(det::tan(half / 2.0) * s);
+        worst = max2(worst, (lift - 0.5 * phi * phi).abs());
+    }
+    worst
+}
+
 /// How far, per unit change of offset across a span of half-angle `half`, the rational
 /// quadratic offset strays from the true offset turned with the profile, at most
 /// (about `h / 8`).
@@ -352,7 +421,7 @@ fn path(m: &Screw, p: Point3, st: &Stations) -> Vec<Point3> {
             let mid = 0.5 * (t0 + t1);
             d.push(
                 m.o + m.turn(radial + m.shift(mid), mid) * (1.0 / det::cos(st.half))
-                    + m.k * (axial + m.lift(mid)),
+                    + m.k * (axial + m.middle_lift(t0, t1)),
             );
         }
     }
@@ -1006,6 +1075,7 @@ fn screw_wall_on_chart(
         turns: (end - start) / TAU,
         angles: Vec::new(),
         offsets: Vec::new(),
+        rises: Vec::new(),
     };
     k.check_cancelled(OP)?;
     let net = screw_wall(&ordinary, &nurbs, &pieces)?;
@@ -1120,6 +1190,7 @@ fn screw_of(origin: Point3, axis: Vec3, pitch: f64, turns: f64, tolerance: f64) 
         turns,
         angles: Vec::new(),
         offsets: Vec::new(),
+        rises: Vec::new(),
     })
 }
 
@@ -1339,6 +1410,64 @@ pub fn screw_sweep_with_walls(
     for &(turn, offset) in law {
         m.angles.push(TAU * turn);
         m.offsets.push(offset);
+    }
+    sweep(k, profile, &mut m, tolerance, walls)
+}
+
+/// A screw sweep whose pitch changes along its turns (SolidCraft's, not the fork's; #24873): a
+/// spring with closed end turns. `pitches` are 1 to [`MAX_LAW`] pairs `(turn, pitch)`, turns
+/// strictly ascending within `[0, turns]`, pitches all of one sign; the pitch is linear between
+/// them and held before the first and after the last. The lift is its integral, so the walls
+/// run on tangent where the pitch starts or stops changing. The section keeps its attitude to the
+/// axis, as in [`screw_sweep`]. Its turns may not meet: every pitch must exceed the section's
+/// height along the axis when there is more than one turn.
+///
+/// # Errors
+///
+/// Those of [`screw_sweep_with_body`]; [`SolidError::InvalidInput`] for a law out of range or
+/// turns that meet.
+#[allow(clippy::too_many_arguments)]
+pub fn screw_sweep_pitches(
+    k: &mut Kernel,
+    profile: &[Curve],
+    origin: Point3,
+    axis: Vec3,
+    turns: f64,
+    pitches: &[(f64, f64)],
+    tolerance: f64,
+    walls: Walls,
+) -> Result<ScrewSweep> {
+    let Some(&(_, start)) = pitches.first() else {
+        return Err(bad("pitch law size out of range"));
+    };
+    let mut m = screw_of(origin, axis, start, turns, tolerance)?;
+    if pitches.len() > MAX_LAW {
+        return Err(bad("pitch law size out of range"));
+    }
+    // held from turn 0 to the law's first turn
+    let mut last = Rise {
+        angle: 0.0,
+        pitch: start,
+        lift: 0.0,
+    };
+    m.rises.push(last);
+    let mut prev: Option<f64> = None;
+    for &(turn, pitch) in pitches {
+        let ahead = (0.0..=turns).contains(&turn) && prev.is_none_or(|p| turn > p);
+        let sized = pitch.abs() > 1e-6 && pitch.abs() < MAX_COORD;
+        if !ahead || !sized || pitch.is_sign_negative() != start.is_sign_negative() {
+            return Err(bad("pitch law out of range"));
+        }
+        prev = Some(turn);
+        let angle = TAU * turn;
+        if angle > last.angle {
+            last = Rise {
+                angle,
+                pitch,
+                lift: last.lift + 0.5 * (last.pitch + pitch) * (angle - last.angle) / TAU,
+            };
+            m.rises.push(last);
+        }
     }
     sweep(k, profile, &mut m, tolerance, walls)
 }
@@ -1713,7 +1842,7 @@ fn span_width(rise: f64, tolerance: f64) -> Result<f64> {
 }
 
 /// The B-spline wall one profile curve sweeps over the consecutive pieces `group`, as a face
-/// of `brep`, its definition the screw motion over the curve.
+/// of `brep`, its definition the screw motion over the curve (`None`: it keeps none).
 fn wall_face(
     k: &mut Kernel,
     brep: &mut Brep,
@@ -1721,7 +1850,7 @@ fn wall_face(
     wall: &Nurbs,
     curve: &BSplineCurve,
     group: &[Stations],
-    motion: &ScrewMotion,
+    motion: Option<&ScrewMotion>,
 ) -> Result<FaceId> {
     let net = screw_wall(m, wall, group)?;
     let domain: Extent2d = net.natural_uv_domain();
@@ -1731,12 +1860,14 @@ fn wall_face(
         .flat_map(|st| std::iter::repeat_n(st.half, st.spans()))
         .collect();
     let mut surface = Surface::from(net);
-    surface.set_sweep_definition(ProceduralSweep::create(
-        curve,
-        motion.clone(),
-        &stations,
-        &halves,
-    )?);
+    if let Some(motion) = motion {
+        surface.set_sweep_definition(ProceduralSweep::create(
+            curve,
+            motion.clone(),
+            &stations,
+            &halves,
+        )?);
+    }
     with_face_env(k, brep, |k, brep, fenv| {
         p8::create_face_from_surface(k, brep, Some(surface), &domain, fenv)
     })
@@ -1877,7 +2008,15 @@ fn sweep_meeting_turns(
                 } else {
                     let bs = bspline_of(&piece)?;
                     let nurbs = nurbs_of(&piece)?;
-                    wall_face(k, brep, m, &nurbs, &bs, std::slice::from_ref(st), motion)?
+                    wall_face(
+                        k,
+                        brep,
+                        m,
+                        &nurbs,
+                        &bs,
+                        std::slice::from_ref(st),
+                        Some(motion),
+                    )?
                 };
                 walls.push((face, arc.curve));
             }
@@ -1902,6 +2041,30 @@ fn sweep_meeting_turns(
         })?;
     }
     Ok(walls)
+}
+
+/// How fast the rate of lift changes between the angles `a0` and `a1`, two neighbouring breaks of
+/// the pitch law's walls: the pitch is linear between them.
+fn rise_growth(m: &Screw, a0: f64, a1: f64) -> f64 {
+    // read a little inside, as the pitch at a break belongs to the piece after it
+    let width = a1 - a0;
+    let (p0, p1) = (m.pitch_at(a0 + 0.25 * width), m.pitch_at(a0 + 0.75 * width));
+    (p1 - p0).abs() / (TAU * 0.5 * width)
+}
+
+/// The pitch the motion keeps from the angle `a0` to `a1`; `None` where it changes between them.
+fn steady_pitch(m: &Screw, a0: f64, a1: f64) -> Option<f64> {
+    let pitch = m.pitch_at(a0);
+    // the knots past `a0`, up to the first at or past `a1`: the pitch runs to each in turn
+    for knot in m.rises.iter().filter(|r| r.angle > a0) {
+        if knot.pitch != pitch {
+            return None;
+        }
+        if knot.angle >= a1 {
+            break;
+        }
+    }
+    Some(pitch)
 }
 
 /// The faces of a sweep whose turns do not meet: each profile curve's wall in pieces (one per
@@ -1930,14 +2093,16 @@ fn sweep_pieces(
     // half turn within a sixteenth of a turn of one is left out.
     let total = m.total;
     let mut breaks = vec![0.0];
-    for &a in &m.angles {
-        if a > 0.0 && a < total {
-            breaks.push(a);
-        }
-    }
+    let knots = || {
+        m.angles
+            .iter()
+            .copied()
+            .chain(m.rises.iter().map(|r| r.angle))
+    };
+    breaks.extend(knots().filter(|&a| a > 0.0 && a < total));
     let mut half = 0.5 * TAU;
     while cylinders && half < total - TAU / 16.0 {
-        let near = m.angles.iter().any(|&a| (a - half).abs() < TAU / 16.0);
+        let near = knots().any(|a| (a - half).abs() < TAU / 16.0);
         if !near {
             breaks.push(half);
         }
@@ -1945,7 +2110,11 @@ fn sweep_pieces(
     }
     breaks.push(total);
     breaks.sort_by(f64::total_cmp);
-    let rise = m.pitch.abs() / TAU;
+    let rise = m
+        .rises
+        .iter()
+        .fold(m.pitch.abs(), |most, r| max2(most, r.pitch.abs()))
+        / TAU;
     let h = span_width(rise, tolerance)?;
     let mut pieces = Vec::new();
     let mut spans = 0.0;
@@ -1955,8 +2124,17 @@ fn sweep_pieces(
         };
         // Where the offset changes, its spans are narrower still.
         let rate = (m.offset(b1) - m.offset(b0)).abs() / (b1 - b0);
+        // And where the pitch does, by what its change adds.
+        let growth = if m.rises.is_empty() {
+            0.0
+        } else {
+            rise_growth(m, b0, b1)
+        };
         let mut piece = h;
-        while rise * lift_error(0.5 * piece) + rate * piece * offset_error(0.5 * piece) > tolerance
+        while rise * lift_error(0.5 * piece)
+            + rate * piece * offset_error(0.5 * piece)
+            + growth * growing_lift_error(0.5 * piece)
+            > tolerance
             && piece > 1e-4
         {
             piece *= 0.99;
@@ -1975,7 +2153,7 @@ fn sweep_pieces(
     // face. A cylinder wall keeps its half-turn faces either way.
     let joined = walls_layout == Walls::Joined;
     let mut faces = Vec::new();
-    for group in pieces.chunk_by(|a, _| joined && !m.angles.contains(&a.end)) {
+    for group in pieces.chunk_by(|a, _| joined && !knots().any(|b| b == a.end)) {
         let (Some(first), Some(last)) = (group.first(), group.last()) else {
             continue;
         };
@@ -2003,7 +2181,23 @@ fn sweep_pieces(
                 }
                 continue;
             }
-            let face = wall_face(k, brep, m, wall, nurbs, group, motion)?;
+            let face = if m.rises.is_empty() {
+                wall_face(k, brep, m, wall, nurbs, group, Some(motion))?
+            } else {
+                // Where the pitch holds, the wall is a true screw surface: that of the curve
+                // moved along the axis to where a motion of that pitch from turn 0 has it. Where
+                // it changes, the wall is no screw surface and keeps no definition.
+                match steady_pitch(m, t0, t1) {
+                    Some(pitch) => {
+                        let shift = m.lift(t0) - pitch * t0 / TAU;
+                        let moved = moved_copy(k, &Curve::from(nurbs.clone()), shift, m.k)?;
+                        let motion = ScrewMotion::new(m.o, m.k, pitch, None)?;
+                        let nurbs = bspline_of(&moved)?;
+                        wall_face(k, brep, m, wall, &nurbs, group, Some(&motion))?
+                    }
+                    None => wall_face(k, brep, m, wall, nurbs, group, None)?,
+                }
+            };
             faces.push((face, c));
         }
     }
@@ -2365,8 +2559,11 @@ fn sweep(
     };
     let motion = ScrewMotion::new(m.o, m.k, m.pitch, law)?;
     let curves = profile.iter().map(bspline_of).collect::<Result<Vec<_>>>()?;
-    // The section's turns meet only with no radial law, in one half-plane of the axis.
-    let meeting = if m.offsets.is_empty() {
+    // The section's turns meet only with no radial law, in one half-plane of the axis. Under a
+    // pitch law they must keep clear.
+    let meeting = if !m.rises.is_empty() {
+        None
+    } else if m.offsets.is_empty() {
         let e = farthest * (1.0 / reach);
         if plane_nearest(&walls, m.o, m.k, e, reach).is_some() {
             overlap::arrange(k, profile, m.o, m.k, e, m.pitch, m.turns, tol_b)?
@@ -2396,7 +2593,16 @@ fn sweep(
             (min2(lo, z), max2(hi, z))
         },
     );
-    let turns_near = m.turns > 1.0 && m.pitch.abs() - (z_max - z_min) <= 4.0 * tol_b;
+    let least = m
+        .rises
+        .iter()
+        .fold(m.pitch.abs(), |least, r| min2(least, r.pitch.abs()));
+    let turns_near = m.turns > 1.0 && least - (z_max - z_min) <= 4.0 * tol_b;
+    if turns_near && !m.rises.is_empty() && !(least - (z_max - z_min) > tol_b) {
+        return Err(bad(
+            "neighbouring turns meet where the pitch is least: a sweep whose pitch changes needs a gap between its turns",
+        ));
+    }
     let stitch_tol = match &meeting {
         None if turns_near => Some(0.5 * tol_b),
         None => None,

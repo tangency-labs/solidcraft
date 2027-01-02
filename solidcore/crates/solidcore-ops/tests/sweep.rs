@@ -37,7 +37,8 @@ use solidcore_ops::sweep::{
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
-    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
+    screw_sweep_pitches, screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions,
+    ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -654,6 +655,83 @@ fn screw_sweep_faces_list_each_face_with_its_profile_curve() {
         body.counts().unwrap(),
         "the same body"
     );
+}
+
+/// A spring with closed ends: the pitch runs from 2.02 over the first turn to 5 over the next, and
+/// back at the other end. The section stays in the plane through the axis, so by Pappus's theorem
+/// the volume is its area times its centre's way round the axis, whatever the pitch does. The lift
+/// is the area under the pitch: 2.02 + 3.51 + 4 x 5 + 3.51 + 2.02 = 31.06 over the 8 turns.
+#[test]
+fn a_screw_sweep_whose_pitch_changes_keeps_the_volume_and_climbs_the_area_under_it() {
+    let law = [
+        (1.0, 2.02),
+        (2.0, 5.0),
+        (6.0, 5.0),
+        (7.0, 2.02),
+        (8.0, 2.02),
+    ];
+    let square = polygon(&[
+        [9.0, 0.0, -1.0],
+        [11.0, 0.0, -1.0],
+        [11.0, 0.0, 1.0],
+        [9.0, 0.0, 1.0],
+    ]);
+    let round = vec![circle(
+        [10.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        1.0,
+    )];
+    for (name, section, area) in [("square", &square, 4.0), ("round", &round, PI)] {
+        for turned in [1.0, -1.0] {
+            let law = law.map(|(turn, pitch)| (turn, turned * pitch));
+            let (body, curves) =
+                screw_sweep_pitches(section, [0.0; 3], Z, 8.0, &law, 1e-5, ScrewWalls::Pieces)
+                    .unwrap();
+            let want = area * TAU * 10.0 * 8.0;
+            let got = body.volume(1e-9).unwrap();
+            assert!(rel(got, want) < 1e-7, "{name}: {got} against {want}");
+            assert_eq!(curves.len(), body.counts().unwrap()[0], "{name}");
+            assert_eq!(curves.iter().filter(|c| c.is_none()).count(), 2, "{name}");
+            let (lo, hi) = body.bounds().unwrap();
+            let (lo, hi) = if turned > 0.0 {
+                (lo[2], hi[2])
+            } else {
+                (-hi[2], -lo[2])
+            };
+            assert!(
+                (lo + 1.0).abs() < 1e-4 && (hi - 32.06).abs() < 1e-4,
+                "{name}: {lo} to {hi}"
+            );
+        }
+    }
+    // One pitch throughout is the plain sweep: the same faces and volume.
+    let steady = screw_sweep_pitches(
+        &square,
+        [0.0; 3],
+        Z,
+        3.0,
+        &[(0.0, 5.0)],
+        1e-5,
+        ScrewWalls::Pieces,
+    );
+    let (steady, _) = steady.unwrap();
+    let plain = screw_sweep(&square, [0.0; 3], Z, 5.0, 3.0, None, 1e-5).unwrap();
+    assert_eq!(steady.counts().unwrap(), plain.counts().unwrap());
+    assert!(rel(steady.volume(1e-9).unwrap(), plain.volume(1e-9).unwrap()) < 1e-12);
+    // Turns that touch, or a law out of range, are refused.
+    for law in [
+        vec![(0.0, 2.0), (1.0, 5.0)],
+        vec![(0.0, 5.0), (1.0, -5.0)],
+        vec![(1.0, 5.0), (1.0, 6.0)],
+        vec![(0.0, 5.0), (4.0, 6.0)],
+        vec![(0.0, 0.0)],
+        vec![(0.0, f64::NAN)],
+        vec![],
+    ] {
+        let made = screw_sweep_pitches(&square, [0.0; 3], Z, 3.0, &law, 1e-5, ScrewWalls::Pieces);
+        assert!(made.is_err(), "{law:?}");
+    }
 }
 
 /// A screw sweep's walls go into the record as their definitions (`sweep` faces on their nets)

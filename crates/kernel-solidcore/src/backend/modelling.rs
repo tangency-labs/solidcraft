@@ -158,9 +158,11 @@ impl Modelling for Solidcore {
     }
 
     fn sweep_helix(&self, plane: &Plane, region: &Region2, h: &Helix<'_>) -> Result<Body> {
-        match h.law {
-            None => crate::helix::sweep_helix(plane, region, h.origin, h.axis, h.pitch, h.turns),
-            Some(law) => crate::helix::sweep_helix_radial(plane, region, h.origin, h.axis, h.pitch, h.turns, law, h.continuous_flanks),
+        match (h.law, h.pitches) {
+            (Some(_), Some(_)) => Err(crate::KernelError::Invalid("helix: a radial law and a changing pitch are not swept together".into())),
+            (None, Some(pitches)) => crate::helix::sweep_helix_pitches(plane, region, h.origin, h.axis, h.turns, pitches),
+            (None, None) => crate::helix::sweep_helix(plane, region, h.origin, h.axis, h.pitch, h.turns),
+            (Some(law), None) => crate::helix::sweep_helix_radial(plane, region, h.origin, h.axis, h.pitch, h.turns, law, h.continuous_flanks),
         }
     }
 

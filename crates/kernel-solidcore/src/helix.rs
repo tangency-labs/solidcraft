@@ -101,6 +101,24 @@ pub fn sweep_helix_radial(
     crate::smlib_sweeps::screw_radial(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns, law, continuous_flanks)
 }
 
+/// [`sweep_helix`] with a pitch that changes along the turns: linear between `pitches`'
+/// (turn, pitch) pairs, turns ascending within [0, `turns`], pitches of one sign, held before the
+/// first and after the last. A spring with closed end turns (#24873). Neighbouring turns must stay
+/// clear of each other wherever along the coil the pitch is least.
+pub fn sweep_helix_pitches(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, turns: f64, pitches: &[(f64, f64)]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "sweep_helix_pitches");
+    let Some(least) = pitches.iter().map(|(_, p)| *p).reduce(|a, b| if b.abs() < a.abs() { b } else { a }) else {
+        return Err(KernelError::Invalid("helix: a changing pitch needs at least one pitch".into()));
+    };
+    let ascending = pitches.windows(2).all(|w| matches!(w, [a, b] if b.0 > a.0));
+    if !ascending || pitches.iter().any(|(t, p)| !((0.0..=turns).contains(t) && p.is_finite() && p.signum() == least.signum())) {
+        return Err(KernelError::Invalid("helix: the pitches' turns must ascend within the sweep's turns and the pitches have one sign".into()));
+    }
+    let (k, profile) = helix_profile(region, axis_origin, axis, least, turns)?;
+    check_turns(plane, &profile, axis_origin, k, least, turns, false)?;
+    crate::smlib_sweeps::screw_pitches(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, turns, pitches)
+}
+
 /// A helical sweep's axis and profile (the region's outer loop), checked: finite turns and
 /// pitch, and an area.
 fn helix_profile(region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<(Vec3, crate::numbered::NumberedLoop)> {
