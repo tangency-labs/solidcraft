@@ -41,6 +41,8 @@ pub struct Run(Arc<Mutex<Log>>);
 struct Log {
     events: Vec<Event>,
     known: std::collections::HashSet<u64>,
+    /// How many edges the record has that each body read in the run was made from.
+    read: std::collections::HashMap<u64, usize>,
 }
 
 impl Run {
@@ -59,6 +61,7 @@ impl Run {
     pub fn take(&self) -> Vec<Event> {
         let mut log = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         log.known.clear();
+        log.read.clear();
         std::mem::take(&mut log.events)
     }
 
@@ -72,6 +75,12 @@ impl Run {
             _ => {}
         }
         log.events.push(e);
+    }
+
+    /// How many edges the record has that body `id` was read from in the run; `None` for one it
+    /// was not read in.
+    fn edges_read(&self, id: u64) -> Option<usize> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).read.get(&id).copied()
     }
 
     /// Whether the run knows body `id`: made from a record in it, or by an operation it traced.
@@ -156,6 +165,9 @@ pub(crate) fn imported(r: &Result<Brep>, record: &b::Brep, trusted: bool, keepin
         return;
     }
     if let Ok(body) = r {
+        if let Some(run) = current() {
+            run.0.lock().unwrap_or_else(PoisonError::into_inner).read.insert(body.id, record.edges.len());
+        }
         push(Event::Import { id: body.id, record: Box::new(record.clone()), trusted, keeping_splines });
     }
 }
@@ -222,7 +234,9 @@ pub(crate) enum PickKind {
     NearestFace,
 }
 
-/// What one point picked: the entity's index in the body's list of its kind, and where it is
+/// What one point picked: the entity's index (an edge's in the record a replay has the body from:
+/// the one it was read from in the run, or else the one it is written as; any other's in the
+/// body's list of its kind), and where it is
 /// (an edge's end points, a vertex's point), or why it picked none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pick {
@@ -240,7 +254,8 @@ impl Pick {
 /// The points of a pick on `body` and what each picked: `{"points", "tolerance", "picked"}`,
 /// each of `picked` `{"index", "at"}` or `{"miss"}`.
 pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance: f64) -> Value {
-    let picked = match crate::core::picked::picks(body.core(), kind, points, tolerance) {
+    let read = current().and_then(|run| run.edges_read(body.id));
+    let picked = match crate::core::picked::picks(body.core(), read, kind, points, tolerance) {
         Ok(p) => Value::Array(
             p.into_iter()
                 .map(|p| match (p.index, p.miss) {
@@ -259,9 +274,20 @@ pub(crate) fn picks(body: &Brep, kind: PickKind, points: &[[f64; 3]], tolerance:
     json!({"kind": kind, "points": points, "tolerance": tolerance, "picked": picked})
 }
 
-/// As [`picks`], for edges the operation picked itself: `indices`, one for each of `points`.
-pub(crate) fn resolved_edges(points: &[[f64; 3]], tolerance: f64, indices: &[usize]) -> Value {
-    let picked: Vec<Value> = indices.iter().map(|i| json!({"index": i, "at": []})).collect();
+/// As [`picks`], for edges the operation picked itself: `indices` in the own list of `body`, one for
+/// each of `points`, traced as [`picks`] traces them, each at its place in the record a replay reads.
+pub(crate) fn resolved_edges(body: &Brep, points: &[[f64; 3]], tolerance: f64, indices: &[usize]) -> Value {
+    let read = current().and_then(|run| run.edges_read(body.id));
+    let picked: Value = match crate::core::picked::places_in_record(body.core(), read, indices) {
+        Ok(places) => places
+            .into_iter()
+            .map(|place| match place {
+                Some(i) => json!({"index": i, "at": []}),
+                None => json!({"miss": "none"}),
+            })
+            .collect(),
+        Err(e) => json!({"error": e.to_string()}),
+    };
     json!({"kind": "edge", "points": points, "tolerance": tolerance, "picked": picked})
 }
 
@@ -372,20 +398,26 @@ mod tests {
         );
     }
 
+    /// The square of 10 with its corner at (10, 10) cut off along x + y = 16.
+    fn cut_square() -> Brep {
+        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
+        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
+        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
+        Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap()
+    }
+
     /// A pick at a corner is equally near two edges: the trace names the one that moved, the first in
     /// the face's loop order, not the first in the body's list. A square with a corner cut off lists
     /// the cut's own edge last, though it lies between two others. The edge moves off both its
     /// corners, so neither end recorded for it is left.
     #[test]
     fn a_pull_back_picked_at_a_corner_names_the_edge_moved() {
-        let square = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]];
-        let lines: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
-        let cut = Curve::Line { start: [12.0, 4.0, 0.0], end: [4.0, 12.0, 0.0] };
-        let sheet = Brep::planar_faces(&lines).unwrap().trim_by_dropped_curves(&[vec![cut]], &[[3.0, 3.0, 0.0]], 1e-3).unwrap();
+        let sheet = cut_square();
         let along = sheet.core().face_loops(&sheet.core().own_order(), 0).unwrap().concat();
         assert_eq!(along.len(), 5);
         assert!(!along.is_sorted(), "the list runs along the loop: {along:?}");
-        let corners: Vec<[f64; 3]> = sheet.to_native().unwrap().vertices.iter().map(|v| v.point).collect();
+        let record = sheet.to_native().unwrap();
+        let corners: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
         assert_eq!(corners.len(), 5);
         for corner in corners {
             let run = Run::new();
@@ -401,9 +433,55 @@ mod tests {
                 .unwrap();
             let ends: Vec<[f64; 3]> = serde_json::from_value(params["edges"]["picked"][0]["at"].clone()).unwrap();
             assert_eq!(ends.len(), 2, "{params}");
+            // the index is the edge's in the record the sheet is written as, where a replay reads it
+            let index = params["edges"]["picked"][0]["index"].as_u64().unwrap() as usize;
+            for v in record.edges[index].vertices {
+                let p = record.vertices[v as usize].point;
+                assert!(ends.iter().any(|q| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9)), "{corner:?}: edge {index}, {params}");
+            }
             for end in ends {
                 assert!(!left.iter().any(|v| v.point.iter().zip(end).all(|(a, b)| (a - b).abs() < 1e-6)), "{corner:?}: {params}");
             }
+        }
+    }
+
+    /// A sheet read in the run from a record that lists its two holes the other way round: an edge
+    /// picked has its index in the record read, the one the trace gives a replay. (This sheet is
+    /// written in that order again, so the place in the written record would do here too.)
+    #[test]
+    fn a_pick_on_a_sheet_read_in_the_run_is_in_the_record_read() {
+        let square = |a: f64, z: f64| {
+            let p = [[a, a, 0.0], [z, a, 0.0], [z, z, 0.0], [a, z, 0.0]];
+            (0..4).map(move |i| Curve::Line { start: p[i], end: p[(i + 1) % 4] })
+        };
+        let sheet = Brep::planar_faces(&square(0.0, 20.0).chain(square(4.0, 8.0)).chain(square(12.0, 16.0)).collect::<Vec<_>>()).unwrap();
+        let mut record = sheet.to_native().unwrap();
+        assert_eq!((record.faces.len(), record.faces[0].loops.len(), record.edges.len()), (1, 3, 12));
+        record.faces[0].loops.swap(1, 2);
+        for u in record.edges.iter_mut().flat_map(|e| &mut e.uses) {
+            u.r#loop = [0, 2, 1][u.r#loop as usize];
+        }
+        let record = record.canonical().unwrap().brep;
+        // the middles of a side of each hole and of one of the outline
+        for (op, at) in [("extend_hole", [6.0, 4.0, 0.0]), ("extend_hole", [14.0, 12.0, 0.0]), ("shrink_sheet", [10.0, 0.0, 0.0])] {
+            let run = Run::new();
+            run.within(|| {
+                let read = Brep::from_record(&record, true).unwrap();
+                if op == "extend_hole" { read.extend_hole(&[at], 1e-3, 1.0) } else { read.shrink_sheet(&[at], 1e-3, 1.0) }
+            })
+            .unwrap();
+            let events = run.take();
+            let params = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::Call { op: o, params, .. } if *o == op => Some(params),
+                    _ => None,
+                })
+                .unwrap();
+            let index = params["edges"]["picked"][0]["index"].as_u64().unwrap() as usize;
+            let [a, b] = record.edges[index].vertices.map(|v| record.vertices[v as usize].point);
+            let middle: [f64; 3] = std::array::from_fn(|i| (a[i] + b[i]) / 2.0);
+            assert!(middle.iter().zip(at).all(|(m, p)| (m - p).abs() < 1e-9), "{op}: edge {index}, {middle:?}");
         }
     }
 
@@ -426,12 +504,54 @@ mod tests {
                 _ => None,
             });
             let moved = crate::core::trim::flat_sheet_edges(sheet.core(), &points, 0.01).unwrap();
-            let picked: Vec<Value> = moved.iter().map(|i| json!({"index": i, "at": []})).collect();
+            let places = places(&sheet, &moved);
+            let picked: Vec<Value> = places.iter().map(|i| json!({"index": i, "at": []})).collect();
             assert_eq!(recorded, Some(json!({"kind": "edge", "points": points, "tolerance": 0.01, "picked": picked})));
             let again = picks(&sheet, PickKind::NearestEdge, &points, 0.01);
             let indices: Vec<&Value> = again["picked"].as_array().unwrap().iter().map(|p| &p["index"]).collect();
-            assert_eq!(json!(indices), json!(moved));
+            assert_eq!(json!(indices), json!(places));
         }
+    }
+
+    /// The edges `own` of `sheet`'s own list, each found by its end points in the record the sheet is
+    /// written as: where a replay reads the edges of a trace.
+    fn places(sheet: &Brep, own: &[usize]) -> Vec<usize> {
+        let near = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+        let lists = sheet.core().adjacency(&sheet.core().own_order()).unwrap();
+        let record = sheet.to_native().unwrap();
+        own.iter()
+            .map(|&e| {
+                let ends = lists.edge_vertices[e].unwrap().map(|v| lists.vertex_points[v]);
+                let is_it = |r: &b::Edge| {
+                    let [p, q] = r.vertices.map(|v| record.vertices[v as usize].point);
+                    (near(&p, &ends[0]) && near(&q, &ends[1])) || (near(&p, &ends[1]) && near(&q, &ends[0]))
+                };
+                record.edges.iter().position(is_it).unwrap()
+            })
+            .collect()
+    }
+
+    /// A square with a corner cut off lists the cut's own edge last, and its record lists its edges in
+    /// another order: two edges moved at once, one of them the cut's, are traced at their places in the
+    /// record, which a replay reads, not in the sheet's own list.
+    #[test]
+    fn edges_moved_together_are_traced_at_their_places_in_the_record() {
+        let sheet = cut_square();
+        let count = sheet.to_native().unwrap().edges.len();
+        let all: Vec<usize> = (0..count).collect();
+        assert_ne!(places(&sheet, &all), all, "the record lists the edges as the sheet does");
+        // the middles of the cut and of a side it ends on
+        let points = [[8.0, 8.0, 0.0], [10.0, 3.0, 0.0]];
+        let run = Run::new();
+        run.within(|| sheet.extend_flat_sheet(&points, 1e-3, 1.0)).unwrap().unwrap();
+        let events = run.take();
+        let traced = events.iter().find_map(|e| match e {
+            Event::Call { op: "extend_flat_sheet", params, .. } => Some(params["edges"]["picked"].clone()),
+            _ => None,
+        });
+        let moved = crate::core::trim::flat_sheet_edges(sheet.core(), &points, 1e-3).unwrap();
+        let want: Vec<Value> = places(&sheet, &moved).iter().map(|i| json!({"index": i, "at": []})).collect();
+        assert_eq!(traced, Some(json!(want)));
     }
 
     /// Two runs traced side by side on two threads keep their own events: each has its own

@@ -1,5 +1,5 @@
 //! An edge that runs along both sides of a narrow place, one that bends tightly away from its ends
-//! and its middle, and one with a corner within it or where it closes.
+//! and its middle, and one with a corner within it or where it closes: of an outline, and of a hole.
 
 use super::super::crossings::crosses_itself;
 use super::*;
@@ -502,4 +502,210 @@ fn a_curve_that_crosses_itself_is_told() {
     let arch = cubic([[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]]);
     assert!(!crosses_itself(&k, &arch, TOL).unwrap());
     assert!(!crosses_itself(&k, &arc(0.0, 0.0, 5.0, 0.0, 360.0), TOL).unwrap());
+}
+
+/// The face on `surface` bounded by `outline`, with the hole `hole` drawn round counter-clockwise
+/// (so its loop runs the other way along it), in one edge or several, each from the last one's end.
+pub(super) fn with_hole(
+    k: &mut Kernel,
+    surface: Surface,
+    outline: Vec<(Curve, OrientType)>,
+    hole: Vec<Curve>,
+) -> (Brep, FaceId) {
+    let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    b.set_tolerance(TOL);
+    let g = Grown {
+        surface,
+        domain,
+        counts: vec![outline.len(), hole.len()],
+        curves: outline
+            .into_iter()
+            .chain(hole.into_iter().rev().map(|c| (c, OrientType::Opposite)))
+            .map(|(curve, orientation)| NewCurve {
+                from: None,
+                curve,
+                orientation,
+            })
+            .collect(),
+        run_on: Vec::new(),
+        tol: TOL,
+    };
+    let built = build_into(k, &mut b, g).unwrap();
+    assert!(
+        check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref)
+            .unwrap()
+            .is_valid()
+    );
+    (b, built.face)
+}
+
+/// The level sheet from (-30, -30) to (30, 40), 60 by 70 = 4200, less `hole`.
+fn sheet_with(k: &mut Kernel, hole: Curve) -> (Brep, FaceId) {
+    let domain = Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0);
+    let one = Vec2::new(1.0, 1.0);
+    let surface = Surface::from(Plane::new(LEVEL.from, LEVEL.x, LEVEL.y, one, &domain));
+    let outline = rectangle(-30.0, -30.0, 30.0, 40.0)
+        .into_iter()
+        .map(|c| (c, OrientType::Same))
+        .collect();
+    with_hole(k, surface, outline, vec![hole])
+}
+
+/// The hole of [`a_closed_edge_with_a_waist_is_pulled_back_half_its_width`]'s outline, one edge
+/// 30 - 4h + 14 pi long round 100 + 10h + 17 pi. Moved `d` into it, it takes its length times `d`
+/// less pi d^2 off the hole, up to h, where the sides of its waist meet: past it the hole would
+/// cross itself, the longest h. Moved into the face, the waist opens and the hole takes its length
+/// times `d` and pi d^2 more, up to 1, the radius of the four corners of the waist: folded there.
+#[test]
+fn a_hole_with_a_waist_moves_half_its_width_into_itself() {
+    let mut k = Kernel::default();
+    let h = 0.6;
+    let head = [
+        On(3.0),
+        Left(3.0),
+        On(1.0),
+        Left(3.0),
+        On(2.0 - h),
+        Right(1.0),
+        On(3.0),
+        Right(1.0),
+        On(2.0 - h),
+        Left(3.0),
+        On(1.0),
+        Left(3.0),
+        On(3.0),
+    ];
+    let round = [head, head].concat();
+    let s = sheet_with(
+        &mut k,
+        LEVEL.curve(&drawn([0.0, 18.0], [-1.0, 0.0], &round)),
+    );
+    let at = [[0.0, 18.0]];
+    let whole = 100.0 + 10.0 * h + 17.0 * PI;
+    let long = 30.0 - 4.0 * h + 14.0 * PI;
+    for d in [0.5 * h, 0.9 * h, -0.5] {
+        let (a, added) = moved(&mut k, &s, &at, d);
+        let want = 4200.0 - (whole - long * d + PI * d * d);
+        assert!((a - want).abs() < TOL * long, "{d}: {a} not {want}");
+        assert_eq!(added, 0);
+    }
+    for (d, kind, most) in [
+        (h, ExtendRefusal::CrossesItself, h),
+        (2.0 * h, ExtendRefusal::CrossesItself, h),
+        (-1.5, ExtendRefusal::Folds, 1.0),
+    ] {
+        let (why, l) = refused(&mut k, &s, &at, d);
+        assert_eq!(why, kind, "{d}");
+        assert!(l.is_some_and(|l| l < most && most - l < 2e-4), "{d}: {l:?}");
+    }
+}
+
+/// A hole round three sides of a head on a neck `2 h` wide, [`necked`]'s: the face runs into it
+/// from below. Drawn round, it runs along that head from (-8, 6) to (8, 6) and back outside it,
+/// 22 by 19 with corners of radius 3: 382 + 9 pi less the head and neck, 52 + 10h + 8 pi, so
+/// 330 - 10h + pi, and 74 - 4h + 14 pi long. Moved `d` into the face it takes its length times `d`
+/// and pi d^2 more, up to h, where the neck of the face is gone.
+#[test]
+fn a_hole_round_a_neck_of_the_face_is_pulled_back_half_its_width() {
+    let mut k = Kernel::default();
+    let h = 1.0;
+    let round = [
+        On(7.0 - h),
+        Left(1.0),
+        On(3.0),
+        Left(1.0),
+        On(2.0 - h),
+        Right(3.0),
+        On(1.0),
+        Right(3.0),
+        On(6.0),
+        Right(3.0),
+        On(1.0),
+        Right(3.0),
+        On(2.0 - h),
+        Left(1.0),
+        On(3.0),
+        Left(1.0),
+        On(7.0 - h),
+        Left(3.0),
+        On(13.0),
+        Left(3.0),
+        On(16.0),
+        Left(3.0),
+        On(13.0),
+        Left(3.0),
+    ];
+    let s = sheet_with(&mut k, LEVEL.curve(&drawn([-8.0, 6.0], [1.0, 0.0], &round)));
+    let at = [[0.0, 25.0]];
+    let whole = 330.0 - 10.0 * h + PI;
+    let long = 74.0 - 4.0 * h + 14.0 * PI;
+    for d in [0.5 * h, 0.9 * h] {
+        let (a, _) = moved(&mut k, &s, &at, -d);
+        let want = 4200.0 - (whole + long * d + PI * d * d);
+        assert!((a - want).abs() < TOL * long, "{d}: {a} not {want}");
+    }
+    let (why, l) = refused(&mut k, &s, &at, -2.0 * h);
+    assert_eq!(why, ExtendRefusal::CrossesItself);
+    assert!(l.is_some_and(|l| l < h && h - l < 1e-4), "{l:?}");
+}
+
+/// [`a_closed_edge_with_a_corner_where_it_closes_is_refused_for_it`]'s drop as a hole, moved into
+/// itself and into the face, by a little and by far too much: the corner is why.
+#[test]
+fn a_hole_with_a_corner_where_it_closes_is_refused_for_it() {
+    let mut k = Kernel::default();
+    let drop = [[0.0, 0.0], [10.0, 10.0], [-10.0, 10.0], [0.0, 0.0]].map(|p| LEVEL.at(p));
+    let drop = Curve::from(crate::primitive::api_curves::create_curve(&drop).unwrap());
+    let (b, f) = sheet_with(&mut k, drop);
+    let e = LEVEL.edge(&k, &b, [0.0, 7.5]);
+    for d in [0.5, 50.0] {
+        for out in [
+            shrink_trim(&mut k, &b, f, &[e], d),
+            extend_hole_trim(&mut k, &b, f, &[e], d),
+        ] {
+            match out {
+                Err(SolidError::Unsupported { reason, .. }) => {
+                    assert!(reason.contains("a corner where it closes"), "{d}: {reason}");
+                }
+                other => panic!("{d}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+}
+
+/// A smooth hole in a whole tube (radius 10, 20 high, its seam at (10, 0)), 4 by 4 about the point
+/// 8 round from the ruling (0, 10) toward the seam, 5 pi round from it, and 10 up. Moved 4 into the
+/// face it takes its length times 4 and 16 pi more. Its nearest side is 10 round from that ruling,
+/// so it reaches the seam at 5 pi - 10 = 5.7079..., while the rims are 8 from it: refused by 7 for
+/// the seam, which nobody sees, the longest up to it.
+#[test]
+fn a_hole_in_a_tube_is_refused_where_it_reaches_the_seam() {
+    let mut k = Kernel::default();
+    let hole = drawn(
+        [-8.0, 8.0],
+        [1.0, 0.0],
+        &[Left(2.0), Left(2.0), Left(2.0), Left(2.0)],
+    );
+    let outline = vec![
+        (seam::circle(0.0, 10.0), OrientType::Same),
+        (line([10.0, 0.0, 0.0], [10.0, 0.0, 20.0]), OrientType::Same),
+        (seam::circle(20.0, 10.0), OrientType::Opposite),
+        (line([10.0, 0.0, 20.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let surface = seam::round_surface(&k, 10.0, 10.0, 20.0);
+    let hole = on_half_cylinder(&hole);
+    let long = hole.length(&k, &hole.natural_interval(), 1e-9).unwrap();
+    let (mut b, f) = with_hole(&mut k, surface, outline, vec![hole]);
+    let whole = area(&k, &mut b, f);
+    let side = [10.0 * det::sin(1.0), 10.0 * det::cos(1.0), 10.0];
+    let e = edge_at(&k, &b, side);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = whole - 4.0 * long - 16.0 * PI;
+    assert!((a - want).abs() < 1e-5 * want, "{a} not {want}");
+    let (why, l) = too_far_by(&mut k, &(b, f), e, 7.0);
+    assert_eq!(why, ExtendRefusal::ReachesSeam);
+    let most = 5.0 * PI - 10.0;
+    assert!(l < most && most - l <= short_of(TOL, 7.0), "{l}");
 }

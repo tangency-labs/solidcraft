@@ -257,7 +257,25 @@ fn nearest_edge(
 /// [`Error::Argument`]; a distance too far for the face [`Error::ExtendTooFar`] with the kernel's
 /// reason and the longest that builds; the rest as [`extend_error`] words them.
 pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Body> {
-    const CALL: &str = "smlib_shrink_sheet";
+    moved_within("smlib_shrink_sheet", sheet, points, tol, distance, solidcore_ops::extend::shrink_sheet)
+}
+
+/// `smlib_extend_hole`: the one-face sheet `sheet` extended `distance` past each edge nearest one
+/// of `points` into the hole it bounds: solidcore-ops' [`solidcore_ops::extend::extend_hole`], its
+/// picks and refusals as [`shrink_sheet`]'s; an edge of the face's outline is [`Error::Argument`].
+pub(crate) fn extend_hole(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64) -> Result<Body> {
+    moved_within("smlib_extend_hole", sheet, points, tol, distance, solidcore_ops::extend::extend_hole)
+}
+
+/// solidcore-ops' `trim` (its entry `call`) of the sheet's edges nearest `points`.
+fn moved_within(
+    call: &'static str,
+    sheet: &Body,
+    points: &[[f64; 3]],
+    tol: f64,
+    distance: f64,
+    trim: fn(&Body, &solidcore_ops::Order, &[usize], f64) -> solidcore_ops::Result<Body>,
+) -> Result<Body> {
     if points.is_empty()
         || !points.iter().flatten().all(|x| x.is_finite())
         || !tol.is_finite()
@@ -268,16 +286,16 @@ pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    let candidates = candidates(call, sheet, &order, extend_error)?;
     let mut edges = Vec::with_capacity(points.len());
     for (i, point) in points.iter().enumerate() {
-        let edge = nearest_edge(CALL, sheet, &order, &candidates, *point, tol, extend_error)?.ok_or(Error::NoMatch { point: i })?;
+        let edge = nearest_edge(call, sheet, &order, &candidates, *point, tol, extend_error)?.ok_or(Error::NoMatch { point: i })?;
         if edges.contains(&edge) {
             return Err(Error::Argument);
         }
         edges.push(edge);
     }
-    ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::shrink_sheet(sheet, &order, &edges, distance))
+    ops_as(call, &[("sheet", sheet)], extend_error, || trim(sheet, &order, &edges, distance))
 }
 
 /// How far each edge of `sheet` nearest one of `points` (within `tol`, each the nearest by the

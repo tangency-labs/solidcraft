@@ -227,6 +227,10 @@ pub enum ExtendRefusal {
     /// ([`crate::topology::brep::trim_extend::shrink`]). Names the longest distance that builds,
     /// where one does.
     CrossesItself,
+    /// A hole's edge moved across its surface into the face crosses the seam the surface closes on
+    /// itself along ([`crate::topology::brep::trim_extend::shrink`]): the hole would lie across it.
+    /// Names the longest distance that builds, where one does.
+    ReachesSeam,
     /// Of several trimmed edges moved together, one has nothing left between the edges moved
     /// beside it, which run along it to its other end. A shorter distance may leave some of it.
     /// Names no distance.

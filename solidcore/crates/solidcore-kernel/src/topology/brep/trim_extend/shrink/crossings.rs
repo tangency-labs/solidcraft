@@ -21,6 +21,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::certificate::{turns, Turns, MAX_TURN_PIECES};
 use crate::surface::extend::ExtendRefusal;
+use crate::topology::EdgeId;
 
 use super::{meetings, too_far, unsupported, NewCurve, Use, OP};
 
@@ -342,13 +343,17 @@ pub(super) fn starts_at(k: &Kernel, c: &NewCurve) -> Result<Point3> {
 pub(super) struct MovedLoop {
     /// Its new curves in its order, each with whether it lies where no edge of the loop did.
     pub(super) curves: Vec<(NewCurve, bool)>,
+    /// Which of them carry a moved edge on past its ends, each after the picked edge.
+    pub(super) run_on: Vec<(EdgeId, usize)>,
     /// The corner on a seam the loop comes to twice, where the moved run closes on itself.
     pub(super) pinch: Option<Point3>,
 }
 
 /// Refuses a `moved` loop that crosses itself or an edge of the face's `others` loops: as
-/// [`ExtendRefusal::CrossesItself`] where one moved edge crosses itself, else as past the far side
-/// (the loop's own, or another loop's edge).
+/// [`ExtendRefusal::CrossesItself`] where one moved edge crosses itself, as
+/// [`ExtendRefusal::ReachesSeam`] where it crosses an edge another loop runs along twice (the seam
+/// of a face that closes on itself: the face goes on past it, but a loop across it is two), else as
+/// past the far side (the loop's own, or another loop's edge).
 pub(super) fn crosses_nothing(
     k: &Kernel,
     moved: &MovedLoop,
@@ -356,7 +361,7 @@ pub(super) fn crosses_nothing(
     tol: f64,
 ) -> Result<()> {
     let past = || too_far(ExtendRefusal::PastFarSide);
-    let MovedLoop { curves, pinch } = moved;
+    let MovedLoop { curves, pinch, .. } = moved;
     let n = curves.len();
     for (i, (a, new_a)) in curves.iter().enumerate() {
         if *new_a {
@@ -365,7 +370,12 @@ pub(super) fn crosses_nothing(
             }
             for u in others {
                 if crosses(k, &a.curve, &u.curve, &[], tol)? {
-                    return Err(past());
+                    let seam = others.iter().filter(|w| w.edge == u.edge).count() > 1;
+                    return Err(if seam {
+                        too_far(ExtendRefusal::ReachesSeam)
+                    } else {
+                        past()
+                    });
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! A picked edge that is one piece of a curve kept in several edges, and edges that run on smoothly
 //! into one another and are not.
 
-use super::narrow::{drawn, on_half_cylinder, Go};
+use super::narrow::{drawn, on_half_cylinder, with_hole, Go};
 use super::seam::slanted_rim;
 use super::*;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -101,7 +101,8 @@ fn left_of(k: &mut Kernel, outline: &[Curve], at: [f64; 2], d: f64) -> f64 {
 /// Curves that bound a planar face in several edges, one edge picked. Moved alone it leaves the
 /// others behind: the ellipse of 40 by 24 pulled back 1 so came out 721.355, where the whole curve
 /// moved leaves 655.016. Refused, whichever edge is picked and however far, also past the bend of
-/// the curve (7.2 at the ends of the ellipse), and at other sizes:
+/// the curve (7.2 at the ends of the ellipse), and at other sizes (all of its edges picked, it moves
+/// whole: [`a_curve_with_all_its_pieces_picked_moves_whole`]):
 /// - the ellipse in its quarters;
 /// - a circle in three arcs, the third a twentieth of a degree long;
 /// - a circle in two halves;
@@ -347,5 +348,133 @@ fn a_side_beside_a_rounded_corner_on_a_cylinder_is_pulled_back() {
         let mut out = shrink_trim(&mut k, &b, f, &[e], d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
         let a = area(&k, &mut out.brep, out.face);
         assert!((a - want).abs() < 1e-5 * want, "{d}: {a} not {want}");
+    }
+}
+
+/// The curves of [`one_piece_of_a_curve_is_refused`] with all their edges picked: pulled back `d`,
+/// the face loses their length times `d`, less pi d^2 (Steiner; no curve bends within `d`). The
+/// ellipse of 40 by 24, 102.108 long, by 1: 655.0158. Three of its quarters are still refused.
+#[test]
+fn a_curve_with_all_its_pieces_picked_moves_whole() {
+    let mut k = Kernel::default();
+    let polygon = [
+        [20.0, 0.0],
+        [14.0, 13.0],
+        [-3.0, 11.0],
+        [-18.0, 4.0],
+        [-9.0, -12.0],
+        [8.0, -10.0],
+    ];
+    for (outline, d) in [
+        (quarters(20.0, 12.0), 1.0),
+        (quarters(20.0, 12.0), 5.0),
+        (spans(&polygon, 3), 1.0),
+        (spans(&polygon, 2), 1.0),
+    ] {
+        let (long, at) = long_and_middles(&k, &outline);
+        let mut s = holed(&mut k, outline, vec![]);
+        let whole = area(&k, &mut s.0, s.1);
+        let (a, added) = moved(&mut k, &s, &at, -d);
+        let want = whole - long * d + PI * d * d;
+        assert!((a - want).abs() < 1e-5 * want, "{d}: {a} not {want}");
+        assert_eq!(added, 0);
+    }
+    let ellipse = quarters(20.0, 12.0);
+    let (_, at) = long_and_middles(&k, &ellipse);
+    let s = holed(&mut k, ellipse, vec![]);
+    let (a, _) = moved(&mut k, &s, &at, -1.0);
+    assert!((a - 655.0158340615).abs() < 1e-3, "{a}");
+    let three: Vec<[f64; 3]> = at.iter().take(3).map(|p| [p[0], p[1], 0.0]).collect();
+    is_a_piece(&mut k, &s, &three, 1.0);
+}
+
+/// The length of `curves`, all on z = 0, and the middle of each.
+fn long_and_middles(k: &Kernel, curves: &[Curve]) -> (f64, Vec<[f64; 2]>) {
+    curves.iter().fold((0.0, vec![]), |(long, mut at), c| {
+        let [x, y, _] = middle(k, c);
+        at.push([x, y]);
+        (long + c.length(k, &c.natural_interval(), 1e-9).unwrap(), at)
+    })
+}
+
+/// The hole of semiaxes 8 and 5, in its quarters, in a sheet of 40 by 30: one of them, or two, moved
+/// into the hole or into the face is refused, all four move it whole: its area plus or less its
+/// length times `d`, and pi d^2 (it bends within 25 / 8 at its ends).
+#[test]
+fn an_elliptical_hole_moves_with_all_its_pieces_picked() {
+    let mut k = Kernel::default();
+    let hole = quarters(8.0, 5.0);
+    let (long, at) = long_and_middles(&k, &hole);
+    let s = holed(&mut k, rectangle(-20.0, -15.0, 20.0, 15.0), vec![hole]);
+    for d in [1.0, 2.0, -1.0, -2.0] {
+        for some in [&at[..1], &at[1..3]] {
+            let e = edges_at(&k, &s.0, some);
+            let out = if d > 0.0 {
+                extend_hole_trim(&mut k, &s.0, s.1, &e, d)
+            } else {
+                shrink_trim(&mut k, &s.0, s.1, &e, -d)
+            };
+            match out {
+                Err(SolidError::Unsupported { reason, .. }) => {
+                    assert!(reason.contains("one piece of a curve"), "{d}: {reason}");
+                }
+                Err(e) => panic!("{d}: {e:?}"),
+                Ok(_) => panic!("{d}: a part of the hole moved"),
+            }
+        }
+        let (a, added) = moved(&mut k, &s, &at, d);
+        let want = 1200.0 - 40.0 * PI + long * d - PI * d * d;
+        assert!((a - want).abs() < 1e-5 * want, "{d}: {a} not {want}");
+        assert_eq!(added, 0);
+    }
+}
+
+/// A round hole on a curved face, in four edges that bend alike where they join: drawn on the half
+/// cylinder of radius 10 unrolled, 8 by 8 about the middle of the face, each a parabola whose bend
+/// is at most sqrt(2) / 4. One moved is refused, all four by 1 take their length and pi more off
+/// the face, or give it back less pi.
+#[test]
+fn a_hole_in_pieces_on_a_cylinder_moves_with_all_of_them_picked() {
+    let mut k = Kernel::default();
+    let round = drawn([0.0, 6.0], [1.0, 0.0], &[Go::Left(4.0); 4]);
+    let hole: Vec<Curve> = (0..4)
+        .map(|i| on_half_cylinder(&round[2 * i..2 * i + 3]))
+        .collect();
+    let long: f64 = hole
+        .iter()
+        .map(|c| c.length(&k, &c.natural_interval(), 1e-9).unwrap())
+        .sum();
+    let at: Vec<[f64; 3]> = hole.iter().map(|c| middle(&k, c)).collect();
+    let outline = vec![
+        (arc_at(0.0, 10.0), OrientType::Same),
+        (
+            line([-10.0, 0.0, 0.0], [-10.0, 0.0, 20.0]),
+            OrientType::Same,
+        ),
+        (arc_at(20.0, 10.0), OrientType::Opposite),
+        (line([10.0, 0.0, 20.0], [10.0, 0.0, 0.0]), OrientType::Same),
+    ];
+    let surface = half_cylinder(&k);
+    let mut s = with_hole(&mut k, surface, outline, hole);
+    let whole = area(&k, &mut s.0, s.1);
+    let e: Vec<EdgeId> = at.iter().map(|&p| edge_at(&k, &s.0, p)).collect();
+    is_a_piece(&mut k, &s, &at[..1], 1.0);
+    match extend_hole_trim(&mut k, &s.0, s.1, &e[..1], 1.0) {
+        Err(SolidError::Unsupported { reason, .. }) => {
+            assert!(reason.contains("one piece of a curve"), "{reason}");
+        }
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("a part of the hole moved"),
+    }
+    for (out, want) in [
+        (shrink_trim(&mut k, &s.0, s.1, &e, 1.0), whole - long - PI),
+        (
+            extend_hole_trim(&mut k, &s.0, s.1, &e, 1.0),
+            whole + long - PI,
+        ),
+    ] {
+        let mut out = out.unwrap();
+        let a = area(&k, &mut out.brep, out.face);
+        assert!((a - want).abs() < 1e-5 * want, "{a} not {want}");
     }
 }

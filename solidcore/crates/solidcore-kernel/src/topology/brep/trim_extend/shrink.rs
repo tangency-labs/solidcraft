@@ -1,55 +1,67 @@
-//! A face pulled back from one or more of its edges by a distance across its surface
-//! ([`shrink_trim`]): the inverse of [`super::extend_trim`] and [`super::curved`]'s growth.
+//! An edge of a face moved by a distance across its surface where no surface has to be continued
+//! for it: into the face ([`shrink_trim`]: the face pulled back from an edge of its outline, a
+//! hole grown), the inverse of [`super::extend_trim`] and [`super::curved`]'s growth; and out of it
+//! into the hole the edge bounds ([`extend_hole_trim`]: the hole shrunk).
 //!
-//! Not upstream. The same measure as the growth, turned inward:
-//! - The picked edge moves `distance` into the face across the surface: on a plane to its
-//!   in-plane offset ([`super::offset`]: a line's and an arc's exact, a spline's within a tenth
-//!   of the tolerance; a straight edge exactly along its in-plane normal), on a curved surface to
-//!   its geodesic offset ([`super::curved`]'s `offset_measured`), each point the end of the
-//!   geodesic of length `distance` leaving the edge square to it, toward the face.
-//! - The face is trimmed along the moved edge, keeping the side away from the picked one: each
-//!   neighbouring edge is cut where it meets the moved edge, at the meeting nearest the vertex it
+//! Not upstream. One construction, the same measure as the growth:
+//! - The picked edge moves `distance` across the surface: on a plane to its in-plane offset
+//!   ([`super::offset`]: a line's and an arc's exact, a spline's within a tenth of the tolerance;
+//!   a straight edge exactly along its in-plane normal), on a curved surface to its geodesic
+//!   offset ([`super::curved`]'s `offset_measured`), each point the end of the geodesic of length
+//!   `distance` leaving the edge square to it, toward the face or away from it.
+//! - Picked edges that follow one another in a loop (a run) move together: two next to each
+//!   other end where their moved edges meet, end to end at a smooth corner, else where they cross,
+//!   else where they do carried on past their ends. A whole loop picked has no neighbour at all.
+//! - At either end of a run the corner says how its neighbour meets the moved edge, not the loop
+//!   it is on. A neighbour that leaves the corner the way the corner moves (a convex corner pulled
+//!   back, a hole's corner moved into the hole) is cut, at the meeting nearest the vertex it
 //!   shares with the picked edge (along the neighbour): the moved edge's end itself where it lies
 //!   on the neighbour (a rectangle's side, a cylinder's arc); else where the moved edge crosses
-//!   the neighbour (the face narrowing inward); else where the moved edge carried on past its end
-//!   along the surface's geodesic leaving it along its own direction there crosses it (the face
-//!   widening inward: the moved edge then carried on to the corner by a new edge, a line on a
-//!   plane, lengthening a straight moved edge). Every other edge and every inner loop is kept;
-//!   the surface is the face's own, unchanged (the trim only shrinks within it).
-//! - Where the moved edge passes a neighbour shorter than the distance (a chamfer, a round at the
-//!   corner), the edge beyond it is cut and the short one goes. An edge that leaves its corner
-//!   away from the move (an inner corner: an L's) is never passed so: it would have to be carried
-//!   on past the corner to meet the moved edge, which is not built yet, and cutting what the moved
-//!   edge meets beyond it would take the part of the face beside it away. Each corner the walk
-//!   round the loop reaches is judged ([`side_met`]), and such a one is refused; so is an edge
-//!   the picked one runs on into smoothly that never meets the moved edge.
-//! - An edge that is one piece of a curve kept in several edges (an ellipse's quarter, a spline's
-//!   span) is refused ([`parts_a_curve`]): moved alone it would leave the rest of the curve behind.
-//! - The face is built again from its loops' 3D curves on its own surface, facing the way it
-//!   did, and checked valid.
-//! - A closed edge on a face with a seam (the rim of a whole cylinder, of a cone, of any surface
-//!   that closes on itself) moves whole: its loop comes to it along the seam and leaves it along
-//!   the same seam, so both uses of the seam are cut where the moved edge crosses it
-//!   ([`seam_met`]), and the moved edge starts and ends there. Its geodesics need not run along
-//!   the seam (a rim cut at a slant), so that crossing is not always the end of the moved edge:
-//!   the closed curve is then started at it instead ([`started_at`]).
+//!   the neighbour; else where the moved edge carried on past its end along the surface's
+//!   geodesic leaving it along its own direction there crosses it (the moved edge then carried on
+//!   to the corner by a new edge, a line on a plane, lengthening a straight moved edge). One that
+//!   leaves it the other way (a re-entrant corner pulled back, a hole's corner moved into the
+//!   face) is carried on past the corner along its own tangent (a line on a plane, else the
+//!   geodesic) to the moved edge: a straight one lengthened, any other kept with an edge added.
+//!   One the picked edge runs on into smoothly is cut where it bends the way the edge moves;
+//!   bending away or not at all it never meets the moved edge: refused, saying to pick it too.
+//!   So is a run that ends within a curve kept in several edges (an ellipse's quarters, a spline's
+//!   spans: [`parts_a_curve`]): the rest of the curve would be left behind.
+//!   Where the moved edge passes a neighbour shorter than the distance, the next corner of the
+//!   loop is judged the same way ([`run_end`]): the edge that leaves it is carried on only where
+//!   the region the run moves through goes on past the corner (a re-entrant one), and one the
+//!   moved edge lies along, back toward the run, is passed as well: the far side is reached
+//!   there, nothing of the region left between the two.
+//! - A run that closes on itself on a face with a seam (the rim of a whole cylinder, of a cone, of
+//!   any surface that closes on itself, in one edge or several) moves whole: its loop comes to it
+//!   along the seam and leaves it along the same seam, so both uses of the seam are cut where the
+//!   moved run crosses it, and the run starts and ends there ([`round_a_seam`]). Its geodesics need
+//!   not run along the seam (a rim cut at a slant), so that crossing is not always the end of a
+//!   moved edge: the run is then started at it instead.
+//! - Every other edge and every other loop is kept; the surface is the face's own, unchanged (it
+//!   goes on under a hole). The face is built again from its loops' 3D curves on it, facing the
+//!   way it did, and checked valid.
 //!
 //! Too far, refused by its kind with the longest distance that builds ([`shrink_trim`]): the
-//! moved edge passes a neighbour's far end (it reaches the face's far side), the neighbours meet
-//! the moved edge the wrong way round (they meet each other first: a triangle's apex), or the
-//! moved edge crosses the face's other edges or a hole, or passes a hole whole (the hole left
-//! outside the face) are [`ExtendRefusal::PastFarSide`]; a plane edge's offset that turns over
-//! or closes to nothing (an arc pulled back to or past its radius) is [`ExtendRefusal::Folds`];
-//! one that crosses itself across a narrow part of the face (a neck no wider than twice the
-//! distance, both its sides one edge) is [`ExtendRefusal::CrossesItself`]; a curved edge's
-//! geodesic offset that folds over itself or leaves the surface keeps its own kind. A face rebuilt that is still not valid is not a distance too far: it is passed on. The
-//! longest is the distance found by bisection on the same construction that builds, to the
-//! body's tolerance or to a millionth of itself where that is coarser (the application names it to
-//! the micrometre).
+//! moved edge passes a neighbour's far end (it reaches the far side, the face's or the hole's) or
+//! two moved edges pass one another,
+//! the edges next to it meet each other first (a triangle's apex), an edge carried on to it leaves
+//! the face (or the hole) on the way, or it crosses another edge of
+//! its loop, another hole or the face's outline, or passes one whole (a hole left outside the
+//! face, a hole grown round another or round the face) are [`ExtendRefusal::PastFarSide`]; a plane
+//! edge's offset that turns over or closes to nothing (an arc pulled back to or past its radius,
+//! a round hole closed) is [`ExtendRefusal::Folds`]; one that crosses itself across a narrow part
+//! of the face or of the hole (a neck no wider than twice the distance, both its sides one edge)
+//! is [`ExtendRefusal::CrossesItself`]; one that crosses the seam of a face that closes on itself
+//! (a hole grown up to it) is [`ExtendRefusal::ReachesSeam`]; a curved edge's geodesic offset that
+//! folds over itself or leaves the surface keeps its own kind. A face rebuilt that is still not
+//! valid is not a distance too far: it is passed on. The longest is the distance found by bisection
+//! on the same construction that builds, to the body's tolerance or to a millionth of itself where
+//! that is coarser (the application names it to the micrometre).
 //!
-//! Several edges of the face are pulled back one after another, in the order given, each
-//! tracked through the previous step's edge map: a later edge's neighbour may be an earlier one's
-//! moved edge (two sides of a square meeting at their moved corner).
+//! Several runs of the face are moved one after another, in the order of their first picks, each
+//! tracked through the previous step's edge map: a later run's neighbour may be an earlier one's
+//! moved edge.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -61,11 +73,12 @@ use crate::curve::line::Line;
 use crate::error::curve::CurveFailure;
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::USE_DEFAULT;
 use crate::intersect::api_intersectors::curve_crossings;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -94,7 +107,7 @@ mod crossings;
 mod heights;
 mod one_curve;
 
-use crossings::{crosses_nothing, folds_from, no_corner, MovedLoop};
+use crossings::{crosses, crosses_nothing, folds_from, no_corner, starts_at, MovedLoop};
 use heights::{comes_back, rises_past, swings_away};
 use one_curve::parts_a_curve;
 
@@ -133,34 +146,35 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
     }
 }
 
-/// Face `f` of `b` pulled back `distance` from each of its edges `edges` (on its outer loop),
-/// one after another in that order, across its surface (module docs), as a new one-face body:
-/// each old edge with the edge it is now (a picked edge's the moved edge, a neighbour's the cut
-/// one) and the edges added where a moved edge is carried on to its neighbour. `b` is
-/// unchanged.
+/// Face `f` of `b` pulled back `distance` from each of its edges `edges`, on its outline or on
+/// its holes (a hole's edge moves away from the hole: the hole grows), across its surface (module
+/// docs), as a new one-face body: each old edge with the edge it is now (a picked edge's the moved
+/// edge, a neighbour's the cut or lengthened one) and the edges added where a moved edge or a
+/// neighbour is carried on to the other. `b` is unchanged.
 ///
 /// # Errors
 ///
 /// - `InvalidInput`: a distance not finite and positive, no edges, an edge given twice, an edge
-///   not on the face's outer loop;
+///   not on the face;
 /// - `ExtendRefused` for a distance too far for the face, with the longest distance that builds
 ///   where one does (past the body's tolerance): [`ExtendRefusal::PastFarSide`] where a moved
 ///   edge passes a neighbour's far end, the neighbours meet it the wrong way round, or it
-///   crosses the face's other edges or a hole or passes a hole whole; [`ExtendRefusal::Folds`]
+///   crosses the face's other edges or another loop, or passes one whole; [`ExtendRefusal::Folds`]
 ///   where a plane edge's offset turns over or closes to nothing;
 ///   [`ExtendRefusal::CrossesItself`] where the moved edge does, across a narrow part of the
-///   face; [`ExtendRefusal::Folds`] or [`ExtendRefusal::LeavesSurface`] where a curved edge's
-///   geodesic offset folds over itself or leaves the surface;
-/// - `Unsupported`: a vertex loop, an outer loop of two edges, an edge the outer loop runs along
-///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
-///   normal, an edge curve that cannot be offset, a picked edge with a corner within it (or where
-///   it closes, the loop's only edge), a picked edge that is one piece of a curve kept in several
-///   edges ([`parts_a_curve`]), an inner corner at the moved edge's end or a smooth one
-///   whose next edge never meets it ([`side_met`]), a next edge whose first meeting with the moved
-///   one was not found ([`runs_past`]; the search for the longest distance takes such a distance for
-///   one that does not build, so it can name a shorter one than the longest, or none), a closed edge
-///   that turns at the seam of its surface, an edge that ends on the seam with the face going on
-///   beside it, a face rebuilt that is not valid for any other reason;
+///   face; [`ExtendRefusal::ReachesSeam`] where a hole's moved edge crosses the seam of the face;
+///   [`ExtendRefusal::Folds`] or [`ExtendRefusal::LeavesSurface`] where a curved edge's geodesic
+///   offset folds over itself or leaves the surface;
+/// - `Unsupported`: a vertex loop, an edge the outer loop runs along twice (a seam), a face whose
+///   outer loop does not run round it counter-clockwise about its normal, an edge curve that
+///   cannot be offset, a picked edge with a corner within it (or where it closes, a loop's only
+///   edge), some but not all pieces of a curve kept in several edges ([`parts_a_curve`]), a
+///   neighbour the edge runs on into smoothly that never meets the moved edge, a neighbour whose
+///   first meeting with the moved edge was not found ([`runs_past`]; the search for the longest
+///   distance takes such a distance for one that does not build, so it can name a shorter one than
+///   the longest, or none), a closed edge that turns at the seam of its surface, an edge that ends
+///   on the seam with the face going on beside it, a face rebuilt that is not valid for any other
+///   reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance, or a moved
 ///   edge not proved clear of itself;
 /// - those of the curve, intersection and face constructors.
@@ -170,6 +184,62 @@ pub fn shrink_trim(
     f: FaceId,
     edges: &[EdgeId],
     distance: f64,
+) -> Result<TrimExtension> {
+    moved_trim(k, b, f, edges, distance, Way::IntoFace)
+}
+
+/// Face `f` of `b` with the edges `edges` of its holes (its inner loops) moved `distance` out of
+/// the face, into the hole they bound, across its surface (module docs): the hole smaller, the
+/// face larger. The same construction as [`shrink_trim`], turned the other way, and the same
+/// result; `b` is unchanged. The surface goes on under a hole, so nothing is continued.
+///
+/// # Errors
+///
+/// Those of [`shrink_trim`], the far side being the hole's: [`ExtendRefusal::PastFarSide`] where
+/// a moved edge reaches the hole's other edges, [`ExtendRefusal::Folds`] where its offset turns
+/// over or closes to nothing (a round hole closed), [`ExtendRefusal::CrossesItself`] where it does,
+/// across a narrow part of the hole; and `InvalidInput` for an edge of the face's outer loop
+/// ([`super::extend_trim`] and [`super::curved`] grow the face past it).
+pub fn extend_hole_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    distance: f64,
+) -> Result<TrimExtension> {
+    let loops = loops_of(k, b, f)?;
+    let outer = fp2::outer_loops(b, f)?.len();
+    if loops
+        .iter()
+        .take(outer)
+        .flatten()
+        .any(|u| edges.contains(&u.edge))
+    {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an edge of the face's outer loop, not of a hole",
+        ));
+    }
+    moved_trim(k, b, f, edges, distance, Way::OutOfFace)
+}
+
+/// Which way an edge of a face moves across its surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// Into the face: the face pulled back, a hole grown.
+    IntoFace,
+    /// Out of the face, into the hole the edge bounds: the hole shrunk.
+    OutOfFace,
+}
+
+/// [`shrink_trim`] and [`extend_hole_trim`]: the edges moved `way`.
+fn moved_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    distance: f64,
+    way: Way,
 ) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
@@ -185,42 +255,70 @@ pub fn shrink_trim(
             return Err(SolidError::invalid_input(OP, "an edge given twice"));
         }
     }
-    // told before any is moved: an edge a step before cut away is one too far, not a wrong one
-    let loops = loops_of(k, b, f)?;
-    let on_outer = |e: &EdgeId| {
-        loops
-            .first()
-            .is_some_and(|l| l.iter().any(|u| u.edge == *e))
-    };
-    if !edges.iter().all(on_outer) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "an edge not on the face's outer loop",
-        ));
-    }
-    let (refusal, bound) = match all_edges(k, b, f, edges, distance, Proof::Now)? {
+    // (told before any is moved: an edge a step before cut away is one too far, not a wrong one)
+    let runs = runs_of(&loops_of(k, b, f)?, edges)?;
+    let (refusal, bound) = match all_runs(k, b, f, &runs, distance, way, Proof::Now)? {
         Ok(made) => return Ok(made),
         Err(too_far) => too_far,
     };
-    // the longest that builds: bisected on the same construction, to the body's tolerance; the
-    // bracket's low end always one that built (none past the tolerance names none)
-    let tol = b.tolerance();
-    // to the body's tolerance, or a millionth of the distance where that is coarser (the note
-    // names the distance to the micrometre): about 20 constructions, and one more for each time
-    // the distance asked is twice too long
+    let longest = longest_that_builds(k, b.tolerance(), distance, bound, |k, at, proof| {
+        fails_from(k, b, f, &runs, at, way, proof)
+    })?;
+    Err(SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: longest,
+    })
+}
+
+/// Whether the runs moved `way` by `at` build (`None`), and where not, the distance from which on
+/// none does: `at` itself, or a shorter one its refusal knows from the geometry. A distance whose
+/// construction fails does not build (a face left narrower than the kernel's shortest edge fails
+/// its validity check); a stop (a cancellation, fuel run out) or a port defect is passed on
+/// ([`native_failure`]).
+fn fails_from(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    runs: &[Vec<EdgeId>],
+    at: f64,
+    way: Way,
+    proof: Proof,
+) -> Result<Option<f64>> {
+    let made = native_failure(all_runs(k, b, f, runs, at, way, proof))?;
+    Ok(match made {
+        Some(Ok(_)) => None,
+        Some(Err((_, Some(from)))) => Some(from.min(at)),
+        _ => Some(at),
+    })
+}
+
+/// The longest distance under `distance`, refused, that builds, `None` where none past `tol` does:
+/// bisected on the construction itself (`tried`: what [`fails_from`] says of a distance), the
+/// bracket's low end always one that built. `bound`: the distance from which on the refusal knows
+/// that none does.
+///
+/// Not from the geometry of the refusal alone: the longest distance is where the first of several
+/// events comes (a far corner reached, another edge or loop, a fold, two moved edges meeting), and
+/// the one that refuses `distance` need not be the first. Only a fold in a plane has a proved
+/// distance ([`folds_from`]); on a curved surface a fold and a side reached are read at the
+/// geodesics shot, which bound nothing between them.
+///
+/// What it costs: each try halves the bracket at least, down to `tol` or a millionth of the
+/// distance found (after a `bound`, but for the three just short of it): `log2(distance / tol)`
+/// tries at most, never more than [`MAX_HALVINGS`], then one with its proof. Only where that proof
+/// fails is there a second search, below what the first found.
+fn longest_that_builds(
+    k: &mut Kernel,
+    tol: f64,
+    distance: f64,
+    bound: Option<f64>,
+    mut tried: impl FnMut(&mut Kernel, f64, Proof) -> Result<Option<f64>>,
+) -> Result<Option<f64>> {
+    // to the body's tolerance, or a millionth of the least distance known not to build where that is
+    // coarser (never of the distance asked: one far past the face would hide a small one that
+    // builds): about 20 constructions from where the first builds
     let (mut lo, mut hi) = (0.0_f64, bound.unwrap_or(distance).min(distance));
-    // whether a distance builds, and where not, the one from which on none does: itself, or a
-    // shorter one its refusal knows from the geometry. A distance whose construction fails does
-    // not build (a face left narrower than the kernel's shortest edge fails its validity check);
-    // a stop (a cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
-    let fails_from = |k: &mut Kernel, at: f64, proof: Proof| -> Result<Option<f64>> {
-        let made = native_failure(all_edges(k, b, f, edges, at, proof))?;
-        Ok(match made {
-            Some(Ok(_)) => None,
-            Some(Err((_, Some(from)))) => Some(from.min(at)),
-            _ => Some(at),
-        })
-    };
     // where the search is done: at the body's tolerance, or at a part of the distance
     let near = |hi: f64| tol.max(SEARCH_STEP * hi);
     // a limit known from the geometry is likely the one that counts, unless the face ends first:
@@ -242,32 +340,72 @@ pub fn shrink_trim(
                 .map(|s| hi - s * near(hi))
                 .filter(|at| *at > lo)
                 .unwrap_or(0.5 * (lo + hi));
-            match fails_from(k, at, proof)? {
+            match tried(k, at, proof)? {
                 None => lo = at,
                 Some(from) => hi = from,
             }
         }
-        if proof == Proof::Now || lo <= tol || fails_from(k, lo, Proof::Now)?.is_none() {
+        if proof == Proof::Now || lo <= tol || tried(k, lo, Proof::Now)?.is_none() {
             break;
         }
         (lo, hi) = (0.0, lo);
     }
-    Err(SolidError::ExtendRefused {
-        operation: OP,
-        refusal,
-        distance: (lo > tol).then_some(lo),
-    })
+    Ok((lo > tol).then_some(lo))
 }
 
-/// [`shrink_trim`] at `distance`, a distance too far told by its kind (`Ok(Err(_))`), with the one
-/// it is too far from on where the first edge's own step knows it: the edges after it are cut by
-/// how far it moved, so what one of theirs knows holds at this distance alone.
-fn all_edges(
+/// The picked `edges` as runs, in the order of each run's first pick: each the picked edges that
+/// follow one another in one of `loops`, in the loop's order (all of a loop's, a closed run).
+fn runs_of(loops: &[Vec<Use>], edges: &[EdgeId]) -> Result<Vec<Vec<EdgeId>>> {
+    let mut runs: Vec<Vec<EdgeId>> = Vec::new();
+    for e in edges {
+        if runs.iter().flatten().any(|x| x == e) {
+            continue;
+        }
+        let Some(l) = loops.iter().find(|l| l.iter().any(|u| u.edge == *e)) else {
+            return Err(SolidError::invalid_input(OP, "an edge not on the face"));
+        };
+        if l.iter().filter(|u| u.edge == *e).count() > 1 {
+            return Err(unsupported(
+                "an edge the outer loop runs along twice (a seam): the face lies on both its sides",
+            ));
+        }
+        // round the loop once from the edge after a gap in the picks before `e`
+        let picked = |u: &&Use| edges.contains(&u.edge);
+        let n = l.len();
+        let at = l.iter().position(|u| u.edge == *e).unwrap_or(0);
+        let back = (1..n)
+            .take_while(|i| {
+                l.iter()
+                    .cycle()
+                    .nth(at + n - i)
+                    .as_ref()
+                    .is_some_and(picked)
+            })
+            .count();
+        runs.push(
+            l.iter()
+                .cycle()
+                .skip(at + n - back)
+                .take(n)
+                .take_while(picked)
+                .map(|u| u.edge)
+                .collect(),
+        );
+    }
+    Ok(runs)
+}
+
+/// The runs moved `way` by `distance`, one after another, a distance too far told by its kind
+/// (`Ok(Err(_))`), with the one it is too far from on where the first run's own step knows it: the
+/// runs after it are cut by how far it moved, so what one of theirs knows holds at this distance
+/// alone.
+fn all_runs(
     k: &mut Kernel,
     b: &Brep,
     f: FaceId,
-    edges: &[EdgeId],
+    runs: &[Vec<EdgeId>],
     distance: f64,
+    way: Way,
     proof: Proof,
 ) -> Result<std::result::Result<TrimExtension, TooFar>> {
     // each original edge and the edge it is now, the edges added so far, and those of them that
@@ -276,27 +414,37 @@ fn all_edges(
     let mut added: Vec<EdgeId> = Vec::new();
     let mut run_on: Vec<(EdgeId, EdgeId)> = Vec::new();
     let mut made: Option<TrimExtension> = None;
-    for &e in edges {
-        let (from, face, picked) = match &made {
-            None => (b, f, e),
+    for run in runs {
+        let step = match &made {
+            None => once(k, b, f, run, distance, way, proof),
             Some(m) => {
-                let Some(&cur) = now.get(&e) else {
+                let cur: Option<Vec<EdgeId>> = run.iter().map(|e| now.get(e).copied()).collect();
+                let Some(cur) = cur else {
                     // an edge an earlier step cut away entirely is refused there, as too far
                     return Ok(Err((ExtendRefusal::PastFarSide, None)));
                 };
-                (&m.brep, m.face, cur)
+                once(k, &m.brep, m.face, &cur, distance, way, proof)
             }
         };
-        let step = match once(k, from, face, picked, distance, proof) {
+        let step = match step {
             Ok(step) => step,
             Err(SolidError::ExtendRefused {
                 refusal, distance, ..
             }) => return Ok(Err((refusal, distance.filter(|_| made.is_none())))),
             Err(e) => return Err(e),
         };
+        // (the step names the picked edges as they were by then)
+        let carried: Vec<(EdgeId, EdgeId)> = step
+            .run_on
+            .iter()
+            .filter_map(|(cur, c)| {
+                let e = run.iter().find(|e| now.get(*e).unwrap_or(*e) == cur)?;
+                Some((*e, *c))
+            })
+            .collect();
         let map: BTreeMap<EdgeId, EdgeId> = step.edges.iter().copied().collect();
         if made.is_none() {
-            now = step.edges.iter().copied().collect();
+            now = map;
         } else {
             now = now
                 .into_iter()
@@ -309,7 +457,7 @@ fn all_edges(
                 .collect();
         }
         added.extend(step.added.iter().copied());
-        run_on.extend(step.run_on.iter().map(|(_, c)| (e, *c)));
+        run_on.extend(carried);
         made = Some(step);
     }
     let Some(last) = made else {
@@ -334,10 +482,13 @@ struct Cut {
     added: Option<Curve>,
 }
 
+/// Where two curves meet: the point, and its parameters on the one and on the other.
+type Meeting = (Point3, f64, f64);
+
 /// The meetings of `a` and `b` within `tol` (the body's tolerance: curves farther apart than it
 /// do not meet in the body, whatever the intersector's own default): each point with its
 /// parameters on `a` and on `b`; none where they do not meet.
-fn meetings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<(Point3, f64, f64)>> {
+fn meetings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<Meeting>> {
     let found = curve_crossings(
         k,
         a,
@@ -355,7 +506,7 @@ fn meetings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<(Point3, f
 
 /// Of the meetings `found`, the one at `at` (within `tol`) reached first along the curves: a piece
 /// carried on round a face that closes on itself comes to the same point again a turn later.
-fn soonest(found: &[(Point3, f64, f64)], at: (Point3, f64, f64), tol: f64) -> (Point3, f64, f64) {
+fn soonest(found: &[Meeting], at: Meeting, tol: f64) -> Meeting {
     found
         .iter()
         .copied()
@@ -380,8 +531,9 @@ fn shared_end(nb: &Use, before: bool) -> f64 {
 /// shared vertex along the neighbour; else where `carry` (the moved edge carried on past that
 /// end, made only then) crosses it, nearest the shared vertex: by the first length of `reaches`,
 /// and by the next while none meets it and the surface goes on; `carried` keeps the piece, with the
-/// length asked, from one neighbour to the next. `None` where none meets it past the
-/// tolerance from its far end: the moved edge passes it.
+/// length asked, from one neighbour to the next. `None` where none meets it past the tolerance from
+/// its far end: the moved edge passes it. A meeting at `passed`, a corner on the moved edge the
+/// neighbour leaves on the side already passed, is none.
 fn cut(
     k: &Kernel,
     nb: &Use,
@@ -391,6 +543,7 @@ fn cut(
     carried: &mut Option<(Curve, f64)>,
     carry: impl Fn(f64) -> Result<Curve>,
     reaches: &[f64],
+    passed: Option<Point3>,
     tol: f64,
 ) -> Result<Option<Cut>> {
     let shared = shared_end(nb, before);
@@ -401,8 +554,10 @@ fn cut(
     };
     let far_point = nb.curve.evaluate_point(k, far)?;
     // a cut within the tolerance of the neighbour's far end leaves nothing of it
-    let keeps =
-        |p: Point3, t: f64| (p - far_point).length() > tol && (t - far) * (shared - far) > 0.0;
+    let is_passed = |p: Point3| passed.is_some_and(|w| (p - w).length() <= tol);
+    let keeps = |p: Point3, t: f64| {
+        (p - far_point).length() > tol && (t - far) * (shared - far) > 0.0 && !is_passed(p)
+    };
     let dropped = nb.curve.drop_point(
         k,
         &nb.interval,
@@ -412,7 +567,7 @@ fn cut(
         None,
         SolverOperation::Minimize,
     )?;
-    if dropped.success && dropped.distance <= tol {
+    if dropped.success && dropped.distance <= tol && !is_passed(end) {
         return Ok(keeps(end, dropped.parameter).then_some(Cut {
             point: end,
             on_neighbour: dropped.parameter,
@@ -421,7 +576,7 @@ fn cut(
         }));
     }
     // the meeting nearest the shared vertex along the neighbour
-    let nearest = |found: &[(Point3, f64, f64)]| {
+    let nearest = |found: &[Meeting]| {
         found
             .iter()
             .copied()
@@ -475,441 +630,160 @@ fn cut(
     }))
 }
 
-/// The neighbour `nb` kept from its far end to `cut` (at its parameter `t` there): a straight one
-/// as a segment, any other its own curve trimmed; the old edge it is.
-fn kept(k: &Kernel, nb: &Use, before: bool, at: Point3, t: f64, tol: f64) -> Result<NewCurve> {
-    if is_straight(&nb.curve, tol)? {
-        let mut c = if before {
-            segment(nb.start(k)?, at)?
-        } else {
-            segment(at, nb.end(k)?)?
-        };
-        c.from = Some(nb.edge);
-        return Ok(c);
-    }
-    let shared = shared_end(nb, before);
-    let far = if shared == nb.interval.max() {
-        nb.interval.min()
-    } else {
-        nb.interval.max()
-    };
-    let mut curve = nb.curve.copy(k)?;
-    let mut ivl = Extent1d::from_raw(far.min(t), far.max(t));
-    curve.trim(k, &mut ivl, TrimMode::Silent)?;
-    Ok(NewCurve {
-        from: Some(nb.edge),
-        curve,
-        orientation: nb.orientation(),
-    })
+/// How the end of a neighbour next to the moved run is made to meet it.
+enum NeighbourEnd {
+    /// Cut, at this parameter of its curve.
+    Cut(f64),
+    /// Carried on past the corner it had by this piece, run from there.
+    Carried(Box<Curve>),
 }
 
-/// The edge `u` kept as it is.
-fn whole(k: &Kernel, u: &Use) -> Result<NewCurve> {
-    Ok(NewCurve {
-        from: Some(u.edge),
-        curve: u.curve.copy(k)?,
-        orientation: u.orientation(),
-    })
+/// Where the moved run meets the neighbour at one of its ends: the neighbour (its place in the
+/// loop round from the run) and how its end meets the point, and the moved edge's end there.
+struct RunEnd {
+    neighbour: usize,
+    end: NeighbourEnd,
+    meets: MovedEnd,
 }
 
-/// The cosine of the angle between an edge and the way its corner moves within which the picked
-/// edge runs on smoothly into it: carried on at a shallower angle it would run [`super::REACH`]
-/// times the distance or more before it met the moved edge.
-const SMOOTH: f64 = 1.0 / super::REACH;
-
-/// The cosine of that angle within which an edge that leaves the line of the picked one by no
-/// more than the tolerance runs straight on along it ([`bends_along`]).
-const STRAIGHT_ON: f64 = 1e-6;
-
-/// What one side of the moved edge meets, walking round the loop away from the picked edge
-/// ([`side_met`]).
-enum Met {
-    /// The edge at this place of the walk's loop, cut there.
-    Cut(usize, Box<Cut>),
-    /// The corner before the edge at this place, which leaves it away from the move: an inner one.
-    Inner(usize),
-}
-
-impl Met {
-    fn at(&self) -> usize {
-        match self {
-            Met::Cut(i, _) | Met::Inner(i) => *i,
-        }
-    }
-}
-
-/// Which way the neighbour `nb`, which the picked edge runs on smoothly into at the vertex `v`
-/// they share, bends between there and its parameter `to`: `Some(true)` the way the picked edge
-/// moves, `step`, `Some(false)` away from it. The first of a few points of it, nearest `v` first,
-/// off the line across `step` by more than the tolerance says; where none is (the start of a
-/// round, split off short), the way it runs at `to`. One that these say goes the edge's way, but
-/// that swings away between them first, bends away ([`swings_away`]; `along` is the cosine of the
-/// angle between `step` and the way it leaves `v`). `None` for one that runs straight on.
-fn bends_along(
-    k: &Kernel,
-    nb: &Use,
-    before: bool,
-    to: f64,
-    (v, step): (Point3, Vec3),
-    along: f64,
-    tol: f64,
-) -> Result<Option<bool>> {
-    let way = way_along(k, nb, before, to, (v, step), tol)?;
-    if way != Some(true) || is_straight(&nb.curve, tol)? {
-        return Ok(way);
-    }
-    let from = shared_end(nb, before);
-    let away = swings_away(k, &nb.curve, [from, to], (v, step), along, tol)?;
-    Ok(Some(!away))
-}
-
-/// [`bends_along`] by the points read alone.
-fn way_along(
-    k: &Kernel,
-    nb: &Use,
-    before: bool,
-    to: f64,
-    (v, step): (Point3, Vec3),
-    tol: f64,
-) -> Result<Option<bool>> {
-    let from = shared_end(nb, before);
-    for s in [0.0625, 0.125, 0.25, 0.5, 0.75, 1.0] {
-        let p = nb.curve.evaluate_point(k, from + (to - from) * s)?;
-        let off = (p - v).dot(step);
-        if off.abs() > tol {
-            return Ok(Some(off > 0.0));
-        }
-    }
-    let at_end = nb.curve.evaluate(k, to, 1, to > from, true)?;
-    let along = at_end
-        .get(1)
-        .and_then(|d| (*d * (to - from).signum()).unitize().ok())
-        .map_or(0.0, |d| d.dot(step));
-    Ok((along.abs() > STRAIGHT_ON).then_some(along > 0.0))
-}
-
-/// The unit direction from `w` to the nearest of the moved edge `moved` and the piece it is
-/// `carried` on by: the way the edge moves at `w`. `None` where `w` lies on it.
-fn way_to(
-    k: &Kernel,
-    moved: &Curve,
-    carried: Option<&Curve>,
-    w: Point3,
-    tol: f64,
-) -> Result<Option<Vec3>> {
-    let mut best: Option<Vec3> = None;
-    for c in std::iter::once(moved).chain(carried) {
-        let foot = c.drop_point(
-            k,
-            &c.natural_interval(),
-            w,
-            None,
-            tol,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        if foot.success {
-            let to = c.evaluate_point(k, foot.parameter)? - w;
-            if best.is_none_or(|b| to.length() < b.length()) {
-                best = Some(to);
-            }
-        }
-    }
-    Ok(match best {
-        Some(to) if to.length() > tol => to.unitize().ok(),
-        _ => None,
-    })
-}
-
-/// Whether the edge `u`, passed by the moved edge without meeting it, turns back on its way to its
-/// far end `w`, where the edge moves along `step`: part of it lies farther that way than `w` (a
-/// round groove). Enclosed ([`rises_past`]).
-fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bool> {
-    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &u.interval, (w, step), tol)?)
-}
-
-/// Whether the edge `u` dips on the way from the corner the walk reaches it at to its parameter
-/// `to` ([`comes_back`]): it goes the way a straight edge on a plane moves, `step`, from the picked
-/// edge's vertex `v`, and comes back. The moved edge meets the dip on its way, and what lies past
-/// it would go with the strip, though the edge meets the moved one again farther on. `later`: not
-/// the first edge walked.
-fn dips(
-    k: &Kernel,
-    u: &Use,
-    before: bool,
-    to: f64,
-    from: (Point3, Vec3),
-    later: bool,
-    tol: f64,
-) -> Result<bool> {
-    let start = shared_end(u, before);
-    Ok(!is_straight(&u.curve, tol)? && comes_back(k, &u.curve, [start, to], from, later, tol)?)
-}
-
-/// The refusal of [`runs_past`].
-const NOT_MET: &str =
-    "the edge next to it runs past the moved edge, and where the two first meet was not found";
-
-/// Whether the edge `u`, on the way from the corner the walk reaches it at to its parameter `to`,
-/// where the moved edge is found to meet it first (or its far end, where none is found), lies more
-/// than `tol` past the moved edge: a straight one on a plane through `on`, moved along `step`. The
-/// two then met before, and the intersection lost that meeting: it starts from a few points of a
-/// piece of a curve, and where the piece is crossed twice can come to one crossing from all of
-/// them. Cut at the later one the sheet would be wrong. Enclosed ([`rises_past`]).
-fn runs_past(
-    k: &Kernel,
-    u: &Use,
-    before: bool,
-    to: f64,
-    (on, step): (Point3, Vec3),
-    tol: f64,
-) -> Result<bool> {
-    let start = shared_end(u, before);
-    let way = Extent1d::from_raw(start.min(to), start.max(to));
-    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &way, (on, step), tol)?)
-}
-
-/// What the moved edge `moved`, whose end `end` (its parameter `end_t`) the picked edge's vertex
-/// `v` moved to, meets walking round the loop from the picked edge, `round` (the edge after it
-/// first), `before` it or after. `step` is the unit direction the edge leaves `v` along in the
-/// surface: far round a curved face the chord to its end points elsewhere. Each corner the walk
-/// reaches is judged as the picked edge's own is: an edge that leaves it away from the move is an
-/// inner corner's; one the moved edge meets is cut there; one passed (shorter than the distance:
-/// a chamfer, a round at the corner, a groove's side) goes. `None` where it
-/// meets none, or passes an edge that itself turns back (a groove's round bottom: a far side,
-/// which the edge can be pulled back up to), or, for a `straight` one on a plane, one that
-/// [`dips`] before the moved edge meets it. `carry` makes the piece the moved edge is carried on
-/// by, of a length of `reaches` ([`cut`]) of the length walked, the neighbour's with it: no point
-/// of the neighbour lies farther along the surface from the moved edge's end than that and the
-/// distance the end moved. A corner past a short edge is read by the chord to the moved edge
-/// ([`way_to`]), so past half a turn of a curved face it can be misread.
-fn side_met(
-    k: &Kernel,
-    round: &[Use],
-    before: bool,
-    (v, step): (Point3, Vec3),
-    (moved, straight): (&Curve, bool),
-    (end, end_t): (Point3, f64),
-    carry: impl Fn(f64) -> Result<Curve>,
-    reaches: impl Fn(f64) -> Vec<f64>,
-    tol: f64,
-) -> Result<Option<Met>> {
-    let mut carried: Option<(Curve, f64)> = None;
-    let mut walked = 0.0;
-    let walk: Vec<(usize, &Use)> = if before {
-        round.iter().enumerate().rev().collect()
-    } else {
-        round.iter().enumerate().collect()
-    };
-    for (passed, (i, u)) in walk.into_iter().enumerate() {
-        // the corner the walk reaches it at, the way it leaves it, and the way the edge moves
-        let (w, leaving) = if before {
-            (u.end(k)?, -u.direction(k, true)?)
-        } else {
-            (u.start(k)?, u.direction(k, false)?)
-        };
-        let way = if passed == 0 {
-            Some(step)
-        } else {
-            way_to(k, moved, carried.as_ref().map(|(c, _)| c), w, tol)?
-        };
-        let along = way.map_or(0.0, |step| leaving.dot(step));
-        if along < -SMOOTH {
-            return Ok(Some(Met::Inner(i)));
-        }
-        walked += u.curve.length(k, &u.interval, tol)?;
-        let found = cut(
-            k,
-            u,
-            before,
-            moved,
-            (end, end_t),
-            &mut carried,
-            &carry,
-            &reaches(walked),
-            tol,
-        )?;
-        let far = shared_end(u, !before);
-        let to = found.as_ref().map_or(far, |c| c.on_neighbour);
-        if straight && runs_past(k, u, before, to, (end, step), tol)? {
-            return Err(unsupported(NOT_MET));
-        }
-        // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
-        // bends the way the edge moves: up to the cut, or all of it
-        if passed == 0
-            && along <= SMOOTH
-            && bends_along(k, u, before, to, (v, step), along, tol)? != Some(true)
-        {
-            return Err(unsupported(
-                "it runs on smoothly into the edge next to it, which never meets the moved edge",
-            ));
-        }
-        if straight && dips(k, u, before, to, (v, step), passed > 0, tol)? {
-            return Ok(None);
-        }
-        if let Some(c) = found {
-            return Ok(Some(Met::Cut(i, Box::new(c))));
-        }
-        let far = if before { u.start(k)? } else { u.end(k)? };
-        if let Some(step) = way_to(k, moved, carried.as_ref().map(|(c, _)| c), far, tol)? {
-            if turns_back(k, u, far, step, tol)? {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// The places in `round` (the loop from the edge after a picked closed edge round to the one
-/// before it) of the two uses of each edge the loop comes to the closed edge along and leaves it
-/// along again, from the closed edge on: the seam of a surface that closes on itself. Empty where
-/// the edges either side of the picked one are not one edge.
-fn seam_uses(round: &[Use]) -> Vec<(usize, usize)> {
-    (0..round.len())
-        .zip((0..round.len()).rev())
-        .take_while(|(i, j)| {
-            i < j
-                && round
-                    .get(*i)
-                    .zip(round.get(*j))
-                    .is_some_and(|(a, b)| a.edge == b.edge)
-        })
-        .collect()
-}
-
-/// Where a closed moved edge cuts the seam it runs round to again.
-struct SeamCut {
-    /// The two uses of the seam edge cut ([`seam_uses`]): the one after the picked edge in the
-    /// loop, and the one before it.
-    uses: (usize, usize),
+/// One end of a moved edge: the corner it runs to, its parameter there (`None` where it is
+/// carried on past its own end) and the piece it is carried on by, if any, run from its end.
+struct MovedEnd {
     point: Point3,
-    /// The parameter on the seam edge.
-    on_seam: f64,
-    /// The parameter on the moved edge; `None` at the end it closes at.
-    on_moved: Option<f64>,
+    on: Option<f64>,
+    added: Option<Curve>,
 }
 
-/// Where the closed moved edge `moved`, which closes at `end`, cuts the seam `uses` of the loop
-/// `round`: of all its crossings the farthest along the seam from the picked edge, since the seam
-/// bounds nothing, and what is left of it has to lie on the face that is left, clear of the moved
-/// edge. The seam's edges are looked at from the far one back; the ones passed (shorter than the
-/// distance) are dropped. `None` where it crosses none, or only at the far end within the
-/// tolerance: the edge has moved past the seam.
-fn seam_met(
-    k: &Kernel,
-    round: &[Use],
-    uses: &[(usize, usize)],
-    moved: &Curve,
-    end: Point3,
+/// What was found with curves carried on ([`Ground::carried_until`]), and the curves.
+type Found<T> = Result<(Option<T>, Vec<Curve>)>;
+
+/// The surface a face's edges move across, and how they move.
+struct Ground {
+    /// The face's own surface and its box: what the face is built again on.
+    surf: Surface,
+    dom: Extent2d,
+    /// The surface continued as itself past every side of its box (a plane as it is), and its
+    /// box: what the offsets and geodesics are found on.
+    on: Surface,
+    on_dom: Extent2d,
+    plane: bool,
+    /// The face lies to the left of its loops as its upward use runs them, about the surface's
+    /// normal ([`winds_left`]: the outer loop's, and so every loop's of that use).
+    left: bool,
+    way: Way,
+    distance: f64,
+    /// The length of the loop and the distance: no point of the loop lies farther than it from a
+    /// moved edge's end.
+    size: f64,
     tol: f64,
-) -> Result<Option<SeamCut>> {
-    for &(i, j) in uses.iter().rev() {
-        let Some(u) = round.get(i) else { continue };
-        let near = shared_end(u, false);
-        let far = u.end(k)?;
-        let mut found: Vec<(Point3, f64, Option<f64>)> = meetings(k, &u.curve, moved, tol)?
-            .into_iter()
-            .map(|(p, t, on)| (p, t, Some(on)))
-            .collect();
-        // the moved edge's own end lies on the seam where its geodesic runs along it: the crossing
-        // is that end, not a parameter within the tolerance of it
-        let foot = u.curve.drop_point(
-            k,
-            &u.interval,
-            end,
-            None,
-            tol,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        if foot.success && foot.distance <= tol {
-            found.retain(|(p, ..)| (*p - end).length() > 2.0 * tol);
-            found.push((end, foot.parameter, None));
-        }
-        let farthest = found
-            .into_iter()
-            .max_by(|a, b| (a.1 - near).abs().total_cmp(&(b.1 - near).abs()));
-        if let Some((point, on_seam, on_moved)) = farthest {
-            return Ok(((point - far).length() > tol).then_some(SeamCut {
-                uses: (i, j),
-                point,
-                on_seam,
-                on_moved,
-            }));
-        }
-    }
-    Ok(None)
+    /// Whether a moved edge is proved on a curved surface.
+    proof: Proof,
 }
 
-/// The outer loop of the face whose closed edge `picked` moved to `moved` on a face with a seam
-/// (module docs): `round` the loop from the edge after it round to the one before it, `seam` the
-/// uses of the seam in it ([`seam_uses`]). The seam is cut at both its uses where the moved edge
-/// crosses it, and the edges between them are kept whole: that the moved edge crosses none of them
-/// is left to [`crosses_nothing`].
-fn moved_round_a_seam(
-    k: &Kernel,
-    picked: &Use,
-    round: &[Use],
-    seam: &[(usize, usize)],
-    moved: Curve,
-    [start, end]: [Point3; 2],
-    tol: f64,
-) -> Result<MovedLoop> {
-    // each end is its own geodesic's: where the edge turns at the seam they part
-    if (end - start).length() > tol {
-        return Err(unsupported(
-            "it closes on itself with a corner on the seam of its surface",
-        ));
-    }
-    let Some(cut) = seam_met(k, round, seam, &moved, start, tol)? else {
-        return Err(too_far(ExtendRefusal::PastFarSide));
-    };
-    let (after, before) = cut.uses;
-    let (Some(first), Some(last)) = (round.get(after), round.get(before)) else {
-        return Err(SolidError::invalid_input(OP, "the seam cut"));
-    };
-    let curve = match cut.on_moved {
-        Some(t) => started_at(k, &moved, t)?,
-        None => moved,
-    };
-    let mut curves: Vec<(NewCurve, bool)> = Vec::new();
-    for u in round.iter().take(before).skip(after + 1) {
-        curves.push((whole(k, u)?, false));
-    }
-    let left = kept(k, last, true, cut.point, cut.on_seam, tol)?;
-    curves.push((left, false));
-    let moved = NewCurve {
-        from: Some(picked.edge),
-        curve,
-        orientation: picked.orientation(),
-    };
-    curves.push((moved, true));
-    let left = kept(k, first, false, cut.point, cut.on_seam, tol)?;
-    curves.push((left, false));
-    Ok(MovedLoop {
-        curves,
-        pinch: Some(cut.point),
-    })
+/// A picked edge moved ([`moved_edge`]).
+struct Moved {
+    /// Its curve, over the picked curve's own parameters and running as it does; a straight
+    /// one's line, long enough both ways to meet its neighbours wherever they lie.
+    curve: Curve,
+    /// A straight edge on a plane, made exactly between its corners.
+    straight: bool,
+    picked: Use,
+    /// Where the picked edge's loop start and end move to, and the parameters there.
+    ends: [(Point3, f64); 2],
+    /// The unit directions the moved edge runs on in past those ends, away from it.
+    away: [Vec3; 2],
 }
 
-/// The closed curve `c` started at its parameter `at` instead: the same points, run from there
-/// through its old start round to there again (a conic as its B-spline).
-fn started_at(k: &Kernel, c: &Curve, at: f64) -> Result<Curve> {
-    let ivl = c.natural_interval();
-    let mut pieces: Vec<BSplineCurve> = Vec::new();
-    for (a, z) in [(at, ivl.max()), (ivl.min(), at)] {
-        let mut piece = c.copy(k)?;
-        let mut span = Extent1d::from_raw(a, z);
-        piece.trim(k, &mut span, TrimMode::Silent)?;
-        let part = piece
-            .bspline_part(k)?
-            .ok_or_else(|| unsupported("a closed edge whose offset has no B-spline form"))?;
-        pieces.push(part.into_owned());
+impl Ground {
+    /// Whether the region the edges move through lies to the left of the loops, about the
+    /// surface's normal: the face's own side, or the other (the hole's).
+    fn to_left(&self) -> bool {
+        self.left == (self.way == Way::IntoFace)
     }
-    Ok(Curve::from(BSplineCurve::create_by_joining(
-        &mut pieces,
-        None,
-    )?))
+
+    /// The unit direction an edge that runs along `run`, as its loop does, moves in at `p`: square
+    /// to it in the surface.
+    fn inward(&self, k: &Kernel, p: Point3, run: Vec3) -> Result<Vec3> {
+        let left = normal_at(k, &self.surf, &self.dom, p)?.cross(run);
+        Ok(if self.to_left() { left } else { -left })
+    }
+
+    /// The lengths a curve is carried on by ([`Self::carry`]) until it meets what it is cut by, the
+    /// next while it does not: [`Self::size`] and `more` on a plane; else that at most ([`reaches`]).
+    fn reaches(&self, more: f64) -> Vec<f64> {
+        let most = self.size + more;
+        if self.plane {
+            vec![most]
+        } else {
+            reaches(GROWTH * self.distance + more, most)
+        }
+    }
+
+    /// The lengths a moved edge is carried on by until it meets an edge that ends `walked` along the
+    /// loop from its corner ([`cut`]).
+    fn reaches_round(&self, walked: f64) -> Vec<f64> {
+        if self.plane {
+            vec![self.size]
+        } else {
+            reaches(GROWTH * self.distance, GROWTH * self.distance + walked)
+        }
+    }
+
+    /// The curve leaving `from` along `along` straight on across the surface, `reach` long: a line
+    /// on a plane, else the surface's geodesic, up to the side of the continued surface's box where
+    /// it meets one before that.
+    fn carry(&self, k: &Kernel, from: Point3, along: Vec3, reach: f64) -> Result<Curve> {
+        if self.plane {
+            // (on its own length, as a geodesic is: its parameters are read as lengths)
+            let to = from + along * reach;
+            let long = Extent1d::from_raw(0.0, reach);
+            Line::create_line_segment(3, from, to, Some(&long)).map(Curve::from)
+        } else {
+            geodesic_carried(k, &self.on, &self.on_dom, from, along, reach, self.tol)
+        }
+    }
+
+    /// The refusal of a corner not met by `carried` ([`Self::carry`] by `reach`): the surface left
+    /// where one of them stopped at its side, else the edges moved past one another.
+    fn missed(&self, carried: &[Curve], reach: f64) -> SolidError {
+        let left = carried.iter().any(|c| stopped(c, reach, self.tol));
+        too_far(if left {
+            ExtendRefusal::LeavesSurface
+        } else {
+            ExtendRefusal::PastFarSide
+        })
+    }
+
+    /// What `meet` finds with the curves it carries on by the first of [`Self::reaches`] of `more`,
+    /// or by the next while it finds nothing and one of them did not stop at a side of the surface;
+    /// it gives them with what it finds.
+    ///
+    /// # Errors
+    ///
+    /// Those of `meet`; [`Self::missed`] where it finds nothing.
+    fn carried_until<T>(&self, more: f64, meet: impl Fn(f64) -> Found<T>) -> Result<T> {
+        let (mut carried, mut asked) = (Vec::new(), 0.0);
+        for reach in self.reaches(more) {
+            let (met, on) = meet(reach)?;
+            if let Some(met) = met {
+                return Ok(met);
+            }
+            let all = on.iter().all(|c| stopped(c, reach, self.tol));
+            (carried, asked) = (on, reach);
+            if all {
+                break;
+            }
+        }
+        Err(self.missed(&carried, asked))
+    }
+}
+
+/// `c` from its start to `to`.
+fn up_to(k: &Kernel, c: &Curve, to: f64) -> Result<Curve> {
+    let mut piece = c.copy(k)?;
+    let mut ivl = Extent1d::from_raw(c.natural_interval().min(), to);
+    piece.trim(k, &mut ivl, TrimMode::Silent)?;
+    Ok(piece)
 }
 
 /// The lengths a curve is carried on by on a curved surface until it meets another, the next while
@@ -996,94 +870,29 @@ fn offset_in_plane(k: &Kernel, c: &Curve, normal: Vec3, distance: f64, tol: f64)
     end_to_end(pieces, 10.0 * tol)
 }
 
-/// Face `f` of `b` pulled back `distance` from its edge `e` (module docs), one step of
-/// [`shrink_trim`]; a distance too far refused as `ExtendRefused`, naming none.
-fn once(
-    k: &mut Kernel,
-    b: &Brep,
-    f: FaceId,
-    e: EdgeId,
-    distance: f64,
-    proof: Proof,
-) -> Result<TrimExtension> {
-    let surf: Surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
-        .clone();
-    let tol = b.tolerance();
-    let dom = surf.natural_uv_domain_with_nurb(k)?;
-    let plane = surf.reaches_past_trims();
-    // the moved edge, the geodesics carrying it on and the cuts are found on the surface continued
-    // as itself past every side of its box (a face that narrows inward from a side of its box: the
-    // geodesic square to its edge at a corner leaves the box at once); the face is built again on
-    // its own surface, which holds every cut (they lie on the face)
-    let (on, on_dom) = if plane {
-        (surf.clone(), dom)
-    } else {
-        let on = grown(
-            k,
-            &surf,
-            &BoxSide::ALL,
-            Continuity::Natural,
-            GROWTH * distance,
-        )?;
-        let on_dom = on.natural_uv_domain_with_nurb(k)?;
-        (on, on_dom)
-    };
-    let loops = loops_of(k, b, f)?;
-    let outer = loops
-        .first()
-        .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
-    let Some(at) = outer.iter().position(|u| u.edge == e) else {
-        return Err(SolidError::invalid_input(
-            OP,
-            "an edge not on the face's outer loop",
-        ));
-    };
-    if outer.iter().filter(|u| u.edge == e).count() > 1 {
-        return Err(unsupported(
-            "an edge the outer loop runs along twice (a seam): the face lies on both its sides",
-        ));
-    }
-    let n = outer.len();
-    let picked = outer
-        .get(at)
-        .cloned()
-        .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
-    let old_same = match fp2::upward_faceuse(b, f)? {
-        Some(fu) => b.faceuse(fu)?.orientation == OrientType::Same,
-        None => true,
-    };
-    // the face lies to its outer loop's left about the surface's normal where the loop winds
-    // counter-clockwise about it; inward is to the left of the picked curve's own direction where
-    // the face lies to the loop's left and the loop runs along the curve (or neither)
-    let left = winds_left(k, b, f, old_same)?;
-    let inward_left = left == picked.same;
+/// The use `picked` moved as `g` says (module docs), not yet cut at its corners.
+fn moved_edge(k: &Kernel, g: &Ground, picked: &Use) -> Result<Moved> {
+    let Ground {
+        surf,
+        dom,
+        on,
+        on_dom,
+        plane,
+        distance,
+        size,
+        tol,
+        ..
+    } = g;
+    let (plane, distance, size, tol) = (*plane, *distance, *size, *tol);
+    // the side of the loop the edge moves to: the face's, or the other
+    let to_left = g.to_left();
+    // and of the picked curve's own direction
+    let curve_left = to_left == picked.same;
     let middle = picked
         .curve
         .evaluate_point(k, picked.interval.evaluate(0.5))?;
-    let normal = normal_at(k, &surf, &dom, middle)?;
+    let normal = normal_at(k, surf, dom, middle)?;
     let straight = plane && is_straight(&picked.curve, tol)?;
-    no_corner(k, &picked.curve, &picked.interval, n == 1, distance, tol)?;
-    // told before the edge is moved, as a corner is: at no distance would it build
-    if parts_a_curve(k, (&surf, &dom), plane, outer, (at, 1), tol)? {
-        return Err(unsupported(
-            "it is one piece of a curve kept in several edges, which would have to move together",
-        ));
-    }
-    if n == 2 {
-        return Err(unsupported("an outer loop of two edges"));
-    }
-    let (v0, v1) = (picked.start(k)?, picked.end(k)?);
-
-    // the face's size: no corner lies farther from the moved edge's end along its continuation
-    let mut size = distance;
-    for u in outer {
-        size += (u.end(k)? - u.start(k)?).length();
-    }
-
     // the moved edge over the picked curve's own parameters (a straight one exactly: its ends
     // moved along the in-plane normal), its loop start and end with their parameters, and the
     // directions it runs on past them (away from it)
@@ -1092,39 +901,34 @@ fn once(
     } else {
         (picked.interval.max(), picked.interval.min())
     };
-    // about the continued surface's normal, which may face the other way from the face's own
-    let flip = !plane && normal_at(k, &on, &on_dom, middle)?.dot(normal) < 0.0;
-    let side = if inward_left == flip {
-        Side::Right
-    } else {
-        Side::Left
-    };
     let (moved, m0, m1, away0, away1) = if straight {
+        let (v0, v1) = (picked.start(k)?, picked.end(k)?);
         let run = (v1 - v0)
             .unitize()
             .map_err(|_| unsupported("an edge of no length"))?;
         // left of the run about the normal: n x run
         let left_of_run = normal.cross(run);
-        let inward = if left { left_of_run } else { -left_of_run };
+        let inward = if to_left { left_of_run } else { -left_of_run };
         let (p, q) = (v0 + inward * distance, v1 + inward * distance);
         // its line, far enough both ways to meet the neighbours wherever they lie in the face
         // (the moved edge is then the segment between the cuts, exactly); on the curve's own
         // direction
-        let (a, z) = (p - run * size, q + run * size);
+        // (a corner as shallow as any met, [`SMOOTH`], lies REACH distances past them)
+        let far = size + super::REACH * distance;
+        let (a, z) = (p - run * far, q + run * far);
         let (a, z) = if picked.same { (a, z) } else { (z, a) };
         let c = Curve::from(create_line_segment(a, z)?);
         (c, p, q, -run, run)
     } else if plane {
-        // pulled back past its radius of curvature on the face's side the offset turns over without
-        // failing (an arc's is then the arc through its centre on the other side, a full circle's
-        // a smaller circle running the other way; a spline's folds in part, between two cusps):
-        // the fold the geodesic offset tells on a curved face
+        // moved past its radius of curvature on that side the offset turns over without failing (an
+        // arc's is then the arc through its centre on the other side, a full circle's a smaller
+        // circle running the other way; a spline's folds in part, between two cusps)
         if let Some(from) = folds_from(
             k,
             &picked.curve,
             &picked.interval,
             normal,
-            inward_left,
+            curve_left,
             distance,
             tol,
         )? {
@@ -1135,9 +939,9 @@ fn once(
             });
         }
         // to its right seen from the side the face is not on
-        let toward = if inward_left { -normal } else { normal };
-        // an arc or spline pulled back past its radius of curvature folds (its offset turns
-        // over or closes to nothing): too far, as on a curved surface
+        let toward = if curve_left { -normal } else { normal };
+        // an arc or spline moved past its radius of curvature folds (its offset turns over or
+        // closes to nothing): too far, as on a curved surface
         let c = match offset_in_plane(k, &picked.curve, toward, distance, 0.1 * tol) {
             Ok(c) => c,
             Err(e)
@@ -1174,19 +978,26 @@ fn once(
         let (p, q) = (c.evaluate_point(k, a)?, c.evaluate_point(k, z)?);
         (c, p, q, d0 * -sense, d1 * sense)
     } else {
+        // about the continued surface's normal, which may face the other way from the face's own
+        let flip = normal_at(k, on, on_dom, middle)?.dot(normal) < 0.0;
+        let side = if curve_left == flip {
+            Side::Right
+        } else {
+            Side::Left
+        };
         let (c, _) = offset_measured(
             k,
-            &on,
-            &on_dom,
+            on,
+            on_dom,
             &picked.curve,
             &picked.interval,
             distance,
             side,
             tol,
-            proof,
+            g.proof,
         )?;
         let end = |t: f64| {
-            geodesic_end(k, &on, &on_dom, &picked.curve, t, distance, side, 0.1 * tol)
+            geodesic_end(k, on, on_dom, &picked.curve, t, distance, side, 0.1 * tol)
                 .map_err(overran)
         };
         let sense = if picked.same { 1.0 } else { -1.0 };
@@ -1201,200 +1012,1468 @@ fn once(
     } else {
         (ivl.max(), ivl.min())
     };
-    let carry = |from: Point3, along: Vec3, reach: f64| -> Result<Curve> {
-        if plane {
-            // (on its own length, as a geodesic is: its parameters are read as lengths)
-            let to = from + along * reach;
-            let long = Extent1d::from_raw(0.0, reach);
-            Line::create_line_segment(3, from, to, Some(&long)).map(Curve::from)
-        } else {
-            geodesic_carried(k, &on, &on_dom, from, along, reach, tol)
-        }
-    };
-    let long = |walked: f64| {
-        if plane {
-            vec![size]
-        } else {
-            reaches(GROWTH * distance, GROWTH * distance + walked)
-        }
-    };
+    Ok(Moved {
+        curve: moved,
+        straight,
+        picked: picked.clone(),
+        ends: [(m0, mt0), (m1, mt1)],
+        away: [away0, away1],
+    })
+}
 
-    // the loop from the edge after the picked one round to the one before it, and the seam a closed
-    // edge is joined to it by
-    let round: Vec<Use> = outer
-        .iter()
-        .cycle()
-        .skip(at + 1)
-        .take(n - 1)
-        .cloned()
-        .collect();
-    let seam = if (v1 - v0).length() <= tol {
-        seam_uses(&round)
-    } else {
-        Vec::new()
-    };
-    let new_loop = if n == 1 {
-        // a closed edge: no neighbours, the moved edge alone
-        let moved = NewCurve {
-            from: Some(e),
-            curve: moved,
-            orientation: picked.orientation(),
-        };
-        MovedLoop {
-            curves: vec![(moved, true)],
-            pinch: None,
-        }
-    } else if !seam.is_empty() {
-        moved_round_a_seam(k, &picked, &round, &seam, moved, [m0, m1], tol)?
-    } else {
-        // each side cut on the first edge the moved edge meets, walking round the loop away
-        // from the picked edge: its neighbour, or past a neighbour shorter than the distance (a
-        // chamfer or a round at the corner) the edge beyond, the edges passed dropped
-        // the way each end of the edge leaves its corner: into the face, square to the edge
-        let inward = |v: Point3, at_end: bool| -> Result<Vec3> {
-            let to_left = normal_at(k, &surf, &dom, v)?.cross(picked.direction(k, at_end)?);
-            Ok(if left { to_left } else { -to_left })
-        };
-        let first = side_met(
-            k,
-            &round,
-            true,
-            (v0, inward(v0, false)?),
-            (&moved, straight),
-            (m0, mt0),
-            |reach| carry(m0, away0, reach),
-            long,
-            tol,
-        )?;
-        let last = side_met(
-            k,
-            &round,
-            false,
-            (v1, inward(v1, true)?),
-            (&moved, straight),
-            (m1, mt1),
-            |reach| carry(m1, away1, reach),
-            long,
-            tol,
-        )?;
-        // both sides cut on one edge, or the walks crossed: nothing of the face between them
-        let (first, last) = match (first, last) {
-            (Some(first), Some(last)) if last.at() < first.at() => (first, last),
-            _ => return Err(too_far(ExtendRefusal::PastFarSide)),
-        };
-        let (Met::Cut(i0, c0), Met::Cut(i1, c1)) = (first, last) else {
-            return Err(unsupported(
-                "it ends at or passes an inner corner, where an edge leaves away from the move and would have to be lengthened to meet the moved edge",
-            ));
-        };
-        let (c0, c1) = (*c0, *c1);
-        let (Some(before), Some(after)) = (round.get(i0).cloned(), round.get(i1).cloned()) else {
-            return Err(SolidError::invalid_input(OP, "the edges cut"));
-        };
-        // a seam (an edge the loop runs along twice) is cut at both its uses or not at all: cut at
-        // one, the other would run on past the cut
-        let is_seam = |i: &Use| round.iter().filter(|u| u.edge == i.edge).count() > 1;
-        let one_seam = before.edge == after.edge && (c1.point - c0.point).length() <= tol;
-        if (is_seam(&before) || is_seam(&after)) && !one_seam {
-            return Err(unsupported(
-                "it ends on the seam where its surface closes on itself, and the edge on the other side of the seam stays",
-            ));
-        }
-        // the cuts in the loop's order along the moved edge: the other way round, the
-        // neighbours meet each other before the distance
-        let (a, z) = (c0.on_moved.unwrap_or(mt0), c1.on_moved.unwrap_or(mt1));
-        let sense = if picked.same { 1.0 } else { -1.0 };
-        let ordered = if straight {
-            // along the run (the long line's parameters are not the edge's)
-            (c1.point - c0.point).dot(away1) > tol
-        } else {
-            (z - a) * sense > 0.0 && (one_seam || (c1.point - c0.point).length() > tol)
-        };
-        if !ordered {
-            return Err(too_far(ExtendRefusal::PastFarSide));
-        }
-        let mut fresh: Vec<NewCurve> = Vec::new();
-        if let Some(added) = c0.added.filter(|_| !straight) {
-            // carried from the moved edge's start to the cut, run toward the moved edge
-            fresh.push(NewCurve {
-                from: None,
-                curve: added,
-                orientation: OrientType::Opposite,
-            });
-        }
-        if straight {
-            let mut c = segment(c0.point, c1.point)?;
-            c.from = Some(e);
-            fresh.push(c);
-        } else {
-            let mut piece = moved;
-            let mut span = Extent1d::from_raw(a.min(z), a.max(z));
-            piece.trim(k, &mut span, TrimMode::Silent)?;
-            fresh.push(NewCurve {
-                from: Some(e),
-                curve: piece,
-                orientation: picked.orientation(),
-            });
-        }
-        if let Some(added) = c1.added.filter(|_| !straight) {
-            fresh.push(NewCurve {
-                from: None,
-                curve: added,
-                orientation: OrientType::Same,
-            });
-        }
-        // the edges kept whole: from the one after the edge cut after the picked one round to
-        // the one before the edge cut before it
-        let mut curves: Vec<(NewCurve, bool)> = Vec::new();
-        for u in round.iter().take(i0).skip(i1 + 1) {
-            curves.push((whole(k, u)?, false));
-        }
-        let left = kept(k, &before, true, c0.point, c0.on_neighbour, tol)?;
-        curves.push((left, false));
-        curves.extend(fresh.into_iter().map(|c| (c, true)));
-        let left = kept(k, &after, false, c1.point, c1.on_neighbour, tol)?;
-        curves.push((left, false));
-        MovedLoop {
-            curves,
-            pinch: one_seam.then_some(c0.point),
-        }
-    };
-    // the moved edge crosses neither itself, nor an edge of the loop, nor a hole: where it does,
-    // the pull-back reaches past the face's far side there (a neck, a notch, a hole)
-    let inner: Vec<&Use> = loops.iter().skip(1).flatten().collect();
-    crosses_nothing(k, &new_loop, &inner, tol)?;
-    let mut curves: Vec<NewCurve> = new_loop.curves.into_iter().map(|(c, _)| c).collect();
-    // every edge added carries the moved one on to a neighbour
-    let run_on: Vec<(EdgeId, usize)> = (0..)
-        .zip(&curves)
-        .filter(|(_, c)| c.from.is_none())
-        .map(|(at, _)| (e, at))
-        .collect();
-    let mut counts = vec![curves.len()];
-    // a point of each hole: one the new curves pass whole lies outside the face's new outer loop
-    let holes = loops
-        .iter()
-        .skip(1)
-        .filter_map(|l| l.first().map(|u| u.start(k)))
-        .collect::<Result<Vec<Point3>>>()?;
-    for l in loops.into_iter().skip(1) {
-        counts.push(l.len());
-        for u in l {
-            curves.push(NewCurve {
-                from: Some(u.edge),
-                orientation: u.orientation(),
-                curve: u.curve,
-            });
+/// The cosine of the angle between a neighbour and the way its corner moves within which the two
+/// edges run on smoothly into one another there: a neighbour carried on at a shallower angle would
+/// run [`super::REACH`] times the distance or more before it met the moved edge.
+const SMOOTH: f64 = 1.0 / super::REACH;
+
+/// The cosine of that angle within which an edge that leaves the line of the picked one by no
+/// more than the tolerance runs straight on along it ([`bends_along`]).
+const STRAIGHT_ON: f64 = 1e-6;
+
+/// Where along an edge its side of a line or a curve is read, from the corner it leaves.
+const LOOKED_AT: [f64; 6] = [0.0625, 0.125, 0.25, 0.5, 0.75, 1.0];
+
+/// Which way the neighbour `nb` (the edge `before` the run in the loop, or the one after), which
+/// the run goes on smoothly into at the vertex `v` they share, bends between there and its
+/// parameter `to`: `Some(true)` the way the run moves, `step`, `Some(false)` away from it. The
+/// first of a few points of it, nearest `v` first, off the line across `step` by more than the
+/// tolerance says; where none is (the start of a round, split off short), the way it runs at `to`.
+/// One that these say goes the run's way, but that swings away between them first, bends away
+/// ([`swings_away`]; `along` is the cosine of the angle between `step` and the way it leaves `v`).
+/// `None` for one that runs straight on.
+fn bends_along(
+    k: &Kernel,
+    nb: &Use,
+    before: bool,
+    to: f64,
+    (v, step): (Point3, Vec3),
+    along: f64,
+    tol: f64,
+) -> Result<Option<bool>> {
+    let way = way_along(k, nb, before, to, (v, step), tol)?;
+    if way != Some(true) || is_straight(&nb.curve, tol)? {
+        return Ok(way);
+    }
+    let from = shared_end(nb, before);
+    let away = swings_away(k, &nb.curve, [from, to], (v, step), along, tol)?;
+    Ok(Some(!away))
+}
+
+/// [`bends_along`] by the points read alone.
+fn way_along(
+    k: &Kernel,
+    nb: &Use,
+    before: bool,
+    to: f64,
+    (v, step): (Point3, Vec3),
+    tol: f64,
+) -> Result<Option<bool>> {
+    let from = shared_end(nb, before);
+    for s in LOOKED_AT {
+        let p = nb.curve.evaluate_point(k, from + (to - from) * s)?;
+        let off = (p - v).dot(step);
+        if off.abs() > tol {
+            return Ok(Some(off > 0.0));
         }
     }
-    let g = Grown {
-        surface: surf,
-        domain: dom,
-        counts,
+    let at_end = nb.curve.evaluate(k, to, 1, to > from, true)?;
+    let along = at_end
+        .get(1)
+        .and_then(|d| (*d * (to - from).signum()).unitize().ok())
+        .map_or(0.0, |d| d.dot(step));
+    Ok((along.abs() > STRAIGHT_ON).then_some(along > 0.0))
+}
+
+/// Where the neighbour carried on past its corner `v` in direction `d` (unit, away from it, `along`
+/// its part square to the moved edge, so met within `distance / along` of a straight one)
+/// meets the moved edge `m` at its end `at` (0 its loop start, 1 its end): the end itself where
+/// it lies on the neighbour's line, else the first crossing with the moved edge, else with the
+/// moved edge carried on past that end.
+fn carried_on(
+    k: &Kernel,
+    g: &Ground,
+    v: Point3,
+    (d, along): (Vec3, f64),
+    m: &Moved,
+    at: usize,
+) -> Result<(NeighbourEnd, MovedEnd)> {
+    g.carried_until(g.distance / along, |reach| {
+        carried_by(k, g, (v, d), m, at, reach)
+    })
+}
+
+/// What [`carried_on`] finds with the neighbour, and the moved edge past its end, carried on by
+/// `reach`, `None` where they do not meet; and the curves carried on.
+fn carried_by(
+    k: &Kernel,
+    g: &Ground,
+    (v, d): (Point3, Vec3),
+    m: &Moved,
+    at: usize,
+    reach: f64,
+) -> Found<(NeighbourEnd, MovedEnd)> {
+    let (&(end, end_t), &away) = m
+        .ends
+        .get(at)
+        .zip(m.away.get(at))
+        .ok_or_else(|| SolidError::invalid_input(OP, "a moved edge's end"))?;
+    let line = g.carry(k, v, d, reach)?;
+    let own_end = |line: &Curve, to: f64| -> Result<(NeighbourEnd, MovedEnd)> {
+        Ok((
+            NeighbourEnd::Carried(Box::new(up_to(k, line, to)?)),
+            MovedEnd {
+                point: end,
+                on: Some(end_t),
+                added: None,
+            },
+        ))
+    };
+    let dropped = line.drop_point(
+        k,
+        &line.natural_interval(),
+        end,
+        None,
+        g.tol,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if dropped.success && dropped.distance <= g.tol && (end - v).length() > g.tol {
+        return Ok((Some(own_end(&line, dropped.parameter)?), vec![line]));
+    }
+    let first = |found: Vec<Meeting>| {
+        found
+            .iter()
+            .copied()
+            .filter(|(p, _, _)| (*p - v).length() > g.tol)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|m| soonest(&found, m, g.tol))
+    };
+    if let Some((point, t, on)) = first(meetings(k, &line, &m.curve, g.tol)?) {
+        let met = (
+            NeighbourEnd::Carried(Box::new(up_to(k, &line, t)?)),
+            MovedEnd {
+                point,
+                on: Some(on),
+                added: None,
+            },
+        );
+        return Ok((Some(met), vec![line]));
+    }
+    if m.straight {
+        // its line already runs on both ways
+        return Ok((None, vec![line]));
+    }
+    let on = g.carry(k, end, away, reach)?;
+    let Some((point, t, along)) = first(meetings(k, &line, &on, g.tol)?) else {
+        return Ok((None, vec![line, on]));
+    };
+    if (point - end).length() <= g.tol {
+        return Ok((Some(own_end(&line, t)?), vec![line]));
+    }
+    let met = (
+        NeighbourEnd::Carried(Box::new(up_to(k, &line, t)?)),
+        MovedEnd {
+            point,
+            on: None,
+            added: Some(up_to(k, &on, along)?),
+        },
+    );
+    Ok((Some(met), vec![line, on]))
+}
+
+/// The point of a moved edge, or of the piece it is carried on by, nearest some point
+/// ([`nearest_on`]).
+struct Foot {
+    /// From the point to the foot.
+    to: Vec3,
+    /// The foot's parameter on its curve, and whether that is the piece carried on.
+    t: f64,
+    carried: bool,
+    /// The unit direction back along the curve there, toward the run.
+    back: Vec3,
+}
+
+/// The foot of `w` on the moved edge `m`, carried on past its end `at` by `carried`: the nearest
+/// of the two. The way there is the way the run moves at `w`.
+fn nearest_on(
+    k: &Kernel,
+    m: &Moved,
+    at: usize,
+    carried: Option<&Curve>,
+    w: Point3,
+    tol: f64,
+) -> Result<Option<Foot>> {
+    let mut best: Option<(Vec3, f64, &Curve, bool)> = None;
+    for (c, on_piece) in std::iter::once((&m.curve, false)).chain(carried.map(|c| (c, true))) {
+        let foot = c.drop_point(
+            k,
+            &c.natural_interval(),
+            w,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if foot.success {
+            let to = c.evaluate_point(k, foot.parameter)? - w;
+            if best.as_ref().is_none_or(|(b, ..)| to.length() < b.length()) {
+                best = Some((to, foot.parameter, c, on_piece));
+            }
+        }
+    }
+    let Some((to, t, c, on_piece)) = best else {
+        return Ok(None);
+    };
+    let d = c.evaluate(k, t, 1, t >= c.natural_interval().max(), true)?;
+    let along = d
+        .get(1)
+        .ok_or_else(|| SolidError::invalid_input(OP, "a moved edge without a tangent"))?
+        .unitize()
+        .map_err(|_| unsupported("a moved edge with no tangent where a corner lies on it"))?;
+    // a piece carried on runs away from the run; the moved edge as its picked one does, which
+    // the loop runs along forward or not, toward the run from its start and away from it at its end
+    let toward = !on_piece && (m.picked.same == (at == 0));
+    Ok(Some(Foot {
+        to,
+        t,
+        carried: on_piece,
+        back: if toward { along } else { -along },
+    }))
+}
+
+/// Whether the way `dir` from a corner of a loop lies in the region the run moves through: the
+/// loop reaches the corner along `arriving` and leaves it along `leaving`, the region to its left
+/// about the surface's `normal` there or to its right (all unit). A way along either edge
+/// (within [`STRAIGHT_ON`]) does not.
+fn opens_to(normal: Vec3, left: bool, arriving: Vec3, leaving: Vec3, dir: Vec3) -> bool {
+    // the turn from the way it leaves through the region: the region ends at the way it came
+    let turn = |v: Vec3| {
+        let to_left = normal.cross(leaving).dot(v);
+        let across = if left { to_left } else { -to_left };
+        det::atan2(across, leaving.dot(v)).rem_euclid(std::f64::consts::TAU)
+    };
+    let at = turn(dir);
+    at > STRAIGHT_ON && at < turn(-arriving) - STRAIGHT_ON
+}
+
+/// How an edge of the loop leaves a corner that lies on the moved edge ([`leaves_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaves {
+    /// With the region past the moved edge beside it: the two meet at the corner.
+    Kept,
+    /// Into the side the moved edge has passed: it may meet it farther on.
+    Passed,
+    /// Along the moved edge itself, back toward the run, all of it within the tolerance: the far
+    /// side, reached.
+    Along,
+}
+
+/// How the edge `u` leaves the corner `w`, which lies on the moved edge (`foot`, its foot there),
+/// walking round the loop from the edge `last` away from the run's end `at`. The moved edge comes
+/// to the corner from the run: where the region it moves through lies that way (a corner turned
+/// round it), what lies past the moved edge is kept; else the corner only touches it from the side
+/// passed. An edge that runs back beside the moved edge is told by the first of a few points of it
+/// off the moved edge by more than the tolerance.
+fn leaves_from(
+    k: &Kernel,
+    g: &Ground,
+    (last, u): (&Use, &Use),
+    (m, at, carried): (&Moved, usize, Option<&Curve>),
+    (w, foot): (Point3, &Foot),
+) -> Result<Leaves> {
+    let before = at == 0;
+    let (arriving, leaving) = if before {
+        (u.direction(k, true)?, last.direction(k, false)?)
+    } else {
+        (last.direction(k, true)?, u.direction(k, false)?)
+    };
+    let away = if before { -arriving } else { leaving };
+    // the loop's own direction along the moved edge there
+    let run = |foot: &Foot| if before { foot.back } else { -foot.back };
+    if away.dot(foot.back) > 0.0 && away.dot(g.inward(k, w, run(foot))?).abs() <= SMOOTH {
+        let from = shared_end(u, before);
+        let to = shared_end(u, !before);
+        for s in LOOKED_AT {
+            let p = u.curve.evaluate_point(k, from + (to - from) * s)?;
+            let Some(near) = nearest_on(k, m, at, carried, p, g.tol)? else {
+                continue;
+            };
+            if near.to.length() > g.tol {
+                // past the moved edge where the way to it runs against the move
+                let past = near.to.dot(g.inward(k, p, run(&near))?) < 0.0;
+                return Ok(if past { Leaves::Kept } else { Leaves::Passed });
+            }
+        }
+        return Ok(Leaves::Along);
+    }
+    let normal = normal_at(k, &g.surf, &g.dom, w)?;
+    Ok(
+        if opens_to(normal, g.to_left(), arriving, leaving, foot.back) {
+            Leaves::Kept
+        } else {
+            Leaves::Passed
+        },
+    )
+}
+
+/// Whether the edge `u`, passed by the moved edge without meeting it, turns back on its way to its
+/// far end `w`, where the run moves along `step`: part of it lies farther that way than `w`.
+/// Enclosed ([`rises_past`]).
+fn turns_back(k: &Kernel, u: &Use, w: Point3, step: Vec3, tol: f64) -> Result<bool> {
+    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &u.interval, (w, step), tol)?)
+}
+
+/// Whether the edge `u` dips on the way from the corner the walk reaches it at to its parameter
+/// `to` ([`comes_back`]): it goes the way a straight edge on a plane moves, `step`, from the run's
+/// corner `v`, and comes back. The moved edge meets the dip on its way, and what lies past
+/// it would go with the strip, though the edge meets the moved one again farther on. `later`: not
+/// the first edge walked.
+fn dips(
+    k: &Kernel,
+    u: &Use,
+    before: bool,
+    to: f64,
+    from: (Point3, Vec3),
+    later: bool,
+    tol: f64,
+) -> Result<bool> {
+    let start = shared_end(u, before);
+    Ok(!is_straight(&u.curve, tol)? && comes_back(k, &u.curve, [start, to], from, later, tol)?)
+}
+
+/// The refusal of [`runs_past`].
+const NOT_MET: &str =
+    "the edge next to it runs past the moved edge, and where the two first meet was not found";
+
+/// Whether the edge `u`, on the way from the corner the walk reaches it at to its parameter `to`,
+/// where the moved edge is found to meet it first (or its far end, where none is found), lies more
+/// than `tol` past the moved edge: a straight one on a plane through `on`, moved along `step`. The
+/// two then met before, and the intersection lost that meeting: it starts from a few points of a
+/// piece of a curve, and where the piece is crossed twice can come to one crossing from all of
+/// them. Cut at the later one the sheet would be wrong. Enclosed ([`rises_past`]).
+fn runs_past(
+    k: &Kernel,
+    u: &Use,
+    before: bool,
+    to: f64,
+    (on, step): (Point3, Vec3),
+    tol: f64,
+) -> Result<bool> {
+    let start = shared_end(u, before);
+    let way = Extent1d::from_raw(start.min(to), start.max(to));
+    Ok(!is_straight(&u.curve, tol)? && rises_past(k, &u.curve, &way, (on, step), tol)?)
+}
+
+/// Where the moved edge `m` at its end `at` (0: the start of the run; 1: its end) meets the loop
+/// round from the run, `round` (the edge after the run first), walking round it away from the run.
+/// Each corner the walk reaches is judged as the run's own is: an edge that leaves it against the
+/// move is carried on to the moved edge, and what lies past it stays (the column of an L, a groove
+/// or not at its corner), where the region the run moves through goes on past the corner
+/// ([`opens_to`]; past a corner that points out of it the moved edge has left the region there,
+/// and the walk goes on); one the moved edge meets is cut there; one passed (shorter than the
+/// distance: a chamfer, a round at the corner, a groove's side) goes. A corner on the moved edge
+/// itself is where the two meet, or is passed ([`leaves_from`]).
+/// `None` where it meets none, or passes an edge that itself turns back (a groove's round bottom: a
+/// far side, which the edge can be moved up to), or, moved straight on a plane, one that [`dips`]
+/// before the moved edge meets it (not past a corner where it has left the region). A corner past a
+/// short edge is read by the chord to the moved edge ([`nearest_on`]), so past half a turn of a
+/// curved face it can be misread; the run's own is read in the surface.
+///
+/// # Errors
+///
+/// `Unsupported` for a neighbour the run goes on smoothly into that never meets the moved edge, and
+/// for one whose first meeting with it was not found ([`runs_past`]).
+fn run_end(k: &Kernel, g: &Ground, round: &[Use], m: &Moved, at: usize) -> Result<Option<RunEnd>> {
+    let before = at == 0;
+    let (Some(&(end, end_t)), Some(&away)) = (m.ends.get(at), m.away.get(at)) else {
+        return Err(SolidError::invalid_input(OP, "a moved edge's end"));
+    };
+    let v = if before {
+        m.picked.start(k)?
+    } else {
+        m.picked.end(k)?
+    };
+    // the way the run moves at its own corner, in the surface: far round a curved face the chord
+    // to the moved edge's end points elsewhere
+    let first = g.inward(k, v, m.picked.direction(k, !before)?)?;
+    let mut carried: Option<(Curve, f64)> = None;
+    let mut walked: Option<&Use> = None;
+    // how long the edges walked are, this one with them: no point of it lies farther along the
+    // surface from the moved edge's end than that and the distance the end moved
+    let mut length = 0.0;
+    // whether the walk is still beside the region the run moves through
+    let mut beside = true;
+    for passed in 0..round.len() {
+        let i = if before {
+            round.len().saturating_sub(passed.saturating_add(1))
+        } else {
+            passed
+        };
+        let Some(u) = round.get(i) else { continue };
+        length += u.curve.length(k, &u.interval, g.tol)?;
+        // the corner the walk reaches it at, and the way it leaves it
+        let (w, leaving) = if before {
+            (u.end(k)?, -u.direction(k, true)?)
+        } else {
+            (u.start(k)?, u.direction(k, false)?)
+        };
+        // the way the run moves there, unless the corner lies on the moved edge
+        let mut step = Some(first);
+        let mut touched = None;
+        if let Some(last) = walked.replace(u) {
+            let foot = nearest_on(k, m, at, carried.as_ref().map(|(c, _)| c), w, g.tol)?;
+            step = foot
+                .as_ref()
+                .filter(|foot| foot.to.length() > g.tol)
+                .and_then(|foot| foot.to.unitize().ok());
+            if let Some(foot) = foot.filter(|_| step.is_none()) {
+                match leaves_from(
+                    k,
+                    g,
+                    (last, u),
+                    (m, at, carried.as_ref().map(|(c, _)| c)),
+                    (w, &foot),
+                )? {
+                    Leaves::Along => continue,
+                    Leaves::Passed => touched = Some(w),
+                    Leaves::Kept => {
+                        let own = (w - end).length() <= g.tol;
+                        let piece = carried
+                            .as_ref()
+                            .map(|(c, _)| c)
+                            .filter(|_| foot.carried && !own);
+                        return Ok(Some(RunEnd {
+                            neighbour: i,
+                            end: NeighbourEnd::Cut(shared_end(u, before)),
+                            meets: MovedEnd {
+                                point: w,
+                                on: match (own, foot.carried) {
+                                    (true, _) => Some(end_t),
+                                    (false, true) => None,
+                                    (false, false) => Some(foot.t),
+                                },
+                                added: piece.map(|c| up_to(k, c, foot.t)).transpose()?,
+                            },
+                        }));
+                    }
+                }
+            }
+            // carried on only into the region the run moves through
+            if let Some(way) = step.filter(|way| leaving.dot(*way) < -SMOOTH) {
+                let (arriving, out) = if before {
+                    (-leaving, last.direction(k, false)?)
+                } else {
+                    (last.direction(k, true)?, leaving)
+                };
+                let normal = normal_at(k, &g.surf, &g.dom, w)?;
+                if !opens_to(normal, g.to_left(), arriving, out, way) {
+                    beside = false;
+                    step = None;
+                }
+            }
+        }
+        let along = step.map_or(0.0, |step| leaving.dot(step));
+        if along < -SMOOTH {
+            let (how, meets) = carried_on(k, g, w, (-leaving, -along), m, at)?;
+            return Ok(Some(RunEnd {
+                neighbour: i,
+                end: how,
+                meets,
+            }));
+        }
+        let found = cut(
+            k,
+            u,
+            before,
+            &m.curve,
+            (end, end_t),
+            &mut carried,
+            |reach| g.carry(k, end, away, reach),
+            &g.reaches_round(length),
+            touched,
+            g.tol,
+        )?;
+        let far = shared_end(u, !before);
+        let to = found.as_ref().map_or(far, |c| c.on_neighbour);
+        // (not past a corner on the moved edge, or one where it has left the region)
+        let judged = m.straight && beside && step.is_some();
+        if judged && runs_past(k, u, before, to, (end, first), g.tol)? {
+            return Err(unsupported(NOT_MET));
+        }
+        // a neighbour the run goes on smoothly into is met, or passed, only where it bends the way
+        // the run moves: up to the cut, or all of it
+        if passed == 0
+            && along <= SMOOTH
+            && bends_along(k, u, before, to, (v, first), along, g.tol)? != Some(true)
+        {
+            return Err(unsupported(
+                "it runs on smoothly into the edge next to it, which never meets the moved edge: pick that edge too",
+            ));
+        }
+        if judged && dips(k, u, before, to, (v, first), passed > 0, g.tol)? {
+            return Ok(None);
+        }
+        if let Some(c) = found {
+            return Ok(Some(RunEnd {
+                neighbour: i,
+                end: NeighbourEnd::Cut(c.on_neighbour),
+                meets: MovedEnd {
+                    point: c.point,
+                    on: c.on_moved,
+                    added: c.added,
+                },
+            }));
+        }
+        let far = if before { u.start(k)? } else { u.end(k)? };
+        let way = nearest_on(k, m, at, carried.as_ref().map(|(c, _)| c), far, g.tol)?
+            .filter(|foot| foot.to.length() > g.tol)
+            .and_then(|foot| foot.to.unitize().ok());
+        if let Some(way) = way {
+            if turns_back(k, u, far, way, g.tol)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where two moved edges of one run that follow one another meet, `a` at its end and `b` at its
+/// start: end to end where their ends lie together (a smooth corner); else where they cross; else
+/// where one or both, carried on past that end, do: of several meetings, the nearest to both
+/// ends. Edges that meet nowhere have moved past one another: too far.
+fn joint(k: &Kernel, g: &Ground, a: &Moved, b: &Moved) -> Result<(MovedEnd, MovedEnd)> {
+    let ([_, (p, pt)], [(q, qt), _]) = (a.ends, b.ends);
+    if (p - q).length() <= g.tol {
+        return Ok((own(p, pt), own(p, qt)));
+    }
+    if let Some((_, (point, s, t))) =
+        nearest_to(&meetings(k, &a.curve, &b.curve, g.tol)?, [p, q], g.tol)
+    {
+        return Ok((own(point, s), own(point, t)));
+    }
+    // each carried on past its end (a straight one's line already runs on), far enough for the
+    // corner of two straight ones: `distance` by the tangent of half the angle `a` runs on into
+    // `b` turned by
+    let turn = (-a.away[1].dot(b.away[0])).clamp(-1.0, 1.0);
+    let more = if turn > SMOOTH - 1.0 {
+        g.distance * ((1.0 - turn) / (1.0 + turn)).sqrt()
+    } else {
+        super::REACH * g.distance
+    };
+    g.carried_until(more, |reach| joint_by(k, g, a, b, reach))
+}
+
+/// A moved edge ending at `point`, its own parameter `t`.
+fn own(point: Point3, t: f64) -> MovedEnd {
+    MovedEnd {
+        point,
+        on: Some(t),
+        added: None,
+    }
+}
+
+/// The meeting of `found` nearest to both `p` and `q`, and how far it lies from them.
+fn nearest_to(found: &[Meeting], [p, q]: [Point3; 2], tol: f64) -> Option<(f64, Meeting)> {
+    found
+        .iter()
+        .map(|m| ((m.0 - p).length() + (m.0 - q).length(), *m))
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|(far, m)| (far, soonest(found, m, tol)))
+}
+
+/// What [`joint`] finds with the two moved edges carried on by `reach`, `None` where they do not
+/// meet; and, then, the curves carried on.
+fn joint_by(
+    k: &Kernel,
+    g: &Ground,
+    a: &Moved,
+    b: &Moved,
+    reach: f64,
+) -> Found<(MovedEnd, MovedEnd)> {
+    let ([_, (p, pt)], [(q, qt), _]) = (a.ends, b.ends);
+    let on_a = if a.straight {
+        None
+    } else {
+        Some(g.carry(k, p, a.away[1], reach)?)
+    };
+    let on_b = if b.straight {
+        None
+    } else {
+        Some(g.carry(k, q, b.away[0], reach)?)
+    };
+    // the nearest meeting so far, and which of the two are carried on to it
+    let mut best: Option<(f64, Meeting)> = None;
+    let mut carried_to = (false, false);
+    for (from_a, from_b) in [(true, false), (false, true), (true, true)] {
+        let ca = if from_a {
+            on_a.as_ref()
+        } else {
+            Some(&a.curve)
+        };
+        let cb = if from_b {
+            on_b.as_ref()
+        } else {
+            Some(&b.curve)
+        };
+        let (Some(ca), Some(cb)) = (ca, cb) else {
+            continue;
+        };
+        if let Some((far, m)) = nearest_to(&meetings(k, ca, cb, g.tol)?, [p, q], g.tol) {
+            if best.as_ref().is_none_or(|b| far < b.0) {
+                best = Some((far, m));
+                carried_to = (from_a, from_b);
+            }
+        }
+    }
+    let (from_a, from_b) = carried_to;
+    let Some((_, (point, s, t))) = best else {
+        return Ok((None, on_a.into_iter().chain(on_b).collect()));
+    };
+    // carried on by no more than the tolerance: the corner is the end
+    let side = |line: &Option<Curve>, carried: bool, to: f64, end: Point3, end_t: f64| {
+        let Some(line) = line.as_ref().filter(|_| carried) else {
+            return Ok(own(point, to));
+        };
+        if (point - end).length() <= g.tol {
+            return Ok(own(point, end_t));
+        }
+        Ok::<MovedEnd, SolidError>(MovedEnd {
+            point,
+            on: None,
+            added: Some(up_to(k, line, to)?),
+        })
+    };
+    let met = (
+        side(&on_a, from_a, s, p, pt)?,
+        side(&on_b, from_b, t, q, qt)?,
+    );
+    Ok((Some(met), Vec::new()))
+}
+
+/// A piece of a moved run: the picked edge it is, or carries on past its end, and its curve.
+type Piece = (EdgeId, NewCurve);
+
+/// The moved edge `m` between its corners `start` and `end`, as the loop runs: the pieces it is
+/// carried on by and itself, `None` where its corners come the wrong way round along it (the
+/// edges next to it meet each other before the distance). Its corners are one point only where it
+/// `closes`: the whole rim of a face with a seam.
+fn between(
+    k: &Kernel,
+    m: Moved,
+    start: MovedEnd,
+    end: MovedEnd,
+    closes: bool,
+    tol: f64,
+) -> Result<Option<Vec<Piece>>> {
+    let edge = m.picked.edge;
+    let from = Some(edge);
+    let chord = end.point - start.point;
+    if m.straight {
+        // along the run (the long line's parameters are not the edge's)
+        if chord.dot(m.away[1]) <= tol {
+            return Ok(None);
+        }
+        let mut c = segment(start.point, end.point)?;
+        c.from = from;
+        return Ok(Some(vec![(edge, c)]));
+    }
+    let [(_, t0), (_, t1)] = m.ends;
+    let (a, z) = (start.on.unwrap_or(t0), end.on.unwrap_or(t1));
+    let sense = if m.picked.same { 1.0 } else { -1.0 };
+    if (z - a) * sense <= 0.0 || (chord.length() <= tol && !closes) {
+        return Ok(None);
+    }
+    // a straight edge of a curved surface (a ruling) carried on straight is lengthened, as a
+    // neighbour is ([`kept`])
+    let mut straight = start.added.is_some() || end.added.is_some();
+    for c in [Some(&m.curve), start.added.as_ref(), end.added.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        straight = straight && is_straight(c, tol)?;
+    }
+    if straight && !closes {
+        let mut c = segment(start.point, end.point)?;
+        c.from = from;
+        return Ok(Some(vec![(edge, c)]));
+    }
+    let mut out = Vec::new();
+    if let Some(added) = start.added {
+        // carried from the moved edge's start to the corner, run toward the moved edge
+        out.push(NewCurve {
+            from: None,
+            curve: added,
+            orientation: OrientType::Opposite,
+        });
+    }
+    let orientation = m.picked.orientation();
+    let mut curve = m.curve;
+    let mut span = Extent1d::from_raw(a.min(z), a.max(z));
+    curve.trim(k, &mut span, TrimMode::Silent)?;
+    out.push(NewCurve {
+        from,
+        curve,
+        orientation,
+    });
+    if let Some(added) = end.added {
+        out.push(NewCurve {
+            from: None,
+            curve: added,
+            orientation: OrientType::Same,
+        });
+    }
+    Ok(Some(out.into_iter().map(|c| (edge, c)).collect()))
+}
+
+/// A neighbour's new end: the corner and how the neighbour gets there.
+type NewEnd = (Point3, NeighbourEnd);
+
+/// The neighbour `nb` between its new ends (`None` an end it keeps), as the loop runs: a
+/// straight one as a segment (lengthened by a carried piece that is straight too), any other its
+/// own curve trimmed, a carried piece an edge of its own. `None` where the two ends come the
+/// wrong way round along it: nothing of it is left.
+fn kept(
+    k: &Kernel,
+    nb: &Use,
+    start: Option<NewEnd>,
+    end: Option<NewEnd>,
+    tol: f64,
+) -> Result<Option<Vec<NewCurve>>> {
+    let straight = is_straight(&nb.curve, tol)?;
+    // the end's point on the neighbour, its parameter there, and the piece added past it
+    let place =
+        |new: Option<NewEnd>, own: Point3, t: f64| -> Result<(Point3, f64, Option<Curve>)> {
+            Ok(match new {
+                None => (own, t, None),
+                Some((p, NeighbourEnd::Cut(t))) => (p, t, None),
+                Some((p, NeighbourEnd::Carried(c))) if straight && is_straight(&c, tol)? => {
+                    (p, t, None)
+                }
+                Some((_, NeighbourEnd::Carried(c))) => (own, t, Some(*c)),
+            })
+        };
+    let (t0, t1) = if nb.same {
+        (nb.interval.min(), nb.interval.max())
+    } else {
+        (nb.interval.max(), nb.interval.min())
+    };
+    let (a, ta, added0) = place(start, nb.start(k)?, t0)?;
+    let (z, tz, added1) = place(end, nb.end(k)?, t1)?;
+    let sense = if nb.same { 1.0 } else { -1.0 };
+    if (tz - ta) * sense <= 0.0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    if let Some(curve) = added0 {
+        out.push(NewCurve {
+            from: None,
+            curve,
+            orientation: OrientType::Opposite,
+        });
+    }
+    if straight {
+        if (z - a).length() <= tol {
+            return Ok(None);
+        }
+        let mut c = segment(a, z)?;
+        c.from = Some(nb.edge);
+        out.push(c);
+    } else {
+        let mut curve = nb.curve.copy(k)?;
+        let mut ivl = Extent1d::from_raw(ta.min(tz), ta.max(tz));
+        curve.trim(k, &mut ivl, TrimMode::Silent)?;
+        out.push(NewCurve {
+            from: Some(nb.edge),
+            curve,
+            orientation: nb.orientation(),
+        });
+    }
+    if let Some(curve) = added1 {
+        out.push(NewCurve {
+            from: None,
+            curve,
+            orientation: OrientType::Same,
+        });
+    }
+    Ok(Some(out))
+}
+
+/// Refuses, as past the far side, a run's `end` whose pieces carried on (the neighbour's to the
+/// moved edge, or the moved edge's to the neighbour) cross an edge of the loop as it was: they
+/// leave the region the run moves through there, and the loop they close would take in what never
+/// was the face's. The kept edges are read again with the moved ones ([`crosses_nothing`]); the
+/// edges passed are read only here. `walked` were read against the moved edge's piece by the walk
+/// that made it ([`cut`]).
+fn stays_in(
+    k: &Kernel,
+    uses: &[Use],
+    round: &[Use],
+    end: &RunEnd,
+    walked: &[Use],
+    tol: f64,
+) -> Result<()> {
+    let neighbour = round.get(end.neighbour).map(|u| u.edge);
+    let leaves = |piece: &Curve, u: &Use| -> Result<bool> {
+        let from = piece.evaluate_point(k, piece.natural_interval().min())?;
+        crosses(k, piece, &u.curve, &[from], tol)
+    };
+    for u in uses.iter().filter(|u| Some(u.edge) != neighbour) {
+        if let NeighbourEnd::Carried(piece) = &end.end {
+            if leaves(piece, u)? {
+                return Err(too_far(ExtendRefusal::PastFarSide));
+            }
+        }
+        if let Some(piece) = &end.meets.added {
+            if walked.iter().all(|w| w.edge != u.edge) && leaves(piece, u)? {
+                return Err(too_far(ExtendRefusal::PastFarSide));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The places in `round` (the loop from the edge after a run that closes on itself round to the
+/// one before it) of the two uses of each edge the loop comes to the run along and leaves it along
+/// again, from the run on: the seam of a surface that closes on itself. Empty where the edges
+/// either side of the run are not one edge.
+fn seam_uses(round: &[Use]) -> Vec<(usize, usize)> {
+    (0..round.len())
+        .zip((0..round.len()).rev())
+        .take_while(|(i, j)| {
+            i < j
+                && round
+                    .get(*i)
+                    .zip(round.get(*j))
+                    .is_some_and(|(a, b)| a.edge == b.edge)
+        })
+        .collect()
+}
+
+/// Where a closed moved run crosses the seam it runs round to again.
+struct SeamCut {
+    /// The two uses of the seam edge cut ([`seam_uses`]): the one after the run in the loop, and
+    /// the one before it.
+    uses: (usize, usize),
+    point: Point3,
+    /// The parameter on the seam edge.
+    on_seam: f64,
+    /// The piece of the run crossed, and the parameter on it; `None` at the corner it starts at.
+    piece: usize,
+    on_piece: Option<f64>,
+}
+
+/// Where the closed run `rim` (its pieces in the loop's order) crosses the seam `uses` of the loop
+/// `round`: of all its crossings the farthest along the seam from the run, since the seam bounds
+/// nothing, and what is left of it has to lie on the face that is left, clear of the moved run. The
+/// seam's edges are looked at from the far one back; the ones passed (shorter than the distance)
+/// are dropped. `None` where it crosses none, or only at the far end within the tolerance: the run
+/// has moved past the seam.
+fn seam_met(
+    k: &Kernel,
+    round: &[Use],
+    uses: &[(usize, usize)],
+    rim: &[Piece],
+    tol: f64,
+) -> Result<Option<SeamCut>> {
+    let corners = rim
+        .iter()
+        .map(|(_, c)| starts_at(k, c))
+        .collect::<Result<Vec<Point3>>>()?;
+    for &(i, j) in uses.iter().rev() {
+        let Some(u) = round.get(i) else { continue };
+        let near = shared_end(u, false);
+        let mut found: Vec<SeamCut> = Vec::new();
+        for (piece, (_, c)) in rim.iter().enumerate() {
+            for (point, on_seam, on) in meetings(k, &u.curve, &c.curve, tol)? {
+                // a corner that lies on the seam is met there, not at a parameter within the
+                // tolerance of it (below)
+                if corners.iter().all(|q| (point - *q).length() > 2.0 * tol) {
+                    found.push(SeamCut {
+                        uses: (i, j),
+                        point,
+                        on_seam,
+                        piece,
+                        on_piece: Some(on),
+                    });
+                }
+            }
+        }
+        for (piece, corner) in corners.iter().enumerate() {
+            let foot = u.curve.drop_point(
+                k,
+                &u.interval,
+                *corner,
+                None,
+                tol,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if foot.success && foot.distance <= tol {
+                found.push(SeamCut {
+                    uses: (i, j),
+                    point: *corner,
+                    on_seam: foot.parameter,
+                    piece,
+                    on_piece: None,
+                });
+            }
+        }
+        let farthest = found.into_iter().max_by(|a, b| {
+            (a.on_seam - near)
+                .abs()
+                .total_cmp(&(b.on_seam - near).abs())
+        });
+        if let Some(cut) = farthest {
+            let far = u.end(k)?;
+            return Ok(((cut.point - far).length() > tol).then_some(cut));
+        }
+    }
+    Ok(None)
+}
+
+/// The angle (radians) within which two pieces of a moved rim run on into one another as one edge.
+const RUNS_ON: f64 = 1e-4;
+
+/// The unit direction the loop runs along `c` in at its start there, or at its end.
+fn runs_along(k: &Kernel, c: &NewCurve, at_end: bool) -> Result<Vec3> {
+    let ivl = c.curve.natural_interval();
+    let same = c.orientation == OrientType::Same;
+    let at_max = same == at_end;
+    let t = if at_max { ivl.max() } else { ivl.min() };
+    let d = c.curve.evaluate(k, t, 1, at_max, true)?;
+    let along = d
+        .get(1)
+        .ok_or_else(|| SolidError::invalid_input(OP, "a moved edge without a tangent"))?
+        .unitize()
+        .map_err(|_| unsupported("a moved edge with no tangent at an end"))?;
+    Ok(if same { along } else { -along })
+}
+
+/// The pieces `a` and `b`, which follow one another in the loop, as one edge (a conic as its
+/// B-spline) running as `a` does, the edge `from`.
+fn joined(k: &Kernel, a: &NewCurve, b: &NewCurve, from: Option<EdgeId>) -> Result<NewCurve> {
+    let part = |c: &NewCurve| -> Result<BSplineCurve> {
+        Ok(c.curve
+            .bspline_part(k)?
+            .ok_or_else(|| unsupported("a closed edge whose offset has no B-spline form"))?
+            .into_owned())
+    };
+    let orientation = a.orientation;
+    let as_a = b.orientation == orientation;
+    let (mut pieces, senses) = if orientation == OrientType::Same {
+        (vec![part(a)?, part(b)?], [true, as_a])
+    } else {
+        (vec![part(b)?, part(a)?], [as_a, true])
+    };
+    Ok(NewCurve {
+        from,
+        curve: Curve::from(BSplineCurve::create_by_joining(&mut pieces, Some(&senses))?),
+        orientation,
+    })
+}
+
+/// The closed run `rim` started where the seam crosses it (`cut`) instead of at its own first
+/// corner: the same pieces, the one crossed in its interior parted there. Where that is the run's
+/// first or last, the part on the other side of the first corner, where the seam no longer is, is
+/// joined to the piece it runs on into smoothly there, so the run keeps its edges; any other
+/// part is an edge added, the longer the old edge.
+fn started_at(k: &Kernel, rim: Vec<Piece>, cut: &SeamCut) -> Result<Vec<Piece>> {
+    // round from the piece crossed: it, the ones after it, and from the old first corner on the
+    // ones before it
+    let (mut earlier, mut later) = (Vec::new(), Vec::new());
+    for (i, c) in rim.into_iter().enumerate() {
+        if i < cut.piece {
+            earlier.push(c);
+        } else {
+            later.push(c);
+        }
+    }
+    let Some(t) = cut.on_piece else {
+        later.append(&mut earlier);
+        return Ok(later);
+    };
+    let mut later = later.into_iter();
+    let Some((of, crossed)) = later.next() else {
+        return Err(SolidError::invalid_input(OP, "the rim crossed"));
+    };
+    let mut later: Vec<Piece> = later.collect();
+    let ivl = crossed.curve.natural_interval();
+    let same = crossed.orientation == OrientType::Same;
+    let part = |from_t: f64, to_t: f64| -> Result<NewCurve> {
+        let mut curve = crossed.curve.copy(k)?;
+        let mut span = Extent1d::from_raw(from_t, to_t);
+        curve.trim(k, &mut span, TrimMode::Silent)?;
+        Ok(NewCurve {
+            from: crossed.from,
+            curve,
+            orientation: crossed.orientation,
+        })
+    };
+    let (low, high) = (part(ivl.min(), t)?, part(t, ivl.max())?);
+    // as the loop runs: what comes before the seam, and what comes after it
+    let (mut head, mut tail) = if same { (low, high) } else { (high, low) };
+    let smooth =
+        |a: &NewCurve, b: &NewCurve| -> Result<bool> {
+            let (d, e) = (runs_along(k, a, true)?, runs_along(k, b, false)?);
+            Ok(a.from.is_some()
+                && b.from.is_some()
+                && d.dot(e) > 0.0
+                && d.cross(e).length() <= RUNS_ON)
+        };
+    if earlier.is_empty() && later.is_empty() {
+        let from = crossed.from;
+        return Ok(vec![(of, joined(k, &tail, &head, from)?)]);
+    }
+    if earlier.is_empty() {
+        // the first crossed: its head now follows the last
+        if let Some((its, last)) = later.pop() {
+            if smooth(&last, &head)? {
+                let from = last.from;
+                let mut out = vec![(of, tail)];
+                out.append(&mut later);
+                out.push((its, joined(k, &last, &head, from)?));
+                return Ok(out);
+            }
+            later.push((its, last));
+        }
+    } else if later.is_empty() {
+        // the last crossed: its tail now comes before the first
+        let mut others = earlier.into_iter();
+        let Some((its, first)) = others.next() else {
+            return Err(SolidError::invalid_input(OP, "the rim crossed"));
+        };
+        if smooth(&tail, &first)? {
+            let from = first.from;
+            let mut out = vec![(its, joined(k, &tail, &first, from)?)];
+            out.extend(others);
+            out.push((of, head));
+            return Ok(out);
+        }
+        earlier = std::iter::once((its, first)).chain(others).collect();
+    }
+    if (t - ivl.min() > ivl.max() - t) == same {
+        tail.from = None;
+    } else {
+        head.from = None;
+    }
+    let mut out = vec![(of, tail)];
+    out.append(&mut later);
+    out.append(&mut earlier);
+    out.push((of, head));
+    Ok(out)
+}
+
+/// The loop whose run, moved to `run`, closes on itself on a face with a seam (module docs).
+/// `later` and `ends` are the corners between the run's own edges as [`moved_loop`] finds them
+/// (where each edge but the first starts, and each but the last ends), `round` the loop from the
+/// edge after the run round to the one before it, and `seam` the uses of the seam in it
+/// ([`seam_uses`]). The seam is cut at both its uses where the run crosses it, and the edges
+/// between them are kept whole.
+fn round_a_seam(
+    k: &Kernel,
+    g: &Ground,
+    run: Vec<Moved>,
+    (later, mut ends): (Vec<MovedEnd>, Vec<MovedEnd>),
+    round: &[Use],
+    seam: &[(usize, usize)],
+) -> Result<MovedLoop> {
+    let past = || too_far(ExtendRefusal::PastFarSide);
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return Err(SolidError::invalid_input(OP, "no edges to move"));
+    };
+    let alone = run.len() == 1;
+    let ([(p, _), _], [_, (q, _)]) = (first.ends, last.ends);
+    // each end is its own geodesic's: where the edge turns at the seam they part
+    if alone && (p - q).length() > g.tol {
+        return Err(unsupported(
+            "it closes on itself with a corner on the seam of its surface",
+        ));
+    }
+    let (end, start) = joint(k, g, last, first)?;
+    ends.push(end);
+    let starts = std::iter::once(start).chain(later);
+    let mut rim: Vec<Piece> = Vec::new();
+    for ((m, start), end) in run.into_iter().zip(starts).zip(ends) {
+        rim.extend(between(k, m, start, end, alone, g.tol)?.ok_or_else(past)?);
+    }
+    let cut = seam_met(k, round, seam, &rim, g.tol)?.ok_or_else(past)?;
+    let (after, before) = cut.uses;
+    let (Some(a), Some(b)) = (round.get(after), round.get(before)) else {
+        return Err(SolidError::invalid_input(OP, "the seam cut"));
+    };
+    let mut curves: Vec<(NewCurve, bool)> = Vec::new();
+    for u in round.iter().take(before).skip(after.saturating_add(1)) {
+        curves.push((
+            NewCurve {
+                from: Some(u.edge),
+                curve: u.curve.copy(k)?,
+                orientation: u.orientation(),
+            },
+            false,
+        ));
+    }
+    let new_end = || Some((cut.point, NeighbourEnd::Cut(cut.on_seam)));
+    let left = kept(k, b, None, new_end(), g.tol)?.ok_or_else(past)?;
+    curves.extend(left.into_iter().map(|c| (c, false)));
+    let mut run_on = Vec::new();
+    take_run(&mut curves, &mut run_on, started_at(k, rim, &cut)?);
+    let left = kept(k, a, new_end(), None, g.tol)?.ok_or_else(past)?;
+    curves.extend(left.into_iter().map(|c| (c, false)));
+    Ok(MovedLoop {
         curves,
         run_on,
-        tol,
+        pinch: Some(cut.point),
+    })
+}
+
+/// The run's `pieces` after the loop's `curves` so far, those that carry a moved edge on noted in
+/// `run_on` ([`MovedLoop::run_on`]).
+fn take_run(
+    curves: &mut Vec<(NewCurve, bool)>,
+    run_on: &mut Vec<(EdgeId, usize)>,
+    pieces: Vec<Piece>,
+) {
+    for (of, c) in pieces {
+        if c.from.is_none() {
+            run_on.push((of, curves.len()));
+        }
+        curves.push((c, true));
+    }
+}
+
+/// The loop with its run of picked uses `at` to `at + m` moved (module docs).
+fn moved_loop(k: &Kernel, g: &Ground, uses: &[Use], at: usize, m: usize) -> Result<MovedLoop> {
+    let past = || too_far(ExtendRefusal::PastFarSide);
+    let n = uses.len();
+    let from_run = || uses.iter().cycle().skip(at).take(n);
+    // told before an edge is moved, as a corner within one is: at no distance would it build
+    if parts_a_curve(k, (&g.surf, &g.dom), g.plane, uses, (at, m), g.tol)? {
+        return Err(unsupported(
+            "it is one piece of a curve kept in several edges, which only move together: pick the others too",
+        ));
+    }
+    let mut run = from_run()
+        .take(m)
+        .map(|u| {
+            no_corner(k, &u.curve, &u.interval, n == 1, g.distance, g.tol)?;
+            moved_edge(k, g, u)
+        })
+        .collect::<Result<Vec<Moved>>>()?;
+    let round: Vec<Use> = from_run().skip(m).cloned().collect();
+    if n == 1 {
+        // a closed edge: no neighbours, the moved edge alone
+        let Some(moved) = run.pop() else {
+            return Err(SolidError::invalid_input(OP, "no edges to move"));
+        };
+        return Ok(MovedLoop {
+            curves: vec![(
+                NewCurve {
+                    from: Some(moved.picked.edge),
+                    orientation: moved.picked.orientation(),
+                    curve: moved.curve,
+                },
+                true,
+            )],
+            run_on: Vec::new(),
+            pinch: None,
+        });
+    }
+    // the corners between the run's own edges, and at its two ends: with each other where the
+    // whole loop moves, else with the loop round from it
+    let mut later: Vec<MovedEnd> = Vec::new();
+    let mut ends: Vec<MovedEnd> = Vec::new();
+    for w in run.windows(2) {
+        let [a, b] = w else { continue };
+        let (end, start) = joint(k, g, a, b)?;
+        ends.push(end);
+        later.push(start);
+    }
+    let (Some(first), Some(last)) = (run.first(), run.last()) else {
+        return Err(SolidError::invalid_input(OP, "no edges to move"));
     };
+    let closed = (first.picked.start(k)? - last.picked.end(k)?).length() <= g.tol;
+    if closed && !g.plane && !round.is_empty() {
+        let seam = seam_uses(&round);
+        if !seam.is_empty() {
+            return round_a_seam(k, g, run, (later, ends), &round, &seam);
+        }
+    }
+    let mut sides = None;
+    let mut starts: Vec<MovedEnd> = Vec::new();
+    let mut pinch = None;
+    if round.is_empty() {
+        let (end, start) = joint(k, g, last, first)?;
+        ends.push(end);
+        starts.push(start);
+    } else {
+        let c0 = run_end(k, g, &round, first, 0)?.ok_or_else(past)?;
+        let c1 = run_end(k, g, &round, last, 1)?.ok_or_else(past)?;
+        // the walks crossed: nothing of the loop between them
+        if c1.neighbour > c0.neighbour {
+            return Err(past());
+        }
+        // a seam (an edge the loop runs along twice) is cut at both its uses, at one point, or
+        // not at all: cut at one, the other would run on past the cut
+        let seam_at = |i: usize| {
+            round.get(i).is_some_and(|u| {
+                round
+                    .iter()
+                    .enumerate()
+                    .any(|(j, w)| j != i && w.edge == u.edge)
+            })
+        };
+        if seam_at(c0.neighbour) || seam_at(c1.neighbour) {
+            let one = round.get(c0.neighbour).map(|u| u.edge)
+                == round.get(c1.neighbour).map(|u| u.edge)
+                && c0.neighbour != c1.neighbour;
+            if !one || (c0.meets.point - c1.meets.point).length() > g.tol {
+                return Err(unsupported(
+                    "it ends on the seam where its surface closes on itself, and the edge on the other side of the seam stays",
+                ));
+            }
+            pinch = Some(c0.meets.point);
+        }
+        let walked = round.get(c0.neighbour.saturating_add(1)..);
+        stays_in(k, uses, &round, &c0, walked.unwrap_or_default(), g.tol)?;
+        let walked = round.get(..c1.neighbour);
+        stays_in(k, uses, &round, &c1, walked.unwrap_or_default(), g.tol)?;
+        sides = Some((
+            c0.neighbour,
+            (c0.meets.point, c0.end),
+            c1.neighbour,
+            (c1.meets.point, c1.end),
+        ));
+        starts.push(c0.meets);
+        ends.push(c1.meets);
+    }
+    starts.extend(later);
+    let mut out: Vec<(NewCurve, bool)> = Vec::new();
+    let mut after = Vec::new();
+    if let Some((i0, before, i1, next)) = sides {
+        // the edges kept whole: from the one after the edge met after the run round to the one
+        // before the edge met before it
+        for u in round.iter().take(i0).skip(i1.saturating_add(1)) {
+            out.push((
+                NewCurve {
+                    from: Some(u.edge),
+                    curve: u.curve.copy(k)?,
+                    orientation: u.orientation(),
+                },
+                false,
+            ));
+        }
+        let (Some(b), Some(a)) = (round.get(i0), round.get(i1)) else {
+            return Err(SolidError::invalid_input(OP, "the edges met"));
+        };
+        // a neighbour only cut lies where it did
+        let is_new = |e: &NewEnd| matches!(e.1, NeighbourEnd::Carried(_));
+        let (new0, new1) = (is_new(&before), is_new(&next));
+        if i0 == i1 {
+            // one edge meets the run at both its ends (a hole of two edges)
+            let left = kept(k, b, Some(next), Some(before), g.tol)?.ok_or_else(past)?;
+            out.extend(left.into_iter().map(|c| (c, new0 || new1)));
+        } else {
+            let left = kept(k, b, None, Some(before), g.tol)?.ok_or_else(past)?;
+            out.extend(left.into_iter().map(|c| (c, new0)));
+            let left = kept(k, a, Some(next), None, g.tol)?.ok_or_else(past)?;
+            after.extend(left.into_iter().map(|c| (c, new1)));
+        }
+    }
+    let alone = run.len() == 1;
+    let mut run_on = Vec::new();
+    for ((m, start), end) in run.into_iter().zip(starts).zip(ends) {
+        let made = between(k, m, start, end, alone && pinch.is_some(), g.tol)?.ok_or_else(past)?;
+        take_run(&mut out, &mut run_on, made);
+    }
+    out.extend(after);
+    Ok(MovedLoop {
+        curves: out,
+        run_on,
+        pinch,
+    })
+}
+
+/// Refuses, as past the far side, the moved hole `curves` where it holds one of `points` (one of
+/// each other loop of the face): grown past it whole, without crossing it. Read against the face
+/// the hole's loop bounds alone, on the same surface.
+fn holds_none(
+    k: &mut Kernel,
+    g: &Ground,
+    curves: &[(NewCurve, bool)],
+    points: &[Point3],
+) -> Result<()> {
+    if points.is_empty() {
+        return Ok(());
+    }
+    // the hole's loop runs the other way round the face the hole itself would be
+    let turned = curves
+        .iter()
+        .rev()
+        .map(|(c, _)| {
+            Ok(NewCurve {
+                from: c.from,
+                curve: c.curve.copy(k)?,
+                orientation: if c.orientation == OrientType::Same {
+                    OrientType::Opposite
+                } else {
+                    OrientType::Same
+                },
+            })
+        })
+        .collect::<Result<Vec<NewCurve>>>()?;
+    let mut inside = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+    inside.set_tolerance(g.tol);
+    let Built { face, .. } = build_into(
+        k,
+        &mut inside,
+        Grown {
+            surface: g.surf.clone(),
+            domain: g.dom,
+            counts: vec![turned.len()],
+            curves: turned,
+            run_on: Vec::new(),
+            tol: g.tol,
+        },
+    )?;
+    for p in points {
+        if point_within_face_outline(k, &mut inside, face, *p, g.tol)?.is_some() {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        }
+    }
+    Ok(())
+}
+
+/// Face `f` of `b` with the edges `run`, which follow one another in one of its loops, moved
+/// `way` by `distance` (module docs), one step of [`moved_trim`]; a distance too far refused as
+/// `ExtendRefused`, naming none.
+fn once(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    run: &[EdgeId],
+    distance: f64,
+    way: Way,
+    proof: Proof,
+) -> Result<TrimExtension> {
+    let surf: Surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
+        .clone();
+    let tol = b.tolerance();
+    let dom = surf.natural_uv_domain_with_nurb(k)?;
+    let plane = surf.reaches_past_trims();
+    // the moved edges, the geodesics carrying them on and the cuts are found on the surface
+    // continued as itself past every side of its box (a face that narrows inward from a side of its
+    // box: the geodesic square to its edge at a corner leaves the box at once); the face is built
+    // again on its own surface, which holds every cut (they lie on the face, or in its hole)
+    let (on, on_dom) = if plane {
+        (surf.clone(), dom)
+    } else {
+        let on = grown(
+            k,
+            &surf,
+            &BoxSide::ALL,
+            Continuity::Natural,
+            GROWTH * distance,
+        )?;
+        let on_dom = on.natural_uv_domain_with_nurb(k)?;
+        (on, on_dom)
+    };
+    let loops = loops_of(k, b, f)?;
+    let place = run.first().and_then(|e| {
+        loops
+            .iter()
+            .enumerate()
+            .find_map(|(l, uses)| Some((l, uses.iter().position(|u| u.edge == *e)?)))
+    });
+    let Some((own, at)) = place else {
+        return Err(SolidError::invalid_input(OP, "an edge not on the face"));
+    };
+    let uses = loops
+        .get(own)
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
+    if run.len() > uses.len()
+        || uses
+            .iter()
+            .cycle()
+            .skip(at)
+            .zip(run)
+            .any(|(u, e)| u.edge != *e)
+    {
+        return Err(SolidError::invalid_input(
+            OP,
+            "edges that do not follow one another in a loop",
+        ));
+    }
+    let hole = own >= fp2::outer_loops(b, f)?.len();
+    let old_same = match fp2::upward_faceuse(b, f)? {
+        Some(fu) => b.faceuse(fu)?.orientation == OrientType::Same,
+        None => true,
+    };
+    let mut size = distance;
+    for u in uses {
+        size += u.curve.length(k, &u.interval, tol)?;
+    }
+    let g = Ground {
+        surf,
+        dom,
+        on,
+        on_dom,
+        plane,
+        left: winds_left(k, b, f, old_same)?,
+        way,
+        distance,
+        size,
+        tol,
+        proof,
+    };
+    let new_loop = moved_loop(k, &g, uses, at, run.len())?;
+    let others: Vec<&Use> = loops
+        .iter()
+        .enumerate()
+        .filter(|(l, _)| *l != own)
+        .flat_map(|(_, l)| l)
+        .collect();
+    crosses_nothing(k, &new_loop, &others, tol)?;
+    let MovedLoop {
+        curves: new_loop,
+        run_on: carrying,
+        ..
+    } = new_loop;
+    // a point of each other loop: one the moved loop passes whole without crossing lies outside
+    // the face's new outline, or in the grown hole
+    let points = loops
+        .iter()
+        .enumerate()
+        .filter(|(l, _)| *l != own)
+        .filter_map(|(_, l)| l.first().map(|u| u.start(k)))
+        .collect::<Result<Vec<Point3>>>()?;
+    if hole && way == Way::IntoFace {
+        holds_none(k, &g, &new_loop, &points)?;
+    }
+
+    let mut new_loop = Some(new_loop);
+    let mut counts = Vec::new();
+    let mut curves: Vec<NewCurve> = Vec::new();
+    let mut run_on: Vec<(EdgeId, usize)> = Vec::new();
+    for (l, uses) in loops.into_iter().enumerate() {
+        if l == own {
+            let before = curves.len();
+            run_on.extend(carrying.iter().map(|(of, at)| (*of, before + at)));
+            let moved = new_loop.take().unwrap_or_default();
+            counts.push(moved.len());
+            curves.extend(moved.into_iter().map(|(c, _)| c));
+            continue;
+        }
+        counts.push(uses.len());
+        curves.extend(uses.into_iter().map(|u| NewCurve {
+            from: Some(u.edge),
+            orientation: u.orientation(),
+            curve: u.curve,
+        }));
+    }
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
     let Built {
@@ -1402,13 +2481,26 @@ fn once(
         edges,
         added,
         run_on,
-    } = build_into(k, &mut nb, g)?;
-    // the new curves cross no hole (refused above), so a hole lies wholly inside the face's new
-    // outer loop or wholly in the part pulled back past: there the pull-back reaches past the
-    // face's far side, as where it crosses one
-    for p in holes {
-        if point_within_face_outline(k, &mut nb, face, p, tol)?.is_none() {
-            return Err(too_far(ExtendRefusal::PastFarSide));
+    } = build_into(
+        k,
+        &mut nb,
+        Grown {
+            surface: g.surf,
+            domain: g.dom,
+            counts,
+            curves,
+            run_on,
+            tol,
+        },
+    )?;
+    if !hole {
+        // the new curves cross no hole (refused above), so a hole lies wholly inside the face's
+        // new outer loop or wholly in the part pulled back past: there the pull-back reaches past
+        // the face's far side, as where it crosses one
+        for p in points {
+            if point_within_face_outline(k, &mut nb, face, p, tol)?.is_none() {
+                return Err(too_far(ExtendRefusal::PastFarSide));
+            }
         }
     }
     // built facing the surface's normal (`build_into`): turned over where the old face did not
@@ -1418,8 +2510,8 @@ fn once(
     }
     let check = check_brep_with_keys(k, &mut nb, CheckLevel::Level2, &notify_ref)?;
     if !check.is_valid() {
-        // the crossings that make a pull-back too far are refused above, from the geometry
-        return Err(unsupported("the pulled-back trim is not valid"));
+        // the crossings that make a distance too far are refused above, from the geometry
+        return Err(unsupported("the moved trim is not valid"));
     }
     Ok(TrimExtension {
         brep: nb,
