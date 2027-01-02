@@ -192,8 +192,9 @@ enum Settled {
 enum Waited {
     /// It finished: its own reply.
     Done(Value),
-    /// The app holds nothing (any more) for this connection.
-    Nothing,
+    /// The app holds nothing (any more) for this connection; carries the `control.pending` reply
+    /// (`{pending: null, others?, note?, background?}`).
+    Nothing(Value),
     /// Still running when the wait ran out.
     Running,
     /// Cancelled via the connection's out-of-band cancellation flag.
@@ -666,6 +667,11 @@ impl Connection {
         self.set_read_timeout(READ_TIMEOUT);
         let reply = reply.map_err(|e| self.explain(&e))?;
         let v = Self::parse(&reply)?;
+        if v.get("error").and_then(Value::as_str) == Some(crate::auth::TOO_MANY_CONNECTIONS)
+            || v.get("running").and_then(Value::as_bool) == Some(true)
+        {
+            self.disconnect();
+        }
         self.outcome(&v)
     }
 
@@ -708,12 +714,12 @@ impl Connection {
         let mut told = start;
         let mut sink_told = start;
         loop {
-            let Some(o) = &self.outstanding else { return Ok(Waited::Nothing) };
+            let Some(o) = &self.outstanding else { return Ok(Waited::Nothing(json!({"pending": null}))) };
             let what = o.what.clone();
             if self.is_cancelled() {
                 return match self.cancel(json!({})) {
                     Ok(reply) if reply["done"] == true => Ok(Waited::Done(reply.get("reply").cloned().unwrap_or(Value::Null))),
-                    Ok(reply) if reply["cancelled"].is_null() => Ok(Waited::Nothing),
+                    Ok(reply) if reply["cancelled"].is_null() => Ok(Waited::Nothing(json!({"pending": null}))),
                     Ok(_) => Ok(Waited::Cancelled),
                     // A request already running on the window thread may refuse cancellation.
                     // Its result is still pending; stop waiting without claiming it was stopped.
@@ -724,7 +730,7 @@ impl Connection {
             let r = self.ask_pending()?;
             if r.get("pending").is_none_or(Value::is_null) {
                 self.outstanding = None;
-                return Ok(Waited::Nothing);
+                return Ok(Waited::Nothing(r));
             }
             if r.get("done").and_then(Value::as_bool) == Some(true) {
                 self.outstanding = None;
@@ -797,7 +803,7 @@ impl Connection {
         let Some(what) = self.outstanding.as_ref().map(|o| o.what.clone()) else { return Ok(()) };
         match self.wait_outstanding(self.waits.settle, progress_step, false) {
             Ok(Waited::Done(reply)) => self.settled = Some(Settled::Finished { what, reply }),
-            Ok(Waited::Nothing) => {}
+            Ok(Waited::Nothing(_)) => {}
             Ok(Waited::Running) => return Err(self.still_running(true)),
             Ok(Waited::Cancelled) => return Err(CallError::Refused(format!("cancelled: wait for {what} was cancelled by client"))),
             // The connection was lost, and the earlier reply with it (`pending` says so): the new
@@ -807,28 +813,59 @@ impl Connection {
         Ok(())
     }
 
+    /// Ask the app `control.pending` when this connection has no outstanding request of its own,
+    /// so a reconnected client sees requests left running by other connections (`others`, #26508)
+    /// and background jobs instead of answering `{"pending": null}` without checking. Retries once
+    /// on a fresh connection if an idle socket was closed.
+    fn query_pending(&mut self) -> Result<Value, CallError> {
+        let had_conn = self.conn.is_some();
+        let reply = match self.quick("control.pending", json!({}), CAPABILITIES_TIMEOUT) {
+            Err(CallError::Lost(_)) if had_conn && self.conn.is_none() => self.quick("control.pending", json!({}), CAPABILITIES_TIMEOUT),
+            other => other,
+        };
+        match reply {
+            // An older app that does not know `control.pending` has nothing to report.
+            Err(CallError::Refused(e)) if e.starts_with("unknown method") || e.contains("is not available in the agent chat") => {
+                Ok(json!({"pending": null}))
+            }
+            Ok(r) if r.get("pending").is_none_or(Value::is_null) => Ok(r),
+            // This connection tracks nothing outstanding locally; ignore a non-null `pending` from
+            // a stateless stub.
+            Ok(_) => Ok(json!({"pending": null})),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `control.pending` for the client: the end of the request still running from an earlier
     /// call, waiting for it up to the settle wait: `{pending: what | null, done?, reply?, lost?,
-    /// running_s?}`. Never sent on a fresh connection, which has nothing pending.
-    pub fn pending(&mut self) -> Value {
+    /// running_s?, others?, note?, background?}`. When this connection has nothing pending, asks
+    /// the app so requests left running by other connections (`others`, #26508) and background
+    /// jobs still reach a reconnected client.
+    ///
+    /// # Errors
+    /// When this connection has nothing pending and the app cannot be reached or refuses
+    /// `control.pending` (except an older app answering `unknown method`).
+    pub fn pending(&mut self) -> Result<Value, CallError> {
         if let Some(s) = self.settled.take() {
-            return match s {
+            return Ok(match s {
                 Settled::Finished { what, reply } => json!({"pending": what, "done": true, "reply": reply}),
                 Settled::Lost { what } => json!({"pending": what, "lost": true}),
-            };
+            });
         }
-        let Some(what) = self.outstanding.as_ref().map(|o| o.what.clone()) else { return json!({"pending": null}) };
+        let Some(what) = self.outstanding.as_ref().map(|o| o.what.clone()) else {
+            return self.query_pending();
+        };
         let mut progress_step = 0u64;
-        match self.wait_outstanding(self.waits.settle, &mut progress_step, false) {
+        Ok(match self.wait_outstanding(self.waits.settle, &mut progress_step, false) {
             Ok(Waited::Done(reply)) => json!({"pending": what, "done": true, "reply": reply}),
-            Ok(Waited::Nothing) => json!({"pending": null}),
+            Ok(Waited::Nothing(r)) => r,
             Ok(Waited::Running) => json!({"pending": what, "done": false, "running_s": self.outstanding.as_ref().map_or(0, Outstanding::secs)}),
             Ok(Waited::Cancelled) => json!({"pending": what, "done": false, "cancelled": true}),
             Err(_) => {
                 self.settled = None;
                 json!({"pending": what, "lost": true})
             }
-        }
+        })
     }
 
     /// Send `request` and wait for its reply: the app's whole reply (`ok`, `result` or `error`,
@@ -934,7 +971,7 @@ impl Connection {
             let document = self.document;
             return match self.wait_outstanding(self.waits.pending, progress_step, sink_reported)? {
                 Waited::Done(reply) => Ok(reply),
-                Waited::Nothing => Err(CallError::Lost(format!(
+                Waited::Nothing(_) => Err(CallError::Lost(format!(
                     "{what} timed out in the app, which kept no result for it: inspect the {document} before sending it again"
                 ))),
                 Waited::Running => Err(self.still_running(false)),

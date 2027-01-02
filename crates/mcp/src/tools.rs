@@ -98,7 +98,9 @@ pub const CORE_TOOLS: &[&str] = &[
     "body_topology",
     "screenshot",
     "conjure_mode",
+    "running",
     "pending",
+    "cancel",
     "skill_reference",
 ];
 
@@ -118,7 +120,9 @@ pub const CONJURE_TOOLS: &[&str] = &[
     "compare_picture",
     "finalize_part",
     "conjure_mode",
+    "running",
     "pending",
+    "cancel",
     "undo",
     "redo",
     "checkpoint",
@@ -941,8 +945,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Result of a running request",
             "Bridged to the app: the result of a request that was still running when its tool call returned (an error \
              starting \"still running:\"). Waits for it up to 60 s: then its own result (or error), or done: false while \
-             it still runs (call again). pending: null when nothing is running. A request still running was not \
-             cancelled (`cancel` cancels it): don't send it again; other calls wait for it before they are sent.",
+             it still runs (call again). When nothing of this connection is running, returns pending: null and lists any \
+             requests still running on other connections in `others` (for example after a reconnect) so you can inspect \
+             them or stop one with `cancel`. A request still running was not cancelled (`cancel` cancels it): don't send \
+             it again; other calls wait for it before they are sent.",
             object(json!({}), &[]),
             Effect::ReadOnly,
         ),
@@ -953,13 +959,13 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              \"still running:\"), without waiting for it. One still waiting its turn will not run; a design change or \
              export computing off the app's window thread is stopped (Preferences > AI): the design stays as it was, \
              though a stopped export may still write its file. One already applying on the window thread can't be \
-             cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running`, \
-             cancels that request of another client of the same app instead (one a lost session left running). \
+             cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running` or \
+             `pending`, cancels that request of another client of the same app instead (one a lost session left running). \
              Headless calls always run to their end, so there is nothing to cancel.",
             object(
                 json!({
-                    "connection": {"type": "integer", "description": "Another client's connection, from `running`"},
-                    "id": {"type": "integer", "description": "That connection's request id, from `running`"}
+                    "connection": {"type": "integer", "description": "Another client's connection, from `running` or `pending`"},
+                    "id": {"type": "integer", "description": "That connection's request id, from `running` or `pending`"}
                 }),
                 &[],
             ),
@@ -3118,7 +3124,34 @@ fn pending(b: &mut dyn Backend) -> Result<Value, String> {
     let p = b.call("control.pending", json!({}))?;
     let what = p.get("pending").cloned().unwrap_or(Value::Null);
     if what.is_null() {
-        return Ok(json!({"pending": null, "note": "nothing is running"}));
+        let others = p.get("others").and_then(Value::as_array).filter(|list| !list.is_empty());
+        let background = p.get("background").and_then(Value::as_array).filter(|list| !list.is_empty());
+        let mut reply = json!({"pending": null});
+        if let Some(others) = others {
+            reply["others"] = Value::Array(others.clone());
+            let note = p
+                .get("note")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    format!(
+                        "nothing of this connection is running; {} request(s) of other connections are (cancel one with `cancel` {{\"connection\", \"id\"}})",
+                        others.len()
+                    )
+                });
+            reply["note"] = json!(note);
+        } else if let Some(note) = p.get("note").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            reply["note"] = json!(note);
+        } else if background.is_some() {
+            reply["note"] = json!("nothing of this connection is running; background work is running in the app");
+        } else {
+            reply["note"] = json!("nothing is running");
+        }
+        if let Some(background) = background {
+            reply["background"] = Value::Array(background.clone());
+        }
+        return Ok(reply);
     }
     let name = what.as_str().unwrap_or("the request").to_string();
     if p.get("cancelled").and_then(Value::as_bool) == Some(true) {

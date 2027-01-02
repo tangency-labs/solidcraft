@@ -461,7 +461,7 @@ impl Backend for Remote {
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
-            "control.pending" => Ok(self.conn.pending()),
+            "control.pending" => self.conn.pending().map_err(Into::into),
             "engine.execute" if self.param_check != ParamCheck::Off => self.execute_checked(params),
             "engine.batch" if self.param_check != ParamCheck::Off => self.batch_checked(params),
             "engine.script" if self.param_check != ParamCheck::Off => self.call_once(method, self.at_level(params), true),

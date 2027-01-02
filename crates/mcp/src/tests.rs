@@ -6906,6 +6906,174 @@ fn pending_is_empty_headless() {
     assert_eq!(tool(&mut s, "pending", json!({}))["pending"], Value::Null);
 }
 
+/// #46698: `pending` passes `others`, its `note` and `background` through when another connection
+/// still has work running (e.g. after a reconnect), and the default tool listings expose `running`
+/// and `cancel` beside `pending` so an agent can inspect and stop a lost command end-to-end.
+#[test]
+fn pending_passes_others_and_default_tools_list_running_and_cancel() {
+    use solidcraft_control::server::{Hub, Protocol, Summary, Waits as ServerWaits};
+    use solidcraft_control::{ControlRequest, Effect};
+    use std::sync::Arc;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    // 1. Mock backend: `pending` forwards `others`, its `note`, and `background` instead of
+    // dropping them and answering "nothing is running".
+    struct PendingReply(Value);
+    impl crate::backend::Backend for PendingReply {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+            assert_eq!(method, "control.pending");
+            Ok(self.0.clone())
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "mock".into()
+        }
+    }
+
+    let other_row =
+        json!({"connection": 4, "id": 11, "method": "engine.execute", "command": "inspect.parameter_sweep", "running_s": 12.5, "queued": false});
+    let server_note =
+        "nothing of this connection is running; 1 request(s) of other connections are (cancel one with control.cancel {connection, id})";
+    let bg_row = json!({"job": "package", "command": "plugin.install"});
+    let mut b = PendingReply(json!({"pending": null, "others": [other_row], "note": server_note, "background": [bg_row]}));
+    let r = crate::call_tool(&mut b, "pending", &json!({}));
+    assert_ne!(r["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["pending"], Value::Null, "{body}");
+    assert_eq!(body["others"], json!([other_row]), "{body}");
+    assert_eq!(body["note"], json!(server_note), "{body}");
+    assert_eq!(body["background"], json!([bg_row]), "{body}");
+
+    // Without a server note, non-empty `others` still keeps `others` and does not say "nothing is running".
+    let mut b = PendingReply(json!({"pending": null, "others": [other_row]}));
+    let r = crate::call_tool(&mut b, "pending", &json!({}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["others"], json!([other_row]), "{body}");
+    assert!(body["note"].as_str().is_some_and(|n| !n.is_empty() && n != "nothing is running"), "{body}");
+
+    // Empty `others` collapses to the normal idle answer.
+    let mut b = PendingReply(json!({"pending": null, "others": []}));
+    let r = crate::call_tool(&mut b, "pending", &json!({}));
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body, json!({"pending": null, "note": "nothing is running"}));
+
+    // 2. Default tool listings (both core and Conjure) expose `running`, `pending` and `cancel`.
+    for mut s in [core_server(), conjure_server(false)] {
+        let listed = call(&mut s, 1, "tools/list", json!({}));
+        let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        for needed in ["running", "pending", "cancel"] {
+            assert!(names.contains(&needed), "default tools/list must include `{needed}`: {names:?}");
+        }
+    }
+
+    // 3. End-to-end reconnect over a real `Hub` control server: an old client leaves a queued
+    // request behind and disconnects; a fresh default-tools MCP server discovers it through
+    // `pending` and `running` and cancels it via `cancel`.
+    struct TestProtocol;
+    impl Protocol for TestProtocol {
+        fn summary(&self, method: &str, params: &Value) -> Summary {
+            let command =
+                if method == "engine.execute" && params["command"] == "inspect.parameter_sweep" { Some("inspect.parameter_sweep") } else { None };
+            Summary { what: format!("`{method}`"), effect: Effect::Changes, command, steps: None, long: false }
+        }
+        fn document(&self) -> &'static str {
+            "design"
+        }
+        fn change_event(&self) -> &'static str {
+            "design.changed"
+        }
+        fn revision_method(&self) -> &'static str {
+            "document.revision"
+        }
+        fn docs(&self) -> &'static str {
+            "docs/control-protocol.md"
+        }
+        fn capabilities(&self) -> Value {
+            json!({})
+        }
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (tx, rx) = channel::<ControlRequest>();
+    let (started_tx, started_rx) = channel::<()>();
+    let (release_tx, release_rx) = channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut started = Some(started_tx);
+        let mut release = Some(release_rx);
+        for req in rx {
+            if !req.ticket.take() {
+                let _ = req.reply.send(json!({"ok": false, "cancelled": true, "error": "cancelled"}));
+                continue;
+            }
+            if req.method == "engine.execute"
+                && req.params["command"] == "solid.fillet"
+                && let Some(s) = started.take()
+                && let Some(r) = release.take()
+            {
+                let _ = s.send(());
+                let _ = r.recv();
+            }
+            let _ = req.reply.send(json!({"ok": true, "result": {"ok": true}}));
+        }
+    });
+    let waits = ServerWaits { short: Duration::from_millis(40), long: Duration::from_millis(40), token: Duration::from_secs(5) };
+    let hub = Arc::new(Hub::new(TestProtocol, || {}, 1 << 20).with_waits(waits));
+    let stop = hub.listen_stoppable(listener, TOKEN.into(), tx, false).unwrap();
+
+    // First client holds the worker thread.
+    let mut holder = crate::Remote::connect_with_token(&addr, Some(TOKEN)).unwrap();
+    holder.set_waits(quick_waits(20, 5000));
+    let err = crate::Backend::call(&mut holder, "engine.execute", json!({"command": "solid.fillet"})).unwrap_err();
+    assert!(err.starts_with(crate::backend::STILL_RUNNING), "{err}");
+    started_rx.recv_timeout(Duration::from_secs(5)).expect("holder started");
+
+    // Second client queues a long sweep and then loses its connection.
+    let mut lost_client = crate::Remote::connect_with_token(&addr, Some(TOKEN)).unwrap();
+    lost_client.set_waits(quick_waits(20, 5000));
+    let err = crate::Backend::call(&mut lost_client, "engine.execute", json!({"command": "inspect.parameter_sweep"})).unwrap_err();
+    assert!(err.starts_with(crate::backend::STILL_RUNNING), "{err}");
+    drop(lost_client);
+
+    // Fresh default-tools MCP server reconnects (even after `notifications/initialized`, like a
+    // real MCP client) and calls `pending`, `running`, `cancel` while the worker is still blocked.
+    let mut reconnected =
+        Server::new(Box::new(crate::Remote::new(&addr, Some(TOKEN)))).with_options(crate::Options { core_tools: true, ..Default::default() });
+    let _ = call(&mut reconnected, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    let _ = reconnected.handle(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let pending_reply = tool(&mut reconnected, "pending", json!({}));
+    assert_eq!(pending_reply["pending"], Value::Null, "{pending_reply}");
+    let others = pending_reply["others"].as_array().cloned().unwrap_or_default();
+    let sweep = others
+        .iter()
+        .find(|row| row["command"] == "inspect.parameter_sweep")
+        .unwrap_or_else(|| panic!("expected orphaned sweep in pending others: {pending_reply}"));
+    assert!(pending_reply["note"].as_str().is_some_and(|n| n.contains("other connections")), "{pending_reply}");
+
+    let running_reply = tool(&mut reconnected, "running", json!({}));
+    assert!(
+        running_reply["running"].as_array().is_some_and(|rows| rows.iter().any(|r| r["command"] == "inspect.parameter_sweep")),
+        "{running_reply}"
+    );
+
+    let cancelled = tool(&mut reconnected, "cancel", json!({"connection": sweep["connection"], "id": sweep["id"]}));
+    assert_eq!(cancelled["outcome"], "removed", "{cancelled}");
+
+    release_tx.send(()).unwrap();
+    let _ = crate::Backend::call(&mut holder, "control.pending", json!({}));
+    let _ = tool(&mut reconnected, "execute", json!({"command": "document.revision", "params": {}}));
+    let idle = tool(&mut reconnected, "pending", json!({}));
+    assert_eq!(idle, json!({"pending": null, "note": "nothing is running"}), "{idle}");
+    drop(holder);
+    drop(reconnected);
+    stop.stop();
+    worker.join().unwrap();
+}
+
 /// A backend for the per-step batch path: `fail` maps commands to their errors, and
 /// `edit.restore_checkpoint` works or not.
 struct Stub {
