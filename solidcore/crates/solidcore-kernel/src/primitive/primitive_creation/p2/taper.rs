@@ -32,6 +32,8 @@
 //! offset's knots has the generator itself as its edge on the profile plane (#26829;
 //! upstream's edge is the rail, 120 rational cubic spans per quarter of a drafted ellipse);
 //! the face is otherwise made as `CreateFaceFromSurface` makes it.
+//! A profile with two or more joints wider than the same-point tolerance is connected within
+//! the tolerance it was chained with (#46910; upstream builds walls on one part of it only).
 
 use super::taper_walls::{
     circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, ClosingPart,
@@ -133,6 +135,21 @@ fn sync_generators(composite: &mut CompositeCurve, generators: &[BSplineCurve]) 
             *curve = generator.clone();
         }
     }
+}
+
+/// How many joints of the closed chain `split`, its last curve's with its first included, are
+/// at least `tol` wide.
+fn joints_apart(split: &[BSplineCurve], tol: f64) -> Result<usize> {
+    let ends = split
+        .iter()
+        .map(BSplineCurve::ends)
+        .collect::<Result<Vec<_>>>()?;
+    let following = ends.iter().cycle().skip(1);
+    Ok(ends
+        .iter()
+        .zip(following)
+        .filter(|(curve, next)| curve.end.distance(next.start) >= tol)
+        .count())
 }
 
 /// One ruled surface between an offset curve and its generating curve
@@ -435,11 +452,21 @@ fn taper(
         )?);
     }
 
+    // Not upstream (#46910): a single joint at least the same-point tolerance wide is where the
+    // composite curve begins and ends. Two or more cut the profile into several composite
+    // curves, of which only the first gets walls, so the curves are then connected within the
+    // tolerance they were chained with. They keep their ends: stitching the walls closes the
+    // gaps, as it does the single one.
+    let joint_tol = if joints_apart(&split, same_point_tol)? > 1 {
+        2.0 * zone_tol
+    } else {
+        same_point_tol
+    };
     // connect the split curves into composite curves
     let built = CompositeCurve::build_composites_from_curves(
         a.kernel(brep)?,
         split.iter().map(|c| Curve::from(c.clone())).collect(),
-        same_point_tol,
+        joint_tol,
         0.0,
     )?;
     // expect one composite curve
