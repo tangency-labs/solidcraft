@@ -86,6 +86,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
         mirror,
         turned_side: true,
         keep_other_faces: keep_other_faces(p, cmd)?,
+        edge_middle: true,
     };
     super::surface_mirror::keep_positions(s, &kind)?;
     add_feature(s, p, kind)
@@ -539,8 +540,10 @@ mod tests {
     fn stored(s: &Session, name: &str) -> Value {
         let mut params = serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap();
         params.as_object_mut().unwrap().remove("type");
-        // No parameter: an edit keeps the side the match has (#42459).
-        params.as_object_mut().unwrap().remove("turned_side");
+        // No parameters: an edit keeps the side the match has (#42459), and the face it goes on from (#46635).
+        for own in ["turned_side", "edge_middle"] {
+            params.as_object_mut().unwrap().remove(own);
+        }
         params
     }
 
@@ -1038,6 +1041,264 @@ mod tests {
             json!({"feature": "Matched", "command": "surface.match", "params": {"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g2"}}),
         );
         assert!(!side(&s));
+    }
+
+    /// The control points of `body`'s first face.
+    #[cfg(feature = "solidcore")]
+    fn net(s: &mut Session, body: &str) -> Value {
+        run(s, "model.control_net", json!({"body": body, "face": {"index": 0}}))["control_points"].clone()
+    }
+
+    /// How many rows of those, one way or the other, lie at z = 0: of a sheet matched to an edge there,
+    /// the seam's alone where it goes on from a wall under it, and one more for each order where it goes
+    /// on from a flat face at z = 0.
+    #[cfg(feature = "solidcore")]
+    fn flat_rows(s: &mut Session, body: &str) -> usize {
+        let points: Vec<Vec<[f64; 3]>> = serde_json::from_value(net(s, body)).unwrap();
+        let z: Vec<Vec<f64>> = points.iter().map(|row| row.iter().map(|p| p[2]).collect()).collect();
+        let rows = z.iter().filter(|row| row.iter().all(|z| z.abs() < 1e-6)).count();
+        let columns = (0..z[0].len()).filter(|k| z.iter().all(|row| row[*k].abs() < 1e-6)).count();
+        rows.max(columns)
+    }
+
+    /// `match-uneven-edges-flat-0.80.0.sc`, saved by the 0.80.0 release CLI: two G1 matches to edges
+    /// whose halves differ in length, between a solid's curved wall and its flat top at z = 0 (#46635).
+    /// `P` is a flat sheet that leans over an open edge, `B` a tube over a closed rim. 0.80.0 went on
+    /// from the top, so two rows of control points lie at z = 0, the seam's and the next (three once
+    /// the match is G2, by its CLI). Both stay so when opened, built from nothing, edited, and when the
+    /// edit is undone; the areas are its CLI's too. The same match made again goes on from the wall: the
+    /// seam's row alone is at z = 0.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn matches_to_uneven_edges_saved_by_0_80_0_keep_the_face_they_went_on_from() {
+        let holds = |s: &mut Session, when: &str, want: [(&str, usize, f64); 2]| {
+            assert_eq!(failing(s), Vec::<String>::new(), "{when}");
+            for (body, rows, area) in want {
+                let (got, _) = area_and_edges_of(s, body);
+                assert_eq!(flat_rows(s, body), rows, "{when}: {body}");
+                assert!((got - area).abs() < 1e-3, "{when}: {body} {got} mm² for {area}");
+            }
+        };
+        let saved = [("P", 2, 997.925_827), ("B", 2, 3_301.556_450)];
+        let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+        holds(&mut s, "opened", saved);
+        holds(&mut from_nothing(&s), "built from nothing", saved);
+        for name in ["Match P", "Match B"] {
+            press_ok(&mut s, name, "g2");
+        }
+        let edited = [("P", 3, 1_009.257_381), ("B", 3, 2_962.788_640)];
+        holds(&mut s, "made G2", edited);
+        holds(&mut from_nothing(&s), "made G2, built from nothing", edited);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        holds(&mut s, "undone", saved);
+        for (name, body) in [("Match P", "P"), ("Match B", "B")] {
+            let mut params = stored(&s, name);
+            params["name"] = json!(name);
+            run(&mut s, "timeline.delete", json!({"feature": name}));
+            run(&mut s, "surface.match", params);
+            assert_eq!(flat_rows(&mut s, body), 1, "{name}, made again");
+        }
+    }
+
+    /// The flat sheet `P` upright at y = -3 over the solids `T` and `U`, alike and in one place: 20 deep
+    /// under z = 0, between an uneven curved wall through (9.6, 4.8) and its mirror image in y = -3. `P` is
+    /// matched G1 to the first edge of `T`, as `Matched`.
+    ///
+    /// From that edge's middle, near (13.6, 4.9), to the middle of the side `P` keeps, (15, -3, 31), the
+    /// direction is (1.4, -7.9, 31): the flat top holds 8 / 32 = 0.25 of it and the wall nearly all, so the
+    /// wall alone counts. On the chords, in the top, 0.80.0 found the top alone (its CLI: two rows at z = 0,
+    /// three for G2, from either edge).
+    #[cfg(feature = "solidcore")]
+    fn sheet_over_two_uneven_walls() -> Session {
+        let mut s = Session::default();
+        for (sketch, body) in [("S", "T"), ("R", "U")] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [30, 0]], "degree": 2}));
+            run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, -6]]}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": [[30, -6], [10, -16], [0, -6]], "degree": 2}));
+            run(&mut s, "sketch.line", json!({"points": [[0, -6], [0, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": -20, "body_name": body}));
+        }
+        let points = json!([[[0, -3, 1], [30, -3, 1]], [[0, -3, 31], [30, -3, 31]]]);
+        run(&mut s, "surface.from_net", json!({"net": {"control_points": points, "degree": {"u": 1, "v": 1}}, "body_name": "P"}));
+        run(&mut s, "surface.match", json!({"body": "P", "target": "T", "edges": [[9.6, 4.8, 0]], "order": "g1", "name": "Matched"}));
+        s
+    }
+
+    /// The design of `s` with its match `Matched` of `order` and as 0.80.0 saved it, built from nothing.
+    #[cfg(feature = "solidcore")]
+    fn as_saved_before(s: &Session, with: Continuity) -> Session {
+        let mut old = (*s.doc).clone();
+        let id = old.find_feature("Matched").unwrap().id;
+        let FeatureKind::SurfaceMatch { edge_middle, order, .. } = &mut old.feature_mut(id).unwrap().kind else { panic!("not a match") };
+        (*edge_middle, *order) = (false, with);
+        from_nothing(&Session::new(old))
+    }
+
+    /// A match saved before keeps its result to the bit while it stays on the edges it had, also where
+    /// they are picked at another point. Given another edge, or another target, it has no face to keep:
+    /// it goes on from the wall, as a new match does. Both ways of editing do the same.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_match_goes_on_from_the_wall_once_it_is_given_another_edge() {
+        let new = sheet_over_two_uneven_walls();
+        let mut g1 = as_saved_before(&new, Continuity::G1);
+        let mut g2 = as_saved_before(&new, Continuity::G2);
+        let (was, wanted) = (net(&mut g1, "P"), net(&mut g2, "P"));
+        assert_eq!((flat_rows(&mut g1, "P"), flat_rows(&mut g2, "P")), (2, 3), "saved");
+        for redefine in [true, false] {
+            let edited = |change: Value| {
+                let mut s = as_saved_before(&new, Continuity::G1);
+                if redefine {
+                    let mut params = stored(&s, "Matched");
+                    params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+                    run(&mut s, "timeline.redefine", json!({"feature": "Matched", "command": "surface.match", "params": params}));
+                } else {
+                    run(&mut s, "timeline.edit", json!({"feature": "Matched", "set": change}));
+                }
+                assert_eq!(failing(&s), Vec::<String>::new(), "{change}");
+                s
+            };
+            assert_eq!(net(&mut edited(json!({"order": "g2"})), "P"), wanted, "another order, {redefine}");
+            // (14.025, 4.95) is the edge at s = 0.55: x = 20 s + 10 s², y = 20 s (1 - s).
+            for same in [[9.6, 4.8, 0.0], [14.025, 4.95, 0.0]] {
+                assert_eq!(net(&mut edited(json!({"edges": [same]})), "P"), was, "the same edge at {same:?}, {redefine}");
+            }
+            for other in [json!({"edges": [[9.6, -10.8, 0]]}), json!({"edges": [[9.6, -10.8, 0]], "order": "g2"}), json!({"target": "U"})] {
+                let mut s = edited(other.clone());
+                assert_eq!(flat_rows(&mut s, "P"), 1, "{other}, {redefine}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(net(&mut s, "P"), was, "{other}, undone, {redefine}");
+            }
+        }
+    }
+
+    /// The same edge picked at another point while the history marker stands before the match keeps the
+    /// result 0.80.0 saved: with the marker at the start, or after the target's step but before the sheet's.
+    /// So it does while the target's step is suppressed, when nothing can tell which edge a point is on.
+    /// Both ways of editing do the same; `timeline.redefine` needs the target. Rows and areas are those of
+    /// [`matches_to_uneven_edges_saved_by_0_80_0_keep_the_face_they_went_on_from`]. (14.025, 4.95) is on the
+    /// edge of `T` at s = 0.55 (x = 20 s + 10 s², y = 20 s (1 - s)), and (96, -13) is a fit point of `R`'s rim.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_saved_by_0_80_0_keeps_its_face_when_edited_behind_the_history_marker() {
+        let to = |s: &mut Session, position: Value| {
+            run(s, "timeline.rollback", json!({"position": position}));
+        };
+        let edit = |s: &mut Session, name: &str, at: [f64; 3], redefine: bool| {
+            if redefine {
+                let mut params = stored(s, name);
+                params["edges"] = json!([at]);
+                run(s, "timeline.redefine", json!({"feature": name, "command": "surface.match", "params": params}));
+            } else {
+                run(s, "timeline.edit", json!({"feature": name, "set": {"edges": [at]}}));
+            }
+        };
+        let holds = |s: &mut Session, body: &str, area: f64, when: &str| {
+            assert_eq!(failing(s), Vec::<String>::new(), "{when}");
+            assert_eq!(flat_rows(s, body), 2, "{when}");
+            let (got, _) = area_and_edges_of(s, body);
+            assert!((got - area).abs() < 1e-3, "{when}: {got} mm² for {area}");
+        };
+        // The steps: S, Extrude1 (T), NetSurface1 (P), Match P, Rs, Extrude2 (R), Bs, SurfaceExtrude1 (B), Match B.
+        for (name, body, maker, after_target, at, area) in
+            [("Match P", "P", "Extrude1", 2, [14.025, 4.95, 0.0], 997.925_827), ("Match B", "B", "Extrude2", 6, [96.0, -13.0, 0.0], 3_301.556_450)]
+        {
+            for (position, redefine) in [(0, false), (0, true), (after_target, false), (after_target, true)] {
+                let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+                to(&mut s, json!(position));
+                edit(&mut s, name, at, redefine);
+                to(&mut s, json!("end"));
+                holds(&mut s, body, area, &format!("{name}, marker at {position}, redefine {redefine}"));
+            }
+            let mut s = opened("match-uneven-edges-flat-0.80.0.sc");
+            to(&mut s, json!(0));
+            run(&mut s, "timeline.suppress", json!({"feature": maker, "suppressed": true}));
+            edit(&mut s, name, at, false);
+            run(&mut s, "timeline.suppress", json!({"feature": maker, "suppressed": false}));
+            to(&mut s, json!("end"));
+            holds(&mut s, body, area, &format!("{name}, its target suppressed"));
+        }
+    }
+
+    /// Another edge given while the history marker stands before the target is still told from the one
+    /// the match had: it goes on from the wall.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_match_given_another_edge_behind_the_history_marker_goes_on_from_the_wall() {
+        let new = sheet_over_two_uneven_walls();
+        for redefine in [true, false] {
+            let mut s = as_saved_before(&new, Continuity::G1);
+            assert_eq!(flat_rows(&mut s, "P"), 2, "saved");
+            run(&mut s, "timeline.rollback", json!({"position": 0}));
+            let other = json!([[9.6, -10.8, 0]]);
+            if redefine {
+                let mut params = stored(&s, "Matched");
+                params["edges"] = other;
+                run(&mut s, "timeline.redefine", json!({"feature": "Matched", "command": "surface.match", "params": params}));
+            } else {
+                run(&mut s, "timeline.edit", json!({"feature": "Matched", "set": {"edges": other}}));
+            }
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert_eq!(failing(&s), Vec::<String>::new(), "{redefine}");
+            assert_eq!(flat_rows(&mut s, "P"), 1, "{redefine}");
+        }
+    }
+
+    /// `timeline.edit` with `edge_middle` gives a match saved before the result of a new one, to the bit,
+    /// and keeps what was made on it: here a Reverse Normal.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_match_takes_the_edges_middle_when_asked() {
+        let mut new = sheet_over_two_uneven_walls();
+        run(&mut new, "surface.reverse_normal", json!({"body": "P", "name": "Later"}));
+        let wanted = net(&mut new, "P");
+        let mut s = as_saved_before(&new, Continuity::G1);
+        let was = net(&mut s, "P");
+        assert_eq!((flat_rows(&mut new, "P"), flat_rows(&mut s, "P")), (1, 2), "a new match and a saved one");
+        run(&mut s, "timeline.edit", json!({"feature": "Matched", "set": {"edge_middle": true}}));
+        assert_eq!(failing(&s), Vec::<String>::new());
+        assert!(s.doc.find_feature("Later").is_some());
+        assert_eq!(net(&mut s, "P"), wanted);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(net(&mut s, "P"), was, "undone");
+    }
+
+    /// A closed rim of a wall and a flat top, and a sheet that flares from just above it to three times
+    /// its size, 30 higher: near the seam it runs about halfway between the two, which cannot both hold it.
+    /// 0.80.0 went on from the top (two rows at z = 0, by its CLI), and so does a new match, with a warning
+    /// from every start of the sheet's curve. From the fourth point (3) the top is found alone by the
+    /// second direction, across the rim to the middle of the side the sheet keeps; from the first (0) only
+    /// on the chords.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_from_one_of_two_faces_at_a_closed_rim_says_so_wherever_the_sheet_starts() {
+        const RIM: [[f64; 2]; 7] = [[20.0, 0.0], [12.0, 14.0], [-3.0, 12.0], [-14.0, 6.0], [-16.0, -5.0], [-4.0, -13.0], [10.0, -9.0]];
+        let curve = |s: &mut Session, name: &str, start: usize, scale: f64, z: f64| {
+            let points: Vec<[f64; 2]> = (0..7).map(|k| RIM[(start + k) % 7].map(|x| x * scale)).collect();
+            run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+            run(s, "sketch.finish", json!({}));
+        };
+        for start in [0, 3] {
+            let mut s = Session::default();
+            curve(&mut s, "Rim", 0, 1.0, 0.0);
+            run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": -20, "body_name": "T"}));
+            curve(&mut s, "Low", start, 1.02, 1.0);
+            curve(&mut s, "High", start, 3.0, 31.0);
+            run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "body_name": "P"}));
+            run(
+                &mut s,
+                "surface.match",
+                json!({"body": "P", "faces": [[40.2, 0, 16]], "target": "T", "edges": [[-16, -5, 0]], "order": "g1", "name": "Matched"}),
+            );
+            assert_eq!(flat_rows(&mut s, "P"), 2, "start {start}");
+            let warning = keeps(&s, "Matched").1;
+            assert!(warning.contains("two faces of the target meet at the picked edges and cannot both hold this match"), "start {start}: {warning}");
+        }
     }
 
     /// The message's way on for a sheet of one trimmed face.

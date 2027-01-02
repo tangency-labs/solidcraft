@@ -34,6 +34,10 @@
 //! The sheet's other faces are kept too, joined to the rebuilt one where its boundary still meets
 //! them ([`crate::match_sheet`], #36287). A match saved before that asks for the rebuilt face alone,
 //! as it was made (`keep_others` of [`match_surface_with_warning`]).
+//!
+//! Which face of the target the match goes on from is read at the middle of the picked edges, on
+//! the edge itself ([`Middle::Edge`], #46635). A match saved before read it on a chord of the edge,
+//! and keeps the face it found there.
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -71,6 +75,25 @@ const MAX_PICKS: usize = 64;
 /// Samples per edge of a chain, for lengths and distances.
 const PER_EDGE: usize = 32;
 
+/// What a match goes on from: the direction it leaves in, the target's faces that hold it
+/// ([`support_faces`]), and the order those hold together ([`supply_order`]).
+type Found = (Vec3, Vec<(usize, f64)>, Continuity);
+
+/// Where the faces of the target are looked for ([`support_faces`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Middle {
+    /// At the middle of the picked edges, on the edge's own curve ([`edge_mid`]).
+    Edge,
+    /// At the middle of their chords ([`chain_mid`]), off an edge that curves unless it falls on a
+    /// sample: an edge between a flat face and a curved wall then seems to bound the flat one alone.
+    Chord,
+}
+
+/// The warning of a match that goes on from one face where the faces that meet at the picked edges
+/// cannot hold the seam together: the one its chords lie in, or the one a closed rim's second
+/// direction finds.
+const FROM_ONE_FACE: &str = "two faces of the target meet at the picked edges and cannot both hold this match: it goes on from one of them only, so check that it is the one you want";
+
 /// A seam is credited with G1 when its normals agree this closely (degrees), with G2 when the
 /// two curvature vectors agree within this fraction of the larger of them, and with G3 when the
 /// change of curvature agrees within this fraction of the curvature over the body's size.
@@ -107,6 +130,11 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// Without `keep_others` the result is what 0.74.0 made of a sheet, for the matches saved by it and
 /// before: the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
 /// several faces on one surface the first, not the picked one.
+///
+/// Without `edge_middle` the match goes on from the face 0.80.0 and before found at the middle of the
+/// edges' chords, for the matches saved by them ([`Middle::Chord`]); where they found none, from the one
+/// at the edge.
+#[allow(clippy::too_many_arguments)]
 pub fn match_surface_with_warning(
     body: &Body,
     faces: &[Vec3],
@@ -115,6 +143,7 @@ pub fn match_surface_with_warning(
     seam: impl Into<MatchSeam>,
     turned_side: bool,
     keep_others: bool,
+    edge_middle: bool,
 ) -> Result<(Body, Option<String>)> {
     let (order, mirror) = match seam.into() {
         MatchSeam::Continue(order) => (order, None),
@@ -154,13 +183,13 @@ pub fn match_surface_with_warning(
     // point.
     let leaving = |towards: Vec3| (towards - mid_near).normalized().filter(|l| l.is_finite());
     let nothing = || KernelError::Invalid("the far boundary sits on the picked chain: there is nothing to match".into());
-    let continued = |towards: Vec3| -> Result<(Vec3, Vec<(usize, f64)>, Continuity)> {
+    let continued = |towards: Vec3, at: Middle| -> Result<Found> {
         let leave = leaving(towards).ok_or_else(nothing)?;
-        let candidates = support_faces(target, &chain, &line, leave)?;
+        let candidates = support_faces(target, &chain, &line, leave, at)?;
         let supply = supply_order(target, &candidates, &chain, leave)?;
         Ok((leave, candidates, supply))
     };
-    let holds = |found: &(Vec3, Vec<(usize, f64)>, Continuity)| order.conditions() <= found.2.conditions();
+    let holds = |found: &Found| order.conditions() <= found.2.conditions();
     // The match leaves towards the middle of the side it keeps. A closed rim's middle is only the
     // point opposite its start, so from one it leaves towards that side's nearest point; where no
     // one face of the target holds that direction, the kept side's middle decides, as it did for
@@ -169,25 +198,52 @@ pub fn match_surface_with_warning(
         Some(plane) => Some(mirror_side(&crate::boundary_network::mirror_edge(target_record, &chain, line.clone())?, &original, far, plane)?),
         None => None,
     };
-    let found = if square.is_some() {
-        // The plane is all a mirrored seam goes on from: no face of the target need hold it.
-        (leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order)
-    } else if bridge::chain_closes(target, &chain) {
+    // With it, whether it is one face where the first direction found several that cannot hold the seam.
+    let found_at = |at: Middle| -> Result<(Found, bool)> {
+        if !bridge::chain_closes(target, &chain) {
+            return Ok((continued(mid_far, at)?, false));
+        }
         let nearest_kept = match body.closest_to_point(&[], &far_pool, mid_near.into()) {
             Err(e) if stops(&e) => return Err(e),
             found => found.ok().flatten().map_or(mid_far, |c| c.to.into()),
         };
-        match continued(nearest_kept) {
+        match continued(nearest_kept, at) {
+            Err(e) if stops(&e) => Err(e),
+            Ok(found) if holds(&found) => Ok((found, false)),
+            first => match continued(mid_far, at) {
+                Err(e) if stops(&e) => Err(e),
+                Ok(found) if holds(&found) => {
+                    let one_of_them = first.is_ok() && counted(&found.1).count() == 1;
+                    Ok((found, one_of_them))
+                }
+                _ => first.map(|found| (found, false)),
+            },
+        }
+    };
+    let (found, one_of_them) = if square.is_some() {
+        // The plane is all a mirrored seam goes on from: no face of the target need hold it.
+        ((leaving(mid_far).or(square).ok_or_else(nothing)?, Vec::new(), order), false)
+    } else if edge_middle {
+        // Where the faces at the edge cannot hold the seam, the chords may have found one of them
+        // alone, as 0.80.0 did: that still builds, and says so.
+        match found_at(Middle::Edge) {
             Err(e) if stops(&e) => return Err(e),
-            Ok(found) if holds(&found) => found,
-            first => match continued(mid_far) {
+            Ok(found) if holds(&found.0) => found,
+            at_edge => match found_at(Middle::Chord) {
                 Err(e) if stops(&e) => return Err(e),
-                Ok(found) if holds(&found) => found,
-                _ => first?,
+                Ok((found, _)) if holds(&found) => (found, at_edge.is_ok()),
+                _ => at_edge?,
             },
         }
     } else {
-        continued(mid_far)?
+        // Both directions of a closed rim are read on the chords before the edge is, so a match that
+        // was built goes on from the face it had.
+        match found_at(Middle::Chord) {
+            Err(e) if stops(&e) => return Err(e),
+            // It builds as it did, without a new warning.
+            Ok((found, _)) => (found, false),
+            Err(_) => found_at(Middle::Edge)?,
+        }
     };
     let (leave, candidates, supply) = found;
     if order.conditions() > supply.conditions() {
@@ -238,6 +294,10 @@ pub fn match_surface_with_warning(
                 (at.carry(&seam, &lateral, None)?, Some(format!("{} could not be kept: {}", lost(&runs.carried), reason(&e))))
             }
         }
+    };
+    let warning = match (one_of_them.then(|| FROM_ONE_FACE.to_string()), warning) {
+        (Some(one), Some(lost)) => Some(format!("{one}; {lost}")),
+        (one, lost) => one.or(lost),
     };
     if keep_others && record.faces.len() > 1 {
         // Whether the rebuilt face, which has the target's sense, faces against the one it takes
@@ -943,7 +1003,7 @@ pub fn seam_continuity(made: &Body, target: &Body, target_pick: &[Vec3]) -> Resu
     let leave = (face.at(far, 0.5)? - mid)
         .normalized()
         .ok_or_else(|| KernelError::Invalid("the seam and the far boundary coincide: there is nothing to measure".into()))?;
-    let candidates = support_faces(target, &chain, &poly, leave)?;
+    let candidates = support_faces(target, &chain, &poly, leave, Middle::Edge)?;
     let Some(&(target_face, _)) = candidates.first() else {
         return Err(KernelError::Invalid("no face of the target holds the picked edges".into()));
     };
@@ -1172,8 +1232,19 @@ fn chain_polyline(r: &b::Brep, chain: &Chain) -> Result<Vec<Vec3>> {
     Ok(out)
 }
 
-/// The point at the middle of a polyline, by length.
+/// The point at the middle of a polyline, by length: on a chain's ([`chain_polyline`]) it lies on a
+/// chord between two samples, and only near the curve itself ([`edge_mid`]).
 fn chain_mid(poly: &[Vec3]) -> Result<Vec3> {
+    let (k, t) = half_way(poly)?;
+    let (Some(a), Some(b)) = (poly.get(k), poly.get(k + 1)) else {
+        return Err(KernelError::Failed("match: chain".into()));
+    };
+    Ok(*a + (*b - *a) * t)
+}
+
+/// Where the middle of a polyline is, by length: the segment (its first point's index) and the
+/// fraction along it.
+fn half_way(poly: &[Vec3]) -> Result<(usize, f64)> {
     let mut cum = Vec::with_capacity(poly.len());
     cum.push(0.0);
     for w in poly.windows(2) {
@@ -1187,12 +1258,29 @@ fn chain_mid(poly: &[Vec3]) -> Result<Vec3> {
     }
     let half = total * 0.5;
     let hi = cum.partition_point(|x| *x < half).clamp(1, poly.len().saturating_sub(1));
-    let (Some(a), Some(b), Some(&lo), Some(&up)) = (poly.get(hi - 1), poly.get(hi), cum.get(hi - 1), cum.get(hi)) else {
+    let (Some(&lo), Some(&up)) = (cum.get(hi - 1), cum.get(hi)) else {
         return Err(KernelError::Failed("match: chain".into()));
     };
     let span = up - lo;
-    let t = if span > 1e-12 { (half - lo) / span } else { 0.0 };
-    Ok(*a + (*b - *a) * t)
+    Ok((hi - 1, if span > 1e-12 { (half - lo) / span } else { 0.0 }))
+}
+
+/// The point of a chain's own edges at the middle of `poly`, the chain's polyline
+/// ([`chain_polyline`]): on the curve of the edge the middle falls on, where [`chain_mid`] is on a
+/// chord of it (#46635).
+fn edge_mid(r: &b::Brep, chain: &Chain, poly: &[Vec3]) -> Result<Vec3> {
+    let (k, t) = half_way(poly)?;
+    // Every edge has PER_EDGE + 1 points of its own; the step from one edge to the next, between
+    // two points at one vertex, is that vertex.
+    let (at, step) = (k / (PER_EDGE + 1), k % (PER_EDGE + 1));
+    let nothing = || KernelError::Failed("match: an edge has no point".into());
+    let &(e, forward) = chain.get(at).ok_or_else(nothing)?;
+    let edge = r.edges.get(e).ok_or_else(nothing)?;
+    let along = ((step as f64 + t) / PER_EDGE as f64).min(1.0);
+    let c = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("match: {err}")))?;
+    let [t0, t1] = edge.interval;
+    let (a, z) = if forward { (t0, t1) } else { (t1, t0) };
+    c.point(a + (z - a) * along).ok_or_else(nothing)
 }
 
 /// How far `p` is from a polyline.
@@ -1305,26 +1393,38 @@ fn side_pool(r: &b::Brep, face: usize, patch: &Patch, side: Side, tol: f64) -> R
 
 /// The faces of `target` that bound every edge of the chain and whose tangent plane holds the
 /// leave direction, best first: the face a match continues from, and the ones it might have been
-/// read from.
-fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3) -> Result<Vec<(usize, f64)>> {
+/// read from. `at` is where a face must hold the edges and the direction.
+fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3, at: Middle) -> Result<Vec<(usize, f64)>> {
     let r = target.record();
-    let mid = chain_mid(poly)?;
     let tol = target.size() * 1e-6 + 1e-9;
     let bounds = |f: usize, e: usize| r.edges.get(e).is_some_and(|x| x.uses.iter().any(|u| u.face as usize == f));
-    let mut out: Vec<(usize, f64)> = Vec::new();
-    for f in 0..r.faces.len() {
-        if !chain.iter().all(|(e, _)| bounds(f, *e)) {
-            continue;
+    let holding = |mid: Vec3| -> Vec<(usize, f64)> {
+        let mut out = Vec::new();
+        for f in 0..r.faces.len() {
+            if !chain.iter().all(|(e, _)| bounds(f, *e)) {
+                continue;
+            }
+            let Some((n, d)) = Patch::of(r, f).ok().and_then(|p| p.normal_near(mid)) else { continue };
+            if d > tol {
+                continue;
+            }
+            let score = (leave - n * leave.dot(n)).len();
+            if score.is_finite() && score >= 0.2 {
+                out.push((f, score));
+            }
         }
-        let Some((n, d)) = Patch::of(r, f).ok().and_then(|p| p.normal_near(mid)) else { continue };
-        if d > tol {
-            continue;
+        out
+    };
+    let on_chord = holding(chain_mid(poly)?);
+    let mut out = match at {
+        Middle::Chord => on_chord,
+        Middle::Edge => {
+            let on_edge = holding(edge_mid(r, chain, poly)?);
+            // The chord's middle is a little beside the edge's, so its scores differ in their last
+            // digits. Where it finds the same faces they decide, as they always did.
+            if on_edge.iter().map(|(f, _)| f).eq(on_chord.iter().map(|(f, _)| f)) { on_chord } else { on_edge }
         }
-        let score = (leave - n * leave.dot(n)).len();
-        if score.is_finite() && score >= 0.2 {
-            out.push((f, score));
-        }
-    }
+    };
     if out.is_empty() {
         return Err(KernelError::Invalid(
             "no face of the target holds the picked edges in the direction the match leaves in: pick the chain of a face the surface can continue"
@@ -1335,14 +1435,22 @@ fn support_faces(target: &Body, chain: &Chain, poly: &[Vec3], leave: Vec3) -> Re
     Ok(out)
 }
 
+/// Of the faces found at a chain ([`support_faces`], best first), those whose tangent planes hold the
+/// direction about as well as the best one's does: the match goes on from the first, and the others
+/// must agree with it ([`supply_order`]).
+fn counted(candidates: &[(usize, f64)]) -> impl Iterator<Item = usize> + '_ {
+    let best = candidates.first().map_or(0.0, |(_, score)| *score);
+    candidates.iter().filter(move |(_, score)| *score >= 0.5 * best).map(|(face, _)| *face)
+}
+
 /// The highest order the target itself holds along the chain: every face that meets those edges
 /// and whose tangent plane holds the leave direction reads the chain's shape from its own
 /// surface, and where two of them part company the target's own geometry jumps at the seam.
 fn supply_order(target: &Body, candidates: &[(usize, f64)], chain: &Chain, leave: Vec3) -> Result<Continuity> {
-    let Some(&(first, best)) = candidates.first() else {
+    let Some(&(first, _)) = candidates.first() else {
         return Err(KernelError::Invalid("no face of the target holds the picked edges".into()));
     };
-    let keep: Vec<usize> = candidates.iter().filter(|(_, s)| *s >= 0.5 * best).map(|(f, _)| *f).collect();
+    let keep: Vec<usize> = counted(candidates).collect();
     let mut order = Continuity::G3;
     if keep.len() < 2 {
         return Ok(order);

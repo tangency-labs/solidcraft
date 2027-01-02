@@ -4383,6 +4383,7 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
         order: Continuity::G3,
         turned_side: true,
         keep_other_faces: true,
+        edge_middle: true,
         mirror: None,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
@@ -4420,6 +4421,7 @@ fn match_surface_takes_a_mirror_plane_in_place_of_a_target() {
         order: solidcraft_engine::doc::kernel::Continuity::G1,
         turned_side: true,
         keep_other_faces: true,
+        edge_middle: true,
         mirror: Some(MirrorSide { plane: Some(PlaneRef::Origin { name: "XZ".into() }) }),
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, 0, &IDENTITY, &[]).unwrap();
@@ -4669,6 +4671,7 @@ fn fair_and_match_picks_reopen_on_their_saved_bodies() {
         order: Continuity::G2,
         turned_side: true,
         keep_other_faces: true,
+        edge_middle: true,
         mirror: None,
     };
     let (_, inputs, _) = crate::dialogs_surface::for_feature(&app, &matched, 0, &IDENTITY, &[]).unwrap();

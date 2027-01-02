@@ -34,7 +34,7 @@ fn circ(a: f64) -> Vec3 {
 /// carries is kept, or the match is refused. The cases that warn call
 /// [`match_surface_with_warning`] itself.
 fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
-    match_surface_with_warning(body, faces, target, target_pick, order, true, true).map(|(made, warning)| {
+    match_surface_with_warning(body, faces, target, target_pick, order, true, true, true).map(|(made, warning)| {
         assert!(warning.is_none(), "no trim is lost: {warning:?}");
         made
     })
@@ -158,7 +158,7 @@ fn a_match_takes_the_sense_of_a_turned_target() {
         assert!(dot > 0.99, "the rebuilt face turns with its target: {dot}");
     }
     // A match saved before keeps the side of the target's surface, turned over or not.
-    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false, true).unwrap();
+    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false, true, true).unwrap();
     let dot = facing(&made).dot(facing(&wall));
     assert!(dot > 0.99, "a saved match rebuilds as it was: {dot}");
 }
@@ -1220,7 +1220,8 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true, true).unwrap();
+    let (made, warning) =
+        match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a moving side: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1234,7 +1235,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a turned slope: {warning}");
     assert!(
@@ -1314,7 +1315,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("bite and taper: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1484,7 +1485,7 @@ fn a_closed_wall_is_matched_straight_wherever_the_two_rims_start() {
                 for order in [Continuity::G1, Continuity::G2] {
                     let case = format!("{name}, target from {degrees} back {back}, {order:?}");
                     let (made, warning) =
-                        match_surface_with_warning(body, &[on], &target, &[rim], order, true, true).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        match_surface_with_warning(body, &[on], &target, &[rim], order, true, true, true).unwrap_or_else(|e| panic!("{case}: {e}"));
                     assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
                     let (area, lean) = (the_area(&made), worst_lean(&made, rebuilt_face(&made, body, on)));
                     assert!((area - expected).abs() < 0.1, "{case}: {area} mm², not {expected}");
@@ -1512,7 +1513,7 @@ fn a_closed_wall_built_closer_to_its_floor_is_straight_and_still_sewn() {
         let (stitched, cup) = &cups[i];
         let case = format!("{stitched}, target from {degrees} back {back}");
         let target = elliptical_wall(degrees.to_radians(), back, 25.0, 40.0);
-        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, true, keep_others).unwrap();
+        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, true, keep_others, true).unwrap();
         let (made, warning) = matched(true);
         assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
         assert_eq!(made.face_count(), 2, "{case}");
@@ -1576,12 +1577,294 @@ fn a_narrow_bump_off_the_mirror_plane_is_refused() {
         let controls = [row(0.0, bump), row(15.0, 0.0)].concat();
         let surface = solidcraft_geom::bspline::NurbsSurface::new([3, 1], [knots.clone(), vec![0.0, 0.0, 1.0, 1.0]], &controls, &[1.0; 18]).unwrap();
         let sheet = crate::surfaces::tensor_sheet(&surface).unwrap();
-        let matched = match_surface_with_warning(&sheet, &[Vec3::new(7.5, 7.5, 0.0)], &sheet, &[pick], MatchSeam::Mirror(Some(plane)), true, true);
+        let matched =
+            match_surface_with_warning(&sheet, &[Vec3::new(7.5, 7.5, 0.0)], &sheet, &[pick], MatchSeam::Mirror(Some(plane)), true, true, true);
         let spec = solidcraft_kernel_api::op_values::PatchSpec { mirrors: vec![(pick, Some(plane))], ..Default::default() };
         let rim = [pick, Vec3::new(15.0, 7.5, 0.0), Vec3::new(7.5, 0.0, 0.0), Vec3::new(7.5, 30.0, 0.0)];
         let patched = crate::fill::patch_edges_report(&sheet, &rim, &spec);
         let said = [matched.err(), patched.err()].map(|e| e.map(|e| e.to_string()));
         let refused = said.each_ref().map(|e| e.as_ref().is_some_and(|e| e.contains("0.067 mm off it")));
         assert_eq!((refused, said.iter().flatten().count()), if bump > 0.0 { ([true; 2], 2) } else { ([false; 2], 0) }, "{bump}: {said:?}");
+    }
+}
+
+// ---- A target edge that runs unevenly (#46635) ------------------------------------------------
+
+/// The patch over `x` in [x0, x1] and `y` in [0, 30] (times `size`) of the surface
+/// z = -x²/200 + x (0.1 + y / 300) + e(y), where e is the parabola with the control heights
+/// (`ends`.0, 0, `ends`.1), so that the edge at x = 0 is z = e(y). Degree 2 both ways holds it
+/// exactly: a quadratic's three control values over [a, b] are f(a), f(a) + f'(a)(b - a)/2, f(b).
+fn beside_an_uneven_edge(ends: (f64, f64), [x0, x1]: [f64; 2], size: f64) -> Body {
+    // The height's control values along x at the control heights and slopes of one column in y.
+    let column = |e: f64, slope: f64| {
+        let f = |x: f64| -x * x / 200.0 + x * slope + e;
+        [f(x0), f(x0) + (slope - x0 / 100.0) * (x1 - x0) / 2.0, f(x1)]
+    };
+    let heights = [column(ends.0, 0.1), column(0.0, 0.15), column(ends.1, 0.2)];
+    let mut controls = Vec::new();
+    for (y, heights) in [0.0, 15.0, 30.0].into_iter().zip(heights) {
+        for (x, z) in [x0, 0.5 * (x0 + x1), x1].into_iter().zip(heights) {
+            controls.push(Vec3::new(x, y, z) * size);
+        }
+    }
+    let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    crate::surfaces::tensor_sheet(&solidcraft_geom::bspline::NurbsSurface::new([2, 2], [knots(), knots()], &controls, &[1.0; 9]).unwrap()).unwrap()
+}
+
+/// A flat 30 x 30 sheet beside that edge, 2 above it, and a pick on it (times `size`).
+fn flat_beside(size: f64) -> (Body, [Vec3; 1]) {
+    let corner = |x: f64, y: f64| Vec3::new(x, y, 2.0) * size;
+    let controls = [corner(0.0, 0.0), corner(30.0, 0.0), corner(0.0, 30.0), corner(30.0, 30.0)];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let surface = solidcraft_geom::bspline::NurbsSurface::new([1, 1], [knots(), knots()], &controls, &[1.0; 4]).unwrap();
+    (crate::surfaces::tensor_sheet(&surface).unwrap(), [corner(15.0, 15.0)])
+}
+
+/// The sheet `made`'s seam against the surface of [`beside_an_uneven_edge`], by its equation: at
+/// (0, y, e(y)) the gradient of the height is (0.1 + y / 300, e'(y)) and its second derivatives are
+/// z_xx = -1/100, z_xy = 1/300 and z_yy = e'' = (`ends`.0 + `ends`.1) / 450. With W the length of
+/// N = (-z_x, -z_y, 1), a curve leaving along the unit tangent t has the normal curvature
+/// (z_xx t_x² + 2 z_xy t_x t_y + z_yy t_y²) / W.
+fn assert_continues_the_uneven_edge(made: &Body, ends: (f64, f64), size: f64, what: &str) {
+    let patch = Patch::of(made.record(), 0).unwrap();
+    for t in stations() {
+        let (p, leave, bend, _) = seam_at(made, t);
+        let y = p.y / size;
+        let s = y / 30.0;
+        let e = ends.0 * (1.0 - s) * (1.0 - s) + ends.1 * s * s;
+        assert!((p - Vec3::new(0.0, y, e) * size).len() < 1e-5 * size, "{what}, {t}: the seam at {p:?}, height {e} expected");
+        let slopes = (0.1 + y / 300.0, (ends.1 * s - ends.0 * (1.0 - s)) / 15.0);
+        let normal = Vec3::new(-slopes.0, -slopes.1, 1.0);
+        let (n, _) = patch.normal_near(p).unwrap();
+        let angle = angle_deg(n, normal);
+        assert!(angle < 0.01, "{what}, {t}: the normal leans {angle}");
+        let second = -leave.x * leave.x / 100.0 + leave.x * leave.y / 150.0 + leave.y * leave.y * (ends.0 + ends.1) / 450.0;
+        let want = second / normal.len() / size;
+        let got = bend.dot(normal) / normal.len();
+        assert!((got - want).abs() < 1e-4 / size, "{what}, {t}: curvature {got}, {want} expected");
+    }
+}
+
+/// The ends of the edge's parabola: even, and two uneven ones of the same middle, -1.125.
+const UNEVEN: [(f64, f64); 3] = [(-2.25, -2.25), (-2.025, -2.475), (-1.50075, -2.99925)];
+
+/// A match continues a curved edge whose two halves differ in length as it does an even one, at
+/// any size. The middle of the edge's 32 chords then lies between two of its points, up to
+/// (30/32)² / 8 · 0.01 = 0.0011 off the surface at size 1, and no face was found there. So a match
+/// saved before (`edge_middle` off) was refused; it builds too, and the same.
+#[test]
+fn a_g2_match_continues_an_uneven_curved_edge() {
+    for size in [0.01, 1.0, 100.0] {
+        for ends in UNEVEN {
+            let what = format!("size {size}, ends {ends:?}");
+            let target = beside_an_uneven_edge(ends, [-20.0, 0.0], size);
+            let (sheet, pick) = flat_beside(size);
+            let picks = [Vec3::new(0.0, 15.0, -1.125) * size];
+            let chain = bridge::chain(&target, &picks).unwrap();
+            let poly = chain_polyline(target.record(), &chain).unwrap();
+            // The edge's own middle is on the face; the chord's is too only where the edge is even.
+            let off = |p: Vec3| Patch::of(target.record(), 0).unwrap().normal_near(p).unwrap().1 / size;
+            assert!(off(edge_mid(target.record(), &chain, &poly).unwrap()) < 1e-8, "{what}");
+            assert_eq!(off(chain_mid(&poly).unwrap()) < 1e-6, ends.0 == ends.1, "{what}");
+            let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_continues_the_uneven_edge(&made, ends, size, &what);
+            if ends == UNEVEN[2] {
+                let on_chord = support_faces(&target, &chain, &poly, Vec3::X, Middle::Chord);
+                let why = on_chord.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains("no face of the target holds the picked edges"), "{what}: {why}");
+            }
+            let (saved, warning) = match_surface_with_warning(&sheet, &pick, &target, &picks, Continuity::G2, true, true, false)
+                .unwrap_or_else(|e| panic!("{what}, saved: {e}"));
+            assert_eq!(warning, None, "{what}, saved");
+            assert!(saved.record().faces[0].parameters() == made.record().faces[0].parameters(), "{what}: a saved match is the same");
+            let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
+            // `seam_continuity` measures the gap to the edge's chords, 0.0011 off the edge at most.
+            assert!(gap < 0.0012 * size && deg < 0.01 && order.conditions() >= 2, "{what}: {gap} {deg} {order:?}");
+        }
+    }
+}
+
+/// The same where that edge is two curves, cut at y = 12 by the sheets sewn to its other side: the
+/// middle falls on the second.
+#[test]
+fn a_g2_match_continues_an_uneven_edge_of_two_curves() {
+    let ends = UNEVEN[2];
+    let target = beside_an_uneven_edge(ends, [-20.0, 0.0], 1.0);
+    let beyond = beside_an_uneven_edge(ends, [0.0, 10.0], 1.0);
+    let cut = crate::SplitTool::Plane(Plane { origin: Vec3::new(0.0, 12.0, 0.0), x: Vec3::X, y: Vec3::Z });
+    let part = |y: f64| crate::trim(&beyond, &cut, Vec3::new(5.0, y, 0.0)).unwrap();
+    let target = stitch(&[&target, &part(5.0), &part(20.0)], 1e-6).unwrap();
+    let height = |y: f64| ends.0 * (1.0 - y / 30.0) * (1.0 - y / 30.0) + ends.1 * y * y / 900.0;
+    let picks = [Vec3::new(0.0, 6.0, height(6.0)), Vec3::new(0.0, 21.0, height(21.0))];
+    let chain = bridge::chain(&target, &picks).unwrap();
+    assert_eq!((target.face_count(), chain.len()), (3, 2), "three faces, the edge in two curves");
+    let poly = chain_polyline(target.record(), &chain).unwrap();
+    let mid = edge_mid(target.record(), &chain, &poly).unwrap();
+    assert!((mid.z - height(mid.y)).abs() < 1e-9 && mid.y > 14.0 && mid.y < 16.0, "on the second curve: {mid:?}");
+    let (sheet, pick) = flat_beside(1.0);
+    let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
+    assert_continues_the_uneven_edge(&made, ends, 1.0, "two curves");
+}
+
+/// An edge that is not on the face it bounds (here 0.01 above it all along, as a file may hold it)
+/// still gives a match nothing to go on from.
+#[test]
+fn a_match_refuses_an_uneven_edge_off_its_face() {
+    let target = beside_an_uneven_edge(UNEVEN[2], [-20.0, 0.0], 1.0);
+    let lifted = crate::transform(&target, Vec3::Z * 0.01, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+    let mut record = target.record().clone();
+    record.vertices.clone_from(&lifted.record().vertices);
+    record.edges.clone_from(&lifted.record().edges);
+    let target = Body::from_record(record).unwrap();
+    let (sheet, pick) = flat_beside(1.0);
+    let refused = match_surface_with_warning(&sheet, &pick, &target, &[Vec3::new(0.0, 15.0, -1.115)], Continuity::G2, true, true, true);
+    let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains("no face of the target holds the picked edges"), "{why}");
+}
+
+/// A solid 20 deep under z = 0 whose edge in the plane z = 0 from (0, 0) to (30, 0) is the cubic with
+/// the inner control points `inner`: a curved wall and the flat top share it.
+fn wall_under_a_flat_top(inner: [(f64, f64); 2]) -> Body {
+    let v = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let [p2, p1] = inner.map(|(x, y)| v(x, y));
+    let segs = vec![
+        line(v(0.0, 0.0), v(0.0, -25.0)),
+        line(v(0.0, -25.0), v(30.0, -25.0)),
+        line(v(30.0, -25.0), v(30.0, 0.0)),
+        Seg2::Cubic { p0: v(30.0, 0.0), p1, p2, p3: v(0.0, 0.0) },
+    ];
+    crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -20.0, 0.0).unwrap().pop().unwrap()
+}
+
+/// A flat sheet over x in [0, 30] from y = 3 at z = 1 to y = 3 + `lean` at z = 31, and a pick on it.
+fn leaning_sheet(lean: f64) -> (Body, [Vec3; 1]) {
+    let corner = |x: f64, k: f64| Vec3::new(x, 3.0 + lean * k, 1.0 + 30.0 * k);
+    let controls = [corner(0.0, 0.0), corner(30.0, 0.0), corner(0.0, 1.0), corner(30.0, 1.0)];
+    let knots = || vec![0.0, 0.0, 1.0, 1.0];
+    let surface = solidcraft_geom::bspline::NurbsSurface::new([1, 1], [knots(), knots()], &controls, &[1.0; 4]).unwrap();
+    (crate::surfaces::tensor_sheet(&surface).unwrap(), [corner(15.0, 0.5)])
+}
+
+/// An even and an uneven edge of a curved wall and a flat top, as the cubics' inner control points, a
+/// point of the edge, and its direction at x. Both are parabolas raised by one degree, whose inner
+/// points lie 2/3 of the way from an end to the parabola's own:
+/// - even, (0, 0), (15, 8), (30, 0): x = 30 s, y = 16 s (1 - s), direction (30, 16 - 32 s);
+/// - uneven, (0, 0), (10, 10), (30, 0): x = 20 s + 10 s², y = 20 s (1 - s), so s = √(1 + x / 10) - 1,
+///   direction (20 + 20 s, 20 - 40 s).
+type TopEdge = ([(f64, f64); 2], Vec3, fn(f64) -> Vec3);
+const EVEN_TOP: TopEdge =
+    ([(10.0, 16.0 / 3.0), (20.0, 16.0 / 3.0)], Vec3 { x: 15.0, y: 4.0, z: 0.0 }, |x| Vec3::new(30.0, 16.0 - 32.0 * x / 30.0, 0.0));
+const UNEVEN_TOP: TopEdge = ([(20.0 / 3.0, 20.0 / 3.0), (50.0 / 3.0, 20.0 / 3.0)], Vec3 { x: 12.5, y: 5.0, z: 0.0 }, |x| {
+    let s = (1.0 + x / 10.0).sqrt() - 1.0;
+    Vec3::new(20.0 + 20.0 * s, 20.0 - 40.0 * s, 0.0)
+});
+
+/// An edge a curved wall shares with a flat top is matched from the wall, also where its halves
+/// differ in length: the sheet stands over it and leans 10 over 30. The chords of such an edge lie in
+/// the top, which alone was found, so the match left flat, 90° from the wall.
+///
+/// The match leaves from the edge's middle towards the middle of the kept side, (15, 13, 31), turned
+/// into the wall's tangent plane. So the seam's direction has no part along the wall's normal, the
+/// edge's own turned by 90°. What is left of it beside z is at most (15 - 12, 13 - 4), 9.5, against 31
+/// up: it rises by 31 / √(31² + 9.5²) = 0.956 at least. In the top it would rise by 0.
+///
+/// A match saved before keeps the flat one; one from an even edge is the same to the bit.
+#[test]
+fn a_match_goes_on_from_the_wall_beside_a_flat_top() {
+    let (sheet, pick) = leaning_sheet(10.0);
+    for (what, (inner, on, direction)) in [("even", EVEN_TOP), ("uneven", UNEVEN_TOP)] {
+        let target = wall_under_a_flat_top(inner);
+        for order in [Continuity::G1, Continuity::G2] {
+            let matched = |edge_middle: bool| {
+                let made = match_surface_with_warning(&sheet, &pick, &target, &[on], order, true, true, edge_middle);
+                let (made, warning) = made.unwrap_or_else(|e| panic!("{what}, {order:?}: {e}"));
+                assert_eq!(warning, None, "{what}, {order:?}");
+                made
+            };
+            let (made, before) = (matched(true), matched(false));
+            for t in stations() {
+                let (p, leave, _, _) = seam_at(&made, t);
+                let along = direction(p.x).normalized().unwrap();
+                let normal = Vec3::new(along.y, -along.x, 0.0);
+                assert!(p.z.abs() < 1e-5 && leave.dot(normal).abs() < 1e-4, "{what}, {order:?}, {t}: {leave:?} at {p:?}, off the wall");
+                assert!(leave.z > 0.95, "{what}, {order:?}, {t}: leaves along {leave:?}");
+                let rise = seam_at(&before, t).1.z;
+                assert!(if what == "even" { rise > 0.95 } else { rise.abs() < 1e-6 }, "{what}, {order:?}, {t}: a saved match rises by {rise}");
+            }
+            let same = made.record().faces[0].parameters() == before.record().faces[0].parameters();
+            assert_eq!(same, what == "even", "{what}, {order:?}");
+        }
+    }
+}
+
+/// Where the sheet leans 20 over 30, its direction is about as near the flat top as the wall: from the
+/// uneven edge's middle, near (13.6, 4.9), towards (15, 23, 31) the top holds 18.2 / 36 = 0.50 of it and
+/// the wall 0.86, and more than half the best counts ([`supply_order`]). The two part company there, so
+/// the match from an even edge is refused. From an uneven one it was built, from the top its chords lie
+/// in: it still is, the same, and says so.
+#[test]
+fn a_match_between_a_wall_and_a_flat_top_still_builds_and_says_so() {
+    let (sheet, pick) = leaning_sheet(20.0);
+    let matched = |(inner, on, _): TopEdge, edge_middle: bool| {
+        match_surface_with_warning(&sheet, &pick, &wall_under_a_flat_top(inner), &[on], Continuity::G1, true, true, edge_middle)
+    };
+    for edge_middle in [true, false] {
+        let why = matched(EVEN_TOP, edge_middle).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("the target's own surfaces part company at the picked edges"), "{why}");
+    }
+    let ((made, warning), (before, said)) = (matched(UNEVEN_TOP, true).unwrap(), matched(UNEVEN_TOP, false).unwrap());
+    assert_eq!((warning.as_deref(), said), (Some(FROM_ONE_FACE), None));
+    assert_eq!(made.record().faces[0].parameters(), before.record().faces[0].parameters());
+    assert!(stations().into_iter().all(|t| seam_at(&made, t).1.z.abs() < 1e-6), "it leaves in the top");
+}
+
+/// The closed uniform cubic spline of seven control points, as its seven Bézier pieces from piece
+/// `start` on: a loop with no symmetry, so its halves differ in length wherever it starts.
+fn uneven_loop(start: usize) -> Vec<Seg2> {
+    let q = [(20.0, 0.0), (12.0, 14.0), (-3.0, 12.0), (-14.0, 6.0), (-16.0, -5.0), (-4.0, -13.0), (10.0, -9.0)];
+    let mix = |i: usize, w: [f64; 3]| {
+        let at = |k: usize| q[(i + k) % 7];
+        let sum = |of: fn((f64, f64)) -> f64| (0..3).map(|k| w[k] * of(at(k))).sum::<f64>() / 6.0;
+        Vec2::new(sum(|p| p.0), sum(|p| p.1))
+    };
+    (start..start + 7)
+        .map(|i| Seg2::Cubic {
+            p0: mix(i, [1.0, 4.0, 1.0]),
+            p1: mix(i, [0.0, 4.0, 2.0]),
+            p2: mix(i, [0.0, 2.0, 4.0]),
+            p3: mix(i + 1, [1.0, 4.0, 1.0]),
+        })
+        .collect()
+}
+
+/// A tube over z in [1, 31] matched to the closed rim of a solid of its own section under z = 0 stands
+/// straight on it, wherever the two start: the kept side is right above the rim, so the seam leaves
+/// along z, and the wall is 31 high where the tube is 30. Read on the rim's chords, which lie in the
+/// flat end, the wall was not found, and the match left flat from that end.
+#[test]
+fn a_tube_stands_on_an_uneven_closed_rim_wherever_it_starts() {
+    let region = Region2 { outer: Loop2 { segs: uneven_loop(0) }, holes: vec![] };
+    let solid = crate::extrude_whole_sides(&Plane::XY, &[region], -20.0, 0.0, &|_, _| true).unwrap().pop().unwrap();
+    assert_eq!(solid.face_count(), 3, "one wall between two flat ends");
+    let Seg2::Cubic { p0, .. } = uneven_loop(2)[0] else { panic!("a cubic") };
+    let (rim, on) = (Vec3::new(p0.x, p0.y, 0.0), Vec3::new(p0.x, p0.y, 16.0));
+    for start in [1, 3, 5] {
+        let tube = crate::extrude_sheet_whole_curves(&Plane::XY, &[uneven_loop(start)], 1.0, 31.0, &|_, _| true).unwrap();
+        let matched = |edge_middle: bool| {
+            let made = match_surface_with_warning(&tube, &[on], &solid, &[rim], Continuity::G1, true, true, edge_middle);
+            made.unwrap_or_else(|e| panic!("start {start}, {edge_middle}: {e}"))
+        };
+        let (made, warning) = matched(true);
+        assert_eq!(warning, None, "start {start}");
+        for t in stations() {
+            let (p, leave, _, _) = seam_at(&made, t);
+            assert!(p.z.abs() < 1e-5 && leave.z > 0.9999, "start {start}, {t}: leaves {p:?} along {leave:?}");
+        }
+        let (area, expected) = (the_area(&made), the_area(&tube) * 31.0 / 30.0);
+        assert!((area - expected).abs() < 1e-3 * expected, "start {start}: {area} mm², not {expected}");
+        // A match saved before, which went on from the flat end, still does.
+        let (before, _) = matched(false);
+        assert!(stations().into_iter().all(|t| seam_at(&before, t).1.z.abs() < 1e-6), "start {start}: a saved match stays flat at the rim");
     }
 }

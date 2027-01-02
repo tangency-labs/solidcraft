@@ -559,7 +559,7 @@ fn move_features_keeps_a_matchs_mirror_plane_on_the_sheet() {
         serde_json::json!({"type": "custom", "plane": {"origin": [1, 2, 3], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}}),
     ] {
         let value = serde_json::json!({"type": "surface_match", "body": "B", "faces": [[1, 2, 3]], "target": "T", "edges": [[1, 2, 3]],
-            "order": "g1", "mirror": {"plane": plane}, "turned_side": true, "keep_other_faces": true});
+            "order": "g1", "mirror": {"plane": plane}, "turned_side": true, "keep_other_faces": true, "edge_middle": true});
         for (feature_moves, sheet_moves, target_moves) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
             let mut kind: FeatureKind = serde_json::from_value(value.clone()).unwrap();
             kind.transform_geometry_with_bodies(if feature_moves { &other_delta } else { &crate::IDENTITY }, &|body: &str| match body {
