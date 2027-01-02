@@ -2224,3 +2224,63 @@ fn a_boundary_that_is_not_built_has_no_sides() {
     run(&mut s, "timeline.step_back", json!({}));
     assert_eq!(sides(&s), 0, "rolled back");
 }
+
+/// #46735: a Boundary Surface tube through two circular sections on the XZ plane and two half-circle
+/// guide curves keeps the same untwisted surface regardless of which guide curve or section is
+/// picked first (before the fix `[Upper, Inner]` twisted the second section to 1386.04 mm² instead
+/// of 1573.49 mm²).
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_tube_through_two_circles_and_two_guides_is_identical_in_either_pick_order() {
+    let run_case = |r_major: f64, r_minor: f64, guide_a: Value, guide_b: Value, swap_u: bool, swap_v: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "M1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [r_major, 0], "radius": r_minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "M3"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [-r_major, 0], "radius": r_minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "GuideA", "offset": guide_a["z"]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": guide_a["start"], "end": guide_a["end"], "through": guide_a["through"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "GuideB", "offset": guide_b["z"]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": guide_b["start"], "end": guide_b["end"], "through": guide_b["through"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let u = if swap_u {
+            json!([{"sketch": "M3", "curves": ["c1"]}, {"sketch": "M1", "curves": ["c1"]}])
+        } else {
+            json!([{"sketch": "M1", "curves": ["c1"]}, {"sketch": "M3", "curves": ["c1"]}])
+        };
+        let v = if swap_v {
+            json!([{"sketch": "GuideB", "curves": ["a1"]}, {"sketch": "GuideA", "curves": ["a1"]}])
+        } else {
+            json!([{"sketch": "GuideA", "curves": ["a1"]}, {"sketch": "GuideB", "curves": ["a1"]}])
+        };
+        let made = run(&mut s, "surface.boundary", json!({"u": u, "v": v, "body_name": "S"}));
+        assert_eq!(made["warning"], json!(null), "{made}");
+        areas(&mut s, "S").1
+    };
+
+    // #46735 row 1: R = 20, r = 5, Upper (z = 5, r = 20) and Inner (z = 0, r = 15).
+    let upper = json!({"z": 5, "start": [20, 0], "end": [-20, 0], "through": [0, 20]});
+    let inner = json!({"z": 0, "start": [15, 0], "end": [-15, 0], "through": [0, 15]});
+    let a00 = run_case(20.0, 5.0, upper.clone(), inner.clone(), false, false);
+    let a01 = run_case(20.0, 5.0, upper.clone(), inner.clone(), false, true);
+    let a10 = run_case(20.0, 5.0, upper.clone(), inner.clone(), true, false);
+    let a11 = run_case(20.0, 5.0, upper, inner, true, true);
+    for (label, got) in [("U0,V0", a00), ("U0,V1", a01), ("U1,V0", a10), ("U1,V1", a11)] {
+        assert!((got - 1573.49).abs() < 1.0, "R=20,r=5 {label}: {got:.4} not ~1573.49");
+        assert!((got - a01).abs() < 0.05, "R=20,r=5 {label}: {got:.4} vs {a01:.4}");
+    }
+
+    // R = 27, r = 6: top + inside (~2573.01 mm²) and top + outside (~2976.42 mm²).
+    let top27 = json!({"z": 6, "start": [27, 0], "end": [-27, 0], "through": [0, 27]});
+    let in27 = json!({"z": 0, "start": [21, 0], "end": [-21, 0], "through": [0, 21]});
+    let out27 = json!({"z": 0, "start": [33, 0], "end": [-33, 0], "through": [0, 33]});
+    let ti0 = run_case(27.0, 6.0, top27.clone(), in27.clone(), false, false);
+    let ti1 = run_case(27.0, 6.0, top27.clone(), in27, false, true);
+    assert!((ti0 - 2573.01).abs() < 1.0 && (ti0 - ti1).abs() < 0.05, "R=27,r=6 top+in: {ti0:.4} vs {ti1:.4}");
+    let to0 = run_case(27.0, 6.0, top27.clone(), out27.clone(), false, false);
+    let to1 = run_case(27.0, 6.0, top27, out27, false, true);
+    assert!((to0 - 2976.42).abs() < 1.0 && (to0 - to1).abs() < 0.05, "R=27,r=6 top+out: {to0:.4} vs {to1:.4}");
+}
