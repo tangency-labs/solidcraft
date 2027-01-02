@@ -272,7 +272,7 @@ fn size_lengths(f: &Family, size: usize) -> Option<Vec<f64>> {
 
 /// Whether a length can be typed for a size: one of a family's list, whose parts are made to any
 /// length. A size with its own lengths (a tee nut's heights) comes in those only.
-fn takes_typed_length(f: &Family, size: usize) -> bool {
+pub(crate) fn takes_typed_length(f: &Family, size: usize) -> bool {
     f.lengths.is_some() && f.sizes.get(size).and_then(|(_, row)| row.get("lengths")).and_then(Value::as_array).is_none()
 }
 
@@ -297,7 +297,7 @@ const MAX_TYPED_LENGTH: f64 = 2000.0;
 /// for an inch family, else the design's unit (`scale` of them per millimetre). A unit written
 /// with it is honoured ("150 mm", "6 in"). None when it does not read as a length the command
 /// builds.
-fn typed_length_mm(f: &Family, text: &str, scale: f64) -> Option<f64> {
+pub(crate) fn typed_length_mm(f: &Family, text: &str, scale: f64) -> Option<f64> {
     let scale = if f.system == "inch" { 1.0 / 25.4 } else { scale };
     crate::prefs::parse_length_mm(text, scale).filter(|mm| *mm > 0.0 && *mm <= MAX_TYPED_LENGTH)
 }

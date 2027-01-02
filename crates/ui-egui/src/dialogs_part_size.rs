@@ -47,6 +47,9 @@ pub struct Resize {
     /// The thread's pitch, as `dialogs_parts::Pt` counts them: 0 the coarse one.
     pub pitch: usize,
     pub length: Option<f64>,
+    /// The text of a length typed in, while the Length list stands on its entry for one (#46591):
+    /// `length` is then what it reads as, none while it is no length.
+    typed_length: Option<String>,
     original_size: usize,
     original_pitch: usize,
     /// The part's thread is cut into its body, not cosmetic.
@@ -156,6 +159,7 @@ impl Resize {
             original_size: size,
             original_pitch: pitch,
             length: part.length,
+            typed_length: None,
             modeled,
             original_modeled: modeled,
             family,
@@ -180,7 +184,9 @@ impl Resize {
         };
         // A size with its own lengths takes only those: a length carried over from another size
         // (an M6 tee nut's 13.3 for an M8) is not one of them, and the list falls back to its first.
-        if let Some(current) = self.length.filter(|_| own.is_none() || self.size == self.original_size) {
+        // While a length is typed in, the part's own stays listed, not each one typed on the way.
+        let current = if self.typed_length.is_some() { self.source.parts.get(&self.component).and_then(|part| part.length) } else { self.length };
+        if let Some(current) = current.filter(|_| own.is_none() || self.size == self.original_size) {
             lengths.push(current);
         }
         lengths.retain(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0);
@@ -248,11 +254,26 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
         host.show([Field::choice("part_resize_pitch", tr!("parts.dimension.pitch"), &mut k.pitch, &pitches)]);
     }
     if let Some(lengths) = k.lengths() {
-        let mut index = k.length.and_then(|l| lengths.iter().position(|x| *x == l)).unwrap_or(0);
+        // After the listed lengths comes one more entry, for a length typed in, as in Insert Part (#46591).
+        let other = crate::dialogs_parts::takes_typed_length(&k.family, k.size).then(|| tr!("parts.length_other"));
+        let listed = || k.length.and_then(|l| lengths.iter().position(|x| *x == l)).unwrap_or(0);
+        let mut index = if k.typed_length.is_some() && other.is_some() { lengths.len() } else { listed() };
         let labels: Vec<String> = lengths.iter().map(|l| crate::dialogs_parts::length_label(app, &k.family.id, *l)).collect();
-        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).chain(other).collect();
         host.show([Field::choice("part_resize_length", "Length", &mut index, &labels)]);
-        k.length = lengths.get(index).copied();
+        if other.is_some() && index == lengths.len() {
+            let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
+            let hint = if k.family.system == "inch" { "10 in" } else { "150 mm" };
+            let text = k.typed_length.get_or_insert_default();
+            host.show([Field::text("part_resize_length_typed", tr!("parts.length_typed"), text, hint)]);
+            k.length = crate::dialogs_parts::typed_length_mm(&k.family, text, scale);
+            if k.length.is_none() && !text.trim().is_empty() {
+                host.show([Field::error_status("part_resize_length_unread", tr!("parts.length_unread"))]);
+            }
+        } else {
+            k.typed_length = None;
+            k.length = lengths.get(index).copied();
+        }
     }
     host.show(crate::dialogs_parts::thread_fields(&k.family, &mut k.modeled));
     if let Some(size) = crate::dialogs_parts::pitched_size(&k.family, k.size, k.pitch) {
@@ -282,6 +303,9 @@ pub(crate) fn preview(k: &Resize, cmds: &mut [(String, Value)]) {
 pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, String> {
     k.current(app)?;
     let size = crate::dialogs_parts::pitched_size(&k.family, k.size, k.pitch).ok_or("Pick a part size")?;
+    if k.typed_length.is_some() && k.length.is_none() {
+        return Err(tr!("parts.length_unread").to_string());
+    }
     let mut params = json!({"component":k.component,"size":size});
     if let Some(length) = k.length {
         if !length.is_finite() || length <= 0.0 || length > 2000.0 {
@@ -424,6 +448,74 @@ mod tests {
         apply(&mut app);
         let saved = &app.session.doc.parts[&id];
         assert_eq!((saved.size.as_str(), saved.length), ("M10", Some(40.0)));
+    }
+
+    /// Choose `option` in the Length list as a person would. The list opens where its chosen entry is, and
+    /// the entry for a typed length is below the view while a short length is chosen (and the other way
+    /// round), so the mouse wheel turns the list to that end first.
+    fn choose_length(h: &mut crate::scenario::Harness, option: &str) {
+        let other = tr!("parts.length_other");
+        let first = editor(&h.app).lengths().unwrap()[0];
+        let first = crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", first);
+        let (shown, delta) = if editor(&h.app).typed_length.is_some() { (other, 10000.0) } else { (first.as_str(), -10000.0) };
+        h.step(&json!({"click": {"handle": "dialog:Length"}})).unwrap();
+        h.frames(2);
+        if (option == other) != (shown == other) {
+            let over = crate::scenario::handle_at(&format!("dialog:Length:{shown}")).expect("an entry in the open list");
+            h.call("ui.scroll", json!({"x": over.x, "y": over.y, "delta": delta}));
+            h.frames(60);
+        }
+        h.step(&json!({"click": {"handle": format!("dialog:Length:{option}")}})).unwrap();
+        h.frames(3);
+    }
+
+    /// #46591: the Length list ends with an entry for a typed length, as in Insert Part. Nothing is applied
+    /// while the text is no length, and a listed length picked afterwards puts the typed one aside.
+    #[test]
+    fn change_part_size_takes_a_typed_length() {
+        let (app, id) = part("socket_head_cap_screw", "M6", Some(20.0));
+        let mut h = crate::scenario::Harness::new();
+        *h.app = app;
+        h.app.home.open = false;
+        open(&mut h.app, id);
+        h.frames(3);
+        let length = |h: &crate::scenario::Harness| {
+            let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap())?;
+            Ok::<_, String>(commands.first().map(|(_, p)| p["length"].clone()))
+        };
+        let write = |h: &mut crate::scenario::Harness, text: &str| {
+            let Kind::PartSize(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not a part-size dialog") };
+            *k.typed_length.as_mut().expect("the field for a typed length") = text.into();
+            h.frames(3);
+        };
+        assert_eq!(length(&h), Ok(None), "nothing changed yet");
+        choose_length(&mut h, tr!("parts.length_other"));
+        for text in ["", "long", "0 mm", "2001 mm"] {
+            write(&mut h, text);
+            assert_eq!(length(&h), Err(tr!("parts.length_unread").to_string()), "{text:?}");
+        }
+        for (text, mm) in [("37", 37.0), ("2 in", 50.8), ("33.5 mm", 33.5)] {
+            write(&mut h, text);
+            assert_eq!(length(&h), Ok(Some(json!(mm))), "{text:?}");
+        }
+        let listed = editor(&h.app).lengths().unwrap();
+        assert!(listed.contains(&20.0) && !listed.contains(&33.5), "the part's own length stays listed: {listed:?}");
+        let label = crate::dialogs_parts::length_label(&h.app, "socket_head_cap_screw", 25.0);
+        choose_length(&mut h, &label);
+        assert_eq!(length(&h), Ok(Some(json!(25.0))));
+        assert!(editor(&h.app).typed_length.is_none());
+        choose_length(&mut h, tr!("parts.length_other"));
+        write(&mut h, "33.5");
+        apply(&mut h.app);
+        assert_eq!(configuration(&h.app, id).as_deref(), Some("M6×33.5"));
+        // It opens again on that length, which the list has.
+        open(&mut h.app, id);
+        h.frames(3);
+        assert_eq!(length(&h), Ok(None));
+        // A tee nut comes in its own heights only.
+        let (app, id) = part("tee_nut", "M6", None);
+        let k = Resize::new(&app, id).unwrap();
+        assert!(!crate::dialogs_parts::takes_typed_length(&k.family, k.size));
     }
 
     /// A part with a modelled thread previews a new size with a cosmetic thread, though the
