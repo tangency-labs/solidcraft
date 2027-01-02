@@ -167,6 +167,8 @@ impl Notices {
                         n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, tip);
                     } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
+                    } else if app.offers_save_as() {
+                        n.respond("save_as", message("ui.save_as"), primary, None);
                     } else if offer_settings {
                         n.respond("import_settings", message("prefs.open_import_settings"), primary, None);
                     } else if *error && app.offers_convert_mesh().is_some() {
@@ -361,6 +363,14 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
                 crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
             }
         }
+        ("status", "save_as") => {
+            let offered = app.offers_save_as();
+            app.status = None;
+            app.status_save_as = false;
+            if offered {
+                crate::toolbar::save_design_as(app);
+            }
+        }
         ("status", "make_driving") => match crate::dim_view::DrivingOffer::accept(app) {
             Ok(()) => undo = UndoClass::Document,
             Err(error) => app.set_status(error, true),
@@ -382,6 +392,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status = None;
             app.status_undo = false;
             app.status_save_sc = false;
+            app.status_save_as = false;
             app.status_use_rebuilt = false;
             app.status_refused_mesh = None;
             app.status_sticky_at = None;
