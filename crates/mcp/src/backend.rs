@@ -164,6 +164,11 @@ pub trait Backend {
     fn side_channel(&self) -> Option<Remote> {
         None
     }
+    /// The design (`document`) every call through this backend is for, when the tool call named one:
+    /// what is asked on a [`Backend::side_channel`] has to name it as well.
+    fn document(&self) -> Option<Value> {
+        None
+    }
     /// Attach or clear a progress reporter for the active tool call (used by bridged waits such as
     /// `control.pending`). Default does nothing.
     fn set_progress(&mut self, _progress: Option<solidcraft_mcp_server::ProgressReporter>) {}

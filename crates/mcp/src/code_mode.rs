@@ -357,6 +357,9 @@ fn on_worker(
                             } else {
                                 command(b, mode, steps, &mut last, Asked { id: id.clone(), params, options, line })
                             };
+                            if ctx.is_cancelled() {
+                                cancelled.store(true, Ordering::Relaxed);
+                            }
                             if r.is_ok() {
                                 let n = steps.ran.len();
                                 ctx.report_progress(n as f64, None, Some(&format!("step {n}: {id}")));
@@ -364,7 +367,12 @@ fn on_worker(
                             let _ = reply.send(r);
                         }
                         Request::Expect { expectation, line, reply } => {
-                            let _ = reply.send(expect_now(b, steps, expectation, line));
+                            let r = if cancelled.load(Ordering::Relaxed) {
+                                Err(HostError::failed("cancelled"))
+                            } else {
+                                expect_now(b, steps, expectation, line)
+                            };
+                            let _ = reply.send(r);
                         }
                     }
                 }
@@ -547,6 +555,16 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         reply["undone"] = json!(undone);
         if let Some(why) = refused {
             reply["rollback_refused"] = json!(why);
+        }
+        if !went_back {
+            let changed: Vec<&str> = steps.ran.iter().map(String::as_str).filter(|id| !is_pure_read(id)).collect();
+            let detail = if changed.is_empty() { "script edits".to_string() } else { changed.join(", ") };
+            let warn = format!(
+                "THE DESIGN MAY STILL HOLD UNRESTORED CHANGES: the previous {} was not rolled back (ran: {detail}). Inspect and undo before saving.",
+                if dry_run { "dry run" } else { "script" }
+            );
+            reply["note"] = json!(warn);
+            ctx.record_unrestored_dry_run(warn);
         }
         if dry_run && !went_back && rollback_steps > 0 {
             // A dry run that left its steps in the design did not do what was asked.

@@ -1311,11 +1311,23 @@ pub struct CallContext {
     pub step_log: Option<crate::StepLog>,
     /// Named milestone bookmarks (`name -> engine checkpoint id`).
     pub checkpoints: crate::conjure::CheckpointStore,
+    /// Pending warning set when a rollback / dry-run restore fails and must be surfaced on the next call.
+    pub unrestored_dry_run: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CallContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn record_unrestored_dry_run(&self, message: String) {
+        if let Ok(mut slot) = self.unrestored_dry_run.lock() {
+            *slot = Some(message);
+        }
+    }
+
+    pub(crate) fn take_unrestored_dry_run(&self) -> Option<String> {
+        self.unrestored_dry_run.lock().ok().and_then(|mut slot| slot.take())
     }
 
     pub fn report_progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
@@ -1614,6 +1626,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         self.inner.app_options()
+    }
+
+    fn document(&self) -> Option<Value> {
+        Some(self.document.clone())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3709,6 +3725,13 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 /// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
 /// asked once more; and waiting for it no longer looks at the call's cancel flag.
 ///
+/// When the app does not answer on this connection, or a step sent there is still running, the way
+/// back is asked on a fresh one (#41005). The app runs it after that step: `SolveApp::drain_control`
+/// holds design-changing `engine.execute` requests while `control_waits()` sees a job at work, also
+/// one computed again for a design that changed. A refusal by the app is its answer. The fresh
+/// connection names the same `document`: checkpoints are numbered per design, so without it the
+/// design in front could go back instead.
+///
 /// With `expected`, only while the design is still at that revision ([`OwnSteps`]).
 pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Result<Value, String> {
     b.set_cancel_flag(None);
@@ -3716,10 +3739,37 @@ pub(crate) fn restore(b: &mut dyn Backend, id: u64, expected: Option<u64>) -> Re
     if let Some(revision) = expected {
         params["expected_revision"] = json!(revision);
     }
-    match exec(b, "edit.restore_checkpoint", params.clone()) {
-        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
+    let back = match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params.clone()),
         back => back,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if back.as_ref().is_err_and(|e| unanswered(e))
+        && let Some(mut side) = b.side_channel()
+    {
+        return match b.document() {
+            Some(document) => {
+                let mut scoped = DocumentScopedBackend {
+                    inner: &mut side,
+                    document: document.clone(),
+                    named: document,
+                    moved: false,
+                    beside: None,
+                    takes_back: false,
+                };
+                exec(&mut scoped, "edit.restore_checkpoint", params)
+            }
+            None => exec(&mut side, "edit.restore_checkpoint", params),
+        };
     }
+    back
+}
+
+/// Whether the error `e` of a call says that the app gave no answer to it: it went away, lost the
+/// request, or still runs it or an earlier one.
+#[cfg(not(target_arch = "wasm32"))]
+fn unanswered(e: &str) -> bool {
+    e.starts_with(STILL_RUNNING) || ["did not answer", "connection to the app was lost", "timed out in the app"].iter().any(|said| e.contains(said))
 }
 
 /// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
@@ -3771,8 +3821,11 @@ impl Undo {
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
     /// for (#3242). The third part is why a rollback was refused: somebody else changed the design
-    /// meanwhile ([`OwnSteps`]).
+    /// meanwhile ([`OwnSteps`]). Clears the out-of-band cancellation flag before restoring so
+    /// cancelling a slow call does not cancel its own rollback, and retries via a side channel if
+    /// the primary socket is still settling an un-cancellable step.
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize, own: &OwnSteps) -> (bool, u64, Option<String>) {
+        b.set_cancel_flag(None);
         match self {
             Undo::Checkpoint(id) => match own.go_back(b, id) {
                 Ok(()) => (true, steps as u64, None),
@@ -3797,6 +3850,7 @@ impl Undo {
     /// The batch went through: forget the checkpoint. `reply` names the recovery copies its steps
     /// discarded that are still there.
     pub(crate) fn finish(self, b: &mut dyn Backend, reply: &mut Value) {
+        b.set_cancel_flag(None);
         if let Undo::Checkpoint(id) = self
             && let Ok(forgotten) = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}))
             && let Some(kept) = forgotten.get("recovery_kept")
@@ -3948,6 +4002,7 @@ fn finish_dry_run(
     // is dropped, not restored, so the design is not evaluated again.
     let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
     let back = if discarded {
+        b.set_cancel_flag(None);
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(())
     } else {
