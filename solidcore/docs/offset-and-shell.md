@@ -1129,7 +1129,8 @@ What stands on the face past its moved edge keeps an underside on the face's sur
 over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
 face there, so over such an underside it would thin to nothing along the rail. The moved face would
 have to run on and cut it, which the unmerged operation does not do, and the move is refused
-(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
+(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858), unless the body can be cut off
+at the plane of a flat side instead ("A side moved in past a round beside it", below). A round on a boss whose
 sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
 whole.
 
@@ -1372,6 +1373,17 @@ from the axis, or between two planes square to them no more than 2d apart. All i
 so does a face it opens on. A bore through a counterbore's floor goes first, then the counterbore.
 Only after the move as it stands refuses; anything not proved leaves that refusal
 (`a_hole_narrower_than_twice_the_move_is_filled`).
+
+**A side moved in past a round beside it.** A boss has a round at its foot, and the block's side is
+moved in until its plane passes the rail where the round runs out into the top. The moved side has
+to cut the round. The local operation trims only the faces the side meets, so the top's loops cross
+and the move is refused (`LoopCrossing::RoundPastEdge`, or `Unmerged`). The body is then cut off at
+the side's new plane (`offset/past_round.rs`, `cut_past_rounds`), where what goes is the move alone:
+nothing of the body lies in front of the side as it was (a cut there leaves nothing), and the piece
+is one solid, every face of it from the side, from a face the side meets at a convex edge, or from a
+curved face tangent to one of those. A face of anything else in the piece leaves the refusal: the
+wall of the boss itself, or a sharp boss that the move leaves standing over the side
+(`a_side_moved_past_more_than_a_round_is_refused_as_before`).
 
 **A round that a hole cuts through** (tangency-labs/solidcraft#41611). A hole near a rounded corner
 can open the round from side to side, or take the whole line where it touches the moved face. No

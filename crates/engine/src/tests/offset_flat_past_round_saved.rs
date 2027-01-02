@@ -5,8 +5,8 @@ use super::*;
 /// the round. 0.71.0 left the round standing over the flat, 13.98 mm³ more than the 106,649.127 mm³ of
 /// the same part drawn with its flat there.
 ///
-/// Such a move is refused now. The design opens with the body as it was saved, which the note says,
-/// and Undo shows the step refused, with what to do instead.
+/// The flat cuts the round now (#39444). The design opens with the body as it was saved, which the
+/// note says, and Undo shows the one built now, with the right volume.
 #[test]
 fn a_flat_moved_past_a_round_by_0_71_0_is_kept_and_said() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-flat-past-round-0.71.0.sc");
@@ -19,7 +19,8 @@ fn a_flat_moved_past_a_round_by_0_71_0_is_kept_and_said() {
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
-    assert!(matches!(errors.as_slice(), [one] if one.contains("add the round again")), "{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((volume(&mut s) - 106_649.126_782).abs() < 1e-4, "cut by the flat: {}", volume(&mut s));
 }
 
 /// A ball of radius `r` about the origin cut flat at z = `flat`, with a leg of radius `leg` along y
@@ -42,20 +43,20 @@ fn ball_with_leg(r: f64, flat: f64, [leg, top, round]: [f64; 3]) -> Session {
     s
 }
 
-/// #38858: a flat lowered until a part of the leg's round would stand over it is refused, saying what
-/// to do, and the body stays as it was. 0.71.0 built these three 13.98, 0.09 and 0.005 mm³ too large.
+/// #39444: a flat lowered until a part of the leg's round would stand over it cuts the round: the same
+/// body as the part drawn with its flat there. 0.71.0 built these three 13.98, 0.09 and 0.005 mm³ too
+/// large.
 #[test]
-fn a_flat_lowered_past_a_legs_round_is_refused() {
+fn a_flat_lowered_past_a_legs_round_cuts_the_round() {
     for (r, flat, to, leg) in [
         (38.22, 3.602, -2.536, [3.324, -3.156_624_863_934_073, 4.585]),
         (11.71, 2.192, -0.861, [2.576, -1.486_162_117_301_893, 1.304]),
         (14.25, -0.005, -1.262, [2.309, -1.591_494_934_224_009, 0.542]),
     ] {
         let mut s = ball_with_leg(r, flat, leg);
-        let before = volume(&mut s);
-        let e = s.execute("solid.offset_face", &json!({"faces": [[0, -0.2 * r, flat]], "distance": to - flat})).unwrap_err().to_string();
-        assert!(e.contains("add the round again"), "{r}: {e}");
-        assert!(rel(volume(&mut s), before) < 1e-12, "{r}: unchanged");
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, -0.2 * r, flat]], "distance": to - flat}));
+        let (got, want) = (volume(&mut s), volume(&mut ball_with_leg(r, to, leg)));
+        assert!(rel(got, want) < 1e-9, "{r}: {got} against {want}");
     }
 }
 

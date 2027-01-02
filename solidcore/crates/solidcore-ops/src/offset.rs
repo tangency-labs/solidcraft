@@ -63,6 +63,7 @@ use solidcore::offset::offset_faces::{
     OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
+use solidcore::offset::past_round::{cut_past_rounds, runs_past};
 use solidcore::offset::thin_features::shell_brep_noted;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
@@ -1278,6 +1279,7 @@ pub fn offset_faces_with(
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
+                let past = runs_past(&e);
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
                 *b = before.clone_standing_for_self()?;
@@ -1343,6 +1345,15 @@ pub fn offset_faces_with(
                             Ok(made) => made,
                             Err(e) => return Ok(Err(status(e, &in_order(order)))),
                         }
+                    };
+                    // (not upstream, #39444) a side moved in past a round beside it cuts the
+                    // round
+                    let made = match made {
+                        None if past => match cut_past_rounds(k, &before, &picked, distance) {
+                            Ok(made) => made,
+                            Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                        },
+                        made => made,
                     };
                     return match (made, contract) {
                         (Some(made), Contract::Proved) => replace_keeping(k, b, made, expect, kept),

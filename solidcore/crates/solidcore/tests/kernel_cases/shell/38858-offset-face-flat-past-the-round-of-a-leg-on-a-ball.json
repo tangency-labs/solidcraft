@@ -1,0 +1,74 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b23": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b23"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b24"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b24"
+      ],
+      "op": "offset_faces",
+      "params": {
+        "distance": -5.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            }
+          ]
+        }
+      },
+      "outputs": [
+        "b25"
+      ]
+    }
+  ],
+  "case": "38858-offset-face-flat-past-the-round-of-a-leg-on-a-ball",
+  "expected": {
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#38858",
+      "tangency-labs/solidcraft#39444"
+    ],
+    "body_count": 1,
+    "volume_mm3": 111867.267789,
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "what": "Offset Face -5 on the flat of a ball (radius 38.22 about the origin, cut flat at z = 3.602) with a leg (radius 3.324 along Y from y = 33.661178523596234 to 74.144178523596234, axis at z = -6.480624863934073) on its side and a round of 4.585 at the leg's foot: the flat's edge moves to z = -1.398, past the round's rail on the ball. The flat cuts the round there. V = 111867.267789 mm^3: the ball under the flat, the integral of pi (38.22^2 - z^2) from -38.22 to -1.398, 110518.513210; the leg outside the ball 1268.775291; the round, the volume between the ball and the envelope of a ball of 4.585 rolling on both, 84.039313, less what of it stands over the flat, 4.060025. The last three are integrals over the angle and the radius about the leg's axis, by Gauss quadrature, the same to 1e-9 with more points."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "38858-offset-face-flat-past-the-round-of-a-leg-on-a-ball.bodies.json.gz",
+  "result": [
+    {
+      "body": "A",
+      "made": "b25"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#38858",
+    "tangency-labs/solidcraft#39444"
+  ],
+  "ungraded": [],
+  "what": "Offset Face -5 on the flat of a ball (radius 38.22 about the origin, cut flat at z = 3.602) with a leg (radius 3.324 along Y from y = 33.661178523596234 to 74.144178523596234, axis at z = -6.480624863934073) on its side and a round of 4.585 at the leg's foot: the flat's edge moves to z = -1.398, past the round's rail on the ball. The flat cuts the round there. V = 111867.267789 mm^3: the ball under the flat, the integral of pi (38.22^2 - z^2) from -38.22 to -1.398, 110518.513210; the leg outside the ball 1268.775291; the round, the volume between the ball and the envelope of a ball of 4.585 rolling on both, 84.039313, less what of it stands over the flat, 4.060025. The last three are integrals over the angle and the radius about the leg's axis, by Gauss quadrature, the same to 1e-9 with more points.",
+  "why_not": []
+}

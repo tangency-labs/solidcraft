@@ -36683,3 +36683,200 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
         0.004,
     );
 }
+
+/// The block of [`a_side_moved_in_past_the_round_of_a_boss_cuts_the_round`], 40 x 40 x 20, its boss
+/// of radius 4 about (30, 20) 8 high and the round of 2 at the boss's foot, with `more` joined on.
+fn block_with_a_rounded_boss(more: Option<Body>) -> Body {
+    let joined = |a, b| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+    let boss = make_cylinder([30.0, 20.0, 20.0], 4.0, 8.0).unwrap();
+    let mut b = joined(block, boss);
+    if let Some(more) = more {
+        b = joined(b, more);
+    }
+    let foot = edge_at(&b, [30.0, 24.0, 20.0]);
+    blend(&b, Blend::Round, &[foot], &[2.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The volume that body has with its side moved in by `d`, 4 to 6.
+///
+/// The round stands `2 - sqrt(4 - u^2)` over the block at `u` inside its rail of radius 6. All
+/// round that is `2 pi (6 (4 - pi) - 4/3)`. Of it the side takes what lies past `a = 10 - d` from
+/// the boss's axis, at each radius `s` over the angle `2 acos(a / s)`; the radii run from `a` by
+/// squares, as that angle starts with a square root.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn cut_boss_volume(d: f64) -> f64 {
+    let a = 10.0 - d;
+    let n = 4000;
+    let past: f64 = (0..n)
+        .map(|i| {
+            let (from, to) = (f64::from(i) / f64::from(n), f64::from(i + 1) / f64::from(n));
+            let s = a + (6.0 - a) * ((from + to) / 2.0).powi(2);
+            let width = (6.0 - a) * (to * to - from * from);
+            let u = 6.0 - s;
+            (2.0 - (4.0 - u * u).sqrt()) * 2.0 * (a / s).min(1.0).acos() * s * width
+        })
+        .sum();
+    let round = 2.0 * PI * (6.0 * (4.0 - PI) - 4.0 / 3.0);
+    32_000.0 + 128.0 * PI + round - 800.0 * d - past
+}
+
+/// solidcraft#39444: a block's side moved in until it ends past the round at the foot of a boss
+/// cuts the round. At 4 it touches the round's rail in a point; from 4.0001 on it was refused.
+/// Turned and moved off as well, where nothing runs along an axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn a_side_moved_in_past_the_round_of_a_boss_cuts_the_round() {
+    all_fixes();
+    for turned in [false, true] {
+        for d in [4.0001, 4.0005, 4.003, 4.05, 4.5, 5.0, 5.9, 5.99] {
+            let b = block_with_a_rounded_boss(None);
+            let mut at = [40.0, 5.0, 5.0];
+            if turned {
+                let (s, c) = det::sin_cos(0.7);
+                let (t, e) = det::sin_cos(0.4);
+                // (the images of x, y and z, then the shift)
+                let m = [
+                    [c, s, 0.0, 0.0],
+                    [-s * e, c * e, t, 0.0],
+                    [s * t, -c * t, e, 0.0],
+                    [835.0, -628.0, 91.0, 1.0],
+                ];
+                b.transform(&m).unwrap();
+                let p = at;
+                at = [0, 1, 2].map(|i| p[0] * m[0][i] + p[1] * m[1][i] + p[2] * m[2][i] + m[3][i]);
+            }
+            let o = order(&b);
+            let side = b.face_at(&o, at, 1e-6).unwrap().unwrap();
+            offset_faces(&b, &o, &[side], -d).unwrap_or_else(|e| panic!("{turned} by {d}: {e:?}"));
+            let (got, want) = (volume(&b), cut_boss_volume(d));
+            assert!(
+                (got - want).abs() < 1e-6,
+                "{turned} by {d}: {got}, by hand {want}"
+            );
+            assert!(b.is_manifold_solid().unwrap(), "{turned} by {d}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{turned} by {d}: {}", report.text);
+        }
+    }
+}
+
+/// solidcraft#39444: the side is not cut off where more would go than the move takes: the wall of
+/// the boss itself, a sharp boss over the side, which a move leaves standing, or an arm of the body
+/// that runs on past the side. Each is refused as before and the body left as it was.
+#[test]
+fn a_side_moved_past_more_than_a_round_is_refused_as_before() {
+    all_fixes();
+    let sharp = || make_box([33.0, 2.0, 20.0], [5.0, 5.0, 5.0]).unwrap();
+    let arm = || make_box([0.0, 40.0, 0.0], [60.0, 10.0, 20.0]).unwrap();
+    for (name, more, d) in [
+        ("the boss's wall", None, 6.5),
+        ("a sharp boss", Some(sharp()), 5.0),
+        ("an arm", Some(arm()), 5.0),
+    ] {
+        let b = block_with_a_rounded_boss(more);
+        let before = volume(&b);
+        let o = order(&b);
+        let side = b.face_at(&o, [40.0, 20.0, 5.0], 1e-6).unwrap().unwrap();
+        let moved = offset_faces(&b, &o, &[side], -d);
+        assert!(moved.is_err(), "{name}: {}", volume(&b));
+        assert_eq!(volume(&b), before, "{name}");
+    }
+}
+
+/// solidcraft#39444: the flat of a ball moved down past the round at the foot of a leg on the
+/// ball's side cuts the round. The ball, radius 38.22, loses its slice between the two heights, the
+/// integral of `pi (38.22^2 - z^2)`, and the round what stands over the flat: the volume between
+/// the ball and the rolling ball's envelope there, by quadrature over the angle and the radius
+/// about the leg's axis (24 x 20 and 36 x 30 Gauss points agree to 1e-13). Past the leg's own wall,
+/// at 6.9, the move is refused as before.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and placement, not ops geometry
+fn a_flat_moved_past_the_round_of_a_leg_on_a_ball_cuts_the_round() {
+    all_fixes();
+    let (ball, flat, low) = (38.22, 3.602, -6.480_624_863_934_073);
+    let under = |z: f64| PI * (ball * ball * z - z * z * z / 3.0);
+    for (d, over) in [
+        (3.6, Some(0.312_684_763_8)),
+        (5.0, Some(4.060_024_615_0)),
+        (6.138, Some(13.978_872_940_8)),
+        (6.9, None),
+    ] {
+        let joined = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+        let above = make_box([-80.0, -80.0, flat], [160.0; 3]).unwrap();
+        let cut = joined(
+            make_sphere([0.0; 3], ball).unwrap(),
+            above,
+            crate::BooleanOp::Subtract,
+        );
+        let foot = [0.0, 33.661_178_523_596_234, low];
+        let leg = make_cylinder(foot, 3.324, 40.483).unwrap();
+        leg.transform(&crate::affine::rotation(foot, [1.0, 0.0, 0.0], -PI / 2.0).unwrap())
+            .unwrap();
+        let b = joined(cut, leg, crate::BooleanOp::Union);
+        let rim = edge_at(&b, [0.0, 38.089_422_671_765_36, low + 3.324]);
+        blend(&b, Blend::Round, &[rim], &[4.585], &[], Corners::Filled).unwrap();
+        let before = volume(&b);
+        let o = order(&b);
+        let face = b.face_at(&o, [0.0, -7.644, flat], 1e-6).unwrap().unwrap();
+        let moved = offset_faces(&b, &o, &[face], -d);
+        let Some(over) = over else {
+            assert!(moved.is_err(), "by {d}: {}", volume(&b));
+            assert_eq!(volume(&b), before, "by {d}");
+            continue;
+        };
+        moved.unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        let (got, want) = (volume(&b), before - (under(flat) - under(flat - d)) - over);
+        assert!((got - want).abs() < 1e-6, "by {d}: {got}, by hand {want}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+    }
+}
+
+/// The same cut leaves the body's rounds their definitions: the block with its two uprights away
+/// from the side rounded 4 and its bottom edges but the side's rounded 2, which makes an exact
+/// circular round at each of the two corners. A move by `d` takes, besides what
+/// [`cut_boss_volume`] counts, `2 (4 - pi)` less by each millimetre: the bottom edges' rounds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_side_that_cuts_a_round_leaves_the_rounds_their_definitions() {
+    use solidcore::surface::procedural_blend::BlendRef;
+    all_fixes();
+    let b = block_with_a_rounded_boss(None);
+    let uprights = [[0.0, 0.0, 5.0], [0.0, 40.0, 5.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    let bottom = [
+        [20.0, 0.0, 0.0],
+        [20.0, 40.0, 0.0],
+        [0.0, 20.0, 0.0],
+        [1.6, 0.8, 0.0],
+        [1.6, 39.2, 0.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &bottom, &[2.0], &[], Corners::Filled).unwrap();
+    let defined = |b: &Body| {
+        let brep = b.lock();
+        let surfaces = brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+        surfaces
+            .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::Exact { .. })))
+            .count()
+    };
+    let rounds = defined(&b);
+    assert!(rounds >= 2, "{rounds} before the move");
+    let d = 5.0;
+    let want =
+        volume(&b) + cut_boss_volume(d) - cut_boss_volume(4.0) - 3200.0 + 2.0 * (4.0 - PI) * d;
+    let o = order(&b);
+    let side = b.face_at(&o, [40.0, 5.0, 10.0], 1e-6).unwrap().unwrap();
+    offset_faces(&b, &o, &[side], -d).unwrap();
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-6, "volume {got}, want {want}");
+    assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(defined(&b), rounds, "after the move");
+}

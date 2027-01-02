@@ -681,25 +681,27 @@ fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
 /// the leg's foot rounded 4.585 or left sharp, the flat moved by `d`. While the round stays below the
 /// flat's edge, or with no round, the move adds or takes the ball's slice between the two heights,
 /// the integral of pi (38.22^2 - z^2): a sharp leg the flat's edge passes keeps its whole length
-/// outside the ball. A round whose rail the edge would cross is tangent to the ball there: left whole
-/// over a sliver of the ball, it thinned to nothing along the rail. The flat has to cut it, which isn't
-/// built, so the move is refused, says what to do, and the part stays as it was.
+/// outside the ball. A round whose rail the edge crosses is cut by the flat (#39444): the move then
+/// also takes what of the round stands over the new flat, by quadrature between the ball and the
+/// rolling ball's envelope. At -6.9 the flat would cut the leg's own wall too: refused, with what to
+/// do, and the part stays as it was.
 #[test]
-fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
+fn a_flat_moved_past_the_round_of_a_leg_beside_it_cuts_the_round() {
     let (ball, flat) = (38.22, 3.602);
     let slice = |d: f64| {
         let under = |z: f64| PI * (ball * ball * z - z * z * z / 3.0);
         under(flat + d) - under(flat)
     };
-    for (rounded, d, builds) in [
-        (true, 1.0, true),
-        (true, -2.0, true),
-        (true, -3.6, false),
-        (true, -5.0, false),
-        (true, -6.138, false),
-        (false, -6.138, true),
-        (false, -8.0, true),
-        (false, -13.0, true),
+    for (rounded, d, over) in [
+        (true, 1.0, Some(0.0)),
+        (true, -2.0, Some(0.0)),
+        (true, -3.6, Some(0.312685)),
+        (true, -5.0, Some(4.060025)),
+        (true, -6.138, Some(13.978873)),
+        (true, -6.9, None),
+        (false, -6.138, Some(0.0)),
+        (false, -8.0, Some(0.0)),
+        (false, -13.0, Some(0.0)),
     ] {
         let mut s = Session::default();
         run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "A"}));
@@ -712,9 +714,9 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
         }
         let before = volume(&mut s);
         let moved = s.execute("solid.offset_face", &json!({"faces": [[0, -7.644, flat]], "distance": d}));
-        let want = if builds {
+        let want = if let Some(over) = over {
             moved.unwrap_or_else(|e| panic!("rounded {rounded} by {d}: {e}"));
-            before + slice(d)
+            before + slice(d) - over
         } else {
             let e = moved.unwrap_err().to_string();
             assert!(e.contains("a round beside the moved face would run on past its edge"), "by {d}: {e}");
