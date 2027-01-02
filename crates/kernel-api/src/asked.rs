@@ -428,8 +428,7 @@ pub fn active_for(op: &str) -> Option<Arc<dyn HeldKernel>> {
     if let Some(work) = work() {
         return work.0;
     }
-    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
-    let name = route.kernel_for(op)?;
+    let name = ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernel_for(op).map(str::to_owned)?;
     REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().find(|k| k.backend().0 == name).cloned()
 }
 
@@ -447,8 +446,8 @@ pub fn asks(backend: crate::BackendId) -> bool {
     if let Some(work) = work() {
         return work.0.is_some_and(|k| k.backend() == backend);
     }
-    ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0)
-        && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
+    let routed = ROUTE.read().unwrap_or_else(PoisonError::into_inner).kernels().contains(&backend.0);
+    routed && REGISTERED.read().unwrap_or_else(PoisonError::into_inner).iter().any(|k| k.backend() == backend)
 }
 
 /// The kernel this thread's work runs on ([`WorkKernel::run`]; `None` for solidcore), else the one
@@ -459,9 +458,9 @@ pub fn registered() -> Option<Arc<dyn HeldKernel>> {
     if let Some(work) = work() {
         return work.0;
     }
+    let first = ROUTE.read().unwrap_or_else(PoisonError::into_inner).first.clone();
     let all = REGISTERED.read().unwrap_or_else(PoisonError::into_inner);
-    let route = ROUTE.read().unwrap_or_else(PoisonError::into_inner);
-    route.first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
+    first.as_deref().and_then(|f| all.iter().find(|k| k.backend().0 == f)).or(all.first()).cloned()
 }
 
 /// Counts one fallback to the kernel we ship, by what it was: an operation the active kernel did
@@ -1075,5 +1074,66 @@ mod tests {
                 (None, Outcome::Made, None)
             ]
         );
+    }
+
+    #[test]
+    fn concurrent_route_and_registered_do_not_deadlock() {
+        use std::time::{Duration, Instant};
+
+        const CHILD_ENV: &str = "SOLIDCRAFT_ASKED_LOCK_STRESS_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test binary path");
+            let mut child = std::process::Command::new(exe)
+                .args(["--exact", "asked::tests::concurrent_route_and_registered_do_not_deadlock"])
+                .env(CHILD_ENV, "1")
+                .spawn()
+                .expect("spawn deadlock stress child");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll deadlock stress child") {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("deadlocked/timed out waiting for stress child process");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(status.success(), "stress child failed with status {status}");
+            return;
+        }
+
+        let _routing = routing();
+        let readers_per_side = 4usize;
+        let writers = 2usize;
+        let iters = 20_000usize;
+        let mut handles = Vec::with_capacity(readers_per_side * 2 + writers);
+        for _ in 0..readers_per_side {
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    let _ = active_for("");
+                }
+            }));
+        }
+        for _ in 0..readers_per_side {
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    let _ = registered();
+                    let _ = asks(BackendId("probe"));
+                }
+            }));
+        }
+        for _ in 0..writers {
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    install(Vec::new(), Route::first(Some("probe")));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress worker panicked");
+        }
+        install(Vec::new(), Route::default());
     }
 }
