@@ -3213,12 +3213,16 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     };
     let match_faces = match_kind.is_some();
     let fixed_face = match_kind.map(|kind| match_face_origins(s, &mut j, p, kind, cmd)).transpose()?;
+    let tangent_loop = match_kind == Some(JointKind::LineOnPlane) && closes_loop(s, &j);
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if given_values(p).is_none() && p.get("value").is_none() && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j)) {
+    if given_values(p).is_none()
+        && p.get("value").is_none_or(Value::is_null)
+        && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
+    {
         if let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j) {
             j.values = q;
         } else if match_faces {
@@ -3273,6 +3277,15 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         // be the cylinder; prefer that occurrence when solving its floating group.
         reexpress(s);
         recouple(s);
+        if tangent_loop {
+            // A loop can close by moving the reference as well as the selected part. Seed it
+            // with the reference held at its existing pose, then release that temporary hold and
+            // report the actual assembly freedoms from the closed values.
+            #[cfg(test)]
+            solve_counts::record(joints::Analysis::Placement);
+            let placement = joints::place_holding_anchor(&s.doc, &s.model.state(), origin.occurrence);
+            apply_solution(s, &placement, true);
+        }
         #[cfg(test)]
         solve_counts::record(joints::Analysis::DegreesOfFreedom);
         let sol = joints::solve_preferring_anchor(&s.doc, &s.model.state(), origin.occurrence);

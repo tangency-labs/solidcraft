@@ -132,7 +132,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
         Control::Plot { xs, ys, unit, last, now, bands, seek } => {
             *seek = super::motion_controls::chart(ui, xs, ys, unit, last, now, bands, &solidcraft_theme::Tokens::get());
         }
-        Control::SymbolChoices { label, choices, selected } => {
+        Control::SymbolChoices { label, choices, selected, picked } => {
             let t = solidcraft_theme::Tokens::get();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_4, t.space_4);
@@ -156,6 +156,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                     }
                     if response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(option.help).clicked() {
                         *selected = i;
+                        *picked = true;
                     }
                 }
             });

@@ -102,7 +102,7 @@ fn kind_body(name: &str) -> &'static str {
 }
 
 /// The joint menu and viewport use the same normalized pictograms.
-fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
+fn kind_icons(host: &mut impl ToolBody, selected: &mut usize, picked: &mut bool) {
     let choices = TYPES
         .iter()
         .zip(TYPE_LABELS)
@@ -118,7 +118,7 @@ fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
             })
         })
         .collect();
-    host.show([Field::control("joint_symbols", Control::SymbolChoices { label: "Type", choices, selected })]);
+    host.show([Field::control("joint_symbols", Control::SymbolChoices { label: "Type", choices, selected, picked })]);
 }
 
 /// A joint as the joint lists name it: its name, and its type in the user's language.
@@ -387,6 +387,10 @@ pub struct JointForm {
     pub(crate) animate_placement: bool,
     /// The type the dialog had before two matching faces were picked.
     before_face_match: Option<usize>,
+    /// Whether to suggest Cylindrical when two straight edges are picked.
+    suggest_cylindrical: bool,
+    /// The type suggestion for two directly picked straight edges, until a type is chosen.
+    edge_kind_choice: EdgeKindChoice,
     /// As-built: each component picked whole (its Browser row, or the component selected when
     /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
     /// of its bodies leaves Components.
@@ -412,6 +416,14 @@ enum LostPick {
     Component,
     /// The side's alignment, in this of the two Alignment rows.
     Alignment(usize),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EdgeKindChoice {
+    #[default]
+    Unchosen,
+    Automatic,
+    Manual,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -468,6 +480,8 @@ impl JointForm {
             match_faces: false,
             animate_placement: false,
             before_face_match: None,
+            suggest_cylindrical: false,
+            edge_kind_choice: EdgeKindChoice::Unchosen,
             whole_components: Vec::new(),
             linked_as_opened: None,
         }
@@ -477,12 +491,17 @@ impl JointForm {
     /// parts are picked and the Options stay. The name, Flip, the alignments, the position, the
     /// limits and what was found for them belong to the pair of parts just joined.
     pub(crate) fn start_next(&mut self, doc: &solidcraft_engine::doc::Document) {
+        let kind = if self.edge_kind_choice == EdgeKindChoice::Automatic && self.joint_kind() == JointKind::Cylindrical { 0 } else { self.kind };
         let mut next = JointForm {
-            kind: self.kind,
+            kind,
             between_faces: self.between_faces,
             preview_alignment_on_hover: self.preview_alignment_on_hover,
             capture_position: self.capture_position,
             primary_order: self.primary_order,
+            match_faces: self.match_faces,
+            animate_placement: self.animate_placement,
+            suggest_cylindrical: self.suggest_cylindrical,
+            edge_kind_choice: if self.edge_kind_choice == EdgeKindChoice::Manual { EdgeKindChoice::Manual } else { EdgeKindChoice::Unchosen },
             ..JointForm::new(self.as_built, doc)
         };
         next.fit_limits(doc);
@@ -517,6 +536,40 @@ impl JointForm {
             }
         }
         self.value_drafts.insert(old_index, draft);
+    }
+
+    fn select_kind_by_user(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
+        self.edge_kind_choice = EdgeKindChoice::Manual;
+        self.select_kind(kind, doc);
+    }
+
+    /// When enabled, an edge pair suggests a cylindrical joint (rotation and translation along the edge).
+    /// A face match still chooses its own type, and an explicitly chosen type stays chosen.
+    fn suggest_edge_kind(&mut self, s: &Session, inputs: &[SelInput]) {
+        if self.editing.is_some() || self.as_built || self.before_face_match.is_some() || self.edge_kind_choice == EdgeKindChoice::Manual {
+            return;
+        }
+        let paired = self.suggest_cylindrical
+            && self.between_faces == [false; 2]
+            && (0..2).all(|row| {
+                let Some(Sel::Edge { body, index, .. }) = inputs.get(row).and_then(|i| i.items.first()) else { return false };
+                crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.body.edge_line(*index).is_some())
+            });
+        match (self.edge_kind_choice, paired) {
+            (EdgeKindChoice::Unchosen, true) if self.joint_kind() == JointKind::Rigid => {
+                if let Some(index) = TYPES.iter().position(|name| JointKind::parse(name) == Some(JointKind::Cylindrical)) {
+                    self.select_kind(index, &s.doc);
+                    self.edge_kind_choice = EdgeKindChoice::Automatic;
+                }
+            }
+            (EdgeKindChoice::Automatic, false) => {
+                if self.joint_kind() == JointKind::Cylindrical {
+                    self.select_kind(0, &s.doc);
+                }
+                self.edge_kind_choice = EdgeKindChoice::Unchosen;
+            }
+            _ => {}
+        }
     }
 
     /// Edit Joint's Name field follows the type while it shows the name the joint has, or got from
@@ -571,10 +624,23 @@ impl JointForm {
         }
         let kind = |row| {
             let input: &SelInput = inputs.get(row)?;
-            let snap = snap_in(app, input, input.items.first()?)?;
+            let selected = input.items.first()?;
+            let snap = snap_in(app, input, selected)?;
             match snap.kind {
                 SnapKind::FaceCenter if snap.param.get("face").is_some() => Some(JointKind::Planar),
-                SnapKind::CircleCenter if snap.param.get("circle").is_some() => Some(JointKind::Cylindrical),
+                SnapKind::CircleCenter if snap.param.get("circle").is_some() => {
+                    if let Sel::Face { body, index, .. } = selected {
+                        let state = crate::open_meshing::session_world(&app.session);
+                        let body = state.body(body)?;
+                        if !matches!(
+                            solidcraft_engine::kernel::face_surface(&body.body, *index),
+                            Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. } | solidcraft_engine::kernel::FaceSurface::Cone { .. })
+                        ) {
+                            return None;
+                        }
+                    }
+                    Some(JointKind::Cylindrical)
+                }
                 _ => None,
             }
         };
@@ -685,6 +751,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
             form.match_faces = app.joint_match_faces;
+            form.animate_placement = app.joint_animate_placement;
+            form.suggest_cylindrical = app.joint_suggest_cylindrical;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -1985,8 +2053,8 @@ fn placed_on(snap: &mut SnapPt, path: &[u64]) {
 }
 
 /// A pick in a joint origin input, given the woken snap points (#11227, #11476):
-/// - an edge of the woken flat face is the face's point on it (a straight edge's middle, a
-///   hole's centre), so it lies on the face as the face's other points do;
+/// - a straight edge picked directly keeps its own axis, even if a neighbouring face's
+///   snap points are awake. A curved edge of the woken flat face is the face's point on it;
 /// - a woken point that is its item's own snap (a hole's centre, an edge's middle, a face's
 ///   centre) stands for that item, or for a face of its body crossed on the way to its centre:
 ///   the joint keeps it by name, as a pick of the item itself would. Any other woken point (a
@@ -2003,6 +2071,11 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
     }
     if let Some(slot) = woken.slot(&sel) {
         return placement_of_body(&app.session, &slot.point.body).and_then(|path| slot.sketch_point(&app.session, &path)).unwrap_or(sel);
+    }
+    if let Sel::Edge { body, index, .. } = &sel
+        && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.edge_line(*index).is_some())
+    {
+        return sel;
     }
     if let (Sel::Edge { body, .. }, Some(Sel::Face { body: face_body, .. })) = (&sel, woken.item.as_ref())
         && body == face_body
@@ -2413,8 +2486,12 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     Field::toggle("match_faces", "joint.match_faces", &mut f.match_faces).with_help(tr!(app, "joint.match_faces_help")),
                     Field::toggle("animate_placement", "joint.animate_placement", &mut f.animate_placement)
                         .with_help(tr!(app, "joint.animate_placement_help")),
+                    Field::toggle("suggest_cylindrical", "joint.suggest_cylindrical", &mut f.suggest_cylindrical)
+                        .with_help(tr!(app, "joint.suggest_cylindrical_help")),
                 ]);
                 app.joint_match_faces = f.match_faces;
+                app.joint_animate_placement = f.animate_placement;
+                app.joint_suggest_cylindrical = f.suggest_cylindrical;
             }
             let face_match = f.matched_face_kind(app, inputs);
             if let Some(kind) = face_match {
@@ -2425,15 +2502,21 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             } else if let Some(previous) = f.before_face_match.take() {
                 f.select_kind(previous, &app.session.doc);
             }
+            if face_match.is_none() {
+                f.suggest_edge_kind(&app.session, inputs);
+            }
             let mut selected = f.kind;
             let mut labels = TYPE_LABELS;
             if face_match == Some(JointKind::LineOnPlane) {
                 labels[selected] = "constrain.rule_tangent";
             }
-            host.show([Field::choice("jt_type", "Type", &mut selected, &labels).enabled(face_match.is_none())]);
+            let mut picked = false;
+            host.show([Field::pick_choice("jt_type", "Type", &mut selected, &labels, &mut picked).enabled(face_match.is_none())]);
             if face_match.is_none() {
-                kind_icons(host, &mut selected);
-                f.select_kind(selected, &app.session.doc);
+                kind_icons(host, &mut selected, &mut picked);
+                if picked {
+                    f.select_kind_by_user(selected, &app.session.doc);
+                }
             }
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
@@ -3617,6 +3700,7 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
     if f.as_built {
         return;
     }
+    f.suggest_edge_kind(s, &d.inputs);
     let key = alignment_primary_key(s, f, &d.inputs);
     if f.alignment_primary_key != Some(key) {
         f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
@@ -4923,7 +5007,8 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
     };
     let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
     let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES) || aligning;
-    let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
+    let under =
+        app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting).map(|sel| woken_pick(app, takes_snaps(d), sel));
     let center_frame = under
         .as_ref()
         .filter(|sel| {

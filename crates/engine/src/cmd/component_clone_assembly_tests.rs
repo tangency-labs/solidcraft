@@ -69,6 +69,22 @@ fn round_axis_clone_remaps_face_and_qualified_body() {
     assert!(origin(&source, &occurrences, &features, &BTreeMap::new(), &doc).is_none());
 }
 
+#[test]
+fn round_axis_clone_remaps_named_circular_edge_and_refuses_an_uncopied_edge() {
+    use solidcraft_doc::{construct::GeoRef, joints::AxisRef};
+    let source = JointOrigin::new(
+        1,
+        Snap::Axis { axis: Box::new(AxisRef::geo(GeoRef::Edge { at: Vec3::ZERO, name: Some("F10:rim".into()) })), pick: None, x: None },
+    );
+    let doc = Document::default();
+    let occurrences = BTreeMap::from([(1, 101)]);
+    let features = BTreeMap::from([(10, 110)]);
+    let copied = origin(&source, &occurrences, &features, &BTreeMap::new(), &doc).unwrap();
+    let Snap::Axis { axis, .. } = copied.snap else { panic!("expected axis") };
+    assert_eq!(*axis, AxisRef::geo(GeoRef::Edge { at: Vec3::ZERO, name: Some("F110:rim".into()) }));
+    assert!(origin(&source, &occurrences, &BTreeMap::new(), &BTreeMap::new(), &doc).is_none());
+}
+
 fn joint(id: u64, a: u64, b: u64) -> Joint {
     Joint {
         id,

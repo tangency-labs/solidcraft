@@ -514,6 +514,54 @@ fn a_new_mate_closes_the_gap_and_keeps_the_parts_in_plane_position() {
     }
 }
 
+/// A JSON null means the same as an omitted coordinate list. An actual list still sets
+/// the initial coordinates, even when every entry is zero.
+#[test]
+fn matched_planar_null_values_preserve_in_plane_position() {
+    let create = |values: Option<Value>| {
+        let mut s = plate_and_block_beside();
+        let mut p = json!({"type":"planar", "match_planar_faces":true,
+            "a":{"occurrence":"Plate","face":[50,50,10]}, "b":{"occurrence":"Block","face":[140,50,50]}});
+        if let Some(values) = values {
+            p["values"] = values;
+        }
+        let r = run(&mut s, "joint.create", p);
+        assert!(clean(&r), "{r}");
+        place(&s, "Block", Vec3::new(140.0, 50.0, 50.0))
+    };
+    let omitted = create(None);
+    assert!(near(omitted, Vec3::new(140.0, 50.0, 10.0), 1e-6), "{omitted:?}");
+    assert!(near(create(Some(Value::Null)), omitted, 1e-6));
+    let centred = create(Some(json!([0, 0, 0])));
+    assert!(near(centred, Vec3::new(50.0, 50.0, 10.0), 1e-6), "{centred:?}");
+}
+
+#[test]
+fn matched_round_null_values_preserve_axial_position() {
+    let create = |values: Option<Value>| {
+        let mut s = Session::default();
+        for (name, base, height) in [("Shaft", [0, 0, 0], 20), ("Collar", [50, 10, 30], 10)] {
+            run(&mut s, "component.create", json!({"name":name}));
+            run(&mut s, "solid.cylinder", json!({"base":base,"axis":[0,0,1],"radius":5,"height":height,"operation":"new"}));
+            run(&mut s, "component.activate", json!({"component":"root"}));
+        }
+        let shaft = occ(&s, "Shaft");
+        run(&mut s, "occurrence.ground", json!({"occurrence":shaft,"grounded":true}));
+        let mut p = json!({"type":"cylindrical", "match_round_faces":true,
+            "a":{"occurrence":"Shaft","circle":[5,0,10]}, "b":{"occurrence":"Collar","circle":[55,10,35]}});
+        if let Some(values) = values {
+            p["values"] = values;
+        }
+        let r = run(&mut s, "joint.create", p);
+        assert!(clean(&r), "{r}");
+        place(&s, "Collar", Vec3::new(50.0, 10.0, 30.0))
+    };
+    let omitted = create(None);
+    assert!(near(omitted, Vec3::new(0.0, 0.0, 30.0), 1e-6), "{omitted:?}");
+    assert!(near(create(Some(Value::Null)), omitted, 1e-6));
+    assert!(!near(create(Some(json!([0, 0]))), omitted, 1e-6));
+}
+
 /// The Mate's centre-to-centre option centres the two faces: the block's bottom face centre
 /// lands on the plate's top face centre, so the block moves sideways as well as down (#14939).
 #[test]
@@ -1084,6 +1132,61 @@ fn assert_matched_tangent_side(s: &Session, axis: Vec3, expected_z: f64, flip: b
     assert!((center.z - expected_z).abs() < 1e-6, "axis: {center:?}, expected z = {expected_z}");
     let other = place(s, "Rod", Vec3::new(axis.x + 2.0, axis.y, axis.z));
     assert!((other.z - expected_z).abs() < 1e-6, "axis is no longer parallel: {other:?}");
+}
+
+/// The wing already has a cylindrical edge joint to the grounded base. A second tangent can
+/// meet both side planes by sliding the rod along its first plane, without turning the wing.
+#[test]
+fn second_matched_tangent_closes_an_edge_hinge_loop_without_moving_the_reference() {
+    let mut s = Session::default();
+    for (name, corner) in [("Base", [0, 0, 0]), ("Wing", [-40, -40, 0])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 6, "corner": corner}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    run(&mut s, "component.create", json!({"name": "Rod"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-7.5, 12, 0], "axis": [0, 0, 1], "radius": 7.5, "height": 10, "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "name": "Hinge", "flip": true, "values": ["30 deg", "0 mm"],
+        "a": {"occurrence": "Base:1", "edge": [0, 0, 3], "z": [0, 0, 1]},
+        "b": {"occurrence": "Wing:1", "edge": [0, 0, 3], "z": [0, 0, 1]}}),
+    );
+    assert!(clean(&r), "{r}");
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "line_on_plane", "name": "FirstTangent", "match_tangent_faces": true,
+        "a": {"occurrence": "Base:1", "face": [0, 15, 3]}, "b": {"occurrence": "Rod:1", "circle": [-15, 12, 5]}}),
+    );
+    assert!(clean(&r), "{r}");
+    let frame = |s: &Session| [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].map(|p| place(s, "Wing", p));
+    let before = frame(&s);
+    let face = place(&s, "Wing", Vec3::new(-20.0, 0.0, 3.0));
+    let wall = place(&s, "Rod", Vec3::new(-15.0, 12.0, 5.0));
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "line_on_plane", "name": "SecondTangent", "match_tangent_faces": true,
+        "a": {"occurrence": "Wing:1", "face": [face.x, face.y, face.z]},
+        "b": {"occurrence": "Rod:1", "circle": [wall.x, wall.y, wall.z]}, "offset": 0}),
+    );
+    assert!(clean(&r), "{r}");
+    for (got, want) in frame(&s).into_iter().zip(before) {
+        assert!(near(got, want, 1e-8), "the reference moved: {got:?} instead of {want:?}");
+    }
+    let center = place(&s, "Rod", Vec3::new(-7.5, 12.0, 5.0));
+    let expected_y = (7.5 - 7.5 * 0.5) / (3.0_f64.sqrt() / 2.0);
+    assert!((center.x + 7.5).abs() < 1e-6 && (center.y - expected_y).abs() < 1e-6, "{center:?}");
+    let along = place(&s, "Rod", Vec3::new(-7.5, 12.0, 6.0)) - center;
+    assert!(along.cross(Vec3::Z).len() < 1e-6, "{along:?}");
+    let wing = occ(&s, "Wing");
+    let rod = occ(&s, "Rod");
+    assert!(s.doc.occurrences.iter().filter(|o| o.id == wing || o.id == rod).all(|o| !o.grounded));
+    assert!(dof_of(&r, &s, "Wing").is_some_and(|dof| dof > 0), "temporary placement hold must not reduce the real freedoms: {r}");
 }
 
 #[test]

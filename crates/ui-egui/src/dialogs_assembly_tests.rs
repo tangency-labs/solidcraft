@@ -1638,6 +1638,136 @@ fn joint_snapped_to_sketch_circle_center_follows_parameter_change() {
 }
 
 #[test]
+fn straight_edge_pairs_suggest_cylindrical_until_the_type_is_chosen() {
+    for match_faces in [false, true] {
+        let mut app = two_boxes();
+        app.joint_match_faces = match_faces;
+        app.joint_suggest_cylindrical = true;
+        app.start("joint.create");
+        let mut d = app.dialog.take().unwrap();
+        let first = edge_sel(&app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+        let second = edge_sel(&app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+        let face = face_sel(&app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap();
+        let kind = |d: &Dialog| match &d.kind {
+            Kind::Assembly(Asm::Joint(f)) => f.joint_kind(),
+            _ => panic!("expected Joint"),
+        };
+        assert_eq!(kind(&d), JointKind::Rigid, "a new empty joint");
+        d.pick(&app.session, first);
+        assert_eq!(kind(&d), JointKind::Rigid, "one edge is not a pair");
+        d.pick(&app.session, second.clone());
+        assert_eq!(kind(&d), JointKind::Cylindrical);
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1["type"], "cylindrical");
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, face.clone());
+        assert_eq!(kind(&d), JointKind::Rigid, "an edge and a face are not an edge pair");
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, second.clone());
+        assert_eq!(kind(&d), JointKind::Cylindrical);
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+        f.select_kind_by_user(1, &app.session.doc);
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, face);
+        crate::dialogs::clear_input(&mut d, 1);
+        d.pick(&app.session, second);
+        assert_eq!(kind(&d), JointKind::Revolute, "an explicit type survives repicking");
+        assert_eq!(apply_commands(&app, &d).unwrap()[0].1["type"], "revolute");
+    }
+}
+
+#[test]
+fn straight_edge_type_suggestion_is_opt_in_and_can_be_disabled() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.start("joint.create");
+    let mut d = h.app.dialog.take().unwrap();
+    let first = edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+    let second = edge_sel(&h.app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+    let kind = |d: &Dialog| match &d.kind {
+        Kind::Assembly(Asm::Joint(f)) => f.joint_kind(),
+        _ => panic!("expected Joint"),
+    };
+    d.pick(&h.app.session, first);
+    d.pick(&h.app.session, second);
+    assert_eq!(kind(&d), JointKind::Rigid, "two edges retain the previous default when the option is off");
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["type"], "rigid");
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(kind(d), JointKind::Cylindrical);
+    assert_eq!(apply_commands(&h.app, d).unwrap()[0].1["type"], "cylindrical");
+
+    // Apply keeps the option, but the automatic type belongs to the pair just joined.
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    let mut next = f.as_ref().clone();
+    next.start_next(&h.app.session.doc);
+    assert!(next.suggest_cylindrical);
+    assert_eq!(next.joint_kind(), JointKind::Rigid);
+    assert_eq!(next.edge_kind_choice, EdgeKindChoice::Unchosen);
+
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    assert_eq!(kind(h.app.dialog.as_ref().unwrap()), JointKind::Rigid, "disabling a suggestion restores the initial type");
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+    let selected = f.kind;
+    f.select_kind_by_user(selected, &h.app.session.doc);
+    h.app.dialog = Some(d);
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
+    h.frames(2);
+    assert_eq!(kind(h.app.dialog.as_ref().unwrap()), JointKind::Cylindrical, "a user-chosen type is not undone by the option");
+}
+
+/// Clicking the currently displayed Type is still a user's choice, on either control.
+#[test]
+fn explicitly_reselecting_the_current_joint_type_prevents_automatic_suggestions() {
+    for icons in [false, true] {
+        for selected in [JointKind::Rigid, JointKind::Cylindrical] {
+            let mut h = crate::scenario::Harness::new();
+            *h.app = two_boxes();
+            h.app.home.open = false;
+            h.app.joint_suggest_cylindrical = true;
+            h.app.start("joint.create");
+            let first = edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+            let second = edge_sel(&h.app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+            let face = face_sel(&h.app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap();
+            if selected == JointKind::Cylindrical {
+                let mut d = h.app.dialog.take().unwrap();
+                d.pick(&h.app.session, first.clone());
+                d.pick(&h.app.session, second.clone());
+                h.app.dialog = Some(d);
+            }
+            h.frames(1);
+            if icons {
+                let name = if selected == JointKind::Rigid { "rigid" } else { "cylindrical" };
+                h.step(&json!({"click":{"handle":format!("joint-kind:{name}")}})).unwrap();
+            } else {
+                let name = if selected == JointKind::Rigid { "Rigid" } else { "Cylindrical" };
+                h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+                h.step(&json!({"click":{"handle":format!("dialog:Type:{name}")}})).unwrap();
+            }
+            let mut d = h.app.dialog.take().unwrap();
+            let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+            assert_eq!(f.edge_kind_choice, EdgeKindChoice::Manual);
+            if selected == JointKind::Rigid {
+                d.pick(&h.app.session, first);
+                d.pick(&h.app.session, second);
+            } else {
+                crate::dialogs::clear_input(&mut d, 1);
+                d.pick(&h.app.session, face);
+            }
+            let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+            assert_eq!(f.joint_kind(), selected);
+        }
+    }
+}
+
+#[test]
 fn revolute_joint_uses_the_picked_straight_edges() {
     let mut app = two_boxes();
     app.start("joint.create");
@@ -6225,26 +6355,47 @@ fn a_holes_centre_from_its_face_keeps_the_faces_normal() {
     assert!(face_point_source(&app, true, &centre).is_none(), "no face woken");
 }
 
-/// An edge of the woken face, hovered or picked in a joint input, is the face's point on it: the
-/// edge's middle, with the face's normal as z rather than the edge's direction (#11476). With no
-/// face woken an edge keeps its own direction, so a revolute joint on it turns about it (#5457).
+/// Directly clicking a straight edge keeps the axis drawn on hover, even when a neighbouring
+/// face has offered its midpoint. The separate face snap remains available away from the edge.
 #[test]
-fn a_woken_faces_edge_takes_the_faces_normal() {
+fn a_direct_edge_keeps_its_axis_when_a_face_is_woken() {
     let (mut app, body) = joint_over_a_front_face();
     let edge = edge_sel(&app.session, Vec3::new(20.0, 0.0, 7.0)).unwrap();
+    let hovered = snap_hovered(&app, &edge).unwrap();
     let picked = woken_pick(&app, true, edge.clone());
-    assert_eq!(picked, Sel::Vertex { body, point: Vec3::new(20.0, 0.0, 5.0) });
-    let d = app.dialog.take();
-    let hovered = snap_hovered(&app, &picked).unwrap();
-    app.dialog = d;
-    assert_eq!(hovered.kind, SnapKind::EdgeMid);
-    assert!(hovered.z.dist(-Vec3::Y) < 1e-9, "{hovered:?}");
-    assert_eq!(woken_pick(&app, false, edge.clone()), edge, "an input that takes no joint origins");
+    assert_eq!(picked, edge);
+    let Sel::Edge { index, point, .. } = &picked else { panic!("straight edge") };
+    let hit = crate::viewport::Hit::Edge { body, index: *index, mid: hovered.at, point: *point };
+    crate::viewport::dialog_pick(&mut app, &hit, picked.clone());
+    let d = app.dialog.as_ref().unwrap();
+    let actual = snap_in(&app, &d.inputs[0], &picked).unwrap();
+    assert_eq!(actual.kind, SnapKind::EdgeMid);
+    assert!(actual.z.cross(Vec3::Z).len() < 1e-9, "along the edge: {actual:?}");
+    assert_eq!(hovered.z, actual.z);
+    assert_eq!(hovered.at, actual.at);
+    assert_eq!(hovered.param, actual.param);
+}
 
-    app.viewport.woken = crate::snap_wake::Woken::default();
-    assert_eq!(woken_pick(&app, true, edge.clone()), edge);
-    let own = snap_of(&app.session, &edge).unwrap();
-    assert!(own.z.cross(Vec3::Z).len() < 1e-9, "along the edge: {own:?}");
+/// At the edge midpoint, the woken point must not steal the direct edge hit.
+#[test]
+fn an_edge_midpoint_pick_keeps_the_hovered_hinge_axis() {
+    let mut h = joint_picking_component_1();
+    h.step(&json!({"move":{"world":[15,0,10]}})).unwrap();
+    h.step(&json!({"move":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    let hover = f.hover.as_ref().and_then(|(_, snap)| snap.clone()).unwrap();
+    assert!(hover.z.cross(Vec3::X).len() < 1e-9, "{hover:?}");
+    let at = h.call("ui.at", json!({"world":[10,0,10]}))["result"].clone();
+    h.step(&json!({"click":at})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let input = &d.inputs[0];
+    assert!(matches!(input.items.as_slice(), [Sel::Edge { .. }]), "{:?}", input.items);
+    let picked = snap_in(&h.app, input, &input.items[0]).unwrap();
+    assert_eq!(hover.z, picked.z);
+    assert_eq!(hover.at, picked.at);
+    assert_eq!(hover.param, picked.param);
 }
 
 /// In a joint origin input an edge under the pointer wakes the points of the face beside it that
@@ -9017,7 +9168,7 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
 }
 
 #[test]
-fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
+fn joint_dialog_remembers_choices_only_for_the_app_session() {
     let mut h = crate::scenario::Harness::new();
     *h.app = two_boxes();
     h.app.home.open = false;
@@ -9026,12 +9177,16 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
     assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
     h.frames(2);
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
-    assert!(f.match_faces && f.animate_placement);
+    assert!(f.match_faces && f.animate_placement && f.suggest_cylindrical);
     assert!(h.app.joint_match_faces);
+    assert!(h.app.joint_animate_placement);
+    assert!(h.app.joint_suggest_cylindrical);
 
     // Canceling the joint leaves the chosen mode in effect for the next creation.
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
@@ -9039,22 +9194,31 @@ fn planar_face_joint_dialog_remembers_choice_only_for_the_app_session() {
     h.frames(2);
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(f.match_faces);
-    assert!(!f.animate_placement);
+    assert!(f.animate_placement);
+    assert!(f.suggest_cylindrical);
 
-    // Saved preferences do not carry the face-matching choice to a new app.
+    // Saved preferences do not carry the session choices to a new app.
     let mut fresh = two_boxes();
     fresh.load_prefs(&h.app.prefs());
     fresh.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &fresh.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
+    assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
 
     h.step(&json!({"click":{"handle":"dialog:checkbox:joint.match_faces"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.animate_placement"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:checkbox:joint.suggest_cylindrical"}})).unwrap();
     h.frames(2);
     assert!(!h.app.joint_match_faces);
+    assert!(!h.app.joint_animate_placement);
+    assert!(!h.app.joint_suggest_cylindrical);
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.app.start("joint.create");
     let Kind::Assembly(Asm::Joint(f)) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
     assert!(!f.match_faces);
+    assert!(!f.animate_placement);
+    assert!(!f.suggest_cylindrical);
 }
 
 /// The Joint dialog option changes only a pair of planar face picks. The first component moves,
@@ -9393,7 +9557,7 @@ fn planar_face_joint_cylindrical_wall_tangent_to_plane() {
 /// The opt-in animation shows a new joint moving, then hands off the exact solved preview.
 #[test]
 fn planar_face_joint_placement_animation_is_optional_and_settles() {
-    for enabled in [false, true] {
+    for (enabled, disable_during_ease) in [(false, false), (true, false), (true, true)] {
         let mut h = crate::scenario::Harness::new();
         *h.app = two_boxes();
         h.app.home.open = false;
@@ -9416,6 +9580,10 @@ fn planar_face_joint_placement_animation_is_optional_and_settles() {
             let (easing, _) = h.app.preview.align_ease();
             if easing && !eased {
                 assert!(h.ctx.has_requested_repaint(), "the first eased frame must schedule another frame");
+                if disable_during_ease {
+                    let Kind::Assembly(Asm::Joint(f)) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Joint") };
+                    f.animate_placement = false;
+                }
             }
             eased |= easing;
             if !easing && h.app.preview.interaction.is_some() && !h.app.preview.busy {
@@ -9446,6 +9614,28 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
+}
+
+#[test]
+fn matched_round_faces_do_not_infer_cylindrical_for_a_torus_wall() {
+    let mut s = solidcraft_engine_app::session();
+    for (name, body, center) in [("A", "T", [10, 20, 30]), ("B", "U", [60, 20, 30])] {
+        s.execute("component.create", &json!({"name":name})).unwrap();
+        s.execute("solid.torus", &json!({"center":center,"major":8,"minor":2,"body_name":body})).unwrap();
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    }
+    let mut app = SolveApp::new(s, Services::default());
+    app.joint_match_faces = true;
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for point in [Vec3::new(20.0, 20.0, 30.0), Vec3::new(70.0, 20.0, 30.0)] {
+        d.pick(&app.session, face_sel(&app.session, point).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    assert_eq!(f.matched_face_kind(&app, &d.inputs), None);
+    let commands = apply_commands(&app, &d).unwrap();
+    assert_eq!(commands[0].1["type"], "rigid");
+    assert_ne!(commands[0].1["match_round_faces"], true);
 }
 
 /// A joint at the middle of a horizontal cylinder needs its axis rather than

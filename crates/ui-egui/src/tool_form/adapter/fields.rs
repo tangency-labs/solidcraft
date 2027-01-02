@@ -238,7 +238,13 @@ impl Panel {
             | E::Accessory(A::HoleChoices { label, selected, options, .. })
             | E::Control(K::TextAlignment { label, selected, names: options, .. }) => b.choice(label, selected, options.iter().copied()),
             E::Control(K::Icons { label, selected, labels, .. }) => b.choice(label, selected, labels.iter().copied()),
-            E::Control(K::SymbolChoices { label, selected, choices }) => b.choice(label, selected, choices.iter().map(|o| o.label.as_str())),
+            E::Control(K::SymbolChoices { label, selected, choices, picked }) => {
+                let kind = b.choice(label, selected, choices.iter().map(|o| o.label.as_str()));
+                if before != self.phase {
+                    **picked = true;
+                }
+                kind
+            }
             E::Accessory(A::SpotLooks { labels, selected, off }) => b.choice_but(field.id, selected, labels.iter().copied(), off),
             E::Control(K::FullWidthSegments { selected, options, .. }) => b.choice(field.id, selected, options.iter().copied()),
             E::Accessory(A::IconChoice { label, selected, options }) => b.choice(label, selected, options.iter().map(|o| o.0)),
