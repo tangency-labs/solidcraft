@@ -70,3 +70,20 @@ or an ordered list `["inlet", "outlet"]`) and/or explicit `face_names`
   leading `# solidcraft:<key>=<value>` comments and return `stamp` in the reply;
   `file.verify_export` reads `.obj` stamps back alongside `.pdf`, `.svg` and `.step` exports. STL
   has no comment or metadata header syntax and refuses `stamp: true`.
+
+## Exact B-rep feature edges on OBJ (`feature_edges: true`)
+
+Pass `feature_edges: true` on `OBJ` (`file.export`, `file.export_obj` or `file.save_mesh`, default
+`false`) to append Wavefront OBJ `l <v1> <v2>` line segments referencing the shared 1-based `v`
+vertex table:
+
+- **Exact B-rep creases and patch boundaries:** every non-seam sharp B-rep crease (including
+  shallow creases below heuristic dihedral-angle thresholds), every open sheet boundary, and —
+  when `solids` is `"face"` or `"named"` — every edge separating two distinct exported face groups
+  is emitted. Periodic surface seams internal to a single group and `G1`-smooth internal tangent
+  joins are excluded.
+- **Single-file `snappyHexMesh` workflow:** OpenFOAM reads the same `.obj` file as both
+  `triSurfaceMesh` (triangles and `g` patch regions, ignoring `l`) and `featureEdgeMesh`
+  (`features ( { file "part.obj"; level 2; } );`, reading `v` and `l` and ignoring `f`/`g`),
+  avoiding heuristic `surfaceFeatureExtract` passes and separate `.eMesh` files. The reply reports
+  `feature_edges` (the count of `l` segments written).

@@ -365,7 +365,7 @@ fn view_automatic(
 ) -> Result<Vec<AutoDrawn>> {
     let (frame, at) = placed;
     let Some(record) = drawing.view(id) else { return Ok(Vec::new()) };
-    let Some(rule) = record.centre_marks.as_ref().filter(|_| crate::drawing_view::no_model_edges(record).is_none()) else {
+    let Some(rule) = record.centre_marks.as_ref().filter(|_| crate::drawing_view::no_model_edges(drawing, id).is_none()) else {
         return Ok(Vec::new());
     };
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
@@ -582,7 +582,7 @@ pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Ve
 /// bodies are shown.
 fn scanned(s: &Session, id: u64) -> Result<Option<(Vec<CircularEdge>, Vec<MarkCandidate>, Vec<LineCandidate>)>> {
     let drawing = s.drawing(CMD)?;
-    if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
+    if crate::drawing_view::no_model_edges(drawing, id).is_some() {
         return Ok(None);
     }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;

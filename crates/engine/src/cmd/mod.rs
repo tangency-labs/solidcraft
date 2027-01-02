@@ -161,6 +161,8 @@ mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod terminals;
+mod thicken_faces;
+pub(crate) use thicken_faces::{MAX_FACES, face_picks};
 mod thread_engagement;
 pub use annotation::PlaneNow;
 pub use annotation::plane_now as annotation_plane_now;
@@ -293,6 +295,8 @@ pub use file::open_steps::OpenSteps;
 pub(crate) use file::refuse_step_placement;
 pub use file::runs_plugin_exporter;
 pub use file::staged_step_body_index;
+pub use file::threads::cosmetic_thread_count;
+pub use file::threads::{ThreadNote, ThreadReason, thread_note, thread_warnings};
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
@@ -497,7 +501,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
-pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
+pub(crate) use render_ui::{BatchTarget, batch_count, batch_inputs, saved_batch_rows};
 mod render_ui;
 #[cfg(test)]
 mod save_refresh_tests;
@@ -598,6 +602,7 @@ mod solid_sweep;
 mod split_files;
 pub(crate) mod split_picks;
 pub mod state;
+pub(crate) mod step_material;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
@@ -1442,6 +1447,16 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// An optional true/false under `key`: `default` when absent or null; any other value (such as
+/// the string "false") is refused rather than read as absent, so it cannot flip to the default.
+pub(crate) fn optional_flag(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(crate::params::bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub(super) fn alignment_param(p: &Value, key: &str, cmd: &str) -> Result<solidcraft_sketch::PatternAlignment> {

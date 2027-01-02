@@ -142,5 +142,14 @@
     "ui.drawing_settings.layer_title_block": "边框和标题栏",
     "ui.drawing_settings.layers": "线条：颜色和线宽",
     "ui.drawing_settings.line_colours_help": "颜色会立即显示在图纸上，并出现在按类型着色导出的 PDF、SVG 或 PNG 中。蓝图等单色图纸保持原来的颜色。模板会保存这些颜色。尺寸的线宽也用于注释、序号及其引线。"
+  },
+  "es": {
+    "ui.drawing_settings.layer_dimensions": "Cotas"
+  },
+  "eu": {
+    "ui.drawing_settings.layer_dimensions": "Kotak"
+  },
+  "sr": {
+    "ui.drawing_settings.layer_dimensions": "Коте"
   }
 }

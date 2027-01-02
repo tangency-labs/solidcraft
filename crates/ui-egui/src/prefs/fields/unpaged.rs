@@ -207,6 +207,14 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
             /// window, kept for its next opening; no Preferences page shows it.
             save_mesh_side_by_side: bool = false;
+            /// Save as mesh and the Send windows: the clearance last typed for threads modeled in the
+            /// file (#24613), as typed. No Preferences page shows or resets it.
+            save_mesh_thread_clearance: String = String::new();
+            /// Save as mesh and the Send windows: a design's cosmetic threads are modeled in the file
+            /// (#24613). Set in those windows, which show it for a design that has such threads, and
+            /// kept for the next one; no Preferences page shows or resets it. Off (the default): the
+            /// file shows them as the design does.
+            save_mesh_threads: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).

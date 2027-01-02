@@ -40,7 +40,7 @@ fn sum(d: &Drawing) -> f64 {
 }
 
 fn side(kind: Kind, size: Option<Size>, length_mm: Option<f64>) -> WeldSide {
-    WeldSide { kind, size, length_mm, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
+    WeldSide { kind, size, groove_depth_mm: None, length_mm, intermittent: None, contour: None, gap_mm: None, angle_deg: None, fillet: None }
 }
 
 /// Every kind of weld, and every way of writing one, is drawn in ISO 2553 A and B and in AWS A2.4 as

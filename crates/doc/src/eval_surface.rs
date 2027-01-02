@@ -254,7 +254,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())
@@ -269,7 +269,7 @@ pub(super) fn eval(
     sides: &SeamSides,
 ) -> Result<()> {
     match &f.kind {
-        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, body, edges, crown, continuity, points, shown_pick } => {
+        FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, spatial_loops, facets, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
             // The tangent corners of each patch of `made`, none past its end.
             let mut tangent_corners = Vec::new();
@@ -282,7 +282,7 @@ pub(super) fn eval(
                     for r in &regions {
                         let patch = kernel::patch_region(&ss.plane, r)?;
                         let anchor = patch_anchor(&patch, &ss.plane, r, &curves);
-                        made.push((patch, anchor));
+                        made.push((patch, anchor, None));
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
@@ -297,9 +297,10 @@ pub(super) fn eval(
                             ),
                         );
                     }
-                    made.push((kernel::patch_region(&p.plane, &p.region)?, None));
+                    made.push((kernel::patch_region(&p.plane, &p.region)?, None, facets.get(k)));
                 }
-                made.extend(loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?.into_iter().map(|patch| (patch, None)));
+                let spatial = loop_3d_patches(doc, ss, f.component, spatial_loops, *crown)?;
+                made.extend(spatial.into_iter().enumerate().map(|(j, patch)| (patch, None, facets.get(profiles_3d.len() + j))));
             }
             if !edges.is_empty() {
                 // A design may carry an order the fill does not build yet: refused, not built lower.
@@ -344,7 +345,7 @@ pub(super) fn eval(
                 for (patch, report) in patches {
                     tangent_corners.push(report.tangent_corners);
                     note_past_loop(warning, "patch", &report);
-                    made.push((patch, None));
+                    made.push((patch, None, None));
                 }
             }
             if made.is_empty() {
@@ -358,9 +359,15 @@ pub(super) fn eval(
                 Some(picked) => picked.sorted(made),
                 None => (made, Vec::new()),
             };
-            for (k, ((b, rim_anchor), tangent_corners)) in made.into_iter().enumerate() {
+            for (k, ((b, rim_anchor, facet), tangent_corners)) in made.into_iter().enumerate() {
                 let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
-                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+                let traced = match facet {
+                    Some(curves) if b.face_count() == 1 && !curves.is_empty() => {
+                        crate::lineage::Traced::made(b, Some(vec![vec![format!("loop:{}", curves.join("+"))]]))
+                    }
+                    _ => numbered(b),
+                };
+                st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, traced, f.id) });
             }
             if let Some(picked) = picked {
                 picked.note(f, st);
@@ -862,7 +869,18 @@ pub(super) fn eval(
             Ok(())
         }
         FeatureKind::SurfaceExtend {
-            body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies, ..
+            body,
+            edges,
+            distance,
+            mode,
+            angle,
+            face,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+            ..
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -877,7 +895,6 @@ pub(super) fn eval(
                 Some(a) => val(vals, a, Kind::Angle)?,
                 None => 0.0,
             };
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -913,6 +930,12 @@ pub(super) fn eval(
             };
             doubts.refuse_gone(&mb)?;
             doubts.say(warning);
+            // A law strip's reference face is kept with its edges, in the sheet's frame.
+            let reference = face.map(|p| match into_sheet {
+                Some(m) => crate::apply_point(&m, p.0),
+                None => p.0,
+            });
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -1020,6 +1043,32 @@ pub(super) fn eval(
             // Never silent: a tangent extension that bends with the surface says so.
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
+            }
+            // A law strip off edges between two faces is a new body; the body it leaves is not
+            // changed (#35407). It is built in the sheet's frame, where the new body is kept only
+            // when that is the feature's own.
+            if notes.contains(&kernel::ExtendNote::StandsAlone) {
+                // Placed apart as the evaluation cache sees it: a move too small to change the
+                // cache key keeps the strip as a rebuild from scratch would.
+                // The placement itself, multiplied out and rounded as the key does it.
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let component = doc.component_transform(doc.model_body_component(&mb));
+                if !crate::eval::placement_reads_as_identity(&crate::eval::keyed_placement(doc, &inverse, &component, &mb)) {
+                    return Err(DocError::Invalid(
+                        "not supported yet: an Angle strip off edges between two faces of a body placed apart from this feature's component".into(),
+                    ));
+                }
+                // Never silent: which face the strip leaves, where the picks don't settle it.
+                for said in notes.iter().filter_map(|n| face_taken(n, body, f.component != 0)) {
+                    append_warning(warning, said);
+                }
+                let made = Traced::step(out, &[&mb.traced()]);
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::traced_new(name, made, f.id));
+                stays_a_surface(st, true);
+                return Ok(());
             }
             // Nor a sheet that a side of this one lay on and no longer does (#37159).
             for beside in sheets_beside(doc, st, &mb, &FeatureComponents::new(doc)) {
@@ -1570,6 +1619,13 @@ pub(super) fn eval(
             if faces.is_empty() {
                 order_unstitch_pieces(&mb, f, &mut pieces, &mut rest);
             }
+            // Each piece of a whole body has the name of the face it is made from (#46046).
+            let by_face = (!f.pieces_by_face.is_empty())
+                .then(|| {
+                    let from: Vec<Option<usize>> = pieces.iter().map(only_source_face).collect();
+                    crate::piece_faces::piece_names(doc, st, f, &crate::naming::names(&mb), &from)
+                })
+                .flatten();
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -1592,7 +1648,10 @@ pub(super) fn eval(
                 None => (pieces, Vec::new()),
             };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
+                let name = match by_face.as_ref().and_then(|names| names.get(k)) {
+                    Some(name) => name.clone(),
+                    None => new_name(st, f, slots.get(k).copied().unwrap_or(k)),
+                };
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -1724,7 +1783,10 @@ pub(super) fn eval(
             crown,
             rails,
             rail_fit,
+            adapt_guide,
+            guide_alignment,
             centerline,
+            merge_tangent,
             faced,
             stays_surface,
             connectors,
@@ -1758,6 +1820,9 @@ pub(super) fn eval(
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
+            if *merge_tangent && (centerline.is_some() || !planar || !rails.is_empty() || *continuity != [G0; 2]) {
+                return Err(DocError::Invalid("merging tangent edges needs planar sketch sections, G0 ends and no guide".into()));
+            }
             // Connectors on sections drawn in 3D sketches (#34055) pair as on planar ones: both
             // ends g0, no rails and no end angles there yet.
             let space_connected = !planar && sketch_only && !leaving && rails.is_empty() && *continuity == [G0, G0];
@@ -1823,7 +1888,8 @@ pub(super) fn eval(
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
-            let plain = planar && *continuity == [G0, G0];
+            let at_g0 = *continuity == [G0, G0];
+            let plain = planar && at_g0;
             // Ends above g0 through planar sketch sections are square to the sections' planes,
             // exactly, as a solid loft's (#20545); designs saved before keep their sampled ends.
             // A section that is one straight run has no plane of its own for solidcore's square
@@ -1866,7 +1932,7 @@ pub(super) fn eval(
             // before that, with no rails, keeps its sampled blend (`sampled_sections`), so what
             // refers to its faces and edges still finds them; closed sections the blend never
             // built, so they are lofted exactly however the loft was saved.
-            let space = if in_space && sketch_only && *continuity == [G0, G0] {
+            let space = if at_g0 && ((in_space && sketch_only) || (!sketch_only && !rails.is_empty())) {
                 Some(space_loft_sections(doc, st, f, sections, *omit_construction)?)
             } else {
                 None
@@ -1878,8 +1944,19 @@ pub(super) fn eval(
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
                 _ => None,
             };
-            if !plain && !space_exact && !rails.is_empty() {
-                return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
+            if !at_g0 && !rails.is_empty() {
+                if !rail_fit.is_scale() {
+                    return Err(DocError::Invalid("a guided G1/G2 surface loft needs Scale guide fit".into()));
+                }
+                blended("with a guide rail and an end at G1 or G2 it is fitted through its sections")?;
+                let alignment = (*adapt_guide, *guide_alignment);
+                let (body, notes) = guided_continuity_loft(doc, st, f, sections, *continuity, *crown, rails, alignment, *omit_construction)?;
+                for note in &notes {
+                    append_warning(warning, boundary_notice(note));
+                }
+                push_sheet(st, f, numbered(body));
+                stays_a_surface(st, *stays_surface);
+                return Ok(());
             }
             if let Some((secs, joins)) = space.filter(|_| space_exact) {
                 let start = secs
@@ -1887,6 +1964,7 @@ pub(super) fn eval(
                     .and_then(|s| match s {
                         kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
                         kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
+                        kernel::SpaceLoftSection::Edges { start, .. } => Some(*start),
                     })
                     .unwrap_or_default();
                 let unrailed = rails.is_empty();
@@ -1900,7 +1978,7 @@ pub(super) fn eval(
                     .iter()
                     .filter_map(|s| match s {
                         kernel::SpaceLoftSection::Planar { plane, .. } => Some(crate::eval::rail_plane(plane)),
-                        kernel::SpaceLoftSection::Space(_) => None,
+                        kernel::SpaceLoftSection::Space(_) | kernel::SpaceLoftSection::Edges { .. } => None,
                     })
                     .collect();
                 let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
@@ -2001,9 +2079,13 @@ pub(super) fn eval(
                 };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
-                crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
-                    Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
-                })?
+                if *merge_tangent {
+                    kernel::loft_sheet_merge_tangent(&secs, &joins, *faced, &shape)?
+                } else {
+                    crate::eval::along_rails(doc, st, rails, f.component, start, &planes, |rails| {
+                        Ok(kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?)
+                    })?
+                }
             };
             let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.
@@ -5065,6 +5147,133 @@ pub(super) fn planar_loft_section_in(
     Ok((ss, chain))
 }
 
+/// A guided blend is a curve network, with the original guide curves crossing the
+/// sections. The network fitter samples the G1/G2 derivative residuals within each span.
+/// The whole-edge position bound does not certify tangent or curvature error between samples.
+fn guided_continuity_loft(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
+    rails: &[crate::SweepRail],
+    alignment: (bool, Option<[bool; 2]>),
+    omit_construction: bool,
+) -> Result<(kernel::Body, Vec<kernel::BoundaryNote>)> {
+    let (resolved, path) = guided_loft_inputs(doc, st, f, sections, continuity, crown, rails, alignment, omit_construction)?;
+    let guide = kernel::BoundaryCurve {
+        label: "Guide".into(),
+        source: kernel::CurveSource::ExactPath(&path),
+        continuity: kernel::Continuity::G0,
+        strength: 1.0,
+    };
+    Ok(kernel::boundary_surface_noted(&network_curves(&resolved), &[guide])?)
+}
+
+/// Display points of the exact adapted rail, resolved from the state before the loft.
+pub fn adapted_loft_guide(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<Vec<Vec3>>> {
+    let FeatureKind::SurfaceLoft { sections, continuity, crown, rails, adapt_guide, guide_alignment, omit_construction, .. } = &f.kind else {
+        return Ok(None);
+    };
+    if !guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)) {
+        return Ok(None);
+    }
+    let (_, path) = guided_loft_inputs(doc, st, f, sections, *continuity, *crown, rails, (*adapt_guide, *guide_alignment), *omit_construction)?;
+    Ok(Some(kernel::point_path_points(&path)))
+}
+
+/// Edge picks are in the loft's frame. Place the bodies once for all sections,
+/// leaving sketch-only lofts free of unrelated component transformations.
+fn loft_section_bodies<'a>(doc: &Document, st: &'a ModelState, f: &Feature, sections: &[SheetSection]) -> Result<std::borrow::Cow<'a, ModelState>> {
+    if sections.iter().any(|section| section.body.is_some()) {
+        crate::eval::state_in_frame(doc, st, f.component)
+    } else {
+        Ok(std::borrow::Cow::Borrowed(st))
+    }
+}
+
+fn guided_loft_inputs(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    continuity: [kernel::Continuity; 2],
+    crown: [f64; 2],
+    rails: &[crate::SweepRail],
+    alignment: (bool, Option<[bool; 2]>),
+    omit_construction: bool,
+) -> Result<(Vec<Resolved>, kernel::PointPath)> {
+    use kernel::Continuity::{G0, G1, G2};
+    let shown = loft_section_bodies(doc, st, f, sections)?;
+    let mut resolved = Vec::with_capacity(sections.len());
+    for (index, section) in sections.iter().enumerate() {
+        let label = format!("Section {}", index + 1);
+        let order = if index == 0 {
+            continuity[0]
+        } else if index + 1 == sections.len() {
+            continuity[1]
+        } else {
+            G0
+        };
+        if !matches!(order, G0 | G1 | G2) {
+            return Err(DocError::Invalid(format!("{label}: guided surface lofts support G0, G1 and G2")));
+        }
+        let source = if let Some(name) = section.body.as_deref() {
+            let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            NetSource::Edges(b.body.clone(), crate::plain(&section.edges))
+        } else {
+            if order != G0 {
+                return Err(DocError::Invalid(format!("{label}: G1 and G2 need an open edge of a surface")));
+            }
+            let raw = loft_section_sketch(doc, st, section)?;
+            if section_in_space(st, section) {
+                if section.profiles.is_some() {
+                    return Err(in_loft_section(loft_section_chain_error(), index, raw));
+                }
+                let mapped = path_in_frame(doc, raw, f.component)?;
+                let ids = section_curve_ids(raw, &section.curves, omit_construction).map_err(|e| in_loft_section(e, index, raw))?;
+                let path = path_points(&curves_in(mapped.as_ref(), &ids), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                    .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                    .map_err(|e| in_loft_section(e, index, raw))?;
+                NetSource::Path(path)
+            } else {
+                let (ss, chain) = planar_loft_section(doc, raw, f, section, omit_construction).map_err(|e| in_loft_section(e, index, raw))?;
+                NetSource::Sketch(ss.plane, chain)
+            }
+        };
+        // The network scales its first derivative by strength and its normal second
+        // derivative by strength squared, preserving the selected continuity.
+        let strength = match order {
+            G0 => 1.0,
+            _ if index == 0 => 1.0 + crown[0],
+            _ => 1.0 + crown[1],
+        };
+        if !strength.is_finite() || !(kernel::MIN_TANGENT_STRENGTH - f64::EPSILON..=kernel::MAX_TANGENT_STRENGTH).contains(&strength) {
+            return Err(DocError::Invalid(format!("{label}: guided loft bulge must be between -0.9 and 2")));
+        }
+        let strength = strength.max(kernel::MIN_TANGENT_STRENGTH);
+        resolved.push((label, source, order, strength));
+    }
+    // Multiple crossing curves bound a network and can trim the section ends. The loft
+    // must keep each section whole.
+    let [rail] = rails else {
+        return Err(DocError::Invalid("a G1/G2 surface loft supports one guide rail".into()));
+    };
+    let curves = &super::rail_curves(doc, st, rail, f.component)?;
+    let start = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let path = match path_points(curves, start)? {
+        Some(path) => path,
+        None => kernel::PointPath { pieces: vec![kernel::PointPiece::Spans(super::path_segments_at(curves, start, None)?)] },
+    };
+    let path = match alignment {
+        (_, Some(ends)) if ends.contains(&true) => kernel::align_boundary_guide(&path, &network_curves(&resolved), ends)?,
+        (true, None) => kernel::adapt_boundary_guide(&path, &network_curves(&resolved))?,
+        _ => path,
+    };
+    Ok((resolved, path))
+}
+
 /// Whether sections `a` and `b` of a surface loft in `component` are one: picked in the same
 /// words, or picks of one sketch that come to the same chain there, as the loft reads them. Each
 /// comes with its own loft's `omit_construction`: the same words are another chain where one loft
@@ -5428,7 +5637,7 @@ fn closed_edge_loft(
             let (section, _) = space_loft_section(doc, st, f, i, sec, omit_construction)?;
             let chords = match &section {
                 kernel::SpaceLoftSection::Planar { segs, .. } => section_chords(loft_section_sketch(doc, st, sec)?, sec, segs, omit_construction)?,
-                kernel::SpaceLoftSection::Space(_) => Vec::new(),
+                kernel::SpaceLoftSection::Space(_) | kernel::SpaceLoftSection::Edges { .. } => Vec::new(),
             };
             closed.push(kernel::space_loft_section_closed(&section));
             read.push(Read::Curves(section, chords));
@@ -5483,9 +5692,16 @@ fn space_loft_sections(
     sections: &[SheetSection],
     omit_construction: bool,
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
+    let shown = loft_section_bodies(doc, st, f, sections)?;
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
     for (i, sec) in sections.iter().enumerate() {
+        if let Some(name) = sec.body.as_deref() {
+            let body = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+            secs.push(kernel::loft_edge_section(&body.body, &crate::plain(&sec.edges))?);
+            joins.push(Vec::new());
+            continue;
+        }
         let (section, joined) = space_loft_section(doc, st, f, i, sec, omit_construction)?;
         secs.push(section);
         joins.push(joined);
@@ -5681,6 +5897,26 @@ fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
         kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
         _ => None,
     }
+}
+
+/// What a Surface Extend says of a law strip off an edge between two faces of `body` with no
+/// reference face given ([`kernel::ExtendNote::ReferenceFaceTaken`]): the face it leaves and how
+/// to use the other, each by a point on it, in the body's own frame: the design's, but for a body
+/// `in_part` (a component other than the root), of which it says so. Nothing of another note.
+fn face_taken(n: &kernel::ExtendNote, body: &str, in_part: bool) -> Option<String> {
+    let kernel::ExtendNote::ReferenceFaceTaken { points } = n else { return None };
+    let lies = format!("Surface Extend: a picked edge lies between two faces of `{body}`, and no `face` says which the strip leaves");
+    let Some((taken, other)) = points else {
+        return Some(format!(
+            "{lies}. It leaves one of them, its angle measured from that face; to choose, set `face` to a point on the one you want."
+        ));
+    };
+    // Not taken into the design's frame here: moving the part doesn't evaluate the feature again,
+    // so points in that frame would go stale.
+    let frame = if in_part { " Both points are in the part's own coordinates; `face` takes the design's." } else { "" };
+    Some(format!(
+        "{lies}. It leaves the one at {taken}, its angle measured from that face. To use the other, set `face` to a point on it, such as {other}.{frame}"
+    ))
 }
 
 /// What a Surface Extend up to the whole body `target` says where it ends past that body
@@ -5908,6 +6144,16 @@ fn unstitch_piece_bounds(piece: &kernel::Body) -> Option<solidcraft_geom::Aabb3>
     piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite())
 }
 
+/// The face of its source body that `piece`, one face taken out of it, was.
+fn only_source_face(piece: &kernel::Body) -> Option<usize> {
+    let history = piece.history()?;
+    let mut from = history.faces.iter().flat_map(|prov| &prov.origins).filter_map(|origin| match *origin {
+        kernel::history::FaceOrigin::Face { operand: 0, face } => Some(face),
+        _ => None,
+    });
+    from.next().filter(|_| from.next().is_none())
+}
+
 /// First non-fallback face name carried by `piece` from its source body `source_names`, in the order
 /// the names were made in (`persistent_name::by_number`).
 fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
@@ -6062,7 +6308,7 @@ mod tests {
         let id = doc.add_feature(blend(a, b), None).unwrap();
         let f = doc.feature(id).unwrap().clone();
         let (mut warning, empty) = (None, ModelState::default());
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         SEAM_BLENDS.with(|b| b.set((0, fails)));
         let made = eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut warning, &mut None, &mut None, false, None, None, None, &history, None);
         let blends = SEAM_BLENDS.with(|b| b.replace((0, None))).0;
@@ -6236,7 +6482,7 @@ mod tests {
             .unwrap();
         let f = doc.feature(id).unwrap().clone();
         let empty = ModelState::default();
-        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty, read_slots: &[] };
         eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None)
     }
 

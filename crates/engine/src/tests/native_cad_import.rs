@@ -322,6 +322,46 @@ fn an_unrebuilt_freecad_history_brings_its_sketches_beside_the_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #45394: a sketch that is hidden in FreeCAD comes in hidden beside the solids, opened or inserted,
+/// and one that is shown comes in shown. The hidden ones are in the design and can be shown.
+#[test]
+fn sketches_hidden_in_freecad_come_in_hidden() {
+    let shown = |s: &Session| -> Vec<(String, bool)> {
+        let sketches = s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }));
+        sketches.map(|f| (f.name.clone(), crate::view::sketch_shown(s, f.id))).collect()
+    };
+    for reference in [false, true] {
+        let views = [("BaseSketch", false), ("HoleSketch", false), ("Reference", reference)];
+        let (dir, path) =
+            file(&format!("hidden-sketches-{reference}"), "shelled.FCStd", &solidcraft_io::with_visibility(SHELLED_FCSTD, &views, &views));
+        for cmd in ["doc.open", "file.insert_step"] {
+            let mut s = Session::default();
+            let r = run(&mut s, cmd, json!({"path": path}));
+            assert_eq!(r["history"], "sketches", "{cmd}: {r}");
+            assert_eq!(shown(&s), views.map(|(name, shown)| (name.to_string(), shown)), "{cmd}");
+            let body = body_names(&s);
+            assert!(body.len() == 1 && s.body_visible(&body[0]), "{cmd}: the solid is shown");
+            run(&mut s, "browser.visibility", json!({"items": ["BaseSketch"], "visible": true}));
+            assert_eq!(shown(&s)[0], ("BaseSketch".to_string(), true), "{cmd}: it can be shown");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A sketch that a rebuilt feature uses is not drawn because of that, with no hidden mark of its own.
+    let (dir, path) = file("used-sketches", "bracket.FCStd", BRACKET_FCSTD);
+    let mut s = Session::default();
+    assert_eq!(run(&mut s, "doc.open", json!({"path": path}))["history"], "features");
+    assert!(shown(&s).iter().all(|(_, shown)| !shown) && s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility.hidden_sketches);
+    let _ = std::fs::remove_dir_all(&dir);
+    // A file with nothing but a hidden sketch says why there is nothing to see.
+    let hidden = [("Outline", false)];
+    let (dir, path) = file("hidden-alone", "sketch_only.FCStd", &solidcraft_io::with_visibility(SKETCH_ONLY_FCSTD, &hidden, &hidden));
+    let mut s = Session::default();
+    let r = run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(shown(&s), [("Outline".to_string(), false)]);
+    assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("no solids") && w.contains("hidden as they are in the file")), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #44767: a FreeCAD history whose sketch was changed after the last recompute builds its two holes
 /// at (0, ±12) where the saved solid has them at (±12, 0), with the same volume, extent and
 /// centroid. The saved solid comes in, holes where FreeCAD shows them, and the reply says why.
@@ -397,6 +437,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let dummy = |id: u64| solidcraft_doc::Feature {
         id,
         name: format!("Dummy{id}"),
+        material: None,
         suppressed: true,
         body_names: Vec::new(),
         requested_body_names: Vec::new(),
@@ -434,6 +475,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         pattern_names_in_order: false,
         pattern_names_by_place: false,
         names_by_pick: false,
+        pieces_by_face: Vec::new(),
         copy_places: Vec::new(),
         inactive_pattern_pieces: None,
         made_component: None,
