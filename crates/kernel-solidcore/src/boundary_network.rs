@@ -2965,18 +2965,23 @@ mod tests {
         }
     }
 
-    /// Sections that cross themselves, two circles of radius 3 that touch at the middle of an 8
-    /// drawn through the crossing: the ring through four of them has a normal everywhere and passes
-    /// through itself along the circle of radius 20 about the axis, and is refused there.
+    /// Sections that cross themselves: an 8 of two lines that cross at a right angle 20 from the axis,
+    /// each end joined to the other's by an arc of radius 3 tangent to both, its middle `3 √2` from the
+    /// crossing. The ring through four of them has a normal everywhere and passes through itself
+    /// along the circle of radius 20 about the axis, and is refused there.
     #[test]
     fn a_ring_that_passes_through_itself_is_refused_saying_where() {
-        use std::f64::consts::PI;
-        let arc = |x: f64, r: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius: r, start, sweep };
-        // from the crossing round the outer circle one way and the inner one the other, on one line
-        let eight = |x: f64| vec![arc(x + 3.0, 3.0, PI, 2.0 * PI), arc(x - 3.0, 3.0, 0.0, -2.0 * PI)];
+        use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
+        let (end, mid) = (3.0 * FRAC_1_SQRT_2, 3.0 * SQRT_2);
+        let eight = |x: f64| {
+            let line = |up: f64| Seg2::Line { a: Vec2::new(x + end, end * up), b: Vec2::new(x - end, -end * up) };
+            let back = |up: f64| Seg2::Line { a: Vec2::new(x - end, end * up), b: Vec2::new(x + end, -end * up) };
+            let arc = |c: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x + c, 0.0), radius: 3.0, start, sweep };
+            vec![line(1.0), arc(-mid, -PI / 4.0, -1.5 * PI), back(1.0), arc(mid, -0.75 * PI, 1.5 * PI)]
+        };
         let u = [(Plane::XZ, 20.0), (Plane::YZ, 20.0), (Plane::XZ, -20.0), (Plane::YZ, -20.0)].map(|(p, x)| sketch("section", p, eight(x)));
-        let v = [(0.0, 26.0), (3.0, 23.0), (0.0, 14.0), (-3.0, 23.0), (3.0, 17.0), (-3.0, 17.0)]
-            .map(|(z, r)| sketch("along", Plane::XY.offset(z), vec![arc(0.0, r, 0.0, 2.0 * PI)]));
+        let v = [(0.0, 23.0 + mid), (3.0, 20.0 + mid), (3.0, 20.0 - mid), (0.0, 17.0 - mid), (-3.0, 20.0 - mid), (-3.0, 20.0 + mid)]
+            .map(|(z, r)| sketch("along", Plane::XY.offset(z), vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: 2.0 * PI }]));
         let e = boundary_surface(&u, &v).unwrap_err().to_string();
         assert!(e.contains("passes through itself near"), "{e}");
     }
@@ -3032,8 +3037,8 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(
-            words(NetworkSurfaceRefusal::PointOnRing { curve: id(Family::V, 1) }),
-            "M2 is a point: every curve of a surface closed both ways round, as a torus is, runs round it"
+            words(NetworkSurfaceRefusal::PointOnRing { curve: id(Family::U, 1) }),
+            "U2 is a point: every curve of a surface closed both ways round, as a torus is, runs round it"
         );
         assert_eq!(
             words(NetworkSurfaceRefusal::ClosedBothWaysOneCurve { curve: id(Family::V, 0) }),

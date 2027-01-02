@@ -3260,8 +3260,9 @@ fn widest_gap(us: &[Track], vbar: &[f64], vs: &[Track], ubar: &[f64]) -> Option<
 /// A surface closed both ways that isn't shown regular everywhere ([`first_cells_shown`], along
 /// both parameters, with the curves' fitting tolerance `tol` as the least a tangent across counts
 /// for) is refused ([`NetworkSurfaceRefusal::RingFolds`]), naming `between`. A ring that turns
-/// over between its curves has a point without a normal where it does: the surface is tangent
-/// continuous, so its normal can't change sides without one.
+/// over between its curves has a point without a normal where it does: its normal can't change sides
+/// without one where the surface is tangent continuous, as it is but along a corner its curves have
+/// ([`joint_breaks`]). Each side of such a corner is shown by itself, not how far it turns there.
 fn check_ring(k: &Kernel, made: &Made, between: [CurveId; 2], tol: f64, extra: usize) -> Step<()> {
     let patches = fold_patches(&made.su, &made.sv, &made.net, 0.0)?;
     let mut work = FoldWork {
@@ -7347,7 +7348,7 @@ mod tests {
                             wrong.push(format!("{a} {b}: off by {off}"));
                         }
                     }
-                    r => wrong.push(format!("{a} {b}: {:?}", r.map(|r| r.err()))),
+                    r => wrong.push(format!("{a} {b}: {:?}", r.map(std::result::Result::err))),
                 }
             }
         }
