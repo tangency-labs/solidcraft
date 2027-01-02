@@ -170,6 +170,7 @@ pub(crate) const BODY_NAME_KEYS: &[&str] = &[
     "face_body",
     "ignore",
     "keep_body",
+    "more_bodies",
     "part",
     "participants",
     "path_body",
@@ -293,6 +294,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             ("tool_faces", ToolPicks),
             ("bodies", Body),
             ("body", Body),
+            ("more_bodies", Body),
             ("keep_name_at", BodyPoint),
         ],
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
@@ -360,6 +362,7 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
         id,
         "surface.offset"
             | "surface.sweep"
+            | "surface.thicken"
             | "surface.ruled"
             | "surface.match"
             | "surface.fair"
@@ -2035,6 +2038,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // where nothing is placed (`map_local`).
     let axis_edit = id == "timeline.redefine"
         && matches!(params.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve" | "solid.coil"));
+    // A split of several bodies maps each body's own call (`split_body`): their parts may be
+    // placed apart, and the tool goes into the frame of the body it splits.
+    if id == "solid.split_body" && params.get("more_bodies").and_then(Value::as_array).is_some_and(|more| !more.is_empty()) {
+        return Ok(None);
+    }
     let grouped_thread = grouped_thread_faces(id, params);
     let copying = id == "solid.move" && params.get("copy").and_then(Value::as_bool) == Some(true);
     let copy_edit = id == "timeline.redefine" && edited_copy_frames(s, params).is_some();
@@ -2720,6 +2728,17 @@ fn map_local_with_input(
     for pass in [true, false] {
         for (k, kind) in keys {
             let Some(v) = obj.get(*k) else { continue };
+            // A plane given without an origin passes through the world's (#45065). The mapping
+            // moves only what is given, so it is written out first.
+            let whole;
+            let v = if *kind == HerePlane && lacks_origin(v) {
+                let mut plane = v.clone();
+                plane["origin"] = pt(Vec3::ZERO);
+                whole = plane;
+                &whole
+            } else {
+                v
+            };
             // Exact face capture retains world coordinates and occurrence identity (#27739).
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
@@ -2962,6 +2981,13 @@ fn map_local_with_input(
         }
     }
     m.changed.then_some(Value::Object(out))
+}
+
+/// Whether `v` is an explicit plane (`{x_dir, y_dir}` or `{normal}`) that leaves its origin out.
+fn lacks_origin(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.get("origin").is_none_or(Value::is_null) && !o.contains_key("face") && ["x_dir", "y_dir", "normal"].iter().any(|k| o.contains_key(*k))
+    })
 }
 
 /// The key under which `timeline.redefine`'s mapped params name the saved values to keep (`at`)

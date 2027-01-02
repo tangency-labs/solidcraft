@@ -4489,7 +4489,7 @@ fn start_extract_component_worker(
                         return Err(format!("file operation cancelled; {file_note} may already have been written"));
                     }
                     let world = crate::open_meshing::session_world(session);
-                    solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
+                    solidcraft_engine::kernel::for_each_on_threads(world.bodies.as_slice(), 16, |b| {
                         let _ = b.outline_bounds();
                     });
                     drop(world);
@@ -5728,7 +5728,8 @@ fn finish_background_sketch_batch_slot(
         &mut step_notes,
     );
     let (result, adopted) = finish_batch_timings_and_failing(&slot.session, &failing_before, batch_res);
-    if adopted {
+    // A dry run's client puts the design back: what the app keeps for the user stays as it was.
+    if adopted && !batch.dry_run {
         for (step_id, step_res) in &step_notes {
             if let Ok(v) = step_res {
                 if crate::library_places::writes(step_id) {
@@ -5859,7 +5860,8 @@ impl SolveApp {
             &mut step_notes,
         );
         let (result, adopted) = finish_batch_timings_and_failing(&self.session, &failing_before, batch_res);
-        if adopted {
+        // As in a background tab: a dry run leaves what the app keeps for the user as it was.
+        if adopted && !batch.dry_run {
             for (step_id, step_res) in &step_notes {
                 if let Ok(v) = step_res {
                     if crate::library_places::writes(step_id) {
@@ -9435,6 +9437,25 @@ mod tests {
         let got_fail = reply_fail.try_recv().expect("failed batch answered");
         assert_eq!(got_fail["result"]["rolled_back"], true, "{got_fail}");
         assert!(h.app.preferences.library_recent.is_empty(), "rolled-back batch must not keep library_recent");
+
+        // A dry run's batch stays in the design for its client to read, but not in library_recent.
+        let (req_dry, reply_dry) = ControlRequest::new(
+            "engine.batch",
+            json!({"dry_run": true, "commands": [
+                {"command": "sketch.create", "params": {"plane": "XY", "name": "SMatDry"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [10, 0]], "infer": false}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "material.assign", "params": {"bodies": ["Base"], "entry": entry}},
+            ]}),
+        );
+        h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req_dry);
+        h.app.drain_background_chat_jobs(&h.ctx);
+        finish_slot_worker_for_test(&mut h.app, bg_tab);
+        h.app.poll_control_jobs(&h.ctx);
+        let got_dry = reply_dry.try_recv().expect("dry run's batch answered");
+        assert_eq!(got_dry["ok"], true, "{got_dry}");
+        assert!(got_dry["result"]["failed"].is_null(), "{got_dry}");
+        assert!(h.app.preferences.library_recent.is_empty(), "a dry run's batch must not keep library_recent");
 
         // Successful batch MUST record the library entry in library_recent.
         let (req_ok, reply_ok) = ControlRequest::new(

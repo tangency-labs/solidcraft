@@ -319,7 +319,6 @@ crates/doc/src/project3d.rs:meeting cross=1,normalized=1
 crates/doc/src/project3d.rs:onto_face normalized=1
 crates/doc/src/project3d.rs:ray_hit cross=2,dot=4
 crates/doc/src/project3d.rs:span_over dot=1
-crates/doc/src/project3d.rs:spun_outline cross=1,dot=2,normalized=2,triangles=1
 crates/doc/src/project3d.rs:tris triangles=1
 crates/doc/src/project3d.rs:turning_corners cross=1
 crates/doc/src/project_order.rs:boundary_edges cross=2
@@ -515,11 +514,8 @@ crates/engine/src/cmd/component_align.rs:align dot=1
 crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
 crates/engine/src/cmd/component_matrix.rs:axis_angle dot=1,normalized=1
 crates/engine/src/cmd/component_properties.rs:proper_rotation cross=1,dot=5
-crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::gaps triangles=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::samples_within components=6
 crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=2
-crates/engine/src/cmd/contact_sweep.rs:segment_closest dot=5
-crates/engine/src/cmd/contact_sweep.rs:segment_hits_triangle cross=2,dot=4
 crates/engine/src/cmd/drawing_dimension.rs:diameter_by_default dot=2
 crates/engine/src/cmd/drawing_dimension.rs:short_edge_warning components=6,dot=2,normalized=2
 crates/engine/src/cmd/drawing_dimension.rs:side_by_default components=3,dot=1
@@ -550,7 +546,7 @@ crates/engine/src/cmd/features.rs:move_bodies_as_given normalized=1
 crates/engine/src/cmd/features_more.rs:align_as_given dot=1,normalized=2
 crates/engine/src/cmd/features_more.rs:emboss cross=2,dot=3,normalized=1,triangles=1
 crates/engine/src/cmd/file.rs:mesh_data triangles=2
-crates/engine/src/cmd/file.rs:saved_preview triangles=2
+crates/engine/src/cmd/file.rs:shown_meshes triangles=2
 crates/engine/src/cmd/file_import.rs:move_to_origin components=2
 crates/engine/src/cmd/interference.rs:unchecked_overlap_out_of_bounds components=2
 crates/engine/src/cmd/joints.rs:circle_centre dot=2
@@ -586,8 +582,6 @@ crates/engine/src/cmd/measure_shape.rs:slot_outline cross=2,normalized=1
 crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/mesh.rs:nearest_facet closest_on_triangle=1,triangles=1
 crates/engine/src/cmd/mesh.rs:section_stack components=8
-crates/engine/src/cmd/motion.rs:closest dot=6
-crates/engine/src/cmd/motion.rs:ray_crosses cross=2,dot=4
 crates/engine/src/cmd/parameter_sweep.rs:degrees acos=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross=2,dot=1
 crates/engine/src/cmd/parts.rs:head_direction normalized=1

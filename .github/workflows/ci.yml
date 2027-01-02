@@ -367,6 +367,10 @@ jobs:
               solidcore_filter="$solidcore_filter | package(=$crate)"
               case "$crate" in solidcore-ops|solidcore) solidcore_split=true ;; esac
             done
+            # And a few tests by name of crates it doesn't change (solidcore_extra in scripts/ci/affected.py).
+            local more
+            more=$(sed -n 's/^solidcore_extra=//p' <<<"$own")
+            if [ -n "$more" ]; then solidcore_filter="$solidcore_filter | $more"; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
           # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
@@ -596,7 +600,7 @@ jobs:
                 native=false
                 windows=false
                 windows_shaders=false
-                deps=false
+                # Not deps: deny.toml reaches no package, and the dependency check reads it.
                 full=true
                 packages=
               elif [ "$full" != true ]; then
@@ -1565,7 +1569,8 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
-            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine solidcraft-kernel-solidcore); fi
+            # The packages of the further tests stand in their filter as package(=NAME).
+            while read -r p; do if [ -n "$p" ]; then pkgs+=("$p"); fi; done < <(grep -oP 'package\(=\K[\w-]+' <<< "$EXTRA" | sort -u)
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
