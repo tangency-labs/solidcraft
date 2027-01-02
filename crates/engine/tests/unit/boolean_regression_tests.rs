@@ -483,7 +483,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.shell", "params": {"faces": [[-24.454, 4.6108, 100], [-27.0554, -15.1362, 0]], "thickness": 2}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     let (name, shell) = (only.name.clone(), solidcraft_kernel::measure(&only.body).unwrap().volume);
     let block = json!([
         {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}}},
@@ -492,7 +493,8 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
         {"command": "solid.extrude", "params": {"distance": 70, "operation": "join"}}
     ]);
     s.run_script(&block).unwrap();
-    let [joined] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [joined] = state.bodies.as_slice() else { panic!("one body") };
     assert!(joined.body.validity().is_empty(), "{:?}", joined.body.validity());
     let v = volume(&s, &name);
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
@@ -664,7 +666,8 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
         .unwrap();
     let nine = volume(&s, "Body1");
     s.run_script(&json!([{"command": "solid.revolve", "params": {"angle": "9 deg", "axis": "Z", "face": [234.7708341243822, 0, 33.90317822940949], "face_body": "Body1", "operation": "join"}}])).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let joined = volume(&s, "Body1");
     assert!((joined - 2.0 * nine).abs() < 1e-6 * joined, "{joined} vs 2 × {nine}");
@@ -698,7 +701,8 @@ fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
         {"command": "solid.extrude", "params": {"sketch": "Side", "distance": "80 mm", "direction": "negative", "operation": "cut"}}
     ]);
     s.run_script(&steps).unwrap();
-    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    let state = s.model.state();
+    let [only] = state.bodies.as_slice() else { panic!("one body") };
     assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
     let slot = std::f64::consts::PI * 256.0 + 38.0 * 32.0;
     let want = 80.0 * 75.0 * 48.0 - slot * 75.0 - (80.0 * 65.0 * 36.0 - slot * 65.0);
@@ -10431,8 +10435,10 @@ fn a_leaning_barrel_saved_by_0_73_0_opens_with_its_side() {
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The
-/// design opens as it was saved, and the same blend builds in a new design. With "Certify geometry"
-/// off, as in a new design: with it on, 0.70.0 and 0.71.0 refuse the blend too.
+/// blend builds again, in the saved design and in a new one. Its boundary now lies nearer the
+/// slots' edges than the 0.0322 mm it was saved with, so the design keeps the saved body and says
+/// it came out differently. With "Certify geometry" off, as in a new design: with it on, 0.70.0 and
+/// 0.71.0 refuse the blend too.
 #[test]
 fn a_blend_that_ends_on_a_slot_builds_as_saved_by_0_71_0() {
     solidcraft_kernel::rigor::following_designs(blend_that_ends_on_a_slot);
@@ -10443,8 +10449,8 @@ fn blend_that_ends_on_a_slot() {
     let mut opened = crate::session();
     assert!(!opened.doc.certify_geometry);
     let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(!reply.to_string().contains("differently"), "{reply}");
-    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    assert!(reply.to_string().contains("differently"), "{reply}");
+    let rebuilt = Session::new(solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap());
     let mut new = crate::session();
     for (sketch, z, body, lines) in [
         ("SLow", 0.0, "Low", [[[-10.0, -10.0], [10.0, -10.0]], [[10.0, 10.0], [-10.0, 10.0]]]),
@@ -10471,11 +10477,12 @@ fn blend_that_ends_on_a_slot() {
         json!([[15.042234337, 1.7481778, 40], [-4.4452842, 31.852173339, 40], [-15.042234337, 1.7481778, 40], [-4.4452842, -31.852173339, 40]]);
     let blend = json!({"from": {"body": "Low", "edges": low}, "to": {"body": "High", "edges": high}, "continuity": ["g2", "g0"], "stitch": true});
     new.execute("surface.blend", &blend).unwrap();
-    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+    // The rebuilt blend's boundary lies within 0.0005 mm of the slots' edges.
+    for (what, s, volume) in [("opened", &opened, 58571.585), ("rebuilt", &rebuilt, 58572.522), ("new", &new, 58572.522)] {
         let bodies = s.model.state().bodies.clone();
         assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
         let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
-        assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+        assert!((made - volume).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
 

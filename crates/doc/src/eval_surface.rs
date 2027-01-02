@@ -254,7 +254,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())
@@ -1063,7 +1063,7 @@ pub(super) fn eval(
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            if gap > kernel::api::modelling::BLEND_FIT {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);

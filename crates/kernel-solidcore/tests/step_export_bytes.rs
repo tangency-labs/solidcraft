@@ -16,7 +16,8 @@
 //! volume within 1e-6 (relative) of the first read.
 //!
 //! The merge queue runs this test, and so does a pull request that touches STEP code or one of
-//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//! these files, or the kernel's curve and surface evaluation together with a crate the job tests
+//! (`step_export_paths` in `.github/workflows/ci.yml`).
 //!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
@@ -218,6 +219,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// a point at a pole and one boundary for each hole, where one boundary ran along the seam. The first
 /// moves with the `DIRECTION` lines above as well.
 ///
+/// `tiny_rounds_stepped_bar.step` differs only on line #8, the uncertainty (#40245):
+/// 0.0015307337294608824 -> 0.0015307337294600618, by hand r sqrt(2 - sqrt(2)) / 4 =
+/// 0.00153073372946036. It is the finer tolerance the file is read at, a quarter of its shortest
+/// edge, now measured on the whole body where it was measured on the face that enclosed no area.
 /// Four `tests/step-regressions` exports move with #36256, which proves an imported edge's gap from
 /// its trim by the composed bound where it was bisected. Measured as the exports' text with and
 /// without it, only line #8, the uncertainty (the widest tolerance, set from that gap), differs:
@@ -268,7 +273,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bf4bf6835be3e886"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "ce59dba4e23d0950"),
+    // #43086: restoring the unflattened start tangent before subdividing a boundary drop span
+    // removes a 2.97e-17 drift in u on three control points (#200-#202) of pcurve #301 along the
+    // u = 0 boundary of loft surface #197 (2.96555327875108e-17 -> 0.0). Every other line of the
+    // export (all 3D geometry, topology, and #8 uncertainty 2.000000000391887e-5) is unchanged,
+    // and the body keeps volume 11974.981073565323 mm^3 and area 3161.642035583259 mm^2.
+    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "2103b90ed225832f"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "a4b0fec26512f855"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "cffc334cd839f926"),
@@ -344,11 +354,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
+    ("tests/step-regressions/strip_past_its_patch.step", "beac7ed3905fb62f"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
     ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
     ("tests/step-regressions/thread_crest_band.step", "2e476b36b89a477d"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
-    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
+    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "0edcf9f6c0c414bd"),

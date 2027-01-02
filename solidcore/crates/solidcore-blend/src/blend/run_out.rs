@@ -1568,6 +1568,11 @@ pub fn plan_overlapping_rounds(
     let mut rounds = Vec::new();
     for (idx, ((w, p), &r)) in wedges.iter().zip(&plans).zip(each).enumerate() {
         for v in w.vertices {
+            // No face ends the edge where it is only cut in two. A round run past that end
+            // would take the next piece of the edge with it, whatever was asked there.
+            if vertex::faces(b, v)?.iter().all(|f| w.faces.contains(f)) {
+                return Ok(None);
+            }
             ends.entry(v).or_default().push(idx);
         }
         let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone, within])? else {
