@@ -390,13 +390,22 @@ class RealWorkspace(unittest.TestCase):
     def test_a_file_another_package_s_test_depends_on_runs_that_test(self):
         for path, package, tests_of in (("crates/engine/src/sample.rs", "solidcraft-ui-egui", "shipped_sample_pictures"), ("crates/engine/src/schema/a.rs", "solidcraft-mcp", "find::tests"),
                                         ("crates/cadmpeg/src/a/b.rs", "solidcraft-io", "native_cad"), ("crates/sketch/src/regions.rs", "solidcraft-engine", "saved_by"),
-                                        ("solidcore/crates/solidcore-ops/src/trim.rs", "solidcraft-kernel-solidcore", "surface_trim")):
+                                        ("solidcore/crates/solidcore-ops/src/trim.rs", "solidcraft-kernel-solidcore", "surface_trim"),
+                                        ("solidcore/crates/solidcore-offset/src/offset/offset_faces.rs", "solidcraft-kernel-solidcore", "modify_history_tests::smlib"),
+                                        ("solidcore/crates/solidcore-sweep/src/sweep/loft_rails/fold.rs", "solidcraft-kernel-solidcore", "loft_rails_tests"),
+                                        ("solidcore/crates/solidcore-ops/src/loft_relimit.rs", "solidcraft-kernel-solidcore", "loft_rails_tests")):
             got = affected.extra_tests([path], ["solidcraft-doc"])
             self.assertRegex(got, rf"(^|\| )\(package\(={package}\) & \(.*{tests_of}", path)
             self.assertNotIn(f"package(={package})", affected.extra_tests([path], ["solidcraft-doc", package]), path)
             self.assertEqual(affected.extra_tests([path], []), "", path)
         for path in ("crates/engine/src/sample_data.rs", "crates/engine/src/schema/insert_step_tests.rs", "crates/sketch/src/tests/a.rs", "crates/sketch/Cargo.toml", "x/crates/sketch/src/a.rs"):
             self.assertEqual(affected.extra_tests([path], ["solidcraft-doc"]), "", path)
+
+    def test_an_offset_change_runs_the_saved_thickened_lofts(self):
+        """Batch 6691 went red on one of them: #39217 had run before these were picked."""
+        got = affected.extra_tests(["solidcore/crates/solidcore-offset/src/offset/offset_faces.rs"], ["solidcraft-kernel"])
+        name = "tests::thickened_loft_steps_saved::an_offset_of_a_split_thickened_lofts_face_saved_by_0_69_0_rebuilds"
+        self.assertTrue(any(re.search(p, name) for p in re.findall(r"test\(/(.*?)/\)", got)), got)
 
     def test_solidcore_s_own_tests_by_name(self):
         path = "solidcore/crates/solidcore-kernel/src/nurbs/fit.rs"
@@ -421,6 +430,9 @@ class RealWorkspace(unittest.TestCase):
                     # A `mod tests` in the file itself, or in `<file>_tests.rs`.
                     for m in (module, f"{module}::tests", re.sub("_tests$", "::tests", module)):
                         names += [f"{m}::{n}" for n in re.findall(r"#\[test\][^{]*?\bfn (\w+)", text)]
+                    # Another module written out in the file, to its closing brace.
+                    for inner, body in re.findall(r"^mod (\w+) \{\n(.*?)^\}", text, re.M | re.S):
+                        names += [f"{module}::{inner}::{n}" for n in re.findall(r"#\[test\][^{]*?\bfn (\w+)", body)]
             for how, what in re.findall(r"test\((=|/)(.*?)/?\)", tests_of):
                 self.assertTrue(any(n == what if how == "=" else re.search(what, n) for n in names), f"{package} has no test for {what}")
 

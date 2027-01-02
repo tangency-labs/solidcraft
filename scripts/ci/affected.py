@@ -98,6 +98,12 @@ NAMED_TESTS = (
     (r"crates/sketch/src/.*", ENGINE, "test(/saved_by/)"),
     # Trimming and splitting a face, through the kernel's adapter.
     (r"solidcore/crates/solidcore-ops/src/(.*/)?(trim|split)\.rs", ADAPTER, "test(/^surface_trim::tests::/) | test(/^splitface::/)"),
+    # Shell, Offset Face and Draft, through the kernel's adapter. Without the one test that takes ten minutes: the batch runs it.
+    (r"solidcore/crates/solidcore-offset/src/.*\.rs", ADAPTER,
+     "(test(/^modify_history_tests::smlib::/) & not test(=modify_history_tests::smlib::a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both))"),
+    # Lofts, through the kernel's adapter.
+    (r"solidcore/crates/solidcore-(sweep|ops)/src/(.*/)?loft[^/]*(/.*)?\.rs", ADAPTER,
+     "test(/^loft_centerline_tests::/) | test(/^loft_rails_tests::/) | test(/^loft_region_tests::/)"),
     # Names of faces and edges, and the undercut check, ask the kernel for distances and hits.
     (r"solidcore/crates/solidcore-kernel/src/query(/.*)?\.rs", "solidcraft-doc", "test(/^naming::tests::/)"),
     (r"solidcore/crates/solidcore-kernel/src/query(/.*)?\.rs", "solidcraft-feature-fabrication", "test(/^undercut::tests::/)"),
