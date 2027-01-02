@@ -3532,8 +3532,8 @@ fn a_round_that_comes_down_onto_its_low_wall_just_before_the_ends_builds() {
     for (cx, lean, radius, want) in [(4.35_f64, 0.11, 1.162, 2.359_91), (4.35, 0.26, 1.162, 2.389_6), (3.45, 0.19, 1.19, 2.374_23)] {
         let mut s = Session::default();
         let level = 43.0 * 43.0 - cx * cx;
-        run(&mut s, "solid.box", json!({"corner":[0, -20, -3], "length":11, "width":40, "height":10.5, "operation":"new", "body_name":"Block"}));
-        run(&mut s, "solid.box", json!({"corner":[-4.35, -20, 3.5], "length":15.35, "width":40, "height":4, "operation":"join"}));
+        run(&mut s, "solid.box", json!({"corner":[0, -20, -3], "length":10, "width":40, "height":10.5, "operation":"new", "body_name":"Block"}));
+        run(&mut s, "solid.box", json!({"corner":[-4.35, -20, 3.5], "length":14.35, "width":40, "height":4, "operation":"join"}));
         run(&mut s, "solid.fillet", json!({"edges":[[0, 0, 3.5]], "radius":2.35}));
         for side in [-1.0, 1.0] {
             let y = |x: f64| side * (3.35 + lean * x);
