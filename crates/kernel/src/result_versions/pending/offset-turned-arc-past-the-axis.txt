@@ -1,0 +1,1 @@
+offset: a turned face whose arc's circle touches or crosses the axis keeps its exact circle when it is offset (it was fitted, about 1e-6 mm off), so the next move finds the circle and carries it on along it, not straight (#40804)
