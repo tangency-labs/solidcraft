@@ -1993,7 +1993,8 @@ fn a_dialog_whose_plane_gave_way_to_another_cut_keeps_the_saved_planes() {
         let other = only_cut(&h);
         set_offset(&mut h, "4 mm");
         ok(&mut h);
-        assert_eq!(saved_names(&h), [(name.to_string(), 2), ("Section 1".to_string(), 1)], "renamed {renamed}");
+        // The other cut, which isn't saved, is the row "Section 1".
+        assert_eq!(saved_names(&h), [(name.to_string(), 2), ("Section 2".to_string(), 1)], "renamed {renamed}");
         assert_eq!(planes_of(&h, name), before, "renamed {renamed}");
         assert!(h.app.session.section.iter().any(|c| (c.origin, c.normal) == other), "the other cut stays, renamed {renamed}");
     }
@@ -2124,7 +2125,8 @@ fn a_dialog_whose_plane_gave_way_says_when_there_is_no_room_for_it() {
     h.app.run("inspect.section", json!({"remove":6})).unwrap();
     ok(&mut h);
     assert_eq!(planes_of(&h, "Pair"), before);
-    assert_eq!(saved_names(&h), [("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
+    // The five cuts that aren't saved are the rows "Section 1" to "Section 5".
+    assert_eq!(saved_names(&h), [("Pair".to_string(), 2), ("Section 6".to_string(), 1)]);
 }
 
 /// A section with a hidden plane picked in the dialog's list, and saved as it is: the plane stays hidden.
