@@ -630,6 +630,23 @@ fn coincident_keep(
     }
 }
 
+/// Whether two coincident faces, their face uses pointing the same way, are kept by
+/// [`coincident_keep`] though the regions of `primary` and of `other` on the two sides differ:
+/// where only one of the two faces is a sheet's. Upstream asks for equal regions on the first
+/// side, so whether a union kept the wall a solid stands on depended on which way the sheet
+/// faced: extruded from its own front, a sheet joined to the solid lost that wall and left the
+/// body open (solidcraft#11296). A sheet bounds no material whichever way it faces, so a union
+/// keeps the solid's wall on both sides of it. The other operations ask as upstream does.
+fn one_is_sheet(operation: BooleanOperation, primary: (i32, i32), other: (i32, i32)) -> bool {
+    let (first_equal, second_equal) = (primary.0 == other.0, primary.1 == other.1);
+    let sheet = |(a, b): (i32, i32)| a != 0 && b != 0;
+    let facing_away = operation == BooleanOperation::Union
+        && second_equal
+        && !first_equal
+        && sheet(primary) != sheet(other);
+    (first_equal && !second_equal) || facing_away
+}
+
 fn region_keep(
     operation: BooleanOperation,
     other: bool,
@@ -1128,7 +1145,7 @@ pub(crate) fn points_in_face(
 ) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
-    let mut scratch = b.clone_sharing_surface_caches();
+    let mut scratch = b.clone_for_query();
     for &point in points {
         let mut pc = PointClassification::new(tol);
         match point_3d_classify(
@@ -1215,7 +1232,7 @@ fn covered_by_coincident_partner_faces(
         return Ok(false);
     }
     let sf_tol = face::tolerance(sb, sf)?;
-    let mut scratch = pb.clone_sharing_surface_caches();
+    let mut scratch = pb.clone_for_query();
     for &point in &points {
         let mut covered = false;
         for &cand in &cands {
@@ -2247,10 +2264,10 @@ fn classify_edge_faces(
                 of,
                 intersector.approx_tol_3d(),
             )?;
-            let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
-            let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
-            let same_side = first_equal && second_equal;
-            let non_solid = first_equal && !second_equal;
+            let pf_voids = (void(primary, pf_regions.0)?, void(primary, pf_regions.1)?);
+            let of_voids = (void(other, of_regions.0)?, void(other, of_regions.1)?);
+            let same_side = pf_voids == of_voids;
+            let non_solid = one_is_sheet(operation, pf_voids, of_voids);
             // the coincident faceuses point the same way (FindRadialSector): when the
             // primary face bounds material, its faceuse faces it if its region is solid
             let slice_same = if operation == BooleanOperation::Slice {
@@ -3494,7 +3511,7 @@ fn touches_tangentially(
         ok_to_make_uv_trim_curve: false,
         ..StepOffOptions::default()
     };
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     for &e in &edges {
         let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
             return Ok(false);
@@ -3663,7 +3680,7 @@ fn on_boundary_pair_deleted(
         return Ok(false);
     }
     let tau = source.face(f)?.tolerance;
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     // the samples: surface parameters on the face, inside its trims
     let mut samples: Vec<Point2> = Vec::new();
     let inside = |scratch: &mut Brep, point: Point3| -> Result<Option<bool>> {
@@ -3811,10 +3828,10 @@ fn on_boundary_pair_deleted(
             return Ok(false);
         };
         let of_regions = region_pair(opposite, opposite_fu)?;
-        let first_equal = void(source, pf_regions.0)? == void(opposite, of_regions.0)?;
-        let second_equal = void(source, pf_regions.1)? == void(opposite, of_regions.1)?;
-        let same_side = first_equal && second_equal;
-        let non_solid = first_equal && !second_equal;
+        let pf_voids = (void(source, pf_regions.0)?, void(source, pf_regions.1)?);
+        let of_voids = (void(opposite, of_regions.0)?, void(opposite, of_regions.1)?);
+        let same_side = pf_voids == of_voids;
+        let non_solid = one_is_sheet(operation, pf_voids, of_voids);
         if coincident_keep(operation, same_side, non_solid, None) != Some(false) {
             return Ok(false);
         }

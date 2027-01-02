@@ -1,0 +1,1 @@
+exchange: keep a closed spline wall when one notch edge crosses its start line more than once (#43429)

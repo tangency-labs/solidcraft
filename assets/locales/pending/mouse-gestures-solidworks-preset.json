@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8-way)"
+  },
+  "ar": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8 اتجاهات)"
+  },
+  "de": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8-Wege)"
+  },
+  "he": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8 כיוונים)"
+  },
+  "ja": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8方向)"
+  },
+  "ko": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8방향)"
+  },
+  "vi": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8 hướng)"
+  },
+  "zh": {
+    "ui.mouse_gestures_solidworks_preset": "SolidWorks (8方向)"
+  }
+}

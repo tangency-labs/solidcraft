@@ -808,6 +808,7 @@ mod tests {
             face_colors: Vec::new(),
             finish: None,
             turns: Vec::new(),
+            cones: Vec::new(),
             opacity: front_opacity,
             shown: 1.0,
             closed: true,

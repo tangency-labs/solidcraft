@@ -19,9 +19,11 @@ use crate::{Error, Result, ShellRules};
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
 pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error {
     use solidcore_ops::Error as Ops;
-    // this crate words a named solid test as the bare NotSolid it always was
-    if error.not_solid_test().is_some() {
-        return Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic };
+    // an open result as the bare NotSolid it always was; one a check refuses says so (#40400)
+    match Error::no_solid(&error) {
+        Some(Error::NotSolid) => return Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic },
+        Some(_) => return Error::RefusedWithDiagnostic { refusal: error, diagnostic },
+        None => {}
     }
     match error {
         Ops::WallsTouch => Error::WallsTouch,
@@ -49,12 +51,12 @@ fn distance_ok(x: f64) -> bool {
 
 /// solidcore-ops' refusal of an offset as this crate's error: the moves and walls that have
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
-/// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
+/// that is not a solid as [`Error::no_solid`] does (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
-    if e.not_solid_test().is_some() && detail.is_none() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e).filter(|_| detail.is_none()) {
+        return no_solid;
     }
     // (a kernel failure ops names by where it stopped is still the generic failure it was)
     if let Some(code) = e.generic_status() {
@@ -129,17 +131,17 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
 }
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
-/// the shell, made by `rules`, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+/// the shell, made by `rules`, what it made otherwise than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, solidcore_ops::offset::ShellNotes)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
+        solidcore_ops::offset::shell_noted(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
     }) {
-        Ok(walls) => Ok((w, walls)),
+        Ok(notes) => Ok((w, notes)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
         Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
@@ -170,11 +172,9 @@ pub(crate) fn rest_of_flat_ends(body: &Body, open: &[usize], wall: f64) -> Resul
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    e.is_solid_leak()
-        || matches!(
-            e,
-            Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-        )
+    e.is_no_solid()
+        || e.is_solid_leak()
+        || matches!(e, Error::Status(_) | Error::Solidcore(_) | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. }))
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved

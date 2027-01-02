@@ -1030,11 +1030,15 @@ fn corner_record_fillet_error(
             Some(ExecutiveErrorObject::FilletVertex(fv1)),
             Some(ExecutiveErrorObject::FilletVertex(fv2)),
         ],
-        Some(
-            "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face",
-        ),
+        Some(SIDE_FACE_INTERSECTION_FAILED),
     );
 }
+
+/// The comment `corner_record_fillet_error` notes: a corner edge where a round meets a side
+/// face could not be computed. The executive sizes such a corner as it sizes a corner vertex
+/// that failed at its edges (#10843).
+pub const SIDE_FACE_INTERSECTION_FAILED: &str =
+    "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face";
 
 /// `SmFilletEdge::UpdateSplitFace(pOrigFace, pNewFace)` (unit `blend.fillet_geom_p2`,
 /// [`FilletBrep::update_edge_split_face`]); `SmFilletGeom::UpdateSplitFace` ignores
@@ -2266,6 +2270,7 @@ impl FilletBrep {
 
         // get tolerance
         let approx_tol = fs1.approx_tol_3d;
+        let chamfer = matches!(fs1.fsg, Some(FilletSurfaceGenerator::Linear));
         let mut new_curves: Option<SrfSrfCurves> = None;
         // (not upstream) the knee of the end rib built here, if it has one
         let mut rib_knee: Option<EndRibKnee> = None;
@@ -2579,6 +2584,7 @@ impl FilletBrep {
                     surface2_id,
                     target,
                     [approx_tol, ang_tol],
+                    chamfer,
                 )
             };
             // Not upstream (#14073): where the split Turn's rib from a tangent seam is
@@ -2599,6 +2605,7 @@ impl FilletBrep {
                         surface2_id,
                         target,
                         [approx_tol, ang_tol],
+                        chamfer,
                     )
                 })
             } else {
@@ -2712,6 +2719,18 @@ impl FilletBrep {
     /// The side cut of fillet edge `ends` as the fillet surface's intersection with the
     /// side face's surface `surface` (`sm_SrfSrfIntersection`), leaving the start along
     /// `dir`; an original face's own surface with its trimmed surface cache.
+    ///
+    /// Not upstream: a chamfer round a rim of radius `r` ends on an older chamfer of all but its
+    /// own size. The cone and the plane touch along a line of the cone, or cross at the angle
+    /// `sqrt(2 e / r)` beside it, `e` the difference of the sizes. A point of the rail at the
+    /// distance `x` from that line is `x^2 / (2 r)` off the side edge, so a rail end placed to `tol`
+    /// lies anywhere within `sqrt(2 r tol)` of the line, far more than `tol`, and the curve the
+    /// intersector finds need not pass through it. Between two such ends the edge is the line on
+    /// one of the surfaces, taken only where all of it is proved to lie on the other within `tol`
+    /// ([`Self::line_on_both_fillets`]); an end further off, or a strip that runs past the side
+    /// face, has no such line and stays refused. Only a chamfer's (`chamfer`): straight from rail
+    /// to rail is its cross-section, never a round's. A round without a curve here is one too large
+    /// for the faces beside it, and is refused as that.
     #[allow(clippy::too_many_arguments)]
     fn side_face_intersection(
         &mut self,
@@ -2723,6 +2742,7 @@ impl FilletBrep {
         surface2_id: Option<ExecutiveErrorObject>,
         target: &mut Brep,
         [approx_tol, ang_tol]: [f64; 2],
+        chamfer: bool,
     ) -> Result<SrfSrfCurves> {
         match surface {
             Some(surface) => {
@@ -2742,7 +2762,7 @@ impl FilletBrep {
                     }
                     _ => None,
                 };
-                srf_srf_intersection_with_context(
+                let traced = srf_srf_intersection_with_context(
                     k,
                     self,
                     Some(start_fv),
@@ -2756,7 +2776,26 @@ impl FilletBrep {
                     false,
                     None,
                     face_context,
-                )
+                );
+                match traced {
+                    Err(err)
+                        if chamfer
+                            && matches!(
+                                err.blend_failure(),
+                                Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                            ) =>
+                    {
+                        let surfaces = [fillet_surface, surface];
+                        let line =
+                            self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol);
+                        Self::line_or(line, err).map(|line| SrfSrfCurves {
+                            curve_3d: line.curve_3d,
+                            uv_curve1: line.uv_curve1,
+                            uv_curve2: line.uv_curve2,
+                        })
+                    }
+                    traced => traced,
+                }
             }
             // NER(pSurf2)
             None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
@@ -4747,9 +4786,12 @@ fn rail_ends_on_one_pass(
 /// `app_tol`, as [`crate::blend::fillet_exact::rail_below_resolution`] reads it), its ends are
 /// one place to the part, and the knot is taken.
 ///
+/// An end that takes no such knot goes to one the rail turns a corner at within `app_tol`
+/// ([`snap_rail_end_to_corner`], #18859), where the section's other end moves no farther.
+///
 /// # Errors
 ///
-/// Those of the evaluations and of [`snap_rail_end_to_knot`].
+/// Those of the evaluations, of [`snap_rail_end_to_knot`] and of [`snap_rail_end_to_corner`].
 #[allow(clippy::too_many_arguments)]
 fn snap_rail_end(
     k: &Kernel,
@@ -4775,6 +4817,12 @@ fn snap_rail_end(
         return Ok(own_end);
     }
     let knot = snap_rail_end_to_knot(k, rail, rail_tol, trim_ivl, zone_tol, start, param)?;
+    if knot == param {
+        let corner = snap_rail_end_to_corner(k, rail, trim_ivl, app_tol, start, param)?;
+        if corner != param && far_move(corner)? <= app_tol {
+            return Ok(corner);
+        }
+    }
     // (written to refuse only a move past the tolerance: a NaN keeps the knot)
     if knot != param && far_move(knot)? > zone_tol {
         let width = far_move(whole.min())?.max(far_move(whole.max())?);
@@ -4863,6 +4911,59 @@ fn snap_rail_end_to_knot(
             break;
         }
         snapped = kn;
+    }
+    Ok(snapped)
+}
+
+/// Not upstream (#18859): where a rail is trimmed at an end vertex found at `param`, the
+/// farthest of the rail's knots past it (as [`snap_rail_end_to_knot`] looks for them) that
+/// lies within `app_tol` and turns the rail there by more than the validity check admits
+/// ([`crate::nurbs::b_spline_curve::p3::COSINE_TOL`]); else `param`.
+///
+/// Two rounds that meet at an edge of a wall end there where their rails cross. Where the wall
+/// is not quite the same on both sides (points given to four decimals), a rail runs a hair past
+/// the wall's edge first, onto the wall's extension, and turns at the edge. Trimmed at the
+/// crossing it keeps that hair as its end span, and a body with such an edge is refused. The
+/// crossing itself is placed to `app_tol` only, so the rail may as well end at the wall's edge.
+///
+/// # Errors
+///
+/// Those of the rail's knots and evaluations, and a cancellation.
+fn snap_rail_end_to_corner(
+    k: &Kernel,
+    rail: &Curve,
+    trim_ivl: &Extent1d,
+    app_tol: f64,
+    start: bool,
+    param: f64,
+) -> Result<f64> {
+    use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
+    let (knots, _) = rail.knots(k, None)?;
+    let end = rail.evaluate_point(k, param)?;
+    let past = |kn: f64| {
+        if start {
+            kn > param && kn < trim_ivl.max()
+        } else {
+            kn < param && kn > trim_ivl.min()
+        }
+    };
+    let mut snapped = param;
+    for kn in knots.into_iter().filter(|&kn| past(kn)) {
+        k.check_cancelled(OP_TRIM)?;
+        // (written to refuse: a NaN takes no knot)
+        let within = end.distance(rail.evaluate_point(k, kn)?) <= app_tol;
+        if !within || (kn - param).abs() <= (snapped - param).abs() {
+            continue;
+        }
+        let side = |from_left: bool| -> Result<Option<Vec3>> {
+            let at = rail.evaluate(k, kn, 1, from_left, true)?;
+            Ok(at.get(1).and_then(|d| d.unitize().ok()))
+        };
+        if let (Some(before), Some(after)) = (side(true)?, side(false)?) {
+            if before.dot(after) < COSINE_TOL {
+                snapped = kn;
+            }
+        }
     }
     Ok(snapped)
 }
@@ -5308,6 +5409,7 @@ mod tests {
                 None,
                 &mut Brep::new(),
                 [tol; 2],
+                false,
             )
         })
         .unwrap();
