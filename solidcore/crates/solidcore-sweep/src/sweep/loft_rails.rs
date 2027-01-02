@@ -3677,6 +3677,128 @@ mod tests {
         assert!(polyline(&pts[..1]).is_err());
     }
 
+    /// The arc of half angle `b` from (2, 0, z) over the y axis to (-2, 0, z), as `spans` rational
+    /// quadratics.
+    fn arc_over_a_chord(b: f64, spans: usize, z: f64) -> Curve {
+        let r = 2.0 / det::sin(b);
+        let half = b / spans as f64;
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..=2 * spans {
+            let angle = b - half * i as f64;
+            let w = if i % 2 == 0 { 1.0 } else { det::cos(half) };
+            let (x, y) = (r / w * det::sin(angle), r / w * det::cos(angle));
+            points.push(Point3::new(x, y - r * det::cos(b), z));
+            weights.push(w);
+        }
+        let mut knots = vec![0.0];
+        for i in 0..=spans {
+            knots.extend([i as f64 / spans as f64; 2]);
+        }
+        knots.push(1.0);
+        Plain {
+            degree: 2,
+            knots,
+            points,
+            weights: Some(weights),
+        }
+        .curve()
+        .unwrap()
+    }
+
+    /// Eight arcs of eight denominators are put over their product, of degree 16; a ninth would
+    /// take it to 18, so each keeps its own. Either way every arc stays the curve it was, at the
+    /// same parameters.
+    ///
+    /// The arcs are of one, two and three spans, so the stations between nine have joints that are
+    /// inside some of the sections' arcs and between two spans of others. Every station keeps its
+    /// ends on the straight lines through the sections' (it would leave its neighbour if the
+    /// weights there differed) and is tangent to itself at the joints, as every arc is.
+    #[test]
+    fn nine_arcs_keep_their_own_weights_and_their_stations_stay_smooth() {
+        let arcs: Vec<Curve> = (0..9)
+            .map(|i| arc_over_a_chord(0.5 + 0.2 * i as f64, 1 + i / 3, 5.0 * i as f64))
+            .collect();
+        let paired = |n: usize| {
+            let curves: Vec<Vec<&Curve>> = arcs.iter().take(n).map(|c| vec![c]).collect();
+            let given: Vec<&[&Curve]> = curves.iter().map(Vec::as_slice).collect();
+            paired_sections(&given, "unpaired", Ok(())).unwrap()
+        };
+        let (eight, nine) = (paired(8), paired(9));
+        assert!(eight.iter().all(|s| s[0].0.pairs(&eight[0][0].0)));
+        assert!(nine.iter().any(|s| !s[0].0.pairs(&nine[0][0].0)));
+        for (sections, degree) in [(&eight, 16), (&nine, 5)] {
+            for (section, arc) in sections.iter().zip(&arcs) {
+                let (plain, nurb) = &section[0];
+                assert_eq!(plain.degree, degree);
+                let drawn = Plain::of(arc).unwrap().nurb().unwrap();
+                for i in 0..=24 {
+                    let t = f64::from(i) / 24.0;
+                    let was = drawn.eval(t, Side::Left).unwrap();
+                    let off = nurb.eval(t, Side::Left).unwrap().distance(was);
+                    assert!(off < 1e-12, "degree {degree}, t = {t}: {off}");
+                }
+            }
+        }
+
+        let along: Vec<f64> = (0..9).map(|i| f64::from(i) / 8.0).collect();
+        let across = across_curves(&nine, &along).unwrap();
+        for i in 0..=80 {
+            let v = f64::from(i) / 80.0;
+            let station = blend(&nine, &across, v).unwrap();
+            let (plain, nurb) = &station[0];
+            for (t, x) in [(0.0, 2.0), (1.0, -2.0)] {
+                let end = nurb.eval(t, Side::Left).unwrap();
+                assert!(end.distance(Point3::new(x, 0.0, 40.0 * v)) < 1e-11);
+            }
+            let weights = plain.weights.as_ref().unwrap();
+            for w in [weights.first(), weights.last()] {
+                assert!((w.unwrap() - 1.0).abs() < 1e-13, "v = {v}: {w:?}");
+            }
+            for joint in [1.0 / 3.0, 0.5, 2.0 / 3.0] {
+                let (_, before) = nurb.eval_tangent(joint, Side::Right).unwrap();
+                let (_, after) = nurb.eval_tangent(joint, Side::Left).unwrap();
+                let sine = before.cross(after).length();
+                assert!(
+                    sine < 1e-10 && before.dot(after) > 0.0,
+                    "v = {v}, t = {joint}: {sine}"
+                );
+            }
+        }
+    }
+
+    /// Two curves of degree 9 and of different weights have a product of degree 18 too. Between
+    /// them the loft goes straight, from the first curve as it was drawn to the second.
+    #[test]
+    fn two_curves_of_their_own_weights_are_blended_from_one_to_the_other() {
+        let curve = |rise: f64, z: f64| {
+            let at = |i: i32| f64::from(i) / 9.0;
+            Plain {
+                degree: 9,
+                knots: [[0.0; 10], [1.0; 10]].concat(),
+                points: (0..10)
+                    .map(|i| Point3::new(at(i), rise * at(i) * (1.0 - at(i)), z))
+                    .collect(),
+                weights: Some((0..10).map(|i| 1.0 + rise * at(i)).collect()),
+            }
+            .curve()
+            .unwrap()
+        };
+        let ends = [curve(0.5, 0.0), curve(2.0, 10.0)];
+        let given: [&[&Curve]; 2] = [&[&ends[0]], &[&ends[1]]];
+        let sections = paired_sections(&given, "unpaired", Ok(())).unwrap();
+        for (v, end) in [(0.0, &ends[0]), (1.0, &ends[1])] {
+            let station = blend(&sections, &[], v).unwrap();
+            let drawn = Plain::of(end).unwrap().nurb().unwrap();
+            for i in 0..=8 {
+                let t = f64::from(i) / 8.0;
+                let was = drawn.eval(t, Side::Left).unwrap();
+                let off = station[0].1.eval(t, Side::Left).unwrap().distance(was);
+                assert!(off < 1e-12, "v = {v}, t = {t}: {off}");
+            }
+        }
+    }
+
     /// The square of half side 10 at z = 0 as four lines, each from corner `i` to corner `i + 1`.
     fn square_lines() -> Vec<SectionCurve> {
         let c = [(10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0), (10.0, -10.0)];
