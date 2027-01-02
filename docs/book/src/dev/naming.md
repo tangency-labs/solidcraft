@@ -189,7 +189,8 @@ meant, and the blend then also keeps the number that piece has among the pieces 
 the pieces there are. The saved name and point don't change. Nothing is kept where the point comes to
 lie on another piece while there are as many as before: the pieces moved, and the blend warns that its
 name and its place disagree, as it does in a design saved after such a change without the count. It
-says nothing where its names only trade places among its own edges.
+says nothing where its names only trade places among its own edges, unless an edge has a radius of its
+own or a corner is set back.
 
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge

@@ -163,6 +163,8 @@ pub fn edge_numbers_to_keep(doc: &Document, st: &ModelState, f: &Feature) -> Opt
                     }
                     numbers.pieces = pieces;
                 }
+                // As many as before, moved so that the saved name is right again.
+                Some(numbers) if now == saved => numbers.others.retain(|other| other.pieces != pieces),
                 None if now == saved => numbers = Some(EdgeNumbers { at: p.0, name: saved.to_string(), pieces, others: Vec::new() }),
                 _ => {}
             }

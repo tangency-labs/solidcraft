@@ -5686,15 +5686,20 @@ fn a_blend_on_a_numbered_piece_stays_on_it_as_pieces_come_and_go() {
 }
 
 /// The same with one hump after another: the numbers go by the humps there are now, not by those of an
-/// earlier edit that left as many. The picked hump is the second again in the first case, and another
-/// one than both times before in the second.
+/// earlier edit that left as many. The picked hump is the second again in the first case, another one
+/// than both times before in the second, and the second again among as many humps in the third.
 #[test]
 fn a_blend_on_a_numbered_piece_goes_by_the_pieces_there_are_now() {
-    let cases: [[&[i64]; 3]; 2] = [[&[40, 70], &[10, 40, 70], &[40, 70, 100]], [&[70, 100], &[40, 70, 100], &[10, 40, 70]]];
+    let by_way_of_before: &[&str] = &["One", "Before", "Other"];
+    let cases: [([&[i64]; 3], &[&str]); 3] = [
+        ([&[40, 70], &[10, 40, 70], &[40, 70, 100]], by_way_of_before),
+        ([&[70, 100], &[40, 70, 100], &[10, 40, 70]], by_way_of_before),
+        ([&[40, 70, 100], &[10, 40, 70, 100], &[40, 70, 90, 110]], &["One", "Other"]),
+    ];
     for (command, size, by) in WAVY_BLENDS {
-        for [before, one, other] in cases {
+        for ([before, one, other], sketches) in cases {
             let mut s = wavy_pocket_before(before, &[("One", one), ("Other", other)], (command, json!({size: by})), &[70]);
-            for sketch in ["One", "Before", "Other"] {
+            for sketch in sketches {
                 pocket_by(&mut s, sketch);
             }
             plate_thicker(&mut s, 2);
