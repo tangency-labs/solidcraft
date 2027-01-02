@@ -29,6 +29,7 @@ pub(crate) fn start() -> bool {
                 Kind::Check => (Kind::Checked, BrowserCheck::run(input).map_err(|error| error.to_string())?),
                 Kind::Preview => (Kind::Previewed, BrowserPreview::run(input)?),
                 Kind::Transform => (Kind::Transformed, BrowserTransform::run(input).map_err(|error| error.to_string())?),
+                Kind::Motion => (Kind::Simulated, solidcraft_ui_egui::dialogs_motion::BrowserMotion::run(input)?),
                 Kind::Gear => (Kind::GearPreviewed, BrowserGearPreview::run(input)?),
                 Kind::Ahead => (Kind::Aheaded, mirror.answer(input).map_err(|error| error.to_string())?),
                 _ => return Err("unexpected Form CAD worker request".into()),

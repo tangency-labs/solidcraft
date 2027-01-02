@@ -29,6 +29,10 @@ use configurations_ui::configurations_rows;
 mod configuration_rules_ui;
 #[path = "dialogs_motion_plot.rs"]
 pub mod plot;
+#[path = "dialogs_motion_simulation.rs"]
+mod simulation;
+#[cfg(target_arch = "wasm32")]
+pub use simulation::{BrowserMotion, BrowserMotionHost};
 
 /// One keyed value of a motion study: a joint's value (index) at steps.
 #[derive(Clone, Debug)]
@@ -578,9 +582,19 @@ fn show_as_frame(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>, pre
     true
 }
 
-/// Stop the step `mo` is solving, and its playback (see [`crate::motion_study_job::cancel`]).
+/// A simulation that has run long enough for the operations panel.
+pub(crate) fn simulating(app: &SolveApp) -> bool {
+    let Some(Kind::Motion(Mo::MotionStudy { analysis, .. })) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    analysis.simulation.long()
+}
+
+/// Stop the step or simulation `mo` is solving, and its playback (see [`crate::motion_study_job::cancel`]).
 pub(crate) fn stop_solving(mo: &mut Mo) -> bool {
-    let Mo::MotionStudy { preview, playing, step, .. } = mo else { return false };
+    let Mo::MotionStudy { preview, playing, step, analysis, .. } = mo else { return false };
+    if analysis.simulation.cancel_job() {
+        *playing = false;
+        return true;
+    }
     let Some(job) = preview.solving.take() else { return false };
     job.cancel();
     preview.stopped = Some((step.round().max(0.0) as u64, job.key));
@@ -626,6 +640,7 @@ impl Mo {
     pub fn shows_table(&self) -> bool {
         match self {
             Mo::Configurations { .. } => true,
+            Mo::MotionStudy { analysis, .. } if analysis.simulation.active => false,
             Mo::MotionStudy { tracks, configs, params, .. } => !(tracks.is_empty() && configs.is_empty() && params.is_empty()),
             _ => false,
         }
@@ -1016,7 +1031,8 @@ fn restore(app: &mut SolveApp, saved: &mut Option<BTreeMap<u64, Mat>>) {
 pub fn closed(app: &mut SolveApp, d: &mut Dialog, applied: bool) {
     let Kind::Motion(k) = &mut d.kind else { return };
     match k {
-        Mo::MotionStudy { saved, preview, .. } => {
+        Mo::MotionStudy { saved, preview, analysis, .. } => {
+            analysis.simulation.cancel_job();
             end_frames(app, preview);
             if preview.clear() {
                 app.session.revision += 1;
@@ -1401,7 +1417,7 @@ pub fn window_rows(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut Mo) {
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut Vec<SelInput>) -> bool {
     let mut enter = false;
     match k {
         Mo::ContactSet { name, check, edit } => {
@@ -1537,8 +1553,73 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
     enter
 }
 
+fn playback_delta(dt: f64, duration: Option<f64>, last: f64, speed: usize) -> f64 {
+    let steps = match duration {
+        Some(seconds) => dt * last / seconds,
+        None => dt.min(0.1) * STEPS_PER_S,
+    };
+    steps * SPEEDS.get(speed).map_or(1.0, |(rate, _)| *rate)
+}
+
+/// The same transport for editable keyframes and sampled simulation results. At 1× a
+/// simulation plays in physical seconds, independent of the number of samples.
+fn playback(host: &mut impl ToolBody, step: &mut f64, playing: &mut bool, looping: &mut bool, speed: &mut usize, total: u32, duration: Option<f64>) {
+    // Playback: to start, step back, play/stop, step on, to end; loop and speed.
+    use solidcraft_ui_intent::form::Transport;
+    let mut action = None;
+    let speeds = SPEEDS.map(|(_, label)| label);
+    host.show([Field::section(
+        "motion_playback",
+        "Playback",
+        true,
+        vec![
+            Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
+            Field::toggle("ms_loop", "Loop", looping),
+            Field::choice("ms_speed", "", speed, &speeds),
+        ],
+    )]);
+    let last = f64::from(total);
+    if let Some(action) = action {
+        *step = match action {
+            Transport::Start => 0.0,
+            Transport::Back => (step.round() - 1.0).max(0.0),
+            Transport::Forward => (step.round() + 1.0).min(last),
+            Transport::End => last,
+            Transport::Play if step.round() >= last => 0.0,
+            Transport::Play | Transport::Stop => *step,
+        };
+        *playing = action == Transport::Play;
+    }
+    let mut whole = step.round().min(last);
+    let (mut changed, mut dragged) = (false, false);
+    host.show([Field::control(
+        "ms_step",
+        Control::TimeSlider {
+            label: if duration.is_some() { tr!("motion.sim_time") } else { "Step" },
+            value: &mut whole,
+            last: total,
+            changed: &mut changed,
+            dragged: &mut dragged,
+        },
+    )]);
+    if changed {
+        *step = whole;
+    }
+    if dragged {
+        *playing = false;
+    }
+    if duration.is_none() {
+        host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
+    }
+    if *playing {
+        let delta = playback_delta(host.frame_delta_seconds(), duration, last, *speed);
+        (*step, *playing) = advance(*step, delta, total, *looping);
+        host.request_frame_after(std::time::Duration::ZERO);
+    }
+}
+
 /// The Motion Study rows; true when Enter was pressed in a value.
-fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut [SelInput]) -> bool {
+fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &mut Vec<SelInput>) -> bool {
     let Mo::MotionStudy {
         name,
         study,
@@ -1588,6 +1669,56 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             }
         }
     }
+    let sim = &mut analysis.simulation;
+    let was_simulating = sim.active;
+    if study.is_some() && tracks.iter().any(|t| !t.points.is_empty()) {
+        let label = simulation::label(&app.session.doc, tracks);
+        host.show([Field::toggle("ms_simulation", label, &mut sim.active)]);
+    } else {
+        sim.active = false;
+    }
+    if was_simulating != sim.active {
+        sim.cancel_job();
+        // The point and two collision picks belong to the keyframe editor. Keep the
+        // user's selections, but do not collect new ones while viewing a simulation.
+        std::mem::swap(inputs, &mut sim.parked_picks);
+        *playing = false;
+        *shown = None;
+        *error = None;
+        end_frames(app, preview);
+        restore(app, saved);
+        if preview.clear() {
+            app.session.revision += 1;
+        }
+    }
+    if sim.active {
+        let (inputs, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
+        let base = saved.as_ref().unwrap_or(&app.session.pending_moves);
+        let pose = sim.rows(app, host, (&inputs, generation), base, playing, looping, speed);
+        if let Some((index, results)) = pose {
+            let at = (index as u64, generation);
+            if *shown != Some(at) {
+                let Some(placements) = results.placements(index) else {
+                    *playing = false;
+                    end_frames(app, preview);
+                    restore(app, saved);
+                    *shown = None;
+                    host.show([Field::error_status("ms_pose_error", tr!("motion.sim_failed"))]);
+                    return enter;
+                };
+                let mut moves = base.clone();
+                moves.extend(placements);
+                show_pose(app, saved, preview, (moves, None));
+                *shown = Some(at);
+            }
+        } else {
+            // Switching studies already cleared the cursor, but the old pose may still be on screen.
+            *shown = None;
+            end_frames(app, preview);
+            restore(app, saved);
+        }
+        return enter;
+    }
     enter |= host.show([Field::text("ms_name", "Name", name, ""), Field::expr("ms_steps", "Steps", steps, "")]);
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
@@ -1597,51 +1728,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             return enter;
         }
     }
-    // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    use solidcraft_ui_intent::form::Transport;
-    let mut action = None;
-    let speeds = SPEEDS.map(|(_, label)| label);
-    host.show([Field::section(
-        "motion_playback",
-        "Playback",
-        true,
-        vec![
-            Field::control("transport", Control::Playback { playing: *playing, action: &mut action }),
-            Field::toggle("ms_loop", "Loop", looping),
-            Field::choice("ms_speed", "", speed, &speeds),
-        ],
-    )]);
-    let last = f64::from(total);
-    if let Some(action) = action {
-        *step = match action {
-            Transport::Start => 0.0,
-            Transport::Back => (step.round() - 1.0).max(0.0),
-            Transport::Forward => (step.round() + 1.0).min(last),
-            Transport::End => last,
-            Transport::Play if step.round() >= last => 0.0,
-            Transport::Play | Transport::Stop => *step,
-        };
-        *playing = action == Transport::Play;
-    }
-    let mut whole = step.round().min(last);
-    let (mut changed, mut dragged) = (false, false);
-    host.show([Field::control(
-        "ms_step",
-        Control::TimeSlider { label: "Step", value: &mut whole, last: total, changed: &mut changed, dragged: &mut dragged },
-    )]);
-    if changed {
-        *step = whole;
-    }
-    if dragged {
-        *playing = false;
-    }
-    host.show([Field::value("ms_step_caption", "Step", &format!("{} / {total}", step.round() as u32))]);
-    if *playing {
-        let dt = host.frame_delta_seconds().min(0.1);
-        let fps = STEPS_PER_S * SPEEDS.get(*speed).map_or(1.0, |(rate, _)| *rate);
-        (*step, *playing) = advance(*step, dt * fps, total, *looping);
-        host.request_frame_after(std::time::Duration::ZERO);
-    }
+    playback(host, step, playing, looping, speed, total, None);
     // The chart and the collision check, by the timeline.
     let (study_now, generation) = study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, model_params);
     plot::rows(app, host, analysis, (&study_now, generation), step, playing, total, inputs);
@@ -1965,6 +2052,15 @@ mod tests {
     }
 
     /// Playback runs on, starts over at the end when looping, else stops on the last step.
+    #[test]
+    fn slow_frames_keep_physical_time_and_keyframes_keep_their_cap() {
+        for (speed, &(rate, _)) in SPEEDS.iter().enumerate() {
+            let delta = playback_delta(0.2, Some(2.0), 256.0, speed);
+            assert!((delta - 25.6 * rate).abs() < 1e-10);
+            assert_eq!(playback_delta(0.2, None, 100.0, speed), 0.1 * STEPS_PER_S * rate);
+        }
+    }
+
     #[test]
     fn playback_advances_loops_and_stops() {
         assert_eq!(advance(3.0, 2.0, 10, true), (5.0, true));

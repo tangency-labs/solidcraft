@@ -1112,6 +1112,8 @@ pub struct SolveApp {
     pub(crate) forms_prototype: Box<forms_prototype::State>,
     #[cfg(target_arch = "wasm32")]
     pub(crate) browser_form_check: Option<std::rc::Rc<dyn forms_prototype::BrowserCheckHost>>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) browser_motion: Option<std::rc::Rc<dyn dialogs_motion::BrowserMotionHost>>,
     /// The web app's worker that evaluates history commands ahead of the page
     /// ([`deferred::BrowserAheadHost`]); the desktop uses a thread.
     #[cfg(target_arch = "wasm32")]
@@ -1839,6 +1841,8 @@ impl SolveApp {
             browser_form_check: None,
             #[cfg(target_arch = "wasm32")]
             browser_ahead: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_motion: None,
             session,
             ui: UiState::default(),
             shell: Default::default(),
@@ -2706,6 +2710,12 @@ impl SolveApp {
     #[cfg(target_arch = "wasm32")]
     pub fn with_browser_form_check(mut self, host: std::rc::Rc<dyn forms_prototype::BrowserCheckHost>) -> Self {
         self.browser_form_check = Some(host);
+        self
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_browser_motion(mut self, host: std::rc::Rc<dyn dialogs_motion::BrowserMotionHost>) -> Self {
+        self.browser_motion = Some(host);
         self
     }
 

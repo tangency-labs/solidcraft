@@ -35,6 +35,7 @@ pub enum Plotted {
 
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
+    pub(super) simulation: super::simulation::Simulation,
     /// Index into `choices`.
     pub what: usize,
     /// Index into `QUANTITIES`.
