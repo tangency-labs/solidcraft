@@ -1156,7 +1156,19 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         // curve places it: what it takes of the body is checked once it is built.
                         let turn = probes.iter().find_map(|p| holds(&loops, on_wall_of(*p), r, tol));
                         let over = || probes.iter().find_map(|p| undecided(&loops, on_wall_of(*p), r, tol));
-                        if let Some(turn) = turn.or_else(|| (depth < 0.0).then(over).flatten()) {
+                        // All of them can lie in a cut while a side between them runs over the wall.
+                        let side = || {
+                            let ends = loops.iter().flat_map(|l| &l.edges).map(WallEdge::bounds);
+                            let ends = ends.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (bl, bh)| (l.min(bl.y), h.max(bh.y)));
+                            let first = regions.get(..1)?;
+                            let at = on_wall_of(Vec2::ZERO);
+                            let segs = wall_segments(plane, first, at.x, at.y, tangent, a)?;
+                            TURNS.into_iter().find(|turn| {
+                                let turned: Vec<WallLoop> = loops.iter().map(|l| l.shifted(turn * std::f64::consts::TAU * r)).collect();
+                                point_on_wall(&turned, segs.iter().copied(), ends, tol).is_some()
+                            })
+                        };
+                        if let Some(turn) = turn.or_else(|| (depth < 0.0).then(|| over().or_else(side)).flatten()) {
                             let shift = turn * std::f64::consts::TAU * r;
                             let outline: Vec<WallLoop> = loops.iter().map(|l| l.shifted(shift)).collect();
                             let xs = outline.iter().flat_map(|l| l.edges.iter().map(WallEdge::bounds));
@@ -1777,12 +1789,15 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     if meets(body, &slab(out, true)?, true)? {
                         return Err(fail(UNDER_A_BOSS));
                     }
-                    if solidcraft_kernel::boolean(&cavity, body, solidcraft_kernel::BoolOp::Intersect)?.is_none() {
+                    // Under the wall's own surface, not only deeper: the cavity of a profile wholly in a
+                    // pocket can still reach the pocket's floor.
+                    let under = slab(into, false)?;
+                    if solidcraft_kernel::boolean(&under, body, solidcraft_kernel::BoolOp::Intersect)?.is_none() {
                         return Err(fail(NOT_ON_FACE));
                     }
                     // Like one that runs past the face's ends, a profile open to the cut may go
                     // through the wall. One that only comes near the cut may not.
-                    if meets(body, &slab(into, false)?, false)? {
+                    if meets(body, &under, false)? {
                         cavities.push(cavity);
                         continue;
                     }
@@ -5834,6 +5849,22 @@ mod tests {
             let want = taken([-4., 4., 5., 25.], r, (r - 1., r), &|_| Some((5. + strip, 30.)));
             let change = volume(&windowed) - volume(&result);
             assert!((change - want).abs() < 2e-5 * want + 1e-7, "a strip of {strip}: took {change}, not {want}");
+        }
+        // A disc whose middle and whose drawn start both lie in the window still finds the wall its
+        // top runs over: it takes the part of it over the window, a segment 2 high of a radius of 4.
+        let windowed = without(Vec3::new(-10., -60., 20.), Vec3::new(10., -40., 30.));
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(0., 28.), 4.), holes: vec![] };
+        let result = emboss_cylinder(&windowed, &sketch, &[disc], -1.).unwrap();
+        let segment = 16. * std::f64::consts::FRAC_PI_3 - 2. * 12_f64.sqrt();
+        let (want, change) = (segment * (r - 0.5) / r, volume(&windowed) - volume(&result));
+        assert!((change - want).abs() < 2e-5 * want, "a disc over the window's edge: took {change}, not {want}");
+        // A label wholly in a pocket 2.26 deep lies on no wall, however deep it goes, though its top
+        // runs along the pocket's own edge and another label lies on the wall.
+        let pocket = without(Vec3::new(-5., -60., 20.), Vec3::new(5., -49., 30.));
+        for depth in [-0.5, -3.] {
+            let labels = [rect(15., 30., 32., 45.), rect(-2., 2., 22., 30.)];
+            let e = emboss_cylinder(&pocket, &sketch, &labels, depth).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains(NOT_ON_FACE), "in a pocket, {depth}: {e}");
         }
     }
 
