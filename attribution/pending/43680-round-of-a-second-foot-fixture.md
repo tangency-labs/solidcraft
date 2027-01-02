@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-second-foot-beside-a-slot-0.76.0.sc` | SolidCraft | a rib on a plate between two slots with rounds of 1.892 mm at both feet, made from its numbers in the test and saved with SolidCraft 0.76.0 (#43680) | MIT OR Apache-2.0 |

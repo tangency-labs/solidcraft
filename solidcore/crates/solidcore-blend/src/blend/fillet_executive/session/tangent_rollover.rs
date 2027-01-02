@@ -3130,10 +3130,14 @@ fn sides_wholly_off(
 /// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
 /// Smooth-edge rollovers (`!onto[rail]`) are never touched.
 ///
-/// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
-/// the side edges' actual backward excursion without overshooting into unrelated parts of a
-/// face far beyond them. The probe does not read a face past its own end: an extension of a
-/// face that ends at the blended edge is not that face, so it cannot show the rail staying on it.
+/// Probing stops where the side edges' own backward excursion does: `trace_reach_along` is twice
+/// that and the radius more (`trace_reach`'s `oblique_end_reach`, `curved_concave_end_reach`). A
+/// rail that runs on past an end lies on its face only beside a side edge that comes back there.
+/// Further on it meets other parts of the face: beside a slot, the plate past the slot's end
+/// (tangency-labs/solidcraft#43680). An excursion within `tolerance`, the body's, by which
+/// [`classify`] tells a point in the face from one on its edge, is none: the edge's own ends are
+/// probed already. Rounding alone makes a square side edge come back by some 1e-15, as on a face
+/// an earlier round has cut.
 ///
 /// # Errors
 /// Those of the trace-reach setup, section solves, and point classifications.
@@ -3165,6 +3169,11 @@ fn clear_rails_entering_face_past_ends(
     if !reach_along.is_finite() || reach_along <= 0.0 {
         return Ok(());
     }
+    let radius = inputs.offsets.iter().fold(0.0, |r: f64, o| r.max(o.abs()));
+    let probe_reach = 0.5 * (reach_along - radius);
+    if probe_reach <= tolerance {
+        return Ok(());
+    }
     let p0 = curve.evaluate_point(k, ivl.min())?;
     let p1 = curve.evaluate_point(k, ivl.max())?;
     let chord = p1 - p0;
@@ -3180,12 +3189,7 @@ fn clear_rails_entering_face_past_ends(
         return Ok(());
     };
     let line = Curve::from(crate::curve::line::Line::infinite(p0, dir, 3, false));
-    // The probe lies past the blended edge's end, so it must not read past a face's own end:
-    // on a boss's foot beside a slot in a taller block, the boss ends at the edge's end while
-    // the side goes on above the slot. Read on the boss's extension, the rail would look as if
-    // it came back onto the side above the slot and the round would not rest on the slot's edge.
-    let past = [false; 2];
-    let probe_reach = 0.5 * reach_along;
+    let past = read_past(solver, inputs, onto)?;
     for (backward, seed) in [(true, first_section), (false, last_section)] {
         if !has_onto_off(wholly_off) {
             break;
