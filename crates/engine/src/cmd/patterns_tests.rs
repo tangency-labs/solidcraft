@@ -3252,6 +3252,16 @@ fn deleting_the_only_placed_part_of_a_pattern_deletes_the_part() {
     assert!(s.doc.feature(pattern).is_none());
     assert!(!s.doc.components.iter().any(|c| c.name == "Peg"));
     assert!(s.doc.configs.resting_copies.is_empty() && joint_ids(&s).is_empty());
+
+    // One that is left out, chosen by its id, goes alone: the peg that shows stays.
+    let (mut s, pattern, [_, last], _) = pegs_with_a_short_row();
+    run(&mut s, "config.row", json!({"name": "One", "values": {"param:Count": "1"}}));
+    run(&mut s, "config.activate", json!({"row": "One"}));
+    run(&mut s, "selection.delete", json!({"occurrences": [last]}));
+    assert!(s.doc.feature(pattern).is_some() && !s.doc.occurrences.iter().any(|o| o.id == last));
+    assert!(s.doc.active_occurrences().any(|o| o.name == "Peg:1"));
+    run(&mut s, "config.activate", json!({"row": "Default"}));
+    assert_eq!(placed_copies(&s, pattern).len(), 2);
 }
 
 /// #46573: the pattern edited by its picks while a row leaves a copy out: the first placement's copies stay,

@@ -249,6 +249,9 @@ impl Document {
             .collect();
         let held = |id: &ObjectId| folders.get(id);
         for (&original, &copy) in features {
+            if self.configs.patterns_to_place.contains(&original) {
+                self.configs.patterns_to_place.insert(copy);
+            }
             self.configs.clone_driven_column(Column::Suppress(copy), |column| match column {
                 Column::Suppress(id) => *id == original,
                 Column::SuppressFolder(id) => held(id).is_some_and(|(features, _)| features.contains(&original)),
@@ -309,6 +312,17 @@ impl ConfigTable {
 mod tests {
     use super::*;
     use crate::config::{ConfigFaceTarget, ConfigRow, ConfigRule, RuleCondition, RuleEffect};
+    /// #46573: what a row did to a pattern and its copies holds for the duplicate too.
+    #[test]
+    fn a_duplicate_takes_the_copies_at_rest_and_the_patterns_still_to_place() {
+        let mut d = Document::new("duplicate");
+        d.configs.patterns_to_place = BTreeSet::from([3, 4]);
+        d.configs.resting_copies = BTreeSet::from([5, 6]);
+        d.clone_suppression_configs(&BTreeMap::from([(3, 13), (8, 18)]), &BTreeMap::from([(5, 15), (9, 19)]), &BTreeMap::new()).unwrap();
+        assert_eq!(d.configs.patterns_to_place, BTreeSet::from([3, 4, 13]));
+        assert_eq!(d.configs.resting_copies, BTreeSet::from([5, 6, 15]));
+    }
+
     #[test]
     fn clone_preserves_source_variations_and_remaps_only_typed_targets_and_tokens() {
         let mut table = ConfigTable {

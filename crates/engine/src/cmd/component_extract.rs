@@ -1581,13 +1581,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
         bodies.iter().map(String::as_str).chain(removed.keys().map(|(_, name)| *name)).map(|b| (b.to_owned(), b.to_owned())).collect();
     // Joints from the component to the rest of the design stay here, so they are not copied
     let mut scope = Document { assembly: source.assembly.clone(), ..Document::default() };
-    let mapped = |o: &u64| sc.occurrences.contains_key(o) && !at_rest.contains(o);
+    let goes_along: BTreeMap<u64, u64> = sc.occurrences.iter().filter(|(o, _)| !at_rest.contains(o)).map(|(o, new)| (*o, *new)).collect();
+    let mapped = |o: &u64| goes_along.contains_key(o);
     scope.assembly.joints.retain(|j| j.a.occurrences().chain(j.b.occurrences()).all(|o| mapped(&o)));
     scope.assembly.origins.retain(|o| o.origin.occurrences().all(|o| mapped(&o)));
     scope.assembly.contact_sets.retain(|c| c.occurrences.iter().all(mapped));
     scope.assembly.exploded.retain(|v| v.moves.iter().all(|(o, _)| mapped(o)));
     let (mut notices, joints) =
-        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &sc.occurrences, &features, &body_map)?;
+        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &goes_along, &features, &body_map)?;
     // Extracted joints receive new ids. References to joints outside the extracted part go away.
     for group in &mut part.timeline_groups {
         group.joints = group.joints.iter().filter_map(|id| joints.get(id).copied()).collect();
@@ -4710,6 +4711,69 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert!(s.doc.configs.is_empty(), "undo takes the table back too");
         assert_eq!(s.doc.links.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Peg placed by a pattern `Count` = 3 times, 30 apart, in `parent` when given, and a Cap. Rows
+    /// Default and Short (2), which is active.
+    fn pegs_on_the_short_row(parent: Option<&str>) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Count", "expression": "3", "unit": ""}));
+        let mut peg = json!({"name": "Peg"});
+        if let Some(name) = parent {
+            peg["parent"] = run(&mut s, "component.create", json!({"name": name}))["component"].clone();
+        }
+        run(&mut s, "component.create", peg);
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Peg"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": "Cap", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 50, 0], "radius": 5, "height": 4, "body_name": "Cap"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": "Count", "spacing1": 30}));
+        if parent.is_none() {
+            let (a, b) = (json!({"occurrence": "Peg:3", "face": [60, 0, 10]}), json!({"occurrence": "Cap", "face": [0, 50, 0]}));
+            run(&mut s, "joint.create", json!({"type": "rigid", "a": a, "b": b, "name": "Cap on last peg"}));
+        }
+        run(&mut s, "config.configure", json!({"params": ["Count"]}));
+        run(&mut s, "config.row", json!({"name": "Short", "values": {"param:Count": "2"}}));
+        run(&mut s, "config.activate", json!({"row": "Short"}));
+        s
+    }
+
+    fn placed_pegs(s: &Session) -> usize {
+        let peg = s.doc.components.iter().find(|c| c.name == "Peg").unwrap().id;
+        s.doc.active_occurrences().filter(|o| o.component == peg).count()
+    }
+
+    /// #46573: a linked design saved on a row that leaves out a pattern's copy: Break Link brings the copy
+    /// and the joint on it in with the table, and the other row places it.
+    #[test]
+    fn break_link_keeps_the_joint_on_a_copy_the_active_row_leaves_out() {
+        let dir = folder("break-link-copy-at-rest");
+        let file = dir.join("pegs.sc");
+        run(&mut pegs_on_the_short_row(None), "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].clone();
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], json!(true), "{out}");
+        assert_eq!((placed_pegs(&s), s.doc.assembly.joints.len()), (2, 1), "{out}");
+        run(&mut s, "config.activate", json!({"row": "Default"}));
+        assert_eq!((placed_pegs(&s), s.doc.assembly.joints.len()), (3, 1));
+        assert!(s.doc.configs.resting_copies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #46573: a part is extracted while a row leaves out a copy inside it whose pattern stands outside:
+    /// the new design has the two pegs that show.
+    #[test]
+    fn extract_leaves_a_copy_behind_that_a_row_leaves_out() {
+        let dir = folder("extract-copy-at-rest");
+        let mut s = pegs_on_the_short_row(Some("Rack"));
+        let file = dir.join("rack.sc");
+        run(&mut s, "component.extract", json!({"component": "Rack", "path": file}));
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert_eq!((placed_pegs(&part), part.doc.occurrences.len()), (2, 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
