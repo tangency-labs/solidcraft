@@ -486,8 +486,8 @@ pub(super) struct ContactGeometry {
 }
 
 /// What was last found of each pair of bodies (by index), with the frames that placed them then. A
-/// geometry's bodies never change, so the same frames, to the bit, place the same solids and give the
-/// same answer again.
+/// geometry's bodies never change, so frames that place the two as they stood to each other
+/// ([`carried_together`]) give the same answer again.
 #[derive(Clone, Default)]
 struct Measured {
     /// How deep they pass into each other, and the work it took.
@@ -594,6 +594,31 @@ fn same_bits(x: &Mat, y: &Mat) -> bool {
 /// far from the origin errs towards checking a pair (an intersection more), never towards skipping one.
 fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
     p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+}
+
+/// Whether frames `to` place two bodies as `from` did but for one rigid motion of both: neither
+/// moved, or one carries the other (a carriage and the screws in it). How deep the two pass into
+/// each other, and the volume they share, are then the same. Compared with the tolerance of
+/// [`placed_otherwise`], and by where the second body, in the box `local` of its own frame, stands
+/// seen from the first: no corner of it more than 1e-6 mm away, as a turn too small for the frames'
+/// numbers to tell moves what is far from the frame's origin. `false` when it can't be told.
+fn carried_together(from: (&Mat, &Mat), to: (&Mat, &Mat), local: &Aabb3) -> bool {
+    if same_bits(from.0, to.0) && same_bits(from.1, to.1) {
+        return true;
+    }
+    let (Some(a_from), Some(a_to)) = (mat_inverse(from.0), mat_inverse(to.0)) else { return false };
+    let finite = |m: &Mat| m.iter().flatten().all(|v| v.is_finite());
+    let (p, q) = (mat_mul(&a_from, from.1), mat_mul(&a_to, to.1));
+    // The furthest any point of the box moves is how far one of its corners does.
+    let stays = || box_corners(*local).into_iter().all(|corner| apply_point(&p, corner).dist(apply_point(&q, corner)) <= 1e-6);
+    finite(&p) && finite(&q) && !placed_otherwise(&p, &q) && stays() && solidcraft_kernel::affine::is_rigid(&mat_mul(to.0, &a_from), 1e-9, 1e-9)
+}
+
+/// Whether a volume kept in [`Measured`] is that of the two bodies where frames `to` place them. One
+/// that could not be worked out is kept only for where they stood: far from the origin an intersection
+/// fails that succeeds nearer.
+fn volume_stands((a, b, volume): &(Mat, Mat, std::result::Result<f64, String>), to: (&Mat, &Mat), local: &Aabb3) -> bool {
+    (same_bits(a, to.0) && same_bits(b, to.1)) || (volume.is_ok() && carried_together((a, b), to, local))
 }
 
 /// Where the bodies of a contact geometry reach at the two ends of a drive: the box around them all, around
@@ -987,12 +1012,18 @@ fn volume_or_why(
 /// around them. One implementation for the checks that prefilter pairs by exact boxes apart.
 pub(super) fn world_box(local: Aabb3, frame: &Mat) -> Aabb3 {
     let mut world = Aabb3::EMPTY;
-    for c in 0..8 {
-        let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-        let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-        world.add(solidcraft_doc::apply_point(frame, corner));
+    for corner in box_corners(local) {
+        world.add(apply_point(frame, corner));
     }
     world
+}
+
+/// The eight corners of a box.
+fn box_corners(b: Aabb3) -> [Vec3; 8] {
+    std::array::from_fn(|c| {
+        let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+        Vec3::new(pick(1, b.min.x, b.max.x), pick(2, b.min.y, b.max.y), pick(4, b.min.z, b.max.z))
+    })
 }
 
 /// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
@@ -2015,7 +2046,9 @@ impl ContactGeometry {
     }
 
     /// The exact shared volume of bodies `ia` and `ib` placed as in `doc`: 0 when their boxes
-    /// are apart, else one intersection taken from `booleans`.
+    /// are apart, else one intersection taken from `booleans`. Bodies that stand to each other as
+    /// they stood when they were last intersected ([`carried_together`]) are not intersected again,
+    /// and count against `booleans` all the same.
     fn bodies_volume(&self, (ia, ib): (usize, usize), doc: &Document, booleans: &mut usize, max_booleans: usize) -> std::result::Result<f64, String> {
         let (Some(ba), Some(bb)) = (self.bodies.get(ia), self.bodies.get(ib)) else {
             return Ok(0.0);
@@ -2028,7 +2061,7 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        let known = |v: &(Mat, Mat, _)| same_bits(&v.0, &fa) && same_bits(&v.1, &fb);
+        let known = |v: &(Mat, Mat, _)| volume_stands(v, (&fa, &fb), &bb.exact_box);
         if let Some((_, _, volume)) = self.measured.volumes.borrow().get(&(ia, ib)).filter(|v| known(v)) {
             return volume.clone();
         }
@@ -2092,10 +2125,16 @@ impl ContactGeometry {
             if !(xa.meets(&xb) && xa.may_penetrate(&xb, tol)) {
                 continue;
             }
-            let here = |xa: &Mat, xb: &Mat| same_bits(xa, fa) && same_bits(xb, fb);
-            let volume = self.measured.volumes.borrow().get(&bodies).filter(|v| here(&v.0, &v.1)).map(|v| v.2.clone());
-            let cost =
-                self.measured.depths.borrow().get(&bodies).filter(|d| here(&d.0, &d.1) && d.2.tolerance.to_bits() == tol.to_bits()).map(|d| d.3);
+            // (Their boxes overlap here, so what took work, or was left open, is found again: `depth_within`.)
+            let here = |xa: &Mat, xb: &Mat| carried_together((xa, xb), (fa, fb), &bb.exact_box);
+            let volume = self.measured.volumes.borrow().get(&bodies).filter(|v| volume_stands(v, (fa, fb), &bb.exact_box)).map(|v| v.2.clone());
+            let cost = self
+                .measured
+                .depths
+                .borrow()
+                .get(&bodies)
+                .filter(|d| d.3 > 0 && d.2.tolerance.to_bits() == tol.to_bits() && here(&d.0, &d.1))
+                .map(|d| d.3);
             let open = cost.is_some() || self.measured.open.borrow().get(&bodies).is_some_and(|o| here(&o.0, &o.1));
             // Found before, at this very placement: all the walk asks.
             if cost.is_some_and(|cost| cost <= QUICK_DEPTH_WORK || volume.is_some()) || (open && volume == Some(Ok(0.0))) {
@@ -2184,9 +2223,12 @@ impl ContactGeometry {
         }
     }
 
-    /// Bracket the depth of the bodies of pair `i` in the given placement. A
-    /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
-    /// as it was then (a part held still while another moves): its work is counted all the same.
+    /// Bracket the depth of the bodies of pair `i` in the given placement. A pair whose bodies
+    /// stand to each other as they stood when it was last measured ([`carried_together`]) is
+    /// answered as it was then (two parts held still while another moves, or a part and the one
+    /// that carries it), and the work that took is counted again. Not where the boxes of the two, as
+    /// they stand now, are apart or overlap by no more than the tolerance: the kernel tells such a
+    /// pair by its boxes, for no work, so it is asked.
     fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
         self.depth_within(i, frames, work, budget, tolerance, usize::MAX)?.ok_or_else(|| limit(OUT_OF_COLLISION_WORK))
     }
@@ -2210,8 +2252,9 @@ impl ContactGeometry {
             return self.depth(i, frames, work, budget, None).map(Some);
         }
         let here = self.pair_bodies(i).and_then(|(a, b)| Some(((a, b), (*frames.get(a)?, *frames.get(b)?))));
-        let still = here
-            .is_some_and(|(pair, (fa, fb))| self.measured.open.borrow().get(&pair).is_some_and(|(xa, xb)| same_bits(xa, &fa) && same_bits(xb, &fb)));
+        let still = here.is_some_and(|(pair, (fa, fb))| {
+            self.measured.open.borrow().get(&pair).is_some_and(|(xa, xb)| self.as_it_stood(pair, (xa, xb), (&fa, &fb), self.depth_tolerance(pair)))
+        });
         if !still {
             if let Some(depth) = self.depth_within(i, frames, work, budget, None, QUICK_DEPTH_WORK)? {
                 return Ok(Some(depth));
@@ -2227,6 +2270,18 @@ impl ContactGeometry {
         }
         *work += QUICK_DEPTH_WORK;
         Ok(None)
+    }
+
+    /// Whether a search of the bodies `pair` that took work where frames `from` placed them finds the same
+    /// where `to` does: they stand to each other as they stood, and their boxes still overlap by more than
+    /// `tol`, so the kernel does not tell them by these alone.
+    fn as_it_stood(&self, pair: (usize, usize), from: (&Mat, &Mat), to: (&Mat, &Mat), tol: f64) -> bool {
+        let (Some(a), Some(b)) = (self.bodies.get(pair.0), self.bodies.get(pair.1)) else { return false };
+        let searched = || {
+            let (xa, xb) = (world_box(a.exact_box, to.0), world_box(b.exact_box, to.1));
+            xa.meets(&xb) && xa.may_penetrate(&xb, tol)
+        };
+        (same_bits(from.0, to.0) && same_bits(from.1, to.1)) || (carried_together(from, to, &b.exact_box) && searched())
     }
 
     /// [`ContactGeometry::depth`], or `None` when the search is still open after `most` work, which is then
@@ -2247,7 +2302,11 @@ impl ContactGeometry {
         let tol = tolerance.unwrap_or_else(|| self.depth_tolerance((*a, *b)));
         if let Some((depth, cost)) = self.measured.depths.try_borrow().ok().and_then(|m| {
             m.get(&(*a, *b))
-                .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
+                .filter(|(xa, xb, depth, cost)| {
+                    let same = same_bits(xa, fa) && same_bits(xb, fb);
+                    // (One told by its boxes says nothing of the work where the boxes overlap.)
+                    depth.tolerance.to_bits() == tol.to_bits() && (same || (*cost > 0 && self.as_it_stood((*a, *b), (xa, xb), (fa, fb), tol)))
+                })
                 .map(|k| (k.2, k.3))
         }) {
             // What took more than `most` is open to a short search, remembered or not: the work counted does
@@ -2281,7 +2340,11 @@ impl ContactGeometry {
             return Err(limit(OUT_OF_COLLISION_WORK));
         }
         let Some(depth) = ContactDepth::told(&depth, tol) else { return Err(limit("unsupported contact depth result")) };
-        if let Ok(mut m) = self.measured.depths.try_borrow_mut() {
+        // A pair told by its boxes does not push out the measure of one that took work: carried back
+        // to where the boxes overlap, it is answered by that.
+        if let Ok(mut m) = self.measured.depths.try_borrow_mut()
+            && (cost > 0 || m.get(&(*a, *b)).is_none_or(|kept| kept.3 == 0))
+        {
             m.insert((*a, *b), (*fa, *fb, depth, cost));
         }
         Ok(Some(depth))
