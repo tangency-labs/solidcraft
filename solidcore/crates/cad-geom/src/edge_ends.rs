@@ -31,6 +31,9 @@ pub fn same_place(p: Vec2, q: Vec2, rel: f64) -> bool {
 /// alike, or where one of them is still at its place. They are swapped where each lies just where
 /// the other did.
 ///
+/// Both ends moved alike where the way from one to the other is the same as before. That is told to
+/// within `rel` times one plus the edge's length, however far the edge went.
+///
 /// `None` where the places don't say: an edge that turned and moved, and one whose ends moved alike
 /// only when they are taken the other way round. The latter is an edge read from its other end that
 /// also moved, or one that turned half way round.
@@ -38,10 +41,11 @@ pub fn same_place(p: Vec2, q: Vec2, rel: f64) -> bool {
 pub fn ends_now(was: [Vec2; 2], now: [Vec2; 2], rel: f64) -> Option<EndsNow> {
     let ([a, b], [a_now, b_now]) = (was, now);
     let near = |p: Vec2, q: Vec2| same_place(p, q, rel);
-    if near(b_now - a, a_now - b) {
+    let along = b - a;
+    if near(a_now - b_now, along) {
         return (near(a, b_now) && near(b, a_now)).then_some(EndsNow::Swapped);
     }
-    let in_order = near(a_now - a, b_now - b) || near(a, a_now) || near(b, b_now);
+    let in_order = near(b_now - a_now, along) || near(a, a_now) || near(b, b_now);
     in_order.then_some(EndsNow::InOrder)
 }
 
@@ -75,6 +79,28 @@ mod tests {
         ] {
             let now = [Vec2::from(from), Vec2::from(to)];
             assert_eq!(ends_now(was, now, REL), wanted, "{from:?} to {to:?}");
+        }
+    }
+
+    /// Whether an edge only moved is told by its own length, not by how far it went. 1e6 to the right,
+    /// where 1e-6 of the way is 1, an edge 30 long that is 30.5 long there has changed, and one 0.4 long
+    /// is still told from the same edge read from its other end.
+    #[test]
+    fn an_edge_that_went_far_is_compared_by_its_own_length() {
+        let far = 1e6;
+        for (length, from, to, wanted) in [
+            (30.0, 0.0, 30.0, Some(EndsNow::InOrder)),
+            (30.0, 0.0, 30.5, None),
+            (0.4, 0.0, 0.4, Some(EndsNow::InOrder)),
+            (0.4, 0.4, 0.0, None),
+        ] {
+            let was = [Vec2::new(0.0, 0.0), Vec2::new(0.0, length)];
+            let now = [Vec2::new(far, from), Vec2::new(far, to)];
+            assert_eq!(
+                ends_now(was, now, REL),
+                wanted,
+                "{length} long, now from {from} to {to}"
+            );
         }
     }
 

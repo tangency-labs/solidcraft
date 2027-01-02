@@ -13,6 +13,7 @@ use solidcraft_sketch::{
     solve_with, turns_a_corner,
 };
 
+use super::optional_flag;
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
 use crate::schema::parameters::{
@@ -144,13 +145,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&USERS_CONTRACT)
         .output(output_schema_for::<ParamUsersResult>)
-        .params("name → users (parameters, feature inputs, dimensions) and the features it drives"),
+        .params("name → users (parameters, feature inputs, dimensions, sketches on drawing sheets) and the features it drives"),
     CommandSpec::new("parameters.graph", "Parameter Graph", crate::checked!("parameters.graph", graph))
         .icon("graph")
         .noundo()
         .contract(&GRAPH_CONTRACT)
         .output(output_schema_for::<ParamGraphResult>)
-        .params("→ nodes, edges [user, used] (users include Feature:<name>), cycles, errors"),
+        .params("→ nodes, edges [user, used] (users include Feature:<name> and Drawing:<name>), cycles, errors"),
     CommandSpec::new("parameters.export", "Export Parameters", crate::checked!("parameters.export", export))
         .icon("export")
         .noundo()
@@ -165,7 +166,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
+        .params(
+            "text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing \
+             → imported: [name], errors, switched?: [{feature, name, suppressed}] (the configuration rules run, and their limits marked \
+             enforce_on_edit hold, as for parameters.change), mate_warnings?: [one line for each assembly joint that held before and no longer \
+             does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; \
+             left out when every joint holds]",
+        ),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -1223,7 +1230,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.favorite";
     let name = param_name(cmd, p)?.to_string();
-    let favorite = bool_(p, "favorite").unwrap_or(true);
+    let favorite = optional_flag(p, "favorite", true, cmd)?;
     s.doc_mut().set_favorite(&name, favorite)?;
     reply(cmd, ParamFavorited { name, favorite, param_warnings: Vec::new() })
 }
@@ -1428,10 +1435,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     let names = s.doc_mut().import_params(&text)?;
+    // The configuration rules apply to imported values as they do to `parameters.change`.
+    let switched = switch_by_rules(s, &before);
+    s.doc.check_edit_limits()?;
     move_sketches_as_a_change(s, &names, &before);
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), switched, param_warnings: Vec::new(), mate_warnings })
 }
 
 /// Two sketch steps `parameters.change` takes before the rebuild, for the imported parameters

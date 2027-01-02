@@ -26,6 +26,16 @@ pub fn assistant_dir() -> PathBuf {
     data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| solidcraft_io::vfs::temp_dir().join("solidcraft-agent-chat"))
 }
 
+/// What an agent is told after it saved a design in the system's temporary folder `temp` (#35583):
+/// the design is saved, but it is not safe there, and belongs in one of the user's folders.
+pub fn saved_in_temp_dir_warning(temp: &Path) -> String {
+    format!(
+        "Saved in the system's temporary folder ({}). The system may delete files there. \
+         To keep the design, save it in one of the user's own folders.",
+        temp.display()
+    )
+}
+
 /// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with
 /// every message of the Assistant, and the recovery and scratch folders, which MCP servers up to
 /// 0.75 sent along with the named ones) and those a person named second: only a named one opens the

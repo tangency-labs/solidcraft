@@ -11,6 +11,7 @@ mod merge_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
+mod slide_panel;
 mod smooth_panel;
 
 /// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
@@ -21,6 +22,7 @@ const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continu
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
     AddFace,
+    Bevel,
     Bridge,
     Collapse,
     EditCurve,
@@ -37,6 +39,7 @@ pub(super) enum Mode {
     Pipe,
     Pull,
     Revolve,
+    SlideEdge,
     Smooth,
     Straighten,
     Surface,
@@ -48,6 +51,7 @@ impl Mode {
     fn title(self) -> &'static str {
         match self {
             Self::AddFace => "forms.prototype.add_face",
+            Self::Bevel => "forms.bevel.bevel",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EditCurve => "forms.edit_curve.title",
@@ -64,6 +68,7 @@ impl Mode {
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
             Self::Revolve => "cmd.form.revolve",
+            Self::SlideEdge => "forms.slide.slide_edge",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -128,6 +133,7 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     merge: Option<merge_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
+    slide: Option<slide_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     curve: Option<curve_panel::Inputs>,
     /// Add face's picked points, in order around the new face.
@@ -208,6 +214,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
     match tool {
         "add_face" => Some(Mode::AddFace),
+        "bevel_edges" => Some(Mode::Bevel),
         "thicken" => Some(Mode::Thicken),
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
@@ -218,6 +225,7 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "unweld" => Some(Mode::Unweld),
         "collapse" => Some(Mode::Collapse),
         "erase_and_fill" => Some(Mode::EraseFill),
+        "slide_edge" => Some(Mode::SlideEdge),
         _ => None,
     }
 }
@@ -226,7 +234,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    if form.profile.is_some()
+        && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull | Mode::SlideEdge))
     {
         return Some("forms.prototype.surface_fixed_grid");
     }
@@ -260,10 +269,12 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Inset | Mode::Thicken | Mode::Weld | Mode::MergeEdge)) {
+    if form.hierarchy.is_some()
+        && matches!(mode, Some(Mode::AddFace | Mode::Bevel | Mode::Inset | Mode::MergeEdge | Mode::SlideEdge | Mode::Thicken | Mode::Weld))
+    {
         return Some("forms.prototype.base_tool_required");
     }
-    if matches!(mode, Some(Mode::AddFace | Mode::Inset)) && form.matching.is_some() {
+    if matches!(mode, Some(Mode::AddFace | Mode::Bevel | Mode::Inset)) && form.matching.is_some() {
         return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
@@ -334,6 +345,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     {
         return Some("forms.fill.select_rim");
     }
+    if mode == Mode::Bevel && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
+    }
     if mode == Mode::Thicken && controls::source_closed(app) == Some(true) {
         return Some("forms.prototype.open_surface_required");
     }
@@ -350,6 +364,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
         if form.hierarchy.is_some() && app.forms_prototype.elements.iter().any(|element| !matches!(element, Element::Face(_))) {
             return Some("forms.fill.erase_faces_only");
         }
+    }
+    if mode == Mode::SlideEdge && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
     }
     if mode == Mode::Unweld && (controls::source_closed(app) == Some(false) || tool_selection(app, mode).0.is_empty()) {
         return Some("forms.prototype.unweld_seam_required");
@@ -433,7 +450,13 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let Some(form) = &app.session.forms_prototype else { return };
     let bounds: solidcraft_engine::geom::Aabb3 = form.cage.points.iter().copied().collect();
     let size = bounds.size();
-    let distance = if mode == Mode::Inset { inset_panel::START.to_owned() } else { (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string() };
+    let largest = size.x.max(size.y).max(size.z);
+    let distance = match mode {
+        Mode::Inset => inset_panel::START.to_owned(),
+        // A band starts narrow: a fiftieth of the Form's size, where a thickness starts at a tenth.
+        Mode::Bevel => (largest / 50.0).max(0.1).to_string(),
+        _ => (largest * 0.1).max(0.1).to_string(),
+    };
     let local_bridge = mode == Mode::Bridge && form.hierarchy.is_some();
     let mut vertices: Vec<usize> = if mode == Mode::Fill && form.hierarchy.is_some() {
         app.forms_prototype.elements.iter().filter_map(|element| if let Element::Vertex(id) = element { Some(*id) } else { None }).collect()
@@ -458,6 +481,13 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let merge_across = merge.as_ref().is_some_and(merge_panel::Inputs::one_run);
     let (direction, controls) = controls::projection_settings(app);
     let (edges, faces) = tool_selection(app, mode);
+    let slide = match (mode == Mode::SlideEdge).then(|| slide_panel::Inputs::new(app, &edges)).transpose() {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            app.set_status(error, true);
+            return;
+        }
+    };
     let first_openings = if mode == Mode::Match {
         solidcraft_engine::doc::forms::match_openings(&form.cage, form.hierarchy.as_ref()).unwrap_or_default()
     } else {
@@ -580,6 +610,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         merge,
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
+        slide,
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
@@ -672,6 +703,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Pull {
         return pull_panel::params(app, state);
+    }
+    if state.mode == Mode::SlideEdge {
+        return slide_panel::params(app, state);
     }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
@@ -778,6 +812,14 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
             "points":if state.controls{"control"}else{"surface"},"direction":direction.map(|d|[d.x,d.y,d.z]),
             "origin":state.pivot.map(|p|[p.x,p.y,p.z]),
         }}));
+    }
+    if state.mode == Mode::Bevel {
+        let width = controls::number(app, &state.distance, solidcraft_engine::doc::expr::Kind::Length)
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        if !width.is_finite() || width < solidcraft_feature_forms::bevel::MIN_WIDTH {
+            return Err(tr!(app, "forms.bevel.width_range").to_owned());
+        }
+        return Ok(json!({"topology":{"tool":"bevel_edges","edges":state.edges,"distance":width}}));
     }
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
         let tolerance = controls::tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
@@ -978,6 +1020,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
     }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::show(app, ui, state);
+    }
     if state.mode == Mode::Interpolate {
         interpolate_panel::show(app, ui, state);
     }
@@ -1157,6 +1202,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Weld {
         show_weld(app, ui, state);
     }
+    if state.mode == Mode::Bevel {
+        crate::ui_kit::expr_row_as(ui, tr!(app, "forms.bevel.width"), "forms_bevel_width", &mut state.distance);
+        ui.add(egui::Label::new(tr!(app, "forms.bevel.help")).wrap());
+    }
     if state.mode == Mode::Thicken {
         let label = tr!(app, "forms.prototype.thickness").to_owned();
         crate::ui_kit::row(ui, &label, |ui| {
@@ -1272,6 +1321,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::Pull {
         pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::pointer(ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1657,6 +1711,72 @@ mod tests {
         update_request(state, Ok(b), 2.0);
         assert_eq!(state.error.as_deref(), Some(failure.as_str()));
         assert!(!can_apply(state));
+    }
+    /// The button, the picked loop and Undo on screen are in the scenario `forms_bevel_edge`.
+    #[test]
+    fn bevel_panel_requests_the_picked_edges_and_width_and_applies_one_edit() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        let undo = app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        // No edge picked: the button says so, and the tool does not start.
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), Some("forms.prototype.select_edges_for_tool"));
+        start(&mut app, Mode::Bevel);
+        assert!(!active(&app));
+        // The loop of four edges at x = 0.
+        let cage = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        let mut seam: Vec<_> = cage.edges().unwrap().into_iter().filter(|e| e.iter().all(|&v| cage.points[v].x == 0.0)).collect();
+        seam.sort_unstable();
+        assert_eq!(seam.len(), 4);
+        app.forms_prototype.elements.extend(seam.iter().map(|&edge| Element::Edge(edge)));
+        selection::sync(&mut app);
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), None);
+        start(&mut app, Mode::Bevel);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        state.edges.sort_unstable();
+        // The width starts at a fiftieth of the Form's 40 mm.
+        assert_eq!(params(&app, &state).unwrap(), json!({"topology":{"tool":"bevel_edges","edges":seam,"distance":0.8}}));
+        for (width, refusal) in [
+            ("0", "forms.bevel.width_range"),
+            ("-1", "forms.bevel.width_range"),
+            ("0.0005", "forms.bevel.width_range"),
+            ("wide", "forms.prototype.invalid_number"),
+        ] {
+            state.distance = width.into();
+            assert_eq!(params(&app, &state).unwrap_err(), app.tr_by_id(refusal));
+        }
+        // The x of the points the band adds to the box's 20, in order.
+        let added = |app: &SolveApp| {
+            let mut xs: Vec<f64> = app.session.forms_prototype.as_ref().unwrap().cage.points[20..].iter().map(|p| p.x).collect();
+            xs.sort_by(f64::total_cmp);
+            xs
+        };
+        // 2 mm: four points 2 mm to each side of the loop.
+        let band = [-2.0, -2.0, -2.0, -2.0, 2.0, 2.0, 2.0, 2.0];
+        state.distance = "2 mm".into();
+        let given = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        compute_sync(&mut app, &mut state, given.clone());
+        assert!(can_apply(&state));
+        assert_eq!(added(&app), band);
+        // The box's sections are 10 mm apart: a band of 10 mm is refused with the width that
+        // fits, cannot be applied, and leaves the last preview.
+        state.distance = "10 mm".into();
+        let wide = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(wide.clone()), 1.0);
+        compute_sync(&mut app, &mut state, wide);
+        assert!(state.error.as_deref().is_some_and(|error| error.ends_with("the largest width that fits is 9.999 mm")), "{:?}", state.error);
+        assert!(!can_apply(&state));
+        assert_eq!(added(&app), band);
+        update_request(&mut state, Ok(given), 2.0);
+        assert!(can_apply(&state));
+        app.forms_prototype.tool_panel = Some(state);
+        assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], undo + 1);
+        assert_eq!(added(&app), band);
+        // A refined Form has no base cage to bevel.
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        assert_eq!(unavailable(&app, Mode::Bevel), Some("forms.prototype.base_tool_required"));
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), Some("forms.prototype.base_tool_required"));
     }
     #[test]
     fn tool_entry_rechecks_refinement_and_undo_without_mutating_a_refused_edit() {
@@ -2660,6 +2780,8 @@ mod tests {
         let form = app.session.forms_prototype.as_ref().unwrap();
         assert!(form.matching.is_some());
         assert!(form.match_report.as_ref().unwrap().position_mm <= 0.001);
+        // A bevel adds points, which a matched opening does not take.
+        assert_eq!(unavailable(&app, Mode::Bevel), Some("forms.symmetry.detach_match"));
         assert_eq!(app.session.doc.features.len(), 1);
         cancel(&mut app);
         assert!(!matching(&app));

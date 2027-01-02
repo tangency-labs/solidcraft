@@ -190,6 +190,31 @@ fn form(curve: &Curve) -> Option<Form<'_>> {
         .then(|| Form::Spline(spline, OnceCell::new()))
 }
 
+/// [`Curve::piece_tube`] for many pieces of one curve, which is read once for all of them.
+pub(crate) struct PieceTubes<'c>(Form<'c>);
+
+impl<'c> PieceTubes<'c> {
+    /// Of `curve`; `None` for a kind without a hull.
+    pub(crate) fn of(curve: &'c Curve) -> Option<Self> {
+        form(curve).map(Self)
+    }
+
+    /// [`Curve::piece_tube`] over `[a, b]`.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub(crate) fn over(&self, a: f64, b: f64) -> Result<Option<([Vec3; 2], f64)>> {
+        if !(a.is_finite() && b.is_finite() && a <= b) {
+            return Ok(None);
+        }
+        Ok(ignored(self.0.tube(a, b))?
+            .flatten()
+            .filter(|t| t.rho.is_finite())
+            .map(|t| ([t.a, t.b], t.rho)))
+    }
+}
+
 /// A whole native piece's convex hull, including each coordinate's outward
 /// rounding allowance. No sampled or approximation box participates in separation.
 fn native_piece_box(curve: &Curve, domain: &Extent1d) -> Option<Extent3d> {
@@ -1086,16 +1111,7 @@ impl Curve {
     ///
     /// The kernel's cancellation.
     pub(crate) fn piece_tube(&self, a: f64, b: f64) -> Result<Option<([Vec3; 2], f64)>> {
-        if !(a.is_finite() && b.is_finite() && a <= b) {
-            return Ok(None);
-        }
-        let Some(form) = form(self) else {
-            return Ok(None);
-        };
-        Ok(ignored(form.tube(a, b))?
-            .flatten()
-            .filter(|t| t.rho.is_finite())
-            .map(|t| ([t.a, t.b], t.rho)))
+        PieceTubes::of(self).map_or(Ok(None), |tubes| tubes.over(a, b))
     }
 }
 

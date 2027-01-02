@@ -397,6 +397,45 @@ fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
     }
 }
 
+/// #44924: `plate-side-by-two-feet-refused-0.72.1.sc` opens with P kept as 0.72.1 saved it, its side
+/// moved, 11284.415251, as OffsetFace1 can't be rebuilt. Without that step the plate is as it was
+/// before the move (the second of `a_side_that_would_leave_its_corner_behind_is_refused`). Deleted or
+/// suppressed, the step leaves the kept body as it is: the reply says so and names Use Rebuilt Body,
+/// as the window does. Saved and opened again, the open says so too. Use Rebuilt Body then shows the
+/// plate before the move, and nothing is said of a kept body any more.
+#[test]
+fn a_plate_kept_as_saved_says_so_once_its_refused_step_is_taken_out() {
+    let round = |y| Boss { b: 7.449, h: 8.0, f: 0.453, x: 16.21, y, chamfer: false };
+    let unmoved = volume(&mut Plate { l: 49.14, w: 30.59, t: 6.29, c: 11.99, bosses: &[round(5.714), round(-5.714)] }.made());
+    let saved = 11_284.415_251;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-side-by-two-feet-refused-0.72.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.sc");
+    let said = |reply: &Value| reply["warnings"].to_string();
+    for (command, params) in
+        [("timeline.delete", json!({"feature": "OffsetFace1"})), ("timeline.suppress", json!({"feature": "OffsetFace1", "suppressed": true}))]
+    {
+        let mut s = Session::default();
+        let opened = said(&run(&mut s, "doc.open", json!({"path": path})));
+        assert!(opened.contains("OffsetFace1 can't be rebuilt") && opened.contains("Use Rebuilt Body"), "{opened}");
+        let taken_out = said(&run(&mut s, command, params));
+        assert!(taken_out.contains("P is kept as it was saved") && taken_out.contains("timeline.use_rebuilt"), "{command}: {taken_out}");
+        assert_eq!(s.take_ignored_edits(), ["P"], "{command}: the window is told");
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{command}: {}", volume(&mut s));
+        run(&mut s, "file.save_as", json!({"path": again}));
+
+        let mut s = Session::default();
+        let opened = said(&run(&mut s, "doc.open", json!({"path": again})));
+        assert!(opened.contains("The body as it was saved is kept") && opened.contains("Use Rebuilt Body"), "{command}, opened again: {opened}");
+        assert!((volume(&mut s) - saved).abs() < 1e-5, "{command}, opened again: {}", volume(&mut s));
+        let used = run(&mut s, "timeline.use_rebuilt", json!({}));
+        assert!(rel(volume(&mut s), unmoved) < 1e-7 && used.get("warnings").is_none(), "{command}: {} for {unmoved}, {used}", volume(&mut s));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let opened = run(&mut Session::default(), "doc.open", json!({"path": again}));
+        assert!(opened.get("warnings").is_none(), "{command}, rebuilt: {opened}");
+    }
+}
+
 /// #41440: a slot cuts through the plate's other corner before the side moves. That corner's round is
 /// in two pieces, none a round between the two sides any more, and the slot is no round hole that is
 /// filled for the move (#41724). The side moved without the round once the boss's foot round came

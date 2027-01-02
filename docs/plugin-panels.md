@@ -273,7 +273,7 @@ and any design view frame. In a headless session without a camera, it reports th
 
 A panel can request `view@0.1` and declare
 `"listeners": [{"entry": "refresh", "on": ["view.changed"]}]` in `runtime`.
-The capability appears in installation review. Older hosts refuse it through the
+Installation review says that the entry refreshes when the view comes to rest. Older hosts refuse it through the
 usual unsupported-capability message. The listener entry must have `effect: "read"`;
 it can query `view.camera` and update its own panel data, but cannot edit or write files.
 View changes settle for 100 ms before delivery. Only open panels or workspaces
