@@ -7393,7 +7393,8 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
 /// Yes while components were moved without capturing their positions, except for the commands
 /// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
-/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+/// an assembly together moves parts, and asking at every joint only got in the way (#26617). Nor
+/// does entering Assemble mode ask, where parts are moved on and nothing of the design changes (#42112).
 ///
 /// A command that only reads the design never asks (#31977); where a moved component sits makes
 /// no difference to it. That is one its specification declares read-only (Measure, Inspect
@@ -7406,10 +7407,17 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
 }
 
 /// [`needs_capture`] with a dragged part's release still computing applied first: the design does
-/// not have its move yet, and a file saved without the question would not hold it.
+/// not have its move yet, and a file saved without the question would not hold it. With Move/Copy's Add to
+/// Timeline off a moved component is kept where it stands instead, without an entry and without a question
+/// (#42112). A driven joint still asks, as driving one is often only a look, and so does a move that needs
+/// an entry to follow its parameter.
 pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
     if changes_or_writes(what) {
         crate::joint_drag::land(app);
+    }
+    if !app.preferences.capture_in_timeline && needs_capture(app, what) && app.session.uncaptured_joint_count() == 0 {
+        let (command, params) = crate::dialogs_move::capture_command(false);
+        drop(app.run(&command, params));
     }
     needs_capture(app, what)
 }
@@ -7422,7 +7430,8 @@ fn changes_or_writes(what: &str) -> bool {
     !reads
         && !matches!(
             what,
-            "component.capture_position"
+            "assemble.begin"
+                | "component.capture_position"
                 | "component.revert_position"
                 | "occurrence.move"
                 | "occurrence.align"

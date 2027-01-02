@@ -2070,12 +2070,52 @@ fn a_move_is_kept_without_a_timeline_entry_when_add_to_timeline_is_off() {
     assert!((stored(&h) - 15.0).abs() < 1e-9, "the design holds the new place: {}", stored(&h));
     assert_eq!(h.app.session.doc.features.len(), features, "no entry");
 
-    // The question before a save or a joint keeps to the same choice.
-    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
-    h.app.start("solid.extrude");
-    crate::browser::answer_capture(&mut h.app, "capture").unwrap();
-    assert!(h.app.session.pending_moves.is_empty() && (stored(&h) - 20.0).abs() < 1e-9, "{}", stored(&h));
-    assert_eq!(h.app.session.doc.features.len(), features, "no entry from the question either");
+    // A move left to be captured later is kept the same way, without a question, by what asked before.
+    for (k, what) in ["solid.extrude", crate::browser::SAVE, "assemble.finish"].into_iter().enumerate() {
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [5, 0, 0], "capture": false})).unwrap();
+        assert!(!h.app.session.pending_moves.is_empty(), "{what}: moved, not captured");
+        assert!(!crate::browser::asks_capture(&mut h.app, what), "{what} asks");
+        let place = 20.0 + 5.0 * k as f64;
+        assert!(h.app.session.pending_moves.is_empty() && (stored(&h) - place).abs() < 1e-9, "{what}: {}", stored(&h));
+        assert_eq!(h.app.session.doc.features.len(), features, "{what}: no entry");
+    }
+}
+
+/// (#42112) A component moved with Capture All Positions off, and then Assemble: the mode opens without the
+/// Capture Position question, the component stands where it was put, and it is still there when the mode is
+/// cancelled. Finish Assemble asks, as before; with Add to Timeline off, which Move/Copy offers beside the other
+/// option, it does not, and the place is kept without an entry.
+#[test]
+fn assemble_opens_without_asking_about_a_component_moved_before() {
+    for timeline in [true, false] {
+        let (mut h, occurrence) = click_cube_in_move(true, false);
+        h.frames(2);
+        let options: &[&str] = if timeline { &["Capture All Positions"] } else { &["Capture All Positions", "Add to Timeline"] };
+        for option in options {
+            h.step(&json!({"click": {"handle": format!("dialog:{option}")}})).unwrap();
+            h.frames(2);
+        }
+        type_x(&mut h, "15 mm");
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none() && h.app.session.pending_moves.contains_key(&occurrence), "moved, and not captured");
+        let features = h.app.session.doc.features.len();
+        for leave in ["assemble.cancel", "assemble.finish"] {
+            h.app.start("assemble.begin");
+            h.frames(2);
+            assert_eq!((h.app.tree.capture_prompt.as_deref(), h.app.session.assembling()), (None, true), "Add to Timeline {timeline}");
+            assert!((placement_x(&h, occurrence) - 15.0).abs() < 1e-9, "{}", placement_x(&h, occurrence));
+            if leave == "assemble.cancel" {
+                h.app.run(leave, json!({})).unwrap();
+            } else {
+                h.app.start(leave);
+                h.frames(2);
+            }
+            assert!((placement_x(&h, occurrence) - 15.0).abs() < 1e-9, "{leave}: {}", placement_x(&h, occurrence));
+        }
+        assert_eq!(h.app.tree.capture_prompt.as_deref(), timeline.then_some("assemble.finish"), "Add to Timeline {timeline}");
+        assert_eq!((h.app.session.assembling(), h.app.session.pending_moves.is_empty()), (timeline, !timeline));
+        assert_eq!(h.app.session.doc.features.len(), features, "no entry");
+    }
 }
 
 #[test]

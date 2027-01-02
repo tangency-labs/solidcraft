@@ -624,9 +624,12 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     assert!(h.app.tree.capture_prompt.is_none(), "Measure opened the Capture Position question");
     crate::dialogs::cancel(&mut h.app);
 
-    // Modelling and saving still ask.
+    // Modelling and saving still ask, also with Add to Timeline off: the joint may have been driven for a look (#42112).
     assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
     assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));
+    h.app.preferences.capture_in_timeline = false;
+    assert!(crate::browser::asks_capture(&mut h.app, crate::browser::SAVE) && h.app.session.has_uncaptured_positions(), "a driven joint asks");
+    h.app.preferences.capture_in_timeline = true;
     h.app.start("sketch.create");
     card_is_drawn(&mut h);
     assert_eq!(h.app.tree.capture_prompt.as_deref(), Some("sketch.create"));
