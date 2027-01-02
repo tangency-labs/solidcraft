@@ -1740,6 +1740,12 @@ impl HeldBody for Loopback {
         // solidcore's classification of its own body: the same as the record's answer.
         Some(self.body.classify_point(solidcore_record::Vec3::new(point[0], point[1], point[2])).map_err(BackendError::from))
     }
+
+    fn probe(&self, call: &'static str, f: &mut dyn FnMut(&mut dyn solidcraft_kernel_api::BodyProbe)) -> Option<Result<(), BackendError>> {
+        // solidcore's own probe session on the held body, without reading its exported record.
+        use solidcraft_kernel_api::Probes as _;
+        Some(crate::backend::Solidcore.probe(&self.body, call, |p| f(p)).map_err(BackendError::from))
+    }
 }
 
 /// An edge curve of the loopback's body: solidcore's, in the record's own parameter.
@@ -2947,5 +2953,108 @@ mod tests {
         let held = hold(boxed());
         let again = hold(held.clone());
         assert!(again.same(&held));
+    }
+
+    #[test]
+    fn a_held_body_answers_probe_sessions_with_no_record() {
+        use solidcraft_kernel_api::Probes as _;
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let want_tol = crate::backend::Solidcore.probe(&solid, "wall scan", |p| p.zone_tolerance()).unwrap();
+        let got_tol = crate::backend::Solidcore.probe(&held, "wall scan", |p| p.zone_tolerance()).unwrap();
+        assert_eq!(got_tol, want_tol);
+        let want_hits = crate::backend::Solidcore.probe(&solid, "wall scan", |p| p.ray_hits([5.0, 10.0, 15.0], [0.0, 0.0, 1.0])).unwrap().unwrap();
+        let got_hits = crate::backend::Solidcore.probe(&held, "wall scan", |p| p.ray_hits([5.0, 10.0, 15.0], [0.0, 0.0, 1.0])).unwrap().unwrap();
+        assert_eq!(got_hits.len(), want_hits.len());
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "probing a loopback-held body must not export its record");
+    }
+
+    #[test]
+    fn a_held_stitched_body_keeps_stitch_scope_in_check_kept() {
+        use crate::surfaces::patch_region;
+        use solidcore_record::brep as b;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+        let square = |x0: f64| {
+            patch_region(
+                &Plane::XY,
+                &Region2 {
+                    outer: Loop2 {
+                        segs: vec![
+                            Seg2::Line { a: Vec2::new(x0, 0.0), b: Vec2::new(x0 + 1.0, 0.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 0.0), b: Vec2::new(x0 + 1.0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0 + 1.0, 1.0), b: Vec2::new(x0, 1.0) },
+                            Seg2::Line { a: Vec2::new(x0, 1.0), b: Vec2::new(x0, 0.0) },
+                        ],
+                    },
+                    holes: vec![],
+                },
+            )
+            .unwrap()
+        };
+        let sewn = crate::stitch(&[&square(0.0), &square(1.0)], 1e-6).unwrap();
+        let mut r = sewn.record().clone();
+        for e in &mut r.edges {
+            if e.uses.len() == 2
+                && let b::Curve::Line { start, end } = &mut e.curve
+            {
+                start[2] += 0.004;
+                end[2] += 0.004;
+                e.tolerance = 0.02;
+            }
+        }
+        for v in &mut r.vertices {
+            v.tolerance = 0.006;
+        }
+        r.tolerance = 1e-4;
+        // Held body checked at Body scope refuses this record, while stitch scope passes it.
+        let held_plain = hold(Body::from_record(r.clone()).unwrap());
+        assert!(crate::validation::check_kept(&held_plain).is_err());
+
+        // Pending "SMLib stitch" on a held body checks at stitch scope, not Body scope.
+        let held_pending = hold(Body::from_record(r.clone()).unwrap()).left_unchecked("SMLib stitch", &[]);
+        crate::validation::check_kept(&held_pending).unwrap();
+
+        // A held body marked stitch_passed by solidcore's stitch keeps that verdict in check_kept.
+        let held_passed = hold(Body::from_record(r).unwrap());
+        crate::validation::know_stitch_passed(&held_passed);
+        crate::validation::check_kept(&held_passed).unwrap();
+    }
+
+    #[test]
+    fn a_held_curved_sheet_has_the_same_split_reach_including_face_interiors() {
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        use solidcraft_geom::bspline::NurbsSurface;
+
+        // 1. A cubic Bézier sheet whose edge control hull differs from its exact box still gives
+        // the same split reach whether held or unheld, without exporting the held record.
+        let spline = Seg2::Cubic { p0: Vec2::new(-50.0, 0.0), p1: Vec2::new(-20.0, 15.0), p2: Vec2::new(20.0, 15.0), p3: Vec2::new(50.0, 0.0) };
+        let sheet = crate::surfaces::extrude_sheet(&Plane::XY, &[vec![spline]], 0.0, 40.0).unwrap();
+        let held = hold(sheet.clone());
+        assert_eq!(crate::splitface::reach_of(&held), crate::splitface::reach_of(&sheet));
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "reading held split reach must not export its record");
+
+        // 2. A 20x20 biquadratic dome with boundary edges at z=0 and center control at z=400
+        // peaks at z=100; split reach must cover face interiors and cut cleanly on both kernels.
+        let mut pts = Vec::with_capacity(9);
+        for i in 0..3 {
+            for j in 0..3 {
+                let z = if i == 1 && j == 1 { 400.0 } else { 0.0 };
+                pts.push(Vec3::new((i * 10) as f64, (j * 10) as f64, z));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let surf = NurbsSurface::new([2, 2], [knots.clone(), knots], &pts, &[1.0; 9]).unwrap();
+        let dome = crate::surfaces::tensor_sheet(&surf).unwrap();
+        let held_dome = hold(dome.clone());
+        let reach = crate::splitface::reach_of(&dome);
+        assert!(reach.max.z > 100.0, "split reach must include face interiors past z=100: {reach:?}");
+        assert_eq!(crate::splitface::reach_of(&held_dome), reach);
+        assert!(!held_dome.held_record_reads().is_some_and(|(made, _)| made));
+        let mid_plane = crate::SplitTool::Plane(Plane { origin: Vec3::new(10.0, 10.0, 50.0), x: Vec3::X, y: Vec3::Y });
+        let cut_unheld = crate::split_faces(&dome, &[0], &mid_plane).unwrap();
+        let cut_held = crate::split_faces(&held_dome, &[0], &mid_plane).unwrap();
+        assert_eq!(cut_unheld.face_count(), 2);
+        assert_eq!(cut_held.face_count(), 2);
     }
 }
