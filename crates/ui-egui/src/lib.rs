@@ -1363,6 +1363,8 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    /// The history marker drag whose rolls are one undo step.
+    marker_drag: Option<timeline::MarkerDrag>,
     pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
@@ -1961,6 +1963,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            marker_drag: None,
             pick_history: None,
             delete_check: None,
             apply_off_thread: None,
@@ -2906,6 +2909,9 @@ impl SolveApp {
             })
         };
         self.big_operation |= now_ms() - t0 >= recovery_ui::BIG_OPERATION_MS;
+        if id == "timeline.roll_to" && r.is_ok() {
+            timeline::fold_marker_drag(self);
+        }
         if let Some(picks) = sketch_picks
             && r.is_ok()
         {
@@ -7234,6 +7240,7 @@ impl SolveApp {
         agent_cursor::step(self, ctx);
         if fresh_input {
             browser::eye_drag_frame(self, ctx);
+            timeline::marker_drag_frame(self, ctx);
         } else {
             semantic_content::ensure_session(self, ctx);
         }

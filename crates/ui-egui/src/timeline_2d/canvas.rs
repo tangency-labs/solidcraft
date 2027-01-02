@@ -980,6 +980,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 };
                 if target_slot != marker_slot {
                     let params = if target_slot < total_features { serde_json::json!({ "position": target_slot }) } else { serde_json::json!({}) };
+                    crate::timeline::note_marker_drag(app, ui.ctx());
                     let _ = app.run_heavy("timeline.roll_to", params);
                 }
             }
