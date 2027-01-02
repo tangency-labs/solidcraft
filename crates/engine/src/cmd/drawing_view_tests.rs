@@ -9025,6 +9025,57 @@ fn thread_symbols_count_by_the_configuration_a_motion_study_switches_to() {
     assert!(!symbols_count(&s, front), "no row gives the thread back");
 }
 
+/// The volumes of the shaft a view draws and of the shaft its overlay draws. The shaft, 20 mm long and 8 mm
+/// across, is a component beside a plate, and half of it has a cut M8, T, which the configuration Blank
+/// suppresses. Motion study Up slides it up, in the configuration Threaded from step 5. With `active` active, the
+/// view shows `shows` with thread symbols, and step 10 of Up as its overlay, whose only part is the shaft.
+fn shafts_with_an_overlay(active: &str, shows: &str) -> [f64; 2] {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Rod", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [60, 10, 0], "body_name": "Shaft", "operation": "new"}));
+    let thread = json!({"name": "T", "face": [64, 10, 10], "designation": "M8", "length": 10, "from": [64, 10, 20], "modeled": true});
+    run(&mut s, "solid.thread", thread);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"occurrence": 0, "point": [60, 10, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Lift", "a": 0, "b": "Rod", "at": at}));
+    let mut s = threaded_and_blank(s, json!({"features": ["T"]}), "suppress:T", [json!(false), json!(true)]);
+    let keys = json!([{"joint": "Lift", "points": [[0, 0], [10, 30]]}]);
+    run(&mut s, "motion.study", json!({"name": "Up", "steps": 10, "keys": keys, "configs": [{"step": 5, "config": "Threaded"}]}));
+    run(&mut s, "config.activate", json!({"row": active}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": shows, "thread_symbols": true, "overlays": [{"study": "Up", "step": 10}]}));
+
+    let view = crate::drawing_view::drawn_view(&s, s.drawing("test").unwrap(), front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let own = crate::drawing_view::shown_by(&mut sessions, &view).unwrap();
+    let drawn = crate::drawing_view::overlays(&mut sessions, &view, &own);
+    let [(choice, Ok(moved))] = drawn.as_slice() else { panic!("one overlay that can be drawn") };
+    assert_eq!(moved.bodies.len(), 1, "the shaft alone moves");
+    let shaft = |from: &Session| from.model.state().bodies.iter().find(|b| b.name == "Shaft").unwrap().body.volume_at(1e-3).unwrap();
+    let lifted = sessions.drawing(choice).unwrap().0;
+    assert!(lifted.doc.has_modelled_threads(), "the overlay's step is in Threaded");
+    let lifted = shaft(lifted);
+    [shaft(sessions.of(&view).unwrap()), lifted]
+}
+
+/// #46919: an overlay whose motion study switches to a configuration with the thread has it as a symbol, as its
+/// view is set to, also over a view of a configuration that has none: its shaft is the bare 8 mm one.
+#[test]
+fn an_overlay_keeps_thread_symbols_over_a_view_of_a_configuration_without_the_thread() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    let volumes = shafts_with_an_overlay("Threaded", "Blank");
+    assert!(volumes.iter().all(|volume| (volume - bare).abs() < 1e-3), "{volumes:?} for {bare}");
+}
+
+/// #46919: so it has while the active configuration, which the view shows, suppresses the thread.
+#[test]
+fn an_overlay_draws_symbols_for_a_thread_the_active_configuration_suppresses() {
+    let bare = std::f64::consts::PI * 16.0 * 20.0;
+    let volumes = shafts_with_an_overlay("Blank", "active");
+    assert!(volumes.iter().all(|volume| (volume - bare).abs() < 1e-3), "{volumes:?} for {bare}");
+}
+
 /// A view's list of failing features is that of the copy it draws: the sphere that fails in its
 /// row, and that its motion study's step puts right, is not listed (#30710).
 #[test]

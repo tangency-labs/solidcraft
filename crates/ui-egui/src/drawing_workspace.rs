@@ -3198,7 +3198,7 @@ mod tests {
 
     /// Edit View offers Modeled threads as symbols by the configuration the view shows (#46919): while the
     /// active Blank suppresses the thread, a view of Threaded has the tick, which draws it as a symbol, and a
-    /// view of Blank or of the design as it is has none.
+    /// view of Blank or of the design as it is has none, unless an overlay of it switches to Threaded.
     #[test]
     fn a_views_panel_offers_thread_symbols_by_the_configuration_it_shows() {
         use serde_json::json;
@@ -3211,23 +3211,27 @@ mod tests {
         for (name, blank) in [("Threaded", false), ("Blank", true)] {
             h.app.run("config.row", json!({"name": name, "values": {"suppress:T": blank}})).unwrap();
         }
+        h.app.run("motion.study", json!({"name": "Cut", "steps": 10, "configs": [{"step": 5, "config": "Threaded"}]})).unwrap();
         h.app.run("config.activate", json!({"row": "Blank"})).unwrap();
         enter(&mut h.app, true).unwrap();
         h.frames(4);
         h.app.run("drawing.create", json!({})).unwrap();
-        for (shows, x) in [("Blank", 100), ("active", 200), ("Threaded", 300)] {
-            let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [x, 150], "configuration": shows});
+        let cut = json!([{"study": "Cut", "step": 10}]);
+        let views = [("Blank", json!([]), false), ("active", json!([]), false), ("Threaded", json!([]), true), ("Blank", cut, true)];
+        for (x, (shows, overlays, has)) in [100, 170, 240, 310].into_iter().zip(views) {
+            let base =
+                json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [x, 150], "configuration": shows, "overlays": overlays});
             let made = h.app.run("drawing.view.base", base).unwrap();
             let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
             edit(&mut h.app, view, egui::pos2(400.0, 300.0));
             h.frames(4);
             let offered = h.step(&json!({"widget": "Modeled threads as symbols"})).is_ok();
-            assert_eq!(offered, shows == "Threaded", "a view of {shows}");
+            assert_eq!(offered, has, "a view of {shows} at {x} mm");
             h.frames(2);
             h.step(&json!({"widget": "OK"})).unwrap();
             h.frames(2);
             let own = h.app.session.drawing("test").unwrap().view(view).unwrap().settings.thread_symbols;
-            assert_eq!(own, offered.then_some(true), "a view of {shows}");
+            assert_eq!(own, offered.then_some(true), "a view of {shows} at {x} mm");
         }
     }
     /// Edit View offers Follow Hide Edge Lines only when the design has a body set to Hide Edge Lines,
