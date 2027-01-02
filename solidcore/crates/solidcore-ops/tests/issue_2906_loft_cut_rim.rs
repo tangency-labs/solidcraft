@@ -260,9 +260,10 @@ fn an_edge_that_ends_a_hair_off_smooth_takes_the_same_round() {
         let e = edge_at(&b, [3.0405612, 22.5, 9.3333333]);
         blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let took = before - volume(&b);
+        assert!(took > 0.0, "r {r}: {took}");
         // (at 0.02 mm the volume's own rounding is a few hundredths of what the round takes)
         if (0.1..=1.0).contains(&r) {
-            let took = before - volume(&b);
             let want = share * r * r;
             assert!(
                 (took / want - 1.0).abs() < 0.01 + 0.2 * r,

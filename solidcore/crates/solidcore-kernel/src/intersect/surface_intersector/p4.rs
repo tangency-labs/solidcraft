@@ -2827,6 +2827,12 @@ fn close_onto_touching_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     }) else {
         return Ok(false);
     };
+    // a given point the trace has not reached yet (its parameter is below 0 until then) comes first
+    for &id in &si.through_points {
+        if id != end_id && si.point(id)?.curve_parameter < 0.0 {
+            return Ok(false);
+        }
+    }
     let (from, end) = (si.point(last)?.clone(), si.point(end_id)?.clone());
     let (tol, ang_tol) = (si.this_approx_tol_3d, si.this_ang_tol_rad);
     let run = end.crv_pos() - from.crv_pos();
